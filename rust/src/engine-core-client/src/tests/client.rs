@@ -1823,6 +1823,71 @@ async fn dropping_a_live_stream_triggers_abort() {
 }
 
 #[tokio::test]
+async fn dropping_unread_finished_stream_does_not_abort_reused_id() {
+    let ipc = IpcNamespace::new().unwrap();
+    let address = ipc.handshake_endpoint();
+    let (shutdown_tx, engine_task) =
+        spawn_mock_engine_task(address.clone(), b"engine-reuse".to_vec(), |dealer, push| {
+            Box::pin(async move {
+                for _ in 0..2 {
+                    assert_eq!(recv_engine_message(dealer).await[0].as_ref(), &[0x00]);
+                }
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![
+                            request_output("req-1", vec![1], Some(EngineCoreFinishReason::Length)),
+                            request_output("barrier", vec![2], None),
+                        ],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+
+                assert_eq!(recv_engine_message(dealer).await[0].as_ref(), &[0x00]);
+                // The barrier's abort follows the stale drop in the worker's queue.
+                let abort = recv_engine_message(dealer).await;
+                assert_eq!(abort[0].as_ref(), &[0x01]);
+                let ids: Vec<String> = rmp_serde::from_slice(&abort[1]).unwrap();
+                assert_eq!(ids, ["barrier"]);
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![request_output(
+                            "req-1",
+                            vec![3],
+                            Some(EngineCoreFinishReason::Length),
+                        )],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        });
+    let client = connect_client_with_ipc(
+        handshake_test_config(address, 1, "test-model", Duration::from_secs(2), 0, None),
+        &ipc,
+    )
+    .await;
+
+    let old = client.call(sample_request()).await.unwrap();
+    let mut barrier = client.call(sample_request_with_id("barrier")).await.unwrap().into_outputs();
+    // The dispatcher has retired req-1, but its consumer has not polled it.
+    barrier.next().await.unwrap().unwrap();
+    let mut new = client.call(sample_request()).await.unwrap().into_outputs();
+    drop(old);
+    drop(barrier);
+    let output = timeout(Duration::from_secs(2), new.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(output.new_token_ids, vec![3]);
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn dropping_multiple_live_streams_aborts_all_in_a_burst() {
     init_tracing();
     let ipc = IpcNamespace::new().unwrap();

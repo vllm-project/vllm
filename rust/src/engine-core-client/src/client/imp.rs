@@ -501,18 +501,6 @@ impl ClientInner {
         self.close_registries(Arc::new(client_closed!("engine-core client shut down")));
     }
 
-    /// Remove the request from the active registry for auto-abort and return
-    /// the engine that the request was originally routed to, if it is still
-    /// active.
-    pub fn take_auto_abort_target(&self, request_id: &str) -> Option<EngineId> {
-        let mut registry = self.request_reg.lock();
-        let (_, engine_id) = registry.remove(request_id)?;
-        if registry.is_closed() {
-            return None;
-        }
-        Some(engine_id)
-    }
-
     /// Publish the first persistent health error and return the sticky error
     /// recorded for this client. Later failures do not overwrite the first
     /// one so `/health` and post-close callers observe a stable cause.
@@ -559,13 +547,16 @@ pub(crate) async fn run_abort_loop(
     while abort_rx.recv_many(&mut batch, MAX_DRAIN).await > 0 {
         let mut by_engine: BTreeMap<EngineId, Vec<String>> = BTreeMap::new();
 
-        for AbortRequest { request_id, cause } in batch.drain(..) {
-            let Some(engine_id) = inner.take_auto_abort_target(&request_id) else {
-                debug!(request_id, "skip auto-abort for inactive request");
+        for abort in batch.drain(..) {
+            let Some(engine_id) = inner.request_reg.lock().take_auto_abort_target(&abort) else {
+                debug!(
+                    request_id = abort.request_id,
+                    "skip auto-abort for inactive request"
+                );
                 continue;
             };
-
-            match cause {
+            let request_id = abort.request_id;
+            match abort.cause {
                 AbortCause::DroppedStream => {
                     info!(request_id, "auto-aborting request due to dropped stream")
                 }
