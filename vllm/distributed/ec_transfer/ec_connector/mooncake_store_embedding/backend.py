@@ -43,8 +43,8 @@ class MooncakeEmbeddingStoreBackend:
         store_client: MooncakeEmbeddingStoreClient,
         namespace: str,
         *,
-        max_pending_bytes: int,
         max_pending_items: int | None = None,
+        max_pending_bytes: int,
         defer_saves: bool = False,
         max_put_pool_bytes: int | None = None,
     ) -> None:
