@@ -96,8 +96,7 @@ class ModelArchitectureConfig:
         Fields that agree across layers are taken as they are. Fields that differ
         are collapsed with `max`, so buffers are sized for the largest layer, and
         the differing values are kept per layer. Which ones vary is whatever the
-        checkpoint says. `is_deepseek_mla` is the only flag that may, and then says
-        whether any layer is MLA.
+        checkpoint says.
         """
         if not layers:
             raise ValueError("a model must have at least one layer")
