@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
 import threading
+from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -34,6 +35,7 @@ from vllm.v1.hisparse import runtime as runtime_module
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
+    HiSparseForwardState,
     update_hisparse_residency,
 )
 from vllm.v1.hisparse.types import (
@@ -206,6 +208,7 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
         is_group_leader=True,
         eager_host_mirror=True,
         begin_forward=MagicMock(),
+        forwards=defaultdict(HiSparseForwardState),
     )
     handle = HiSparseCacheHandle(runtime)
     handle.mirror_slot_mapping = torch.tensor([4, 5])
@@ -269,6 +272,7 @@ def test_microbatches_keep_their_own_forward_state(monkeypatch: pytest.MonkeyPat
         is_group_leader=True,
         eager_host_mirror=False,
         begin_forward=MagicMock(),
+        forwards=defaultdict(HiSparseForwardState),
         max_num_reqs=4,
         max_swap_rows=4,
     )
@@ -375,6 +379,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
             host_cache=torch.zeros(4 * block_size, width),
             request_state_indices=request_state_indices,
             begin_forward=MagicMock(),
+            forwards=defaultdict(HiSparseForwardState),
         )
         handle = HiSparseCacheHandle(runtime)
         handle.view = SimpleNamespace(

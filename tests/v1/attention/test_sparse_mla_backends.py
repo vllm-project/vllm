@@ -2101,7 +2101,7 @@ class _StubHiSparseCacheHandle(HiSparseCacheHandle):
             name: attrs.pop(name)
             for name in HiSparseForwardState.__dataclass_fields__.keys() & attrs.keys()
         }
-        self._forwards = {None: HiSparseForwardState(**forward)}
+        attrs["runtime"].forwards = {None: HiSparseForwardState(**forward)}
         for name, value in attrs.items():
             setattr(self, name, value)
 
@@ -3304,11 +3304,11 @@ def test_hisparse_uses_graph_stable_request_state_mapping():
     cache_handle.all_context_pages_on_device = False
     runtime.begin_forward()
     cache_handle.runtime.resolve_residency(
-        cache_handle,
+        cache_handle.forward,
         req_id_per_token=torch.tensor([0], dtype=torch.int32, device=device),
-        block_table=torch.tensor([[1]], dtype=torch.int32, device=device),
+        host_block_table=torch.tensor([[1]], dtype=torch.int32, device=device),
         logical_topk_indices=torch.tensor([[0]], dtype=torch.int32, device=device),
-        block_size=block_size,
+        device_block_table=cache_handle.block_table,
         num_valid_rows=_valid_rows(1),
     )
     torch.accelerator.synchronize()
@@ -3348,11 +3348,11 @@ def test_hisparse_maps_speculative_rows_through_request_state():
     cache_handle.all_context_pages_on_device = True
     runtime.begin_forward()
     physical = cache_handle.runtime.resolve_residency(
-        cache_handle,
+        cache_handle.forward,
         req_id_per_token=torch.zeros(4, dtype=torch.int32, device=device),
-        block_table=torch.zeros((1, 1), dtype=torch.int32, device=device),
+        host_block_table=torch.zeros((1, 1), dtype=torch.int32, device=device),
         logical_topk_indices=torch.zeros((4, 1), dtype=torch.int32, device=device),
-        block_size=block_size,
+        device_block_table=cache_handle.block_table,
         num_valid_rows=_valid_rows(4),
     )
     torch.accelerator.synchronize()
@@ -3414,11 +3414,11 @@ def test_hisparse_speculative_rows_resolve_host_misses_consistently(
             num_blocks * block_size
         )
         hot_indices = cache.runtime.resolve_residency(
-            cache,
+            cache.forward,
             req_id_per_token=req_ids,
-            block_table=block_table,
+            host_block_table=block_table,
             logical_topk_indices=topk.clone(),
-            block_size=block_size,
+            device_block_table=cache.block_table,
             num_valid_rows=_valid_rows(num_rows),
         )
         assert isinstance(hot_indices, torch.Tensor)
@@ -3483,11 +3483,11 @@ def test_hisparse_microbatches_resolve_their_own_requests(monkeypatch):
             )
         )
         result = cache.runtime.resolve_residency(
-            cache,
+            cache.forward,
             req_id_per_token=torch.zeros(1, dtype=torch.int32, device=device),
-            block_table=block_table,
+            host_block_table=block_table,
             logical_topk_indices=topk.clone(),
-            block_size=block_size,
+            device_block_table=cache.block_table,
             num_valid_rows=_valid_rows(1),
         )
         assert isinstance(result, torch.Tensor)
@@ -3530,11 +3530,11 @@ def test_hisparse_speculative_rows_count_a_shared_load_once():
 
     runtime.begin_forward()
     cache.runtime.resolve_residency(
-        cache,
+        cache.forward,
         req_id_per_token=torch.zeros(2, dtype=torch.int32, device=device),
-        block_table=block_table,
+        host_block_table=block_table,
         logical_topk_indices=topk,
-        block_size=block_size,
+        device_block_table=cache.block_table,
         num_valid_rows=_valid_rows(2),
     )
     torch.accelerator.synchronize()
@@ -3663,11 +3663,11 @@ def test_hisparse_union_table_scales_with_union_bound(top_k):
 
     runtime.begin_forward()
     hot_indices = cache.runtime.resolve_residency(
-        cache,
+        cache.forward,
         req_id_per_token=req_ids,
-        block_table=block_table,
+        host_block_table=block_table,
         logical_topk_indices=topk,
-        block_size=block_size,
+        device_block_table=cache.block_table,
         num_valid_rows=_valid_rows(req_ids.numel()),
     )
     assert isinstance(hot_indices, torch.Tensor)
@@ -3754,11 +3754,11 @@ def test_hisparse_device_rows_bypass_hot_lru():
 
     cache_handle.runtime.begin_forward()
     indices, valid_counts = cache_handle.runtime.resolve_residency(
-        cache_handle,
+        cache_handle.forward,
         req_id_per_token=request_ids,
-        block_table=source_table,
+        host_block_table=source_table,
         logical_topk_indices=topk,
-        block_size=block_size,
+        device_block_table=cache_handle.block_table,
         num_valid_rows=_valid_rows(request_ids.numel()),
         return_valid_counts=True,
     )
@@ -3823,11 +3823,11 @@ def test_hisparse_resolve_residency_preserves_rows_across_eviction(row_width, kv
         topk[:, -1] = -1
 
         hot_indices, valid_counts = cache.runtime.resolve_residency(
-            cache,
+            cache.forward,
             req_id_per_token=req_ids,
-            block_table=block_table,
+            host_block_table=block_table,
             logical_topk_indices=topk.clone(),
-            block_size=block_size,
+            device_block_table=cache.block_table,
             num_valid_rows=_valid_rows(req_ids.numel()),
             return_valid_counts=True,
         )
@@ -4000,7 +4000,6 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
             .add_(20000 + layer * 10000)
         )
     leader, follower = caches
-    leader.index_group_caches = caches
     logical = torch.tensor(
         [[0, 1, 64, -1], [2, 3, 65, -1], [4, 5, 66, -1], [6, 7, 67, -1]],
         dtype=torch.int32,
@@ -4010,6 +4009,7 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
 
     def run():
         leader.prepare_group_for_batch(metadata)
+        assert leader.forward is follower.forward
         for cache in caches:
             assert cache.view is not None
             assert cache.forward.prefetch_decode_group
@@ -4018,11 +4018,11 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
         assert leader.view is not None
         leader.view.cache[1, :query_len].copy_(current_rows[0])
         leader_result = leader.runtime.resolve_residency(
-            leader,
+            leader.forward,
             request_ids,
             host_table,
             logical,
-            block_size=block_size,
+            device_block_table=leader.block_table,
             num_valid_rows=valid_rows,
         )
         assert follower.runtime._swap_staged[None]
@@ -4034,11 +4034,11 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
         assert follower.view is not None
         follower.view.cache[1, :query_len].copy_(current_rows[1])
         follower_result = follower.runtime.resolve_residency(
-            follower,
+            follower.forward,
             request_ids,
             host_table,
             logical,
-            block_size=block_size,
+            device_block_table=follower.block_table,
             num_valid_rows=valid_rows,
         )
         return leader_result, follower_result
@@ -4117,7 +4117,6 @@ def test_hisparse_multi_step_swaps_match_independent():
     base = torch.arange(top_k, dtype=torch.int32, device=device)
     for iteration in range(2):
         producer.runtime.begin_forward()
-        shared.runtime.begin_forward()
         indep.runtime.begin_forward()
         topks = [
             torch.stack(
@@ -4130,25 +4129,25 @@ def test_hisparse_multi_step_swaps_match_independent():
         ]
         kw = dict(
             req_id_per_token=req_ids,
-            block_table=block_table,
-            block_size=block_size,
+            host_block_table=block_table,
+            device_block_table=None,
             num_valid_rows=_valid_rows(req_ids.numel()),
         )
         producer_indices = [
             producer.runtime.resolve_residency(
-                producer, logical_topk_indices=topk.clone(), **kw
+                producer.forward, logical_topk_indices=topk.clone(), **kw
             )
             for topk in topks
         ]
         independent_indices = [
             indep.runtime.resolve_residency(
-                indep, logical_topk_indices=topk.clone(), **kw
+                indep.forward, logical_topk_indices=topk.clone(), **kw
             )
             for topk in topks
         ]
         follower_indices = [
             shared.runtime.resolve_residency(
-                shared, logical_topk_indices=topk.clone(), **kw
+                shared.forward, logical_topk_indices=topk.clone(), **kw
             )
             for topk in topks
         ]
@@ -4210,11 +4209,11 @@ def test_hisparse_multi_step_preserves_indices_and_counts():
     cache.runtime.begin_forward()
     results = [
         cache.runtime.resolve_residency(
-            cache,
+            cache.forward,
             request_ids,
             block_table,
             logical[:, step],
-            block_size=block_size,
+            device_block_table=cache.block_table,
             num_valid_rows=_valid_rows(request_ids.numel()),
             return_valid_counts=True,
         )
@@ -4268,7 +4267,9 @@ def test_hisparse_kv_update_writes_device_cache():
     slots = torch.tensor([3, 7, -1], dtype=torch.int64, device=device)
     kv_c = torch.randn(8, row_width - 2, device=device)
     k_pe = torch.randn(8, 1, 2, device=device)
-    cache_handle._forwards[None] = HiSparseForwardState(num_actual_tokens=slots.numel())
+    cache_handle.runtime.forwards[None] = HiSparseForwardState(
+        num_actual_tokens=slots.numel()
+    )
     attention_cache = torch.zeros_like(cache_handle.view.cache)
     impl = object.__new__(FlashMLASparseImpl)
     layer = SimpleNamespace(
@@ -4389,13 +4390,15 @@ def test_hisparse_remaps_strided_hma_rows_for_attention(stride_rows):
     cache.all_context_pages_on_device = False
     runtime.begin_forward()
     attention_indices = cache.runtime.resolve_residency(
-        cache,
+        cache.forward,
         req_id_per_token=torch.tensor([0], dtype=torch.int32, device=device),
-        block_table=torch.arange(1, 9, dtype=torch.int32, device=device).view(1, 8),
+        host_block_table=torch.arange(1, 9, dtype=torch.int32, device=device).view(
+            1, 8
+        ),
         logical_topk_indices=torch.tensor(
             [[0, 1, 2, 3]], dtype=torch.int32, device=device
         ),
-        block_size=block_size,
+        device_block_table=cache.block_table,
         num_valid_rows=_valid_rows(1),
     )
 
@@ -4483,7 +4486,7 @@ def test_hisparse_newest_write_and_recycled_slot_invalidation():
     kv_c = torch.randn(3, row_width - 2, device=device)
     k_pe = torch.randn(3, 1, 2, device=device)
     cache_handle.runtime.bind_host_cache(kv_pool)
-    cache_handle._forwards[None] = HiSparseForwardState(
+    cache_handle.runtime.forwards[None] = HiSparseForwardState(
         num_actual_tokens=slot_mapping.numel()
     )
     ops.concat_and_cache_mla(
@@ -4506,11 +4509,11 @@ def test_hisparse_newest_write_and_recycled_slot_invalidation():
     cache_handle.all_context_pages_on_device = False
     cache_handle.runtime.begin_forward()
     hot_indices = cache_handle.runtime.resolve_residency(
-        cache_handle,
+        cache_handle.forward,
         req_id_per_token=req_ids,
-        block_table=block_table,
+        host_block_table=block_table,
         logical_topk_indices=topk,
-        block_size=block_size,
+        device_block_table=cache_handle.block_table,
         num_valid_rows=_valid_rows(req_ids.numel()),
     )
     assert isinstance(hot_indices, torch.Tensor)
@@ -4526,11 +4529,11 @@ def test_hisparse_newest_write_and_recycled_slot_invalidation():
     )
     cache_handle.runtime.begin_forward()
     hot_indices = cache_handle.runtime.resolve_residency(
-        cache_handle,
+        cache_handle.forward,
         req_id_per_token=req_ids,
-        block_table=block_table,
+        host_block_table=block_table,
         logical_topk_indices=topk,
-        block_size=block_size,
+        device_block_table=cache_handle.block_table,
         num_valid_rows=_valid_rows(req_ids.numel()),
     )
     assert isinstance(hot_indices, torch.Tensor)
@@ -4972,47 +4975,25 @@ def test_hisparse_prefill_staging_plan_masks_unused_blocks():
 
 
 def test_hisparse_prefill_staging_plan_resolves_device_sources():
-    """Per-page device hits become device sources; misses stay host DMAs."""
-    block_size = 4
-    device_block_size = 2
-    block_table = torch.tensor([[5, 2, 0], [9, 3, 0]], dtype=torch.int32)
-    seq_lens = torch.tensor([5, 8], dtype=torch.int32)
+    """Resolve shared prefixes once, skipping decodes, missing pages and padding."""
     plan = build_hisparse_prefill_staging_plan(
-        block_table, seq_lens, block_size, staging_block_capacity=4, first_request=0
+        torch.tensor([[5, 2, 7], [5, 3, 9]], dtype=torch.int32),
+        torch.tensor([9, 8], dtype=torch.int32),
+        block_size=4,
+        staging_block_capacity=5,
+        first_request=1,
     )
-    # Two device pages per host block; 0 entries are null (not on device).
-    device_table = torch.tensor(
-        [[11, 12, 0, 13, 0, 0], [21, 0, 22, 23, 0, 0]], dtype=torch.int32
-    )
-
-    state_indices = torch.arange(2, dtype=torch.int32)
-    device_rows, miss_mask = plan.resolve_rows(
-        device_table, state_indices, device_block_size
-    )
-    unique_hosts = (plan.row_ids[0].view(-1, block_size)[:, 0] // block_size).tolist()
-    gpu_rows = device_rows[0].view(-1, block_size)
-    reps = {5: (0, 0), 2: (0, 1), 9: (1, 0), 3: (1, 1)}
-    for u, host_id in enumerate(unique_hosts):
-        for t in range(block_size):
-            if host_id < 0:
-                assert int(gpu_rows[u, t]) == -1
-                continue
-            if host_id == 0:
-                assert int(gpu_rows[u, t]) == -1
-                continue
-            row, col = reps[host_id]
-            page = t // device_block_size
-            res_block = int(device_table[row, col * 2 + page])
-            expected = (
-                res_block * device_block_size + t % device_block_size
-                if res_block > 0
-                else -1
-            )
-            assert int(gpu_rows[u, t]) == expected
-    valid_rows = plan.row_ids >= 0
+    # The last column is outside the device table, and block 3 is on host.
+    device_table = torch.tensor([[11, 0], [11, 12]], dtype=torch.int32)
+    state_indices = torch.tensor([0, 1, 0], dtype=torch.int32)
+    device_rows, miss_mask = plan.resolve_rows(device_table, state_indices)
+    # Compacted blocks are null, 2, 3, 5, 7 and an unused slot.
+    expected = torch.tensor([-1, 12, -1, 11, -1, -1], dtype=torch.int32)
+    rows = expected[:, None] * 4 + torch.arange(4, dtype=torch.int32)
+    torch.testing.assert_close(device_rows, rows.clamp(min=-1).view(1, -1))
     torch.testing.assert_close(
-        miss_mask,
-        ((device_rows < 0) & valid_rows).int(),
+        miss_mask.view(-1, 4),
+        torch.tensor([1, 0, 1, 0, 1, 0], dtype=torch.int32)[:, None].expand(-1, 4),
     )
 
 
@@ -5067,25 +5048,25 @@ def test_hisparse_gather_prefill_cache_prefers_device_rows(row_width, kv_dtype):
     if not _has_hisparse_ops():
         pytest.skip("hisparse CUDA ops unavailable")
     device = torch.device("cuda")
-    block_size, device_block_size = 4, 2
+    block_size = 4
     block_table = torch.tensor([[5, 2, 0], [9, 3, 0]], dtype=torch.int32, device=device)
     seq_lens = torch.tensor([5, 8], dtype=torch.int32, device=device)
     plan = build_hisparse_prefill_staging_plan(
         block_table, seq_lens, block_size, staging_block_capacity=4, first_request=0
     )
     device_table = torch.tensor(
-        [[11, 12, 0, 13, 0, 0], [21, 0, 22, 23, 0, 0]],
+        [[11, 0], [0, 12]],
         dtype=torch.int32,
         device=device,
     )
-    num_host_blocks, num_res_blocks = 10, 24
+    num_host_blocks, num_res_blocks = 10, 13
     host_cache = torch.randint(
         0, 128, (num_host_blocks, block_size, row_width), dtype=kv_dtype
     ).pin_memory()
     device_cache = torch.randint(
         128,
         256,
-        (num_res_blocks, device_block_size, row_width),
+        (num_res_blocks, block_size, row_width),
         dtype=kv_dtype,
         device=device,
     )
@@ -5100,7 +5081,7 @@ def test_hisparse_gather_prefill_cache_prefers_device_rows(row_width, kv_dtype):
         byte_offset=0,
         block_stride=device_cache.stride(0) * device_cache.element_size(),
         num_blocks=num_res_blocks,
-        block_size=device_block_size,
+        block_size=block_size,
         block_table=device_table,
         slot_mapping=torch.empty(0, device=device, dtype=torch.int64),
     )
@@ -5160,7 +5141,7 @@ def test_hisparse_fp8_decode_resolves_rows_once_then_runs_batched_attention():
     )
     physical_rows = torch.tensor([5, 105, 263, 205], dtype=torch.int32)
 
-    def resolve_residency(handle, req_ids, *, logical_topk_indices, **kwargs):  # noqa: ARG001
+    def resolve_residency(forward, req_ids, *, logical_topk_indices, **kwargs):  # noqa: ARG001
         return physical_rows.expand_as(logical_topk_indices).contiguous()
 
     def run_kernel(self, *, q, kv_c_and_k_pe_cache, topk_indices, **kwargs):  # noqa: ARG001
@@ -5179,6 +5160,7 @@ def test_hisparse_fp8_decode_resolves_rows_once_then_runs_batched_attention():
             resolve_residency=resolve_residency_mock,
         ),
         host_block_table=torch.empty(num_decodes, 1, dtype=torch.int32, device=device),
+        block_table=None,
         all_context_pages_on_device=True,
         num_decode_tokens=num_tokens,
         num_actual_tokens=num_tokens,
@@ -5557,6 +5539,7 @@ def test_hisparse_device_prefill_reads_residency_by_state_row(
     runtime = SimpleNamespace(
         is_group_leader=True,
         begin_forward=lambda: None,
+        forwards={},
         eager_host_mirror=True,
         max_swap_rows=max_swap_rows,
         request_state_indices=torch.tensor(
@@ -5625,14 +5608,6 @@ def test_hisparse_flashmla_reorders_full_speculative_window_as_decode():
 
 
 def test_hisparse_mixed_single_token_batch_is_not_decode_only():
-    cache = SimpleNamespace(
-        runtime=SimpleNamespace(
-            begin_forward=lambda: None,
-            eager_host_mirror=True,
-            max_swap_rows=4,
-        ),
-        _forwards={},
-    )
     metadata = SimpleNamespace(
         num_decode_tokens=1,
         num_actual_tokens=2,
@@ -5641,9 +5616,7 @@ def test_hisparse_mixed_single_token_batch_is_not_decode_only():
         req_id_per_token=torch.arange(2),
     )
 
-    HiSparseCacheHandle._prepare_for_batch(cache, metadata)
-
-    assert not cache._forwards[None].decode_batch
+    assert not hisparse_runtime.is_hisparse_decode_batch(metadata)
 
 
 def _fa4_impl(topk_indices_buffer, **fields):

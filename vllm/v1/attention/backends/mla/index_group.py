@@ -230,7 +230,6 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         )
         assert cache is not None
         self.caches.append(cache)
-        cache.index_group_caches = self.caches
         return layer_index
 
     def cache(self, layer_index: int) -> HiSparseCacheHandle:

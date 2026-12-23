@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import InitVar, dataclass, replace
 from typing import ClassVar, cast
 
 import torch
@@ -86,6 +86,19 @@ class QSAPagedInput:
     flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
     nvfp4_primts: QSAPrimTSMetadata | None = None
     seq_lens: torch.Tensor | None = None
+    page_size: InitVar[int | None] = None
+
+    def __post_init__(self, page_size: int | None) -> None:
+        """Limit shared plans to the pages addressable by this table."""
+        if page_size is None:
+            return
+        kv_len = self.block_table.shape[1] * page_size
+        prefill = self.flashinfer_prefill
+        if prefill is not None and kv_len < prefill.max_seq_len_kv:
+            self.flashinfer_prefill = replace(prefill, max_seq_len_kv=kv_len)
+        primts = self.nvfp4_primts
+        if primts is not None and kv_len < primts.max_seq_len:
+            self.nvfp4_primts = replace(primts, max_seq_len=kv_len)
 
 
 @dataclass

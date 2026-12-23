@@ -39,7 +39,6 @@ from .ops.qsa_nvfp4 import (
 from .qsa_metadata import (
     QSAPagedInput,
     QSAPagedRows,
-    Qwen4ExpQSAFlashInferPrefillMetadata,
     Qwen4ExpQSANvidiaMetadata,
     Qwen4ExpQSANvidiaMetadataBuilder,
 )
@@ -163,14 +162,17 @@ def relabel_qsa_decode_rows(
 
 
 @dataclass(kw_only=True)
+class QSAStagedInput(QSAPagedInput):
+    prefill: HiSparsePrefill
+
+
+@dataclass(kw_only=True)
 class Qwen4ExpQSAHiSparseMetadata(Qwen4ExpQSANvidiaMetadata):
     num_reqs: int
-    block_size: int
     req_id_per_token: torch.Tensor
     query_start_loc: torch.Tensor
-    hisparse_prefill: HiSparsePrefill | None
     decode_rows: QSADecodeRows
-    staged_input: QSAPagedInput | None
+    staged_input: QSAStagedInput | None
     decode_nvfp4_primts: QSAPrimTSMetadata | None = None
 
 
@@ -252,21 +254,21 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
             )
         req_ids = cm.token_to_req_indices(self.token_to_req_buffer)
         seq_lens = cm.seq_lens[: cm.num_reqs]
-        prefill = staged_input = primts = None
+        staged_input = primts = None
         if num_decodes < cm.num_reqs:
             prefill = HiSparsePrefill.build(
                 cm, block_size, num_decodes, req_ids[num_decode_tokens:]
             )
             # Resident and staged pages share a query layout for pure prefill.
             primts = self._build_primts(cm)
-            staged_input = QSAPagedInput(
+            staged_input = QSAStagedInput(
+                prefill=prefill,
+                page_size=block_size,
                 block_table=prefill.plan.block_table,
                 seq_lens=seq_lens[num_decodes:],
                 num_decodes=0,
                 num_decode_tokens=0,
-                flashinfer_prefill=_bounded_prefill(
-                    flashinfer, prefill.plan.block_table.shape[1] * block_size
-                ),
+                flashinfer_prefill=flashinfer,
                 nvfp4_primts=(
                     self._build_primts(cm, num_decodes, num_decode_tokens)
                     if num_decodes
@@ -284,10 +286,8 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
             seq_lens=seq_lens,
             nvfp4_primts=primts,
             num_reqs=cm.num_reqs,
-            block_size=block_size,
             req_id_per_token=req_ids,
             query_start_loc=cm.query_start_loc,
-            hisparse_prefill=prefill,
             staged_input=staged_input,
             decode_rows=self.decode_rows,
             decode_nvfp4_primts=decode_primts,
@@ -302,34 +302,6 @@ def hisparse_decode_paged_cache(
     return owner.impl.kv_view(cache.hot_unit_pages()), cache.hot_unit_indices
 
 
-def _bounded_prefill(
-    prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None, kv_len: int
-) -> Qwen4ExpQSAFlashInferPrefillMetadata | None:
-    if prefill is not None and kv_len < prefill.max_seq_len_kv:
-        return replace(prefill, max_seq_len_kv=kv_len)
-    return prefill
-
-
-def _resident_input(
-    metadata: QSAPagedInput,
-    block_table: torch.Tensor,
-    page_size: int,
-) -> QSAPagedInput:
-    """Bound the FlashInfer plans' KV length by the table they read."""
-    kv_len = block_table.shape[1] * page_size
-    primts = metadata.nvfp4_primts
-    if primts is not None and kv_len < primts.max_seq_len:
-        primts = replace(primts, max_seq_len=kv_len)
-    return QSAPagedInput(
-        block_table=block_table,
-        seq_lens=metadata.seq_lens,
-        num_decodes=metadata.num_decodes,
-        num_decode_tokens=metadata.num_decode_tokens,
-        nvfp4_primts=primts,
-        flashinfer_prefill=_bounded_prefill(metadata.flashinfer_prefill, kv_len),
-    )
-
-
 def hisparse_qsa_inputs(
     cache: HiSparseCacheHandle,
     rows: QSAPagedRows,
@@ -340,20 +312,28 @@ def hisparse_qsa_inputs(
         rows.query.shape[0], metadata.num_decode_tokens
     ):
         if source is KVSource.STAGED:
-            assert metadata.staged_input is not None
-            prefill = metadata.hisparse_prefill
-            assert prefill is not None
-            kv = cache.stage_prefill_rows(prefill)
+            staged = metadata.staged_input
+            assert staged is not None
             yield (
-                replace(rows[span], token_to_req=prefill.req_ids),
-                kv,
-                metadata.staged_input,
+                replace(rows[span], token_to_req=staged.prefill.req_ids),
+                cache.stage_prefill_rows(staged.prefill),
+                staged,
             )
         elif source is KVSource.DEVICE:
             resident = cache.device_pages()
-            table = resident.request_table(metadata.num_reqs)
-            kv = resident.view.cache
-            yield rows, kv, _resident_input(metadata, table, resident.view.block_size)
+            yield (
+                rows,
+                resident.view.cache,
+                QSAPagedInput(
+                    block_table=resident.request_table(metadata.num_reqs),
+                    page_size=resident.view.block_size,
+                    seq_lens=metadata.seq_lens,
+                    num_decodes=metadata.num_decodes,
+                    num_decode_tokens=metadata.num_decode_tokens,
+                    nvfp4_primts=metadata.nvfp4_primts,
+                    flashinfer_prefill=metadata.flashinfer_prefill,
+                ),
+            )
         else:
             pages = cache.hot_unit_pages()
             decode = rows[span]

@@ -855,6 +855,9 @@ def test_qsa_hisparse_primts_plans_follow_query_layout(nvfp4_owner, workspace_in
     )
     assert mixed.staged_input.nvfp4_primts is not mixed.nvfp4_primts
     torch.testing.assert_close(mixed.staged_input.seq_lens, mixed.seq_lens[1:])
+    torch.testing.assert_close(
+        mixed.staged_input.prefill.req_ids, torch.zeros_like(mixed.req_id_per_token[1:])
+    )
 
 
 def _nvfp4_owner_runner(data, primts_metadata, seq_lens, is_prefill, out, nvfp4_owner):

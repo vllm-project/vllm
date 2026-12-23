@@ -297,6 +297,7 @@ def test_hisparse_submits_layer_mirror_at_replayed_attention_boundary(
             is_group_leader=True,
             eager_host_mirror=False,
             begin_forward=MagicMock(),
+            forwards={},
             max_swap_rows=4,
         )
     )
@@ -1537,6 +1538,9 @@ def test_hisparse_cache_handles_join_index_groups_during_construction(
 
     assert first_index_group is not None
     assert second_index_group is not None
+    first_leader.prepare_group_for_batch(None)
+    assert first_follower.forward.dummy_batch
+    assert not second_follower.forward.dummy_batch
     assert first_follower.runtime.index_group is first_leader.runtime.index_group
     assert second_follower.runtime.index_group is second_leader.runtime.index_group
     assert first_leader.runtime.index_group is not second_leader.runtime.index_group
