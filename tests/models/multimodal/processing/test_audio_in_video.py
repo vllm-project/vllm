@@ -120,6 +120,35 @@ def test_audio_in_video_cache_correctness(model_id: str, num_videos: int) -> Non
 
 
 @pytest.mark.parametrize("model_id", MODELS)
+@pytest.mark.parametrize("via_config", [False, True])
+def test_load_audio_from_video_alias(model_id: str, via_config: bool) -> None:
+    """Native Omni processors accept the current Transformers kwarg name."""
+    ctx = build_model_context(
+        model_id,
+        mm_processor_kwargs=({"load_audio_from_video": True} if via_config else None),
+        limit_mm_per_prompt={"audio": 1, "image": 0, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    video_token_id = processor.info.get_hf_config().video_token_id
+    mm_data = create_mm_data(1)
+
+    def run(kwargs: dict[str, Any]) -> dict[str, Any]:
+        return processor(
+            [video_token_id],
+            mm_items=processor.info.parse_mm_data(mm_data),
+            hf_processor_mm_kwargs=kwargs,
+        )
+
+    reference = run({"use_audio_in_video": True})
+    result = run({} if via_config else {"load_audio_from_video": True})
+
+    assert result["prompt_token_ids"] == reference["prompt_token_ids"]
+    assert result["mm_placeholders"] == reference["mm_placeholders"]
+    use_audio_in_video = result["mm_kwargs"].get_data()["use_audio_in_video"]
+    assert bool(use_audio_in_video.item())
+
+
+@pytest.mark.parametrize("model_id", MODELS)
 def test_use_audio_in_video_without_audio_track(model_id: str) -> None:
     """A video with no audio track, combined with `use_audio_in_video=True`,
     must raise a clear `ValueError` naming the mismatch, rather than an

@@ -101,7 +101,10 @@ from vllm.multimodal.processing.processor import (
     PromptUpdate,
     PromptUpdateDetails,
 )
-from vllm.multimodal.utils import get_mm_embedding_modality_masks
+from vllm.multimodal.utils import (
+    get_load_audio_from_video_from_mm_kwargs,
+    get_mm_embedding_modality_masks,
+)
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
@@ -496,7 +499,7 @@ class Qwen2_5OmniThinkerProcessingInfo(
         self, modalities: Collection[str]
     ) -> Collection[str]:
         extra = super().get_extra_profiled_modalities(modalities)
-        if self._get_videos_kwargs().get("use_audio_in_video"):
+        if get_load_audio_from_video_from_mm_kwargs(self.ctx, {}):
             return [modality for modality in extra if modality != "video"]
         return extra
 
@@ -715,7 +718,10 @@ class Qwen2_5OmniThinkerMultiModalProcessor(BaseMultiModalProcessor[_I]):
         hf_inputs = super()._get_hf_mm_inputs(mm_items, hf_kwargs)
 
         mm_counts = mm_items.get_all_counts()
-        if hf_kwargs.get("use_audio_in_video"):
+        use_audio_in_video = get_load_audio_from_video_from_mm_kwargs(
+            self.info.ctx, hf_kwargs
+        )
+        if use_audio_in_video:
             num_videos = mm_counts.get("video", 0)
             if mm_counts.get("audio", 0) < num_videos:
                 raise ValueError(
@@ -740,11 +746,7 @@ class Qwen2_5OmniThinkerMultiModalProcessor(BaseMultiModalProcessor[_I]):
         # NOTE: WhisperFeatureExtractor cannot handle empty list of audios
         if audios:
             hf_data["audio"] = audios
-        elif (
-            normalized_kwargs.get("use_audio_in_video")
-            and "audio" not in hf_data
-            and hf_data.get("videos")
-        ):
+        elif use_audio_in_video and "audio" not in hf_data and hf_data.get("videos"):
             raise ValueError(
                 "Video doesn't have audio track with `audio_in_video=True`"
             )
@@ -1010,7 +1012,9 @@ class Qwen2_5OmniThinkerMultiModalProcessor(BaseMultiModalProcessor[_I]):
             token_id = image_token_id if modality == "image" else video_token_id
             return [token_id] * (int(grid_thw.prod()) // merge_length)
 
-        use_audio_in_video = hf_processor_mm_kwargs.get("use_audio_in_video", False)
+        use_audio_in_video = get_load_audio_from_video_from_mm_kwargs(
+            self.info.ctx, hf_processor_mm_kwargs
+        )
         thinker_config = self.info.get_hf_config()
 
         def get_replacement_qwen2_use_audio_in_video(item_idx: int):
@@ -1091,7 +1095,9 @@ class Qwen2_5OmniThinkerMultiModalProcessor(BaseMultiModalProcessor[_I]):
         if video_second_per_grid is not None:
             processed_data["second_per_grid_ts"] = video_second_per_grid
 
-        use_audio_in_video = hf_processor_mm_kwargs.get("use_audio_in_video", False)
+        use_audio_in_video = get_load_audio_from_video_from_mm_kwargs(
+            self.info.ctx, hf_processor_mm_kwargs
+        )
         processed_data["use_audio_in_video"] = torch.tensor(use_audio_in_video)
         processed_data.pop("input_ids", None)
 

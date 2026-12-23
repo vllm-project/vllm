@@ -89,7 +89,21 @@ def soundtrack_data(num_videos: int) -> dict[str, list]:
 
 @pytest.mark.parametrize("num_videos", [1, 2])
 @pytest.mark.parametrize("standalone_clip", [False, True])
-def test_soundtrack_without_placeholder(num_videos, standalone_clip):
+@pytest.mark.parametrize(
+    "mm_processor_kwargs,hf_processor_mm_kwargs",
+    [
+        (None, {"use_audio_in_video": True}),
+        (None, {"load_audio_from_video": True}),
+        ({"load_audio_from_video": True}, {}),
+    ],
+    ids=["legacy", "request", "config"],
+)
+def test_soundtrack_without_placeholder(
+    num_videos,
+    standalone_clip,
+    mm_processor_kwargs,
+    hf_processor_mm_kwargs,
+):
     """With `use_audio_in_video` the chat parser adds each video's soundtrack as
     the audio item right after it, and the openai content format puts no
     placeholder for it in the prompt. The processor adds one after each video;
@@ -97,6 +111,7 @@ def test_soundtrack_without_placeholder(num_videos, standalone_clip):
     num_audios = num_videos + standalone_clip
     ctx = build_model_context(
         "LiquidAI/LFM3-Omni-2B",
+        mm_processor_kwargs=mm_processor_kwargs,
         limit_mm_per_prompt={"image": 0, "video": num_videos, "audio": num_audios},
         mm_processor_cache_gb=1,
     )
@@ -112,7 +127,7 @@ def test_soundtrack_without_placeholder(num_videos, standalone_clip):
         return processor(
             prompt,
             mm_items=mm_items,
-            hf_processor_mm_kwargs={"use_audio_in_video": True},
+            hf_processor_mm_kwargs=hf_processor_mm_kwargs,
             cache=cache,
         )
 

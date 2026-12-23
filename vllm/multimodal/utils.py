@@ -34,6 +34,8 @@ from .media import (
 
 if TYPE_CHECKING:
     import torch.types
+
+    from vllm.multimodal.processing.context import InputProcessingContext
 else:
     torch = LazyLoader("torch", globals(), "torch")
 
@@ -129,10 +131,25 @@ def get_load_audio_from_video(kwargs: Mapping[str, object] | None) -> bool | Non
     """
     if not kwargs:
         return None
+    videos_kwargs = kwargs.get("videos_kwargs")
+    if (
+        isinstance(videos_kwargs, Mapping)
+        and (value := get_load_audio_from_video(videos_kwargs)) is not None
+    ):
+        return value
     for name in ("load_audio_from_video", "use_audio_in_video"):
         if (value := kwargs.get(name)) is not None:
             return bool(value)
     return None
+
+
+def get_load_audio_from_video_from_mm_kwargs(
+    ctx: "InputProcessingContext",
+    hf_processor_mm_kwargs: Mapping[str, object] | None = None,
+) -> bool:
+    """Resolve the audio-in-video setting from configured and request kwargs."""
+    merged = ctx.get_merged_mm_kwargs(hf_processor_mm_kwargs or {})
+    return bool(get_load_audio_from_video(merged))
 
 
 def get_mm_features_in_window(

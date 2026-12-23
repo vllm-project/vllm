@@ -1073,6 +1073,7 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
         max_num_tiles: int | None = None,
         video_token: str | None = None,
         video_pruning_rate: float | None = None,
+        load_audio_from_video: bool | None = None,
         use_audio_in_video: bool = False,
         do_rescale: bool = True,
         do_normalize: bool = True,
@@ -1094,7 +1095,11 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
         # add extra video token for video processing
         self.video_token = video_token
         self.video_pruning_rate = video_pruning_rate
-        self.use_audio_in_video = use_audio_in_video
+        self.use_audio_in_video = (
+            use_audio_in_video
+            if load_audio_from_video is None
+            else load_audio_from_video
+        )
 
         vision_config = getattr(config, "vision_config", config)
         self.video_temporal_patch_size: int = getattr(
