@@ -123,7 +123,6 @@ def _build_hadamard_cached(d: int, device_str: str) -> torch.Tensor:
 class TurboQuantAttentionBackend(AttentionBackend):
     """Attention backend using TurboQuant KV-cache compression."""
 
-    accept_output_buffer: bool = True
     forward_includes_kv_cache_update: bool = False
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [
