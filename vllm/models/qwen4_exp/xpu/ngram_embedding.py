@@ -13,7 +13,12 @@ from transformers import Qwen4ExpTextConfig
 
 from vllm.config import get_current_vllm_config
 from vllm.device_allocator.alloc_conf import set_alloc_conf
-from vllm.distributed import get_engram_dp_group, get_etp_group, get_tp_group
+from vllm.distributed import (
+    get_engram_dp_group,
+    get_etp_group,
+    get_tp_group,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.distributed.engram_pool import EngramTable, get_engram_pool
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
@@ -641,15 +646,20 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             id_blocks.append(ids[request_indices, adjusted_columns])
         return torch.cat(id_blocks, dim=-1)
 
-    def _sp_shard_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
+    def _sp_shard_embeddings(
+        self, embeddings: torch.Tensor, sp_active: bool
+    ) -> torch.Tensor:
         """Shard embedding token rows, optionally reducing vocabulary contributions."""
         # Each embedding element has one vocabulary owner, including FP8 bytes.
         output_dtype = embeddings.dtype
         if is_fp8(embeddings):
             embeddings = embeddings.view(torch.int8)
         if self.use_reduce_scatter:
-            embeddings = sp_reduce_scatter(embeddings)
-        else:
+            if sp_active:
+                embeddings = sp_reduce_scatter(embeddings)
+            else:
+                embeddings = tensor_model_parallel_all_reduce(embeddings)
+        elif sp_active:
             embeddings = sp_shard(embeddings)
         return embeddings.view(output_dtype)
 
@@ -659,6 +669,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         input_ids: torch.Tensor,
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
+        sp_active: bool,
     ) -> torch.Tensor:
         """Return full embeddings or a token shard after combining vocabulary owners."""
         embedding = self.ngram_embedding
@@ -674,7 +685,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             embeddings = embedding(ngram_ids).flatten(-2)
         if not self.use_sequence_parallel:
             return embeddings
-        return self._sp_shard_embeddings(embeddings)
+        return self._sp_shard_embeddings(embeddings, sp_active)
 
     def start_prefetch(
         self,

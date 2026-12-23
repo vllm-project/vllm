@@ -44,13 +44,13 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
     sp_all_gather,
     sp_padding_mask,
     sp_shard,
 )
 from vllm.sequence import IntermediateTensors
 
-from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .model import (
     _EXTRA_WEIGHTS_MAPPER,
@@ -58,7 +58,10 @@ from .model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
+    get_hc_sp_min_tokens,
     get_qsa_topk_buffer_width,
+    is_hc_sequence_parallel_enabled,
+    update_hc_sp_state,
 )
 
 
@@ -189,8 +192,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
         self.use_sequence_parallel = (
-            vllm_config.parallel_config.use_sequence_parallel_moe
+            self.use_hc_sequence_parallel
+            and vllm_config.parallel_config.use_sequence_parallel_moe
         )
+        self.hc_sp_min_tokens = get_hc_sp_min_tokens(vllm_config)
         self.vocab_size = config.vocab_size
 
         self.mtp_start_layer_idx = config.num_hidden_layers
@@ -372,7 +377,11 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         full_num_tokens = positions.shape[-1]
-        if self.use_hc_sequence_parallel:
+        hc_sp_active = self.use_sequence_parallel or is_sequence_parallel_active(
+            self.use_hc_sequence_parallel, full_num_tokens, self.hc_sp_min_tokens
+        )
+        update_hc_sp_state(hc_sp_active, full_num_tokens)
+        if hc_sp_active:
             if (
                 self.use_sequence_parallel
                 and envs.VLLM_MOE_SKIP_PADDING
@@ -405,7 +414,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 hidden_states, block_output, injection
             )
         )
-        if self.use_hc_sequence_parallel:
+        if hc_sp_active:
             # Gather both outputs together, then restore their contiguous layouts.
             packed_hidden_states = torch.cat(
                 [sample_hidden_states, multi_hidden], dim=-1

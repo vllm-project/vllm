@@ -388,10 +388,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         ngram_context: torch.Tensor,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
-        if (
-            not self.use_sequence_parallel
-            and input_ids.shape[0] != hidden_states.shape[0]
-        ):
+        sp_active = self.use_sequence_parallel and (
+            get_forward_context().additional_kwargs.get("hc_sp_active", False)
+        )
+        if not sp_active and input_ids.shape[0] != hidden_states.shape[0]:
             raise ValueError(
                 "PLE expects input_ids and hidden_states to have the same "
                 f"token length, got {input_ids.shape[0]} and "
@@ -402,6 +402,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             input_ids,
             query_start_loc,
             ngram_context,
+            sp_active=sp_active,
         )
         assert embeddings.shape[0] == hidden_states.shape[0]
         embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
@@ -416,7 +417,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             self.norm_conv.weight,
             self.norm_key.variance_epsilon,
         )
-        if self.use_sequence_parallel:
+        if sp_active:
             # Only convolution needs full tokens. Add residuals on local shards.
             conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]
             # Metadata may omit padding tokens or all tokens during profiling.
