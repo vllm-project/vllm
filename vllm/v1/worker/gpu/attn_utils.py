@@ -144,6 +144,10 @@ def get_kv_cache_layer_configs(
     layer_configs: dict[str, KVCacheLayerConfig] = {}
     layer_type = cast(type[Any], AttentionLayerBase)
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
+    shared_by_target: dict[str, list[str]] = {}
+    for layer_name, attn_module in attn_layers.items():
+        if tgt := getattr(attn_module, "kv_sharing_target_layer_name", None):
+            shared_by_target.setdefault(tgt, []).append(layer_name)
     for layer_name, attn_module in attn_layers.items():
         if attn_module.kv_sharing_target_layer_name:
             # This layer will use KV cache of the sharing target layer.
@@ -153,8 +157,13 @@ def get_kv_cache_layer_configs(
             layer_config = customize_layer_config(
                 attn_module.get_attn_backend(), layer_config, layer_name
             )
-            if attn_module.is_draft_layer:
-                layer_config = replace(layer_config, is_draft=True)
+            shared_consumers = tuple(shared_by_target.get(layer_name, ()))
+            if attn_module.is_draft_layer or shared_consumers:
+                layer_config = replace(
+                    layer_config,
+                    is_draft=bool(attn_module.is_draft_layer),
+                    shared_by_layers=shared_consumers,
+                )
             layer_configs[layer_name] = layer_config
     if vllm_config.attention_config.hisparse_config is not None:
         layer_configs = resolve_hisparse_specs(vllm_config, layer_configs, attn_layers)

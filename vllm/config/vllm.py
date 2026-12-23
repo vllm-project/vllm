@@ -988,8 +988,42 @@ class VllmConfig:
             shapes += [(2 * intermediate // tp, hidden), (hidden, intermediate // tp)]
         return any(shape in table for shape in shapes)
 
+    def _connector_requires_split_kv_write_ops(self) -> bool:
+        if (
+            self.kv_transfer_config is None
+            or not self.kv_transfer_config.is_kv_transfer_instance
+        ):
+            return False
+        from vllm.distributed.kv_transfer.kv_connector.factory import (
+            KVConnectorFactory,
+        )
+
+        connector_cls = KVConnectorFactory.get_connector_class(self.kv_transfer_config)
+        extra_cfg = self.kv_transfer_config.kv_connector_extra_config or {}
+        return bool(
+            getattr(connector_cls, "requires_split_kv_write_ops", lambda _e: False)(
+                extra_cfg
+            )
+        )
+
+    def _supports_split_kv_breakable_cudagraph(self) -> bool:
+        if not current_platform.is_cuda() or self.model_config is None:
+            return False
+        archs = set(self.model_config.architectures)
+        text_cfg = getattr(self.model_config, "hf_text_config", None)
+        archs.update(getattr(text_cfg, "architectures", None) or ())
+        return bool(archs) and archs <= {
+            "GlmMoeDsaForCausalLM",
+            "DeepseekV32ForCausalLM",
+        }
+
     def _maybe_enable_breakable_cudagraph(self) -> bool:
-        if "VLLM_USE_BREAKABLE_CUDAGRAPH" in os.environ:
+        if (
+            self._connector_requires_split_kv_write_ops()
+            and not self._supports_split_kv_breakable_cudagraph()
+        ):
+            enabled = False
+        elif "VLLM_USE_BREAKABLE_CUDAGRAPH" in os.environ:
             enabled = envs.VLLM_USE_BREAKABLE_CUDAGRAPH
         elif self._uses_breakable_cudagraph_by_default():
             enabled = True
@@ -2302,11 +2336,10 @@ class VllmConfig:
                         CUDAGraphMode.FULL_DECODE_ONLY
                     )
 
-            # Check if KV connector requires PIECEWISE mode for CUDA graphs
+            # Check if KV connector requires PIECEWISE mode or split KV write ops
             if (
                 self.kv_transfer_config is not None
                 and self.kv_transfer_config.is_kv_transfer_instance
-                and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
             ):
                 # Lazy import to avoid circular dependencies
                 from vllm.distributed.kv_transfer.kv_connector.factory import (
@@ -2316,8 +2349,10 @@ class VllmConfig:
                 connector_cls = KVConnectorFactory.get_connector_class(
                     self.kv_transfer_config
                 )
-                if connector_cls.requires_piecewise_for_cudagraph(
-                    self.kv_transfer_config.kv_connector_extra_config
+                extra_cfg = self.kv_transfer_config.kv_connector_extra_config or {}
+                if (
+                    self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+                    and connector_cls.requires_piecewise_for_cudagraph(extra_cfg)
                 ):
                     logger.warning_once(
                         "KV connector %s requires PIECEWISE CUDA graph mode "
@@ -2328,6 +2363,21 @@ class VllmConfig:
                         self.compilation_config.cudagraph_mode.name,
                     )
                     self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+                if getattr(
+                    connector_cls, "requires_split_kv_write_ops", lambda _e: False
+                )(extra_cfg):
+                    # Preserve `unified_*_kv_cache_update` custom-op split points
+                    # and prevent `-O2` `fuse_attn_quant` from resetting PIECEWISE
+                    # back to `CUDAGraphMode.FULL`.
+                    pc = self.compilation_config.pass_config
+                    pc.fuse_attn_quant = False
+                    pc.fuse_rope_kvcache_cat_mla = False
+                    pc.fuse_rope_kvcache = False
+                    pc.fuse_qk_norm_rope_kvcache = False
+                    self.compilation_config.use_inductor_graph_partition = False
+                    if not self._supports_split_kv_breakable_cudagraph():
+                        self.compilation_config.use_breakable_cudagraph = False
+                        breakable_cudagraph_enabled = False
 
             # disable cudagraph when enforce eager execution
             if self.model_config is not None and self.model_config.enforce_eager:
