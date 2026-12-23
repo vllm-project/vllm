@@ -181,25 +181,22 @@ pub(super) fn render_request_with_media_order(
 
         match message {
             // Python: role=system with a `tools` field renders a dynamic
-            // tool-declare (`## New Tools Available`). Map that to Developer
-            // messages that carry tools (OpenAI "developer" / system-tools).
-            ChatMessage::Developer {
-                content,
-                tools: Some(local_tools),
-            } if !local_tools.is_empty() => {
-                write_tool_declare(&mut out, local_tools, true)?;
-                if !content_is_empty(content) {
+            // tool-declare (`## New Tools Available`). Map that to tool
+            // declarations.
+            ChatMessage::ToolDeclaration { tools, text } => {
+                write_tool_declare(&mut out, tools, true)?;
+                if let Some(text) = text {
                     write_role_message(
                         &mut out,
                         tool_context,
                         "system",
                         None,
                         message_index,
-                        content,
+                        &text.content,
                     )?;
                 }
             }
-            ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+            ChatMessage::System { content } | ChatMessage::Developer { content } => {
                 write_role_message(
                     &mut out,
                     tool_context,
@@ -302,20 +299,6 @@ pub(super) fn resolve_reasoning(
         }
     }
     Ok(reasoning)
-}
-
-fn content_is_empty(content: &ChatContent) -> bool {
-    match content {
-        ChatContent::Text(text) => text.is_empty(),
-        ChatContent::Parts(parts) => parts.iter().all(|part| match part {
-            ChatContentPart::Text { text } => text.is_empty(),
-            ChatContentPart::ImageUrl { .. }
-            | ChatContentPart::VideoUrl { .. }
-            | ChatContentPart::InputAudio { .. }
-            | ChatContentPart::AudioUrl { .. }
-            | ChatContentPart::ToolReference { .. } => false,
-        }),
-    }
 }
 
 fn write_tool_declare(
