@@ -310,6 +310,13 @@ class ParserEngine(Parser):
             return self._events_to_delta(events, finished=True)
         return None
 
+    def finish_reasoning_pass(self) -> DeltaMessage | None:
+        """Flush the reasoning pass where it hands off to the tool pass.
+
+        The returned content is fed to the tool pass, not to the client.
+        """
+        return self.finish_streaming()
+
     def _reset(self, initial_state: ParserState | None = None) -> None:
         prompt_closed = initial_state is None and self._prompt_closes_reasoning
         self._engine.reset(
