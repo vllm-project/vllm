@@ -150,6 +150,15 @@ class StoreTriggerHandler(ABC):
         """
         return
 
+    def on_load_failed(self, req_status: RequestOffloadState) -> None:
+        """Called when a load fails after Core has updated computed tokens.
+
+        Args:
+            req_status: the request whose load failed.
+
+        """
+        return
+
     def reset(self) -> None:
         """Called when the scheduler resets the cache, after it clears the jobs."""
         return

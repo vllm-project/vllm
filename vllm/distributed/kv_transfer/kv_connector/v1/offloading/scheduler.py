@@ -2306,6 +2306,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         job_status.req_id,
                     )
                     req_status.load_failed = True
+                    valid_tokens = req_status.req.num_computed_tokens
+                    if valid_tokens > 0:
+                        req_status.num_offload_hit_tokens = 0
+                        req_status.update_num_hit_chunks(valid_tokens)
+                        for handler in self._store_handlers.values():
+                            handler.on_load_failed(req_status)
                 transfers.append(
                     CompletedTransfer(
                         keys=job_status.keys,
