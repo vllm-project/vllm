@@ -344,7 +344,6 @@ void fused_add_rms_norm(torch::stable::Tensor& input,     // [..., hidden_size]
   const bool batch_invariant_launch = vllm::vllm_is_batch_invariant();
   const int max_block_size =
       batch_invariant_launch ? 1024 : ((num_tokens < 256) ? 1024 : 256);
-  dim3 block(std::min(hidden_size, max_block_size));
   const torch::stable::accelerator::DeviceGuard device_guard(
       input.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
@@ -356,25 +355,21 @@ void fused_add_rms_norm(torch::stable::Tensor& input,     // [..., hidden_size]
       hidden_size % vector_width == 0 && input_stride % vector_width == 0 &&
       residual_stride % vector_width == 0;
   const bool has_weight = weight.has_value();
-  if (has_weight) {
-    auto wt_ptr = reinterpret_cast<std::uintptr_t>(weight->data_ptr());
-    bool ptrs_are_aligned = inp_ptr % req_alignment_bytes == 0 &&
-                            res_ptr % req_alignment_bytes == 0 &&
-                            wt_ptr % req_alignment_bytes == 0;
-    if (ptrs_are_aligned && offsets_are_multiple_of_vector_width &&
-        !batch_invariant_launch) {
-      LAUNCH_FUSED_ADD_RMS_NORM(8, true);
-    } else {
-      LAUNCH_FUSED_ADD_RMS_NORM(0, true);
-    }
+  auto wt_ptr =
+      has_weight ? reinterpret_cast<std::uintptr_t>(weight->data_ptr()) : 0;
+  bool ptrs_are_aligned = inp_ptr % req_alignment_bytes == 0 &&
+                          res_ptr % req_alignment_bytes == 0 &&
+                          wt_ptr % req_alignment_bytes == 0;
+  const bool vectorize = ptrs_are_aligned &&
+                         offsets_are_multiple_of_vector_width &&
+                         !batch_invariant_launch;
+  dim3 block(std::min(vectorize && input.element_size() == 2
+                          ? hidden_size / vector_width
+                          : hidden_size,
+                      max_block_size));
+  if (vectorize) {
+    LAUNCH_FUSED_ADD_RMS_NORM(8, has_weight);
   } else {
-    bool ptrs_are_aligned = inp_ptr % req_alignment_bytes == 0 &&
-                            res_ptr % req_alignment_bytes == 0;
-    if (ptrs_are_aligned && offsets_are_multiple_of_vector_width &&
-        !batch_invariant_launch) {
-      LAUNCH_FUSED_ADD_RMS_NORM(8, false);
-    } else {
-      LAUNCH_FUSED_ADD_RMS_NORM(0, false);
-    }
+    LAUNCH_FUSED_ADD_RMS_NORM(0, has_weight);
   }
 }

@@ -287,7 +287,6 @@ void fused_add_rms_norm_static_fp8_quant(
   const bool batch_invariant_launch = vllm::vllm_is_batch_invariant();
   const int max_block_size =
       batch_invariant_launch ? 1024 : ((num_tokens < 256) ? 1024 : 256);
-  dim3 block(std::min(hidden_size, max_block_size));
   const torch::stable::accelerator::DeviceGuard device_guard(
       input.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
@@ -303,8 +302,12 @@ void fused_add_rms_norm_static_fp8_quant(
   auto wt_ptr = reinterpret_cast<std::uintptr_t>(weight.data_ptr());
   bool ptrs_are_aligned =
       inp_ptr % 16 == 0 && res_ptr % 16 == 0 && wt_ptr % 16 == 0;
-  if (ptrs_are_aligned && hidden_size % 8 == 0 && input_stride % 8 == 0 &&
-      !batch_invariant_launch) {
+  const bool vectorize = ptrs_are_aligned && hidden_size % 8 == 0 &&
+                         input_stride % 8 == 0 && !batch_invariant_launch;
+  dim3 block(std::min(
+      vectorize && input.element_size() == 2 ? hidden_size / 8 : hidden_size,
+      max_block_size));
+  if (vectorize) {
     LAUNCH_FUSED_ADD_RMS_NORM(8);
   } else {
     LAUNCH_FUSED_ADD_RMS_NORM(0);
