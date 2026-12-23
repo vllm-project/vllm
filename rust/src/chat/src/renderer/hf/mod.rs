@@ -1057,7 +1057,8 @@ mod tests {
         ]);
     }
 
-    /// Its tools are listed up front, so the message itself writes no turn.
+    /// Its tools are listed up front, so the message itself writes no turn,
+    /// also when it opens the conversation.
     #[test]
     fn developer_messages_with_only_tools_render_no_turn() {
         let tool = ChatTool {
@@ -1075,15 +1076,21 @@ mod tests {
         let mut up_front = sample_request(history.to_vec());
         up_front.tool_context =
             ResolvedToolContext::new(&up_front.messages, vec![tool.clone()], None, true).unwrap();
-        let mut messages = history.to_vec();
-        messages.push(ChatMessage::developer("", Some(vec![tool])));
-        let added = sample_request(messages);
-
-        for template in [QWEN3_0_6B_TEMPLATE, QWEN3_5_0_8B_TEMPLATE] {
-            assert_eq!(
-                render(Some(template), &added).unwrap(),
-                render(Some(template), &up_front).unwrap()
+        for position in [0, history.len()] {
+            let mut messages = history.to_vec();
+            messages.insert(
+                position,
+                ChatMessage::developer("", Some(vec![tool.clone()])),
             );
+            let added = sample_request(messages);
+
+            for template in [QWEN3_0_6B_TEMPLATE, QWEN3_5_0_8B_TEMPLATE] {
+                assert_eq!(
+                    render(Some(template), &added).unwrap(),
+                    render(Some(template), &up_front).unwrap(),
+                    "position {position}"
+                );
+            }
         }
     }
 
@@ -1112,6 +1119,31 @@ mod tests {
         let with_system = render(ChatMessage::system("base"));
         assert_eq!(render(ChatMessage::developer("base", None)), with_system);
         assert!(with_system.contains("<|vision_start|><|image_pad|><|vision_end|>"));
+    }
+
+    #[test]
+    fn native_developer_messages_keep_media_parts() {
+        // Muse Spark: the template names `developer` and escapes placeholder
+        // spellings in string content, so an image renders only as a part.
+        let template = "{%- macro render_content(content) %}{%- if content is string %}{{ content | replace('<image>', '< image>') }}{%- else %}{%- for part in content %}{%- if part.type == 'image' %}<image>{%- else %}{{ part.text | replace('<image>', '< image>') }}{%- endif %}{%- endfor %}{%- endif %}{%- endmacro %}{%- for m in messages %}{%- if m.role in ['system', 'developer', 'user'] %}<{{ m.role }}>{{ render_content(m.content) }}{%- endif %}{%- endfor %}";
+        let render = |first| {
+            let request = sample_request(vec![
+                first,
+                ChatMessage::user(vec![
+                    ChatContentPart::text("question"),
+                    ChatContentPart::image_url("data:image/png;base64,a"),
+                ]),
+            ]);
+            render_mm(template, &request, ChatTemplateContentFormatOption::Auto)
+                .unwrap()
+                .prompt
+                .into_text()
+                .unwrap()
+        };
+        expect!["<developer>base<user>question<image>"]
+            .assert_eq(&render(ChatMessage::developer("base", None)));
+        expect!["<system>base<user>question<image>"]
+            .assert_eq(&render(ChatMessage::system("base")));
     }
 
     #[test]
