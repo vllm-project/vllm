@@ -14,12 +14,46 @@ from vllm.logger import init_logger
 from .eplb_utils import CpuGpuEvent, device_stream
 from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
-from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from .rebalance_execute import AsyncEplbLayerResult, RowIndexRing, transfer_layer
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState, EplbState
 
 logger = init_logger(__name__)
+
+
+class AsyncEplbStaging:
+    """Per-model scratch shared across the worker and the layer commit thread."""
+
+    @torch.inference_mode(False)
+    def __init__(self, model_state: "EplbModelState"):
+        # The worker writes these tensors outside the model's inference context.
+        def pinned_like(tensor: torch.Tensor) -> torch.Tensor:
+            return torch.empty_like(tensor, device="cpu", pin_memory=True)
+
+        self.physical_to_logical = pinned_like(
+            model_state.physical_to_logical_map_buffer
+        )
+        self.logical_to_physical = pinned_like(model_state.logical_to_physical_map)
+        self.replica_count = pinned_like(model_state.logical_replica_count)
+        self.load_window = pinned_like(model_state.last_expert_load)
+        device = model_state.physical_to_logical_map.device
+        self.row_indices = (
+            RowIndexRing(device, model_state.model.num_local_physical_experts)
+            if device.type == "cuda"
+            else None
+        )
+
+    def snapshot(
+        self, placement: torch.Tensor, loads: torch.Tensor, stream: torch.Stream
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Copy both inputs on the worker stream before the CPU policy reads them.
+        active = self.physical_to_logical[:, : placement.shape[1]]
+        active.copy_(placement, non_blocking=True)
+        self.load_window.copy_(loads, non_blocking=True)
+        stream.synchronize()
+        # Layer commits reuse the placement rows during this cycle.
+        return active.clone(), self.load_window.clone()
 
 
 def start_async_worker(
@@ -70,23 +104,11 @@ def run_rebalance_experts(
     assert model_state.eplb_stats is not None
     eplb_stats = model_state.eplb_stats
 
-    # Stage D2H via pre-allocated pinned memory so transfers do not stall the
-    # main CUDA stream.
-    with device_stream(stream):
-        load_win = eplb_stats.global_expert_load_window
-        pin_load = getattr(model_state, "_pin_load_window", None)
-        if (
-            pin_load is not None
-            and load_win.is_cuda
-            and pin_load.shape == load_win.shape
-            and pin_load.dtype == load_win.dtype
-        ):
-            pin_load.copy_(load_win, non_blocking=True)
-            if stream is not None:
-                stream.synchronize()
-            eplb_stats.global_expert_load_window = pin_load.clone()
-        else:
-            eplb_stats.global_expert_load_window = load_win.cpu()
+    if not eplb_stats.global_expert_load_window.is_cpu:
+        with device_stream(stream):
+            eplb_stats.global_expert_load_window = (
+                eplb_stats.global_expert_load_window.cpu()
+            )
     # Compute new expert mappings for the model
     policy = eplb_state.policy_process or eplb_state.policy
     new_physical_to_logical_map = policy.rebalance_experts(
@@ -156,20 +178,18 @@ def _transfer_cycle(
             # Snapshot the physical_to_logical_map (synchronized with
             # rearrange_event) and copy it to CPU
             with device_stream(stream):
-                p2l = model_state.physical_to_logical_map
-                pin_p2l = getattr(model_state, "_pin_p2l_layers", None)
-                if (
-                    pin_p2l is not None
-                    and p2l.is_cuda
-                    and pin_p2l.shape == p2l.shape
-                    and pin_p2l.dtype == p2l.dtype
-                ):
-                    pin_p2l.copy_(p2l, non_blocking=True)
-                    if stream is not None:
-                        stream.synchronize()
-                    physical_to_logical_map_cpu = pin_p2l.clone()
+                staging = model_state.async_staging
+                placement = model_state.physical_to_logical_map
+                if staging is not None and stream is not None:
+                    stats = model_state.eplb_stats
+                    assert stats is not None
+                    physical_to_logical_map_cpu, stats.global_expert_load_window = (
+                        staging.snapshot(
+                            placement, stats.global_expert_load_window, stream
+                        )
+                    )
                 else:
-                    physical_to_logical_map_cpu = p2l.cpu()
+                    physical_to_logical_map_cpu = placement.cpu()
             try:
                 new_physical_to_logical_map = run_rebalance_experts(
                     model_state, state, physical_to_logical_map_cpu, stream

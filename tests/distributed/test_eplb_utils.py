@@ -730,6 +730,8 @@ def _add_planned_model(
     initial: torch.Tensor | None,
     rebalance: bool = True,
     initial_placement: str | None = None,
+    use_async: bool = False,
+    pin_memory: bool = False,
 ) -> tuple[EplbState, EplbModelState]:
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
@@ -742,7 +744,7 @@ def _add_planned_model(
         eplb_config=EPLBConfig(
             window_size=4,
             step_interval=8,
-            use_async=False,
+            use_async=use_async,
             communicator="torch_gloo",
             rebalance=rebalance,
             initial_placement=initial_placement,
@@ -759,7 +761,7 @@ def _add_planned_model(
         return SimpleNamespace(owned_expert_buffer=None)
 
     monkeypatch.setattr(eplb_state_module, "create_eplb_communicator", create)
-    monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
+    monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", pin_memory)
     state = EplbState(parallel_config, torch.device("cpu"))
     model_config = _EplbTestModelConfig("planned")
     state.add_model(_PlannedEplbTestModel(initial), model_config)
@@ -870,47 +872,55 @@ def test_initial_placement_prefers_the_given_file(tmp_path, monkeypatch):
     assert initial_placement.resolve("plan.npz", (str(shipped),)) == "plan.npz"
 
 
-def test_prepare_forward_skips_idle_and_updates_on_change(monkeypatch):
-    monkeypatch.setattr(
-        parallel_config_module.current_platform, "supports_eplb", lambda: True
-    )
-    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
-    monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
-    group = _EplbTestGroup()
-    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
-    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
-    monkeypatch.setattr(
-        eplb_state_module,
-        "create_eplb_communicator",
-        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
-    )
+@pytest.fixture
+def pinned_allocations(monkeypatch):
+    """Track pinned allocation requests using ordinary CPU storage."""
+    allocations = []
 
-    parallel_config = ParallelConfig(
-        tensor_parallel_size=2,
-        distributed_executor_backend="mp",
-        enable_expert_parallel=True,
-        enable_eplb=True,
-        eplb_config=EPLBConfig(
-            window_size=4, step_interval=8, use_async=False, communicator="torch_gloo"
-        ),
+    def track(factory):
+        def allocate(*args, pin_memory=False, **kwargs):
+            buf = factory(*args, **kwargs)
+            if pin_memory:
+                allocations.append(buf)
+            return buf
+
+        return allocate
+
+    monkeypatch.setattr(torch, "empty", track(torch.empty))
+    monkeypatch.setattr(torch, "empty_like", track(torch.empty_like))
+    monkeypatch.setattr(torch, "tensor", track(torch.tensor))
+    return allocations
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_pinned_staging_is_async_only(monkeypatch, pinned_allocations, use_async):
+    with torch.inference_mode():
+        _, model = _add_planned_model(
+            monkeypatch, None, use_async=use_async, pin_memory=True
+        )
+    staging = model.async_staging
+    if not use_async:
+        assert staging is None and not pinned_allocations
+        return
+
+    assert staging is not None
+    assert len(pinned_allocations) == 4
+    original = model.physical_to_logical_map.clone()
+    loads = torch.arange(8).view(2, 4)
+    placement, load_window = staging.snapshot(
+        original, loads, torch.Stream(device="cpu")
     )
-    state = EplbState(parallel_config, torch.device("cpu"))
-    model = _EplbTestModel(num_experts=4, num_redundant=0)
-    model_config = _EplbTestModelConfig("target")
-    state.add_model(model, model_config)
-    t0 = state.model_states[
-        hash_config_cached(model_config)
-    ].num_unpadded_tokens_tensors[0]
+    # Reusing a row with fewer replicas must clear the stale padding.
+    with torch.inference_mode():
+        model._commit_eplb_maps_for_layer(torch.tensor([0, 0, 0, 1, 2, 3]), layer=0)
+        model._commit_eplb_maps_for_layer(torch.tensor([3, 0, 1, 2, 3, 1]), layer=0)
 
-    state._should_record_value = False
-    state.prepare_forward(model_config, num_unpadded_tokens=16)
-    assert t0.item() == 0
-
-    state._should_record_value = True
-    state.prepare_forward(model_config, num_unpadded_tokens=16)
-    assert t0.item() == 16
-    state.prepare_forward(model_config, num_unpadded_tokens=24)
-    assert t0.item() == 24
+    assert len(pinned_allocations) == 4
+    assert torch.equal(placement, original)
+    assert torch.equal(load_window, loads)
+    assert model.physical_to_logical_map[0].tolist() == [3, 0, 1, 2, 3, 1]
+    assert model.logical_replica_count[0].tolist() == [1, 2, 1, 2]
+    assert model.logical_to_physical_map[0, 0].tolist() == [1, -1, -1]
 
 
 def test_copy_rows_updates_selected_rows():
@@ -922,3 +932,61 @@ def test_copy_rows_updates_selected_rows():
     assert torch.equal(dst[0][1], src[0][3])
     assert torch.equal(dst[0][4], src[0][0])
     assert (dst[0][0] == 0).all() and (dst[0][2] == 0).all()
+
+
+def test_copy_rows_preserves_pending_indices(monkeypatch, pinned_allocations):
+    from vllm.distributed.eplb import rebalance_execute
+    from vllm.utils import torch_utils
+
+    class Weights(torch.Tensor):
+        is_cuda = True
+
+    class Event:
+        complete = True
+
+        def record(self, stream):
+            assert stream is owner
+            self.complete = False
+            recorded.append(self)
+
+        def query(self):
+            return self.complete
+
+    # Keep views alive to simulate a delayed DMA and kernel on CPU.
+    rows = []
+    recorded = []
+    owner = current = object()
+    monkeypatch.setattr(torch_utils, "PIN_MEMORY", True)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: current)
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(
+        rebalance_execute,
+        "_copy_rows_kernel",
+        {(1, 1): lambda dst, src, indices, *args, **kwargs: rows.append(indices)},
+    )
+    weights = [torch.zeros(16, 1).as_subclass(Weights)]
+    ring = rebalance_execute.RowIndexRing(weights[0].device, num_local_experts=16)
+
+    def submit(i):
+        rebalance_execute.copy_rows(weights, [i], weights, [15 - i], row_indices=ring)
+
+    for i in range(16):
+        submit(i)
+    assert [r.tolist() for r in rows] == [[i, 15 - i] for i in range(16)]
+    assert len({r.data_ptr() for r in rows}) == 16
+    assert len(recorded) == 8
+    host_ring, *fallbacks = pinned_allocations
+    assert host_ring[:, :2].tolist() == [[i, 15 - i] for i in range(8)]
+    assert [buf.tolist() for buf in fallbacks] == [[i, 15 - i] for i in range(8, 16)]
+
+    recorded[0].complete = True
+    current = object()
+    submit(12)
+    assert rows[-1].data_ptr() != rows[0].data_ptr()
+    assert host_ring[0, :2].tolist() == [0, 15]
+
+    current = owner
+    submit(13)
+    assert rows[-1].data_ptr() == rows[0].data_ptr()
+    assert host_ring[0, :2].tolist() == [13, 2]
+    assert not recorded[0].complete
