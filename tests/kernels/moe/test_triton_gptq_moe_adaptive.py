@@ -182,7 +182,42 @@ def test_invoke_wna16_dispatches_adaptive_on_gfx12x(
     )
     sids, eids, ntpp = moe_align_block_size(topk_ids, 32, num_experts)
 
-    # 1. Default config (no BLOCK_SIZE_N) dispatches to the adaptive kernel.
+    # 1a. Decode-sized batch (rows_per_expert = 4*2/8 = 1.0 < 4) exercises
+    # the narrow ad_bn=64 and deep ad_bk=256 decode branch.
+    m_dec = 4
+    a_dec = torch.randn((m_dec, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    topk_ids_dec = torch.randint(
+        0, num_experts, (m_dec, topk), device="cuda", dtype=torch.int32
+    )
+    topk_weights_dec = torch.softmax(
+        torch.randn((m_dec, topk), device="cuda", dtype=torch.float32), dim=-1
+    )
+    sids_dec, eids_dec, ntpp_dec = moe_align_block_size(topk_ids_dec, 16, num_experts)
+    c_dec = torch.empty((m_dec, topk, n), device="cuda", dtype=torch.bfloat16)
+    invoke_fused_moe_wna16_triton_kernel(
+        a_dec,
+        b_u8,
+        c_dec,
+        scales,
+        None,
+        topk_weights_dec,
+        sids_dec,
+        eids_dec,
+        ntpp_dec,
+        mul_routed_weight=True,
+        top_k=topk,
+        config={"BLOCK_SIZE_M": 16},
+        compute_type=tl.bfloat16,
+        use_int8_w8a16=False,
+        use_int4_w4a16=True,
+        block_shape=[0, gs],
+    )
+    ref_dec = _ref_sym_gptq_moe(
+        a_dec, b_u8, scales, topk_ids_dec, topk_weights_dec, gs, True
+    )
+    torch.testing.assert_close(c_dec, ref_dec, atol=5e-2, rtol=5e-2)
+
+    # 1b. Default config (no BLOCK_SIZE_N) dispatches to the adaptive kernel.
     c_out = torch.empty((m, topk, n), device="cuda", dtype=torch.bfloat16)
     invoke_fused_moe_wna16_triton_kernel(
         a,
