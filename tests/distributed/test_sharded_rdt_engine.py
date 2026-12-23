@@ -172,7 +172,7 @@ class _Fleet:
             world_size_across_dp=num_consumers,
         )
         self.engine = ShardedRDTWeightTransferEngine(
-            SimpleNamespace(backend="sharded_rdt"),
+            SimpleNamespace(backend="sharded_rdt", allow_partial_updates=False),
             SimpleNamespace(parallel_config=parallel, model_config=_MODEL_CONFIG),
             torch.device("cpu"),
             model,

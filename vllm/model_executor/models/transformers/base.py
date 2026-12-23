@@ -150,6 +150,12 @@ NESTED_ATTN_SCALE_MAPPER = WeightsMapper(
 checkpoint KV-cache scales belong to the nested vLLM `Attention`, but the cache scale
 mapper skips them because they already end in `.attn.k_scale`."""
 
+FULL_ATTENTION_UP_TO = {
+    "chunked_attention": "attention_chunk_size",
+    "indexed_attention": "index_topk",
+}
+"""Layer type -> config field with the length up to which it equals full attention."""
+
 
 class PPMissingScalar(PPMissingLayer):
     """A `PPMissingLayer` that returns a scalar zero instead of its input.
@@ -241,7 +247,8 @@ class Base(
         if self.model_config.uses_mrope:
             # CUDA graphs replay their capture-time input addresses, see `forward`
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            mrope_positions = torch.zeros(3 * max_tokens, dtype=torch.long)
+            num_dims = self.model_config.mrope_num_dims
+            mrope_positions = torch.zeros(num_dims * max_tokens, dtype=torch.long)
             self.register_buffer("mrope_positions", mrope_positions, persistent=False)
 
         self._patch_config()
@@ -295,7 +302,7 @@ class Base(
                     self.model,
                     layers[self.start_layer],
                     hidden_size,
-                    self.model_config.uses_mrope,
+                    self.model_config.mrope_num_dims,
                 )
             if mutates:
                 max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -322,13 +329,15 @@ class Base(
         `_create_attention_instances` are used
         - Sets the dtype to the default torch dtype set by vLLM because Transformers
         uses the config dtype when creating the model
-        - Copies `tie_word_embeddings` to the text config if the top-level config has
-        it, as `VllmConfig.with_hf_config` does for native multimodal models
+        - Sets `tie_word_embeddings` on both configs, the top-level value wins
         """
         self.text_config._attn_implementation = VLLM_ATTN_IMPL
         self.config.dtype = torch.get_default_dtype()
-        if hasattr(self.config, "tie_word_embeddings"):
-            self.text_config.tie_word_embeddings = self.config.tie_word_embeddings
+        if not hasattr(self.config, "tie_word_embeddings"):
+            self.config.tie_word_embeddings = getattr(
+                self.text_config, "tie_word_embeddings", False
+            )
+        self.text_config.tie_word_embeddings = self.config.tie_word_embeddings
 
     @contextmanager
     def _mark_model_components(self, vllm_config: "VllmConfig"):
@@ -420,7 +429,7 @@ class Base(
         dynamic_arg_dims.update(
             input_ids=1,  # shape: [1, seq_len]
             inputs_embeds=1,  # shape: [1, seq_len, hidden_size]
-            position_ids=-1,  # shape: [1, seq_len] or [3, 1, seq_len] for mrope
+            position_ids=-1,  # shape: [1, seq_len] or [dims, 1, seq_len] for mrope
         )
         self._decorate_cls_for_torch_compile(
             cls=decoder_cls,
@@ -504,10 +513,6 @@ class Base(
         """The tensor parallel plan of `self.model`, relative to `self.model`."""
         return self.model.tp_plan or {}
 
-    def _get_tie_word_embeddings(self):
-        """Check if the model has tied word embeddings."""
-        return getattr(self.text_config, "tie_word_embeddings", False)
-
     def pipeline_parallel(self):
         """Apply the model's pipeline parallelization plan."""
         if self.pp_group.world_size <= 1:
@@ -537,7 +542,7 @@ class Base(
 
         # Layers before module list
         keep_input_embeddings = (
-            self._get_tie_word_embeddings() and self.pp_group.is_last_rank
+            self.config.tie_word_embeddings and self.pp_group.is_last_rank
         ) or spec_decode_needs_target_embed(self.vllm_config)
         for name in names[:module_list_idx]:
             if self.pp_group.is_first_rank:
@@ -877,24 +882,51 @@ class Base(
             # Layers which aren't MLA by config say nothing about other pipeline ranks
             if any(arch_configs[i].is_deepseek_mla for i in full_layers):
                 model_arch_config.is_deepseek_mla = False
-        layer_types = getattr(text_config, "layer_types", None)
-        if full_layers and self.model_config.use_mla:
-            if self.vllm_config.kv_transfer_config is not None:
-                raise ValueError(
-                    "KV connectors aren't supported for an MLA model whose layers "
-                    f"{full_layers} use full attention."
-                )
-            if layer_types and "indexed_attention" in layer_types:
-                raise ValueError(
-                    "Sparse attention isn't supported for an MLA model whose layers "
-                    f"{full_layers} use full attention."
-                )
 
         logits_soft_cap = getattr(text_config, "attn_logit_softcapping", None)
+        layer_types = getattr(text_config, "layer_types", None)
+        if (
+            full_layers
+            and self.model_config.use_mla
+            and self.vllm_config.kv_transfer_config is not None
+        ):
+            raise ValueError(
+                "KV connectors aren't supported for an MLA model whose layers "
+                f"{full_layers} use full attention."
+            )
 
         for i, attn_cls in attn_classes.items():
             attn_prefix, attn_fuser = self.attention_fusers[i]
             attn_module = self.get_submodule(attn_prefix)
+
+            layer_type = layer_types[i] if layer_types else None
+            # Any other type would silently run as full attention
+            if not issubclass(attn_cls, CompressedAttention) and layer_type not in (
+                None,
+                "full_attention",
+                "sliding_attention",
+            ):
+                field = FULL_ATTENTION_UP_TO.get(layer_type)
+                max_len = getattr(text_config, field, 0) if field else 0
+                if self.model_config.max_model_len > max_len:
+                    hint = (
+                        f" It is the same as full attention up to {max_len} tokens, "
+                        f"so `--max-model-len {max_len}` avoids this error."
+                        if max_len
+                        else ""
+                    )
+                    raise ValueError(
+                        f"Layer {i} uses `{layer_type}`, which the Transformers "
+                        f"modeling backend does not support.{hint}"
+                    )
+                logger.warning_once(
+                    "The Transformers modeling backend runs `%s` layers as full "
+                    "attention, which is the same up to %d tokens. `--max-model-len` "
+                    "can't be higher than that for this model.",
+                    layer_type,
+                    max_len,
+                )
+
             arch_config = arch_configs[i]
             if i in expanded_head_sizes:
                 arch_config = replace(
@@ -911,7 +943,7 @@ class Base(
                 # Default to Llama scale if AttentionFuser couldn't identify it
                 scale = head_size**-0.5
             sliding_window = None
-            if layer_types and layer_types[i] == "sliding_attention":
+            if layer_type == "sliding_attention":
                 sliding_window = text_config.sliding_window
 
             kwargs = dict(
@@ -1038,7 +1070,11 @@ class Base(
             return EncoderOnlyAttention
         compress_rates = getattr(self.text_config, "compress_rates", None)
         # The sliding window layers of these models share the KV states as well
-        if compress_rates and layer_type in {*compress_rates, "sliding_attention"}:
+        if compress_rates and layer_type in (
+            "compressed_sparse_attention",
+            "heavily_compressed_attention",
+            "sliding_attention",
+        ):
             if not current_platform.is_cuda():
                 raise NotImplementedError(
                     f"Layer {layer_idx} uses `{layer_type}` with compressed KV states, "
@@ -1137,9 +1173,9 @@ class Base(
             # [seq_len] -> [1, seq_len]
             positions = positions[None, ...]
         elif self.model_config.uses_mrope:
-            # [3, seq_len] -> [3, 1, seq_len], contiguous and at a fixed address
-            mrope_positions = self.mrope_positions[: positions.numel()].view(3, 1, -1)
-            positions = mrope_positions.copy_(positions[:, None])
+            # [dims, seq_len] -> [dims, 1, seq_len], contiguous and at a fixed address
+            buffer = self.mrope_positions[: positions.numel()]
+            positions = buffer.view(len(positions), 1, -1).copy_(positions[:, None])
 
         # Transformers models expect either input_ids or inputs_embeds, but not both
         if input_ids is not None and inputs_embeds is not None:
