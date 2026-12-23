@@ -13,6 +13,9 @@ from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.spec_decode.extract_hidden_states_config import (
+    ExtractHiddenStatesSpeculatorConfig,
+)
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 
@@ -49,7 +52,9 @@ class ExtractHiddenStatesSpeculator(DraftModelSpeculator):
         self.hidden_states = torch.zeros(
             self.max_num_tokens,
             self.num_hidden_states,
-            self.vllm_config.model_config.get_hidden_size(),
+            ExtractHiddenStatesSpeculatorConfig.get_extracted_hidden_size(
+                self.speculative_config
+            ),
             dtype=self.dtype,
             device=device,
         )

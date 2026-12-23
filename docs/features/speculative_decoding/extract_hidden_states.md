@@ -7,9 +7,12 @@ The Hidden State Extraction feature allows vLLM to save intermediate layer activ
 
 For Qwen4Exp, set `aux_hidden_state` alongside `eagle_aux_hidden_state_layer_ids`
 in `speculative_config.draft_model_config.hf_config`. Use `"hc_mean"` for the
-mean across Hyper-Connection streams or `"hc_mix"` for the mixed block input.
-At the last layer boundary, `"hc_mix"` uses the final mixer output. Use the
-same setting when serving the trained draft.
+mean across Hyper-Connection streams, `"hc_mix"` for the mixed block input
+(final mixer output at the last layer boundary), or `"hc_raw"` for the
+unmixed multi-stream residual state `[num_tokens, num_extracted_layers, hc_count * hidden_size]`
+before each GatedResidual read (e.g., `eagle_aux_hidden_state_layer_ids=[num_hidden_layers]`
+for Qwen4 MTP training). Use the same `"hc_mean"` or `"hc_mix"` setting when
+serving a trained DFlash/DSpark draft.
 
 ## Offline Example
 
