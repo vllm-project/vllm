@@ -9,6 +9,9 @@ programs after the filter's levels launch, instead of its persistent kernel:
    b. Cut (_topp_cut): each program finds the cut's bin from the published sums,
       collects its slice's logits in that bin and masks those below it; the row's
       last program to arrive masks the bin's logits past the cut.
+Calls of more than TOPP_ALL_ROWS rows first try the filter's tier for small nuclei on
+every row (_topp_tier); the two launches then cut only the rows that missed it, so that
+the programs spread over those.
 The kept set is the FP64 nucleus of some p within 1e-6 of the row's (FP32 exp, fixed
 point), the same on every run. A row holding +inf keeps no logit, as in the filter.
 Runtime ints are not specialized, so one compiled variant of each kernel serves every
@@ -29,19 +32,30 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import gl, gluon, tl, triton
 from vllm.v1.worker.gpu.sample.topk_topp_triton import (
     _MAX_VOCAB_SIZE,
+    BLOCK,
+    FILL_SPLITS,
+    KEPT,
     MAX_SPLITS,
+    NOOP_C,
+    WINDOW,
     _bin,
+    _fill,
+    _grid_exit,
+    _grid_sync,
     _key,
     _key_value,
     _ordered,
     _row_stats,
+    _tier,
     num_sms,
     num_splits,
     programs_per_sm_rocm,
+    split_chunk,
 )
 from vllm.v1.worker.gpu.sample.topk_topp_triton import buffers as filter_buffers
 
-TOPP_ROWS = 32
+TOPP_ROWS = 128  # larger calls keep the persistent kernel
+TOPP_ALL_ROWS = 32  # up to here the two launches cut every row, without the tier
 TOPP_WARPS = 8
 TOPP_MAX_SLICES = tl.constexpr(32)  # slices per row, a power of two
 TOPP_NBIN = tl.constexpr(4096)  # bins of 1/TOPP_BIN_SCALE nat below the row max
@@ -52,13 +66,15 @@ TOPP_MASS_SCALE = tl.constexpr(2.0**42)  # vocabs below 2^20 sum to less than 2^
 TOPP_CAP = tl.constexpr(1024)  # cut-bin logits ranked at once; more take a radix select
 TOPP_BLOCK = tl.constexpr(8192)
 TOPP_ARRIVE_STRIDE = tl.constexpr(32)  # arrival counters a 128 B line apart
+TIER_WORKSPACE = ["level1", "level2", "state", "kept", "scratch", "sync"]
 assert _MAX_VOCAB_SIZE <= 1 << 20  # select keys hold the index in 20 bits
 
 
 @functools.cache
 def buffers(device: torch.device) -> dict[str, torch.Tensor]:
     """Per program its slice's bin masses, counts and group sums; per row the arrival
-    counter, the cut bin's logits and indices, and the select's buckets."""
+    counter, the cut bin's logits and indices, and the select's buckets; the number of
+    rows that missed the tier."""
     programs, rows = num_sms(device), TOPP_ROWS
     nbin, cap, stride = TOPP_NBIN.value, TOPP_CAP.value, TOPP_ARRIVE_STRIDE.value
     empty = functools.partial(torch.empty, device=device)
@@ -70,42 +86,49 @@ def buffers(device: torch.device) -> dict[str, torch.Tensor]:
         tvalue=empty(rows * cap, dtype=torch.float32),
         tindex=empty(rows * cap, dtype=torch.int32),
         tbucket=empty(rows * 1024, dtype=torch.int64),
+        tqueued=empty(1, dtype=torch.int32),
     )
 
 
-def geometry(rows: int, vocab: int, sms: int) -> tuple[int, int, int]:
-    """Slices per row, grid and slice length of the top-p route. Program ids equal
-    mod 8 share an XCD (8 or 4 XCDs a partition), so the rows of an XCD split its
-    compute units."""
-    xcd_rows = triton.cdiv(rows, 8)
-    per_row = max(1, sms // 8 // xcd_rows)
-    slices = min(TOPP_MAX_SLICES.value, 1 << (per_row.bit_length() - 1))
-    length = triton.cdiv(triton.cdiv(vocab, slices), 256) * 256
-    return slices, 8 * xcd_rows * slices, length
-
-
-def _args(logits, p, splits: int, stats) -> tuple[int, dict, dict]:
-    """Grid and arguments of the histogram and cut kernels."""
+def _args(logits, p, splits: int, b: dict[str, torch.Tensor]) -> tuple[dict, ...]:
+    """Arguments of the tier, histogram and cut kernels; b: the filter's workspace."""
     rows, vocab = logits.shape
-    b = buffers(logits.device)
-    slices, grid, length = geometry(rows, vocab, num_sms(logits.device))
-    common = dict(
+    own = buffers(logits.device)
+    row_args = dict(
         logits_ptr=logits,
         stride=logits.stride(0),
-        stats_ptr=stats,
+        stats_ptr=b["stats"],
         p_ptr=p,
+        queue_ptr=b["queue"],
+        queued_ptr=own["tqueued"],
         rows=rows,
         splits=splits,
         vocab=vocab,
-        slice_len=length,
-        slices=slices,
-        fine_ptr=b["tfine"],
-        count_ptr=b["tcount"],
-        group_ptr=b["tgroup"],
-        arrive_ptr=b["tarrive"],
-        bucket_ptr=b["tbucket"],
         MAX_SPLITS=MAX_SPLITS,
         num_warps=TOPP_WARPS,
+    )
+    supergroups = triton.cdiv(vocab, 256)
+    fill_splits = max(splits, FILL_SPLITS)
+    tier = dict(
+        row_args,
+        **{f"{name}_ptr": b[name] for name in TIER_WORKSPACE},
+        groups=triton.cdiv(vocab, 16),
+        supergroups=supergroups,
+        fchunk=split_chunk(vocab, fill_splits),
+        fsplits=fill_splits,
+        SUPERGROUPS_P2=max(1024, triton.next_power_of_2(supergroups)),
+        BLOCK=BLOCK,
+        WINDOW=WINDOW,
+        KEPT=KEPT,
+    )
+    common = dict(
+        row_args,
+        from_queue=int(rows > TOPP_ALL_ROWS),
+        fine_ptr=own["tfine"],
+        count_ptr=own["tcount"],
+        group_ptr=own["tgroup"],
+        arrive_ptr=own["tarrive"],
+        bucket_ptr=own["tbucket"],
     )
     hist = dict(
         common,
@@ -114,29 +137,107 @@ def _args(logits, p, splits: int, stats) -> tuple[int, dict, dict]:
         BIN_SCALE=TOPP_BIN_SCALE.value,
         MASS_SCALE=TOPP_MASS_SCALE.value,
         ARRIVE_STRIDE=TOPP_ARRIVE_STRIDE.value,
+        MAX_SLICES=TOPP_MAX_SLICES.value,
         BLOCK=TOPP_BLOCK.value,
         WARPS=TOPP_WARPS,
     )
-    cut = dict(common, value_ptr=b["tvalue"], index_ptr=b["tindex"])
-    return grid, hist, cut
+    cut = dict(common, value_ptr=own["tvalue"], index_ptr=own["tindex"])
+    return tier, hist, cut
 
 
 def apply(
-    logits: torch.Tensor, p: torch.Tensor, splits: int, stats: torch.Tensor
+    logits: torch.Tensor, p: torch.Tensor, splits: int, b: dict[str, torch.Tensor]
 ) -> bool:
-    """Masks a top-p-only call in place after the filter's levels launch (its split
-    stats); False if the call does not take the route."""
-    if logits.shape[0] > TOPP_ROWS:
-        return False
-    grid, hist, cut = _args(logits, p, splits, stats)
+    """Masks a top-p-only call in place after the filter's levels launch (b: the
+    filter's workspace); False if the call does not take the route."""
+    rows = logits.shape[0]
     # The programs of a row may wait on each other (_topp_select), so the whole grid
     # must be resident at once (one program per compute unit, nothing else holding
-    # them), as the filter kernel's.
-    if grid > num_sms(logits.device) * programs_per_sm_rocm():
+    # them), as the filter kernel's, and hold a program per row.
+    grid = num_sms(logits.device) * programs_per_sm_rocm()
+    if rows > TOPP_ROWS or triton.cdiv(rows, 8) > grid // 8:
         return False
+    tier, hist, cut = _args(logits, p, splits, b)
+    if rows > TOPP_ALL_ROWS:
+        _topp_tier[(grid,)](**tier)
     _topp_hist[(grid,)](**hist)
     _topp_cut[(grid,)](**cut)
     return True
+
+
+@triton.jit(do_not_specialize=["rows", "splits", "groups", "supergroups", "fsplits"])
+def _topp_tier(
+    logits_ptr,
+    stride,
+    stats_ptr,
+    p_ptr,
+    queue_ptr,
+    queued_ptr,
+    rows,
+    splits,
+    vocab,
+    level1_ptr,
+    level2_ptr,
+    state_ptr,
+    kept_ptr,
+    scratch_ptr,
+    sync_ptr,
+    groups,
+    supergroups,
+    fchunk,
+    fsplits,
+    MAX_SPLITS: tl.constexpr,
+    SUPERGROUPS_P2: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WINDOW: tl.constexpr,
+    KEPT: tl.constexpr,
+):
+    """The filter kernel's select and fill phases for top-p-only rows: the rows whose
+    nucleus fits the tier are cut, the others queued for the next two launches."""
+    pid = tl.program_id(0)
+    programs = tl.num_programs(0)
+    for row in range(pid, rows, programs):
+        p = tl.load(p_ptr + row)
+        state = NOOP_C
+        if p < 1.0:
+            row_max, row_sum = _row_stats(stats_ptr, row, splits, MAX_SPLITS)
+            resolved, kept = _tier(
+                logits_ptr + tl.cast(row, tl.int64) * stride,
+                level1_ptr + tl.cast(row, tl.int64) * groups,
+                kept_ptr + tl.cast(row, tl.int64) * KEPT,
+                level2_ptr + tl.cast(row, tl.int64) * supergroups,
+                scratch_ptr + tl.cast(row, tl.int64) * WINDOW,
+                supergroups,
+                vocab,
+                p,
+                row_max,
+                row_sum,
+                vocab,
+                groups,
+                128,
+                SUPERGROUPS_P2,
+            )
+            if resolved:
+                state = kept
+            else:
+                slot = tl.atomic_add(sync_ptr + 2, 1, sem="relaxed", scope="gpu")
+                tl.store(queue_ptr + slot, row)
+        tl.store(state_ptr + row, state)
+    _grid_sync(sync_ptr, programs)
+    if pid == 0:
+        tl.store(queued_ptr, tl.load(sync_ptr + 2, volatile=True))
+    for item in range(pid, rows * fsplits, programs):
+        row = item // fsplits
+        _fill(
+            logits_ptr + row.to(tl.int64) * stride,
+            tl.load(state_ptr + row, volatile=True),
+            kept_ptr + row.to(tl.int64) * KEPT,
+            item % fsplits * fchunk,
+            vocab,
+            fchunk,
+            BLOCK,
+        )
+    _grid_exit(sync_ptr, programs)
 
 
 @gluon.jit
@@ -150,17 +251,18 @@ def _row_max(stats_ptr, row, splits, MAX_SPLITS: gl.constexpr, WARPS: gl.constex
     return gl.max(split_max, axis=0)
 
 
-@gluon.jit(do_not_specialize=["rows", "splits", "slices"])
+@gluon.jit(do_not_specialize=["rows", "splits", "from_queue"])
 def _topp_hist(
     logits_ptr,
     stride,
     stats_ptr,
     p_ptr,
+    queue_ptr,
+    queued_ptr,
     rows,
     splits,
     vocab,
-    slice_len,
-    slices,
+    from_queue,
     fine_ptr,
     count_ptr,
     group_ptr,
@@ -172,6 +274,7 @@ def _topp_hist(
     BIN_SCALE: gl.constexpr,
     MASS_SCALE: gl.constexpr,
     ARRIVE_STRIDE: gl.constexpr,
+    MAX_SLICES: gl.constexpr,
     BLOCK: gl.constexpr,
     WARPS: gl.constexpr,
 ):
@@ -180,14 +283,23 @@ def _topp_hist(
     a count to its bin of 1 / BIN_SCALE nat, through LDS atomics; integer adds make the
     sums independent of their order. Logits further down carry no mass. The program
     then publishes the slice's bin masses, bin counts and the sums of its GROUPS groups
-    of bins for the cut pass, and the row's first program zeroes the row's arrival
-    counter and select buckets of that pass."""
-    # Program ids equal mod 8 share an XCD (8 or 4 XCDs a partition): a row's slices
-    # take one of them.
+    of bins for the cut kernel, whose arrival counter and select buckets the row's first
+    program zeroes. from_queue: only the rows that _topp_tier queued."""
+    # Program ids equal mod 8 share an XCD (8 or 4 XCDs a partition). A row's slices are
+    # programs of one of them: the most, a power of two, that fit beside its other rows.
     pid = gl.program_id(0)
-    row = pid % 8 + 8 * (pid // 8 // slices)
+    if from_queue:
+        rows = gl.load(queued_ptr)
+    slices = MAX_SLICES + 0 * rows
+    while (slices > 1) & (slices * gl.cdiv(rows, 8) > gl.num_programs(0) // 8):
+        slices = slices // 2
+    slice_len = gl.cdiv(gl.cdiv(vocab, slices), 256) * 256
+    slot = pid % 8 + 8 * (pid // 8 // slices)  # the row's place in the workspace
     s = pid // 8 % slices
-    if row < rows:
+    if slot < rows:
+        row = slot
+        if from_queue:
+            row = gl.load(queue_ptr + slot)
         layout: gl.constexpr = gl.BlockedLayout([4], [64], [WARPS], [0])
         out_layout: gl.constexpr = gl.BlockedLayout([8], [64], [WARPS], [0])
         sum_layout: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [WARPS, 1], [1, 0])
@@ -211,7 +323,7 @@ def _topp_hist(
                 x = x_next
                 ahead = start + BLOCK + offs
                 x_next = gl.load(row_ptr + ahead, mask=ahead < hi, other=float("-inf"))
-                # as _bin(x, row_max, BIN_SCALE, NBIN + 1) in the cut pass
+                # as _bin(x, row_max, BIN_SCALE, NBIN + 1) in the cut kernel
                 b = gl.minimum((row_max - x) * BIN_SCALE, NBIN * 1.0).to(gl.int32)
                 fine = (x > float("-inf")) & (b < NBIN)
                 b = gl.where(fine, b, 0)
@@ -219,7 +331,7 @@ def _topp_hist(
                 mass.atomic_scatter_add(weight, b, 0, mask=fine)
                 count.atomic_scatter_add(ones, b, 0, mask=fine)
             gl.barrier()
-            program = row.to(gl.int64) * slices + s
+            program = slot.to(gl.int64) * slices + s
             bins = gl.arange(0, NBIN, layout=out_layout)
             gl.store(fine_ptr + program * NBIN + bins, mass.load(out_layout))
             gl.store(count_ptr + program * NBIN + bins, count.load(out_layout))
@@ -229,23 +341,24 @@ def _topp_hist(
             group = gl.arange(0, GROUPS, layout=gl.SliceLayout(1, sum_layout))
             gl.store(group_ptr + program * GROUPS + group, sums)
             if s == 0:
-                gl.store(arrive_ptr + row * ARRIVE_STRIDE, 0)
+                gl.store(arrive_ptr + slot * ARRIVE_STRIDE, 0)
                 slots = gl.arange(0, 1024, layout=out_layout)
                 zero = gl.zeros([1024], gl.int64, out_layout)
-                gl.store(bucket_ptr + row.to(gl.int64) * 1024 + slots, zero)
+                gl.store(bucket_ptr + slot.to(gl.int64) * 1024 + slots, zero)
 
 
-@triton.jit(do_not_specialize=["rows", "splits", "slices"])
+@triton.jit(do_not_specialize=["rows", "splits", "from_queue"])
 def _topp_cut(
     logits_ptr,
     stride,
     stats_ptr,
     p_ptr,
+    queue_ptr,
+    queued_ptr,
     rows,
     splits,
     vocab,
-    slice_len,
-    slices,
+    from_queue,
     fine_ptr,
     count_ptr,
     group_ptr,
@@ -256,11 +369,21 @@ def _topp_cut(
     MAX_SPLITS: tl.constexpr,
 ):
     """Top-p route, after the histogram kernel: see the module docstring."""
+    # the histogram kernel's grid
     pid = tl.program_id(0)
-    row = pid % 8 + 8 * (pid // 8 // slices)
+    if from_queue:
+        rows = tl.load(queued_ptr)
+    slices = TOPP_MAX_SLICES + 0 * rows
+    while (slices > 1) & (slices * tl.cdiv(rows, 8) > tl.num_programs(0) // 8):
+        slices = slices // 2
+    slice_len = tl.cdiv(tl.cdiv(vocab, slices), 256) * 256
+    slot = pid % 8 + 8 * (pid // 8 // slices)  # the row's place in the workspace
     s = pid // 8 % slices
-    if row >= rows:
+    if slot >= rows:
         return
+    row = slot
+    if from_queue:
+        row = tl.load(queue_ptr + slot)
     lo = s * slice_len
     hi = tl.minimum(lo + slice_len, vocab)
     row_ptr = logits_ptr + row.to(tl.int64) * stride
@@ -269,7 +392,7 @@ def _topp_cut(
     # before p and the row max arrive.
     i0 = lo + offs
     x0 = tl.load(row_ptr + i0, mask=i0 < hi, other=-float("inf"))
-    first = row.to(tl.int64) * slices
+    first = slot.to(tl.int64) * slices
     g = tl.arange(0, TOPP_GROUPS)
     sums = tl.zeros([TOPP_GROUPS], tl.int64)
     for q in tl.static_range(TOPP_MAX_SLICES):
@@ -313,13 +436,13 @@ def _topp_cut(
     above += tl.sum(tl.where(j < b, bins, 0), 0)
     per_slice = tl.sum(tl.where(j[None, :] == b, counts, 0), 1)
     n = tl.sum(per_slice, 0)
-    counter = arrive_ptr + row * TOPP_ARRIVE_STRIDE
+    counter = arrive_ptr + slot * TOPP_ARRIVE_STRIDE
     if n > TOPP_CAP:
-        buckets = bucket_ptr + row.to(tl.int64) * 1024  # 13 rounds of 64
+        buckets = bucket_ptr + slot.to(tl.int64) * 1024  # 13 rounds of 64
         need = target - above
         _topp_select(row_ptr, lo, hi, row_max, cut_bin, need, buckets, counter, slices)
         return
-    at = row.to(tl.int64) * TOPP_CAP + tl.sum(tl.where(sl < s, per_slice, 0), 0)
+    at = slot.to(tl.int64) * TOPP_CAP + tl.sum(tl.where(sl < s, per_slice, 0), 0)
     collect = tl.sum(tl.where(sl == s, per_slice, 0), 0) > 0
     bin0 = _bin(x0, row_max, TOPP_BIN_SCALE, TOPP_NBIN + 1)
     if collect:
@@ -345,8 +468,8 @@ def _topp_cut(
         x_bin = _bin(x, row_max, TOPP_BIN_SCALE, TOPP_NBIN + 1)
         _topp_mask_below(row_ptr, x, x_bin, i, hi, cut_bin)
     if arrived == slices - 1:
-        values = value_ptr + row.to(tl.int64) * TOPP_CAP
-        indices = index_ptr + row.to(tl.int64) * TOPP_CAP
+        values = value_ptr + slot.to(tl.int64) * TOPP_CAP
+        indices = index_ptr + slot.to(tl.int64) * TOPP_CAP
         need = target - above
         if n <= 64:
             _topp_rank(row_ptr, vocab, values, indices, n, row_max, need, 64, False)
@@ -501,25 +624,33 @@ def _warmup_inputs(vllm_config: Any) -> list[dict[str, Any]]:
     ]
 
 
-def _warmup_args(logits: Any, p: Any) -> tuple[int, dict, dict]:
+def _warmup_args(logits: Any, p: Any) -> tuple[int, tuple[dict, ...]]:
     rows, vocab = logits.shape
     device = torch.device(current_platform.device_type)
-    stats = filter_buffers(device, rows, vocab)["stats"]
-    return _args(logits, p, num_splits(rows, num_sms(device)), stats)
+    b = filter_buffers(device, rows, vocab)
+    sms = num_sms(device)
+    return sms, _args(logits, p, num_splits(rows, sms), b)
+
+
+@triton_kernel_dispatcher_with_warmup(kernel=_topp_tier, warmup_inputs=_warmup_inputs)
+def _tier_warmup(logits: Any, p: Any) -> DispatchSpec:
+    grid, (tier, _, _) = _warmup_args(logits, p)
+    return (grid,), tier
 
 
 @triton_kernel_dispatcher_with_warmup(kernel=_topp_hist, warmup_inputs=_warmup_inputs)
 def _hist_warmup(logits: Any, p: Any) -> DispatchSpec:
-    grid, hist, _ = _warmup_args(logits, p)
+    grid, (_, hist, _) = _warmup_args(logits, p)
     return (grid,), hist
 
 
 @triton_kernel_dispatcher_with_warmup(kernel=_topp_cut, warmup_inputs=_warmup_inputs)
 def _cut_warmup(logits: Any, p: Any) -> DispatchSpec:
-    grid, _, cut = _warmup_args(logits, p)
+    grid, (_, _, cut) = _warmup_args(logits, p)
     return (grid,), cut
 
 
 def register_warmups() -> None:
+    _tier_warmup.register_warmup()
     _hist_warmup.register_warmup()
     _cut_warmup.register_warmup()

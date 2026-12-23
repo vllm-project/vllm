@@ -1000,8 +1000,8 @@ class TestTritonTopkTopp:
         kernels = [tt._levels_kernel, tt._filter_kernel]
         owners = [tt._levels_warmup, tt._filter_warmup]
         if route := tt.topp_route():
-            kernels += [route._topp_hist, route._topp_cut]
-            owners += [route._hist_warmup, route._cut_warmup]
+            kernels += [route._topp_tier, route._topp_hist, route._topp_cut]
+            owners += [route._tier_warmup, route._hist_warmup, route._cut_warmup]
         for kernel in kernels:
             kernel.device_caches.clear()
         tt.reset_buffer_cache()
@@ -1014,7 +1014,7 @@ class TestTritonTopkTopp:
         warmed = [_num_compiled(kernel) for kernel in kernels]
         assert warmed == [1] * len(kernels)
         for (k, p), batch in itertools.product(
-            ((20, 0.9), (None, 0.95), (3000, None)), (8, 32)
+            ((20, 0.9), (None, 0.95), (3000, None)), (8, 32, 72)
         ):
             logits = torch.randn(batch, vocab, generator=self.generator)
             k_rows = None if k is None else torch.full((batch,), k, dtype=torch.int64)
@@ -2018,7 +2018,7 @@ TOPP_ROUTE = _topp_route_enabled()
 
 @pytest.mark.skipif(not TOPP_ROUTE, reason="the Triton filter's top-p route (gfx950)")
 class TestTritonToppRoute:
-    """Top-p-only calls of up to TOPP_ROWS rows take the Triton filter's two-pass route
+    """Top-p-only calls of up to TOPP_ROWS rows take the Triton filter's top-p route
     on ROCm gfx950; through apply_top_k_top_p, against the FP64 reference. Each test
     checks that some row took the route."""
 
@@ -2038,9 +2038,10 @@ class TestTritonToppRoute:
         actual = apply_top_k_top_p(logits, None, p)
         return actual, bool(arrive.any())
 
-    def test_exact_hazards(self):
+    @pytest.mark.parametrize("copies", [1, 7])
+    def test_exact_hazards(self, copies):
         """NaN, signed zeros, -inf rows, a tiny p, a strided view, and calls of
-        different row counts back to back."""
+        different row counts back to back; 42 rows go through the tier first."""
         vocab = 32000
         wide = torch.randn(6, vocab + 64, generator=self.generator)
         source = wide[:, 32 : 32 + vocab]
@@ -2050,8 +2051,10 @@ class TestTritonToppRoute:
         source[2] = float("-inf")
         source[3] = float("-inf")
         source[3, [5, 9]] = torch.tensor([1.0, 1.0])
-        p = torch.tensor([0.9, 0.5, 0.9, 0.5, 1e-6, 1.0])
-        for rows in (6, 2, 6):
+        p = torch.tensor([0.9, 0.5, 0.9, 0.5, 1e-6, 1.0]).repeat(copies)
+        wide = wide.repeat(copies, 1)
+        source = wide[:, 32 : 32 + vocab]
+        for rows in (6 * copies, 2, 6 * copies):
             buf = wide.clone()
             actual, routed = self._apply(buf[:rows, 32 : 32 + vocab], p[:rows])
             assert routed
@@ -2129,15 +2132,36 @@ class TestTritonToppRoute:
         assert routed
         _assert_exact_filter(source, actual, None, p)
 
-    @pytest.mark.parametrize("rows", [1, 7, 9, 32])
+    @pytest.mark.parametrize("rows", [1, 7, 9, 32, 72])
     def test_batch_sizes(self, rows):
-        """Near-uniform rows at batch sizes with one-block and looped slices."""
+        """Batch sizes with one-block and looped slices. Rows differ in spread
+        (near-uniform, normal, peaked) and p, so a row cut with another row's stats or p
+        shows."""
         vocab = 262144
-        source = 1e-2 * torch.randn(rows, vocab, generator=self.generator)
-        p = torch.full((rows,), 0.9)
+        spread = torch.tensor([1e-2, 1.0, 4.0]).repeat(rows)[:rows, None]
+        source = spread * torch.randn(rows, vocab, generator=self.generator)
+        source += torch.arange(rows)[:, None]
+        p = torch.linspace(0.5, 0.99, rows)
         actual, routed = self._apply(source.clone(), p)
         assert routed
         _assert_exact_filter(source, actual, None, p)
+
+    @pytest.mark.parametrize("rows,wide", [(36, 0), (36, 1), (72, 9), (128, 128)])
+    def test_rows_past_the_tier(self, rows, wide):
+        """Large calls: exactly the rows whose nucleus misses the filter's tier (here
+        the wide ones, spread over the call) go through the histogram and cut."""
+        from vllm.v1.worker.gpu.sample import topp_gfx950
+
+        source = torch.randn(rows, 262144, generator=self.generator)
+        is_wide = torch.zeros(rows, dtype=torch.bool)
+        is_wide[torch.randperm(rows, generator=self.generator)[:wide]] = True
+        source[~is_wide] *= 16
+        p = torch.linspace(0.8, 0.99, rows)
+        actual, _ = self._apply(source.clone(), p)
+        _assert_exact_filter(source, actual, None, p)
+        arrive = topp_gfx950.buffers(source.device)["tarrive"]
+        stride = topp_gfx950.TOPP_ARRIVE_STRIDE.value
+        assert (arrive[::stride] > 0).sum() == wide
 
     def test_one_slice_per_row(self, monkeypatch):
         """The grid of a small partition (8 compute units, as a CPX partition of 32 for
@@ -2190,7 +2214,8 @@ class TestTritonToppRoute:
             assert arrive.any()
             _assert_exact_filter(source, logits, None, p)
 
-    def test_non_finite_rows_match_the_filter_kernel(self):
+    @pytest.mark.parametrize("copies", [1, 8])
+    def test_non_finite_rows_match_the_filter_kernel(self, copies):
         """Rows with +inf logits, all NaN, or NaN among -inf keep what the persistent
         filter keeps (reached with top-k disabled)."""
         vocab = 32000
@@ -2200,12 +2225,14 @@ class TestTritonToppRoute:
         source[2] = float("-inf")
         source[2, ::7] = float("nan")
         source[3, 123] = float("inf")
-        p = torch.tensor([0.5, 0.9, 0.9, 0.99, 0.9])  # the last row is plain
+        source = source.repeat(copies, 1)
+        p = torch.tensor([0.5, 0.9, 0.9, 0.99, 0.9]).repeat(copies)
         actual, routed = self._apply(source.clone(), p)
         assert routed
-        k = torch.full((5,), vocab, dtype=torch.int32)
+        k = torch.full((5 * copies,), vocab, dtype=torch.int32)
         expected = apply_top_k_top_p(source.clone(), k, p)
+        plain = torch.arange(5 * copies) % 5 == 4  # the last row of each copy
         torch.testing.assert_close(
-            actual[:4], expected[:4], atol=0, rtol=0, equal_nan=True
+            actual[~plain], expected[~plain], atol=0, rtol=0, equal_nan=True
         )
-        _assert_exact_filter(source[4:], actual[4:], None, p[4:])
+        _assert_exact_filter(source[plain], actual[plain], None, p[plain])

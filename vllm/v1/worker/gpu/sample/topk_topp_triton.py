@@ -24,7 +24,7 @@
    c. Fill (rows x splits): -inf, then the kept logits of the rows cut by a tier.
 Exactly k logits are kept, ties broken by the lowest index, then the smallest prefix
 whose mass reaches p. Runtime ints are not specialized, so one compiled variant serves
-every batch size and k/p mix. ROCm gfx950 cuts top-p-only calls of up to 32 rows by its
+every batch size and k/p mix. ROCm gfx950 cuts top-p-only calls of up to 128 rows by its
 own route after the levels (topp_gfx950.py), to a mass within 1e-6 of p.
 """
 
@@ -136,7 +136,7 @@ def apply_top_k_top_p_triton(
     )
     _levels_kernel[(rows, levels_args["splits"])](**levels_args, **LEVELS_OPTS)
     route = None if has_k else topp_route()
-    if route and route.apply(logits, p, levels_args["splits"], b["stats"]):
+    if route and route.apply(logits, p, levels_args["splits"], b):
         return logits
     capacity_key = (device, filter_args["SUPERGROUPS_P2"])
     programs = min(capacity(capacity_key, filter_args), rows * levels_args["splits"])
