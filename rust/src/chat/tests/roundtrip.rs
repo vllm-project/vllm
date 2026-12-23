@@ -655,36 +655,37 @@ macro_rules! roundtrip_tests {
 }
 
 roundtrip_tests! {
-    qwen3 => [reasoning_and_content, tool_call_mix],
-    qwen35 => [reasoning_and_content, tool_call_mix],
-    mimo_v26 => [reasoning_and_content, tool_call_mix],
-    minimax_m25 => [reasoning_and_content, tool_call_mix],
-    minimax_m3 => [reasoning_and_content, tool_call_mix],
-    deepseek_v4 => [reasoning_and_content, tool_call_mix],
-    deepseek_v41 => [reasoning_and_content, tool_call_mix],
-    deepseek_v32 => [tool_call_mix],
-    glm45 => [reasoning_and_content, tool_call_mix],
-    glm47 => [reasoning_and_content, tool_call_mix],
-    glm52 => [reasoning_and_content, tool_call_mix],
-    seed_oss => [reasoning_and_content, tool_call_mix],
-    step3p5 => [reasoning_and_content],
-    step5 => [reasoning_and_content, tool_call_mix],
-    nemotron_v3 => [reasoning_and_content],
+    qwen3 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    qwen35 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    mimo_v26 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    minimax_m25 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    minimax_m3 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    deepseek_v4 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    deepseek_v41 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    deepseek_v32 => [continue_final_message, tool_call_mix],
+    glm45 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    glm47 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    glm52 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    seed_oss => [reasoning_and_content, continue_final_message, tool_call_mix],
+    step3p5 => [reasoning_and_content, continue_final_message],
+    step5 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    nemotron_v3 => [reasoning_and_content, continue_final_message],
     gemma4 => [tool_call_mix], // Gemma4 strips reasoning in history if there's no tool call
     gemma4_hf => [tool_call_mix],
-    kimi_k25 => [tool_call_mix], // Kimi K2.5 strips reasoning in history
+    kimi_k25 => [continue_final_message, tool_call_mix], // Kimi K2.5 strips reasoning in history
     // K3 drops plain-assistant reasoning in history; tool-call turns keep it.
+    // TODO: enable `continue_final_message` once the renderer supports it.
     kimi_k3 => [tool_call_mix],
     // HY3's final plain-assistant history omits EOS; tool-call history keeps it
     // and exercises both stages of the tokenizer-derived unified parser.
     hy_v3 => [tool_call_mix],
-    hy_v4 => [reasoning_and_content, tool_call_mix],
-    muse_spark => [reasoning_and_content, tool_call_mix],
-    muse_glimmer => [reasoning_and_content], // Glimmer drops content on tool-call turns in history
+    hy_v4 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    muse_spark => [reasoning_and_content, continue_final_message, tool_call_mix],
+    muse_glimmer => [reasoning_and_content, continue_final_message], // Glimmer drops content on tool-call turns in history
     gpt_oss => [tool_call_mix], // Harmony strips reasoning in history if there's no tool call
     inkling => [reasoning_and_content, tool_call_mix],
-    ergo => [reasoning_and_content, tool_call_mix],
-    mistral_large4 => [reasoning_and_content, tool_call_mix],
+    ergo => [reasoning_and_content, continue_final_message, tool_call_mix],
+    mistral_large4 => [reasoning_and_content, continue_final_message, tool_call_mix],
 }
 
 /// The registry with the model families built into `vllm-chat`.
@@ -749,6 +750,86 @@ async fn run_roundtrip_reasoning_and_content_inner(
         result.rerendered_closed_completion,
         result.closed_completion
     );
+
+    Ok(())
+}
+
+/// Run the fixed continuation fixture for one model/parser case: the final
+/// message stops midway through its text, and the completion continues it.
+///
+/// The continuation prompt must be a prefix of the whole message rendered as
+/// closed history, whose remainder must parse to the rest of the text.
+async fn run_roundtrip_continue_final_message(
+    case: &RoundtripCase,
+    backends: &vllm_chat::LoadedModelBackends,
+) -> Result<()> {
+    for thinking in case.thinking_behavior.fixtures() {
+        run_roundtrip_continue_final_message_inner(case, backends, thinking).await?;
+    }
+    Ok(())
+}
+
+async fn run_roundtrip_continue_final_message_inner(
+    case: &RoundtripCase,
+    backends: &vllm_chat::LoadedModelBackends,
+    thinking: Option<bool>,
+) -> Result<()> {
+    let text_prefix = "The answer";
+    let text_rest = " is 4.";
+    let effective_thinking = thinking.unwrap_or(case.thinking_behavior.default());
+
+    let request = |text: String, mode| {
+        let mut content = Vec::new();
+        if effective_thinking {
+            content.push(AssistantContentBlock::Reasoning {
+                text: "Need compute 2 + 2 directly.".to_string(),
+            });
+        }
+        content.push(AssistantContentBlock::Text { text });
+        let mut request = roundtrip_request(
+            "roundtrip-continue-final-message",
+            vec![
+                ChatMessage::text(ChatRole::User, "What is 2 + 2?"),
+                ChatMessage::assistant_blocks(content),
+            ],
+            Vec::new(),
+            None,
+            thinking,
+            case.thinking_behavior,
+        );
+        request.chat_options.generation_prompt_mode = mode;
+        request
+    };
+    let continued = request(
+        text_prefix.to_string(),
+        GenerationPromptMode::ContinueFinalAssistant,
+    );
+    let closed = request(
+        format!("{text_prefix}{text_rest}"),
+        GenerationPromptMode::NoGenerationPrompt,
+    );
+
+    let renderer = backends.chat_backend.chat_renderer();
+    let prompt = renderer.render(&continued).context("failed to render continuation")?.prompt;
+    let full = renderer.render(&closed).context("failed to render closed history")?.prompt;
+    let completion = match (&prompt, &full) {
+        (Prompt::Text(prompt), Prompt::Text(full)) => {
+            full.strip_prefix(prompt.as_str()).map(|rest| Prompt::Text(rest.to_string()))
+        }
+        (Prompt::TokenIds(prompt), Prompt::TokenIds(full)) => {
+            full.strip_prefix(prompt.as_slice()).map(|rest| Prompt::TokenIds(rest.to_vec()))
+        }
+        _ => None,
+    }
+    .with_context(|| {
+        format!("continuation prompt is not a prefix of closed history\nprompt: {prompt:?}\nfull: {full:?}")
+    })?;
+
+    let rendered = RenderedTurn { prompt, completion };
+    let parsed = parse_completion(case, backends, &continued, &rendered).await?.message;
+    assert_eq!(parsed.text(), text_rest, "parsed message: {parsed:#?}");
+    assert_eq!(parsed.reasoning(), None);
+    assert_eq!(parsed.tool_calls().count(), 0);
 
     Ok(())
 }
