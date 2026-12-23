@@ -11,13 +11,31 @@ steps:
     - vllm/config/attention.py
     - vllm/model_executor/layers/dash_attention.py
     - vllm/model_executor/layers/attention
+    - vllm/model_executor/layers/sparse_attn_indexer.py
+    - vllm/models/glm5next/
     - vllm/v1/attention
     - vllm/models/glm5next/nvidia/ops/kpool_compress.py
+    - vllm/models/hy_v4/nvidia/flashmla_sparse.py
     - vllm/v1/hisparse/
     - csrc/hisparse_kernels.cu
     - tests/v1/attention
+    - vllm/models/hy_v4_flash/nvidia/
+    - tests/models/hy_v4/test_flash_swa_kv_cache_dtype.py
+    - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
+    - tests/distributed/test_dcp_a2a.py
+    - tests/distributed/test_flashinfer_dcp.py
+    - csrc/attention/dcp_utils/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/attention
+    - pytest -v -s tests/v1/attention
+    - pytest -v -s tests/models/hy_v4/test_flash_swa_kv_cache_dtype.py
+    - >-
+      pytest -v -s
+      tests/distributed/test_dcp_a2a.py::TestPackedA2AKernels
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_dcp_workspace_covers_decode_width
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_dcp_chunk_workspace_alignment_covers_interleave
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_sparse_mla_workspace_preserves_non_dcp_size
+      tests/distributed/test_flashinfer_dcp.py::test_dcp_valid_token_mask
   mirror:
     amd:
       label: ":amd: (MI300) V1 Attention"
@@ -25,12 +43,17 @@ steps:
       automatic_shard: true
       device: mi300_1
       timeout_in_minutes: 125
+      # Earlier tests can initialize HIP outside torch, which a forked
+      # engine process can't use.
+      env:
+        VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       depends_on:
       - image-build-amd
       source_file_dependencies:
       - vllm/config/attention.py
       - vllm/model_executor/layers/attention
       - vllm/model_executor/layers/dash_attention.py
+      - vllm/models/glm5next/
       - vllm/v1/attention
       - vllm/models/glm5next/amd/ops/kpool_compress.py
       - tests/v1/attention
@@ -43,29 +66,38 @@ steps:
       commands:
       - >-
         pytest -v -s
-        v1/attention
-        --ignore=v1/attention/test_gdn_aiter_flydsl.py
-        --ignore=v1/attention/test_mla_backends.py
-        --ignore=v1/attention/test_sparse_mla_backends.py
+        tests/v1/attention
+        --ignore=tests/v1/attention/test_gdn_aiter_flydsl.py
+        --ignore=tests/v1/attention/test_mla_backends.py
+        --ignore=tests/v1/attention/test_sparse_mla_backends.py
       - >-
         VLLM_ROCM_USE_AITER=1 pytest -v -s
-        v1/attention/test_gdn_aiter_flydsl.py
-        v1/attention/test_mla_backends.py
-        v1/attention/test_sparse_mla_backends.py
+        tests/v1/attention/test_gdn_aiter_flydsl.py
+        tests/v1/attention/test_mla_backends.py
+        tests/v1/attention/test_sparse_mla_backends.py
 
 - label: ":nvidia: (B200) ShardQ Metadata"
   key: shardq-metadata-b200
   automatic_shard: true
   device: b200-k8s
-  num_gpus: 2
+  num_devices: 2
   timeout_in_minutes: 10
   source_file_dependencies:
     - vllm/config/attention.py
     - vllm/model_executor/layers/attention/
     - vllm/v1/attention/
+    - vllm/v1/hisparse/
     - tests/v1/attention/test_shardq.py
+    - vllm/v1/attention/ops/dcp_shardq/
+    - vllm/v1/attention/ops/shardq.py
+    - vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py
+    - vllm/model_executor/layers/attention/sparse_mla_attention.py
+    - vllm/models/kimi_k3/nvidia/dsa.py
+    - tests/v1/attention/test_dcp_shardq.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/attention/test_shardq.py -k builder_selects_mqa_after_shardq_split
+    - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects
+    - pytest -v -s tests/v1/attention/test_dcp_shardq.py::test_dsa_layer_runs_dcp_prefill_as_shardq -k trtllm
 
 - label: ":nvidia: (B200) V1 Attention"
   key: v1-attention-b200
@@ -75,13 +107,20 @@ steps:
   source_file_dependencies:
     - vllm/config/attention.py
     - vllm/model_executor/layers/attention
+    - vllm/model_executor/layers/sparse_attn_indexer.py
     - vllm/v1/attention
     - vllm/models/glm5next/nvidia/ops/kpool_compress.py
     - vllm/v1/hisparse/
     - csrc/hisparse_kernels.cu
     - tests/v1/attention
+    - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
+    - csrc/attention/dcp_utils/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s v1/attention
+    - pytest -v -s tests/v1/attention
+    - >-
+      pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py
+      -k 'test_cutedsl_a2a_bit_exact_vs_cuda_op or test_cutedsl_a2a_empty_shards_get_zero_weight'
   mirror:
     amd:
       label: ":amd: (MI355 DPX) V1 Attention"
@@ -89,6 +128,10 @@ steps:
       automatic_shard: true
       device: mi355_dpx
       timeout_in_minutes: 125
+      # Earlier tests can initialize HIP outside torch, which a forked
+      # engine process can't use.
+      env:
+        VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -107,15 +150,15 @@ steps:
       commands:
       - >-
         pytest -v -s
-        v1/attention
-        --ignore=v1/attention/test_gdn_aiter_flydsl.py
-        --ignore=v1/attention/test_mla_backends.py
-        --ignore=v1/attention/test_sparse_mla_backends.py
+        tests/v1/attention
+        --ignore=tests/v1/attention/test_gdn_aiter_flydsl.py
+        --ignore=tests/v1/attention/test_mla_backends.py
+        --ignore=tests/v1/attention/test_sparse_mla_backends.py
       - >-
         VLLM_ROCM_USE_AITER=1 pytest -v -s
-        v1/attention/test_gdn_aiter_flydsl.py
-        v1/attention/test_mla_backends.py
-        v1/attention/test_sparse_mla_backends.py
+        tests/v1/attention/test_gdn_aiter_flydsl.py
+        tests/v1/attention/test_mla_backends.py
+        tests/v1/attention/test_sparse_mla_backends.py
 
 - label: ":nvidia: (DGX Spark) [Nightly] FlashInfer NVFP4 XQA"
   key: flashinfer-nvfp4-xqa-dgx-spark
@@ -129,5 +172,6 @@ steps:
   source_file_dependencies:
   - vllm/v1/attention/backends/flashinfer.py
   - tests/v1/attention/test_attention_backends.py
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -v -s v1/attention/test_attention_backends.py -k nvfp4_decode_correctness
+  - pytest -v -s tests/v1/attention/test_attention_backends.py -k nvfp4_decode_correctness
