@@ -4,6 +4,39 @@ Architecture, KV cache layout, scheduling invariants, clock translation,
 absorbed MLA execution, CUDA graph capture, and vision-language integration
 for `SageNCPForCausalLM` and `SageNCPVLForConditionalGeneration`.
 
+## Quickstart
+
+### Requirements
+
+- NVIDIA Hopper (H100/H200, SM90) or newer GPU with CUDA 12.8+
+- PyTorch 2.x, FlashInfer, and `transformers >= 5.18`
+- Checkpoint `config.json` with `"model_type": "sage_ncp"` (`SageNCPForCausalLM`)
+  or `"model_type": "sage_ncp_vl"` (`SageNCPVLForConditionalGeneration`)
+
+### Offline Inference (Python)
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(model="/path/to/Sage-NCP-Preview-9B-Base", dtype="bfloat16")
+outputs = llm.generate(
+    ["Hello, world!"],
+    SamplingParams(temperature=0.0, max_tokens=128),
+)
+print(outputs[0].outputs[0].text)
+```
+
+### OpenAI-Compatible Server
+
+```bash
+vllm serve /path/to/Sage-NCP-Preview-9B-Base \
+    --dtype bfloat16 \
+    --port 8000
+```
+
+For reasoning / tool-calling checkpoints, pass
+`--reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder`.
+
 ## 1. Architecture
 
 Three single-clock towers run sequentially on every step:
@@ -52,12 +85,12 @@ groups total) to bound per-step host scheduling and metadata overhead.
 
 ### Prefix Caching and Concept Pages
 
-Prefix caching (`mamba_cache_mode="align"`) is mandatory and enforced in
-`SageNCPModelConfig.verify_and_update_config` with
-`cache_config.prefix_match_unit = 64` (a multiple of `concept_stride` dividing
-`768`). `NCPConceptStore` registers the latest closed concept and predictor
-bank as engine-managed Mamba pages so prefix hits inherit the cached concept
-state automatically. Partial chunk sums live in `ChunkAccumulator` per request
+When prefix caching is enabled, `SageNCPModelConfig.verify_and_update_config`
+sets `cache_config.prefix_match_unit = 64` (a multiple of `concept_stride`
+dividing `768`). `NCPConceptStore` registers the latest closed concept and
+predictor bank as engine-managed Mamba pages so prefix hits inherit the cached
+concept state automatically. Partial chunk sums live in `ChunkAccumulator` per
+request
 seat because block boundaries always fall on chunk boundaries (phase 0).
 
 ## 3. Scheduling Invariants
