@@ -430,6 +430,31 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         },
         marks=[pytest.mark.core_model],
     ),
+    "nano_nemotron_vl": VitCudagraphTestConfig(
+        model="nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16",
+        modalities=["image", "video"],
+        image_prompt="<image>\nWhat is in this image?",
+        video_prompt="<video>\nDescribe this video in one sentence.",
+        num_video_frames=4,
+        needs_video_metadata=True,
+        # 13 tiles of 256 tokens: covers max image tiling and 4 video frames.
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [3328],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "trust_remote_code": True,
+            "hf_overrides": {
+                "text_config": {
+                    "num_hidden_layers": 2,
+                    "hybrid_override_pattern": "M*",
+                },
+            },
+            "gpu_memory_utilization": 0.80,
+        },
+        marks=[pytest.mark.core_model],
+    ),
     "idefics3": VitCudagraphTestConfig(
         model="HuggingFaceTB/SmolVLM-256M-Instruct",
         modalities=["image"],
@@ -1749,6 +1774,281 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
     with gpu_sync_allowed():
         model.spatial_projectors[0].out_linear.to("cpu")
     assert model.get_encoder_cudagraph_config().modalities == []
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+def test_nano_nemotron_vl_encoder_cudagraph(dist_init, tmp_path):
+    """Verify NemotronH_Nano_VL_V2 (static tiling + video) and Omni V3
+    (dynamic resolution + vision_final_layernorm) encoder CUDA graphs."""
+    import torch
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import LlavaConfig, TokenizersBackend
+
+    from vllm.config import (
+        CompilationConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.models.nano_nemotron_vl import NemotronH_Nano_VL_V2
+    from vllm.model_executor.models.utils import StageMissingLayer
+    from vllm.triton_utils import HAS_TRITON
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    device = torch.device(current_platform.device_type, 0)
+    dtype = torch.bfloat16
+    capturable = (
+        AttentionBackendEnum.FLASH_ATTN,
+        AttentionBackendEnum.ROCM_AITER_FA,
+        AttentionBackendEnum.TRITON_ATTN,
+    )
+    supported = current_platform.get_supported_vit_attn_backends()
+    default_backend = current_platform.get_vit_attn_backend(head_size=64, dtype=dtype)
+    dyn_backend = (
+        default_backend.name
+        if default_backend in capturable
+        else (
+            AttentionBackendEnum.TRITON_ATTN.name
+            if HAS_TRITON and AttentionBackendEnum.TRITON_ATTN in supported
+            else None
+        )
+    )
+    static_backend = dyn_backend or AttentionBackendEnum.TORCH_SDPA.name
+
+    tiny_text_cfg = {
+        "model_type": "nemotron_h",
+        "architectures": ["NemotronHForCausalLM"],
+        "dtype": "bfloat16",
+        "vocab_size": 128,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "hybrid_override_pattern": "M*",
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "mamba_num_heads": 2,
+        "mamba_head_dim": 32,
+        "ssm_state_size": 16,
+        "n_groups": 1,
+        "conv_kernel": 4,
+        "use_conv_bias": True,
+        "use_bias": False,
+        "mamba_hidden_act": "silu",
+    }
+    tok_list = ["<img>", "<image>", "</img>", "<IMG_CONTEXT>"]
+    vocab = {tok: i for i, tok in enumerate(["[UNK]", *tok_list])}
+    tok_backend = TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="[UNK]")),
+        unk_token="[UNK]",
+        additional_special_tokens=tok_list,
+    )
+
+    def build_model(
+        name: str,
+        dynamic_res: bool,
+        do_norm: bool,
+        budgets: list[int],
+        attn_backend: str,
+    ):
+        cfg_dir = tmp_path / name
+        cfg_dir.mkdir(exist_ok=True)
+        vision_args: dict = {
+            "model": "vit_small_patch16_224",
+            "cpe_max_size": 64,
+            "cpe_num_registers": 3,
+        }
+        if dynamic_res:
+            vision_args |= {"min_num_patches": 4, "max_num_patches": 64}
+        LlavaConfig(
+            architectures=[
+                "NemotronH_Omni_Reasoning_V3" if dynamic_res else "NemotronH_Nano_VL_V2"
+            ],
+            vision_config={
+                "model_type": "clip_vision_model",
+                "patch_size": 16,
+                "args": vision_args,
+            },
+            text_config=tiny_text_cfg,
+            force_image_size=64,
+            patch_size=16,
+            downsample_ratio=0.5,
+            use_thumbnail=False,
+            template="n5h_5p5_nanov2",
+            ps_version="v2",
+            image_tag_type="internvl",
+            vit_hidden_size=384,
+            projector_hidden_size=64,
+            vision_final_layernorm=dynamic_res,
+            norm_mean=[0.485, 0.456, 0.406],
+            norm_std=[0.229, 0.224, 0.225],
+        ).save_pretrained(cfg_dir)
+        tok_backend.save_pretrained(cfg_dir)
+
+        vllm_cfg = VllmConfig(
+            model_config=ModelConfig(
+                str(cfg_dir),
+                dtype="bfloat16",
+                max_model_len=512,
+                mm_device_do_normalize=do_norm,
+                mm_encoder_attn_backend=attn_backend,
+            ),
+            compilation_config=CompilationConfig(
+                cudagraph_mm_encoder=True,
+                encoder_cudagraph_token_budgets=budgets,
+                encoder_cudagraph_max_vision_items_per_batch=3,
+            ),
+        )
+        with set_current_vllm_config(vllm_cfg), set_default_torch_dtype(dtype):
+            model = NemotronH_Nano_VL_V2(vllm_config=vllm_cfg)
+            model.vision_model.encoder.layer = model.vision_model.encoder.layer[:2]
+            model = model.to(device).eval()
+        torch.manual_seed(0)
+        for pname, p in model.named_parameters():
+            if "norm" in pname.lower() and p.ndim == 1:
+                p.data.zero_() if "bias" in pname else p.data.fill_(1.0)
+            else:
+                p.data.normal_(std=0.05)
+        mgr = EncoderCudaGraphManager(
+            vllm_config=vllm_cfg, device=device, dtype=dtype, model=model
+        )
+        with graph_capture(device=device):
+            mgr.capture(graph_pool=current_platform.graph_pool_handle())
+        return model, mgr
+
+    def rand_px(shape: tuple[int, ...], use_uint8: bool, gen: torch.Generator):
+        if use_uint8:
+            return torch.randint(
+                0, 256, shape, generator=gen, device=device, dtype=torch.uint8
+            )
+        return torch.randn(shape, generator=gen, device=device, dtype=dtype)
+
+    def check(mgr, model, batch, hits: int, misses: int = 0):
+        eager = model.embed_multimodal(**dict(batch))
+        before = mgr.get_cumulative_stats()
+        actual = mgr.execute(batch)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == hits
+        assert after["graph_misses"] - before["graph_misses"] == misses
+        assert len(actual) == len(eager)
+        for out, ref in zip(actual, eager, strict=True):
+            assert out.shape == ref.shape and torch.isfinite(out).all()
+            torch.testing.assert_close(out, ref, rtol=0.016, atol=0.016)
+        return actual
+
+    def assert_retained(outputs, snapshots):
+        for orig, snap in zip(outputs, snapshots, strict=True):
+            torch.testing.assert_close(orig, snap, rtol=0, atol=0)
+
+    # 1) Static-tiling NemotronH_Nano_VL_V2: image + video on uint8 & bf16.
+    with torch.inference_mode():
+        for do_norm in (True, False):
+            m, mgr = build_model(f"s_{do_norm}", False, do_norm, [16], static_backend)
+            assert m.num_image_token == 4
+            assert m.get_encoder_cudagraph_config().modalities == ["image", "video"]
+            assert mgr.path_token_budgets == {"default": [4, 8, 12, 16]}
+            emb = torch.zeros((1, 4, 64), device=device, dtype=dtype)
+            assert not mgr.supports_batch("image", {"image_embeds": emb})
+            assert not mgr.supports_batch("video", {"video_embeds": emb})
+
+            u8 = m._encoder_input_dtype == torch.uint8
+            gen = torch.Generator(device=device).manual_seed(42)
+            t1, t3, t5 = (rand_px((n, 3, 64, 64), u8, gen) for n in (1, 3, 5))
+
+            def img_b(pv, patches):
+                return {
+                    "pixel_values_flat": pv,
+                    "image_num_patches": torch.tensor(patches),
+                }
+
+            # Multi-image [1, 3] tiles ([1, 0] reorder), 1-tile replay + retention.
+            cg_imgs = check(mgr, m, img_b(torch.cat([t1, t3]), [1, 3]), hits=2)
+            saved = [t.clone() for t in cg_imgs]
+            check(mgr, m, img_b(t1, [1]), hits=1)
+            assert_retained(cg_imgs, saved)
+
+            # Non-EVS T=1 video: stacked 5D and ragged list[Tensor].
+            for pv_vid, n_patches, f_idx in (
+                (
+                    rand_px((2, 2, 3, 64, 64), u8, gen),
+                    [2, 2],
+                    torch.tensor([[0, 1], [0, 1]]),
+                ),
+                (
+                    [
+                        rand_px((1, 3, 64, 64), u8, gen),
+                        rand_px((2, 3, 64, 64), u8, gen),
+                    ],
+                    [1, 2],
+                    [torch.tensor([0]), torch.tensor([0, 1])],
+                ),
+            ):
+                check(
+                    mgr,
+                    m,
+                    {
+                        "pixel_values_flat_video": pv_vid,
+                        "video_num_patches": torch.tensor(n_patches),
+                        "frames_indices": f_idx,
+                        "frame_duration_ms": torch.tensor([500, 500]),
+                    },
+                    hits=2,
+                )
+            # Budget overflow (5 tiles = 20 tokens > 16) falls back to eager.
+            check(mgr, m, img_b(t5, [5]), hits=0, misses=1)
+
+        # Guards: EVS, StageMissingLayer, CPU offload.
+        m.video_pruning_rate = 0.5
+        assert m.get_encoder_cudagraph_config().modalities == ["image"]
+        m.video_pruning_rate = None
+        saved_vm = m.vision_model
+        m.vision_model = StageMissingLayer("vision_tower", saved_vm)
+        assert m.get_encoder_cudagraph_config().modalities == []
+        m.vision_model = saved_vm
+        with gpu_sync_allowed():
+            m.mlp1[1].to("cpu")
+        assert m.get_encoder_cudagraph_config().modalities == []
+
+    # 2) Dynamic-resolution NemotronH_Omni_Reasoning_V3 with vision_final_layernorm.
+    if dyn_backend is not None:
+        with torch.inference_mode():
+            for do_norm in (True, False):
+                m_dyn, mgr_dyn = build_model(
+                    f"d_{do_norm}", True, do_norm, [8, 16], dyn_backend
+                )
+                assert m_dyn.get_encoder_cudagraph_config().modalities == ["image"]
+                u8 = m_dyn._encoder_input_dtype == torch.uint8
+                gen = torch.Generator(device=device).manual_seed(7)
+
+                def make_dyn(sizes, *, _u8=u8, _gen=gen):
+                    patches = [(h // 16) * (w // 16) for h, w in sizes]
+                    return {
+                        "pixel_values_flat": rand_px(
+                            (sum(patches), 3 * 16 * 16), _u8, _gen
+                        ),
+                        "image_num_patches": torch.tensor(patches),
+                        "imgs_sizes": sizes,
+                        "num_tokens_per_image": [p // 4 for p in patches],
+                    }
+
+                # Mixed aspect ratios [1, 2, 6] = 9 tok (budget 16); (96, 64) > 64
+                # exercises CPE interpolation.
+                cg_dyn = check(
+                    mgr_dyn, m_dyn, make_dyn([(32, 32), (64, 32), (96, 64)]), hits=3
+                )
+                saved_dyn = [t.clone() for t in cg_dyn]
+                check(mgr_dyn, m_dyn, make_dyn([(64, 64)]), hits=1)
+                assert_retained(cg_dyn, saved_dyn)
+                # Oversized batch (18 tokens > 16) falls back to eager.
+                check(mgr_dyn, m_dyn, make_dyn([(96, 64)] * 3), hits=0, misses=3)
 
 
 @pytest.mark.core_model
