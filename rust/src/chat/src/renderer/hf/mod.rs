@@ -259,12 +259,10 @@ impl HfChatRenderer {
         request: &ChatRequest,
     ) -> Result<RenderedPrompt> {
         let lowered = effective_template.developer_role().lower(&request.messages);
-        let content_format = effective_template.content_format_for(&lowered);
         let mut messages = to_template_messages(
             &lowered,
             &request.tool_context,
-            content_format,
-            effective_template.renders_tool_references(content_format),
+            effective_template,
             self.multimodal.as_ref(),
         )?;
 
@@ -283,7 +281,6 @@ impl HfChatRenderer {
             (!request.listed_tools().is_empty()).then(|| to_template_tools(request.listed_tools()));
         trace!(
             message_count = messages.len(),
-            ?content_format,
             ?messages,
             ?tools,
             "applying chat template"
@@ -432,18 +429,18 @@ struct TemplateToolDefinition {
 fn to_template_messages<'a>(
     messages: &'a [ChatMessage],
     tool_context: &ResolvedToolContext,
-    content_format: ChatTemplateContentFormat,
-    renders_tool_references: bool,
+    template: &CompiledChatTemplate,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<Vec<TemplateMessage<'a>>> {
     messages
         .iter()
         .map(|message| {
+            let content_format = template.content_format_for(message);
             to_template_message(
                 message,
                 tool_context,
                 content_format,
-                renders_tool_references,
+                template.renders_tool_references(content_format),
                 multimodal,
             )
         })
@@ -1727,7 +1724,7 @@ mod tests {
         expect![[r#"
             (
                 "<user>a[IMG]b",
-                "<system>policy<user>a\n<image>\nb",
+                "<system>policy<user>a[IMG]b",
             )
         "#]]
         .assert_debug_eq(&(render(&image_request()), render(&with_system)));
