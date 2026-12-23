@@ -399,7 +399,9 @@ void fused_muse_spark_qknorm_rope_kv_insert(
     std::optional<torch::stable::Tensor> k_scale,
     std::optional<torch::stable::Tensor> v_scale,
     std::optional<torch::stable::Tensor> q_fp8_out,
-    std::optional<torch::stable::Tensor> q_scale);
+    std::optional<torch::stable::Tensor> q_scale,
+    std::optional<torch::stable::Tensor> q_weight,
+    std::optional<torch::stable::Tensor> k_weight);
 
 // Horizontally-fused MiniMax-M3 QK-norm + partial NeoX RoPE (+ optional KV /
 // index-cache insert). Dense layer: norm+RoPE only; sparse layer: also packs
@@ -516,6 +518,24 @@ void beam_allreduce(torch::stable::Tensor const& input,
                     int64_t world, int64_t rank);
 #endif
 
+#ifdef VLLM_ENABLE_ERGO_KERNELS
+void ergo_allreduce_norm(
+    torch::stable::Tensor const& branch,
+    std::optional<torch::stable::Tensor> shared,
+    std::optional<torch::stable::Tensor> shared_scale,
+    torch::stable::Tensor const& post_weight,
+    torch::stable::Tensor const& branch_coef,
+    torch::stable::Tensor const& residual_coef,
+    torch::stable::Tensor const& residual,
+    torch::stable::Tensor const& next_weight, double eps,
+    torch::stable::Tensor& residual_out, torch::stable::Tensor& next_input,
+    std::optional<torch::stable::Tensor> next_q,
+    std::optional<torch::stable::Tensor> next_scale,
+    std::optional<torch::stable::Tensor> next_scale_swizzled,
+    int64_t buffer_ptrs, torch::stable::Tensor& flags, int64_t multicast_ptr,
+    int64_t local_ptr, int64_t world, int64_t rank, bool one_shot);
+#endif
+
 #ifdef VLLM_ENABLE_INKLING2_KERNELS
 void inkling2_allreduce_conv_mix(
     std::optional<torch::stable::Tensor> x,
@@ -605,6 +625,14 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
                           const torch::stable::Tensor& seqLens,
                           torch::stable::Tensor& indices, int64_t numRows,
                           int64_t stride0, int64_t stride1, int64_t topK);
+
+#ifdef USE_ROCM
+void top_k_per_row_decode_remap(const torch::stable::Tensor& logits,
+                                const torch::stable::Tensor& seqLens,
+                                torch::stable::Tensor& indices,
+                                const torch::stable::Tensor& positions,
+                                int64_t block);
+#endif
 
 void persistent_topk(const torch::stable::Tensor& logits,
                      const torch::stable::Tensor& lengths,
@@ -749,13 +777,6 @@ void dynamic_per_token_scaled_fp8_quant(
     std::optional<torch::stable::Tensor> const& scale_ub);
 
 // GPTQ kernels (shared CUDA/ROCm)
-torch::stable::Tensor gptq_gemm(torch::stable::Tensor a,
-                                torch::stable::Tensor b_q_weight,
-                                torch::stable::Tensor b_gptq_qzeros,
-                                torch::stable::Tensor b_gptq_scales,
-                                bool use_exllama, bool use_v2_format,
-                                int64_t bit);
-
 void gptq_shuffle(torch::stable::Tensor q_weight, int64_t bit);
 
 // Cache ops (shared CUDA/ROCm)
@@ -805,19 +826,19 @@ void hisparse_resolve_residency(
     torch::stable::Tensor& device_global_indices,
     torch::stable::Tensor& lru_slots,
     std::optional<torch::stable::Tensor> const& request_state_indices,
-    int64_t region_stride, int64_t max_union_rows,
+    int64_t hot_buffer_stride, int64_t max_union_rows,
     std::optional<torch::stable::Tensor> const& stats,
     std::optional<torch::stable::Tensor> const& attention_indices,
     int64_t attention_block_stride,
     std::optional<torch::stable::Tensor> const& request_ids,
-    std::optional<torch::stable::Tensor> const& source_block_table,
-    int64_t source_block_size,
+    std::optional<torch::stable::Tensor> const& host_block_table,
+    int64_t host_block_size,
     std::optional<torch::stable::Tensor> const& valid_counts,
     std::optional<torch::stable::Tensor> const& swap_host_physical_rows,
     std::optional<torch::stable::Tensor> const& swap_device_physical_rows,
     std::optional<torch::stable::Tensor> const& swap_counts,
-    std::optional<torch::stable::Tensor> const& resident_block_table,
-    int64_t resident_block_size,
+    std::optional<torch::stable::Tensor> const& device_block_table,
+    int64_t device_block_size,
     std::optional<torch::stable::Tensor> const& num_valid_rows);
 
 void hisparse_invalidate_written_slots(
@@ -825,7 +846,7 @@ void hisparse_invalidate_written_slots(
     torch::stable::Tensor const& request_state_indices,
     torch::stable::Tensor const& req_id_per_token,
     torch::stable::Tensor const& written_slots, int64_t num_state_rows,
-    int64_t region_stride);
+    int64_t hot_buffer_stride);
 
 void hisparse_gather_plan(torch::stable::Tensor const& host_cache,
                           torch::stable::Tensor& hot_cache,
@@ -887,7 +908,8 @@ void cp_gather_and_upconvert_fp8_kv_cache(
     std::optional<torch::stable::Tensor> host_row_ids = std::nullopt,
     std::optional<torch::stable::Tensor> device_row_ids = std::nullopt);
 
-// Gather and upconvert an nvfp4_ds_mla KV cache to a BF16 workspace
+// Gather and upconvert an nvfp4_ds_mla or dense-MLA nvfp4 KV cache to a BF16
+// workspace
 void cp_gather_and_upconvert_nvfp4_kv_cache(
     torch::stable::Tensor const& src_cache,         // [NUM_BLOCKS, BLOCK_SIZE,
                                                     // 352]
@@ -895,7 +917,9 @@ void cp_gather_and_upconvert_nvfp4_kv_cache(
     torch::stable::Tensor const& block_table,       // [BATCH, BLOCK_INDICES]
     torch::stable::Tensor const& workspace_starts,  // [BATCH]
     int64_t batch_size,
-    std::optional<torch::stable::Tensor> seq_starts = std::nullopt);
+    std::optional<torch::stable::Tensor> seq_starts = std::nullopt,
+    const std::string& kv_cache_dtype = "nvfp4_ds_mla",
+    std::optional<torch::stable::Tensor> scale = std::nullopt);
 
 // Indexer K quantization and cache function
 void indexer_k_quant_and_cache(

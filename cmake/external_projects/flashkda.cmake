@@ -1,5 +1,5 @@
 cuda_archs_for_compiler(FLASH_KDA_ARCHS "${CUDA_ARCHS}"
-  12.0: 9.0a
+  9.0a
   12.9: 10.0a 10.3a 12.0a
   13.0: 10.0f 12.0f # overrides 10.0a 10.3a 12.0a
 )

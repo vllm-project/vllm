@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 from typing import TYPE_CHECKING, Any, get_args
 
 from vllm.config.speculative import MTPModelTypes
@@ -53,6 +54,15 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
         # the original path in model_weights), so the draft model can load
         # weights from the same source as the target model.
         return target.model_weights or target.model
+
+    @classmethod
+    def draft_quantization_config(cls, spec: "SpeculativeConfig") -> Any:
+        # The draft layers come from the target checkpoint: with the target's
+        # quantization they also take its --quantization-config overrides.
+        target = spec.target_model_config
+        if target is None or spec.quantization != target.quantization:
+            return None
+        return copy.deepcopy(target.quantization_config)
 
     @classmethod
     def transformers_backend_hf_overrides(

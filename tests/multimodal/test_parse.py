@@ -71,6 +71,23 @@ def test_parse_audio_tensor_detaches_before_numpy(requires_grad):
     np.testing.assert_array_equal(items.get(0), audio.detach().numpy())
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("use_torch", [False, True])
+def test_parse_2d_audio_is_one_item(use_torch):
+    """A 2-D waveform is one multi-channel clip, not a batch of mono clips.
+
+    `normalize_audio` documents (channels, time) and (time, channels) as a
+    single clip. Iterating the array instead produced one item per row, which
+    later failed the item-count check against the single audio placeholder.
+    """
+    audio = torch.zeros(16, 2) if use_torch else np.zeros((16, 2))
+
+    items = MultiModalDataParser().parse_mm_data({"audio": audio})["audio"]
+
+    assert len(items) == 1
+    assert items.get(0).shape == (16, 2)
+
+
 @pytest.mark.parametrize(
     "modality,shape",
     [
@@ -193,11 +210,13 @@ def test_parse_image_preserves_rgb_tensor():
 
 
 @pytest.mark.skip_global_cleanup
-def test_parse_image_tensor_dispatch():
-    """uint8 HWC tensors are images; float 3-D tensors stay embeddings."""
-    image = torch.zeros((H, W, 3), dtype=torch.uint8)
+@pytest.mark.parametrize("shape", [(H, W, 3), (3, H, W), (1, H, W)])
+def test_parse_image_tensor_dispatch(shape):
+    """uint8 HWC/CHW tensors are images; float 3-D tensors stay embeddings."""
+    image = torch.zeros(shape, dtype=torch.uint8)
     items = MultiModalDataParser().parse_mm_data({"image": image})["image"]
     assert isinstance(items, ImageProcessorItems)
+    assert items.get_image_size(0) == (W, H)
 
     embeds = torch.zeros((2, 4, 8), dtype=torch.float32)
     items = MultiModalDataParser().parse_mm_data({"image": embeds})["image"]
@@ -262,6 +281,33 @@ def test_parse_video_preserves_positive_stride_numpy_array():
     view = video[:, :, ::2]
 
     items = MultiModalDataParser().parse_mm_data({"video": view})["video"]
+
+    assert items.get(0) is view
+
+
+@pytest.mark.parametrize("orig_sr", [None, 16000, 48000])
+@pytest.mark.skip_global_cleanup
+def test_parse_audio_normalizes_negative_strides(orig_sr):
+    """Reversed NumPy audio is contiguous before resampling and HF processors."""
+    audio = np.linspace(-1, 1, 480, dtype=np.float32)
+    flipped = np.flip(audio)
+    data = flipped if orig_sr is None else (flipped, orig_sr)
+
+    parser = MultiModalDataParser(target_sr=16000)
+    parsed = parser.parse_mm_data({"audio": data})["audio"].get(0)
+
+    assert all(stride >= 0 for stride in parsed.strides)
+    if orig_sr != 48000:
+        assert parsed.flags.c_contiguous
+        np.testing.assert_array_equal(parsed, flipped)
+
+
+@pytest.mark.skip_global_cleanup
+def test_parse_audio_preserves_positive_stride_numpy_array():
+    """Positive-stride arrays remain zero-copy through audio parsing."""
+    view = np.zeros(480, dtype=np.float32)[::2]
+
+    items = MultiModalDataParser().parse_mm_data({"audio": view})["audio"]
 
     assert items.get(0) is view
 
