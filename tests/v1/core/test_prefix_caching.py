@@ -4413,6 +4413,65 @@ def test_shared_prefix_lookup_tracks_growth_and_eviction():
     assert manager.get_num_cached_tokens(sibling) == 0
 
 
+def test_shared_prefix_lookup_reuses_snapshot(monkeypatch):
+    """Once two lookups end on the same block, siblings only probe the block
+    after the shared prefix, and every other lookup still walks the cache."""
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(16, 10), max_model_len=128, hash_block_size=16
+    )
+    num_probes = 0
+    get_one_block = BlockHashToBlockMap.get_one_block
+
+    def counting_get_one_block(self, key):
+        nonlocal num_probes
+        num_probes += 1
+        return get_one_block(self, key)
+
+    monkeypatch.setattr(BlockHashToBlockMap, "get_one_block", counting_get_one_block)
+
+    def lookup(prompt: list[int], max_hit: int | None = None) -> tuple[list[int], int]:
+        """Return the hit block IDs and the number of cache probes."""
+        nonlocal num_probes
+        num_probes = 0
+        request = make_request("lookup", prompt, 16, sha256)
+        blocks, hit, _ = manager.get_computed_blocks(request, max_hit)
+        block_ids = blocks.get_block_ids()[0]
+        assert hit == 16 * len(block_ids)
+        # The caller owns the returned list: this must not affect later lookups.
+        if block_ids:
+            blocks.blocks[0].clear()
+        return block_ids, num_probes
+
+    common = list(range(64))
+    seed = make_request("seed", common, 16, sha256)
+    assert manager.allocate_slots(seed, 64) is not None
+    manager.free(seed)
+
+    # Two full walks (4 hits and a miss), then one probe per sibling.
+    assert lookup(common + [100] * 17) == ([1, 2, 3, 4], 5)
+    assert lookup(common + [101] * 17) == ([1, 2, 3, 4], 5)
+    for token in range(102, 106):
+        assert lookup(common + [token] * 17) == ([1, 2, 3, 4], 1)
+    # Nothing to probe after the prefix if the lookup is capped at its end.
+    assert lookup(common + [106]) == ([1, 2, 3, 4], 0)
+
+    # Capped inside the prefix, or diverging from it: the snapshot is not used,
+    # but is kept for the next sibling.
+    assert lookup(common + [107] * 17, max_hit=32) == ([1, 2], 2)
+    assert lookup(common[:16] + [108] * 65) == ([1], 2)
+    assert lookup([109] * 81) == ([], 1)
+    assert lookup(common + [110] * 17) == ([1, 2, 3, 4], 1)
+
+    # Reallocating the tail block of the prefix (after the 5 unused blocks).
+    assert 4 in [b.block_id for b in manager.block_pool.get_new_blocks(6)]
+    assert lookup(common + [111] * 17) == ([1, 2, 3], 4)
+    assert lookup(common + [112] * 17) == ([1, 2, 3], 4)
+    assert lookup(common + [113] * 17) == ([1, 2, 3], 1)
+    # Evicting a block in the middle of the prefix.
+    manager.evict_blocks({2})
+    assert lookup(common + [114] * 17) == ([1], 2)
+
+
 def test_reset_prefix_cache():
     block_size = 16
     manager = make_kv_cache_manager(
