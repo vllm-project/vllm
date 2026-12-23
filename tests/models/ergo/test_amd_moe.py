@@ -621,7 +621,8 @@ def test_shared_push_matches_two_partials(vllm_runner, tmp_path: Path, monkeypat
     config = M.CONFIG | {"num_hidden_layers": 1, "num_dense_blocks": 0}
     (tmp_path / "config.json").write_text(json.dumps(config))
     prompts = [
-        TokensPrompt(prompt_token_ids=list(range(2, 2 + n))) for n in (18, 72, 144, 250)
+        TokensPrompt(prompt_token_ids=list(range(2, 2 + n)))
+        for n in (18, 72, 144, 250, 300, 432, 512)
     ]
     params = SamplingParams(
         max_tokens=1, temperature=0.0, prompt_logprobs=0, detokenize=False
