@@ -382,7 +382,9 @@ def test_bmm_matches_dequantized_matmul(
     )
 
 
-def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
+def _bmm_a16_matches_reference(
+    weight, weight_scale, tile, k, counts, nvfp4, gather: bool = True
+):
     assert nvfp4_bmm is not None
     plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
     act = torch.randn(plan.rows, k, device="cuda").bfloat16()
@@ -401,8 +403,8 @@ def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
         dtype=torch.int32,
         device="cuda",
     )
-    # Layout rows read reversed activation rows, as a gather.
-    row_index = torch.arange(plan.rows, device="cuda").flip(0).int()
+    # Layout rows read reversed activation rows when gathering, else layout rows.
+    row_index = torch.arange(plan.rows, device="cuda").flip(0).int() if gather else None
     out = nvfp4_bmm.bmm_a16(
         act,
         weight,
@@ -416,7 +418,7 @@ def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
     dequant = dequant_nvfp4 if nvfp4 else dequant_mxfp8
     index = torch.tensor([r for r, _ in rows], device="cuda")
     expert = torch.tensor([e for _, e in rows], device="cuda")
-    a = act.double()[row_index.long()[index]]
+    a = act.double()[row_index.long()[index] if row_index is not None else index]
     w = dequant(weight, weight_scale).double()[expert]
     ref = torch.einsum("rk,rnk->rn", a, w)
     if expert_scale is not None:
@@ -965,7 +967,13 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool)
 
     # Within each tile (and the decode GEMV's power-of-two rows): the fused
     # (<= 4 and 5..16 tokens) and separate routing paths.
-    for sizes in ([3, 4], [7, 16], [70, 97, 113], [200, 233, 301], [900, 1500, 2047]):
+    for sizes in (
+        [3, 4],
+        [7, 16],
+        [24, 64, 97, 113],
+        [200, 233, 301],
+        [900, 1500, 2047],
+    ):
         moe(torch.randn(sizes[0], 512, device="cuda").bfloat16())
         torch.accelerator.synchronize()
         before = compiled()
@@ -986,31 +994,38 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool)
 
 @pytest.mark.skipif(not _is_rocm, reason="ROCm WxA16 expert kernels")
 def test_bmm_a16_multi_row_and_rdna4_no_spills():
-    """Multi-row GEMV (`max_rows <= 4`) and hybrid (`5..64`) `bmm_a16` match
-    the fp64 reference on all ROCm GPUs; on RDNA4, every compiled specialization
-    must have zero register spills (`n_spills == 0`) to avoid the AMDGPU
-    spiller hazard (llvm/llvm-project#225054)."""
+    """Multi-row GEMV (`max_rows <= 4`) and GEMM (`> 4`) `bmm_a16` match the
+    fp64 reference across `GATHER=True/False`; on RDNA4, every compiled
+    specialization must have zero register spills (`n_spills == 0`) to avoid
+    the AMDGPU spiller hazard (llvm/llvm-project#225054)."""
     from vllm.platforms.rocm import on_rdna4
 
     assert nvfp4_bmm is not None
     torch.manual_seed(0)
+    # (N, K, nvfp4, gather, tile, counts): covers w13 (gather) and w2 (no
+    # gather) across GEMV (1/2/4) and GEMM (8/16/64).
     cases = [
-        (2304, 2304, True, 16, [1, 1, 1, 1]),
-        (2304, 2304, True, 16, [2, 1, 2, 1]),
-        (2304, 2304, True, 16, [4, 2, 1, 3]),
-        (2304, 2304, True, 16, [1, 2, 4, 8]),
-        (2304, 2304, True, 32, [1, 4, 16, 3]),
-        (2304, 2304, True, 64, [1, 4, 64, 2]),
-        (2304, 1152, False, 16, [1, 1, 1, 1]),
-        (2304, 1152, False, 16, [2, 1, 2, 1]),
-        (2304, 1152, False, 16, [4, 2, 1, 3]),
-        (2304, 1152, False, 16, [1, 2, 4, 8]),
-        (2304, 1152, False, 64, [1, 4, 64, 2]),
+        (2304, 2304, True, True, 16, [1, 1, 1, 1]),
+        (2304, 2304, True, True, 16, [2, 1, 2, 1]),
+        (2304, 2304, True, True, 16, [4, 2, 1, 3]),
+        (2304, 2304, True, True, 16, [1, 2, 4, 8]),
+        (2304, 2304, True, True, 32, [1, 4, 16, 3]),
+        (2304, 2304, True, True, 64, [1, 4, 64, 2]),
+        (2304, 1152, True, False, 16, [1, 1, 1, 1]),
+        (2304, 1152, True, False, 16, [4, 2, 1, 3]),
+        (2304, 1152, True, False, 16, [1, 2, 4, 8]),
+        (2304, 1152, True, False, 64, [1, 4, 64, 2]),
+        (2304, 1152, False, True, 16, [1, 1, 1, 1]),
+        (2304, 1152, False, True, 16, [2, 1, 2, 1]),
+        (2304, 1152, False, True, 16, [4, 2, 1, 3]),
+        (2304, 1152, False, True, 16, [1, 2, 4, 8]),
+        (2304, 1152, False, False, 16, [4, 2, 1, 3]),
+        (2304, 1152, False, False, 64, [1, 4, 64, 2]),
     ]
-    for n, k, nvfp4, tile, counts in cases:
+    for n, k, nvfp4, gather, tile, counts in cases:
         random_q = random_nvfp4 if nvfp4 else random_mxfp8
         w, ws = random_q(len(counts), n, k)
-        _bmm_a16_matches_reference(w, ws, tile, k, counts, nvfp4)
+        _bmm_a16_matches_reference(w, ws, tile, k, counts, nvfp4, gather=gather)
     torch.accelerator.synchronize()
     if on_rdna4():
         for kernel in (nvfp4_bmm._a16_gemv_kernel, nvfp4_bmm._a16_gemm_kernel):
@@ -1166,7 +1181,7 @@ def test_e4m3_decode_and_scale_edge_cases():
             torch.testing.assert_close(out_e2m1[row, :16], e2m1_vals, atol=0, rtol=0)
             torch.testing.assert_close(out_e2m1[row, 16:32], e2m1_vals, atol=0, rtol=0)
 
-    # NVFP4 `bmm` (`_nvfp4_gemm_kernel`) via `_dequant`.
+    # NVFP4 `bmm` (`_nvfp4_gemm_kernel`) via `_dequant_nvfp4`.
     plan, tiles = single_expert_tiles(1)
     act_q = torch.zeros((plan.rows, k // 2), dtype=torch.uint8, device="cuda")
     act_q[0, 0] = 0x02  # low nibble = 1.0, high nibble = 0.0

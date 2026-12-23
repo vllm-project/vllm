@@ -29,21 +29,6 @@ from .triton_bmm import ExpertPlan
 
 
 @triton.jit
-def _e2m1_to_fp16(code):
-    """fp16 values of e2m1 codes (the low 4 bits of `code`, uint8)."""
-    code = code.to(tl.uint16)
-    mag = code & 7
-    # 0, 0.5, then (1 + m / 2) * 2^(e - 1) for exponent e = mag >> 1 >= 1.
-    bits = tl.where(
-        mag >= 2,
-        (((mag >> 1) + 14) << 10) | ((mag & 1) << 9),
-        tl.where(mag == 1, 0x3800, 0),
-    )
-    bits = (bits | ((code & 8) << 12)).to(tl.uint16)
-    return bits.to(tl.float16, bitcast=True)
-
-
-@triton.jit
 def _e2m1_to_fp32_scaled(code):
     """fp32 values times 2^-14 of e2m1 codes (the low 4 bits of uint16
     `code`): the magnitude bits placed as fp16 exponent and mantissa bits
@@ -64,18 +49,6 @@ def _e4m3_to_fp32_scaled(code):
     bits = (mag << 7) | ((code & 0x80) << 8)
     bits = tl.where(mag == 0x7F, bits | 0x7E00, bits).to(tl.uint16)
     return bits.to(tl.float16, bitcast=True).to(tl.float32)
-
-
-@triton.jit
-def _dequant(packed, scales, ROWS: tl.constexpr, BK: tl.constexpr):
-    """`fp16` `(ROWS, BK)` values of `uint8` packed e2m1 pairs
-    `(ROWS, BK // 2)` (low nibble first) with `fp8_e4m3fn` `scales`
-    `(ROWS, BK // 16)`."""
-    values = tl.join(_e2m1_to_fp16(packed & 0xF), _e2m1_to_fp16(packed >> 4))
-    values = tl.reshape(values, (ROWS, BK))
-    scales = (_e4m3_to_fp32_scaled(scales) * 256.0).to(tl.float16)
-    scales = tl.broadcast_to(scales[:, :, None], (ROWS, BK // 16, 16))
-    return values * tl.reshape(scales, (ROWS, BK))
 
 
 @triton.jit
@@ -124,7 +97,6 @@ def _a16_gemm_kernel(
     BK: tl.constexpr,
     GATHER: tl.constexpr,
     NVFP4: tl.constexpr,
-    SKIP_SKINNY_MAX: tl.constexpr = 0,
 ):
     tile = tl.program_id(0)
     if tile >= tl.load(Tiles + 2 * max_ctas):
@@ -132,13 +104,6 @@ def _a16_gemm_kernel(
     expert = tl.load(Tiles + tile).to(tl.int64)
     row_start = tile * TILE
     row_end = tl.minimum(tl.load(Tiles + max_ctas + tile), row_start + TILE)
-    if SKIP_SKINNY_MAX > 0:
-        # TILE > SKIP_SKINNY_MAX guarantees first_tile & (rows <= SKIP_SKINNY_MAX)
-        # holds iff the expert's total routed count is <= SKIP_SKINNY_MAX.
-        prev_expert = tl.load(Tiles + tile - 1, tile > 0, other=-1).to(tl.int64)
-        first_tile = (tile == 0) | (prev_expert != expert)
-        if first_tile & ((row_end - row_start) <= SKIP_SKINNY_MAX):
-            return
     m_start = row_start + tl.program_id(1) * BM
     if m_start >= row_end:
         return
@@ -205,7 +170,6 @@ def _a16_gemv_kernel(
     BK: tl.constexpr,
     GATHER: tl.constexpr,
     NVFP4: tl.constexpr,
-    SKINNY_MAX: tl.constexpr = 0,
 ):
     # For experts with at most ROWS routed rows, dequantize contiguous weight
     # and scale groups once per K block and loop only over active rows.
@@ -216,11 +180,6 @@ def _a16_gemv_kernel(
     row_start = tile * TILE
     row_end = tl.minimum(tl.load(Tiles + max_ctas + tile), row_start + TILE)
     m_e = row_end - row_start
-    if SKINNY_MAX > 0:
-        prev_expert = tl.load(Tiles + tile - 1, tile > 0, other=-1).to(tl.int64)
-        first_tile = (tile == 0) | (prev_expert != expert)
-        if (~first_tile) | (m_e > SKINNY_MAX):
-            return
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
     col_mask = cols < N
     w_rows = expert * N + cols.to(tl.int64)
@@ -267,10 +226,8 @@ def _a16_gemv_kernel(
     )
 
 
-# Most rows per expert handled by the GEMV path, and the largest batch size
-# where a hybrid per-expert GEMV + GEMM split beats pure GEMM on RDNA4.
+# Most rows per expert handled by the GEMV path.
 GEMV_MAX_ROWS = 4
-HYBRID_MAX_ROWS = 64
 
 
 def bmm_a16(
@@ -288,7 +245,7 @@ def bmm_a16(
     `row_index[r]` for layout row `r`, or row `r`) by each tile's expert,
     with NVFP4 (uint8 `weight`, scaled by `expert_scale` per expert) or
     MXFP8 weights. `max_rows`, when given, must upper-bound every tile's
-    active rows (a batch's tokens); experts with up to `GEMV_MAX_ROWS` rows
+    active rows (a batch's tokens); batches with `max_rows <= GEMV_MAX_ROWS`
     take a GEMV path."""
     nvfp4 = weight.dtype == torch.uint8
     num_experts, n = weight.shape[:2]
@@ -303,38 +260,11 @@ def bmm_a16(
         assert weight_scale.dtype == torch.uint8
     out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     tile = plan.tile
-    rdna4 = on_rdna4()
     gemv = (
         (config is None or "BM" not in config)
         and max_rows is not None
         and 0 < max_rows <= min(GEMV_MAX_ROWS, tile)
     )
-    hybrid = (
-        rdna4
-        and config is None
-        and max_rows is not None
-        and GEMV_MAX_ROWS < max_rows <= HYBRID_MAX_ROWS
-        and tile > GEMV_MAX_ROWS
-    )
-    gemv_bk = 256 if k % 256 == 0 else (128 if k % 128 == 0 else 64)
-    gemv_cfg = dict(BN=8, BK=gemv_bk, num_warps=1, num_stages=1)
-    block_m = min(max(tile, 16), 64)
-    if rdna4:
-        gemm_cfg = dict(
-            BM=block_m,
-            BN=64,
-            BK=64 if (block_m == 64 or k % 128 != 0) else 128,
-            num_warps=4,
-            num_stages=2 if block_m == 64 else 1,
-        )
-    else:
-        gemm_cfg = dict(
-            BM=block_m,
-            BN=64,
-            BK=128 if k % 128 == 0 else 64,
-            num_warps=4,
-            num_stages=2,
-        )
     args = (act, row_index, expert_scale, weight, weight_scale, out, tiles)
     base = dict(
         max_ctas=plan.max_ctas,
@@ -345,38 +275,31 @@ def bmm_a16(
         NVFP4=nvfp4,
     )
     if gemv:
+        gemv_bk = 256 if k % 256 == 0 else (128 if k % 128 == 0 else 64)
+        gemv_cfg = dict(BN=8, BK=gemv_bk, num_warps=1, num_stages=1)
         gemv_cfg.update(config or {})
         assert k % gemv_cfg["BK"] == 0
+        rows = triton.next_power_of_2(max_rows)
         grid: tuple[int, ...] = (plan.max_ctas, triton.cdiv(n, gemv_cfg["BN"]))
-        _a16_gemv_kernel[grid](
-            *args,
-            ROWS=triton.next_power_of_2(max_rows),
-            SKINNY_MAX=0,
-            **base,
-            **gemv_cfg,
-        )
-    elif hybrid:
-        assert k % gemv_cfg["BK"] == 0 and k % gemm_cfg["BK"] == 0
-        _a16_gemv_kernel[(plan.max_ctas, triton.cdiv(n, gemv_cfg["BN"]))](
-            *args,
-            ROWS=GEMV_MAX_ROWS,
-            SKINNY_MAX=GEMV_MAX_ROWS,
-            **base,
-            **gemv_cfg,
-        )
-        _a16_gemm_kernel[
-            (
-                plan.max_ctas,
-                triton.cdiv(tile, gemm_cfg["BM"]),
-                triton.cdiv(n, gemm_cfg["BN"]),
-            )
-        ](
-            *args,
-            SKIP_SKINNY_MAX=GEMV_MAX_ROWS,
-            **base,
-            **gemm_cfg,
-        )
+        _a16_gemv_kernel[grid](*args, ROWS=rows, **base, **gemv_cfg)
     else:
+        block_m = min(max(tile, 16), 64)
+        if on_rdna4():
+            gemm_cfg = dict(
+                BM=block_m,
+                BN=64,
+                BK=64 if (block_m == 64 or k % 128 != 0) else 128,
+                num_warps=4,
+                num_stages=2 if block_m == 64 else 1,
+            )
+        else:
+            gemm_cfg = dict(
+                BM=block_m,
+                BN=64,
+                BK=128 if k % 128 == 0 else 64,
+                num_warps=4,
+                num_stages=2,
+            )
         gemm_cfg.update(config or {})
         assert k % gemm_cfg["BK"] == 0
         grid = (
@@ -384,7 +307,7 @@ def bmm_a16(
             triton.cdiv(tile, gemm_cfg["BM"]),
             triton.cdiv(n, gemm_cfg["BN"]),
         )
-        _a16_gemm_kernel[grid](*args, SKIP_SKINNY_MAX=0, **base, **gemm_cfg)
+        _a16_gemm_kernel[grid](*args, **base, **gemm_cfg)
     return out
 
 
@@ -436,8 +359,8 @@ def _nvfp4_gemm_kernel(
             col_mask[:, None],
         )
         acc = tl.dot(
-            _dequant(a, a_scale, BM, BK),
-            tl.trans(_dequant(w, w_scale, BN, BK)),
+            _dequant_nvfp4(a, a_scale, BM, BK).to(tl.float16),
+            tl.trans(_dequant_nvfp4(w, w_scale, BN, BK).to(tl.float16)),
             acc,
         )
     acc *= tl.load(RowScale + rows, valid, other=0)[:, None]
