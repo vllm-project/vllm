@@ -41,6 +41,12 @@ def test_resample_audio_pyav(dummy_audio):
     assert np.all(out_same == dummy_audio)
 
 
+def test_resample_audio_pyav_non_contiguous_stereo():
+    audio = np.tile(np.array([0.25, -0.25], dtype=np.float32), (1600, 1)).T
+    out = resample_audio_pyav(audio, orig_sr=16000, target_sr=8000)
+    np.testing.assert_allclose(out, audio[:, ::2], atol=1e-4)
+
+
 def test_resample_audio_scipy(dummy_audio):
     out_down = resample_audio_scipy(dummy_audio, orig_sr=4, target_sr=2)
     out_up = resample_audio_scipy(dummy_audio, orig_sr=2, target_sr=4)

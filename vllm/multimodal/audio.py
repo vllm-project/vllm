@@ -254,7 +254,7 @@ def resample_audio_pyav(
     # output frames; pad short inputs with zeros so we always get output,
     # then trim to the expected output length.
     _MIN_SAMPLES = 1024
-    audio_f32 = np.asarray(audio, dtype=np.float32)
+    audio_f32 = np.ascontiguousarray(audio, dtype=np.float32)
     if len(audio_f32) < _MIN_SAMPLES:
         audio_f32 = np.pad(audio_f32, (0, _MIN_SAMPLES - len(audio_f32)))
     audio_f32 = audio_f32.reshape(1, -1)
