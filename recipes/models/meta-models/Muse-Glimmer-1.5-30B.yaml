@@ -25,7 +25,7 @@ meta:
     mi355x: verified
     mi350x: verified
     mi325x: verified
-    mi300x: supported
+    mi300x: verified
     # Restricted profile: the NVFP4 checkpoint, weight-only, with the limits below.
     rtx_4090: verified
 
@@ -72,6 +72,11 @@ features:
         description: "The BF16 checkpoint's drafter, meta-models/Muse-Glimmer-1.5-30B-assistant."
         variants: [default]
         args: ["--max-num-seqs", "64", "--speculative-config", '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-assistant","num_speculative_tokens":15}']
+      dflash2_fp8_rocm:
+        label: "DFlash2 (MI325X FP8)"
+        description: "The BF16 DFlash2 drafter tuned for MI325X/MI300X online FP8: proposes 5 tokens per step with TRITON_ATTN for the non-causal sliding-window draft path and FULL_DECODE_ONLY graphs."
+        variants: [fp8_online]
+        args: ["--max-num-seqs", "64", "--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY","pass_config":{"fuse_norm_quant":false}}', "--speculative-config", '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-assistant","num_speculative_tokens":5,"attention_backend":"TRITON_ATTN"}']
       dflash2_nvfp4:
         label: "DFlash2"
         description: "The NVFP4 checkpoint's drafter, meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant."
@@ -134,12 +139,8 @@ variants:
     vram_minimum_gb: 40
     description: "BF16 checkpoint quantized online to per-channel FP8 (text and vision encoder; embeddings and lm_head stay BF16). Verified on MI325X with no accuracy regression vs BF16."
     supported_hardware: [mi325x, mi300x]
-    supported_features: [tool_calling, reasoning]
-    extra_env:
-      VLLM_ROCM_USE_AITER: "1"
+    supported_features: [tool_calling, reasoning, spec_decoding]
     extra_args:
-      - "--attention-backend"
-      - "ROCM_AITER_FA"
       - "--quantization"
       - "fp8_per_channel"
       # Workaround for AITER RMSNorm+quant fusion reading GemmaRMSNorm FP32 weights as BF16 (#67186).
@@ -230,7 +231,7 @@ notes:
     when:
       hardware: [amd]
     body: |
-      Serve the BF16 checkpoint (or `fp8_online` on MI325X/MI300X, which quantizes both text and vision encoder to per-channel FP8 at load time with `fuse_norm_quant: false` as a workaround for [#67186](https://github.com/vllm-project/vllm/pull/67186)). The NVFP4 checkpoint's attention, embedding and LM-head layers are W4A16 NVFP4, which only has a CUDA kernel, so it does not start on ROCm.
+      Serve the BF16 checkpoint (or `fp8_online` on MI325X/MI300X, which quantizes both text and vision encoder to per-channel FP8 at load time with `fuse_norm_quant: false` as a workaround for [#67186](https://github.com/vllm-project/vllm/pull/67186)). On `fp8_online`, optional DFlash2 speculative decoding uses `num_speculative_tokens: 5`, draft `attention_backend: "TRITON_ATTN"`, and `cudagraph_mode: "FULL_DECODE_ONLY"` for low-to-medium concurrency (`+88.2%` output throughput at `128/1K/c16`); at high concurrency (`8K/1K/c64`) it reduces TPOT (`-11.6%`) but lowers throughput (`-9.3%`), so leave it off when maximizing batch throughput. The NVFP4 checkpoint's attention, embedding and LM-head layers are W4A16 NVFP4, which only has a CUDA kernel, so it does not start on ROCm.
   - title: "RTX 4090"
     when:
       hardware: [rtx_4090]
