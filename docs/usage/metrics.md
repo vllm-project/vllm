@@ -81,6 +81,13 @@ Caveats to keep in mind when interpreting them:
 
 --8<-- "gen:metrics-simple-kv-offload"
 
+## Offloading Connector Metrics
+
+The `OffloadingConnector` metrics (`vllm:kv_offload_*`) are described in the KV
+offloading guide: [transfers and lookups](../features/kv_offloading_usage.md#transfer-and-lookup-metrics),
+[the CPU tier](../features/kv_offloading_usage.md#cpu-cache-occupancy-metrics) and
+[secondary tiers](../features/kv_offloading_usage.md#tiering-metrics).
+
 ## Model Flops Utilization (MFU) Performance Metrics
 
 These metrics are available via `--enable-mfu-metrics`:
