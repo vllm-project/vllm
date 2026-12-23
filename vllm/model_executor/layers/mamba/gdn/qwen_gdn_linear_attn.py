@@ -2966,14 +2966,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     0, prefill_state_indices.long(), 0
                 )
 
-            if split_non_spec and prefill_in_place:
+            if split_non_spec:
+                # Decode-first order, each part written to its own slice.
                 core_attn_out[:num_decode_tokens] = core_attn_out_decode.squeeze(0)
-            elif split_non_spec:
-                # Stitch the peeled decode outputs in front of the prefill
-                # outputs (decode-first order).
-                core_attn_out_non_spec = torch.cat(
-                    [core_attn_out_decode, core_attn_out_non_spec], dim=1
-                )
+                if not prefill_in_place:
+                    core_attn_out[prefill_slice] = core_attn_out_non_spec.squeeze(0)
+                    prefill_in_place = True
         elif attn_metadata.num_decodes > 0:
             core_attn_out_non_spec, last_recurrent_state = (
                 fused_sigmoid_gating_delta_rule_update(
