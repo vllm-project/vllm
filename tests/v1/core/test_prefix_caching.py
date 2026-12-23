@@ -4785,6 +4785,86 @@ def test_block_stored_event_aligns_tokens_and_parent_across_null_and_masked_gaps
     assert events[1].token_ids == list(range(2 * block_size, 3 * block_size))
 
 
+def test_block_stored_event_aligns_tokens_and_parent_across_masked_gap():
+    from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+
+    block_size = 4
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size, num_blocks=6),
+        max_model_len=8192,
+        enable_caching=True,
+        enable_kv_cache_events=True,
+        hash_block_size=block_size,
+    )
+    pool = manager.block_pool
+    req = make_request(
+        "req_masked_gap",
+        prompt_token_ids=list(range(block_size * 3)),
+        block_size=block_size,
+        hash_fn=sha256,
+    )
+
+    blocks = pool.get_new_blocks(3)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=3,
+        block_size=block_size,
+        kv_cache_group_id=0,
+        block_mask=[True, False, True],
+    )
+
+    events = manager.take_events()
+    assert len(events) == 2
+    assert isinstance(events[0], BlockStored)
+    assert isinstance(events[1], BlockStored)
+    assert len(events[0].block_hashes) == 1
+    assert events[0].parent_block_hash is None
+    assert events[0].token_ids == list(range(0, block_size))
+    assert len(events[1].block_hashes) == 1
+    assert events[1].parent_block_hash == maybe_convert_block_hash(req.block_hashes[1])
+    assert events[1].token_ids == list(range(2 * block_size, 3 * block_size))
+
+
+def test_block_stored_event_aligns_tokens_and_parent_with_leading_skipped_block():
+    from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+
+    block_size = 4
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size, num_blocks=5),
+        max_model_len=8192,
+        enable_caching=True,
+        enable_kv_cache_events=True,
+        hash_block_size=block_size,
+    )
+    pool = manager.block_pool
+    req = make_request(
+        "req_leading_skip",
+        prompt_token_ids=list(range(block_size * 2)),
+        block_size=block_size,
+        hash_fn=sha256,
+    )
+
+    blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=block_size,
+        kv_cache_group_id=0,
+        block_mask=[False, True],
+    )
+
+    events = manager.take_events()
+    assert len(events) == 1
+    assert isinstance(events[0], BlockStored)
+    assert len(events[0].block_hashes) == 1
+    assert events[0].parent_block_hash == maybe_convert_block_hash(req.block_hashes[0])
+    assert events[0].token_ids == list(range(block_size, 2 * block_size))
+
+
 def test_block_stored_event_session_id():
     block_size = 4
     session_id = "agent-session-1"
