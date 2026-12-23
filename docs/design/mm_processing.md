@@ -133,6 +133,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `nano-nemotron-omni`       | `NemotronH_Nano_Omni_Reasoning_V3`            | `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4` |
 | `nemotron-omni`            | `NemotronH_Omni_Reasoning_V3`                 | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` |
 | `nemotron-parse`           | `NemotronParseForConditionalGeneration`       | `nvidia/NVIDIA-Nemotron-Parse-2.0`, etc.              |
+| `nemotron-parse-3.5`       | `RadioMBartPrefixForCausalLM`                 | `nvidia/Nemotron-3.5-Parse`                           |
 | `opencua`                  | `OpenCUAForConditionalGeneration`             | `xlangai/OpenCUA-7B`                                  |
 | `openvla`                  | `OpenVLAForActionPrediction`                  | `openvla/openvla-7b`                                  |
 | `phi-4-reasoning-vision`   | `Phi4ForCausalLMV`                            | `microsoft/Phi-4-reasoning-vision-15B`                |

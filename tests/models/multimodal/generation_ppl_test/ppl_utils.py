@@ -29,6 +29,7 @@ def vqa_ppl_test(
     chat_template: str | None = None,
     processor=None,
     vllm_image_prefix_len: int | None = None,
+    skip_first_text_token: bool = False,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -142,6 +143,8 @@ def vqa_ppl_test(
                 if token_id in ignore_token_ids:
                     continue
                 token_log_probs.append(token_log_prob.logprob)
+            if skip_first_text_token:
+                token_log_probs = token_log_probs[1:]
 
             neg_log_likelihood = -torch.tensor(
                 token_log_probs, dtype=torch.float32, device="cpu"
