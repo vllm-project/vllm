@@ -1525,7 +1525,6 @@ const TINY_PNG_MM_HASH: &str =
 fn png_media_at_placeholder(
     offset: usize,
     length: usize,
-    is_embed: Vec<bool>,
     mm_hash: Option<String>,
 ) -> pb::MediaItem {
     image_media(
@@ -1533,7 +1532,6 @@ fn png_media_at_placeholder(
             source: Some(pb::expanded_media::Source::RawBytes(tiny_png_bytes())),
             offset: offset as u64,
             length: length as u64,
-            is_embed,
             mm_hash,
         }),
         "",
@@ -1631,7 +1629,6 @@ async fn raw_image_at_placeholder_validates_without_re_expanding() {
             vec![png_media_at_placeholder(
                 span.offset,
                 span.length,
-                Vec::new(),
                 Some(expected_hash.clone()),
             )],
         );
@@ -1691,12 +1688,8 @@ async fn raw_image_at_placeholder_can_mix_with_metadata_only_features() {
             panic!("prompt_media must return preprocessed features");
         };
         feature.offset = cached_offset as u64;
-        let missed_raw = png_media_at_placeholder(
-            raw_offset,
-            span_len,
-            Vec::new(),
-            Some(expected_hash.clone()),
-        );
+        let missed_raw =
+            png_media_at_placeholder(raw_offset, span_len, Some(expected_hash.clone()));
 
         let mut ready = default_ready_response();
         ready.allow_missing_mm_embeddings = true;
@@ -1732,7 +1725,7 @@ async fn raw_image_at_placeholder_can_mix_with_metadata_only_features() {
 /// own reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn raw_image_at_placeholder_rejects_mismatched_hash_span_mask_and_tokens() {
+async fn raw_image_at_placeholder_rejects_mismatched_hash_span_and_tokens() {
     // The worker's own expansion of the test PNG, which each case departs
     // from in one way.
     let (probe_info, valid_tokens, baseline) = generate_on_multimodal_engine(
@@ -1753,27 +1746,24 @@ async fn raw_image_at_placeholder_rejects_mismatched_hash_span_mask_and_tokens()
         baseline[0].mm_position.length,
     );
     let expected_hash = Some(TINY_PNG_MM_HASH.to_string());
-    let valid =
-        |length, is_embed, mm_hash| png_media_at_placeholder(offset, length, is_embed, mm_hash);
+    let valid = |length, mm_hash| png_media_at_placeholder(offset, length, mm_hash);
 
     let mut wrong_tokens = valid_tokens.clone();
     wrong_tokens[offset + 1] = 999;
-    let mut wrong_mask = vec![true; span_len];
-    wrong_mask[0] = false;
     let video = pb::MediaItem {
         modality: pb::Modality::Video as i32,
-        ..valid(span_len, Vec::new(), None)
+        ..valid(span_len, None)
     };
     let with_uuid = pb::MediaItem {
         uuid: "image-1".to_string(),
-        ..valid(span_len, Vec::new(), expected_hash.clone())
+        ..valid(span_len, expected_hash.clone())
     };
     let short_length = format!(
         "placeholder[0] length {} does not match expected {span_len}",
         span_len - 1
     );
 
-    let valid_item = valid(span_len, Vec::new(), expected_hash.clone());
+    let valid_item = valid(span_len, expected_hash.clone());
     // The same image as a cache hit, at the raw image's own span.
     let overlapping = probe_info.media[0].clone();
     // `pixel_values` is flat in the worker's features, batched here.
@@ -1805,11 +1795,7 @@ async fn raw_image_at_placeholder_rejects_mismatched_hash_span_mask_and_tokens()
         (
             "mm_hash mismatch",
             valid_tokens.clone(),
-            vec![valid(
-                span_len,
-                Vec::new(),
-                Some("content:0000000000000000".to_owned()),
-            )],
+            vec![valid(span_len, Some("content:0000000000000000".to_owned()))],
         ),
         (
             "both mm_hash and uuid",
@@ -1819,19 +1805,14 @@ async fn raw_image_at_placeholder_rejects_mismatched_hash_span_mask_and_tokens()
         (
             short_length.as_str(),
             valid_tokens.clone(),
-            vec![valid(span_len - 1, Vec::new(), expected_hash.clone())],
+            vec![valid(span_len - 1, expected_hash.clone())],
         ),
         (
             "positive length",
             valid_tokens.clone(),
-            vec![valid(0, Vec::new(), expected_hash.clone())],
+            vec![valid(0, expected_hash.clone())],
         ),
         ("prompt token_ids", wrong_tokens, vec![valid_item.clone()]),
-        (
-            "is_embed mask",
-            valid_tokens.clone(),
-            vec![valid(span_len, wrong_mask, expected_hash.clone())],
-        ),
         (
             "only supported for image media",
             valid_tokens.clone(),

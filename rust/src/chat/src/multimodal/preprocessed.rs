@@ -15,24 +15,36 @@ use crate::error::{
 
 const MAX_DEPTH: usize = 32;
 
-/// Validate one placeholder range's bounds and optional `is_embed` mask against
+/// Validate the bounds of the placeholder at `[offset, offset + length)` against
 /// `prompt_len`.
-pub(super) fn validate_placeholder_range(
+pub(super) fn validate_placeholder_span(
     modality: MmModality,
-    position: &PlaceholderRange,
+    offset: usize,
+    length: usize,
     prompt_len: usize,
 ) -> Result<()> {
-    if position.length == 0 || position.offset.checked_add(position.length).is_none() {
+    if length == 0 || offset.checked_add(length).is_none() {
         bail_invalid_preprocessed_multimodal!(
             "placeholder range must have a positive length and fit in usize"
         );
     }
-    if position.offset + position.length > prompt_len {
+    if offset + length > prompt_len {
         bail_invalid_preprocessed_multimodal!(
             "{} placeholder range exceeds prompt token IDs",
             modality.as_str()
         );
     }
+    Ok(())
+}
+
+/// Validate one placeholder range's bounds and optional `is_embed` mask against
+/// `prompt_len`.
+fn validate_placeholder_range(
+    modality: MmModality,
+    position: &PlaceholderRange,
+    prompt_len: usize,
+) -> Result<()> {
+    validate_placeholder_span(modality, position.offset, position.length, prompt_len)?;
     if let Some(mask) = &position.is_embed {
         if mask.dtype != TensorDtype::Bool || mask.shape != [position.length] {
             bail_invalid_preprocessed_multimodal!(

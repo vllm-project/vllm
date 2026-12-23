@@ -2,14 +2,16 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use llm_multimodal::MediaContentPart;
-use vllm_engine_core_client::protocol::multimodal::{MmFeatures, PlaceholderRange};
+use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 
 /// One raw media item whose prompt tokens the caller has already expanded at
-/// `placeholder`.
+/// `[offset, offset + length)`. Which of them receive an embedding is the
+/// worker's to derive.
 #[derive(Debug)]
 pub struct RawMediaAtPlaceholder {
     pub part: MediaContentPart,
-    pub placeholder: PlaceholderRange,
+    pub offset: usize,
+    pub length: usize,
     /// The `content:` key the caller expects the worker to derive from the
     /// media bytes, checked against that key rather than trusted. Rejected
     /// when `part` carries a uuid, which replaces the content key.
@@ -25,7 +27,7 @@ pub enum RawMedia {
     Unexpanded(Vec<MediaContentPart>),
     /// Media whose placeholders are already expanded in the prompt. The worker
     /// preprocesses the media without re-expanding `token_ids` and validates
-    /// each item's span, mask, tokens, and optional content hash. The items may
+    /// each item's span, tokens, and optional content hash. The items may
     /// sit anywhere relative to the preprocessed ranges (e.g. partial
     /// encoder-cache misses).
     AtPlaceholders(Vec<RawMediaAtPlaceholder>),
