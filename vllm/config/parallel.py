@@ -367,7 +367,9 @@ class ParallelConfig:
     """Whether the deployed model is MoE (if known)."""
     enable_hc_sp: bool = False
     """Enable sequence parallelism for HyperConnection (HC) computation.
-    Currently supported by Qwen4Exp on CUDA/ROCm with TP>1 and PP=1 (ignored when TP=1).
+    Currently supported by Qwen4Exp on CUDA/ROCm/XPU and DeepSeek-V4 on XPU,
+    with TP>1 and PP=1 (ignored when TP=1). DeepSeek-V4 on XPU ignores it when
+    SP ShardQ (`sparse_mla_shard_q_mode="fuse_sp"`) is enabled.
     Does not change MoE parallelism. MoE SP may enable HC SP independently of this flag.
     """
     enable_expert_parallel: bool = False

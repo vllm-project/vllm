@@ -42,3 +42,20 @@ steps:
   - tests/models/qwen3_5/test_sequence_parallel.py
   commands:
     - pytest -v -s tests/models/qwen3_5/test_sequence_parallel.py
+
+- label: ":intel: (B70) DeepSeek V4 Sequence Parallel"
+  key: deepseek-v4-sequence-parallel-2-gpus
+  timeout_in_minutes: 20
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/models/common/ops/sequence_parallel.py
+  - vllm/models/common/ops/xpu/
+  - vllm/models/deepseek_v4/
+  - tests/models/deepseek_v4/test_sequence_parallel_xpu.py
+  commands:
+    - pytest -v -s tests/models/deepseek_v4/test_sequence_parallel_xpu.py
