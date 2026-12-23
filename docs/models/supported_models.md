@@ -842,11 +842,36 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     See [Moondream3 prompt recipes](../features/multimodal_inputs.md#moondream3-prompt-recipes).
 
 !!! note
-    Both Muse Glimmer architecture names map to the same vLLM implementation:
-    checkpoints with a vision config accept image and video inputs, while
-    vision-less checkpoints run as a text-only model. Speculative decoding uses the
-    `meta-models/Muse-Glimmer-30B-assistant` checkpoint, which vLLM serves through
-    its [DFlash](../features/speculative_decoding/README.md) path.
+    Both Muse Glimmer architecture names use the same implementation. Checkpoints
+    with a vision config accept images and video. On CUDA and ROCm, Glimmer uses
+    breakable graphs by default, so the decoder can replay GPU graphs without
+    `torch.compile`.
+
+    For [DFlash](../features/speculative_decoding/README.md), pair each checkpoint
+    with its matching assistant. This example runs Muse Glimmer 1.5 NVFP4
+    with DFlash2 on a single NVIDIA Blackwell GPU or AMD Instinct MI355X.
+
+    ```bash
+    vllm serve meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
+        --max-model-len 65536 \
+        --speculative-config '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant","num_speculative_tokens":15}'
+    ```
+
+    On MI355X, leave the linear backend on `auto` to select the native Glimmer
+    NVFP4 kernels. The original Glimmer 30B uses `meta-models/Muse-Glimmer-30B-assistant`.
+
+    For higher throughput at large batch sizes on MI355X, you can requantize
+    the target model's MLP weights to MXFP4 at load time. Set
+    `VLLM_ROCM_USE_AITER=1` and append these options to the NVFP4 command above.
+    The assistant stays in NVFP4. Requantization can reduce accuracy.
+
+    ```bash
+    --quantization-config '{"targets":{"model.layers.*.mlp.*":"mxfp4"}}' \
+    --kernel-config '{"linear_backend_per_quant":{"mxfp4":"aiter"}}'
+    ```
+
+    To convert only the fused gate and up projections, use
+    `model.layers.*.mlp.gate_up_proj` as the target pattern.
 
 !!! note
     For Muse Spark text attention on NVIDIA GPUs, use `--lora-target-modules qkv_proj o_proj`.

@@ -19,6 +19,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
+    RSWAManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
@@ -67,6 +68,13 @@ class GroupOffloadConfig(NamedTuple):
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
         return self.manager_config.manager_cls
+
+    @property
+    def frees_running_blocks(self) -> bool:
+        """Whether blocks of a running request can be freed and reused."""
+        return self.sliding_window_size_in_chunks is not None or issubclass(
+            self.manager_cls, RSWAManager
+        )
 
     def cache_hit_first_chunk(self, num_tokens: int) -> int | None:
         """First chunk a DFlash hit for `num_tokens` reads; None for other groups."""
