@@ -1437,8 +1437,10 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         """Encoders batching images by `cu_seqlens` are switched to attend to them all
         in one call, as by default they sync to split them and call once per image."""
         model = super()._create_model()
-        # Transformers can't build a model from a config with this implementation, so
-        # set it afterwards, on a copy as `self.config` may be used to build others
+        # When building a model, Transformers imports a flash attention package for any
+        # implementation with "flash" in its name, so set it afterwards, on a copy as
+        # `self.config` may be used to build others
+        # TODO: set it in place once `VLLM_MM_ENCODER_ATTN_IMPL` doesn't need "flash"
         for module in model.modules():
             if MMEncoderAttentionFuser.match(None, module) is None:
                 continue
