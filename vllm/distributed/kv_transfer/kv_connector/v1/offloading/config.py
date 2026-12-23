@@ -4,6 +4,10 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    gdn_canonical_mapping,
+    short_conv_format_tag,
+)
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import (
@@ -15,10 +19,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     FullAttentionManager,
     SlidingWindowManager,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
-    gdn_canonical_mapping,
-    short_conv_format_tag,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -301,6 +301,18 @@ def build_offloading_config(
             and parallel_config.prefill_context_parallel_size == 1
             and parallel_config.world_size == tp_size
         )
+        # Replicated attention can widen the physical row even when every
+        # GDN projection shards evenly. Filter both readers and writers.
+        if gdn_tp_candidates and any(
+            isinstance(spec, AttentionSpec) and not isinstance(spec, MLAAttentionSpec)
+            for _, spec in layer_specs
+        ):
+            gdn_tp_candidates = {
+                tp for tp in gdn_tp_candidates if total_kv_heads % tp == 0
+            }
+            if tp_size not in gdn_tp_candidates:
+                certified = False
+                gdn_tp_candidates.clear()
         is_parallelism_agnostic = certified and not gdn_tp_candidates
 
     canonical_kv_replicas = 1
@@ -407,9 +419,7 @@ def build_offloading_config(
         canonical_layout=canonical_layout,
         canonical_kv_replicas=canonical_kv_replicas,
         canonical_state_formats=tuple(sorted(state_formats)),
-        canonical_gdn_rank_major=(
-            certified and len(gdn_tp_candidates or ()) > 1
-        ),
+        canonical_gdn_rank_major=(certified and len(gdn_tp_candidates or ()) > 1),
         canonical_gdn_tp_candidates=tuple(sorted(gdn_tp_candidates or ())),
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
         default_num_blocks=default_num_blocks,
