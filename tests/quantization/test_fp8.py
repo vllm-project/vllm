@@ -60,6 +60,43 @@ MODELS = [
 ]
 
 
+@pytest.mark.parametrize(
+    "block_size", [[128, 0], [-1, 128], [True, 128], [128, 1.5], [128], "12", 128]
+)
+def test_fp8_invalid_weight_block_size(block_size):
+    with pytest.raises(ValueError, match="weight_block_size"):
+        Fp8Config.from_config(
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": block_size,
+            }
+        )
+
+
+def test_fp8_zero_block_size_at_startup(tmp_path):
+    from transformers import LlamaConfig
+
+    from vllm import LLM
+
+    config = LlamaConfig(
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        architectures=["LlamaForCausalLM"],
+    )
+    config.quantization_config = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [128, 0],
+    }
+    config.save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match="weight_block_size"):
+        LLM(model=str(tmp_path), skip_tokenizer_init=True, load_format="dummy")
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA.")
 @pytest.mark.parametrize("block_quant", [False, True])
 def test_humming_fp8_matches_checkpoint_forward(
