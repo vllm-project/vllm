@@ -130,6 +130,7 @@ class Mxfp4MoeBackend(Enum):
     # W4A16: the same kernel with the activation unfused (gfx942). A member of
     # its own, as it reads the checkpoint layout, not the TRITON_BACKENDS one.
     AITER_TRITON_MXFP4_BF16_UNFUSED = "AITER_TRITON_MXFP4_BF16_UNFUSED"
+    AITER_ASM_MXFP4_BF16 = "AITER_ASM_MXFP4_BF16"  # W4A16: precompiled (gfx942)
     AITER_MXFP4_FP8 = "AITER_MXFP4_FP8"  # W4A8: triton kernel
     AITER_MXFP4_MXFP4 = "AITER_MXFP4_MXFP4"  # W4A4: CK kernel (gfx950)
     # W4A4: aiter Triton/Gluon moe_gemm_a4w4 kernel (gfx1250)
@@ -327,6 +328,13 @@ def backend_to_kernel_cls(
 
         return [AiterW4A16Experts]
 
+    elif backend == Mxfp4MoeBackend.AITER_ASM_MXFP4_BF16:
+        from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+            AiterAsmW4A16Experts,
+        )
+
+        return [AiterAsmW4A16Experts]
+
     elif backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
         from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
             AiterW4A8ExpertsMonolithic,
@@ -423,6 +431,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         "aiter": [
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
+            Mxfp4MoeBackend.AITER_ASM_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_MXFP4_FP8,
             Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
@@ -1108,6 +1117,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         aiter_uses_128 = backend in (
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+            Mxfp4MoeBackend.AITER_ASM_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
         )
 
@@ -2040,6 +2050,7 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED,
+        Mxfp4MoeBackend.AITER_ASM_MXFP4_BF16,
         Mxfp4MoeBackend.CPU,
         Mxfp4MoeBackend.ZEN_CPU,
     ) or (
