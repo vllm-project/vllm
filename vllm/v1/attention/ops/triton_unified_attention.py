@@ -8,7 +8,7 @@
 #  - Thomas Parnell <tpa@zurich.ibm.com>
 
 import math
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 
@@ -438,6 +438,16 @@ def kernel_unified_attention(
         KV_QUANT_MODE <= 3
     )
     USE_FP8_Q_DESCALE: tl.constexpr = KV_QUANT_MODE == 1 and Q_IS_FP8
+    # Apply a plain causal sliding window in the V load. At head size >= 256,
+    # masking the loaded V tile with tl.where keeps a second V tile in shared
+    # memory and lowers occupancy.
+    MASK_V_IN_LOAD: tl.constexpr = (
+        (SLIDING_WINDOW > 0)
+        and USE_CAUSAL
+        and not USE_PER_SEQ_CAUSAL
+        and not USE_TD
+        and HEAD_SIZE_PADDED >= 256
+    )
 
     if USE_TD:
         tl.static_assert(
@@ -651,9 +661,16 @@ def kernel_unified_attention(
                 other=0.0,
             )
             # V : (TILE_SIZE, HEAD_SIZE)
+            v_tile_mask = tile_mask
+            if MASK_V_IN_LOAD:
+                # P is 0 outside the window, but stale blocks may hold inf/NaN.
+                v_tile_mask = v_tile_mask & (
+                    context_len + q_block_local_idx * BLOCK_Q - seq_offset
+                    < SLIDING_WINDOW
+                )
             V_load = tl.load(
                 value_cache_ptr + v_offset,
-                mask=dim_mask[None, :] & tile_mask[:, None],
+                mask=dim_mask[None, :] & v_tile_mask[:, None],
                 other=0.0,
             )
         K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
@@ -728,7 +745,7 @@ def kernel_unified_attention(
         M, L, P, alpha = softmax_step(S, M, L)
         acc = acc * alpha[:, None]
 
-        if SLIDING_WINDOW:
+        if SLIDING_WINDOW and not MASK_V_IN_LOAD:
             qpos_lo = q_block_local_idx * BLOCK_Q
             dist = context_len + qpos_lo - seq_offset[:, None]
             if USE_PER_SEQ_CAUSAL:
@@ -981,6 +998,7 @@ def reduce_segments(
     valid_segment = segm_mask & (segm_expsum > 0) & (segm_max != float("-inf"))
     segm_max = tl.where(valid_segment, segm_max, float("-inf"))
     overall_max = tl.max(segm_max)
+    overall_max = tl.where(overall_max > float("-inf"), overall_max, 0.0)
 
     # load and rescale segment exp sums
     segment_scale = tl.where(valid_segment, tl.exp(segm_max - overall_max), 0.0)
@@ -1046,15 +1064,22 @@ def _is_gemma3_attention(head_size: int, sliding_window: int) -> bool:
     return sliding_window == 1024 and head_size in (128, 256)
 
 
+def _is_gemma4_swa(head_size: int, sliding_window: int) -> bool:
+    """Detect Gemma 4 sliding-window attention (head_size=256, window=512 or 1024)."""
+    return head_size == 256 and sliding_window in (512, 1024)
+
+
 def _get_tile_size(
     head_size: int,
     sliding_window: int,
     element_size: int,
     is_prefill: bool,
 ) -> int:
-    """Select tile size with Gemma3-specific optimization."""
-    if _is_gemma3_attention(head_size, sliding_window):
-        # Gemma3: use 32 for decode (default is 16)
+    """Select tile size with Gemma3/4-specific optimization."""
+    if _is_gemma3_attention(head_size, sliding_window) or _is_gemma4_swa(
+        head_size, sliding_window
+    ):
+        # Gemma3 and Gemma4: use 32 for decode (default is 16)
         return 32
 
     # Default behavior
@@ -1062,6 +1087,158 @@ def _get_tile_size(
         return 32
     # Note: tile size must be at least 32 for fp8 (element_size == 1).
     return 16 if element_size >= 2 else 32
+
+
+class _GemmaLaunchConfig(NamedTuple):
+    block_m: int | None = None
+    tile_size_prefill: int | None = None
+    tile_size_decode: int | None = None
+    num_warps: int | None = None
+    num_stages: int | None = None
+    tuned_large_head: bool = False
+
+
+def _select_gemma_cuda_prefill_config(
+    head_size: int,
+    sliding_window: int,
+    max_seqlen_q: int,
+    num_queries_per_kv: int,
+    num_query_tokens: int,
+    num_query_heads: int,
+    num_kv_heads: int,
+    num_seqs: int,
+    q_element_size: int,
+    device_idx: int,
+) -> _GemmaLaunchConfig:
+    """Select arch-specific prefill launch config for Gemma 4 large heads (256/512)."""
+    cap = current_platform.get_device_capability(device_idx)
+    if cap is None:
+        return _GemmaLaunchConfig()
+
+    is_gemma4_large_head = head_size == 512 or _is_gemma4_swa(head_size, sliding_window)
+    # Require max_seqlen_q >= max(16, 32 // num_queries_per_kv) so short-query
+    # batches (e.g. MTP speculative verify with q=4) do not pad BLOCK_M=16 -> 32
+    # with masked-out rows.
+    min_q_for_large_head = max(16, 32 // num_queries_per_kv)
+    if (
+        not is_gemma4_large_head
+        or max_seqlen_q < min_q_for_large_head
+        or num_queries_per_kv > 16
+        or q_element_size > 2
+    ):
+        return _GemmaLaunchConfig()
+
+    has_decode_tail = (
+        num_seqs > 1 and (num_query_tokens - max_seqlen_q) < (num_seqs - 1) * 16
+    )
+    # In 2D mode, grid size is total_num_q_blocks * num_kv_heads. Require enough
+    # CTA occupancy before widening head_size=512 tiles.
+    enough_hd512_ctas = num_query_tokens * num_kv_heads >= 2048 or (
+        num_kv_heads == 1 and num_query_tokens * num_query_heads >= 8192
+    )
+
+    # Blackwell / Rubin Datacenter (SM100/103/107) — 228 KB SMEM + TMEM
+    # (head_size=256 is handled by the existing SM100 path below.)
+    if cap.major == 10:
+        if head_size == 512 and enough_hd512_ctas:
+            return _GemmaLaunchConfig(
+                block_m=32,
+                tile_size_prefill=64,
+                num_warps=8,
+                num_stages=2,
+                tuned_large_head=True,
+            )
+    # Hopper (SM90), Ampere DC (SM80), Orin (SM87) — >=164 KB SMEM
+    elif cap.major == 9 or cap in ((8, 0), (8, 7)):
+        if head_size == 256:
+            return _GemmaLaunchConfig(
+                block_m=64,
+                tile_size_prefill=64,
+                num_warps=8,
+                num_stages=2,
+                tuned_large_head=True,
+            )
+        if head_size == 512 and enough_hd512_ctas:
+            return _GemmaLaunchConfig(
+                block_m=32,
+                tile_size_prefill=32,
+                num_warps=4,
+                num_stages=2,
+                tuned_large_head=True,
+            )
+    # Blackwell WS/Consumer (SM12x), Ada (SM89), Ampere Consumer (SM86) — 101 KB SMEM
+    elif cap.major == 12 or cap in ((8, 9), (8, 6)):
+        if head_size == 256:
+            return _GemmaLaunchConfig(
+                block_m=32,
+                tile_size_prefill=64,
+                num_warps=8,
+                num_stages=1,
+                tuned_large_head=True,
+            )
+        if head_size == 512 and enough_hd512_ctas and not has_decode_tail:
+            return _GemmaLaunchConfig(
+                block_m=32,
+                tile_size_prefill=32,
+                num_warps=4,
+                num_stages=1,
+                tuned_large_head=True,
+            )
+    # Volta (SM70 V100) — 98 KB SMEM
+    elif cap == (7, 0) and head_size == 256:
+        return _GemmaLaunchConfig(
+            block_m=32,
+            tile_size_prefill=64,
+            num_warps=8,
+            num_stages=1,
+            tuned_large_head=True,
+        )
+    return _GemmaLaunchConfig()
+
+
+def _select_gemma_cuda_hd512_config(
+    use_3d: bool,
+    tuned_large_head: bool,
+    block_m: int,
+    num_queries_per_kv: int,
+    q_element_size: int,
+    kv_quant_mode: KVQuantMode,
+    use_td: bool,
+    device_idx: int,
+) -> _GemmaLaunchConfig:
+    """Select arch-specific 3D decode config or SMEM-safe fallback for head_size=512."""
+    cap = current_platform.get_device_capability(device_idx)
+    if cap is None:
+        return _GemmaLaunchConfig()
+
+    is_high_smem_arch = cap.major in (9, 10) or cap in ((8, 0), (8, 7))
+    if (
+        use_3d
+        and is_high_smem_arch
+        and num_queries_per_kv <= 16
+        and q_element_size == 2
+        and kv_quant_mode == KVQuantMode.NONE
+        and not use_td
+    ):
+        # 82,944 B SMEM preserves 2 CTAs/SM on A100 while halving KV loop iterations.
+        return _GemmaLaunchConfig(tile_size_decode=32, num_warps=4, num_stages=2)
+
+    if not is_high_smem_arch and not tuned_large_head:
+        # Turing (SM75, 64 KB) and older need smaller tiles + 1 stage to avoid OOR.
+        if cap < (8, 0) and cap != (7, 0):
+            tile_prefill = 16 if q_element_size >= 2 else None
+            return _GemmaLaunchConfig(tile_size_prefill=tile_prefill, num_stages=1)
+        # 100 KB-class GPUs (SM12x/SM89/SM86/SM70) only need OOR clamps for
+        # BLOCK_M > 16 or FP32; leave standard BF16/FP16 BLOCK_M=16 untouched.
+        if block_m > 16 or q_element_size > 2:
+            tile_prefill = (
+                16
+                if (q_element_size >= 2 and (block_m > 32 or q_element_size > 2))
+                else None
+            )
+            return _GemmaLaunchConfig(tile_size_prefill=tile_prefill, num_stages=1)
+
+    return _GemmaLaunchConfig()
 
 
 def unified_attention(
@@ -1209,14 +1386,36 @@ def unified_attention(
     launch_num_stages: int | None = None
     tuned_prefill_tile: int | None = None
 
-    # Prefill-shaped head_size 256 batches (diffusion-gemma canvas, gemma-4
-    # sliding layers) are under-tiled by the decode defaults. BLOCK_M=32 is
-    # ~2x faster on B200 (128 KV tile, 8 warps) and ~1.6x on B70 (4 warps:
-    # XPU warps are 16 lanes). XPU keeps short spec-decode verify batches on
-    # the 3D split-K path, which is faster for them.
+    sliding_window_val = 1 + window_size[0] if window_size[0] >= 0 else 0
+    dev_idx = q.device.index if q.device.index is not None else 0
+
+    # Prefill-shaped head_size 256/512 batches (diffusion-gemma canvas, gemma-4
+    # global & sliding layers) are under-tiled by the decode defaults.
     is_xpu = current_platform.is_xpu()
-    tuned_large_head = (
-        head_size == 256
+    tuned_large_head = False
+    if current_platform.is_cuda() and not is_batch_invariant:
+        gemma_cfg = _select_gemma_cuda_prefill_config(
+            head_size=head_size,
+            sliding_window=sliding_window_val,
+            max_seqlen_q=max_seqlen_q,
+            num_queries_per_kv=num_queries_per_kv,
+            num_query_tokens=q.shape[0],
+            num_query_heads=num_query_heads,
+            num_kv_heads=num_kv_heads,
+            num_seqs=num_seqs,
+            q_element_size=q.element_size(),
+            device_idx=dev_idx,
+        )
+        if gemma_cfg.tuned_large_head:
+            assert gemma_cfg.block_m is not None
+            BLOCK_M = gemma_cfg.block_m
+            launch_num_warps = gemma_cfg.num_warps
+            launch_num_stages = gemma_cfg.num_stages
+            tuned_prefill_tile = gemma_cfg.tile_size_prefill
+            tuned_large_head = True
+    if (
+        not tuned_large_head
+        and head_size == 256
         # Preserve batch invariance between single- and multi-query calls.
         and not is_batch_invariant
         and max_seqlen_q > 1
@@ -1225,14 +1424,15 @@ def unified_attention(
             (is_xpu and max_seqlen_q > MAX_3D_QUERY_LEN)
             or current_platform.is_device_capability_family(100)
         )
-    )
-    if tuned_large_head:
+    ):
         BLOCK_M = 32
-        BLOCK_Q = BLOCK_M // num_queries_per_kv
         launch_num_warps = 4 if is_xpu else 8
         launch_num_stages = 2
         if not is_xpu:
             tuned_prefill_tile = 128
+        tuned_large_head = True
+
+    BLOCK_Q = BLOCK_M // num_queries_per_kv
 
     # gfx1201: prefill / chunked-prefill / mixed launch. It sets BLOCK_Q, so it comes
     # before the grid size and the 2D/3D choice. The default launch is kept for
@@ -1268,8 +1468,6 @@ def unified_attention(
     #    = floor(q.shape[0] / BLOCK_Q) + num_seqs
     total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
 
-    sliding_window_val = 1 + window_size[0] if window_size[0] >= 0 else 0
-
     # Compute chunked block size from sliding window if needed.
     chunk_size = -1
     if sliding_window_val > 0 and chunk_lookback > -1:
@@ -1290,7 +1488,6 @@ def unified_attention(
         TILE_SIZE_PREFILL = tuned_prefill_tile
     elif rdna_prefill_tile is not None:
         TILE_SIZE_PREFILL = rdna_prefill_tile
-
     # USE_TD requires BLOCK_SIZE % TILE_SIZE == 0 (enforced by a
     # ``tl.static_assert`` in the kernel).  The default prefill tile
     # size (32) is larger than a common ``block_size=16``, so clamp it
@@ -1397,6 +1594,26 @@ def unified_attention(
     if use_3d and softmax_segm_max.shape[0] < q.shape[0]:
         logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
         use_3d = False
+
+    if current_platform.is_cuda() and not is_batch_invariant and head_size == 512:
+        hd512_cfg = _select_gemma_cuda_hd512_config(
+            use_3d=use_3d,
+            tuned_large_head=tuned_large_head,
+            block_m=BLOCK_M,
+            num_queries_per_kv=num_queries_per_kv,
+            q_element_size=q.element_size(),
+            kv_quant_mode=kv_quant_mode,
+            use_td=use_td,
+            device_idx=dev_idx,
+        )
+        if hd512_cfg.tile_size_prefill is not None:
+            TILE_SIZE_PREFILL = min(TILE_SIZE_PREFILL, hd512_cfg.tile_size_prefill)
+        if hd512_cfg.tile_size_decode is not None:
+            TILE_SIZE_DECODE = hd512_cfg.tile_size_decode
+        if hd512_cfg.num_warps is not None:
+            launch_num_warps = hd512_cfg.num_warps
+        if hd512_cfg.num_stages is not None:
+            launch_num_stages = hd512_cfg.num_stages
 
     # RDNA launch tuning, after vLLM's 2D/3D choice (it keeps vLLM's split-KV
     # threshold). Only launch parameters change; sliding window, sinks, softcap and
@@ -1527,7 +1744,6 @@ def unified_attention(
         and not use_mm_prefix
         and not use_rswa
     )
-
     # The kernel signature is the same for 2D and 3D — only the launch
     # grid + a handful of constexpr toggles differ.  Per-token-head scale
     # caches and their strides are passed as ``None`` when the
@@ -1574,6 +1790,26 @@ def unified_attention(
         )
     ):
         launch_num_stages, launch_kwargs["maxnreg"] = 2, 168
+    # SM90 / SM100, window in the V load at head size 256 with BLOCK_M 16 and
+    # the default 4 warps: up to 196 registers per thread leave two CTAs per
+    # SM. Two stages and a 168-register cap keep three (168 * 128 * 3 <= 64K).
+    # Larger heads, BLOCK_M >= 32 and tuned launches keep their defaults.
+    if (
+        sliding_window_val > 0
+        and use_causal
+        and not use_per_seq_causal
+        and not use_td
+        and head_size_padded == 256
+        and BLOCK_M == 16
+        and launch_num_warps is None
+        and current_platform.is_cuda()
+        and (
+            current_platform.is_device_capability_family(90)
+            or current_platform.is_device_capability_family(100)
+        )
+    ):
+        launch_num_stages = 2
+        launch_kwargs["maxnreg"] = 168
     if launch_num_warps is not None:
         launch_kwargs["num_warps"] = launch_num_warps
     if launch_num_stages is not None:

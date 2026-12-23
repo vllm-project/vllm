@@ -5,7 +5,7 @@
 import math
 import time
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -20,6 +20,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.request import Request
+    from vllm.v1.worker.worker_base import WorkerBase
 
 logger = init_logger(__name__)
 
@@ -80,6 +83,81 @@ def get_transferred_mrope_position_delta(
     return delta
 
 
+def validate_transferred_mrope_position_delta(
+    vllm_config: VllmConfig, request: "Request"
+) -> None:
+    """Validate the offset and its resulting positions before worker dispatch."""
+    if any(feature.modality != "prompt_embeds" for feature in request.mm_features):
+        return
+    delta = get_transferred_mrope_position_delta(vllm_config, request.sampling_params)
+    if delta is None or not vllm_config.model_config.uses_mrope:
+        return
+
+    assert vllm_config.kv_transfer_config is not None
+    position_limit = vllm_config.kv_transfer_config.mrope_position_limit
+    prompt_len = request.num_prompt_tokens
+    sequence_len = min(
+        prompt_len + request.max_tokens + vllm_config.num_speculative_tokens,
+        vllm_config.model_config.max_model_len,
+    )
+    # Prefill positions and the delta are staged in signed 32-bit slots.
+    # Decode positions start at prompt_len + delta and index the RoPE cache.
+    limits = torch.iinfo(torch.int32)
+    min_delta = max(-prompt_len, limits.min)
+    max_position = limits.max + 1
+    if position_limit is not None:
+        max_position = min(max_position, position_limit)
+    max_delta = min(limits.max, max_position - sequence_len)
+    if not min_delta <= delta <= max_delta:
+        raise VLLMValidationError(
+            "The transferred M-RoPE positions exceed the decode worker's bounds.",
+            parameter=f"kv_transfer_params.{MROPE_POSITION_DELTA_KEY}",
+        )
+
+
+def measure_mrope_position_limit(
+    vllm_config: VllmConfig, collective_rpc: Callable[..., list[Any]]
+) -> None:
+    """Record the smallest loaded M-RoPE table across all decode ranks."""
+    config = vllm_config.kv_transfer_config
+    if (
+        config is None
+        or not config.is_kv_consumer
+        or not vllm_config.model_config.uses_mrope
+    ):
+        return
+    limits = collective_rpc(_worker_mrope_position_limit)
+    config.mrope_position_limit = min(
+        (limit for limit in limits if limit is not None), default=None
+    )
+
+
+def _worker_mrope_position_limit(worker: "WorkerBase") -> int | None:
+    get_draft_model = getattr(worker, "get_draft_model", None)
+    draft = get_draft_model() if get_draft_model is not None else None
+    return get_mrope_position_limit(worker.get_model(), draft)
+
+
+def get_mrope_position_limit(
+    model: torch.nn.Module, draft: torch.nn.Module | None
+) -> int | None:
+    """Return the smallest rotary position table on this worker."""
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+    modules = model.modules()
+    if draft is not None:
+        modules = chain(modules, draft.modules())
+
+    return min(
+        (
+            module.cos_sin_cache.size(0)
+            for module in modules
+            if isinstance(module, MRotaryEmbedding)
+        ),
+        default=None,
+    )
+
+
 def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | None:
     """Parse the request's offload cap, preserving zero and rejecting booleans."""
     raw = kv_transfer_params.get("max_offload_tokens") if kv_transfer_params else None
@@ -115,14 +193,12 @@ def draft_layer_names(vllm_config: VllmConfig) -> frozenset[str]:
 
 def sliding_window_transfer_blocks(group: KVCacheGroup) -> int:
     """The trailing blocks of a group a P/D KV transfer keeps: one more than
-    a sliding window spans, as the window need not align with blocks, or 0 to
-    keep all of them."""
+    the tokens a sliding-window group retains span, as they need not align with
+    blocks, or 0 to keep all of them."""
     from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
-    params = group.manager_config.params
-    if isinstance(params, SlidingWindowManager.Params):
-        assert params.sliding_window > 0
-        return cdiv(params.sliding_window, group.block_size) + 1
+    if issubclass(group.manager_cls, SlidingWindowManager):
+        return cdiv(group.sliding_window_reach, group.block_size) + 1
     return 0
 
 
@@ -204,6 +280,7 @@ class KVOutputAggregator:
         combined_kv_cache_events = None
         invalid_block_ids = set[int]()
         mrope_position_deltas: dict[str, int] = {}
+        failed_sync_recving = set[str]()
 
         salvaged, self._salvaged_outputs = self._salvaged_outputs, []
 
@@ -277,6 +354,7 @@ class KVOutputAggregator:
                 combined_kv_cache_events.increment_workers(1)
 
             invalid_block_ids |= kv_output.invalid_block_ids
+            failed_sync_recving |= kv_output.failed_sync_recving
             self._failed_recving_pending |= kv_output.failed_recving
             # Every rank computes the same deltas for the requests it adds.
             if kv_output.mrope_position_deltas:
@@ -298,6 +376,7 @@ class KVOutputAggregator:
             invalid_block_ids=invalid_block_ids,
             failed_recving=failed_recving,
             mrope_position_deltas=mrope_position_deltas or None,
+            failed_sync_recving=failed_sync_recving,
             expected_finished_count=self._expected_finished_count,
             kv_checksums=aggregated_kv_checksums or None,
         )
@@ -917,11 +996,6 @@ class TransferTopology:
     ) -> bool:
         # MLA is always replicated as the hidden dim can't be split.
         return self.is_mla or self.is_kv_replicated(remote_engine_id, remote_pp_rank)
-
-    @property
-    def local_replicates_kv_cache(self) -> bool:
-        """Whether the local engine's KV cache is replicated."""
-        return self.is_mla or self.tp_size > self.total_num_kv_heads
 
     def handshake_target_ranks(
         self, remote_tp_size: int, remote_dcp_size: int = 1

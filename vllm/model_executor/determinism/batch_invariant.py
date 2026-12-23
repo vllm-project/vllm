@@ -12,6 +12,7 @@ import vllm.envs as envs
 from vllm.model_executor.determinism.batch_invariant_configs import (
     _get_descriptor_matmul_config,
     _get_matmul_config,
+    _get_matmul_split_k,
     resolve_tuned_matmul_configs,
 )
 from vllm.platforms import current_platform
@@ -69,11 +70,13 @@ def matmul_kernel_persistent(
     B_LARGE: tl.constexpr,
     C_LARGE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    SEGMENTS: tl.constexpr = 1,
 ):
     start_pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
-    k_tiles = tl.cdiv(K, BLOCK_SIZE_K)
+    # Same summation order as the split-K two-pass path for SEGMENTS > 1.
+    k_tiles = tl.cdiv(K, BLOCK_SIZE_K) // SEGMENTS
     num_tiles = num_pid_m * num_pid_n
 
     tile_id_c = start_pid - NUM_SMS
@@ -97,25 +100,32 @@ def matmul_kernel_persistent(
         offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
 
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-        for ki in range(k_tiles):
-            if A_LARGE or B_LARGE:
-                offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
-            else:
-                offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
-            a_ptrs = a_ptr + (
-                offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
-            )
-            b_ptrs = b_ptr + (
-                offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
-            )
+        for seg in tl.static_range(SEGMENTS):
+            seg_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            for ki in range(seg * k_tiles, (seg + 1) * k_tiles):
+                if A_LARGE or B_LARGE:
+                    offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
+                else:
+                    offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
+                a_ptrs = a_ptr + (
+                    offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
+                )
+                b_ptrs = b_ptr + (
+                    offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
+                )
 
-            a = tl.load(
-                a_ptrs, mask=offs_k_for_mask[None, :] < K - ki * BLOCK_SIZE_K, other=0.0
-            )
-            b = tl.load(
-                b_ptrs, mask=offs_k_for_mask[:, None] < K - ki * BLOCK_SIZE_K, other=0.0
-            )
-            accumulator = tl.dot(a, b, accumulator)
+                a = tl.load(
+                    a_ptrs,
+                    mask=offs_k_for_mask[None, :] < K - ki * BLOCK_SIZE_K,
+                    other=0.0,
+                )
+                b = tl.load(
+                    b_ptrs,
+                    mask=offs_k_for_mask[:, None] < K - ki * BLOCK_SIZE_K,
+                    other=0.0,
+                )
+                seg_acc = tl.dot(a, b, seg_acc)
+            accumulator = seg_acc if seg == 0 else accumulator + seg_acc
 
         tile_id_c += NUM_SMS
         pid_m, pid_n = _compute_pid(
@@ -280,6 +290,118 @@ def matmul_descriptor_persistent(
     return c
 
 
+@triton.jit
+def matmul_kernel_split_k(
+    a_ptr,
+    b_ptr,
+    ws_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    B_LARGE: tl.constexpr,
+):
+    # Chunk order matches matmul_kernel_persistent with SEGMENTS=SPLIT_K.
+    tile_id = tl.program_id(axis=0)
+    seg = tl.program_id(axis=1)
+    num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    k_tiles = K // (BLOCK_SIZE_K * SPLIT_K)
+    pid_m, pid_n = _compute_pid(
+        tile_id, GROUP_SIZE_M * num_pid_n, num_pid_m, GROUP_SIZE_M
+    )
+    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    offs_am = tl.where(offs_m < M, offs_m, 0)
+    offs_bn = tl.where(offs_n < N, offs_n, 0)
+    if B_LARGE:
+        offs_bn = offs_bn.to(tl.int64)
+    offs_am = tl.max_contiguous(tl.multiple_of(offs_am, BLOCK_SIZE_M), BLOCK_SIZE_M)
+    offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
+    seg_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    for ki in range(seg * k_tiles, (seg + 1) * k_tiles):
+        offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
+        a = tl.load(a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+        b = tl.load(b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+        seg_acc = tl.dot(a, b, seg_acc)
+    ws_ptrs = ws_ptr + (seg * M + offs_m[:, None]) * N + offs_n[None, :]
+    tl.store(ws_ptrs, seg_acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+
+
+@triton.jit
+def _split_k_reduce_kernel(
+    ws_ptr,
+    c_ptr,
+    bias_ptr,
+    M,
+    N,
+    stride_cm,
+    stride_cn,
+    stride_bias,
+    SPLIT_K: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+):
+    row = tl.program_id(axis=0)
+    offs_n = tl.program_id(axis=1) * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    mask = offs_n < N
+    total = tl.load(ws_ptr + row * N + offs_n, mask=mask)
+    for seg in tl.static_range(1, SPLIT_K):
+        total = total + tl.load(ws_ptr + (seg * M + row) * N + offs_n, mask=mask)
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + offs_n * stride_bias, mask=mask, other=0.0)
+        total += bias.to(tl.float32)
+    c_ptrs = c_ptr + row * stride_cm + offs_n * stride_cn
+    tl.store(c_ptrs, total.to(c_ptr.dtype.element_ty), mask=mask)
+
+
+def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
+    M, K = a.shape
+    N = b.shape[1]
+    ws = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32)
+    tiles = triton.cdiv(M, config["BLOCK_SIZE_M"]) * triton.cdiv(
+        N, config["BLOCK_SIZE_N"]
+    )
+    matmul_kernel_split_k[(tiles, split_k)](
+        a,
+        b,
+        ws,
+        M,
+        N,
+        K,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        SPLIT_K=split_k,
+        B_LARGE=b.numel() > 2**31,
+        **config,
+    )
+    reduce_block_n = 1024
+    _split_k_reduce_kernel[(M, triton.cdiv(N, reduce_block_n))](
+        ws,
+        c,
+        bias,
+        M,
+        N,
+        c.stride(0),
+        c.stride(1),
+        bias.stride(0) if bias is not None else 1,
+        SPLIT_K=split_k,
+        HAS_BIAS=bias is not None,
+        BLOCK_SIZE_N=reduce_block_n,
+    )
+    return c
+
+
 def matmul_persistent(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -337,6 +459,10 @@ def matmul_persistent(
             "num_warps": 8,
         },
     }
+    config = _get_matmul_config(M, N, K, dtype, configs[dtype])
+    split_k, two_pass = _get_matmul_split_k(M, N, K, dtype)
+    if two_pass:
+        return _matmul_split_k_two_pass(a, b, c, bias, config, split_k)
     matmul_kernel_persistent[grid](
         a,
         b,
@@ -357,7 +483,8 @@ def matmul_persistent(
         B_LARGE=b.numel() > 2**31,
         C_LARGE=c.numel() > 2**31,
         HAS_BIAS=bias is not None,
-        **_get_matmul_config(M, N, K, dtype, configs[dtype]),
+        SEGMENTS=split_k,
+        **config,
     )
     return c
 
@@ -1145,6 +1272,85 @@ def rms_norm_batch_invariant(
     return output.reshape(original_shape)
 
 
+@triton.jit
+def _layer_norm_kernel(
+    input_ptr,
+    weight_ptr,
+    bias_ptr,
+    output_ptr,
+    mean_ptr,
+    rstd_ptr,
+    n_cols,
+    eps,
+    BLOCK_SIZE: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    """LayerNorm over the last dim of a contiguous 2D tensor, one program per
+    row, fixed reduction order, so a row's result does not depend on how many
+    rows are in the batch."""
+    row_idx = tl.program_id(0).to(tl.int64)
+    row_ptr = input_ptr + row_idx * n_cols
+    out_ptr = output_ptr + row_idx * n_cols
+
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for col_offset in range(0, n_cols, BLOCK_SIZE):
+        col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
+        mask = col_idx < n_cols
+        acc += tl.load(row_ptr + col_idx, mask=mask, other=0.0).to(tl.float32)
+    mean = tl.sum(acc, axis=0) / n_cols
+
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for col_offset in range(0, n_cols, BLOCK_SIZE):
+        col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
+        mask = col_idx < n_cols
+        x = tl.load(row_ptr + col_idx, mask=mask, other=0.0).to(tl.float32)
+        d = tl.where(mask, x - mean, 0.0)
+        acc += d * d
+    rstd = 1.0 / tl.sqrt(tl.sum(acc, axis=0) / n_cols + eps)
+    tl.store(mean_ptr + row_idx, mean)
+    tl.store(rstd_ptr + row_idx, rstd)
+
+    for col_offset in range(0, n_cols, BLOCK_SIZE):
+        col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
+        mask = col_idx < n_cols
+        x = tl.load(row_ptr + col_idx, mask=mask, other=0.0)
+        y = (x.to(tl.float32) - mean) * rstd
+        if HAS_WEIGHT:
+            y = y * tl.load(weight_ptr + col_idx, mask=mask, other=1.0).to(tl.float32)
+        if HAS_BIAS:
+            y = y + tl.load(bias_ptr + col_idx, mask=mask, other=0.0).to(tl.float32)
+        tl.store(out_ptr + col_idx, y.to(x.dtype), mask=mask)
+
+
+def native_layer_norm_batch_invariant(input, normalized_shape, weight, bias, eps):
+    """Batch-invariant replacement for `aten::native_layer_norm`.
+    Returns `(output, mean, rstd)` like the native op; mean/rstd are fp32."""
+    n_norm = len(normalized_shape)
+    n_cols = math.prod(normalized_shape)
+    x = input.contiguous().reshape(-1, n_cols)
+    n_rows = x.shape[0]
+    out = torch.empty_like(x)
+    mean = torch.empty(n_rows, dtype=torch.float32, device=x.device)
+    rstd = torch.empty(n_rows, dtype=torch.float32, device=x.device)
+    if n_rows > 0:
+        _layer_norm_kernel[(n_rows,)](
+            x,
+            weight.contiguous() if weight is not None else x,
+            bias.contiguous() if bias is not None else x,
+            out,
+            mean,
+            rstd,
+            n_cols,
+            eps,
+            BLOCK_SIZE=1024,
+            HAS_WEIGHT=weight is not None,
+            HAS_BIAS=bias is not None,
+        )
+    stat_shape = tuple(input.shape[: input.dim() - n_norm]) + (1,) * n_norm
+    return out.reshape(input.shape), mean.reshape(stat_shape), rstd.reshape(stat_shape)
+
+
 def linear_batch_invariant(input, weight, bias=None):
     if bias is not None:
         bias = bias.expand(weight.shape[0])
@@ -1286,6 +1492,7 @@ def reduce_scatter_batch_invariant(
     input_: torch.Tensor,
     group: "torch.distributed.ProcessGroup | None" = None,
     sizes: list[int] | None = None,
+    pynccl_comm: Any = None,
 ) -> torch.Tensor:
     """Sum reduce-scatter over dim 0 whose result does not depend on the size.
 
@@ -1304,12 +1511,18 @@ def reduce_scatter_batch_invariant(
         input_: Contiguous full-size input; dim 0 is the scattered axis.
         group: Process group, defaults to the world group.
         sizes: Per-rank row counts. Uniform split when `None`.
+        pynccl_comm: Optional PyNcclCommunicator for CUDA-graph-capturable
+            `all_to_all_single` on CUDA.
 
     Returns:
         This rank's shard of the sum.
 
     """
-    world_size = dist.get_world_size(group)
+    world_size = (
+        pynccl_comm.world_size
+        if pynccl_comm is not None
+        else dist.get_world_size(group)
+    )
     if world_size == 1:
         return input_
 
@@ -1321,20 +1534,31 @@ def reduce_scatter_batch_invariant(
         assert len(sizes) == world_size
         assert x.shape[0] == sum(sizes)
 
-    rows = sizes[dist.get_rank(group)]
+    rank = pynccl_comm.rank if pynccl_comm is not None else dist.get_rank(group)
+    rows = sizes[rank]
     out = torch.empty((rows, *x.shape[1:]), dtype=x.dtype, device=x.device)
+    if x.shape[0] == 0:
+        return out
     recv = torch.empty(
         (world_size * rows, *x.shape[1:]), dtype=x.dtype, device=x.device
     )
     # Every rank takes part even when its own shard is empty: it still has rows
     # to send to the others.
-    dist.all_to_all_single(
-        recv,
-        x,
-        output_split_sizes=[rows] * world_size,
-        input_split_sizes=sizes,
-        group=group,
-    )
+    if pynccl_comm is not None:
+        pynccl_comm.all_to_all_single(
+            recv,
+            x,
+            output_split_sizes=[rows] * world_size,
+            input_split_sizes=sizes,
+        )
+    else:
+        dist.all_to_all_single(
+            recv,
+            x,
+            output_split_sizes=[rows] * world_size,
+            input_split_sizes=sizes,
+            group=group,
+        )
 
     numel = out.numel()
     if numel == 0:
@@ -1442,6 +1666,11 @@ def enable_batch_invariant_mode():
         _batch_invariant_LIB.impl("aten::addmm.out", addmm_out_batch_invariant, key)
         _batch_invariant_LIB.impl("aten::matmul", matmul_batch_invariant, key)
         _batch_invariant_LIB.impl("aten::linear", linear_batch_invariant, key)
+        # Native XPU layer_norm changes its reduction once a call has >= 256
+        # rows (seen on torch 2.14), so a row's result depends on batch size.
+        _batch_invariant_LIB.impl(
+            "aten::native_layer_norm", native_layer_norm_batch_invariant, key
+        )
 
         _fp16_block_size_n = 128
 
