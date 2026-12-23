@@ -209,7 +209,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         prefix: str,
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
-        replicate_heads: bool = False,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -253,14 +252,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.padded_heads = self.get_padded_num_q_heads(self.n_local_heads)
         # Sink padded to the same head count, initialized to -inf (no sink
         # effect). Weight loading fills the first n_local_heads slots.
-        sink_heads = (
-            self.get_padded_num_q_heads(self.n_heads)
-            if replicate_heads
-            else self.padded_heads
-        )
-        self.attn_sink = make_attention_sink(
-            sink_heads, torch.float32, replicate=replicate_heads
-        )
+        self.attn_sink = make_attention_sink(self.padded_heads, torch.float32)
 
         self.fused_wqa_wkv = MergedColumnParallelLinear(
             self.hidden_size,
@@ -278,7 +270,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wq_b",
-            disable_tp=replicate_heads,
         )
 
         self.kv_norm = RMSNorm(self.head_dim, self.eps)
@@ -290,12 +281,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wo_a",
-            disable_tp=replicate_heads,
         )
         self.wo_a.is_bmm = True
-        self.wo_a.bmm_batch_size = (
-            self.n_groups if replicate_heads else self.n_local_groups
-        )
+        self.wo_a.bmm_batch_size = self.n_local_groups
         self.wo_b = RowParallelLinear(
             self.n_groups * self.o_lora_rank,
             self.hidden_size,
@@ -303,7 +291,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wo_b",
-            disable_tp=replicate_heads,
         )
 
         # Initialize rotary embedding before the indexer/compressor consume it.
@@ -1078,23 +1065,6 @@ class DeepseekV4Indexer(nn.Module):
             use_fp4=self.use_fp4_kv,
         )
 
-    def forward_q(
-        self,
-        qr: torch.Tensor,
-        qr_scale: torch.Tensor | None,
-        indexer_weights: torch.Tensor,
-        positions: torch.Tensor,
-        rotary_emb: nn.Module,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        q = self._wq_b_proj(qr, qr_scale)
-        q = q.view(-1, self.n_head, self.head_dim)
-        q_quant, weights = self._q_rope_quant(positions, q, rotary_emb, indexer_weights)
-        if isinstance(q_quant, tuple):
-            q, q_scale = q_quant
-        else:
-            q, q_scale = q_quant, None
-        return q, q_scale, weights
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1135,20 +1105,28 @@ class DeepseekV4Indexer(nn.Module):
                     )
                 return None, None, None
 
+        def wq_b_and_q_quant():
+            q = self._wq_b_proj(qr, qr_scale)
+            q = q.view(-1, self.n_head, self.head_dim)
+            return self._q_rope_quant(positions, q, rotary_emb, indexer_weights)
+
         if not skip_compressor:
             # compressor returns None and writes K to the indexer KV cache; the
             # join orders that write before indexer_op (skip_k_cache_insert=True).
-            (q, q_scale, weights), _ = maybe_execute_in_parallel(
-                lambda: self.forward_q(
-                    qr, qr_scale, indexer_weights, positions, rotary_emb
-                ),
+            (q_quant, weights), _ = maybe_execute_in_parallel(
+                wq_b_and_q_quant,
                 lambda: compressor(compressed_kv_score, positions, rotary_emb),
                 self.ln_events[0],
                 self.ln_events[1],
                 self.aux_stream,
             )
-            return q, q_scale, weights
-        return self.forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb)
+        else:
+            q_quant, weights = wq_b_and_q_quant()
+        if isinstance(q_quant, tuple):
+            q, q_scale = q_quant
+        else:
+            q, q_scale = q_quant, None
+        return q, q_scale, weights
 
     def _wq_b_proj(
         self, qr: torch.Tensor, qr_scale: torch.Tensor | None = None

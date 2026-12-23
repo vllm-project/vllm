@@ -15,8 +15,14 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.models.deepseek_v4.attention import DeepseekV4Attention
+from vllm.models.deepseek_v4.attention import (
+    DeepseekV4Attention,
+    DeepseekV4Indexer,
+)
+from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
 from vllm.models.deepseek_v4.common.ops import (
     combine_topk_swa_indices,
     compute_global_topk_indices_and_lens,
@@ -147,28 +153,105 @@ class DeepseekV4XPUSparseBackend(DeepseekV4SparseMLABackend):
         return DeepseekV4XPUSparseMLAMetadataBuilder
 
 
+def _load_replicated_attention_sink(
+    param: torch.Tensor, loaded_weight: torch.Tensor
+) -> None:
+    """Load all heads of a global sink; padded heads are set to -inf."""
+    heads = loaded_weight.numel()
+    default_weight_loader(param[:heads], loaded_weight)
+    param.data[heads:].fill_(-float("inf"))
+
+
+class DeepseekV4XPUIndexer(DeepseekV4Indexer):
+    """XPU indexer subclass with own-row slicing for SP ShardQ."""
+
+    def _wq_b_proj(
+        self, qr: torch.Tensor, qr_scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        qr = shardq.slice_indexer_qr(self, qr)
+        return super()._wq_b_proj(qr, qr_scale)
+
+    def _q_rope_quant(
+        self,
+        positions: torch.Tensor,
+        q: torch.Tensor,
+        rotary_emb: torch.nn.Module,
+        indexer_weights: torch.Tensor,
+    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
+        positions, indexer_weights = shardq.slice_indexer_q_inputs(
+            self, positions, indexer_weights
+        )
+        return super()._q_rope_quant(positions, q, rotary_emb, indexer_weights)
+
+
 class DeepseekV4XPUAttention(DeepseekV4Attention):
     """XPU sparse MLA attention layer for DeepSeek V4."""
 
     backend_cls = DeepseekV4XPUSparseBackend
     PREFILL_CHUNK_AREA: ClassVar[int] = 16384
 
+    def _get_indexer_cls(self, vllm_config: VllmConfig) -> type[DeepseekV4Indexer]:
+        return DeepseekV4XPUIndexer
+
     def __init__(self, vllm_config: VllmConfig, prefix: str, *args, **kwargs) -> None:
-        use_sp_shardq = _use_sp_shardq(vllm_config, prefix)
-        kwargs["replicate_heads"] = use_sp_shardq
         super().__init__(vllm_config, prefix, *args, **kwargs)
+        use_sp_shardq = _use_sp_shardq(vllm_config, prefix)
         self.use_shardq = use_sp_shardq
         self.use_sp_shardq = use_sp_shardq
         self.tp_weights: shardq.TPWeightViews | None = None
         self._shardq_shard = None
         self._shardq_decode = None
-        if self.use_sp_shardq and self.indexer is not None:
-            self.indexer.k_cache.use_shardq = True
-            self.indexer.k_cache.use_sp_shardq = True
-            self.indexer._shardq_shard = None
-            self.indexer.__dict__["forward_q"] = shardq.indexer_forward_q_own_rows(
-                self.indexer, self.indexer.forward_q
-            )
+        if self.use_sp_shardq:
+            self._init_replicated_sp_shardq_weights(vllm_config, prefix)
+            if self.indexer is not None:
+                self.indexer.k_cache.use_shardq = True
+                self.indexer.k_cache.use_sp_shardq = True
+                self.indexer._shardq_shard = None
+
+    def _init_replicated_sp_shardq_weights(
+        self, vllm_config: VllmConfig, prefix: str
+    ) -> None:
+        quant_config = vllm_config.quant_config
+        sink = torch.nn.Parameter(
+            torch.full(
+                (self.get_padded_num_q_heads(self.n_heads),),
+                -float("inf"),
+                dtype=torch.float32,
+            ),
+            requires_grad=False,
+        )
+        sink.weight_loader = _load_replicated_attention_sink  # type: ignore[attr-defined]
+        self.attn_sink = sink
+        self.wq_b = ColumnParallelLinear(
+            self.q_lora_rank,
+            self.n_heads * self.head_dim,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.wq_b",
+            disable_tp=True,
+        )
+        self.wo_a = DeepseekV4GroupedWoA(
+            self.n_heads * self.head_dim // self.n_groups,
+            self.n_groups * self.o_lora_rank,
+            n_groups=self.n_groups,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.wo_a",
+            disable_tp=True,
+        )
+        self.wo_a.is_bmm = True
+        self.wo_a.bmm_batch_size = self.n_groups
+        self.wo_b = RowParallelLinear(
+            self.n_groups * self.o_lora_rank,
+            self.hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.wo_b",
+            disable_tp=True,
+        )
 
     def uses_fused_sp_shardq(self) -> bool:
         return self.use_sp_shardq and shardq.has_prefills(self)

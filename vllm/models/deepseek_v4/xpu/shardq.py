@@ -458,32 +458,37 @@ def wq_b_proj(attn, qr, qr_scale=None) -> torch.Tensor:
     return attn.wq_b(qr)
 
 
-def indexer_forward_q_own_rows(indexer, original_forward_q):
-    def forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb):
-        shard = getattr(indexer, "_shardq_shard", None)
-        if shard is not None:
-            shard.indexer_ran = True
-            if shard.indexer_sp_split:
-                start, end = shard.chunk_start, shard.end
-                num_own_rows = end - start
-                if isinstance(qr, QuantizedActivation):
-                    if qr.data.shape[0] != num_own_rows:
-                        qr = QuantizedActivation(
-                            qr.data[start:end],
-                            qr.scale[start:end].contiguous(),
-                            qr.orig_dtype,
-                            (num_own_rows, qr.data.shape[1]),
-                            qr.quant_key,
-                        )
-                elif qr.shape[0] != num_own_rows:
-                    qr = qr[start:end].contiguous()
-                if indexer_weights.shape[0] != num_own_rows:
-                    indexer_weights = indexer_weights[start:end]
-                if positions.shape[0] != num_own_rows:
-                    positions = positions[start:end]
-        return original_forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb)
+def slice_indexer_qr(indexer, qr):
+    shard = getattr(indexer, "_shardq_shard", None)
+    if shard is not None:
+        shard.indexer_ran = True
+        if shard.indexer_sp_split:
+            start, end = shard.chunk_start, shard.end
+            num_own_rows = end - start
+            if isinstance(qr, QuantizedActivation):
+                if qr.data.shape[0] != num_own_rows:
+                    return QuantizedActivation(
+                        qr.data[start:end],
+                        qr.scale[start:end].contiguous(),
+                        qr.orig_dtype,
+                        (num_own_rows, qr.data.shape[1]),
+                        qr.quant_key,
+                    )
+            elif qr.shape[0] != num_own_rows:
+                return qr[start:end].contiguous()
+    return qr
 
-    return forward_q
+
+def slice_indexer_q_inputs(indexer, positions, indexer_weights):
+    shard = getattr(indexer, "_shardq_shard", None)
+    if shard is not None and shard.indexer_sp_split:
+        start, end = shard.chunk_start, shard.end
+        num_own_rows = end - start
+        if positions.shape[0] != num_own_rows:
+            positions = positions[start:end]
+        if indexer_weights.shape[0] != num_own_rows:
+            indexer_weights = indexer_weights[start:end]
+    return positions, indexer_weights
 
 
 def qnorm_rope_kv_insert(attn, q, kv, positions, attn_metadata) -> torch.Tensor:
