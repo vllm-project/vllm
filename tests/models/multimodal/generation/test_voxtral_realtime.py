@@ -201,6 +201,13 @@ def test_voxtral_realtime_forward(
         outputs = vllm_model.llm.generate(inputs, sampling_params=sampling_params)
         _assert_expected_text(outputs)
 
+        # /v1/audio/transcriptions does not cap max_tokens at the audio length, so a
+        # request can keep decoding with no audio left while others in its batch do.
+        for params in sampling_params:
+            params.max_tokens = 1000
+        outputs = vllm_model.llm.generate(inputs, sampling_params=sampling_params)
+        _assert_expected_text(outputs)
+
 
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="Full cudagraphs require CUDA"

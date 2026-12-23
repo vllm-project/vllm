@@ -18,7 +18,9 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnect
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import XferReq, XferStatus
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_connector.cpu.session import ProducerSession
 from vllm.distributed.ec_transfer.ec_events import ECRemoved, ECStored
 
 _N = 16
@@ -566,11 +568,38 @@ def test_request_shutdown_drops_p2p_keep_alive(monkeypatch):
     s = _make_scheduler(monkeypatch)
     s._nixl_enabled = True
     s._producer_session = MagicMock()
+    s._producer_session.has_in_flight.return_value = False
     assert s.has_pending_push_work() is True
 
     s.request_shutdown()
     assert s.has_pending_push_work() is False
     s._producer_session.stop_granting.assert_called_once_with()
+
+    s._nixl_enabled = False
+    s.shutdown()
+
+
+def test_request_shutdown_keeps_inflight_read_grant_pending(monkeypatch):
+    s = _make_scheduler(monkeypatch)
+    _seed_cached(s, "h1", n_blocks=1)
+    data = MagicMock()
+    data.get_agent_metadata.return_value = b"meta"
+    data.get_mem_descriptor.return_value = b"desc"
+    s._nixl_enabled = True
+    s._producer_session = ProducerSession(
+        transport=MagicMock(), data=data, cache=s._cache, compat_hash="hash"
+    )
+    req = XferReq(
+        mm_hash="h1", compatibility_hash="hash", session_id="sess", request_id=1
+    )
+    assert s._producer_session._grant_or_nack(req).status == XferStatus.OK
+
+    s.request_shutdown()
+    assert s.has_pending_push_work() is True
+
+    data.get_new_notifs.return_value = {"agent": [b"sess:1:h1"]}
+    s.build_connector_meta(scheduler_output=None)
+    assert s.has_pending_push_work() is False
 
     s._nixl_enabled = False
     s.shutdown()

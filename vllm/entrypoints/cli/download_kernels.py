@@ -9,7 +9,6 @@ download or compile at startup. Run it after installing or upgrading vLLM:
 """
 
 import argparse
-import os
 import subprocess
 import sys
 import typing
@@ -43,10 +42,7 @@ def _download_flashinfer_kernels(dry_run: bool) -> int:
         cmd.append("install-cubin-wheel")
     if dry_run:
         cmd.append("--dry-run")
-    # FlashInfer refuses to import while kernels from another FlashInfer version
-    # are installed, which would stop its own CLI from replacing them.
-    env = {**os.environ, "FLASHINFER_DISABLE_VERSION_CHECK": "1"}
-    return subprocess.run(cmd, env=env, check=False).returncode
+    return subprocess.run(cmd, check=False).returncode
 
 
 class DownloadKernelsSubcommand(CLISubcommand):

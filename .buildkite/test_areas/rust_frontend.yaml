@@ -265,7 +265,7 @@ steps:
   - rust/
   - vllm/benchmarks/
   - vllm/entrypoints/openai/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - tests/utils.py
   - tests/benchmarks/test_serve_cli.py
   - tests/v1/sample/test_logprobs_e2e.py

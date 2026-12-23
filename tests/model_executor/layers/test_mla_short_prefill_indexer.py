@@ -122,6 +122,7 @@ def make_mla_metadata(
     return SimpleNamespace(
         num_decode_tokens=num_decode_tokens,
         prefill=SimpleNamespace(route=route),
+        shardq=None,
     )
 
 
@@ -389,6 +390,7 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
             ),
         ),
         _run_indexer=call("run_indexer"),
+        reserve_profile_memory=call("reserve_profile_memory"),
         forward_impl=call("dense_mha"),
         _build_q_for_attn=call("build_q"),
         _forward_sparse_mqa=call("sparse_mqa"),
@@ -424,6 +426,8 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
     assert observed["fused_q"]["has_indexer"] is not should_skip
     assert (observed["fused_q"]["index_q"] is None) is should_skip
     assert calls.count("wq_b") == calls.count("run_indexer") == int(not should_skip)
+    # The profile run must claim what the attention layer allocates.
+    assert calls.count("reserve_profile_memory") == int(batch_kind == "dummy")
 
 
 def test_skipped_k_cache_insert_accepts_no_k(

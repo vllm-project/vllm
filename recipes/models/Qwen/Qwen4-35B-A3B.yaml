@@ -5,7 +5,7 @@ meta:
   provider: "Qwen"
   description: "Qwen4 multimodal MoE (35B with 3B active, plus 20B N-gram embeddings and 2B MTP) with a native NVFP4 KV cache, built-in MTP and a 1M-token context window"
   date_added: 2026-12-04
-  date_updated: 2026-12-14
+  date_updated: 2026-12-15
   tasks:
     - multimodal
     - text
@@ -97,8 +97,21 @@ features:
     args:
       - "--language-model-only"
 
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool sized to serve the full 1,048,576-token context on each GPU."
+    args:
+      - "--max-model-len"
+      - "1048576"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    hardware: { default: unsupported, h200: supported, b200: supported }
+    hardware_overrides:
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 574 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 918 } } }
+
 opt_in_features:
   - text_only
+  - hisparse
 
 # vram_minimum_gb: GPU-resident weights x 1.2. The N-gram table stays in host memory.
 variants:
@@ -160,6 +173,27 @@ variants:
           pip: false
           docker:
             vllm_version: "0.34.0"
+  nvfp4:
+    model_id: "RedHatAI/Qwen4-35B-A3B-NVFP4"
+    precision: nvfp4
+    vram_minimum_gb: 30
+    supported_hardware: [b200, gb200, b300, gb300, rtx_pro_6000, dgx_spark_gb10]
+    description: >-
+      RedHatAI checkpoint: 23.2 GB model weights, 0.9 GB MTP weights, and a
+      41.0 GB BF16 N-gram table kept in host memory. Routed experts use NVFP4,
+      other eligible linear layers use FP8 dynamic, and MTP routed experts use
+      FP8 dynamic while the remaining MTP weights stay in BF16.
+    extra_args:
+      - "--kv-cache-dtype"
+      - "nvfp4"
+      - "--attention-config.indexer_kv_dtype"
+      - "fp8"
+    hardware_overrides:
+      dgx_spark_gb10:
+        docker_image: "vllm/vllm-openai:nightly"
+        install:
+          docker:
+            note: "Nightly image with NVFP4 QSA support on GB10"
   w8a8:
     model_id: "hygon/Qwen4-35B-A3B-channel-w8a8-slimquant"
     hub: modelscope
@@ -228,6 +262,34 @@ strategy_overrides:
           - "--gpu-memory-utilization"
           - "0.75"
 
+presets:
+  mi355x_agentic:
+    label: "Agentic: prefill graphs + probabilistic MTP drafts"
+    hardware: mi355x
+    strategy: single_node_tp
+    variants: [bf16]
+    workload: "Agentic multi-turn (AgentX traces)"
+    description: "One MI355X at TP1: prefill steps up to 8192 tokens replay CUDA graphs, which lowers TTFT, and MTP samples its draft tokens, which lowers TPOT for clients that sample."
+    source: { label: "vLLM #73077", href: "https://github.com/vllm-project/vllm/pull/73077" }
+    image: "vllm/vllm-openai-rocm:qwen4@sha256:f0b1907a237ba8c7b62e537297ed8944944cb94c97496500107182318c57ad5a"
+    select:
+      frontend: python
+      features: { spec_decoding: true }
+    json_args:
+      "--compilation-config": { max_prefill_cudagraph_capture_tokens: 8192 }
+      "--speculative-config": { draft_sample_method: "probabilistic" }
+    runbook: |
+      Measured on one MI355X (TP1) with AIPerf replaying
+      `semianalysisai/cc-traces-weka-062126` at concurrency 16, 3600 s per
+      run, 4 runs per arm, real MTP acceptance.
+
+      | | Baseline | Prefill graphs | Probabilistic drafts | Preset |
+      |---|---:|---:|---:|---:|
+      | TTFT p50 | 199 ms | 145 ms | 201 ms | 143 ms |
+      | TPOT p50 | 2.69 ms | 2.59 ms | 2.35 ms | 2.28 ms |
+      | Output tok/s per user, p50 | 292 | 320 | 323 | 360 |
+      | Accepted tokens per draft | 1.67 | 1.68 | 1.91 | 1.91 |
+
 hardware_overrides:
   hopper:
     extra_args:
@@ -254,6 +316,10 @@ hardware_overrides:
       - "--monokernel"
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
+  mi355x:
+    extra_args:
+      - "--compilation-config"
+      - '{"max_prefill_cudagraph_capture_tokens":8192}'
 
 notes:
   - title: "BW1100 device and host memory"
@@ -270,15 +336,15 @@ troubleshooting:
   - title: "engine input registration timed out after 600s"
     when: { hardware: [dgx_spark_gb10] }
     body: |
-      On DGX Spark, the first start after downloading the checkpoint can take
-      longer than the 600 s ready timeout. Set
-      `VLLM_ENGINE_READY_TIMEOUT_S=1800`, or flush the page cache first as
+      On DGX Spark, the first start after downloading the checkpoint can
+      outlast the ready timeout. Set `VLLM_ENGINE_READY_TIMEOUT_S=1800`, or
+      flush the page cache first as
       NVIDIA's [DGX Spark known issues](https://docs.nvidia.com/dgx/dgx-spark/known-issues.html)
       page describes.
   - title: "engine input registration timed out after 600s on the first pip start"
     when: { hardware: [b200, b300, gb200, gb300] }
     body: |
-      The first start JIT-compiles FlashInfer kernels and can exceed the 600 s
+      The first start JIT-compiles FlashInfer kernels and can outlast the
       ready timeout: on a GB200 it did, and a retry with
       `VLLM_ENGINE_READY_TIMEOUT_S=3600` was ready in 460 s. Set it for the
       first start, optionally after `flashinfer download-kernels`; later starts
@@ -343,6 +409,9 @@ guide: |
     NVFP4 QSA support on SM121 and needs `--kv-cache-dtype fp8`. The vision
     encoder needs an R595+ driver (CUDA 13.2). GPU and CPU share memory, so
     `--gpu-memory-utilization 0.75` leaves room for the host.
+  - **RedHatAI NVFP4:** the `redhat_nvfp4` variant quantizes routed experts to
+    NVFP4 and other eligible linear layers to FP8. It also enables the native
+    NVFP4 QSA K/V cache; DGX Spark uses the nightly image for SM121 support.
   - **RTX PRO 6000:** add `"draft_lm_head_quantization":"nvfp4"` to
     `--speculative-config` to speed up decode: MTP drafts with an NVFP4
     `lm_head` while the target still verifies with its BF16 head, so the
@@ -357,7 +426,10 @@ guide: |
     (`draft_lm_head_quantization`). `--monokernel` runs decode steps of up to
     16 rows (4 requests with MTP) as persistent kernel launches, -22% per
     decode step at concurrency 1; larger steps and prefill take the standard
-    path, so it stays on for every workload.
+    path, so it stays on for every workload. On MI355X the command also
+    captures prefill CUDA graphs up to 8192 tokens instead of 512
+    (`max_prefill_cudagraph_capture_tokens`), -65% time to first token for a
+    1,500-token prompt at concurrency 1, for 0.6 GiB of graph memory.
   - **Zhenwu:** M890 (TP1) serves BF16 and FP8 on the Zhenwu PPU image.
     810E (TP2 with expert parallelism) offers BF16 only.
   - **Hygon:** BW1100 (TP1) serves W8A8 on the HCU/DTK image.
@@ -392,5 +464,6 @@ guide: |
 
   - [Qwen4-35B-A3B model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)
   - [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)
+  - [RedHatAI Qwen4-35B-A3B-NVFP4](https://huggingface.co/RedHatAI/Qwen4-35B-A3B-NVFP4)
   - [Hygon SlimQuant W8A8 checkpoint (ModelScope)](https://www.modelscope.cn/models/hygon/Qwen4-35B-A3B-channel-w8a8-slimquant)
   - [HCU plugin source](https://github.com/guanyu1998/vllm-plugin-das)

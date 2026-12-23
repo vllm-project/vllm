@@ -246,24 +246,14 @@ mod tests {
                         first_token_id: 0,
                         first_token: "o".to_string(),
                         scored_positions: vec![DecodedPositionLogprobs {
-                            entries: vec![DecodedTokenLogprob {
-                                token_id: 0,
-                                token: "p".to_string(),
-                                logprob: -0.1,
-                                rank: 1,
-                            }],
+                            entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                         }],
                     }),
                 }),
                 Ok(ChatEvent::LogprobsDelta {
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![DecodedPositionLogprobs {
-                            entries: vec![DecodedTokenLogprob {
-                                token_id: 0,
-                                token: "a".to_string(),
-                                logprob: -0.2,
-                                rank: 1,
-                            }],
+                            entries: vec![DecodedTokenLogprob::from_text(0, "a", -0.2, 1)],
                         }],
                     }),
                     token_ids: vec![],
@@ -304,22 +294,12 @@ mod tests {
                     first_token_id: 0,
                     first_token: "o".to_string(),
                     scored_positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "p".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                     }],
                 }),
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "a".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "a", -0.2, 1)],
                     }],
                 }),
                 token_ids: vec![],

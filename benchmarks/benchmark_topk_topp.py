@@ -26,8 +26,8 @@ from pathlib import Path
 import pandas as pd
 import torch
 
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
-from vllm.v1.sample.ops.topk_topp_triton import (
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p_pytorch
+from vllm.v1.worker.gpu.sample.topk_topp_triton import (
     apply_top_k_top_p_triton,
     reset_buffer_cache,
 )

@@ -24,7 +24,8 @@ const SENSITIVE_FLAGS: [&str; 3] = ["--api-key", "--hf-token", "--watermark-conf
 /// Allocate one ephemeral TCP port for the managed headless-engine handshake on
 /// the given host.
 pub fn allocate_handshake_port(host: &str) -> Result<u16> {
-    let listener = TcpListener::bind((host, 0)).context("failed to allocate handshake port")?;
+    let listener = TcpListener::bind((host, 0))
+        .with_context(|| format!("failed to allocate handshake port on {host}"))?;
     let port = listener
         .local_addr()
         .context("failed to inspect allocated handshake listener address")?
@@ -174,7 +175,10 @@ impl ManagedEngineHandle {
 
         process_group::configure(&mut command);
 
-        let child = command.spawn().context("failed to spawn managed engine")?;
+        let child = command.spawn().with_context(|| {
+            let program = command.as_std().get_program().to_string_lossy();
+            format!("failed to spawn managed engine with `{program}`")
+        })?;
         let group = child.id().expect("spawned engine has a process group");
 
         Ok(Self {
@@ -268,7 +272,9 @@ fn signal(target: i32, signal: i32) -> Result<()> {
     if matches!(error.raw_os_error(), Some(code) if code == libc::ESRCH) {
         return Ok(());
     }
-    Err(error).context("failed to signal managed engine")
+    Err(error).with_context(|| {
+        format!("failed to send signal {signal} to managed engine (kill target {target})")
+    })
 }
 
 /// Process group helper functions for managing the Python subprocess and its
@@ -404,6 +410,32 @@ mod tests {
         assert!(format!("{command:?}").contains("hf_secret"));
 
         expect![[r#"VLLM_USE_RUST_FRONTEND="1" "python3" "-m" "vllm.entrypoints.cli.main" "serve" "Qwen/Qwen3-0.6B" "--headless" "--data-parallel-address" "127.0.0.1" "--data-parallel-rpc-port" "62100" "--data-parallel-size" "1" "--mm-processor-cache-gb" "0" "--hf-token" "***" "--api_key=***" "--hf-token" "--dtype" "float16""#]].assert_eq(&format!("{:?}", redacted_for_log(&command)));
+    }
+
+    #[tokio::test]
+    async fn spawn_failure_names_only_the_program() {
+        let config = ManagedEngineConfig {
+            python: "/nonexistent/python3".to_string(),
+            model: "Qwen/Qwen3-0.6B".to_string(),
+            handshake_host: "127.0.0.1".to_string(),
+            handshake_port: 62100,
+            data_parallel_size: 1,
+            client_handshake_address: None,
+            python_args: ["--hf-token", "hf_secret"].map(str::to_string).to_vec(),
+        };
+        let Err(error) = ManagedEngineHandle::spawn(config).await else {
+            panic!("spawning a missing program should fail");
+        };
+
+        expect!["failed to spawn managed engine with `/nonexistent/python3`: No such file or directory (os error 2)"]
+            .assert_eq(&format!("{error:#}"));
+    }
+
+    #[test]
+    fn allocate_handshake_port_failure_names_the_host() {
+        let error = allocate_handshake_port("invalid host").unwrap_err();
+
+        expect!["failed to allocate handshake port on invalid host"].assert_eq(&error.to_string());
     }
 
     #[test]

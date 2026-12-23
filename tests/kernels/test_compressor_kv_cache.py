@@ -342,6 +342,7 @@ def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8, monkeypatch):
         cache_slot_mapping=cache_slots,
         cache_positions=cache_positions,
         block_size=block_size,
+        pcp_partitioned=True,
     )
     attention = SimpleNamespace(
         akr=None,
@@ -1364,7 +1365,7 @@ def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio)
         256, (2 * num_reqs, cache_stride), dtype=torch.uint8, device=device
     )
     metadata = {
-        "k_cache": SimpleNamespace(slot_mapping=main_slots),
+        "k_cache": SimpleNamespace(slot_mapping=main_slots, pcp_partitioned=False),
         "state": CompressorMetadata(
             slot_mapping=ring_slots,
             query_start_loc=query_start_loc,
@@ -1455,7 +1456,7 @@ def test_v41_compressor_plain_row_cache_keeps_insert_cache(compress_ratio, cache
         insert_cache=lambda *args: calls.append(args),
     )
     metadata = {
-        "k_cache": SimpleNamespace(slot_mapping=main_slots),
+        "k_cache": SimpleNamespace(slot_mapping=main_slots, pcp_partitioned=False),
         "state": CompressorMetadata(
             slot_mapping=8 + positions % 8,
             query_start_loc=torch.tensor(
@@ -1506,7 +1507,9 @@ def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
             all_gather=lambda tensor, dim: torch.cat((tensor, tensor + 10), dim=dim)
         ),
     )
-    metadata = {"swa": SimpleNamespace(cache_positions=cache_positions)}
+    metadata = {
+        "swa": SimpleNamespace(cache_positions=cache_positions, pcp_partitioned=True)
+    }
     attention = SimpleNamespace(
         use_pcp=True,
         compressor=Compressor(),
@@ -1551,7 +1554,10 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
         DeepseekV4Attention,
         DeepseekV4Indexer,
     )
-    from vllm.models.deepseek_v41.compressor import DeepseekCompressor
+    from vllm.models.deepseek_v41.compressor import (
+        CompressorMetadata,
+        DeepseekCompressor,
+    )
 
     torch.manual_seed(43)
     raw = torch.randn(19, 1024, device="cuda")
@@ -1567,12 +1573,12 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
     observed = tuple(torch.empty_like(cache) for cache in caches)
     rotary = SimpleNamespace(cos_sin_cache=torch.randn(32, 64, device="cuda"))
     metadata = {
-        "state": SimpleNamespace(
+        "state": CompressorMetadata(
             slot_mapping=state_slots,
             query_start_loc=torch.tensor([0, 19], dtype=torch.int32, device="cuda"),
             token_to_req_indices=torch.zeros(19, dtype=torch.int32, device="cuda"),
         ),
-        "main": SimpleNamespace(slot_mapping=cache_slots),
+        "main": SimpleNamespace(slot_mapping=cache_slots, pcp_partitioned=False),
         "index": SimpleNamespace(slot_mapping=cache_slots),
     }
     context = ForwardContext({}, metadata, {})
@@ -1615,6 +1621,7 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
     auxiliary = [torch.cuda.Stream()] if use_aux else None
     attention = SimpleNamespace(
         use_pcp=False,
+        swa_cache_layer=SimpleNamespace(prefix="swa"),
         compressor=compressor,
         indexer=prepare_indexer,
         aux_stream_list=auxiliary,
@@ -1918,6 +1925,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
                 ).unsqueeze(1),
                 slot_mapping=torch.full((width * pcp_size,), -1, device=device),
                 positions=positions[local_indices],
+                pcp_partitioned=True,
             )
             ranks.append(
                 SimpleNamespace(
@@ -3345,7 +3353,8 @@ def test_fused_kv_insert_split(num_tokens: int, kv_block_size: int):
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm stream coverage")
-def test_v41_rocm_csa2_full_pipeline(monkeypatch):
+@pytest.mark.parametrize("projects", [False, True])
+def test_v41_rocm_csa2_full_pipeline(monkeypatch, projects):
     """_forward_csa2_full: one fork, then K write and q-side after the join.
 
     The default chain must run first on the current stream, the compressor
@@ -3400,15 +3409,20 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch):
         streams["produce_k"] = torch.cuda.current_stream()
         index_cache.fill_(7)
 
-    def forward_q(qr_, qr_scale, indexer_weights, positions_, rotary_emb):
+    def forward_q(
+        qr_, qr_scale, indexer_weights, positions_, rotary_emb, hidden_states_
+    ):
         order.append("forward_q")
         streams["forward_q"] = torch.cuda.current_stream()
+        assert hidden_states_ is hidden_states
+        assert indexer_weights is (None if projects else weights)
         return index_q, index_q_scale, index_weights_out
 
     indexer = SimpleNamespace(
         weights_proj=weights_proj,
         _produce_k=produce_k,
         forward_q=forward_q,
+        projects_weights=lambda hidden_states_: projects,
     )
     rotary = SimpleNamespace(cos_sin_cache=torch.randn(32, 64, device="cuda"))
     aux_streams = [torch.cuda.Stream(), torch.cuda.Stream()]
@@ -3461,7 +3475,7 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch):
         "wq_b",
         "qnorm_insert",
         "compressor",
-        "weights_proj",
+        *([] if projects else ["weights_proj"]),
         "produce_k",
         "forward_q",
     ]
@@ -3469,11 +3483,13 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch):
     for name in ("wq_b", "qnorm_insert", "produce_k", "forward_q"):
         assert streams[name] == current, name
     assert streams["compressor"] == aux_streams[0]
-    assert streams["weights_proj"] == aux_streams[1]
+    if not projects:
+        assert streams["weights_proj"] == aux_streams[1]
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm stream coverage")
-def test_v41_rocm_csa2_reindex_pipeline():
+@pytest.mark.parametrize("projects", [False, True])
+def test_v41_rocm_csa2_reindex_pipeline(projects):
     """_forward_csa2_reindex: serial projections, then SWA q path vs q-side."""
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
@@ -3494,12 +3510,27 @@ def test_v41_rocm_csa2_reindex_pipeline():
     order: list[str] = []
     streams: dict[str, torch.cuda.Stream] = {}
 
-    def forward_q(qr_, qr_scale, indexer_weights_, positions_, rotary_emb):
+    def forward_q(
+        qr_, qr_scale, indexer_weights_, positions_, rotary_emb, hidden_states_
+    ):
         order.append("forward_q")
         streams["forward_q"] = torch.cuda.current_stream()
+        assert hidden_states_ is hidden_states
+        assert indexer_weights_ is (None if projects else indexer_weights)
         return index_q, index_q_scale, index_weights_out
 
-    indexer = SimpleNamespace(forward_q=forward_q)
+    def input_projections(hidden_states_):
+        order.append("input_projections")
+        return qr_kv, None, indexer_weights
+
+    def fused_wqa_wkv_gemm(hidden_states_):
+        order.append("wqa_wkv")
+        return qr_kv
+
+    indexer = SimpleNamespace(
+        forward_q=forward_q,
+        projects_weights=lambda hidden_states_: projects,
+    )
     rotary = SimpleNamespace(cos_sin_cache=torch.randn(32, 64, device="cuda"))
     aux0 = torch.cuda.Stream()
 
@@ -3520,11 +3551,8 @@ def test_v41_rocm_csa2_reindex_pipeline():
         indexer_rotary_emb=rotary,
         n_local_heads=1,
         head_dim=512,
-        _run_parallel_input_projections=lambda hidden_states_: (
-            qr_kv,
-            None,
-            indexer_weights,
-        ),
+        _run_parallel_input_projections=input_projections,
+        _fused_wqa_wkv_gemm=fused_wqa_wkv_gemm,
         _split_qkv_and_norm=lambda qr_kv_: (qr, None, kv),
         _wq_b_proj=wq_b,
         _fused_qnorm_rope_kv_insert=qnorm_insert,
@@ -3545,15 +3573,21 @@ def test_v41_rocm_csa2_reindex_pipeline():
     assert torch.equal(index_q_scale_out, index_q_scale)
     assert torch.equal(index_weights_out_out, index_weights_out)
 
-    assert order == ["wq_b", "qnorm_insert", "forward_q"]
+    assert order == [
+        "wqa_wkv" if projects else "input_projections",
+        "wq_b",
+        "qnorm_insert",
+        "forward_q",
+    ]
     current = torch.cuda.current_stream()
     for name in ("wq_b", "qnorm_insert"):
         assert streams[name] == current, name
     assert streams["forward_q"] == aux0
 
 
+@pytest.mark.parametrize("from_hidden", [False, True])
 @pytest.mark.parametrize("quant_tuple", [False, True])
-def test_v41_indexer_forward_q(quant_tuple):
+def test_v41_indexer_forward_q(quant_tuple, from_hidden):
     """forward_q runs wq_b then the fused RoPE/quant and unpacks both shapes."""
     from unittest.mock import patch
 
@@ -3564,6 +3598,13 @@ def test_v41_indexer_forward_q(quant_tuple):
     q = torch.randn(num_tokens, n_head * head_dim)
     positions = torch.arange(num_tokens)
     indexer_weights = torch.randn(num_tokens, n_head)
+    hidden = torch.randn(num_tokens, 64)
+    projected: list[torch.Tensor] = []
+
+    def weights_proj(hidden_states):
+        projected.append(hidden_states)
+        return indexer_weights, None
+
     rotary = SimpleNamespace(cos_sin_cache=torch.randn(32, 64))
     fake = SimpleNamespace(
         n_head=n_head,
@@ -3572,6 +3613,7 @@ def test_v41_indexer_forward_q(quant_tuple):
         use_fp4_kv=False,
         indexer_weights_dtype=torch.float32,
         _wq_b_proj=lambda qr_, qr_scale: q,
+        weights_proj=weights_proj,
     )
     q_quant = torch.randn(num_tokens, n_head, head_dim)
     q_scale = torch.randn(num_tokens, n_head)
@@ -3588,7 +3630,13 @@ def test_v41_indexer_forward_q(quant_tuple):
         return_value=fused_return,
     ) as mock_fused:
         result = DeepseekV4Indexer.forward_q(
-            fake, qr, None, indexer_weights, positions, rotary
+            fake,
+            qr,
+            None,
+            None if from_hidden else indexer_weights,
+            positions,
+            rotary,
+            hidden if from_hidden else None,
         )
 
     assert torch.equal(result[0], expected[0])
@@ -3596,6 +3644,7 @@ def test_v41_indexer_forward_q(quant_tuple):
     if expected[1] is not None:
         assert torch.equal(result[1], expected[1])
     assert torch.equal(result[2], expected[2])
+    assert [h is hidden for h in projected] == ([True] if from_hidden else [])
     args = mock_fused.call_args.args
     assert args[0] is positions
     torch.testing.assert_close(args[1], q.view(-1, n_head, head_dim))
@@ -3607,3 +3656,55 @@ def test_v41_indexer_forward_q(quant_tuple):
         "use_fp4": False,
         "weights_out_dtype": torch.float32,
     }
+
+
+@pytest.mark.skipif(not _on_gfx950(), reason="gfx950-only kernel")
+def test_q_quant_matches_aiter_and_projects_weights():
+    from aiter.ops.triton.rope.q_rope_mxfp4_quant import q_rope_mxfp4_quant
+
+    from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
+        rocm_mxfp4_indexer_q_projects_weights,
+        rocm_mxfp4_indexer_q_quant,
+    )
+
+    rows, heads, head_dim = 128, 32, 128
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    q = torch.randn(rows, heads, head_dim, generator=g, device="cuda") * 3
+    q = q.to(torch.bfloat16)
+    pos = torch.randint(0, 4096, (rows,), generator=g, device="cuda")
+    cos_sin = torch.randn(4096, 64, generator=g, device="cuda")
+    hidden = torch.randn(rows, 5120, generator=g, device="cuda").to(torch.bfloat16)
+    weight = torch.randn(heads, 5120, generator=g, device="cuda") * 0.02
+    weight = weight.to(torch.bfloat16)
+    weights = (hidden.float() @ weight.float().T).to(torch.bfloat16)
+    scales = (head_dim**-0.5, heads**-0.5)
+    scale = scales[0] * scales[1]
+    e_q, e_scale, _ = q_rope_mxfp4_quant(q, pos, cos_sin, weights, scale)
+    e_scale = e_scale.view(torch.int32).squeeze(-1)
+    assert rocm_mxfp4_indexer_q_projects_weights(hidden, weight)
+    assert not rocm_mxfp4_indexer_q_projects_weights(
+        hidden.new_empty(129, 5120), weight
+    )
+
+    def project(r, dtype=torch.bfloat16):
+        return rocm_mxfp4_indexer_q_quant(
+            pos[r],
+            q[r],
+            cos_sin,
+            None,
+            *scales,
+            hidden_states=hidden[r].to(dtype),
+            weights_proj=weight.to(dtype),
+        )
+
+    (q_fp4, q_scale), w = project(slice(None))
+    assert torch.equal(q_fp4, e_q) and torch.equal(q_scale, e_scale)
+    full = project(slice(None), torch.float16)[1]
+    alone = [project(slice(r, r + 1), torch.float16)[1] for r in range(rows)]
+    assert torch.equal(torch.cat(alone), full)
+    exact = hidden.double() @ weight.double().T
+    ulp = torch.exp2(torch.floor(torch.log2(exact.abs().clamp(min=2.0**-120))) - 7)
+    bound = ulp / 2 + (hidden.double().abs() @ weight.double().abs().T) * 2.0**-18
+    assert bool(((w / scale).double() - exact).abs().le(bound).all())
+    rounded = exact.float().to(torch.bfloat16).float()
+    assert int((w / scale != rounded).sum()) <= 1 + w.numel() // 1000

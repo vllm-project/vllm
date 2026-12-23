@@ -16,7 +16,9 @@ use serde_json_fmt::JsonFormat;
 use crate::error::{Error, Result, bail_invalid_messages};
 use crate::reasoning::ReasoningControl;
 use crate::renderer::tool_call_arguments_or_empty;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantMessageExt, AssistantToolCall};
 
 const BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
@@ -73,6 +75,7 @@ pub(super) fn render_request(
         render_message(
             &mut prompt,
             request.messages.as_slice(),
+            &request.tool_context,
             message_index,
             message,
             render_offset,
@@ -105,6 +108,7 @@ fn find_last_user_render_index(messages: &[ChatMessage], render_offset: isize) -
 fn render_message(
     out: &mut String,
     messages: &[ChatMessage],
+    tool_context: &ResolvedToolContext,
     message_index: usize,
     message: &ChatMessage,
     render_offset: isize,
@@ -121,18 +125,24 @@ fn render_message(
     let after_or_at_last_user_turn = render_index >= last_user_render_index;
     let add_generation_prompt = message_index + 1 != messages.len() || add_generation_prompt;
 
+    // V3.2 has no form of a tool reference: it is written as the tool's
+    // schema line.
     match message {
-        ChatMessage::System { content } => render_system_message(out, Some(content), &[]),
+        ChatMessage::System { content } => render_system_message(
+            out,
+            Some(&content.tool_references_as_schema_lines(tool_context)),
+            &[],
+        ),
         ChatMessage::Developer { content, tools } => render_developer_message(
             out,
-            content,
+            &content.tool_references_as_schema_lines(tool_context),
             tools.as_deref().unwrap_or(&[]),
             thinking_mode == ThinkingMode::Thinking && opens_thinking,
             add_generation_prompt,
         ),
         ChatMessage::User { content } => render_user_message(
             out,
-            content,
+            &content.tool_references_as_schema_lines(tool_context),
             thinking_mode == ThinkingMode::Thinking && opens_thinking,
             add_generation_prompt,
         ),
@@ -151,6 +161,7 @@ fn render_message(
         ChatMessage::ToolResponse { content, .. } => render_tool_message(
             out,
             messages,
+            tool_context,
             message_index,
             thinking_mode == ThinkingMode::Thinking && after_or_at_last_user_turn,
             content,
@@ -205,7 +216,7 @@ fn render_developer_message(
     opens_thinking: bool,
     add_generation_prompt: bool,
 ) -> Result<()> {
-    if content.is_empty() {
+    if content.is_empty() && tools.is_empty() {
         bail_invalid_messages!("invalid DeepSeek V3.2 developer message: empty content");
     }
 
@@ -253,6 +264,7 @@ fn write_user_like_suffix(out: &mut String, opens_thinking: bool, add_generation
 fn render_tool_message(
     out: &mut String,
     messages: &[ChatMessage],
+    tool_context: &ResolvedToolContext,
     message_index: usize,
     resumes_thinking: bool,
     _content: &ChatContent,
@@ -298,6 +310,7 @@ fn render_tool_message(
         let ChatMessage::ToolResponse {
             content,
             tool_call_id,
+            ..
         } = message
         else {
             unreachable!("tool response block should only contain tool messages");
@@ -328,7 +341,7 @@ fn render_tool_message(
             .get(tool_call.id.as_str())
             .expect("validated tool_call_id set should be complete");
         out.push_str("\n<result>");
-        write_chat_content(out, content)?;
+        write_chat_content(out, &content.tool_references_as_schema_lines(tool_context))?;
         out.push_str("</result>");
     }
 

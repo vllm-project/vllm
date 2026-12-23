@@ -4,13 +4,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use expect_test::{ExpectFile, expect_file};
+use expect_test::{ExpectFile, expect, expect_file};
 use serde_json::json;
 use thiserror_ext::AsReport;
 use vllm_text::tokenizer::{AddedTokens, Tokenizer};
 
 use crate::EffortValue;
-use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
+use crate::renderer::test_utils::{
+    FixtureRequestOptions, fixture_chat_request, tool_search_request,
+};
 
 use super::{
     AUDIO_END, AUDIO_SOFT_PLACEHOLDER, CONTENT_AUDIO_INPUT, CONTENT_IMAGE,
@@ -464,4 +466,19 @@ fn coerces_tool_call_arguments_that_are_not_an_object_to_empty() {
         assert_eq!(render_arguments(arguments), empty, "{arguments:?}");
     }
     assert_ne!(render_arguments(r#"{"city":"Paris"}"#), empty);
+}
+
+/// Inkling has no form of a tool reference: a tool search result is one text
+/// block of the referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let prompt = render_symbolic_tokens(&render_token_ids(&tool_search_request(&[
+        "get_weather",
+        "get_time",
+    ])));
+    let result = prompt.split_once(MESSAGE_TOOL).unwrap().1;
+    let result = result.split_once(END_MESSAGE).unwrap().0;
+    expect![[r#"
+        tool_search<|content_text|>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}"#]].assert_eq(result);
 }

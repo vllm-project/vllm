@@ -139,7 +139,10 @@ def test_inference_continues_during_secondary_memory_registration(
 def test_tier_construction_error_fails_startup(
     vllm_runner, monkeypatch, tmp_path, async_init
 ):
+    from glob import glob
+
     from vllm.config import KVTransferConfig
+    from vllm.distributed.device_communicators.shm_broadcast import SHM_PATH
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     invalid_root = tmp_path / "not-a-directory"
@@ -167,6 +170,9 @@ def test_tier_construction_error_fails_startup(
         ),
     ):
         pass
+    assert config.engine_id is not None
+    leftover = glob(f"{SHM_PATH}/vllm_offload_{config.engine_id}.mmap*")
+    assert leftover == []
 
 
 @pytest.fixture

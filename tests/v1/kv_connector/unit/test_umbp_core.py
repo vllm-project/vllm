@@ -40,7 +40,10 @@ from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorRole,
+    KVLoadRange,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
     connector as umbp_connector,
 )
@@ -2583,3 +2586,36 @@ def test_only_derived_umbp_namespaces_restore_canonical_kv(config, expected):
     connector_cls = KVConnectorFactory.get_connector_class(config)
 
     assert connector_cls.only_restores_canonical_kv(config) is expected
+
+
+@pytest.mark.parametrize(
+    "end_token",
+    [
+        32,
+        # The scheduler shortened the range: load block 1's whole object.
+        20,
+    ],
+)
+def test_scheduler_loads_only_the_assigned_range(end_token):
+    """An earlier connector covers the first block of the hit."""
+    codec = BlockIdentityCodec(UMBPNamespace("range"))
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded", "load_async": True}),
+        _kv_cache_config(),
+        _SchedulerHandle([True, True]),
+        codec,
+    )
+    request = make_request("range", num_tokens=48, block_hashes=[b"a", b"b", b"c"])
+    blocks = SimpleNamespace(get_block_ids=lambda group_ids: ([7, 8, 9],))
+    try:
+        assert scheduler.supports_load_range
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+        scheduler.update_state_after_alloc_for_range(
+            request, blocks, KVLoadRange(16, end_token)
+        )
+        metadata = scheduler.build_connector_meta(make_scheduler_output())
+        assert [(p.key, p.block_id) for p in metadata.load_requests["range"]] == [
+            (codec.key(b"b", group_id=0), 8)
+        ]
+    finally:
+        scheduler.close()

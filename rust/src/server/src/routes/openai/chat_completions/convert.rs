@@ -232,6 +232,7 @@ pub(super) fn prepare_chat_request(
         session_id,
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: request.return_prompt_text.unwrap_or(false),
+        attach_logprobs_to_blocks: false,
     };
 
     Ok(PreparedRequest {
@@ -856,7 +857,7 @@ mod tests {
         .expect("prepare tool defaults");
 
         assert_eq!(
-            prepared.chat_request.tools(),
+            prepared.chat_request.listed_tools(),
             &[VllmChatTool {
                 name: "lookup".to_string(),
                 description: None,
@@ -892,7 +893,7 @@ mod tests {
 
         let defer_loading = prepared
             .chat_request
-            .tools()
+            .listed_tools()
             .iter()
             .map(|tool| (tool.name.as_str(), tool.defer_loading))
             .collect::<Vec<_>>();
@@ -2058,7 +2059,7 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{mode}: {error:?}"));
 
-            let tool_names = prepared.chat_request.tool_context.initial_tools.iter();
+            let tool_names = prepared.chat_request.initial_tools().iter();
             assert_eq!(
                 tool_names.map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
                 ["get_weather", "get_time"]

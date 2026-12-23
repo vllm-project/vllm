@@ -87,6 +87,14 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
     assert_eq!(completion["choices"][0]["token_ids"], json!([17, 31, 42]));
     assert_eq!(completion["choices"][0]["finish_reason"], "length");
     assert_eq!(
+        completion["kv_transfer_params"],
+        json!({"remote_block_ids": [u64::MAX]})
+    );
+    assert_eq!(
+        completion["ec_transfer_params"],
+        json!({"remote_mm_hashes": ["image-1"]})
+    );
+    assert_eq!(
         completion["choices"][0]["logprobs"]["top_logprobs"],
         json!([
             {"token_id:17": -1.5, "token_id:99": -0.25},
@@ -181,6 +189,14 @@ async fn remote_completion(
                 );
                 assert_eq!(sampling.logprobs, Some(1));
                 assert_eq!(sampling.prompt_logprobs, Some(1));
+                assert_eq!(
+                    serde_json::to_value(sampling.extra_args).unwrap(),
+                    json!({
+                        "example_extension": ["blue", u64::MAX, 1.0],
+                        "kv_transfer_params": {"do_remote_decode": true},
+                        "ec_transfer_params": {"do_remote_encode": true},
+                    })
+                );
                 let outputs: EngineCoreOutputs = RequestBatchOutputs {
                     outputs: [
                         (first_chunk, None, None, Some(logprobs(&[43]))),
@@ -194,6 +210,7 @@ async fn remote_completion(
                             stop_reason,
                             new_prompt_logprobs_tensors,
                         )| {
+                            let finished = finish_reason.is_some();
                             EngineCoreOutput {
                                 request_id: request.request_id.clone(),
                                 new_logprobs: Some(logprobs(&new_token_ids)),
@@ -201,6 +218,10 @@ async fn remote_completion(
                                 new_token_ids,
                                 finish_reason,
                                 stop_reason,
+                                kv_transfer_params: finished
+                                    .then(|| Box::new(json!({"remote_block_ids": [u64::MAX]}))),
+                                ec_transfer_params: finished
+                                    .then(|| Box::new(json!({"remote_mm_hashes": ["image-1"]}))),
                                 ..Default::default()
                             }
                         },
@@ -232,6 +253,9 @@ async fn remote_completion(
         "prompt": [21, 43],
         "max_tokens": 4,
         "seed": 9_007_199_254_740_993_i64,
+        "vllm_xargs": {"example_extension": ["blue", u64::MAX, 1.0]},
+        "kv_transfer_params": {"do_remote_decode": true},
+        "ec_transfer_params": {"do_remote_encode": true},
         "presence_penalty": 0,
         "frequency_penalty": 0,
         "logprobs": 1,

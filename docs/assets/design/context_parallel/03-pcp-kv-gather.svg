@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1204 807" width="1204" height="807">
+<rect x="0" y="0" width="1204" height="807" fill="#ffffff" />
+<g transform="translate(32.0, 32.0)">
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="22" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="middle"><tspan x="570.0" y="18.0">Standalone PCP Backend: Full-KV Gather</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#495057" opacity="1" text-anchor="middle"><tspan x="570.0" y="42.7">DCP = 1  ·  Partial-Query × Full-Context on Partitioned Target-Model Layers</tspan></text>
+<rect x="28.0" y="74.0" width="514.0" height="564.0" rx="12.0" ry="12.0" fill="#f8f9fa" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#1971c2" opacity="1" text-anchor="start"><tspan x="44.0" y="98.3">PCP Rank 0  (Per Layer)</tspan></text>
+<rect x="598.0" y="74.0" width="514.0" height="564.0" rx="12.0" ry="12.0" fill="#f8f9fa" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#0ca678" opacity="1" text-anchor="start"><tspan x="614.0" y="98.3">PCP Rank 1  (Per Layer)</tspan></text>
+<rect x="52.0" y="118.0" width="210.0" height="56.0" rx="12.0" ry="12.0" fill="#e7f5ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="157.0" y="137.3">Local Q₀</tspan><tspan x="157.0" y="154.8">(Local Virtual Batch)</tspan></text>
+<rect x="300.0" y="118.0" width="218.0" height="56.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="409.0" y="137.3">Local Latent KV₀</tspan><tspan x="409.0" y="154.8">(+ RoPE K / Indexer K)</tspan></text>
+<rect x="622.0" y="118.0" width="218.0" height="56.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="731.0" y="137.3">Local Latent KV₁</tspan><tspan x="731.0" y="154.8">(+ RoPE K / Indexer K)</tspan></text>
+<rect x="878.0" y="118.0" width="210.0" height="56.0" rx="12.0" ry="12.0" fill="#e6fcf5" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="983.0" y="137.3">Local Q₁</tspan><tspan x="983.0" y="154.8">(Local Virtual Batch)</tspan></text>
+<rect x="296.0" y="212.0" width="548.0" height="58.0" rx="12.0" ry="12.0" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="600" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="570.0" y="231.6">Cross-PCP all_gather KV</tspan><tspan x="570.0" y="250.4">Latent KV + RoPE K (+ Optional Indexer K)</tspan></text>
+<path d="M 409.0 176.0 L 409.0 203.5" fill="none" stroke="#e8590c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="409.0,210.0 403.5,201.0 414.5,201.0" fill="#e8590c" opacity="1" />
+<path d="M 731.0 176.0 L 731.0 203.5" fill="none" stroke="#e8590c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="731.0,210.0 725.5,201.0 736.5,201.0" fill="#e8590c" opacity="1" />
+<rect x="262.0" y="308.0" width="256.0" height="52.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="390.0" y="325.9">Masked KV Write</tspan><tspan x="390.0" y="342.1">(Skip Padding)</tspan></text>
+<rect x="622.0" y="308.0" width="256.0" height="52.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="750.0" y="325.9">Masked KV Write</tspan><tspan x="750.0" y="342.1">(Skip Padding)</tspan></text>
+<path d="M 409.0 272.0 L 409.0 299.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="409.0,306.0 403.5,297.0 414.5,297.0" fill="#6741d9" opacity="1" />
+<path d="M 731.0 272.0 L 731.0 299.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="731.0,306.0 725.5,297.0 736.5,297.0" fill="#6741d9" opacity="1" />
+<rect x="262.0" y="388.0" width="256.0" height="56.0" rx="12.0" ry="12.0" fill="#ebfbee" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#2f9e44" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="390.0" y="407.9">Local Full KV Cache</tspan><tspan x="390.0" y="424.1">Cached Prefix + Current KV</tspan></text>
+<rect x="622.0" y="388.0" width="256.0" height="56.0" rx="12.0" ry="12.0" fill="#ebfbee" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#2f9e44" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="750.0" y="407.9">Local Full KV Cache</tspan><tspan x="750.0" y="424.1">Cached Prefix + Current KV</tspan></text>
+<path d="M 390.0 362.0 L 390.0 379.5" fill="none" stroke="#e8590c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="390.0,386.0 384.5,377.0 395.5,377.0" fill="#e8590c" opacity="1" />
+<path d="M 750.0 362.0 L 750.0 379.5" fill="none" stroke="#e8590c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="750.0,386.0 744.5,377.0 755.5,377.0" fill="#e8590c" opacity="1" />
+<path d="M 148.0 176.0 L 148.0 473.5" fill="none" stroke="#1971c2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="148.0,480.0 142.5,471.0 153.5,471.0" fill="#1971c2" opacity="1" />
+<rect x="56.0" y="314.0" width="184.0" height="44.0" rx="11.0" ry="11.0" fill="#ffffff" stroke="#1971c2" stroke-width="1.5" stroke-dasharray="7 5" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#1971c2" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="148.0" y="328.5">Local Q₀</tspan><tspan x="148.0" y="343.5">(+ Frag KV if Dense)</tspan></text>
+<path d="M 992.0 176.0 L 992.0 473.5" fill="none" stroke="#0ca678" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="992.0,480.0 986.5,471.0 997.5,471.0" fill="#0ca678" opacity="1" />
+<rect x="900.0" y="314.0" width="184.0" height="44.0" rx="11.0" ry="11.0" fill="#ffffff" stroke="#0ca678" stroke-width="1.5" stroke-dasharray="7 5" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#0ca678" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="992.0" y="328.5">Local Q₁</tspan><tspan x="992.0" y="343.5">(+ Frag KV if Dense)</tspan></text>
+<path d="M 325.0 446.0 L 325.0 473.5" fill="none" stroke="#2f9e44" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="325.0,480.0 319.5,471.0 330.5,471.0" fill="#2f9e44" opacity="1" />
+<path d="M 815.0 446.0 L 815.0 473.5" fill="none" stroke="#2f9e44" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="815.0,480.0 809.5,471.0 820.5,471.0" fill="#2f9e44" opacity="1" />
+<rect x="52.0" y="484.0" width="336.0" height="58.0" rx="12.0" ry="12.0" fill="#e7f5ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13.5" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="220.0" y="504.6">Local Q₀ × Full Context</tspan><tspan x="220.0" y="521.4">Dense Prefill w/ History: LSE Merge</tspan></text>
+<rect x="404.0" y="484.0" width="114.0" height="58.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#1e1e1e" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="461.0" y="504.3">FFN /</tspan><tspan x="461.0" y="521.8">MoE</tspan></text>
+<path d="M 390.0 513.0 L 397.2 513.0" fill="none" stroke="#1e1e1e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="402.0,513.0 393.0,518.5 393.0,507.5" fill="#1e1e1e" opacity="1" />
+<rect x="622.0" y="484.0" width="114.0" height="58.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#1e1e1e" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="679.0" y="504.3">FFN /</tspan><tspan x="679.0" y="521.8">MoE</tspan></text>
+<rect x="752.0" y="484.0" width="336.0" height="58.0" rx="12.0" ry="12.0" fill="#e6fcf5" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13.5" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="920.0" y="504.6">Local Q₁ × Full Context</tspan><tspan x="920.0" y="521.4">Dense Prefill w/ History: LSE Merge</tspan></text>
+<path d="M 750.0 513.0 L 742.8 513.0" fill="none" stroke="#1e1e1e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="738.0,513.0 747.0,507.5 747.0,518.5" fill="#1e1e1e" opacity="1" />
+<path d="M 461.0 550.5 L 461.0 567.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="8 6" opacity="1" />
+<polygon points="461.0,574.0 455.5,565.0 466.5,565.0" fill="#6741d9" opacity="1" />
+<polygon points="461.0,544.0 466.5,553.0 455.5,553.0" fill="#6741d9" opacity="1" />
+<path d="M 679.0 550.5 L 679.0 567.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="8 6" opacity="1" />
+<polygon points="679.0,574.0 673.5,565.0 684.5,565.0" fill="#6741d9" opacity="1" />
+<polygon points="679.0,544.0 684.5,553.0 673.5,553.0" fill="#6741d9" opacity="1" />
+<rect x="360.0" y="576.0" width="420.0" height="48.0" rx="12.0" ry="12.0" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" stroke-dasharray="8 6" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="570.0" y="592.5">MoE Only: EP Spans DP × PCP × TP, or Cross-PCP AG + RS</tspan><tspan x="570.0" y="607.5">(Dense FFN Stays Rank-Local)</tspan></text>
+<path d="M 461.0 626.0 L 461.0 655.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="461.0,662.0 455.5,653.0 466.5,653.0" fill="#6741d9" opacity="1" />
+<path d="M 679.0 626.0 L 679.0 655.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="679.0,662.0 673.5,653.0 684.5,653.0" fill="#6741d9" opacity="1" />
+<rect x="220.0" y="666.0" width="700.0" height="48.0" rx="12.0" ry="12.0" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="600" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="570.0" y="690.0">Model Boundary: Cross-PCP all_gather Hidden  →  Restore Global Order</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#495057" opacity="1" text-anchor="middle"><tspan x="570.0" y="737.8">LSE history merge applies only to dense prefill with prior context  ·  First fragment skips merge  ·  Sparse attends directly to selected positions</tspan></text>
+</g>
+</svg>

@@ -81,7 +81,35 @@ async def test_chat_with_input_type(client: openai.AsyncOpenAI):
     assert response.status == "completed"
 
 
-@pytest.mark.skip_rust_frontend("rejects output logprobs")
+@pytest.mark.skip_rust_frontend("rejects agent_message input items")
+@pytest.mark.asyncio
+async def test_agent_message_input(client: openai.AsyncOpenAI):
+    """A task Codex sends a subagent: a header, then the payload in plain text."""
+    response = await client.responses.create(
+        input=[
+            {
+                "type": "agent_message",
+                "author": "/root",
+                "recipient": "/root/child",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "Message Type: NEW_TASK\nPayload:\n",
+                    },
+                    {
+                        "type": "encrypted_content",
+                        "encrypted_content": "What is 13 * 24?",
+                    },
+                ],
+            }
+        ],
+    )
+    print(response)
+
+    assert response.output[-1].type == "message"
+    assert "312" in response.output[-1].content[0].text
+
+
 @pytest.mark.asyncio
 async def test_logprobs(client: openai.AsyncOpenAI):
     response = await client.responses.create(

@@ -86,13 +86,8 @@ else()
   message(STATUS "DeepGEMM is available at ${deepgemm_SOURCE_DIR}")
 endif()
 
-# DeepGEMM requires CUDA 12.3+ for SM90, 12.9+ for SM100 (official upstream),
-# and 12.8+ for SM120 / SM12x. CUDA 13+ can use the family-specific SM12x
-# arch; CUDA 12.x builds the arch-specific SM120/SM121 variants.
 cuda_archs_for_compiler(DEEPGEMM_ARCHS "${CUDA_ARCHS}"
-  12.3: 9.0a
-  12.8: 10.0a 12.0a 12.1a
-  12.9: 10.0f # overrides 10.0a
+  12.9: 9.0a 10.0f 12.0a 12.1a
   13.0: 12.0f # overrides 12.0a 12.1a
   13.4: 10.7f
 )

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from array import array
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -48,7 +49,8 @@ class NewRequestData:
     mm_features: list[MultiModalFeatureSpec]
     sampling_params: SamplingParams | None
     pooling_params: PoolingParams | None
-    block_ids: tuple[list[int], ...]
+    # One int32 array per KV cache group.
+    packed_block_ids: "tuple[array[int], ...]"
     num_computed_tokens: int
     lora_request: LoRARequest | None
     # All the tokens to prefill: the prompt, plus any generated tokens on resume.
@@ -64,7 +66,7 @@ class NewRequestData:
     def from_request(
         cls,
         request: Request,
-        block_ids: tuple[list[int], ...],
+        packed_block_ids: "tuple[array[int], ...]",
         prefill_token_ids: list[int],
         uses_mrope: bool = False,
         strip_computed_prompt_embeds: bool = False,
@@ -86,7 +88,7 @@ class NewRequestData:
             ),
             sampling_params=request.sampling_params,
             pooling_params=request.pooling_params,
-            block_ids=block_ids,
+            packed_block_ids=packed_block_ids,
             num_computed_tokens=request.num_computed_tokens,
             lora_request=request.lora_request,
             prompt_embeds=prompt_embeds,
@@ -96,10 +98,26 @@ class NewRequestData:
             replay_start=request.replay_start,
         )
 
+    @property
+    def block_ids(self) -> tuple[list[int], ...]:
+        """Read-only view of `packed_block_ids` as lists, converted on first access."""
+        return self._block_id_lists
+
+    @cached_property
+    def _block_id_lists(self) -> tuple[list[int], ...]:
+        block_ids = tuple(list(group) for group in self.packed_block_ids)
+        untrack_long_lists(block_ids)
+        return block_ids
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state.pop("_block_id_lists", None)
+        return state
+
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         # Workers receive these by pickle and keep them only for this step.
-        untrack_long_lists((self.prompt_is_token_ids, *self.block_ids))
+        untrack_long_lists((self.prompt_is_token_ids,))
 
     @property
     def prompt_len(self) -> int:
@@ -120,7 +138,7 @@ class NewRequestData:
             f"prefill_token_ids={self.prefill_token_ids},"
             f"mm_features={self.mm_features},"
             f"sampling_params={self.sampling_params},"
-            f"block_ids={self.block_ids},"
+            f"packed_block_ids={self.packed_block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
             f"lora_request={self.lora_request},"
             f"prompt_embeds_shape={prompt_embeds_shape},"
@@ -143,7 +161,7 @@ class NewRequestData:
             f"prefill_token_ids_len={len(self.prefill_token_ids)},"
             f"mm_features={self.mm_features},"
             f"sampling_params={self.sampling_params},"
-            f"block_ids={self.block_ids},"
+            f"packed_block_ids={self.packed_block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
             f"lora_request={self.lora_request},"
             f"prompt_embeds_shape={prompt_embeds_shape},"
@@ -258,7 +276,9 @@ class KVConnectorBlockState:
 
 @dataclass
 class SchedulerOutput:
-    # list of the requests that are scheduled for the first time.
+    # list of requests installed or reinstalled on workers for this step (initial
+    # admission, preempted requests resumed after re-admission, or streaming
+    # requests receiving a new turn).
     # We cache the request's data in each worker process, so that we don't
     # need to re-send it every scheduling step.
     scheduled_new_reqs: list[NewRequestData]
@@ -290,9 +310,9 @@ class SchedulerOutput:
     # freed from the encoder cache.
     free_encoder_mm_hashes: list[str]
 
-    # Request-local CPU payload updates: None releases a consumed input; a
-    # payload restores it for re-encoding after KV-load rollback. GPU embeddings
-    # and the feature's identifier/placeholder metadata are unaffected.
+    # Request-local CPU payload updates: None releases a consumed input.
+    # GPU embeddings and the feature's identifier/placeholder metadata are
+    # unaffected.
     encoder_input_updates: dict[str, dict[int, "MultiModalKwargsItem | None"]] = field(
         default_factory=dict
     )

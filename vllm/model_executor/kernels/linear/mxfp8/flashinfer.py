@@ -65,6 +65,8 @@ def _pad_n(
 class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
     """MXFP8 W8A8 GEMM via FlashInfer CUTLASS (SM100+)."""
 
+    backend = "flashinfer_cutlass"
+
     supports_pre_processed_weights = True
 
     @classmethod
@@ -161,6 +163,8 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
 class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
     """MXFP8 W8A8 GEMM via FlashInfer CuTe-DSL (SM100/SM103)."""
 
+    backend = "flashinfer_cutedsl"
+
     supports_pre_processed_weights = True
 
     @classmethod
@@ -247,6 +251,8 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
 
 class FlashInferTrtllmMxfp8LinearKernel(Mxfp8LinearKernel):
     """MXFP8 W8A8 GEMM via FlashInfer's TensorRT-LLM wrapper."""
+
+    backend = "flashinfer_trtllm"
 
     @classmethod
     def is_supported(

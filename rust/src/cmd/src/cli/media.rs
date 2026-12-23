@@ -6,6 +6,7 @@
 //! frontend fetches and decodes media through llm-multimodal with its own
 //! settings, so each type accepts only the values that match what it does.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::builder::TypedValueParser as _;
@@ -32,6 +33,18 @@ pub struct MediaArgs {
     #[arg(long, num_args = 1..)]
     #[serde(default)]
     pub allowed_media_domains: Option<Vec<String>>,
+
+    /// Number of worker threads in the renderer thread pool. The pool is
+    /// consumed by the async renderer path to parallelize tokenization, chat
+    /// template rendering, and multimodal preprocessing across concurrent
+    /// requests.
+    ///
+    /// The Rust frontend has no renderer pool; this bounds how many requests
+    /// prepare media at once (default 4, like Python), each holding its
+    /// fetched media and processed tensors in memory.
+    #[arg(long)]
+    #[serde(default)]
+    pub renderer_num_workers: Option<NonZeroUsize>,
 
     /// Directory where Python caches downloaded media. The cache only saves
     /// downloads: Python fetches on a miss, and disables the cache with a
@@ -111,6 +124,13 @@ impl MediaArgs {
             allowed_domains: self.allowed_media_domains.clone(),
             allowed_local_media_path: self.allowed_local_media_path.clone(),
         }
+    }
+
+    /// How many requests may prepare media at once.
+    pub fn media_concurrency(&self) -> NonZeroUsize {
+        // Python's `DEFAULT_RENDERER_NUM_WORKERS`.
+        const DEFAULT: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+        self.renderer_num_workers.unwrap_or(DEFAULT)
     }
 }
 
