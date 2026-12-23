@@ -526,9 +526,13 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
         parallel = moe_config.moe_parallel_config
         if moe_config.in_dtype != torch.bfloat16:
             raise NotImplementedError("NVFP4 experts require BF16 activations")
-        if not _tokens_replicated(parallel):
+        # The kernels also skip routes outside the local expert interval, so
+        # they take the one-sided all-to-all's tokens with their global routes
+        # (-1 for rows it delivers but did not route here).
+        if not (_tokens_replicated(parallel) or parallel.use_fi_nvl_one_sided_kernels):
             raise NotImplementedError(
-                "NVFP4 experts with DP require the allgather_reducescatter backend"
+                "NVFP4 experts with DP require the allgather_reducescatter or "
+                "flashinfer_nvlink_one_sided backend"
             )
         if moe_config.num_experts % parallel.ep_size:
             raise NotImplementedError(

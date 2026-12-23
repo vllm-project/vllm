@@ -436,7 +436,12 @@ class NemotronShortcutMxfp8TritonExperts(NemotronShortcutTritonExperts):
 
 
 def _make_kernel(moe: FusedMoEConfig, experts: mk.FusedMoEExperts) -> mk.FusedMoEKernel:
-    prepare_finalize = maybe_make_prepare_finalize(moe, None, allow_new_interface=True)
+    prepare_finalize = maybe_make_prepare_finalize(
+        moe,
+        experts.quant_config,
+        allow_new_interface=True,
+        input_dtype=moe.in_dtype if experts.expects_unquantized_inputs else None,
+    )
     assert prepare_finalize is not None
     return mk.FusedMoEKernel(prepare_finalize, experts)
 
@@ -754,17 +759,24 @@ class NemotronShortcutRoutedExperts(RoutedExperts):
                 "Nemotron Shortcut quantized experts require SM100 or newer"
             )
         parallel = moe_config.moe_parallel_config
+        backends = (
+            ("allgather_reducescatter", "flashinfer_nvlink_one_sided")
+            if nvfp4
+            else ("allgather_reducescatter",)
+        )
         if parallel.use_ep and (
             parallel.pcp_size > 1
             or parallel.is_sequence_parallel
             or parallel.enable_eplb
             or self.expert_placement_strategy != "linear"
-            or parallel.all2all_backend != "allgather_reducescatter"
+            or parallel.all2all_backend not in backends
         ):
             raise NotImplementedError(
                 "Nemotron Shortcut expert parallelism needs linear placement, the "
-                "allgather_reducescatter backend, and no PCP, SP or EPLB: "
-                "every EP rank sees every token"
+                "allgather_reducescatter backend (or flashinfer_nvlink_one_sided "
+                "with NVFP4 experts), and no PCP, SP or EPLB: each EP rank must "
+                "receive every token routed to its experts, with the token's "
+                "global routes"
             )
         if nvfp4:
             if moe_config.is_lora_enabled:
