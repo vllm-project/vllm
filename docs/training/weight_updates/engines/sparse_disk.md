@@ -45,7 +45,7 @@ engine = WeightTransferTrainerFactory.trainer_init(
 engine.send_weights()     # once, before serving: builds the host copies
 
 engine.publish(patches)   # while the engine serves
-engine.send_weights()     # between /pause and /resume: apply the version and reload
+engine.send_weights()     # pauses, applies the version and reloads, resumes
 ```
 
 `publish` writes the next version (1, 2, ...) with `save_sparse_patches`;

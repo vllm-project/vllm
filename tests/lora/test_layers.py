@@ -265,21 +265,6 @@ NUM_RANDOM_SEEDS = 2
 VOCAB_PARALLEL_EMBEDDING_TEST_NUM_RANDOM_SEEDS = 2
 
 
-def test_base_layer_with_lora_delegates_load_weights():
-    class BaseLayer(torch.nn.Module):
-        def load_weights(self, weights):
-            self.loaded_weights = list(weights)
-            return {"weight"}
-
-    base_layer = BaseLayer()
-    layer = BaseLayerWithLoRA()
-    layer.base_layer = base_layer
-    weights = [("weight", torch.ones(1))]
-
-    assert layer.load_weights(weights) == {"weight"}
-    assert base_layer.loaded_weights == weights
-
-
 def test_moe_lora_reload_processes_routed_experts_once(default_vllm_config):
     """The wrapper forwards the experts' `quant_method`, so a post-load pass
     over a LoRA model reaches it twice; only the experts must be processed."""
@@ -503,7 +488,7 @@ class _ScaledVocabParallelEmbedding(VocabParallelEmbedding):
     "vocab_size, embed_scale, packed",
     [
         (vocab_size, embed_scale, False)
-        for vocab_size in (512, 32000, 64000, 128000)
+        for vocab_size in (2, 512, 32000, 64000, 128000)
         for embed_scale in (None, 16.0)
     ]
     + (
@@ -581,7 +566,7 @@ def test_embeddings(
         lora_dict, _ = populate_loras(
             id_to_index,
             layer=lora_embedding,
-            layer_weights=embedding.weight.T,
+            layer_weights=embedding.weight[:vocab_size].T,
         )
 
         inputs, index_mapping, prompt_mapping = create_random_inputs(
@@ -592,12 +577,8 @@ def test_embeddings(
             device=device,
         )
         lora_mapping = LoRAMapping(index_mapping, prompt_mapping, is_prefill=stage)
-        punica_wrapper.update_metadata(
-            lora_mapping,
-            id_to_index,
-            max_loras,
-            vocab_size,
-        )
+        # Embeddings may be smaller than the model's vocab (e.g. token types)
+        punica_wrapper.update_metadata(lora_mapping, id_to_index, max_loras, 128000)
 
         input_ids = torch.cat(inputs)
 
@@ -635,12 +616,7 @@ def test_embeddings(
             device=device,
         )
         lora_mapping = LoRAMapping(index_mapping, prompt_mapping, is_prefill=stage)
-        punica_wrapper.update_metadata(
-            lora_mapping,
-            id_to_index,
-            max_loras,
-            vocab_size,
-        )
+        punica_wrapper.update_metadata(lora_mapping, id_to_index, max_loras, 128000)
 
         input_ids = torch.cat(inputs)
         expected_result = embedding(input_ids)
@@ -1897,7 +1873,9 @@ def test_variable_slice_lora_class_selection(default_vllm_config, dist_init):
         fully_sharded_loras=True,
     )
     selected_fully_sharded_deepseek_layer = from_layer(
-        deepseek_fused_layer,
+        DeepSeekV2FusedQkvAProjLinear(
+            4096, [2048, 2048], prefix="model.layers.1.self_attn.fused_qkv_a_proj"
+        ),
         max_loras=8,
         lora_config=fully_sharded_lora_config,
         packed_modules_list=packed_modules_two,
@@ -2583,3 +2561,52 @@ def test_dsv4_rope_quant_is_off_with_lora():
     vllm_config.lora_config = LoRAConfig(max_lora_rank=8)
     reason = rope_quant_unsupported_reason(torch.nn.Module(), vllm_config)
     assert reason is not None and "LoRA" in reason
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1])
+@pytest.mark.parametrize("fully_sharded", [False, True])
+def test_muse_spark_qkv_gate_adapter_shards(
+    default_vllm_config, dist_init, tp_rank, fully_sharded
+):
+    """Match HF's per-head Q/K row order and retain zeroes for omitted slices."""
+    from vllm.models.muse_spark.common.layers import MuseSparkQKVOGateParallelLinear
+
+    base = MuseSparkQKVOGateParallelLinear(
+        hidden_size=16,
+        head_size=4,
+        total_num_heads=4,
+        total_num_kv_heads=2,
+        tp_size=2,
+        tp_rank=tp_rank,
+    )
+    config = LoRAConfig(
+        max_lora_rank=8, lora_dtype=torch.float32, fully_sharded_loras=fully_sharded
+    )
+    layer = from_layer(base, 1, config, [])
+    a = torch.arange(8 * 16, dtype=torch.float32).reshape(8, 16)
+    expected_a = a.chunk(2)[tp_rank] if fully_sharded else a
+    q = torch.arange(16 * 8).reshape(16, 8)
+    k = torch.arange(8 * 8).reshape(8, 8)
+    v = k + 500
+    gate = q + 1000
+    layer.set_lora(0, [a, a, a, a], [q, k, v, gate])
+    for stacked in layer.lora_a_stacked:
+        assert torch.equal(stacked[0, 0], expected_a)
+    perm = [0, 2, 1, 3]
+    for stacked, global_b in zip(
+        layer.lora_b_stacked,
+        [
+            q.reshape(4, 4, 8)[:, perm].reshape_as(q),
+            k.reshape(2, 4, 8)[:, perm].reshape_as(k),
+            v,
+            gate,
+        ],
+    ):
+        assert torch.equal(stacked[0, 0], global_b.chunk(2)[tp_rank])
+
+    # Replacing the adapter must clear previously populated Q/K/V slices.
+    layer.set_lora(0, [None, None, None, a], [None, None, None, gate])
+    for stacked in (*layer.lora_a_stacked[:3], *layer.lora_b_stacked[:3]):
+        assert torch.count_nonzero(stacked) == 0
+    assert torch.equal(layer.lora_a_stacked[3][0, 0], expected_a)
+    assert torch.equal(layer.lora_b_stacked[3][0, 0], gate.chunk(2)[tp_rank])

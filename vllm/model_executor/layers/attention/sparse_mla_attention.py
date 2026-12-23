@@ -22,12 +22,15 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonBaseImpl,
     MLACommonDecodeMetadata,
     MLACommonMetadata,
+    MLACommonMetadataBuilder,
     MLACommonPrefillMetadata,
     accumulate_mla_context_chunk,
     align_mla_chunked_context_workspace_size,
     build_mla_chunked_context_metadata,
     get_mla_dims,
+    get_mla_workspace_dtype,
     init_mla_context_partial,
+    should_align_mla_indptr,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -65,6 +68,7 @@ from vllm.v1.hisparse.runtime import (
     hisparse_staging_block_capacity,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.worker.ubatching import dbo_current_ubatch_context
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -356,15 +360,20 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             dtype=torch.int32,
             device=device,
         )
+        parallel_config = vllm_config.parallel_config
+        self.pcp_world_size = parallel_config.prefill_context_parallel_size
+        self.use_pcp = self.pcp_world_size > 1
+        # Zigzag PCP splits each prefill request into up to 2 chunks per rank
+        # (matching PCPManager's max_num_local_reqs = 2 * max_num_reqs).
+        max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+        if self.use_pcp:
+            max_num_reqs *= 2
         self._context_lens_cpu = torch.empty(
-            vllm_config.scheduler_config.max_num_seqs,
+            max_num_reqs,
             dtype=torch.int32,
             device="cpu",
             pin_memory=PIN_MEMORY,
         )
-        parallel_config = vllm_config.parallel_config
-        self.pcp_world_size = parallel_config.prefill_context_parallel_size
-        self.use_pcp = self.pcp_world_size > 1
         try:
             self.dcp_world_size = get_dcp_group().world_size
         except AssertionError:
@@ -384,19 +393,40 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             layer_names[0]
         ]
         layer_prefill_backend = attention_layer.prefill_backend
+        kv_cache_dtype = attention_layer.kv_cache_dtype
+        self.q_data_type = self.model_config.dtype
+        self._align_chunked_context_indptr = False
         # Only a prefill backend (and the DCP gather it drives) writes the
         # workspace; without one, chunked-context planning needs only its size.
         workspace_rows = 0
         if layer_prefill_backend is not None:
             workspace_rows = self.chunked_prefill_workspace_size
+            prefill_backend_name = layer_prefill_backend.get_name()
+            self.q_data_type = (
+                MLACommonMetadataBuilder.determine_prefill_query_data_type(
+                    vllm_config,
+                    self.model_config.dtype,
+                    kv_cache_dtype=kv_cache_dtype,
+                    prefill_backend_name=prefill_backend_name,
+                )
+            )
+            self._align_chunked_context_indptr = should_align_mla_indptr(
+                vllm_config, prefill_backend_name
+            )
         if workspace_rows and self.dcp_world_size > 1:
             # DCP gathers each rank's local KV shard into the workspace, so it
             # needs an extra 1/DCP rows beyond the TP allocation.
             assert self.chunked_prefill_workspace_size % self.dcp_world_size == 0
             workspace_rows += self.chunked_prefill_workspace_size // self.dcp_world_size
+        workspace_dtype = get_mla_workspace_dtype(
+            kv_cache_dtype,
+            self.q_data_type,
+            self.model_config.dtype,
+            self.dcp_world_size,
+        )
         self.chunked_prefill_workspace = torch.empty(
             (workspace_rows, workspace_head_size),
-            dtype=self.model_config.dtype,
+            dtype=workspace_dtype,
             device=device,
         )
         self.topk_mask_workspace: torch.Tensor | None = None
@@ -531,6 +561,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             dcp_local_block_size=self.dcp_local_block_size,
             dcp_virtual_block_size=self.dcp_virtual_block_size,
             dcp_manager=self.dcp_manager,
+            align_indptr=self._align_chunked_context_indptr,
         )
 
     def build(
@@ -610,24 +641,25 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 )
                 if chunked_context is not None:
                     block_table = staging_plan.block_table
+            route = self._prefill_route(
+                prefill_max_seq_len,
+                prefill_max_query_len,
+                prefill_query_lens_cpu,
+                chunked_context,
+                use_shardq=shardq_split is not None,
+            )
             prefill = SparseMLAPrefillMetadata(
                 block_table=block_table,
                 query_start_loc=prefill_query_start_loc,
                 max_query_len=prefill_max_query_len,
                 query_lens_cpu=prefill_query_lens_cpu,
                 chunked_context=chunked_context,
-                q_data_type=self.model_config.dtype,
+                q_data_type=self.q_data_type,
                 output_dtype=self.model_config.dtype,
                 prefill_backend=self._prefill_backend,
                 topk_mask_workspace=self.topk_mask_workspace,
                 host_staging_plan=staging_plan,
-                route=self._prefill_route(
-                    prefill_max_seq_len,
-                    prefill_max_query_len,
-                    prefill_query_lens_cpu,
-                    chunked_context,
-                    use_shardq=shardq_split is not None,
-                ),
+                route=route,
             )
             if self._prefill_backend is not None:
                 self._prefill_backend.prepare_metadata(prefill)
@@ -639,6 +671,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             query_start_loc=common_attn_metadata.query_start_loc,
             slot_mapping=common_attn_metadata.slot_mapping,
+            pcp_partitioned=common_attn_metadata.pcp_partitioned,
             block_table=common_attn_metadata.block_table_tensor,
             req_id_per_token=req_id_per_token,
             seq_lens=common_attn_metadata.seq_lens,
@@ -902,6 +935,8 @@ class SharedTopkIndicesBuffer:
 
     _indexer: object | None = None
     _topk_indices_buffer: torch.Tensor | None = None
+    # Under DBO, resolve to the calling microbatch's rows of the buffer.
+    _ubatch_topk_rows: bool = False
 
     def init_topk_indices_buffer(
         self,
@@ -914,8 +949,13 @@ class SharedTopkIndicesBuffer:
     @property
     def topk_indices_buffer(self) -> torch.Tensor | None:
         if self._indexer is not None:
-            return self._indexer.topk_indices_buffer  # type: ignore[attr-defined]
-        return self._topk_indices_buffer
+            buffer = self._indexer.topk_indices_buffer  # type: ignore[attr-defined]
+        else:
+            buffer = self._topk_indices_buffer
+        ubatch = dbo_current_ubatch_context() if self._ubatch_topk_rows else None
+        if buffer is None or ubatch is None:
+            return buffer
+        return buffer[ubatch.token_offset :]
 
     @topk_indices_buffer.setter
     def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:
@@ -981,6 +1021,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         if index_group_builder is None and self.topk_indices_buffer is not None:
             index_group_builder = SparseMLAIndexGroupBuilder(self.topk_indices_buffer)
         if index_group_builder is not None:
+            self._ubatch_topk_rows = index_group_builder.ubatch_rows
             vllm_config = get_current_vllm_config()
             self.index_group, self.index_group_index = (
                 index_group_builder.register_layer(
@@ -1103,18 +1144,12 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     NUM_TOPK_TOKENS=topk.shape[1],
                     return_valid_counts=True,
                 )
-            # A mixed ShardQ step's decode tokens take the index group's
-            # conversion, so its token-sharded ones convert here.
-            elif (
-                topk_start
-                or attn_metadata.kv_gathered
-                or (
-                    self.group_conversion_decode_only
-                    and not (
-                        index_group is not None
-                        and index_group.num_layers > 1
-                        and num_decode_tokens >= num_tokens
-                    )
+            elif attn_metadata.kv_gathered or (
+                self.group_conversion_decode_only
+                and not (
+                    index_group is not None
+                    and index_group.num_layers > 1
+                    and num_decode_tokens >= num_tokens
                 )
             ):
                 physical_topk, valid_counts = triton_convert_req_index_to_global_index(
@@ -1150,7 +1185,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         )
         if (
             num_decode_tokens >= num_tokens
-            or index_group.cache(layer_index).all_context_pages_resident
+            or index_group.cache(layer_index).all_context_pages_on_device
         ):
             physical_topk, valid_counts = index_group.convert_logical_to_physical_topk(
                 layer_index,

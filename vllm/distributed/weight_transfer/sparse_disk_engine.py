@@ -225,7 +225,12 @@ class SparseDiskWeightTransferEngine(
     def finish_weight_update(self) -> None:
         from vllm.model_executor.model_loader.reload import finish_reload
 
-        finish_reload(self.model, self.model_config, self.device)
+        finish_reload(
+            self.model,
+            self.model_config,
+            self.device,
+            allow_partial=self.config.allow_partial_updates,
+        )
 
     def receive_weights(self, update_info: SparseDiskWeightTransferUpdateInfo) -> None:
         """Bring the host copy to the version, then load it into the model."""
@@ -550,6 +555,7 @@ class SparseDiskTrainerWeightTransferEngine(
             source=source,
             is_sender=init_info.is_sender,
         )
+        engine._apply_pause_config(init_info)
         if engine.is_sender:
             client.init_weight_transfer_engine(
                 {"patch_dir": engine.patch_dir, "base_version": engine.version}
@@ -566,6 +572,7 @@ class SparseDiskTrainerWeightTransferEngine(
         """Update the inference side to the last published version."""
         if not self.is_sender:
             return
-        self.client.start_weight_update()
-        self.client.update_weights({"version": self.version})
-        self.client.finish_weight_update()
+        with self._pause_for_update():
+            self.client.start_weight_update()
+            self.client.update_weights({"version": self.version})
+            self.client.finish_weight_update()
