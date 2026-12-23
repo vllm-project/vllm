@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import AttentionConfig
 from vllm.models.deepseek_v4.amd.rocm import (
     DeepseekV4ROCMAiterMLASparseMetadataBuilder,
     DeepseekV4ROCMAiterSparseSWAMetadataBuilder,
@@ -25,6 +26,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 
 def _make_indexer_config(*, architecture: str, adaptive: bool):
     return SimpleNamespace(
+        attention_config=AttentionConfig(),
         model_config=SimpleNamespace(architectures=[architecture]),
         num_speculative_tokens=1,
         speculative_config=SimpleNamespace(enable_adaptive_verification=adaptive),
