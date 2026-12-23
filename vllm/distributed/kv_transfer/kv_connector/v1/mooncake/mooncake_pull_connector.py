@@ -12,17 +12,19 @@ import time
 from collections.abc import Collection, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from typing import TYPE_CHECKING, Final, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, Final, NamedTuple
 
 import msgspec
 import numpy as np
 import zmq
 import zmq.asyncio
 
-from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
+    MooncakeConnectorConfig,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     _PULL_HEARTBEAT_IVL_MS,
     _PULL_HEARTBEAT_TIMEOUT_MS,
@@ -36,13 +38,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     ReqId,
     SendBlockMeta,
     TransferId,
-    TransferRegion,
+    TransferPlan,
     TransferRequest,
-    _compute_sender_transfer_plan,
     _lost_peer_monitor,
-    _pp_mismatch_hides_packed_layers,
     _recv_unless_lost,
-    _validate_asymmetric_region_lengths,
     plan_transfer_descriptors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend import (
@@ -52,7 +51,7 @@ from vllm.logger import init_logger
 from vllm.utils.network_utils import make_zmq_socket
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 
 logger = init_logger(__name__)
 
@@ -237,8 +236,7 @@ class _PeerLayout(NamedTuple):
     """One prefiller's validated layout, reusable across waves and batches."""
 
     layout_id: int
-    consumer_regions: list[TransferRegion]
-    producer_regions: list[TransferRegion]
+    plan: TransferPlan
     lease_timeout_s: float | None = None
 
 
@@ -259,7 +257,10 @@ class MooncakePullConnector(MooncakeBaseConnector):
         super().__init__(vllm_config, role, kv_cache_config)
         if role == KVConnectorRole.WORKER:
             self.connector_worker = MooncakePullConnectorWorker(
-                vllm_config, self.engine_id, kv_cache_config
+                vllm_config,
+                self.engine_id,
+                kv_cache_config,
+                connector_config=self.connector_config,
             )
 
 
@@ -275,24 +276,25 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
     them on load failure.
     """
 
+    _uses_reader_pool_on_decode: ClassVar[bool] = True
+
     def __init__(
         self,
         vllm_config: VllmConfig,
         engine_id: str,
         kv_cache_config: "KVCacheConfig",
+        *,
+        connector_config: MooncakeConnectorConfig,
     ):
-        super().__init__(vllm_config, engine_id, kv_cache_config)
+        super().__init__(
+            vllm_config, engine_id, kv_cache_config, connector_config=connector_config
+        )
 
         self._pull_message_decoder = msgspec.msgpack.Decoder(PullMessage)
         self._done_ack_decoder = msgspec.msgpack.Decoder(MooncakePullDoneAck)
 
         # Prefiller side: the leases of the readers that were handed block ids.
         self._leases = ReadLeases()
-        # Prefiller side: registered regions stay fixed until the layout id
-        # changes, and every pull asks for them.
-        self._local_regions_layout_id = -1
-        self._local_regions_cache: tuple[list[TransferRegion], str | None] | None = None
-
         # Decoder side: peer worker address -> the layout it reported once.
         self._peer_layouts: dict[str, _PeerLayout] = {}
 
@@ -302,10 +304,14 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         # thread must be bound to the correct device, because that binding is
         # thread-local.
         self._reader_executor = ThreadPoolExecutor(
-            max_workers=self.num_sender_workers,
+            max_workers=self.worker_config.num_workers,
             thread_name_prefix="vllm-mooncake-reader",
             initializer=self._bind_sender_thread_device,
         )
+
+    def register_kv_caches(self, kv_caches: "KVCacheViews") -> None:
+        self._peer_layouts.clear()
+        super().register_kv_caches(kv_caches)
 
     def _shutdown_executors(self) -> None:
         """Wait for in-flight reads before the transfer backend goes away."""
@@ -361,7 +367,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         self._leases.forget(transfer_id)
 
     def _read_lease_timeout(self) -> float:
-        return self._kv_lease_duration or envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+        return self.worker_config.kv_retention_timeout
 
     def _send_idle(self, transfer_id: TransferId) -> bool:
         """Whether the blocks of a transfer are free to be released."""
@@ -427,16 +433,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 task.cancel()
         return d_req_id, send_meta
 
-    def _cached_local_transfer_regions(
-        self,
-    ) -> tuple[list[TransferRegion], str | None]:
-        """Expand the registered regions once per layout id."""
-        if self._local_regions_layout_id != self._kv_layout_id:
-            self._local_regions_cache = self._build_local_transfer_regions()
-            self._local_regions_layout_id = self._kv_layout_id
-        assert self._local_regions_cache is not None
-        return self._local_regions_cache
-
     def _admit_pull_transfer(
         self, send_meta: SendBlockMeta, readers_key: ReaderKey
     ) -> tuple[list[list[int]] | None, str | None]:
@@ -474,26 +470,8 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             await sock.send_multipart((identity, self._encoder.encode(response)))
             return
 
-        # Handing out block ids lets the reader slice this worker's cache by KV
-        # head, so the reader's TP degree has to be a layout this cache can
-        # serve. Only this side holds the registered layer specs the check
-        # needs, so it runs here.
-        local_regions, local_err = self._cached_local_transfer_regions()
-        if local_err is not None:
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR, err_msg=local_err
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
-            return
-        head_err = self._validate_head_resharding_layout(request.tp_size, local_regions)
-        if head_err is not None:
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR, err_msg=head_err
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
-            return
-
         resolved: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
+        kv_checksums: dict[ReqId, bytes] = {}
         err_reqs: list[ReqId] = []
         err_msg: str | None = None
         waiters: dict[asyncio.Task, tuple[ReqId, SendBlockMeta]] = {}
@@ -525,7 +503,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                         local_block_ids=[],
                         ready=asyncio.Event(),
                         expire_time=time.perf_counter()
-                        + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+                        + self.worker_config.abort_request_timeout,
                     )
                     self.reqs_need_send[transfer_id] = send_meta
                 self._resolve_expected_readers(
@@ -550,6 +528,8 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                         continue
                     assert block_ids is not None
                     resolved[d_req_id] = (transfer_id, block_ids)
+                    if send_meta.kv_checksums is not None:
+                        kv_checksums[d_req_id] = send_meta.kv_checksums
                     continue
                 waiters[
                     asyncio.create_task(self._wait_for_blocks(d_req_id, send_meta))
@@ -574,12 +554,14 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                     ),
                     err_reqs=err_reqs or None,
                     err_msg=err_msg,
+                    kv_checksums=kv_checksums or None,
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
 
                 # The registered regions travel with the first response only.
                 include_regions = False
                 resolved = {}
+                kv_checksums = {}
                 err_reqs = []
                 err_msg = None
                 if not waiters:
@@ -587,7 +569,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
 
                 done, _ = await asyncio.wait(
                     waiters,
-                    timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+                    timeout=self.worker_config.abort_request_timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
@@ -620,6 +602,8 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                         continue
                     assert block_ids is not None
                     resolved[d_req_id] = (send_meta.transfer_id, block_ids)
+                    if send_meta.kv_checksums is not None:
+                        kv_checksums[d_req_id] = send_meta.kv_checksums
         finally:
             for task in waiters:
                 task.cancel()
@@ -766,7 +750,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 # If something goes wrong, let the prefiller wait for its own
                 # timeout before we give up on the request.
                 sock.setsockopt(
-                    zmq.RCVTIMEO, (envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60) * 1000
+                    zmq.RCVTIMEO, (self.worker_config.abort_request_timeout + 60) * 1000
                 )
                 await sock.send(self._encoder.encode(request))
                 try:
@@ -854,6 +838,10 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                             if needs_data.get(req_id, False)
                         }
                         answered_reqs.update(meta.req_blocks)
+                        if response.kv_checksums:
+                            for req_id, checksums in response.kv_checksums.items():
+                                if req_id in resolved:
+                                    self._received_kv_checksums.put((req_id, checksums))
                         if resolved:
                             wave_reqs = {
                                 req_id: transfer_id
@@ -867,11 +855,9 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                                     err_reqs,
                                     err_msg,
                                 ) = self._plan_reads(
-                                    meta,
                                     pull_metas,
                                     resolved,
-                                    layout.consumer_regions,
-                                    layout.producer_regions,
+                                    layout.plan,
                                 )
                                 if err_reqs:
                                     self._fail_requests(
@@ -1008,7 +994,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         """Use this batch's validated layout, or validate the peer's new one."""
         layout = layout or self._peer_layouts.get(worker_addr)
         if layout is None:
-            if not meta.kv_caches_base_addr:
+            if not meta.regions:
                 return (
                     None,
                     (
@@ -1016,13 +1002,13 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                         "layout, so its blocks cannot be addressed"
                     ),
                 )
-            layout_err, consumer_regions, producer_regions = self._prepare_layout(meta)
-            if layout_err is not None:
-                return None, layout_err
+            try:
+                plan = self._prepare_pull_plan(meta)
+            except (ValueError, RuntimeError, OverflowError) as exc:
+                return None, str(exc)
             layout = _PeerLayout(
                 meta.layout_id,
-                consumer_regions,
-                producer_regions,
+                plan,
                 meta.read_lease_timeout_s,
             )
             self._peer_layouts[worker_addr] = layout
@@ -1102,66 +1088,13 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 )
         self.finished_recving_reqs.add(pull_meta.d_req_id)
 
-    def _prepare_layout(
-        self, meta: MooncakeXferMetadata
-    ) -> tuple[str | None, list[TransferRegion], list[TransferRegion]]:
-        """Prepare this peer's regions and say why they cannot describe a read."""
-        if (
-            meta.physical_blocks_per_logical
-            != self._physical_blocks_per_logical_kv_block
-        ):
-            return (
-                (
-                    "Mooncake pull requires matching physical_blocks_per_logical on "
-                    f"producer ({meta.physical_blocks_per_logical}) and decoder "
-                    f"({self._physical_blocks_per_logical_kv_block})."
-                ),
-                [],
-                [],
-            )
-        if _pp_mismatch_hides_packed_layers(
-            self.pp_size,
-            meta.remote_pp_size,
-            local_has_opaque_row=bool(self.opaque_packed_storages),
-            remote_row_offsets=meta.registered_row_offsets,
-            remote_kv_block_lens=meta.kv_block_lens,
-            remote_block_lens=meta.block_lens,
-        ):
-            return (
-                (
-                    "Mooncake non-page-contiguous packed regions keep only the "
-                    "first layer name, so they cannot be aligned across PP sizes "
-                    f"{self.pp_size} and {meta.remote_pp_size}."
-                ),
-                [],
-                [],
-            )
-        consumer_regions, producer_regions, prepare_err = (
-            self._prepare_transfer_regions(meta, is_pull=True)
-        )
-        if prepare_err is not None:
-            return prepare_err, [], []
-        validation_err = _validate_asymmetric_region_lengths(
-            local_regions=producer_regions,
-            remote_regions=consumer_regions,
-            local_tp_size=meta.remote_tp_size,
-            remote_tp_size=self.tp_size,
-            producer_cache_replicated=meta.producer_cache_replicated,
-            total_num_kv_heads=self._total_num_kv_heads(),
-        )
-        return validation_err, consumer_regions, producer_regions
-
     def _plan_reads(
         self,
-        meta: MooncakeXferMetadata,
         pull_metas: dict[ReqId, PullReqMeta],
         resolved: dict[ReqId, tuple[TransferId, list[list[int]]]],
-        consumer_regions: list[TransferRegion],
-        producer_regions: list[TransferRegion],
+        plan: TransferPlan,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[ReqId], str | None]:
         """Plan one response batch into local and remote descriptors."""
-        total_num_kv_heads = self._total_num_kv_heads()
-
         requests = [
             TransferRequest(
                 key=d_req_id,
@@ -1174,29 +1107,9 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             if d_req_id in pull_metas
         ]
 
-        def plan(
-            producer_region: TransferRegion, consumer_region: TransferRegion
-        ) -> tuple[bool, int, int, int]:
-            # Plan the copy from the prefiller's side: it owns the bytes.
-            return _compute_sender_transfer_plan(
-                local_tp_rank=meta.remote_tp_rank,
-                local_tp_size=meta.remote_tp_size,
-                remote_tp_rank=self.tp_rank,
-                remote_tp_size=self.tp_size,
-                local_kv_block_len=producer_region.kv_block_len,
-                remote_kv_block_len=consumer_region.kv_block_len,
-                producer_cache_replicated=meta.producer_cache_replicated,
-                total_num_kv_heads=total_num_kv_heads,
-            )
-
         # The prefiller holds the bytes, so its blocks are the source side.
         remote_ptrs, local_ptrs, lengths, err_reqs, err_msg = plan_transfer_descriptors(
-            requests,
-            src_regions=producer_regions,
-            dst_regions=consumer_regions,
-            group_specs=self.kv_cache_config.transfer_groups,
-            blocks_per_logical=meta.physical_blocks_per_logical,
-            plan=plan,
+            requests, plan
         )
         return local_ptrs, remote_ptrs, lengths, err_reqs, err_msg
 

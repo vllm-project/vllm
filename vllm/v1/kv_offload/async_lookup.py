@@ -11,16 +11,16 @@ Locking design
 --------------
 There is no explicit lock.  Thread safety is achieved by ownership:
 
-* _lookup_state and _lookup_batch are owned by whichever thread holds the
-  OffloadingManager lock.  lookup(), flush(), and cleanup() read and write
-  them directly.  That is usually the scheduler thread, but a tier reached
+* _lookup_state, _req_keys, and _lookup_batch are owned by whichever thread
+  holds the OffloadingManager lock.  lookup(), flush(), cleanup(), and reset()
+  access them directly.  That is usually the scheduler thread, but a tier reached
   through ParentManager -- a peer lookup fanning out from another tier, say --
   can arrive on the tiering manager's tier-poll thread instead.  Both hold
   the manager lock, so the accesses stay serialized.
 
 * _lookup_queue is written by the scheduler (flush → put_nowait, one item
-  per step) and read by the background thread (get).  queue.Queue is
-  thread-safe.
+  per step) and read by the background thread (get).  reset() also empties
+  it under the manager lock.  queue.SimpleQueue is thread-safe.
 
 * _pending_results is written by the background thread (put) and read by
   the scheduler (get_nowait inside drain_results).  queue.SimpleQueue is
@@ -32,7 +32,7 @@ the entire batch as a single queue item so the background thread sees one
 batch per step.
 Results are drained on the first lookup after each flush, at flush(), and
 after worker shutdown. In-flight lookups with no remaining request references
-are retained until their results are drained, allowing new requests to share
+are retained until drained or reset, allowing new requests to share
 the same probe; a successful store drops such an orphan instead (see
 mark_present()).
 """
@@ -277,6 +277,18 @@ class AsyncLookupManager(ABC):
             state.request_ids.discard(req_id)
             if not state.request_ids and state.phase is not LookupPhase.IN_FLIGHT:
                 del self._lookup_state[key]
+
+    def reset(self) -> None:
+        """Discard cached and outstanding probes without waiting for the worker."""
+        # Keep generations increasing so late results cannot match new probes.
+        self._lookup_state.clear()
+        self._req_keys.clear()
+        self._lookup_batch.clear()
+        while True:
+            try:
+                self._lookup_queue.get_nowait()
+            except queue.Empty:
+                break
 
     def shutdown(self) -> None:
         """Stop the worker thread and drain completed lookups."""

@@ -27,7 +27,6 @@ import torch
 
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
-from vllm.models.hy_v4.common.sinks import gather_full_sinks_
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.v1.attention.backends.mla.flashmla_sparse import (
@@ -41,6 +40,7 @@ from vllm.v1.attention.ops.flashmla import (
     flash_mla_with_kvcache,
     get_mla_metadata,
 )
+from vllm.v1.attention.ops.shardq import gather_full_sinks_
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -265,7 +265,6 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
         padded_num_heads = self._compute_fp8_decode_padded_heads(actual_num_heads)
         attn_sink = self._sinks_for_query(q, head_dim=2, kernel_heads=padded_num_heads)
 
-        # Pad query if needed (kernel only supports h_q = 64 or 128)
         if actual_num_heads < padded_num_heads:
             logger.warning_once(
                 f"Padding num_heads from {actual_num_heads} to "
