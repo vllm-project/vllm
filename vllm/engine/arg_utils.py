@@ -2234,21 +2234,6 @@ class EngineArgs:
         """Initializes and returns a SpeculativeConfig object based on
         `speculative_config`.
         """
-        for flag, key, value in (
-            ("--spec-method", "method", self.spec_method),
-            ("--spec-model", "model", self.spec_model),
-            ("--spec-tokens", "num_speculative_tokens", self.spec_tokens),
-        ):
-            if value is None:
-                continue
-            if self.speculative_config is None:
-                self.speculative_config = {}
-            if key in self.speculative_config:
-                raise ValueError(
-                    f"{flag} and --speculative-config['{key}'] are mutually exclusive"
-                )
-            self.speculative_config[key] = value
-
         draft_lm_head = getattr(self.quantization_config, "draft_lm_head", None)
         if self.speculative_config is None:
             if draft_lm_head is not None:
@@ -2420,6 +2405,21 @@ class EngineArgs:
         device_config = DeviceConfig(device=cast(Device, current_platform.device_type))
 
         current_platform.validate_environ(self.fail_on_environ_validation)
+
+        # Merge the aliases before the speculators config fills in the same keys.
+        for flag, key, value in (
+            ("--spec-method", "method", self.spec_method),
+            ("--spec-model", "model", self.spec_model),
+            ("--spec-tokens", "num_speculative_tokens", self.spec_tokens),
+        ):
+            if value is None:
+                continue
+            user_config = self.speculative_config or {}
+            if key in user_config:
+                raise ValueError(
+                    f"{flag} and --speculative-config['{key}'] are mutually exclusive"
+                )
+            self.speculative_config = {**user_config, key: value}
 
         # Check if the model is a speculator and override model/tokenizer/config
         # BEFORE creating ModelConfig, so the config is created with the target model
