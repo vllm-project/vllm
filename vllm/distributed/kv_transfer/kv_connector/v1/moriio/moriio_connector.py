@@ -161,6 +161,7 @@ _MAX_LOCAL_MAMBA_TAIL_BLOCKS = 1
 # A WRITE failure is broadcast to every decode DP rank, so ranks that never
 # see the request would otherwise keep its transfer id forever.
 _MAX_UNMATCHED_WRITE_FAILURES = 4096
+_MAX_FINISHED_TRANSFER_IDS = 4096
 
 
 try:
@@ -431,7 +432,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(
             request, num_computed_tokens
@@ -447,32 +448,79 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
 
     @property
     def supports_load_range(self) -> bool:
-        # WRITE on D with one full-attention group: P skips the range's prefix.
+        # WRITE on D: P skips each full-attention group's blocks before the
+        # range and still pushes every sliding window, ring buffer and Mamba
+        # state.
         sched = self.connector_scheduler
         groups = self._kv_cache_config.kv_cache_groups
         return (
             sched is not None
             and sched.mode == MoRIIOMode.WRITE
             and not sched.is_producer
-            and len(groups) == 1
-            and issubclass(groups[0].manager_cls, FullAttentionManager)
+            # Only the hybrid notify sends every group's blocks.
+            and (len(groups) == 1 or sched._is_hma_required)
+            and self._kv_cache_config.transfer_group_ids == tuple(range(len(groups)))
+            and all(
+                issubclass(
+                    g.manager_cls,
+                    (
+                        FullAttentionManager,
+                        SlidingWindowManager,
+                        MambaManager,
+                        CircularBufferManager,
+                    ),
+                )
+                for g in groups
+            )
         )
+
+    @functools.cached_property
+    def _range_block_sizes(self) -> list[int | None]:
+        """Each group's block size, None for groups P pushes whole."""
+        dcp_size = self._vllm_config.parallel_config.decode_context_parallel_size
+        return [
+            resolve_dcp_kv_block_size(g, dcp_size)
+            if issubclass(g.manager_cls, FullAttentionManager)
+            else None
+            for g in self._kv_cache_config.kv_cache_groups
+        ]
+
+    @functools.cached_property
+    def load_range_alignment(self) -> int | None:
+        # A range start must end a block in every full-attention group.
+        return math.lcm(*(b for b in self._range_block_sizes if b is not None))
+
+    def get_loadable_window_group_ids(
+        self, request: "Request", end_token: int
+    ) -> tuple[int, ...]:
+        if not self.supports_load_range:
+            return ()
+        # Only the endpoint of this request's WRITE load has complete states.
+        end, _ = self.get_num_new_matched_tokens(request, 0)
+        if not end or end_token != end:
+            return ()
+        return tuple(i for i, b in enumerate(self._range_block_sizes) if b is None)
 
     def update_state_after_alloc_for_range(
         self, request: "Request", blocks: "KVCacheBlocks", load_range: KVLoadRange
     ) -> None:
         assert self.connector_scheduler is not None
-        block_size = resolve_dcp_kv_block_size(
-            self._kv_cache_config.kv_cache_groups[0],
-            self._vllm_config.parallel_config.decode_context_parallel_size,
-        )
+        sizes = self._range_block_sizes
+        # Nonempty ranges start on block boundaries. A window-only load
+        # also skips the partial final block owned by the preceding source.
+        skips = [0 if b is None else cdiv(load_range.start_token, b) for b in sizes]
+        max_blocks = None
+        if len(sizes) == 1 and sizes[0] is not None:
+            # One full-attention group: P stops at the range end.
+            max_blocks = cdiv(load_range.end_token, sizes[0])
         self.connector_scheduler.update_state_after_alloc(
             request,
             blocks,
             load_range.num_tokens,
             self.connector_worker,
-            min_skip_blocks=load_range.start_token // block_size,
-            max_blocks=cdiv(load_range.end_token, block_size),
+            min_skip_blocks=skips[0] if len(skips) == 1 else skips,
+            max_blocks=max_blocks,
+            window_load=bool(load_range.window_group_ids),
         )
 
     def on_new_request(self, request: "Request") -> None:
@@ -704,12 +752,36 @@ def _validate_mamba_specs(specs: Collection[MambaSpec]) -> MambaSpec | None:
     return reference
 
 
+_PREFILL_ADMISSION_MODES = ("immediate", "after_decode_alloc")
+
+
+def _prefill_waits_for_decode_alloc(
+    kv_transfer_config: KVTransferConfig, mode: MoRIIOMode
+) -> bool:
+    """Read `kv_connector_extra_config["prefill_admission"]`.
+
+    "immediate" (default): the prefill computes a request as soon as it is
+    scheduled. "after_decode_alloc": in WRITE mode the prefill computes a
+    request only after the decode has allocated its blocks. READ mode ignores
+    the option, since the decode allocates before it reads.
+    """
+    extra = kv_transfer_config.kv_connector_extra_config
+    policy = extra.get("prefill_admission", "immediate")
+    if policy not in _PREFILL_ADMISSION_MODES:
+        raise ValueError(
+            f"Unknown prefill_admission {policy!r}; expected one of "
+            f"{_PREFILL_ADMISSION_MODES}"
+        )
+    return mode == MoRIIOMode.WRITE and policy == "after_decode_alloc"
+
+
 class MoRIIOConnectorScheduler:
     """Implementation of Scheduler side methods."""
 
     # Prompt tokens the decode computes itself instead of loading in non-Mamba
     # WRITE mode (0 or 1); set in __init__, see the comment there.
     _write_load_backoff: int = 0
+    _wait_for_decode_alloc = False
 
     def __init__(
         self,
@@ -936,6 +1008,18 @@ class MoRIIOConnectorScheduler:
                 "defer_timeout", MoRIIOConstants.DEFAULT_DEFER_TIMEOUT
             )
         )
+        # WRITE: P prefills a request only once D has allocated its blocks, so
+        # computed KV never waits on P for D blocks (and times out).
+        self._wait_for_decode_alloc = _prefill_waits_for_decode_alloc(
+            self.kv_transfer_config, self.mode
+        )
+        self._allocated_transfer_ids: set[TransferId] = set()
+        # Transfers whose request finished. The decode allocation or release
+        # can still arrive, and nothing would clear it once recorded.
+        self._finished_transfer_ids: OrderedDict[TransferId, None] = OrderedDict()
+        # Held transfers: the time after which the prefill stops waiting for
+        # the decode allocation (first hold + defer_timeout).
+        self._admission_deadlines: dict[TransferId, float] = {}
         # Buffer for early ACKs that arrive before request_finished.
         self._pending_sent_acks: dict[ReqId, float] = {}
         self._unfinished_write_sends: set[ReqId] = set()
@@ -1024,7 +1108,7 @@ class MoRIIOConnectorScheduler:
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """For remote prefill, pull all prompt blocks from remote
         asynchronously relative to engine execution.
 
@@ -1043,6 +1127,32 @@ class MoRIIOConnectorScheduler:
             # The P-side prompt truncation for hybrid models happens in
             # on_new_request, before the scheduler looks the request up in the
             # prefix cache.
+            params = request.kv_transfer_params or {}
+            transfer_id = cast(TransferId, params.get("transfer_id"))
+            if (
+                self._wait_for_decode_alloc
+                and params.get("do_remote_decode")
+                and transfer_id not in self._allocated_transfer_ids
+            ):
+                now = time.monotonic()
+                deadline = self._admission_deadlines.setdefault(
+                    transfer_id, now + self._defer_timeout
+                )
+                if now < deadline:
+                    return None, False
+                # The decode never allocated (it rejected the request before
+                # scheduling it, or it is gone). Prefill anyway so the request
+                # is not held forever; the write then fails after
+                # defer_timeout unless the allocation arrives meanwhile.
+                logger.warning(
+                    "Decode did not allocate blocks for transfer %s within "
+                    "%.0f s; prefilling request %s without waiting further.",
+                    transfer_id,
+                    self._defer_timeout,
+                    request.request_id,
+                )
+                # Stay admitted if this step cannot schedule the request.
+                self._allocated_transfer_ids.add(transfer_id)
             return 0, False
 
         num_prompt_tokens = request.num_prompt_tokens
@@ -1225,8 +1335,9 @@ class MoRIIOConnectorScheduler:
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
         connector_worker: "MoRIIOConnectorWorker | None" = None,
-        min_skip_blocks: int = 0,
+        min_skip_blocks: int | list[int] = 0,
         max_blocks: int | None = None,
+        window_load: bool = False,
     ):
         """Scheduler-side post-allocation hook (decode leg in WRITE mode).
 
@@ -1272,11 +1383,14 @@ class MoRIIOConnectorScheduler:
         )
         request_id = request.request_id
         self.map_request_id(request_id, transfer_id)
+        # A range load can leave no token here but still the windows and
+        # states P writes where it stops.
+        expects_write = num_external_tokens > 0 or window_load
         if (
             not self.is_producer
             and self.mode == MoRIIOMode.WRITE
             and params.get("do_remote_prefill")
-            and num_external_tokens > 0
+            and expects_write
         ):
             self._write_recvs_in_flight.setdefault(request_id, False)
         if params.get("do_remote_decode") and self.mode == MoRIIOMode.WRITE:
@@ -1474,7 +1588,7 @@ class MoRIIOConnectorScheduler:
                     _should_notify = self._global_dp_rank == remote_dp_rank
                 else:
                     _should_notify = self._is_kv_master
-                if _should_notify and num_external_tokens == 0:
+                if _should_notify and not expects_write:
                     # Nothing left to fetch (full local prefix hit), so release
                     # the producer's blocks instead of sending an empty
                     # allocation, which it rejects.
@@ -1520,6 +1634,12 @@ class MoRIIOConnectorScheduler:
                         skips = self._local_hit_skip_blocks(
                             request, blocks, block_notify_list
                         )
+                        # A range load gives P one skip count per group.
+                        if isinstance(min_skip_blocks, list):
+                            skips = [
+                                max(a, b)
+                                for a, b in zip(skips, min_skip_blocks, strict=True)
+                            ]
                         if any(skips):
                             num_skip_blocks = skips
                     else:
@@ -2048,6 +2168,13 @@ class MoRIIOConnectorScheduler:
         """
         request_id = request.request_id
         params = request.kv_transfer_params
+        if self._wait_for_decode_alloc and params:
+            transfer_id = cast(TransferId, params.get("transfer_id"))
+            self._allocated_transfer_ids.discard(transfer_id)
+            self._admission_deadlines.pop(transfer_id, None)
+            self._finished_transfer_ids[transfer_id] = None
+            if len(self._finished_transfer_ids) > _MAX_FINISHED_TRANSFER_IDS:
+                self._finished_transfer_ids.popitem(last=False)
         if (
             self.is_producer
             and request.status == RequestStatus.FINISHED_ABORTED
@@ -2281,6 +2408,13 @@ class MoRIIOConnectorScheduler:
                 self._failed_read_block_ids_to_zero |= worker_meta.blocks_to_zero
             return
 
+        if self._wait_for_decode_alloc:
+            worker_meta = connector_output.kv_connector_worker_meta
+            if isinstance(worker_meta, MoRIIOConnectorWorkerMetadata):
+                self._allocated_transfer_ids |= (
+                    worker_meta.allocated_transfer_ids
+                    - self._finished_transfer_ids.keys()
+                )
         incoming = set(connector_output.finished_sending or ())
         now = time.monotonic()
 
@@ -2336,6 +2470,8 @@ class MoRIIOConnectorScheduler:
 
 class MoRIIOConnectorWorker:
     """Implementation of Worker side methods."""
+
+    _wait_for_decode_alloc = False
 
     def __init__(
         self,
@@ -2497,6 +2633,11 @@ class MoRIIOConnectorWorker:
             num_workers=self.moriio_config.num_workers,
         )
         self.moriio_wrapper.notify_port = self.moriio_config.notify_port
+        self._wait_for_decode_alloc = _prefill_waits_for_decode_alloc(
+            self.kv_transfer_config, self.mode
+        )
+        if self._wait_for_decode_alloc:
+            self.moriio_wrapper.new_allocated_transfer_ids = []
         # The decode notifies the first stage only, as it would a pipeline-free
         # producer, and the first stage hands each message to the later ones.
         self.moriio_wrapper.stage_notify_ports = (
@@ -3810,11 +3951,17 @@ class MoRIIOConnectorWorker:
         return invalid
 
     def build_connector_worker_meta(self) -> MoRIIOConnectorWorkerMetadata | None:
-        if not self._failed_read_block_ids_to_zero:
+        allocated: set[TransferId] = set()
+        if self._wait_for_decode_alloc:
+            wrapper = self.moriio_wrapper
+            with wrapper.lock:
+                allocated = set(wrapper.new_allocated_transfer_ids or ())
+                wrapper.new_allocated_transfer_ids = []
+        if not self._failed_read_block_ids_to_zero and not allocated:
             return None
         blocks_to_zero = self._failed_read_block_ids_to_zero
         self._failed_read_block_ids_to_zero = set()
-        return MoRIIOConnectorWorkerMetadata(blocks_to_zero)
+        return MoRIIOConnectorWorkerMetadata(blocks_to_zero, allocated)
 
     def save_kv_layer(
         self,

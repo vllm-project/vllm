@@ -638,7 +638,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(piece) => Some(piece.text.as_str()),
+                    UnifiedParserEvent::Text { text: piece, .. } => Some(piece.text.as_str()),
                     UnifiedParserEvent::Reasoning(_) | UnifiedParserEvent::ToolCall(_) => None,
                 })
                 .collect()
@@ -649,7 +649,7 @@ mod tests {
                 .iter()
                 .filter_map(|event| match event {
                     UnifiedParserEvent::Reasoning(piece) => Some(piece.text.as_str()),
-                    UnifiedParserEvent::Text(_) | UnifiedParserEvent::ToolCall(_) => None,
+                    UnifiedParserEvent::Text { .. } | UnifiedParserEvent::ToolCall(_) => None,
                 })
                 .collect()
         }
@@ -658,7 +658,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(_) | UnifiedParserEvent::Reasoning(_) => None,
+                    UnifiedParserEvent::Text { .. } | UnifiedParserEvent::Reasoning(_) => None,
                     UnifiedParserEvent::ToolCall(call) => Some(call),
                 })
                 .collect()

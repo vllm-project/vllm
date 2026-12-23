@@ -25,10 +25,11 @@ use super::{ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext};
 use crate::AssistantMessageExt as _;
 use crate::EffortValue;
 use crate::error::{Error, Result, invalid_messages};
-use crate::event::AssistantContentBlock;
+use crate::event::{AssistantContentBlock, Phase};
 use crate::reasoning::ReasoningControl;
 use crate::request::{
-    ChatContent, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, ResolvedToolContext,
+    ChatContent, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, OperatorRole,
+    ResolvedToolContext,
 };
 
 const SYSTEM_START_DATE_ENV: &str = "VLLM_SYSTEM_START_DATE";
@@ -281,13 +282,37 @@ impl HarmonyChatRenderer {
                 }
             }
             // Python keeps the instructions of a later developer message only
-            // outside system-instructions mode and drops its tools; Rust keeps both.
-            ChatMessage::Developer { content, tools } => {
-                let instructions = instruction_text(tool_context, content)?;
-                let tools = tools.iter().flatten().collect::<Vec<_>>();
-                if instructions.is_none() && tools.is_empty() {
+            // outside system-instructions mode; Rust keeps them in both.
+            ChatMessage::Developer { content } => {
+                let Some(instructions) = instruction_text(tool_context, content)? else {
                     return Ok(());
+                };
+                out.message(
+                    Header::Role("developer"),
+                    [developer_text(Some(&instructions), &[]).as_str()],
+                )
+            }
+            // A tool declaration is a developer message with a tools section,
+            // and its text is that message's instructions. System text in
+            // system-instructions mode is a system message before it, as
+            // without the tools. Python drops the tools of a later message.
+            ChatMessage::ToolDeclaration { tools, text } => {
+                let mut instructions = match text {
+                    Some(text) => instruction_text(tool_context, &text.content)?,
+                    None => None,
+                };
+                if self.options.use_system_instructions
+                    && text.as_ref().is_some_and(|text| text.role == OperatorRole::System)
+                    && let Some(instructions) = instructions.take()
+                {
+                    out.message(
+                        Header::Role("system"),
+                        [self
+                            .system_message_text(Some(&instructions), "medium", conversation)
+                            .as_str()],
+                    )?;
                 }
+                let tools = tools.iter().collect::<Vec<_>>();
                 out.message(
                     Header::Role("developer"),
                     [developer_text(instructions.as_deref(), &tools).as_str()],
@@ -467,14 +492,17 @@ fn peel_leading_instructions<'a>(
     };
 
     match first {
-        ChatMessage::System { content } => Ok((
+        ChatMessage::System { content } | ChatMessage::Developer { content } => Ok((
             instruction_text(tool_context, content)?,
             None,
             &messages[1..],
         )),
-        ChatMessage::Developer { content, tools } => Ok((
-            instruction_text(tool_context, content)?,
-            tools.as_deref(),
+        ChatMessage::ToolDeclaration { tools, text } => Ok((
+            match text {
+                Some(text) => instruction_text(tool_context, &text.content)?,
+                None => None,
+            },
+            Some(tools.as_slice()),
             &messages[1..],
         )),
         ChatMessage::User { .. }
@@ -486,27 +514,25 @@ fn peel_leading_instructions<'a>(
 
 /// Write assistant history as Harmony channels.
 ///
-/// Plain assistant text goes to `final`. When the assistant has tool calls,
-/// visible text goes to `commentary`, reasoning goes to `analysis`, and each
-/// function call becomes a `commentary` message to `functions.{name}` with JSON
+/// Text whose phase names its message goes to that channel: `commentary` for
+/// commentary and `final` for the answer. Text without a phase goes by
+/// position: to `final` for plain assistant text, and to `commentary` when the
+/// assistant has tool calls. Reasoning goes to `analysis`, and each function
+/// call becomes a `commentary` message to `functions.{name}` with JSON
 /// content.
 fn write_assistant(
     out: &mut HarmonyWriter<'_>,
     content: &[AssistantContentBlock],
     keep_analysis: bool,
 ) -> Result<()> {
-    let has_tool_calls = content.has_tool_calls();
-
-    if has_tool_calls {
-        let text = content.text();
-        if !text.is_empty() {
-            out.message(
-                Header::Assistant {
-                    channel: "commentary",
-                },
-                [text.as_str()],
-            )?;
-        }
+    let commentary = commentary_text(content);
+    if !commentary.is_empty() {
+        out.message(
+            Header::Assistant {
+                channel: "commentary",
+            },
+            [commentary.as_str()],
+        )?;
     }
 
     if keep_analysis && let Some(reasoning) = content.reasoning() {
@@ -518,35 +544,58 @@ fn write_assistant(
         )?;
     }
 
-    if has_tool_calls {
-        for tool_call in content.tool_calls() {
-            out.message(
-                Header::ToolCall {
-                    name: &tool_call.name,
-                },
-                [tool_call.arguments.as_str()],
-            )?;
-        }
-    } else if let Some(parts) = final_parts(content) {
+    for tool_call in content.tool_calls() {
+        out.message(
+            Header::ToolCall {
+                name: &tool_call.name,
+            },
+            [tool_call.arguments.as_str()],
+        )?;
+    }
+    if let Some(parts) = final_parts(content) {
         out.message(Header::Assistant { channel: "final" }, parts)?;
     }
     Ok(())
 }
 
+/// The `commentary` text of an assistant message: its text blocks whose phase
+/// is commentary and, with tool calls, its text without a phase.
+fn commentary_text(content: &[AssistantContentBlock]) -> String {
+    let has_tool_calls = content.has_tool_calls();
+    content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContentBlock::Text {
+                text,
+                phase: Some(Phase::Commentary),
+            } => Some(text.as_str()),
+            AssistantContentBlock::Text { text, phase: None } if has_tool_calls => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Text parts of the `final` answer of an assistant message, if it has one:
-/// an assistant message without tool calls that has any non-empty text part.
+/// its text blocks whose phase is the answer and, without tool calls, its text
+/// without a phase, when any part is non-empty.
 ///
 /// Each part is encoded on its own, as Python does. Python checks only the
 /// first part (`contents[0].text`), so it drops an answer behind an empty first
 /// part; we keep it.
 fn final_parts(content: &[AssistantContentBlock]) -> Option<Vec<&str>> {
-    if content.has_tool_calls() {
-        return None;
-    }
+    let has_tool_calls = content.has_tool_calls();
     let parts = content
         .iter()
         .filter_map(|block| match block {
-            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            AssistantContentBlock::Text {
+                text,
+                phase: Some(Phase::FinalAnswer),
+            } => Some(text.as_str()),
+            AssistantContentBlock::Text { text, phase: None } if !has_tool_calls => {
+                Some(text.as_str())
+            }
             _ => None,
         })
         .collect::<Vec<_>>();

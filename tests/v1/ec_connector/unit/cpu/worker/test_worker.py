@@ -247,6 +247,7 @@ def test_load_path_delegates_transfer_submission(make_worker):
 
     dst_buf = MagicMock()
     dst_buf.data_ptr.return_value = 1000
+    dst_buf.nbytes = _BLOCK_SIZE_BYTES
 
     platform = Mock()
     platform.device_type = "cpu"
@@ -513,18 +514,16 @@ def test_start_load_caches_copies_with_correct_shape_dtype_and_bytes(make_worker
 @pytest.mark.parametrize(
     "loads,expected_sizes",
     [
-        ({"a": [2, 3], "b": [4, 5]}, [4 * _BLOCK_SIZE_BYTES]),
-        ({"b": [4, 5], "a": [2, 3]}, [4 * _BLOCK_SIZE_BYTES]),
+        ({"a": [2, 3], "b": [4, 5]}, [2 * _BLOCK_SIZE_BYTES] * 2),
+        ({"b": [4, 5], "a": [2, 3]}, [2 * _BLOCK_SIZE_BYTES] * 2),
         ({"a": [2, 3], "b": [6, 7]}, [2 * _BLOCK_SIZE_BYTES] * 2),
     ],
     ids=["adjacent-entries", "adjacent-entries-reversed", "gap-between-entries"],
 )
-def test_start_load_caches_coalesces_across_entries(make_worker, loads, expected_sizes):
-    """Blocks adjacent in the region share a descriptor across entries too.
-
-    Entries are ordered by first block, so whether they coalesce follows from
-    the region layout rather than the order the scheduler dispatched them.
-    """
+def test_start_load_caches_batches_independent_entries(
+    make_worker, loads, expected_sizes
+):
+    """Coalesce within each entry and submit all entries together."""
     worker = make_worker()
     captured: list[list[int]] = []
 
@@ -532,9 +531,40 @@ def test_start_load_caches_coalesces_across_entries(make_worker, loads, expected
         "vllm.distributed.ec_transfer.ec_connector.cpu.worker.swap_blocks_batch",
         side_effect=lambda src, dst, sizes, **kw: captured.append(sizes.tolist()),
     ):
-        worker.start_load_caches({}, _meta(loads=loads))
+        meta = _meta(loads=loads)
+        meta.load_blocks_sorted = True
+        worker.start_load_caches({}, meta)
 
     assert captured == [expected_sizes]
+
+
+@_requires_accelerator
+@_requires_swap_blocks_batch
+def test_load_eviction_does_not_retain_batch_storage(make_worker):
+    worker = make_worker()
+    cache: dict[str, torch.Tensor] = {}
+    meta = _meta(loads={"cold": [0, 1], "hot": [2, 4]})
+    meta.load_blocks_sorted = True
+    worker.start_load_caches(cache, meta)
+    del cache["cold"]
+    hot = cache["hot"]
+    assert hot.untyped_storage().nbytes() == hot.nbytes
+
+
+@_requires_accelerator
+@_requires_swap_blocks_batch
+def test_load_fragmented_entry_with_partial_last_block(make_worker):
+    worker = make_worker()
+    cache: dict[str, torch.Tensor] = {}
+    # The last block is only partially occupied.
+    shape = (2, _HIDDEN_DIM - 1)
+    meta = ECCPUConnectorMetadata(loads={"hot": (1, [2, 4], shape)})
+    worker._region.blocks[2].view(_DTYPE).fill_(1)
+    worker._region.blocks[4].view(_DTYPE).fill_(2)
+    worker.start_load_caches(cache, meta)
+    hot = cache["hot"]
+    assert hot.shape == shape
+    assert hot.cpu().flatten().tolist() == [1] * _HIDDEN_DIM + [2] * (_HIDDEN_DIM - 2)
 
 
 @_requires_accelerator
@@ -1027,6 +1057,7 @@ def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
     # -- Step 3: scheduler emits load, worker loads --
     scheduler.update_state_after_alloc(_Request(), 0)
     meta_load = scheduler.build_connector_meta(scheduler_output=None)
+    assert meta_load.load_blocks_sorted
     assert "img_001" in meta_load.loads
     _, load_blocks, shape = meta_load.loads["img_001"]
     assert load_blocks == meta_save.saves["img_001"]
