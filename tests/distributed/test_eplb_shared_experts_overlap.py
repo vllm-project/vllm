@@ -17,7 +17,7 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import (
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
     SharedExpertsOrder,
-    needs_shared_experts_aux_stream_warmup,
+    reserve_shared_experts_aux_stream_workspaces,
 )
 from vllm.model_executor.layers.quantization.quark.quark_moe import (
     QuarkOCP_MX_MoEMethod,
@@ -124,7 +124,8 @@ def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
         "deepep_low_latency",
         "deepep_v2",
         "flashinfer_nvlink_one_sided",
-        "moonep",
+        # Note: "moonep" is intentionally excluded because VllmConfig
+        # validation rejects moonep + EPLB (vllm/config/vllm.py).
         "mooncake_ep",
         "mori",
         "mori_high_throughput",
@@ -299,17 +300,15 @@ def test_real_moe_runner_eplb_weights_exclude_shared_experts(monkeypatch):
 def test_quark_ocp_mx_forwards_shared_experts_under_mk_overlap():
     """Regression test: QuarkOCP_MX_MoEMethod.apply must forward shared_experts.
 
-    When EPLB + async prepare/finalize selects MK_INTERNAL_OVERLAPPED, the
-    runner delegates the shared MLP call to the modular kernel. Dropping
-    shared_experts in QuarkOCP_MX_MoEMethod.apply skipped the MLP and tripped
-    SharedExperts.output's assertion on the first forward.
+    Exercises the real FusedMoEKernelModularImpl._finalize() async combine /
+    hook / receiver path when MK_INTERNAL_OVERLAPPED is active, verifying the
+    shared MLP runs exactly once overlapped between finalize_async and receive.
     """
-    calls = 0
+    events: list[str] = []
 
     class _CountingSharedMLP(nn.Module):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            nonlocal calls
-            calls += 1
+            events.append("shared_mlp")
             return x * 2.0
 
     shared_mlp = _CountingSharedMLP()
@@ -329,26 +328,64 @@ def test_quark_ocp_mx_forwards_shared_experts_under_mk_overlap():
     shared_experts._mk_can_overlap_shared_experts = lambda: True
     shared_experts._lora_fully_sharded = False
     shared_experts._stream = None
-    shared_experts._aux_stream_warmed = False
 
-    class _FakeKernel:
-        prepare_finalize = SimpleNamespace(supports_async=lambda: True)
+    class _AsyncPrepareFinalize:
+        def supports_async(self) -> bool:
+            return True
+
+        def finalize_async(
+            self,
+            output: torch.Tensor,
+            fused_out: torch.Tensor,
+            topk_weights: torch.Tensor,
+            topk_ids: torch.Tensor,
+            apply_router_weight_on_input: bool,
+            weight_and_reduce_impl,
+        ):
+            events.append("finalize_async")
+
+            def _hook():
+                events.append("hook")
+
+            def _receiver():
+                events.append("receiver")
+                output.copy_(fused_out)
+
+            return _hook, _receiver
+
+    class _AsyncModularKernel:
+        prepare_finalize = _AsyncPrepareFinalize()
+        fused_experts = SimpleNamespace(finalize_weight_and_reduce_impl=lambda: None)
+        _maybe_apply_shared_experts = (
+            FusedMoEKernelModularImpl._maybe_apply_shared_experts
+        )
 
         def apply(
             self,
             *,
             hidden_states: torch.Tensor,
+            topk_weights: torch.Tensor,
+            topk_ids: torch.Tensor,
+            apply_router_weight_on_input: bool = False,
             shared_experts: SharedExperts | None = None,
             shared_experts_input: torch.Tensor | None = None,
             **_kwargs,
         ) -> torch.Tensor:
-            FusedMoEKernelModularImpl._maybe_apply_shared_experts(
-                self, shared_experts, shared_experts_input
+            output = torch.empty_like(hidden_states)
+            return FusedMoEKernelModularImpl._finalize(
+                self,
+                output,
+                hidden_states,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                apply_router_weight_on_input,
+                shared_experts,
+                shared_experts_input,
             )
-            return hidden_states
 
     method = QuarkOCP_MX_MoEMethod.__new__(QuarkOCP_MX_MoEMethod)
-    method.moe_kernel = _FakeKernel()
+    method.moe_kernel = _AsyncModularKernel()
 
     layer = SimpleNamespace(
         w13_weight=torch.zeros(2, 4, 4),
@@ -369,7 +406,7 @@ def test_quark_ocp_mx_forwards_shared_experts_under_mk_overlap():
     )
     # Runner-side NO_OVERLAP call is a no-op when MK owns the overlap.
     assert shared_experts(shared_in, SharedExpertsOrder.NO_OVERLAP) is None
-    assert calls == 0
+    assert events == []
 
     routed_out = method.apply(
         layer=layer,
@@ -380,19 +417,19 @@ def test_quark_ocp_mx_forwards_shared_experts_under_mk_overlap():
         shared_experts_input=shared_in,
     )
     assert torch.equal(routed_out, x)
-    assert calls == 1
+    assert events == ["finalize_async", "shared_mlp", "hook", "receiver"]
     assert torch.equal(shared_experts.output, shared_in * 2.0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_aux_stream_marlin_workspace_warmed_before_lock(monkeypatch):
-    """Regression test: aux_stream must be warmed before lock_workspace().
+def test_aux_stream_marlin_workspace_reserved_locally_before_lock(monkeypatch):
+    """Regression test: aux_stream Marlin locks are reserved locally before lock.
 
     With passthrough + EPLB and Marlin linears in the shared MLP, warming only
     batches larger than VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD (e.g. 4096
-    and 512) leaves the aux stream untouched. A later 16-token eager prefill
-    then allocates Marlin locks keyed by aux_stream after workspace locking and
-    raises AssertionError unless a 1-token warmup runs first.
+    and 512) leaves the aux stream untouched. Local reservation before
+    lock_workspace() makes a later 16-token eager batch succeed without issuing
+    any extra distributed _dummy_run(1) forward.
     """
     import vllm.envs as envs
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
@@ -416,7 +453,7 @@ def test_aux_stream_marlin_workspace_warmed_before_lock(monkeypatch):
             assert ws.device == x.device
             return x + 1.0
 
-    def _build_model() -> tuple[nn.Module, SharedExperts]:
+    def _build_model(*, enable_dbo: bool = False) -> tuple[nn.Module, SharedExperts]:
         moe_config = SimpleNamespace(
             moe_parallel_config=SimpleNamespace(
                 enable_eplb=True,
@@ -427,7 +464,7 @@ def test_aux_stream_marlin_workspace_warmed_before_lock(monkeypatch):
         se = SharedExperts(
             layer=_MarlinSharedMLP(),
             moe_config=moe_config,
-            enable_dbo=False,
+            enable_dbo=enable_dbo,
             mk_can_overlap_shared_experts=lambda: False,
         )
         model = nn.Sequential(se)
@@ -441,29 +478,27 @@ def test_aux_stream_marlin_workspace_warmed_before_lock(monkeypatch):
             se(x, SharedExpertsOrder.NO_OVERLAP)
         return se.output
 
-    # 1. Confirm the bug when only large batches run before lock_workspace().
+    # 1. Confirm the bug when only large batches run without local reservation.
     reset_workspace_manager()
     try:
         init_workspace_manager(device)
-        model, se = _build_model()
+        _, se = _build_model()
         _run_shared(se, 4096)
         _run_shared(se, 512)
-        assert needs_shared_experts_aux_stream_warmup(model)
         lock_workspace()
         with pytest.raises(AssertionError, match="Workspace is locked"):
             _run_shared(se, 16)
     finally:
         reset_workspace_manager()
 
-    # 2. With GPUModelRunner.capture_model() warming aux_stream before lock,
-    # a 16-token eager batch after lock succeeds.
+    # 2. GPUModelRunner.capture_model() reserves aux-stream locks locally
+    # without calling _dummy_run(1), and a 16-token eager batch after lock passes.
     reset_workspace_manager()
     try:
         init_workspace_manager(device)
         model, se = _build_model()
         _run_shared(se, 4096)
         _run_shared(se, 512)
-        assert needs_shared_experts_aux_stream_warmup(model)
 
         dummy_calls: list[tuple[int, bool]] = []
         runner = GPUModelRunner.__new__(GPUModelRunner)
@@ -490,25 +525,182 @@ def test_aux_stream_marlin_workspace_warmed_before_lock(monkeypatch):
         runner.speculator = None
         runner.adaptive_verification = None
         runner.kv_connector = SimpleNamespace(reset_capture_state=lambda: None)
+        runner._dummy_run = lambda num_tokens, **kw: dummy_calls.append(
+            (num_tokens, kw.get("skip_eplb", False))
+        )
 
-        def _fake_dummy_run(num_tokens: int, *, skip_eplb: bool = False, **_kw):
-            dummy_calls.append((num_tokens, skip_eplb))
-            _run_shared(se, num_tokens)
-            return None, None
+        # Confirm profile-time reservation pre-allocates the aux-stream lock
+        # tensor so capture_model(profile_only=True) and capture_model()
+        # perform zero extra allocations and zero _dummy_run calls.
+        runner.reserve_shared_experts_aux_stream_workspaces()
+        with torch.cuda.stream(se._stream):
+            reserved_ptr = get_marlin_workspace(device).data_ptr()
 
-        runner._dummy_run = _fake_dummy_run
+        runner.capture_model(profile_only=True)
+        assert dummy_calls == []
 
         runner.capture_model(profile_only=False)
-        assert dummy_calls == [(1, True)]
-        assert not needs_shared_experts_aux_stream_warmup(model)
+        assert dummy_calls == []
 
         out = _run_shared(se, 16)
         torch.accelerator.synchronize()
         assert out.shape == (16, 8)
         assert torch.all(out == 2.0)
+        with torch.cuda.stream(se._stream):
+            assert get_marlin_workspace(device).data_ptr() == reserved_ptr
+    finally:
+        reset_workspace_manager()
 
-        # Already warmed -> no extra _dummy_run on a subsequent capture call.
-        runner.capture_model(profile_only=True)
-        assert dummy_calls == [(1, True)]
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_pp_encoder_only_capture_issues_no_collectives(monkeypatch):
+    """PP=2 dense model with encoder-only capture must not invoke PP collectives."""
+    import vllm.distributed.parallel_state as parallel_state
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    pp_collectives: list[str] = []
+
+    class _FailOnPPCollective:
+        world_size = 2
+
+        def cpu_all_reduce_(self, *_a, **_kw):
+            pp_collectives.append("cpu_all_reduce_")
+            raise AssertionError("PP collective must not run during encoder capture")
+
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: _FailOnPPCollective())
+
+    reset_workspace_manager()
+    try:
+        init_workspace_manager(device)
+        dense_model = nn.Sequential(nn.Linear(8, 8, device=device))
+
+        def _make_runner(*, has_encoder_cg: bool) -> GPUModelRunner:
+            r = GPUModelRunner.__new__(GPUModelRunner)
+            r.model = dense_model
+            r.model_state = SimpleNamespace(
+                supports_mm_inputs=True,
+                encoder_runner=SimpleNamespace(
+                    has_cudagraph=lambda: has_encoder_cg,
+                    capture=lambda: None,
+                ),
+            )
+            r.cudagraph_manager = SimpleNamespace(needs_capture=lambda: False)
+            r.lora_config = None
+            r.maybe_setup_dummy_loras = lambda _cfg: nullcontext()
+            r.speculator = None
+            r._dummy_run = lambda *_a, **_kw: (_ for _ in ()).throw(
+                AssertionError("_dummy_run must not run in encoder-only capture")
+            )
+            return r
+
+        rank0 = _make_runner(has_encoder_cg=True)
+        rank1 = _make_runner(has_encoder_cg=False)
+
+        # Rank 1 returns early; Rank 0 captures encoder-only without hanging on PP.
+        assert rank1.capture_model(profile_only=True) == 0
+        rank0.capture_model(profile_only=True)
+        assert rank1.capture_model(profile_only=False) == 0
+        rank0.capture_model(profile_only=False)
+        assert pp_collectives == []
+    finally:
+        reset_workspace_manager()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_elastic_ep_scale_up_and_dbo_lanes_reserve_locally(monkeypatch):
+    """Joining elastic-EP ranks and DBO/multi-lane slots reserve locally without DP."""
+    import vllm.envs as envs
+    import vllm.model_executor.layers.fused_moe.runner.shared_experts as se_mod
+    import vllm.v1.worker.workspace as workspace_mod
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+        get_marlin_workspace,
+    )
+    from vllm.v1.worker.workspace import (
+        init_workspace_manager,
+        lock_workspace,
+        reset_workspace_manager,
+        unlock_workspace,
+        use_workspace_lane,
+    )
+
+    monkeypatch.setattr(envs, "VLLM_DISABLE_SHARED_EXPERTS_STREAM", False)
+    monkeypatch.setattr(envs, "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 256)
+
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+
+    class _MarlinSharedMLP(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            ws = get_marlin_workspace(x.device)
+            assert ws.device == x.device
+            return x + 1.0
+
+    moe_config = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(
+            enable_eplb=True,
+            all2all_backend="allgather_reducescatter",
+            use_fi_nvl_two_sided_kernels=False,
+        )
+    )
+
+    # Simulate DBO (2 ubatches) + 2 lanes (target lane 0, draft lane 1) and
+    # an elastic EP scale-up cycle (unlock -> max-token forward -> reserve -> lock).
+    reset_workspace_manager()
+    try:
+        init_workspace_manager(device, num_ubatches=2, num_lanes=2)
+        target_se = SharedExperts(
+            layer=_MarlinSharedMLP(),
+            moe_config=moe_config,
+            enable_dbo=True,
+            mk_can_overlap_shared_experts=lambda: False,
+        )
+        draft_se = SharedExperts(
+            layer=_MarlinSharedMLP(),
+            moe_config=moe_config,
+            enable_dbo=False,
+            mk_can_overlap_shared_experts=lambda: False,
+        )
+        target_model = nn.Sequential(target_se)
+        draft_model = nn.Sequential(draft_se)
+
+        # Joining rank runs only max-token forward (> threshold), then reserves
+        # locally for target (lane 0, both ubatches) and draft (lane 1) before lock.
+        unlock_workspace()
+        reserve_shared_experts_aux_stream_workspaces(target_model)
+        with use_workspace_lane(1):
+            reserve_shared_experts_aux_stream_workspaces(draft_model)
+        lock_workspace()
+
+        # Verify both DBO microbatches on lane 0 and microbatch 0 on lane 1
+        # retrieve distinct pre-reserved Marlin lock tensors on aux_stream.
+        active_ubatch = [0]
+        monkeypatch.setattr(
+            workspace_mod, "dbo_current_ubatch_id", lambda: active_ubatch[0]
+        )
+        monkeypatch.setattr(se_mod, "dbo_current_ubatch_id", lambda: active_ubatch[0])
+        x_small = torch.ones((16, 8), device=device, dtype=torch.bfloat16)
+        seen_ptrs: list[int] = []
+        for ubatch_id in (0, 1):
+            active_ubatch[0] = ubatch_id
+            with use_workspace_lane(0):
+                assert target_se.maybe_forward_async(x_small)
+                target_se.wait()
+                out = target_se.output
+                assert torch.all(out == 2.0)
+                with torch.cuda.stream(target_se._stream):
+                    seen_ptrs.append(get_marlin_workspace(device).data_ptr())
+        assert seen_ptrs[0] != seen_ptrs[1]
+
+        active_ubatch[0] = 0
+        with use_workspace_lane(1):
+            assert draft_se.maybe_forward_async(x_small)
+            draft_se.wait()
+            assert torch.all(draft_se.output == 2.0)
+            with torch.cuda.stream(draft_se._stream):
+                draft_ptr = get_marlin_workspace(device).data_ptr()
+        assert draft_ptr not in seen_ptrs
+        torch.accelerator.synchronize()
     finally:
         reset_workspace_manager()

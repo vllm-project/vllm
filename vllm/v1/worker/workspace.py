@@ -125,6 +125,11 @@ class WorkspaceManager:
                 ],
             )
 
+    @property
+    def device(self) -> torch.device:
+        """Device backing this workspace manager."""
+        return self._device
+
     def is_locked(self) -> bool:
         """Check if workspace is locked."""
         return self._locked
@@ -189,6 +194,56 @@ class WorkspaceManager:
                 f"dtype={workspace.dtype}; requested shape={shape}, dtype={dtype}."
             )
         return workspace
+
+    def reserve_persistent(
+        self,
+        key: Hashable,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        *,
+        zero_init: bool = False,
+        lane: int | None = None,
+        all_ubatches: bool = False,
+    ) -> None:
+        """Reserve a fixed-shape persistent tensor before workspace locking.
+
+        Allocates `key` in every requested `(ubatch, lane)` slot without
+        running a model forward or issuing any distributed collectives.
+        Existing entries are validated for shape/dtype and reused.
+        """
+        resolved_lane = _workspace_lane.get() if lane is None else lane
+        if resolved_lane < 0 or resolved_lane >= self._num_lanes:
+            raise RuntimeError(
+                f"Workspace lane {resolved_lane} is not configured; manager "
+                f"has {self._num_lanes} lane(s)."
+            )
+        if all_ubatches:
+            ubatches = range(self._num_ubatches)
+        else:
+            ubatch = dbo_current_ubatch_id() if self._num_ubatches > 1 else 0
+            ubatches = range(ubatch, ubatch + 1)
+
+        factory = torch.zeros if zero_init else torch.empty
+        full_key = (torch.Tensor, key)
+        for ubatch in ubatches:
+            workspace_id = ubatch * self._num_lanes + resolved_lane
+            resources = self._persistent_resources[workspace_id]
+            if full_key not in resources:
+                if self._locked:
+                    raise AssertionError(
+                        f"Workspace is locked but {full_key!r} was not "
+                        "allocated during warmup for the current ubatch "
+                        "and lane."
+                    )
+                resources[full_key] = factory(shape, dtype=dtype, device=self._device)
+            else:
+                workspace = cast(torch.Tensor, resources[full_key])
+                if workspace.shape != shape or workspace.dtype != dtype:
+                    raise ValueError(
+                        f"Persistent workspace {key!r} has "
+                        f"shape={workspace.shape}, dtype={workspace.dtype}; "
+                        f"requested shape={shape}, dtype={dtype}."
+                    )
 
     def reserve_ubatch_workspaces(self, *, lane: int) -> None:
         """Grow a lane's peer microbatch slots to microbatch 0's current size.

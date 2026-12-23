@@ -436,6 +436,38 @@ def get_marlin_workspace(device: torch.device) -> torch.Tensor:
     )
 
 
+def reserve_marlin_workspace(
+    device: torch.device,
+    *,
+    stream: torch.cuda.Stream | None = None,
+    lane: int | None = None,
+    all_ubatches: bool = False,
+) -> None:
+    """Locally reserve fixed-size Marlin locks for `stream` before locking.
+
+    Avoids running a distributed warmup forward solely to allocate a
+    stream-keyed lock tensor when large warmup batches bypass an aux stream.
+    """
+    from vllm.utils.torch_utils import current_stream
+    from vllm.v1.worker.workspace import (
+        current_workspace_manager,
+        is_workspace_manager_initialized,
+    )
+
+    if not is_workspace_manager_initialized():
+        return
+
+    resolved_stream = current_stream() if stream is None else stream
+    current_workspace_manager().reserve_persistent(
+        ("marlin_locks", resolved_stream),
+        (num_compute_units(device.index) * MARLIN_MAX_BLOCKS_PER_SM,),
+        torch.int,
+        zero_init=True,
+        lane=lane,
+        all_ubatches=all_ubatches,
+    )
+
+
 def _marlin_gemm(
     a: torch.Tensor,
     b_q_weight: torch.Tensor,

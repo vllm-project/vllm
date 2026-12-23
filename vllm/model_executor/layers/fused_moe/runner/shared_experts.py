@@ -7,10 +7,6 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
-from vllm.distributed.parallel_state import (
-    get_pp_group,
-    model_parallel_is_initialized,
-)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -61,7 +57,6 @@ class SharedExperts(torch.nn.Module):
         self._moe_config = moe_config
 
         self._mk_can_overlap_shared_experts = mk_can_overlap_shared_experts
-        self._aux_stream_warmed = False
 
         # With fully-sharded LoRA the shared experts' LoRA layers issue TP
         # collectives themselves, so they must not run on the aux stream
@@ -152,20 +147,7 @@ class SharedExperts(torch.nn.Module):
             self._input_ready_event[idx].wait(self._stream)
             self._output[idx] = self._layer(shared_experts_input)
             self._output_ready_event[idx].record(self._stream)
-        self._aux_stream_warmed = True
         return True
-
-    @property
-    def needs_aux_stream_warmup(self) -> bool:
-        """Whether this layer can dispatch onto aux_stream but has not yet done so."""
-        return (
-            not self._aux_stream_warmed
-            and current_platform.is_cuda_alike()
-            and self._stream is not None
-            and envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD > 0
-            and not self._disable_shared_experts_overlap
-            and not self._mk_can_overlap_shared_experts()
-        )
 
     def wait(self) -> None:
         """Block the main stream until `maybe_forward_async` output is ready."""
@@ -200,22 +182,64 @@ class SharedExperts(torch.nn.Module):
         assert self._output[self._output_idx] is not None
 
 
-def needs_shared_experts_aux_stream_warmup(model: torch.nn.Module) -> bool:
-    """Return True if any SharedExperts layer may use aux_stream after workspace
-    locking but has not yet executed on aux_stream during warmup.
+def reserve_shared_experts_aux_stream_workspaces(
+    model: torch.nn.Module,
+    *,
+    lane: int | None = None,
+) -> None:
+    """Locally reserve stream-keyed persistent workspaces for SharedExperts aux streams.
 
-    Synchronizes across pipeline-parallel ranks so ranks without MoE layers
-    stay in lockstep with ranks that need a 1-token warmup pass.
+    When profiling/warmup only runs batches above
+    `VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD`, a later small eager batch
+    dispatches the shared MLP onto `aux_stream` after workspace locking, where
+    stream-keyed Marlin locks would fail to allocate. Reserving those fixed-size
+    locks locally on the actual aux stream(s) before locking avoids running a
+    distributed warmup forward (which would risk PP/DP collective mismatches)
+    and ensures the allocation is accounted for during memory profiling.
     """
-    needs_warmup = any(
-        module.needs_aux_stream_warmup
-        for module in model.modules()
-        if isinstance(module, SharedExperts)
+    if (
+        not current_platform.is_cuda_alike()
+        or envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD <= 0
+    ):
+        return
+
+    from vllm.v1.worker.workspace import (
+        current_workspace_manager,
+        is_workspace_manager_initialized,
     )
-    if model_parallel_is_initialized():
-        pp_group = get_pp_group()
-        if pp_group.world_size > 1:
-            flag = torch.tensor([int(needs_warmup)], dtype=torch.int32, device="cpu")
-            pp_group.cpu_all_reduce_(flag)
-            needs_warmup = int(flag.item()) > 0
-    return needs_warmup
+
+    if not is_workspace_manager_initialized():
+        return
+    workspace_manager = current_workspace_manager()
+    if workspace_manager.is_locked():
+        return
+
+    stream_dbo: dict[torch.cuda.Stream, bool] = {}
+    for module in model.modules():
+        if not isinstance(module, SharedExperts):
+            continue
+        if (
+            module._stream is None
+            or module._disable_shared_experts_overlap
+            or module._mk_can_overlap_shared_experts()
+        ):
+            continue
+        stream_dbo[module._stream] = (
+            stream_dbo.get(module._stream, False) or module.enable_dbo
+        )
+
+    if not stream_dbo:
+        return
+
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+        reserve_marlin_workspace,
+    )
+
+    device = workspace_manager.device
+    for stream, uses_dbo in stream_dbo.items():
+        reserve_marlin_workspace(
+            device,
+            stream=stream,
+            lane=lane,
+            all_ubatches=uses_dbo,
+        )
