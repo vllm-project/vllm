@@ -126,24 +126,6 @@ class ReqContext:
     num_prompt_tokens: int | None = None
     # Number of prompt and output tokens, excluding speculative tokens.
     num_tokens: int | None = None
-    # End-token position for each key in this request, for managers that need
-    # the request's whole prefix rather than the keys of one call.
-    _offload_key_positions: dict[OffloadKey, int] = field(
-        default_factory=dict, repr=False, compare=False, kw_only=True
-    )
-
-    def get_offload_key_position(self, key: OffloadKey) -> int | None:
-        return self._offload_key_positions.get(key)
-
-    def get_prefix_keys(self, end_token: int | None) -> Sequence[OffloadKey]:
-        """Return the request's chunk keys ending at or before end_token, in order."""
-        positions = self._offload_key_positions
-        keys = (
-            key
-            for key, position in positions.items()
-            if end_token is None or position <= end_token
-        )
-        return sorted(keys, key=positions.__getitem__)
 
 
 class LookupResult(Enum):
@@ -577,6 +559,29 @@ class OffloadingManager(ABC):
 
         """
         pass
+
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        """Called with the keys a request gained since the previous call.
+
+        This covers all complete chunks of the request, including those it never
+        loads or stores, such as a prefix that is already on the GPU, and any
+        other key it selects for a load or a store. It runs before the
+        commit_hits() or prepare_store() that first passes the keys, and before
+        on_request_finished(). A key is reported again only after the request's
+        tokens change.
+
+        Args:
+            keys: The new keys.
+            positions: Each key's end-token position.
+            req_context: Per-request context.
+
+        """
+        return
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         """Called when a request has finished.
