@@ -4,7 +4,7 @@
 
 import copy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
 
@@ -20,6 +20,12 @@ from vllm.v1.metrics.utils import create_metric_per_engine
 if TYPE_CHECKING:
     from vllm.distributed.nixl_utils import nixlXferTelemetry
 
+# Push mode: why P gave up on a request's KV before posting any WRITE for it.
+# - unmatched: no D registered for the request before its lease ran out.
+# - released: a D registered, but the lease ran out before the WRITE could start.
+# - handshake_failed: the P->D handshake failed.
+PushDropReason = Literal["unmatched", "released", "handshake_failed"]
+
 
 @dataclass
 class NixlKVConnectorStats(KVConnectorStats):
@@ -32,7 +38,7 @@ class NixlKVConnectorStats(KVConnectorStats):
 
     def reset(self):
         # Must be serializable
-        self.data: dict[str, list[float | int]] = {
+        self.data: dict[str, list[Any]] = {
             "transfer_duration": [],
             "post_duration": [],
             "bytes_transferred": [],
@@ -43,6 +49,9 @@ class NixlKVConnectorStats(KVConnectorStats):
             "num_kv_expired_reqs": [],
             "num_notifications_after_expiry": [],
             "num_declined_expired_reads": [],
+            # One PushDropReason per dropped push.
+            "dropped_pushes": [],
+            "num_partial_pushes": [],
         }
 
     def record_transfer(self, res: "nixlXferTelemetry | None"):
@@ -78,6 +87,14 @@ class NixlKVConnectorStats(KVConnectorStats):
         """Record a remote read declined because the remote's lease ran out."""
         self.data["num_declined_expired_reads"].append(1)
 
+    def record_dropped_push(self, reason: PushDropReason):
+        """Record a push given up before any WRITE."""
+        self.data["dropped_pushes"].append(reason)
+
+    def record_partial_push(self):
+        """Record a push of which some WRITEs completed and others failed."""
+        self.data["num_partial_pushes"].append(1)
+
     def clone_and_reset(self) -> "NixlKVConnectorStats":
         old = copy.copy(self)
         self.reset()
@@ -93,6 +110,8 @@ class NixlKVConnectorStats(KVConnectorStats):
             and len(self.data["num_kv_expired_reqs"]) == 0
             and len(self.data["num_notifications_after_expiry"]) == 0
             and len(self.data["num_declined_expired_reads"]) == 0
+            and len(self.data["dropped_pushes"]) == 0
+            and len(self.data["num_partial_pushes"]) == 0
         )
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
@@ -304,6 +323,38 @@ class NixlPromMetrics(KVConnectorPromMetrics):
             counter_nixl_num_declined_expired_reads, self.per_engine_labelvalues
         )
 
+        counter_nixl_num_dropped_pushes = self._counter_cls(
+            name="vllm:nixl_num_dropped_pushes",
+            documentation="Number of requests whose KV a P rank gave up on before "
+            "posting any WRITE, by reason. Reason labels: 'unmatched' = no D "
+            "registered for the request before its lease ran out; 'released' = "
+            "a D registered, but the lease ran out before the WRITE could "
+            "start; 'handshake_failed' = the P->D handshake failed. NOTE: This "
+            "metric is tracked on the P instance, in push mode only.",
+            labelnames=labelnames + ["reason"],
+        )
+        self.counter_nixl_num_dropped_pushes: dict[str, dict[int, PromMetric]] = {}
+        for reason in get_args(PushDropReason):
+            per_engine_labelvalues_with_reason = {
+                idx: labelvalues + [reason]
+                for idx, labelvalues in self.per_engine_labelvalues.items()
+            }
+            self.counter_nixl_num_dropped_pushes[reason] = create_metric_per_engine(
+                counter_nixl_num_dropped_pushes, per_engine_labelvalues_with_reason
+            )
+
+        counter_nixl_num_partial_pushes = self._counter_cls(
+            name="vllm:nixl_num_partial_pushes",
+            documentation="Number of requests of which some of a P rank's WRITEs "
+            "completed and others failed, so that only some of the D ranks it "
+            "writes to got their KV. NOTE: This metric is tracked on the P "
+            "instance, in push mode only.",
+            labelnames=labelnames,
+        )
+        self.counter_nixl_num_partial_pushes = create_metric_per_engine(
+            counter_nixl_num_partial_pushes, self.per_engine_labelvalues
+        )
+
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
         for prom_obj, list_item_key in zip(
             [
@@ -328,6 +379,7 @@ class NixlPromMetrics(KVConnectorPromMetrics):
                 self.counter_nixl_num_kv_expired_reqs,
                 self.counter_nixl_num_notifications_after_expiry,
                 self.counter_nixl_num_declined_expired_reads,
+                self.counter_nixl_num_partial_pushes,
             ],
             [
                 # Transfer, handshake and notification failures are grouped:
@@ -343,8 +395,11 @@ class NixlPromMetrics(KVConnectorPromMetrics):
                 ("num_kv_expired_reqs",),
                 ("num_notifications_after_expiry",),
                 ("num_declined_expired_reads",),
+                ("num_partial_pushes",),
             ],
         ):
             for counter_item_key in counter_item_keys:
                 for list_item in transfer_stats_data[counter_item_key]:
                     counter_obj[engine_idx].inc(list_item)
+        for reason in transfer_stats_data["dropped_pushes"]:
+            self.counter_nixl_num_dropped_pushes[reason][engine_idx].inc()

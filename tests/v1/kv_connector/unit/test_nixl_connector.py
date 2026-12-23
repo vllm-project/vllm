@@ -2184,12 +2184,18 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
     stats.record_kv_expired_req()
     stats.record_notification_after_expiry()
     stats.record_declined_expired_read()
+    stats.record_dropped_push("unmatched")
+    stats.record_partial_push()
+    # Another P rank gave up on the same request.
+    other_rank_stats = NixlKVConnectorStats()
+    other_rank_stats.record_dropped_push("unmatched")
+    stats.aggregate(other_rank_stats)
     prom.observe(stats.data, engine_idx=0)
 
-    def counter_value(name: str) -> float:
+    def counter_value(name: str, **labels: str) -> float:
         for metric in registry.collect():
             for sample in metric.samples:
-                if sample.name == name:
+                if sample.name == name and labels.items() <= sample.labels.items():
                     return sample.value
         raise AssertionError(f"metric {name} not found in registry")
 
@@ -2197,6 +2203,10 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
     assert counter_value("vllm:nixl_num_kv_expired_reqs_total") == 1.0
     assert counter_value("vllm:nixl_num_notifications_after_expiry_total") == 1.0
     assert counter_value("vllm:nixl_num_declined_expired_reads_total") == 1.0
+    assert counter_value("vllm:nixl_num_partial_pushes_total") == 1.0
+    dropped_pushes = "vllm:nixl_num_dropped_pushes_total"
+    assert counter_value(dropped_pushes, reason="unmatched") == 2.0
+    assert counter_value(dropped_pushes, reason="released") == 0.0
 
 
 @patch(

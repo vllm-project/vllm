@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::registry::Registry;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,12 @@ pub struct NixlStats {
     /// Declined expired-read counter increments collected since the previous update.
     #[serde(default)]
     pub num_declined_expired_reads: Vec<u64>,
+    /// Reason of each push dropped since the previous update.
+    #[serde(default)]
+    pub dropped_pushes: Vec<String>,
+    /// Partial push counter increments collected since the previous update.
+    #[serde(default)]
+    pub num_partial_pushes: Vec<u64>,
 }
 
 // Buckets copied verbatim from the Python `NixlPromMetrics` class so
@@ -63,6 +70,9 @@ const NUM_DESCRIPTORS_BUCKETS: [f64; 14] = [
     50000.0,
 ];
 
+/// Drop reasons whose series exist at zero before the first drop, as in Python.
+const PUSH_DROP_REASONS: [&str; 3] = ["unmatched", "released", "handshake_failed"];
+
 pub(super) fn xfer_time_histogram() -> Histogram {
     Histogram::new(XFER_TIME_BUCKETS.iter().copied())
 }
@@ -79,6 +89,14 @@ pub(super) fn num_descriptors_histogram() -> Histogram {
     Histogram::new(NUM_DESCRIPTORS_BUCKETS.iter().copied())
 }
 
+/// Labels for dropped pushes. `reason` is passed through from Python.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct DroppedPushLabels {
+    model_name: String,
+    engine: u32,
+    reason: String,
+}
+
 /// NIXL connector telemetry. Mirrors `NixlPromMetrics`.
 #[derive(Clone)]
 pub(super) struct NixlMetrics {
@@ -91,6 +109,8 @@ pub(super) struct NixlMetrics {
     num_kv_expired_reqs: Family<EngineLabels, U64Counter>,
     num_notifications_after_expiry: Family<EngineLabels, U64Counter>,
     num_declined_expired_reads: Family<EngineLabels, U64Counter>,
+    num_dropped_pushes: Family<DroppedPushLabels, U64Counter>,
+    num_partial_pushes: Family<EngineLabels, U64Counter>,
 }
 
 impl NixlMetrics {
@@ -171,6 +191,26 @@ impl NixlMetrics {
             num_declined_expired_reads.clone(),
         );
 
+        let num_dropped_pushes = Family::default();
+        registry.register(
+            "vllm:nixl_num_dropped_pushes",
+            "Number of requests whose KV a P rank gave up on before posting any WRITE, by \
+             reason. Reason labels: 'unmatched' = no D registered for the request before its \
+             lease ran out; 'released' = a D registered, but the lease ran out before the \
+             WRITE could start; 'handshake_failed' = the P->D handshake failed. NOTE: This \
+             metric is tracked on the P instance, in push mode only.",
+            num_dropped_pushes.clone(),
+        );
+
+        let num_partial_pushes = Family::default();
+        registry.register(
+            "vllm:nixl_num_partial_pushes",
+            "Number of requests of which some of a P rank's WRITEs completed and others \
+             failed, so that only some of the D ranks it writes to got their KV. NOTE: This \
+             metric is tracked on the P instance, in push mode only.",
+            num_partial_pushes.clone(),
+        );
+
         Self {
             xfer_time_seconds,
             post_time_seconds,
@@ -181,6 +221,8 @@ impl NixlMetrics {
             num_kv_expired_reqs,
             num_notifications_after_expiry,
             num_declined_expired_reads,
+            num_dropped_pushes,
+            num_partial_pushes,
         }
     }
 
@@ -221,5 +263,21 @@ impl NixlMetrics {
         self.num_declined_expired_reads
             .get_or_create(labels)
             .inc_by(stats.num_declined_expired_reads.iter().sum());
+        let num_dropped_pushes = |reason: &str| {
+            self.num_dropped_pushes.get_or_create(&DroppedPushLabels {
+                model_name: labels.model_name.clone(),
+                engine: labels.engine,
+                reason: reason.to_owned(),
+            })
+        };
+        for reason in PUSH_DROP_REASONS {
+            let _ = num_dropped_pushes(reason);
+        }
+        for reason in &stats.dropped_pushes {
+            num_dropped_pushes(reason).inc();
+        }
+        self.num_partial_pushes
+            .get_or_create(labels)
+            .inc_by(stats.num_partial_pushes.iter().sum());
     }
 }

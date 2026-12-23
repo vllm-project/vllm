@@ -2697,12 +2697,13 @@ class NixlBaseConnectorWorker:
                 )
 
     def _pop_done_transfers(
-        self, transfers: dict[str, list[int]]
+        self, transfers: dict[str, list[int]], landed: set[str] | None = None
     ) -> tuple[set[str], set[str]]:
         """Poll transfers, retaining handles until they can be released.
 
         Args:
             transfers: Outstanding handles by request, updated in place.
+            landed: If given, requests with a completed transfer are added to it.
 
         Returns:
             Requests with no outstanding handles and requests with observed
@@ -2721,6 +2722,8 @@ class NixlBaseConnectorWorker:
                             self._try_get_xfer_telemetry(handle)
                         )
                         self.nixl_wrapper.release_xfer_handle(handle)
+                        if landed is not None:
+                            landed.add(req_id)
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
                     else:
