@@ -38,6 +38,12 @@ def _is_sm90() -> bool:
 
 
 @lru_cache(maxsize=1)
+def _num_compute_units() -> int:
+    """Cached SM count of the active CUDA device."""
+    return current_platform.num_compute_units()
+
+
+@lru_cache(maxsize=1)
 def _is_sm121() -> bool:
     """True on sm_121 (DGX Spark GB10): enables the 48-SM fp8 decode table."""
     return current_platform.get_device_capability() == (12, 1)
@@ -411,10 +417,12 @@ _DECODE_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
     (640, 64, 2, 5, False),
 )
 _DECODE_DEFAULT_CONFIG = (64, 1, 5, False)
-# Tuned on H20 (78 SMs) and H100 (132 SMs) for the Qwen4Exp FP8 layout (top-k
-# 512/128, compress 4). Each entry minimizes the worst gap to the per-shape best
-# over both sweeps: tiny batches fuse the lookups and split-K to fill the SMs;
-# larger batches split less as the row grid alone fills waves.
+
+_SM90_H20_NUM_SMS = 78
+
+# Tuned on H100 (sm_90, 132 SMs) for the Qwen4Exp FP8 layout (top-k 512/128,
+# compress 4); also used as the default sm_90 table for H200 (132 SMs),
+# H100/H800 PCIe (114 SMs) and MIG slices.
 _DECODE_SM90_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
     (32, 64, 64, 5, True),
     (64, 32, 8, 5, False),
@@ -422,6 +430,16 @@ _DECODE_SM90_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
     (256, 64, 2, 3, False),
 )
 _DECODE_SM90_DEFAULT_CONFIG = (64, 1, 3, False)
+
+# Tuned on H20 (sm_90, 78 SMs) for the same layout: lower SM count prefers
+# fewer pipeline stages at tiny fused batches, deeper split-K through 256 rows,
+# and 32-token single-pass tiles at large grids.
+_DECODE_SM90_H20_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
+    (32, 64, 64, 3, True),
+    (64, 32, 8, 5, False),
+    (256, 64, 4, 3, False),
+)
+_DECODE_SM90_H20_DEFAULT_CONFIG = (32, 1, 5, False)
 
 # (max_base_programs, block_n, target_splits, num_stages, fused_slots)
 # Tuned on DGX Spark GB10 (sm_121, 48 SMs, LPDDR5x): size split-K to 1-2 waves
@@ -444,7 +462,13 @@ def _select_decode_config(
     """Select (block_n, num_tiles, num_splits, num_warps, num_stages,
     fused_slots, use_pdl) for the fp8 decode kernel."""
     if _is_sm90():
-        table, default = _DECODE_SM90_CONFIG_TABLE, _DECODE_SM90_DEFAULT_CONFIG
+        if _num_compute_units() == _SM90_H20_NUM_SMS:
+            table, default = (
+                _DECODE_SM90_H20_CONFIG_TABLE,
+                _DECODE_SM90_H20_DEFAULT_CONFIG,
+            )
+        else:
+            table, default = _DECODE_SM90_CONFIG_TABLE, _DECODE_SM90_DEFAULT_CONFIG
     elif _is_sm121():
         table, default = _SM121_DECODE_CONFIG_TABLE, _SM121_DECODE_DEFAULT_CONFIG
     else:

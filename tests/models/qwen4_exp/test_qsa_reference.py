@@ -2505,6 +2505,47 @@ def test_qsa_fp8_kernel_correctness(
     assert not actual[-1].any()
 
 
+@pytest.mark.skipif(not HAS_TRITON, reason="requires Triton")
+@pytest.mark.parametrize(
+    "num_sms,expected_small,expected_mid,expected_large",
+    [
+        # Exact (sm_90, 78 SMs) routes to the H20 table.
+        (78, (64, 33, 3, True), (64, 4, 3, False), (32, 1, 5, False)),
+        # H100/H200 (132), H100/H800 PCIe (114), and MIG slices (<78) use
+        # the default sm_90 table rather than misrouting to H20.
+        (132, (64, 33, 5, True), (64, 2, 3, False), (64, 1, 3, False)),
+        (114, (64, 33, 5, True), (64, 2, 3, False), (64, 1, 3, False)),
+        (32, (64, 33, 5, True), (64, 2, 3, False), (64, 1, 3, False)),
+    ],
+)
+def test_qsa_fp8_sm90_table_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    num_sms: int,
+    expected_small: tuple[int, int, int, bool],
+    expected_mid: tuple[int, int, int, bool],
+    expected_large: tuple[int, int, int, bool],
+) -> None:
+    """sm_90 decode table selection keys H20 on exact 78 SMs and defaults others."""
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda fam: fam == 90
+    )
+    monkeypatch.setattr(current_platform, "num_compute_units", lambda: num_sms)
+    monkeypatch.setattr(current_platform, "is_arch_support_pdl", lambda: True)
+    qsa_fp8_ops._num_compute_units.cache_clear()
+    try:
+        for bp, expected in [
+            (16, expected_small),
+            (200, expected_mid),
+            (512, expected_large),
+        ]:
+            bn, _, splits, _, stages, fused, _ = qsa_fp8_ops._select_decode_config(
+                bp, 2051
+            )
+            assert (bn, splits, stages, fused) == expected
+    finally:
+        qsa_fp8_ops._num_compute_units.cache_clear()
+
+
 @requires_qsa_kernels
 def test_qsa_hisparse_decode_relabel_matches_paged_attention() -> None:
     """Relabeled HiSparse decode rows over compress_ratio-row units attend
