@@ -427,6 +427,16 @@ def test_humming_prequantized_nd_input_matches_unfused(default_vllm_config, key)
 
 
 @requires_humming
+@pytest.mark.parametrize("key", HUMMING_KEYS)
+def test_humming_quantizes_strided_input(default_vllm_config, key):
+    """MLA passes kv_b_proj a column slice of its gathered KV cache."""
+    _, fwd = _humming_linear(key, 192)
+    x = torch.randn(5, 256, device="cuda", dtype=torch.bfloat16)[:, :192]
+    out = fwd(x, skip_bias_add=True)
+    assert torch.equal(out, fwd(x.contiguous(), skip_bias_add=True))
+
+
+@requires_humming
 def test_humming_hadamard_hides_input_quant_key(default_vllm_config):
     layer, fwd = _humming_linear(kNvfp4Dynamic, 128, hadamard_block_size=16)
     assert fwd.hadamard_block_size == 16

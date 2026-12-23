@@ -352,6 +352,10 @@ class HummingLinearForward:
             assert isinstance(x, torch.Tensor)
             orig_shape = x.shape
             inputs = x.reshape(-1, x.size(-1))
+            mode = self.layer_config.input_quant_mode
+            if mode.should_quantize or self.hadamard_block_size > 1:
+                # Humming's GEMM takes strided inputs; its input processing does not.
+                inputs = inputs.contiguous()
             input_scale = self.input_scale
         else:
             orig_shape = qa.orig_shape
