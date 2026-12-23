@@ -153,6 +153,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         # requests (K=3/5, 8 q / 1 KV head, 2k-128k context) 64 segments were
         # faster or within 6% at 2k, and 1.1-3.6x faster from 8k up.
         self.max_seqs_64_segments = 0
+        self.max_q_blocks_64_segments: int | None = None
         if current_platform.is_cuda() and current_platform.is_device_capability(
             (12, 0)
         ):
@@ -162,11 +163,18 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         elif current_platform.is_cuda() and current_platform.is_device_capability(
             (8, 9)
         ):
-            # SM89 (L40S, 142 SMs) uses the CDNA3 rule: 64 segments until the
-            # 16-segment grid has about two programs per SM.
-            self.max_seqs_64_segments = (
-                2 * current_platform.num_compute_units() - 1
-            ) // (NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv)
+            # SM89 (L40S, 142 SMs): 64 segments were faster while requests x KV
+            # heads x 16 stayed under half the SMs and Q blocks x KV heads x 16
+            # under two programs per SM, for 1-8 query tokens per request.
+            num_sms = current_platform.num_compute_units()
+            self.max_seqs_64_segments = (num_sms - 1) // (
+                2 * NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv
+            )
+            self.max_q_blocks_64_segments = (2 * num_sms - 1) // (
+                NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv
+            )
+            # BLOCK_Q of the decode launch in unified_attention.
+            self.block_q = max(1, 16 // (self.num_heads_q // self.num_heads_kv))
         elif current_platform.is_rocm():
             from vllm.platforms.rocm import get_cdna_version
 
@@ -278,6 +286,11 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         if self.max_seqs_64_segments > 0 and (
             self.max_seqs_64_segments < seq_lens.shape[0]
             or self.softmax_segm_max.shape[0] < num_actual_tokens
+            or (
+                self.max_q_blocks_64_segments is not None
+                and self.max_q_blocks_64_segments
+                < num_reqs * cdiv(max_query_len, self.block_q)
+            )
         ):
             # The 16-segment grid fills the SMs, or the 64-segment rows cannot
             # hold every query token: same scratch, 16-segment layout.
