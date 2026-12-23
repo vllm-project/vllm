@@ -1353,6 +1353,14 @@ class CuteDslShortJointAttnKernel:
 
                     t_idx = t_idx + Int32(1)
 
+                # Drain trailing umma_commit(bar_kv_empty) arrivals before exit.
+                total_entries = num_iters * Int32(2)
+                q_parity = (total_entries // Int32(RSLOTS)) & Int32(1)
+                rem = total_entries % Int32(RSLOTS)
+                for s in cutlass.range_constexpr(RSLOTS):
+                    d_phase = q_parity if Int32(s) < rem else (q_parity ^ Int32(1))
+                    mbar_wait(bar_kv_empty + Int32(s * 8), d_phase)
+
         elif warp == Int32(7):
             # --- WARP 7: Dedicated tcgen05 UMMA Issuer ---
             if lane == Int32(0):
@@ -1420,6 +1428,7 @@ class CuteDslShortJointAttnKernel:
                     v_fphase = (v_idx // Int32(RSLOTS)) & Int32(1)
                     p_col = Uint32(COL_S0) if sb == Int32(0) else Uint32(COL_S1)
                     if lane == Int32(0):
+                        mbar_wait(bar_o_ready + sb * Int32(8), s_phase ^ Int32(1))
                         mbar_wait(bar_p_ready + sb * Int32(8), s_phase)
                         mbar_wait(bar_kv_full + v_slot * Int32(8), v_fphase)
                     syncwarp()
@@ -1439,6 +1448,23 @@ class CuteDslShortJointAttnKernel:
                     umma_commit(bar_o_ready + sb * Int32(8))
                     umma_commit(bar_kv_empty + v_slot * Int32(8))
                     it = next_it
+
+                # Drain final bar_o_ready arrivals (even when rescales are
+                # skipped) before TMEM dealloc and CTA exit.
+                if lane == Int32(0):
+                    o_parity = (num_iters >> Int32(1)) & Int32(1)
+                    o_rem = num_iters & Int32(1)
+                    for sb in cutlass.range_constexpr(2):
+                        d_phase = (
+                            o_parity if Int32(sb) < o_rem else (o_parity ^ Int32(1))
+                        )
+                        mbar_wait(bar_o_ready + Int32(sb * 8), d_phase)
+                syncwarp()
+
+            if do_own != Int32(0):
+                if lane == Int32(0):
+                    mbar_wait(bar_own_o, Int32(0))
+                syncwarp()
 
         else:
             # --- WARPS {0,1,2} (cols 0..31) & {4,5,6} (cols 32..63):
