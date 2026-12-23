@@ -3,6 +3,7 @@
 
 import copy
 import itertools
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -337,21 +338,24 @@ class AutoWeightsLoader:
                 )
 
             if param.dtype != weight_data.dtype:
-                # An exact widening -- an fp32 accumulator reading a bf16
-                # table, say -- keeps every stored value, so it is a debug
-                # line. Every other mismatch still warns.
-                exact_widening = weight_data.dtype in (
-                    torch.float16,
-                    torch.bfloat16,
-                    torch.float32,
-                ) and param.dtype in (torch.float32, torch.float64)
-                (logger.debug if exact_widening else logger.warning)(
+                logger.debug(
                     "Attempted to load weight %s with dtype %s into "
                     "parameter with dtype %s",
                     weight_qualname,
                     weight_data.dtype,
                     param.dtype,
                 )
+                # An exact widening -- an fp32 accumulator reading a bf16
+                # table, say -- keeps every stored value, so it is only a debug
+                # line. `load_weights` warns about every other mismatch.
+                exact_widening = weight_data.dtype in (
+                    torch.float16,
+                    torch.bfloat16,
+                    torch.float32,
+                ) and param.dtype in (torch.float32, torch.float64)
+                if not exact_widening:
+                    dtypes = (weight_data.dtype, param.dtype)
+                    self.dtype_mismatches[dtypes].append(weight_qualname)
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
             weight_loader(param, weight_data)
 
@@ -486,7 +490,25 @@ class AutoWeightsLoader:
         weights = mapper.apply(weights)
         weights = self._filter_skipped(weights)
 
-        return set(self._load_module("", self.module, weights))
+        # Weight names by (checkpoint dtype, parameter dtype)
+        self.dtype_mismatches = defaultdict[tuple[torch.dtype, torch.dtype], list[str]](
+            list
+        )
+        try:
+            return set(self._load_module("", self.module, weights))
+        finally:
+            # Also on failure, which a mismatch may help explain
+            for (weight_dtype, param_dtype), names in self.dtype_mismatches.items():
+                logger.warning(
+                    "Attempted to load %d weight(s) with dtype %s into parameters "
+                    "with dtype %s in %s, e.g. %s. Set VLLM_LOGGING_LEVEL=DEBUG "
+                    "to list all of them.",
+                    len(names),
+                    weight_dtype,
+                    param_dtype,
+                    self.module._get_name(),
+                    names[0],
+                )
 
     def _filter_skipped(
         self, weights: Iterable[tuple[str, torch.Tensor]]
