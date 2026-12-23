@@ -17,7 +17,6 @@
 """Transformers modeling backend mixin for multi-modal models."""
 
 import copy
-import inspect
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -34,8 +33,6 @@ import vllm.envs as envs
 from vllm.config.utils import getattr_iter
 from vllm.inputs import MultiModalDataBuiltins, MultiModalDataDict
 from vllm.logger import init_logger
-from vllm.model_executor.layers.attention import MMEncoderAttention
-from vllm.model_executor.layers.linear import QKVParallelLinear
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsMRoPE,
@@ -69,7 +66,8 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from .base import VLLM_ATTN_ATTR, Base
+from .base import Base
+from .fusers import MMEncoderAttentionFuser
 from .fusers.attention import VLLM_MM_ENCODER_ATTN_IMPL
 
 if TYPE_CHECKING:
@@ -1234,21 +1232,6 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         )
 
 
-def requires_cu_seqlens(module: torch.nn.Module) -> bool:
-    """Does `module` always attend to sequences packed by `cu_seqlens`?"""
-    param = inspect.signature(module.forward).parameters.get("cu_seqlens")
-    return param is not None and param.default is param.empty
-
-
-def is_packed_attention(module: Any) -> bool:
-    """Is `module` an in-tree encoder attention which requires `cu_seqlens`?
-
-    Remote code may not follow the in-tree pattern, so it is left as it is."""
-    in_tree = type(module).__module__.startswith("transformers.")
-    has_heads = hasattr(module, "num_heads") and hasattr(module, "head_dim")
-    return in_tree and has_heads and requires_cu_seqlens(module)
-
-
 class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         # Skip SupportsMRoPE.__init__ and call the next class in MRO
@@ -1442,7 +1425,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         # Transformers can't build a model from a config with this implementation, so
         # set it afterwards, on a copy as `self.config` may be used to build others
         for module in model.modules():
-            if not is_packed_attention(module):
+            if MMEncoderAttentionFuser.match(None, module) is None:
                 continue
             config = module.config
             if config._attn_implementation == VLLM_MM_ENCODER_ATTN_IMPL:
@@ -1458,29 +1441,6 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                 if getattr(other, "config", None) is config:
                     other.config = packed_config
         return model
-
-    def _create_attention_instances(self, prefix: str = ""):
-        super()._create_attention_instances(prefix)
-        modules: Iterable[tuple[str, Any]] = self.model.named_modules(prefix="model")
-        for name, module in modules:
-            if (
-                is_packed_attention(module)
-                and module.config._attn_implementation == VLLM_MM_ENCODER_ATTN_IMPL
-            ):
-                kv_groups = getattr(module, "num_key_value_groups", 1)
-                num_heads = module.num_heads
-                num_kv_heads = num_heads // kv_groups
-                # Per rank, if `QKVFuser` sharded the projections
-                for qkv in module.children():
-                    if isinstance(qkv, QKVParallelLinear):
-                        num_heads, num_kv_heads = qkv.num_heads, qkv.num_kv_heads
-                attn = MMEncoderAttention(
-                    num_heads=num_heads,
-                    head_size=module.head_dim,
-                    num_kv_heads=num_kv_heads,
-                    prefix=f"{name}.{VLLM_ATTN_ATTR}",
-                )
-                setattr(module, VLLM_ATTN_ATTR, attn)
 
     def get_language_model(self) -> torch.nn.Module:
         """Transformers modeling backend multimodal classes do not contain a separate

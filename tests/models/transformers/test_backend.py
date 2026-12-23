@@ -56,15 +56,15 @@ from vllm.model_executor.models.transformers.causal import (
     stub_base_model,
     to_output_head,
 )
-from vllm.model_executor.models.transformers.fusers import AttentionFuser
+from vllm.model_executor.models.transformers.fusers import (
+    AttentionFuser,
+    MMEncoderAttentionFuser,
+)
 from vllm.model_executor.models.transformers.fusers.attention import (
     VLLM_ATTN_IMPL,
     VLLM_MM_ENCODER_ATTN_IMPL,
 )
-from vllm.model_executor.models.transformers.multimodal import (
-    MultiModalMixin,
-    is_packed_attention,
-)
+from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
     ShardId,
@@ -885,7 +885,7 @@ def test_remote_code_attention_is_left_as_is():
         def forward(self, hidden_states, cu_seqlens):
             return hidden_states
 
-    assert not is_packed_attention(RemoteAttention())
+    assert MMEncoderAttentionFuser.match(None, RemoteAttention()) is None
 
 
 NUM_LAYERS = 4
