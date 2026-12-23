@@ -2204,8 +2204,9 @@ def test_moe_lora_default_config_block_size_m_matches(num_tokens):
     configs = [
         try_get_optimal_moe_lora_config(
             f"fused_moe_lora_{kind}",
-            w1_shape=(128, 1536, 6144),
-            w2_shape=(128, 6144, 768),
+            num_experts=128,
+            hidden_size=6144,
+            moe_intermediate_size=768,
             rank=32,
             top_k=4,
             dtype=None,
