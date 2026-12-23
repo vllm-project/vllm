@@ -232,9 +232,6 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "vllm": "Needs https://github.com/huggingface/transformers/pull/50644"
         },
     ),
-    "BailingMoeForCausalLM": _HfExamplesInfo(
-        "inclusionAI/Ling-lite-1.5", trust_remote_code=True
-    ),
     "BailingMoeV2ForCausalLM": _HfExamplesInfo(
         "inclusionAI/Ling-mini-2.0", trust_remote_code=True
     ),
