@@ -73,8 +73,11 @@ Native offload core
 4. **Ownership.** `RequestOffloadState` is the adapter scheduler's per-request
    record. `ReqContext` is the frozen manager-facing context the adapter builds
    for each call: token counts (fixed once the request finishes), transfer
-   params, hints, the session id, the tier filter, and key positions. Calls
-   that insert or rank chunks also take each key's position with the keys.
+   params, hints, the session id, and the tier filter. Calls that insert or
+   rank chunks also take each key's position with the keys. The adapter
+   reports the keys a request gains through `on_request_keys`, before the
+   commit or store that first passes them, and the tiering manager forwards
+   them to its tiers.
    `RequestOffloadingContext` is the manager's `on_new_request` return: the
    offload policy it applies to that request, not stored state. Managers and
    tiers key their own per-request state by `req_id`.
@@ -90,9 +93,7 @@ Native offload core
    vLLM KV-cache spec classes. Group layout and sharding stay in the adapter.
 7. **API stability.** Target: the `OffloadingManager` boundary is small and
    serializable, plain values only, with no vLLM objects, locks, tensors, or
-   callbacks. Today `ReqContext` still carries the request's key positions, so
-   this is directional. The beta-API policy and the
-   wire-protocol exception are in
+   callbacks. The beta-API policy and the wire-protocol exception are in
    [CODE_PRINCIPLES](CODE_PRINCIPLES.md#api-stability).
 
 ## Maintaining this map
