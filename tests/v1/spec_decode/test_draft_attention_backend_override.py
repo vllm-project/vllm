@@ -3,7 +3,7 @@
 """The draft must honour `attention_backend` from --speculative-config.
 
 `init_attn_backend` reads the backend off each constructed layer, so these
-assert on the config `load_eagle_model` hands to `get_model`.
+assert on the config each draft loader hands to `get_model`.
 """
 
 from dataclasses import dataclass, field
@@ -15,7 +15,8 @@ import torch
 
 from vllm.config import CacheConfig, LoadConfig, SpeculativeConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
-from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
+from vllm.v1.worker.gpu.spec_decode.gemma4 import speculator as gemma4_speculator
 
 
 @dataclass(slots=True)
@@ -85,34 +86,83 @@ class _Captured(Exception):
         self.vllm_config = vllm_config
 
 
-def _capture_draft_config(cfg):
-    def _fake_get_model(*, vllm_config, model_config):
+def _load_eagle(cfg):
+    eagle_utils.load_eagle_model(object(), cfg)
+
+
+def _load_gemma4(cfg):
+    speculator = object.__new__(gemma4_speculator.Gemma4Speculator)
+    speculator.vllm_config = cfg
+    speculator.speculative_config = cfg.speculative_config
+    speculator.load_draft_model(object(), set())
+
+
+_LOADERS = {
+    "eagle": (eagle_utils, _load_eagle),
+    "gemma4": (gemma4_speculator, _load_gemma4),
+}
+
+
+def _capture_draft_config(drafter, cfg):
+    def _fake_get_model(*, vllm_config, model_config, load_config=None):
         raise _Captured(vllm_config)
 
+    module, load = _LOADERS[drafter]
     with (
-        patch("vllm.v1.worker.gpu.spec_decode.eagle.utils.get_model", _fake_get_model),
+        patch.object(module, "get_model", _fake_get_model),
         pytest.raises(_Captured) as exc,
     ):
-        load_eagle_model(object(), cfg)
+        load(cfg)
     return exc.value.vllm_config
 
 
-def test_draft_attention_backend_overrides_the_target():
-    used = _capture_draft_config(_config("FLASHINFER", "TRITON_ATTN"))
+@pytest.mark.parametrize("drafter", _LOADERS)
+def test_draft_attention_backend_overrides_the_target(drafter):
+    used = _capture_draft_config(drafter, _config("FLASHINFER", "TRITON_ATTN"))
     assert used.attention_config.backend == "TRITON_ATTN"
 
 
-def test_unset_leaves_the_target_backend_in_place():
+@pytest.mark.parametrize("drafter", _LOADERS)
+def test_unset_leaves_the_target_backend_in_place(drafter):
     """Clearing it lets the draft autoselect a KV layout the target lacks."""
     cfg = _config("FLEX_ATTENTION", None)
-    used = _capture_draft_config(cfg)
+    used = _capture_draft_config(drafter, cfg)
     assert used is cfg
     assert used.attention_config.backend == "FLEX_ATTENTION"
 
 
-def test_override_does_not_mutate_the_target_config():
+@pytest.mark.parametrize("drafter", _LOADERS)
+def test_override_does_not_mutate_the_target_config(drafter):
     cfg = _config("FLASHINFER", "TRITON_ATTN")
-    _capture_draft_config(cfg)
+    _capture_draft_config(drafter, cfg)
+    assert cfg.attention_config.backend == "FLASHINFER"
+
+
+def test_gemma4_draft_keeps_the_target_kv_cache_dtype():
+    """Its layers read the target's KV cache, so only their kernels can differ."""
+    cfg = _config("FLASHINFER", "TRITON_ATTN")
+    cfg.speculative_config.kv_cache_dtype = "fp8"
+    used = _capture_draft_config("gemma4", cfg)
+    assert used.attention_config.backend == "TRITON_ATTN"
+    assert used.cache_config is cfg.cache_config
+
+
+def test_gemma4_draft_attn_builders_keep_the_target_cache_config():
+    """A separate draft kv_cache_dtype must not reach builders that read the
+    target's KV cache, and the resolved layout has to survive."""
+    cfg = _config("FLASHINFER", "TRITON_ATTN")
+    cfg.cache_config = CacheConfig()
+    cfg.cache_config.kv_cache_layout = "HND"
+    cfg.speculative_config.kv_cache_dtype = "fp8"
+    speculator = object.__new__(gemma4_speculator.Gemma4Speculator)
+    speculator.vllm_config = cfg
+    speculator.speculative_config = cfg.speculative_config
+
+    used = speculator.attn_vllm_config
+
+    assert used.attention_config.backend == "TRITON_ATTN"
+    assert used.cache_config is cfg.cache_config
+    assert used.cache_config.kv_cache_layout == "HND"
     assert cfg.attention_config.backend == "FLASHINFER"
 
 
