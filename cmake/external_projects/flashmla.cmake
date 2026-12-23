@@ -149,9 +149,8 @@ if(FLASH_MLA_ARCHS)
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/legacy/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v4_h64_decode_nonorm.cu
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/legacy/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v4_h128_decode_norm.cu
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/legacy/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v4_h128_decode_nonorm.cu
-    )
 
-    set(FlashMLA_Extension_SOURCES
+        # Hopper dense FP8 keeps its torch.ops._flashmla_extension_C namespace.
         ${flashmla_SOURCE_DIR}/csrc/extension/torch_api.cpp
         ${flashmla_SOURCE_DIR}/csrc/extension/sm90/dense_fp8/pybind.cpp
         ${flashmla_SOURCE_DIR}/csrc/extension/sm90/dense_fp8/flash_fwd_mla_fp8_sm90.cu
@@ -165,20 +164,8 @@ if(FLASH_MLA_ARCHS)
         ${flashmla_SOURCE_DIR}/csrc/3rdparty/cutlass/tools/util/include
     )
 
-    set(FlashMLA_Extension_INCLUDES
-        ${flashmla_SOURCE_DIR}/csrc
-        ${flashmla_SOURCE_DIR}/csrc/3rdparty/kerutils/include
-        ${flashmla_SOURCE_DIR}/csrc/extension/sm90/dense_fp8/
-        ${flashmla_SOURCE_DIR}/csrc/3rdparty/cutlass/include
-        ${flashmla_SOURCE_DIR}/csrc/3rdparty/cutlass/tools/util/include
-    )
-
     set_gencode_flags_for_srcs(
         SRCS "${FlashMLA_SOURCES}"
-        CUDA_ARCHS "${FLASH_MLA_ARCHS}")
-
-    set_gencode_flags_for_srcs(
-        SRCS "${FlashMLA_Extension_SOURCES}"
         CUDA_ARCHS "${FLASH_MLA_ARCHS}")
 
     define_extension_target(
@@ -210,35 +197,14 @@ if(FLASH_MLA_ARCHS)
         FLASH_MLA_IS_BUILD_ON_CUDA
         $<$<COMPILE_LANGUAGE:CXX>:KERUTILS_IS_BUILD_ON_CUDA>)
 
-    define_extension_target(
-        _flashmla_extension_C
-        DESTINATION vllm
-        LANGUAGE ${VLLM_GPU_LANG}
-        SOURCES ${FlashMLA_Extension_SOURCES}
-        COMPILE_FLAGS ${VLLM_FLASHMLA_GPU_FLAGS}
-        ARCHITECTURES ${VLLM_GPU_ARCHES}
-        INCLUDE_DIRECTORIES ${FlashMLA_Extension_INCLUDES}
-        USE_SABI 3
-        WITH_SOABI)
-
-    # _flashmla_extension_C is now ABI-stable w/ torch 2.11+
-    target_compile_definitions(_flashmla_extension_C PRIVATE
-        TORCH_TARGET_VERSION=0x020B000000000000ULL)
-    if(VLLM_GPU_LANG STREQUAL "CUDA")
-        target_compile_definitions(_flashmla_extension_C PRIVATE USE_CUDA)
-    endif()
-
     # FlashMLA's sources use M_LOG2E from <cmath>. MSVC's UCRT only defines the
     # M_* constants when _USE_MATH_DEFINES is set before <cmath> is first
-    # included, so define it for both targets on MSVC. Scoped to MSVC so the
-    # compile flags (and build caches) on other platforms stay unchanged.
+    # included.
     if(MSVC)
         target_compile_definitions(_flashmla_C PRIVATE _USE_MATH_DEFINES)
-        target_compile_definitions(_flashmla_extension_C PRIVATE _USE_MATH_DEFINES)
     endif()
 else()
     message(STATUS "FlashMLA will not compile: unsupported CUDA architecture ${CUDA_ARCHS}")
-    # Create empty targets for setup.py on unsupported systems
+    # Create an empty target for setup.py on unsupported systems
     add_custom_target(_flashmla_C)
-    add_custom_target(_flashmla_extension_C)
 endif()
