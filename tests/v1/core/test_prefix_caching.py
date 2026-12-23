@@ -7069,6 +7069,75 @@ def test_mamba_shared_prefix_reuse_under_zero_retention():
     assert last_req_hit(retention=0, pin=True) == 2 * block_size
 
 
+@pytest.mark.parametrize(
+    ("status", "steps", "burst", "spare", "expected"),
+    [
+        (RequestStatus.FINISHED_STOPPED, 4, 0, 2, (704, 512)),
+        (RequestStatus.FINISHED_LENGTH_CAPPED, 4, 0, 1, (704, 0)),
+        (RequestStatus.FINISHED_ABORTED, 4, 0, 2, (0, 0)),
+        (RequestStatus.RUNNING, 127, 0, 2, (0, 0)),
+        (RequestStatus.RUNNING, 128, 0, 2, (704, 512)),
+        (RequestStatus.RUNNING, 15, 50, 2, (0, 0)),
+        (RequestStatus.RUNNING, 16, 50, 2, (704, 512)),
+    ],
+)
+def test_mamba_prompt_checkpoint_eviction_order(status, steps, burst, spare, expected):
+    config = _make_hybrid_kv_cache_config(512, 96, ["full", "mamba", "mamba"])
+    for group in (1, 2):
+        _replace_group(
+            config,
+            group,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=64,
+        )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=64,
+        retention_interval=0,
+    )
+    pool = manager.block_pool
+
+    def prefill(name, token):
+        request = make_request(name, [token] * 751, 64, sha256)
+        for size in (512, 239):
+            assert manager.allocate_slots(request, size) is not None
+            _, retained = manager.take_mamba_prefill_checkpoints()
+            pool.free_blocks(retained)
+            request.num_computed_tokens += size
+            manager.new_step_starts()
+        return request
+
+    active = prefill("active", 0)
+    active.append_output_token_ids(42)
+    assert manager.allocate_slots(active, 1) is not None
+    active.num_computed_tokens += 1
+    manager.free(prefill("other", 1))
+    held = pool.get_new_blocks(burst)
+    for token in range(4, steps):
+        manager.new_step_starts()
+        active.append_output_token_ids(token)
+        assert manager.allocate_slots(active, 1) is not None
+        active.num_computed_tokens += 1
+
+    # Evict all but the newest free checkpoints and the active request's pages.
+    active.status = status
+    pages = manager.pop_blocks_for_free(active)
+    pressure = pool.get_new_blocks(pool.get_num_free_blocks() - 2 * spare)
+    manager.free_blocks(pages)
+    manager.new_step_starts()
+
+    def hit(length):
+        reader = make_request("reader", [0] * length + [1], 64, sha256)
+        return manager.get_computed_blocks(reader)[1]
+
+    assert (hit(751), hit(655)) == expected
+    manager.free_blocks(pressure)
+    manager.free_blocks(held)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
 @pytest.mark.parametrize("lookahead", [0, 1])
 def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
     """Sparse retention caches only the latest decode-crossed Mamba state, once

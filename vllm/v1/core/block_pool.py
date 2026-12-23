@@ -153,6 +153,7 @@ class BlockPool:
         # list of free blocks (including eviction candidates when caching is
         # enabled).
         self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
+        self.num_blocks_allocated = 0
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap(
@@ -717,6 +718,7 @@ class BlockPool:
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        self.num_blocks_allocated += num_blocks
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -774,6 +776,13 @@ class BlockPool:
             if block.ref_cnt == 0:
                 released.append(block)
         self.free_block_queue.append_n(released)
+
+    def refresh_cached_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Move free blocks to the back of the eviction queue without pinning."""
+        for block in blocks:
+            if block.ref_cnt == 0 and block.prev_free_block is not None:
+                self.free_block_queue.remove(block)
+                self.free_block_queue.append(block)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Deprioritize free blocks belonging to this pool so they are evicted

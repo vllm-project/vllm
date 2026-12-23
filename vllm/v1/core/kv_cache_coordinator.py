@@ -28,7 +28,7 @@ from vllm.v1.kv_cache_interface import (
     get_reusable_prefix_length,
     prefix_lookup_groups,
 )
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 
 def _validate_prefix_cache_retention_interval(
@@ -716,6 +716,18 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 [type(manager) for manager in self.single_type_managers],
             )
         )
+        self._checkpoint_group_ids = [
+            manager.kv_cache_group_id
+            for manager in self.single_type_managers
+            if isinstance(manager, MambaManager)
+            and manager.has_prefill_checkpoint_blocks
+            and manager.block_size == self.scheduler_block_size
+            and self.enable_partial_hash_hits
+            and self.retention_interval == 0
+        ]
+        self._steps_since_refresh = 0
+        self._allocations_at_refresh = 0
+        self._refresh_due = False
         cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
         for manager in self.single_type_managers:
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
@@ -769,6 +781,62 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         if self.enable_partial_hash_hits:
             return num_computed_tokens
         return round_down(num_computed_tokens, self.scheduler_block_size)
+
+    def new_step_starts(self) -> None:
+        super().new_step_starts()
+        if not self._checkpoint_group_ids:
+            return
+        pool = self.block_pool
+        self._steps_since_refresh += 1
+        # A burst of allocations can turn over the free queue during one decode.
+        # Refresh earlier at half a queue, but bound the cost under pressure.
+        allocated = pool.num_blocks_allocated - self._allocations_at_refresh
+        self._refresh_due = self._steps_since_refresh >= 128 or (
+            self._steps_since_refresh >= 16
+            and 2 * allocated >= pool.get_num_free_blocks()
+        )
+        if self._refresh_due:
+            self._steps_since_refresh = 0
+            self._allocations_at_refresh = pool.num_blocks_allocated
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        super().cache_blocks(request, num_computed_tokens)
+        if self._refresh_due:
+            self._refresh_prompt_checkpoints(request)
+
+    def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
+        if self._checkpoint_group_ids and request.status in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        ):
+            self._refresh_prompt_checkpoints(request)
+        return super().pop_blocks_for_free(request)
+
+    def _refresh_prompt_checkpoints(self, request: Request) -> None:
+        if (
+            request.num_computed_tokens - request.num_in_flight_tokens
+            < request.num_prompt_tokens
+        ):
+            return
+        # Detached Mamba states age while decode holds the attention pages.
+        # Keep each boundary's groups together, favoring exact replay.
+        pool = self.block_pool
+        replay = get_reusable_prefix_length(
+            request.num_prompt_tokens,
+            pool.num_hash_lookahead_tokens,
+            self.hash_block_size,
+        )
+        full = round_down(replay, self.scheduler_block_size)
+        boundaries = (full, replay) if full != replay else (replay,)
+        for boundary in boundaries:
+            idx = boundary // self.hash_block_size - 1
+            if 0 <= idx < len(request.block_hashes):
+                blocks = pool.get_cached_block(
+                    request.block_hashes[idx], self._checkpoint_group_ids
+                )
+                if blocks:
+                    pool.refresh_cached_blocks(blocks)
 
     def _order_blocks_for_free(
         self, tables: list[list[KVCacheBlock]]
