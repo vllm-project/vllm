@@ -32,7 +32,7 @@ requests that changed blocks (`migrate`).
 import inspect
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Generic, NamedTuple, TypeVar
 
 import torch
 
@@ -74,6 +74,34 @@ _PUBLISH_BUFFERS = (
 # 8-byte words each program copies per iteration.
 _MIGRATE_TILES = 8
 _MIGRATE_COPY_BLOCK = 1024
+
+
+_T = TypeVar("_T")
+
+
+class GdpReplayPage(NamedTuple, Generic[_T]):
+    """One field order for the page's shapes, dtypes and bound tensor views."""
+
+    conv: _T
+    checkpoint: _T
+    k_ring: _T
+    u_ring: _T
+    g_ring: _T
+
+    def load_checkpoint(
+        self: "GdpReplayPage[torch.Tensor]",
+        slots: torch.Tensor,
+        has_initial_state: torch.Tensor,
+    ) -> torch.Tensor:
+        """Resume prefill in FP32, starting new requests at zero."""
+        state = self.checkpoint[slots].float()
+        state.masked_fill_((~has_initial_state).view(-1, 1, 1, 1), 0)
+        return state
+
+    def store_checkpoint(
+        self: "GdpReplayPage[torch.Tensor]", slots: torch.Tensor, state: torch.Tensor
+    ) -> None:
+        self.checkpoint[slots] = state.to(self.checkpoint.dtype)
 
 
 @dataclass
@@ -632,7 +660,7 @@ class GdpReplayTrackers:
         """The last plan's batch row per row."""
         self.step_batch = torch.zeros(1, dtype=torch.int32)
         """The last plan's live rows."""
-        self.pools: dict[int, tuple[torch.Tensor, ...]] = {}
+        self.pools: dict[int, GdpReplayPage[torch.Tensor]] = {}
         """Each GDP layer's replay page (`gdp_replay_state_shape` order), for
         prefix caching's publish and migration."""
         self.group_ids: list[int] = []
@@ -707,18 +735,21 @@ class GdpReplayTrackers:
         self.base_modulus = rows
         self.num_blocks = num_blocks
 
-    def bind_pools(self, layer: int, kv_cache: Sequence[torch.Tensor]) -> None:
+    def bind_pools(
+        self, layer: int, kv_cache: Sequence[torch.Tensor]
+    ) -> GdpReplayPage[torch.Tensor]:
         """Record GDP layer `layer`'s replay page. What the migration and the
         publish built from the pools (the page metadata and the captured
         materialize launch) stays while every state keeps its address and
         block layout, as an extensible cache's rebind to its committed prefix
         does, so serving builds nothing warmup built; a moved pool drops it."""
-        pools = tuple(kv_cache)
+        pools = GdpReplayPage._make(kv_cache)
         if not _same_blocks(self.pools.get(layer), pools):
             self._materialize_tables = None
             self._materialize_graph = None
             self._pages = None
         self.pools[layer] = pools
+        return pools
 
     def initialize_kv_cache(self, kv_cache_config: "KVCacheConfig") -> None:
         """Record each GDP layer's KV-cache group, whose block table holds
@@ -1076,7 +1107,7 @@ class GdpReplayTrackers:
             ).view(4, -1)
         return self._pages
 
-    def _layer_pools(self) -> list[tuple[torch.Tensor, ...]]:
+    def _layer_pools(self) -> list[GdpReplayPage[torch.Tensor]]:
         """Every GDP layer's replay page, in model order."""
         missing = [i for i in range(len(self.layers)) if i not in self.pools]
         if missing:
@@ -1155,24 +1186,28 @@ class GdpReplayTrackers:
         )
 
         if self._materialize_tables is None:
-            conv, state, k_ring, u_ring, g_ring = zip(*self._layer_pools())
+            pools = GdpReplayPage._make(zip(*self._layer_pools(), strict=True))
             # Once per set of pools (the first publish after they move):
             # FlashInfer builds the tables from host pointers.
             with gpu_sync_allowed():
                 self._materialize_tables = tuple(
                     gdp_conv_replay_materialize_tables(
-                        state, k_ring, u_ring, g_ring, conv
+                        pools.checkpoint,
+                        pools.k_ring,
+                        pools.u_ring,
+                        pools.g_ring,
+                        pools.conv,
                     )
                 )
         tables = self._materialize_tables
         buffers = self._publish_metadata()
-        conv_state, state, k_ring = self.pools[0][:3]
+        page = self.pools[0]
         selection = [buffers[name] for name in ("src", "dst", "ring_start", "prefix")]
         options = dict(
-            num_heads=state.size(1),
-            hist_slots=k_ring.size(3),
-            conv_rows=conv_state.size(1),
-            state_dtype=state.dtype,
+            num_heads=page.checkpoint.size(1),
+            hist_slots=page.k_ring.size(3),
+            conv_rows=page.conv.size(1),
+            state_dtype=page.checkpoint.dtype,
             hist_layout="banked",
             hist_bank=buffers["ring_bank"],
             null_block_id=NULL_BLOCK_ID,

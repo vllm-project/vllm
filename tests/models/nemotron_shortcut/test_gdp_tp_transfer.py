@@ -183,7 +183,9 @@ def test_replay_page_ranks_get_their_states(p_tp, d_tp):
     )
     p_spec = _layer_spec(num_householder, p_tp, "SD", num_spec, replay=True)
     d_spec = _layer_spec(num_householder, d_tp, "SD", num_spec, replay=True)
-    assert len(p_spec.component_specs) == 5
+    for spec in (p_spec, d_spec):
+        assert spec.get_block_stride_alignment() == 16
+        assert tuple(name for name, _ in spec.component_specs) == shapes._fields
     assert p_spec.state_content_size_bytes == sum(
         torch.Size(s).numel() * d.itemsize
         for s, d in zip(

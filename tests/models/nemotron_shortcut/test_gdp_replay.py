@@ -22,6 +22,7 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
     gdp_replay_state_shape,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
+    GdpReplayPage,
     GdpReplayTrackers,
 )
 
@@ -245,9 +246,9 @@ def _mixer(
     mixer.replay_capture_sizes = []
     shapes = gdp_replay_state_shape(1, HEADS, HEADS, 128, 64, 4, 3, num_spec)
     dtypes = gdp_replay_state_dtype(torch.bfloat16, "auto")
-    mixer.kv_cache = tuple(
+    mixer.kv_cache = GdpReplayPage._make(
         torch.zeros(NUM_BLOCKS, *shape, dtype=dtype)
-        for shape, dtype in zip(shapes, dtypes)
+        for shape, dtype in zip(shapes, dtypes, strict=True)
     )
     assert mixer.gdp_replay_trackers is not None
     if bind:

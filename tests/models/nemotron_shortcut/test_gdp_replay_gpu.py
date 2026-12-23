@@ -20,10 +20,9 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
     gdp_replay_state_dtype,
     gdp_replay_state_shape,
-    gdp_state_dtype,
-    gdp_state_shape,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
+    GdpReplayPage,
     GdpReplayTrackers,
     _commit_sampled_kernel,
     _plan_step_kernel,
@@ -77,19 +76,16 @@ def _mixer(
     return mixer
 
 
-def _caches(
-    replay: bool, num_blocks: int, heads: int = HEADS
-) -> tuple[torch.Tensor, ...]:
-    args = (1, heads, heads, 128, 64, 4, 3, NUM_SPEC)
-    if replay:
-        shapes = gdp_replay_state_shape(*args)
-        dtypes = gdp_replay_state_dtype(torch.bfloat16, "auto")
-    else:
-        shapes = gdp_state_shape(*args)
-        dtypes = gdp_state_dtype(torch.bfloat16, "auto")
-    return tuple(
+def _page(
+    num_blocks: int, heads: int = HEADS, *, reference: bool = False
+) -> GdpReplayPage[torch.Tensor]:
+    shapes = gdp_replay_state_shape(1, heads, heads, 128, 64, 4, 3, NUM_SPEC)
+    dtypes = gdp_replay_state_dtype(
+        torch.bfloat16, "auto", "float32" if reference else "auto"
+    )
+    return GdpReplayPage._make(
         torch.zeros(num_blocks, *shape, dtype=dtype, device="cuda")
-        for shape, dtype in zip(shapes, dtypes)
+        for shape, dtype in zip(shapes, dtypes, strict=True)
     )
 
 
@@ -201,7 +197,6 @@ def _reference(
     ref = _mixer(False, f"gdp_ref_{tag}", heads)
     _load(ref, weights)
     batch = len(prompts)
-    ref.kv_cache = _caches(False, 1 + batch, heads)
     seqs = [
         torch.cat([p] + [s[r * TOKENS : (r + 1) * TOKENS] for s in steps])
         for r, p in enumerate(prompts)
@@ -213,8 +208,7 @@ def _reference(
         b.contiguous(),
         a.contiguous(),
         ref.conv1d.weight.view(ref.conv_dim, 4),
-        ref.kv_cache[0].transpose(-1, -2),
-        ref.kv_cache[1],
+        _page(1 + batch, heads, reference=True),
         _loc([len(s) for s in seqs]),
         1 + torch.arange(batch, dtype=torch.int32, device="cuda"),
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
@@ -244,9 +238,10 @@ def _replay_mixer(
     name = f"model.layers.0.{prefix}"
     mixer = _mixer(True, name, heads, g_clamp)
     _load(mixer, weights)
-    mixer.kv_cache = _caches(True, 1 + batch, heads)
+    mixer.kv_cache = _page(1 + batch, heads)
     assert mixer.gdp_replay_trackers is not None
-    mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
+    mixer.gdp_replay_trackers.bind(mixer.kv_cache.conv)
+    mixer.gdp_replay_trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
     return mixer
 
 
@@ -796,15 +791,13 @@ def _prefilled(tag: str, weights, sequence: torch.Tensor) -> torch.Tensor:
     state prefill from zero, then the layer's gated norm."""
     ref = _mixer(False, f"gdp_ref_{tag}")
     _load(ref, weights)
-    ref.kv_cache = _caches(False, 2)
     conv, b, a = _split_row(ref, sequence)
     out = ref._prefill(
         conv.contiguous(),
         b.contiguous(),
         a.contiguous(),
         ref.conv1d.weight.view(ref.conv_dim, 4),
-        ref.kv_cache[0].transpose(-1, -2),
-        ref.kv_cache[1],
+        _page(2, reference=True),
         _loc([sequence.size(0)]),
         torch.ones(1, dtype=torch.int32, device="cuda"),
         torch.zeros(1, dtype=torch.bool, device="cuda"),
@@ -839,7 +832,6 @@ def test_a_hit_prefills_from_the_published_block(forward_context):
     mixer = _replay_mixer(HEADS, "gdp_hit", weights, 3)
     trackers = mixer.gdp_replay_trackers
     assert trackers is not None
-    trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
     trackers.initialize_kv_cache(make_kv_cache_config([mixer.prefix]))
     width = _width(HEADS)
 

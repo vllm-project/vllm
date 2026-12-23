@@ -20,7 +20,7 @@ import importlib
 import inspect
 import math
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import nn
@@ -95,6 +95,7 @@ from vllm.v1.kv_cache_interface import ComponentSpec, MambaSpec
 from .gdp_replay import (
     FLUSH_MIN,
     GDP_REPLAY_ROUNDING,
+    GdpReplayPage,
     GdpReplayStep,
     GdpReplayTrackers,
 )
@@ -173,8 +174,8 @@ def gdp_replay_ring_slots(tokens: int) -> int:
 def gdp_replay_state_dtype(
     model_dtype: ModelDType | torch.dtype,
     mamba_cache_dtype: MambaDType,
-    mamba_ssm_cache_dtype: MambaDType = "auto",
-) -> tuple[torch.dtype, ...]:
+    mamba_ssm_cache_dtype: MambaSSMDType = "auto",
+) -> GdpReplayPage[torch.dtype]:
     """Dtypes of the replay page, in `gdp_replay_state_shape` order: conv ring,
     checkpoint, K ring, U ring, g ring. The op is fastest with an FP16
     checkpoint, so "auto" means FP16."""
@@ -188,12 +189,12 @@ def gdp_replay_state_dtype(
             "GDP replay checkpoint supports only auto, float16, bfloat16 and "
             f"float32; got {mamba_ssm_cache_dtype}"
         )
-    return (
-        conv_state_dtype,
-        checkpoint_dtype,
-        torch.float16,
-        torch.float16,
-        torch.float32,
+    return GdpReplayPage(
+        conv=conv_state_dtype,
+        checkpoint=checkpoint_dtype,
+        k_ring=torch.float16,
+        u_ring=torch.float16,
+        g_ring=torch.float32,
     )
 
 
@@ -206,23 +207,8 @@ def gdp_replay_state_shape(
     conv_kernel_size: int,
     num_householder: int,
     num_spec: int = 0,
-) -> tuple[
-    tuple[int, int],
-    tuple[int, int, int],
-    tuple[int, int, int, int, int],
-    tuple[int, int, int, int, int],
-    tuple[int, int, int],
-]:
-    """The page of FlashInfer's `gdp_conv_replay`, one block per request:
-
-    0. conv ring `(R_c, conv_dim)`, token-major; the op indexes it itself.
-    1. checkpoint `(heads, head_v_dim, head_k_dim)`: the state at the last
-       flush, not the current state.
-    2. K ring `(heads, 2, S, num_householder, head_k_dim)`: two banks of S
-       slots.
-    3. U ring `(heads, 2, S, num_householder, head_v_dim)`.
-    4. g ring `(heads, 2, S)`.
-    """
+) -> GdpReplayPage[tuple[int, ...]]:
+    """One block per request, with token-major conv and two history banks."""
     if is_conv_state_dim_first():
         raise ValueError(
             "GDP replay needs the token-major (SD) conv state; unset "
@@ -240,12 +226,12 @@ def gdp_replay_state_shape(
     tokens = 1 + num_spec
     ring = gdp_replay_ring_slots(tokens)
     heads = temporal_shape[0]
-    return (
-        (gdp_replay_conv_rows(tokens), conv_shape[1]),
-        temporal_shape,
-        (heads, 2, ring, num_householder, head_k_dim),
-        (heads, 2, ring, num_householder, head_v_dim),
-        (heads, 2, ring),
+    return GdpReplayPage(
+        conv=(gdp_replay_conv_rows(tokens), conv_shape[1]),
+        checkpoint=temporal_shape,
+        k_ring=(heads, 2, ring, num_householder, head_k_dim),
+        u_ring=(heads, 2, ring, num_householder, head_v_dim),
+        g_ring=(heads, 2, ring),
     )
 
 
@@ -256,6 +242,7 @@ def gdp_replay_state_spec(spec: MambaSpec, conv_parts: dict[str, int]) -> MambaS
     back to back)."""
     if spec.tp_replicated:
         return spec
+    conv_name, *head_names = GdpReplayPage._fields
     conv, *by_head = spec.shapes
     conv_spec = ConvComponentSpec(
         block_size=spec.block_size,
@@ -274,13 +261,13 @@ def gdp_replay_state_spec(spec: MambaSpec, conv_parts: dict[str, int]) -> MambaS
             ),
         )
         for name, shape, dtype in zip(
-            ("checkpoint", "k_ring", "u_ring", "g_ring"),
+            head_names,
             by_head,
             spec.dtypes[1:],
             strict=True,
         )
     )
-    return replace(spec, component_specs=(("conv", conv_spec), *head_specs))
+    return replace(spec, component_specs=((conv_name, conv_spec), *head_specs))
 
 
 def gdp_conv_parts(
@@ -867,9 +854,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         super().bind_kv_cache(kv_cache)
         if self.gdp_replay_trackers is None:
             return
+        page = self.gdp_replay_trackers.bind_pools(self.gdp_replay_layer, self.kv_cache)
+        self.kv_cache = page
         if self.gdp_replay_layer == 0:
-            self.gdp_replay_trackers.bind(self.kv_cache[0])
-        self.gdp_replay_trackers.bind_pools(self.gdp_replay_layer, self.kv_cache)
+            self.gdp_replay_trackers.bind(page.conv)
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         assert self.model_config is not None and self.cache_config is not None
@@ -894,7 +882,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         if len(spec.shapes) == 2:
             return create_conv_temporal_state_spec(spec, conv_parts)
-        return gdp_replay_state_spec(spec, conv_parts)
+        # FlashInfer also needs aligned starts in block-outer caches.
+        return gdp_replay_state_spec(
+            replace(spec, block_stride_alignment=16), conv_parts
+        )
 
     def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
         # The helper shards internally, so feed it the unsharded counts.
@@ -1235,18 +1226,18 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
         conv_start = self.value_dim
         gates_start = conv_start + self.conv_dim
-        conv_state, state, k_ring, u_ring, g_ring = self.kv_cache
+        page = cast("GdpReplayPage[torch.Tensor]", self.kv_cache)
         result = gdp_conv_replay(
             rows[:, conv_start:gates_start],
             rows[:, gates_start:],
             self.conv1d.weight.view(self.conv_dim, self.conv_kernel_size),
-            conv_state,
+            page.conv,
             step.slots,
             self.gate_params,
-            state,
-            k_ring,
-            u_ring,
-            g_ring,
+            page.checkpoint,
+            page.k_ring,
+            page.u_ring,
+            page.g_ring,
             step.slots,
             step.base,
             step.hist_len,
@@ -1316,9 +1307,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             b,
             a,
             self.conv1d.weight.view(self.conv_dim, self.conv_kernel_size),
-            # The conv kernel takes (dim, rows) views; replay keeps rows first.
-            self.kv_cache[0].transpose(-1, -2),
-            self.kv_cache[1],
+            cast("GdpReplayPage[torch.Tensor]", self.kv_cache),
             query_start_loc,
             state_indices,
             has_initial_state,
@@ -1337,8 +1326,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         b: torch.Tensor,
         a: torch.Tensor,
         conv_weights: torch.Tensor,
-        conv_state: torch.Tensor,
-        ssm_state: torch.Tensor,
+        page: GdpReplayPage[torch.Tensor],
         query_start_loc: torch.Tensor,
         state_indices: torch.Tensor,
         has_initial_state: torch.Tensor,
@@ -1355,7 +1343,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             conv_weights,
             None,
             activation=self.activation,
-            conv_states=conv_state,
+            conv_states=page.conv.transpose(-1, -2),
             has_initial_state=has_initial_state,
             cache_indices=state_indices,
             query_start_loc=query_start_loc,
@@ -1369,9 +1357,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         if g_clamp is not None:
             decay = decay.clamp_min(-g_clamp)
         beta = b.reshape(num_tokens, self.num_householder, self.num_heads).sigmoid()
-        # The kernel accumulates in fp32; a replay checkpoint is stored narrower.
-        initial_state = ssm_state[state_indices].float()
-        initial_state[~has_initial_state] = 0
+        initial_state = page.load_checkpoint(state_indices, has_initial_state)
         core_out, last_state = gdp_prefill(
             query,
             key,
@@ -1382,7 +1368,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             query_start_loc,
             out,
         )
-        ssm_state[state_indices] = last_state.to(ssm_state.dtype)
+        page.store_checkpoint(state_indices, last_state)
         return core_out
 
     def process_weights_after_loading(self) -> None:
