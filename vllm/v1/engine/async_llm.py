@@ -1009,8 +1009,20 @@ class AsyncLLM(EngineClient):
         request_ids = (
             (request_id,) if isinstance(request_id, str) else as_list(request_id)
         )
+        # A request may have been issued through another API server, whose
+        # OutputProcessor owns the external-to-internal mapping. Forward those
+        # external IDs so EngineCore can resolve them too.
+        external_ids = (
+            []
+            if internal
+            else [
+                req_id
+                for req_id in request_ids
+                if req_id not in self.output_processor.external_req_ids
+            ]
+        )
         all_request_ids = self.output_processor.abort_requests(request_ids, internal)
-        await self.engine_core.abort_requests_async(all_request_ids)
+        await self.engine_core.abort_requests_async(all_request_ids + external_ids)
 
         if self.log_requests:
             logger.info("Aborted request(s) %s.", ",".join(request_ids))

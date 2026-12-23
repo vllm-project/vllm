@@ -3598,12 +3598,29 @@ class Scheduler(SchedulerInterface):
         valid_requests = []
 
         # First pass: collect requests to remove from queues
+        seen_request_ids = set()
         for req_id in request_ids:
             request = self.requests.get(req_id)
-            if request is None or request.is_finished():
+            if request is None and finished_status == RequestStatus.FINISHED_ABORTED:
+                # An abort may arrive through an API server that did not issue
+                # the request, so the caller only knows the external ID.
+                request = next(
+                    (
+                        req
+                        for req in self.requests.values()
+                        if req.external_req_id == req_id
+                    ),
+                    None,
+                )
+            if (
+                request is None
+                or request.is_finished()
+                or request.request_id in seen_request_ids
+            ):
                 # Invalid request ID.
                 continue
 
+            seen_request_ids.add(request.request_id)
             valid_requests.append(request)
             if request.status == RequestStatus.RUNNING:
                 running_requests_to_remove.add(request)

@@ -2044,6 +2044,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             return
 
         by_engine = defaultdict[EngineIdentity, list[str]](list)
+        unresolved = []
         for req_id in request_ids:
             if req_id in self.streaming_reqs:
                 # A chunk in flight when the session finished may have
@@ -2053,6 +2054,13 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                     by_engine[engine].append(req_id)
             elif engine := self.reqs_in_flight.get(req_id):
                 by_engine[engine].append(req_id)
+            else:
+                # The request may have been issued by another API server.
+                unresolved.append(req_id)
+        if unresolved:
+            # Only the engine that owns a request can resolve its external ID.
+            for engine in self.core_engines:
+                by_engine[engine].extend(unresolved)
         for engine, req_ids in by_engine.items():
             await self._abort_requests(req_ids, engine)
 
