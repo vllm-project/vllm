@@ -21,8 +21,10 @@
 //! `to=NAME` that names no built-in tool) makes a tool call whatever the
 //! channel, `analysis` is reasoning, and `final` or `commentary` without a
 //! recipient is visible text; anything else (a built-in tool call, a message
-//! without a channel) is dropped. Consecutive visible or reasoning messages are
-//! joined with `\n`. Tool-call arguments stream as the model writes them.
+//! without a channel) is dropped. Visible text carries the phase its channel
+//! names, `commentary` or `final`. Consecutive reasoning messages, and visible
+//! messages of one phase with nothing emitted between them, are joined with
+//! `\n`. Tool-call arguments stream as the model writes them.
 //!
 //! Like Python, the content tokens of `analysis` messages and of `commentary`
 //! messages with a recipient count as reasoning tokens, tool calls included;
@@ -62,7 +64,10 @@ use winnow::combinator::{alt, seq};
 use winnow::error::ModalResult;
 use winnow::prelude::*;
 
-use super::{Result, UnifiedParser, UnifiedParserContext, UnifiedParserOutput, marker_token};
+use super::{
+    Phase, Result, UnifiedParser, UnifiedParserContext, UnifiedParserEvent, UnifiedParserOutput,
+    marker_token,
+};
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext};
 use crate::tool::{Tool, ToolCallDelta};
 use crate::utils::{
@@ -175,8 +180,8 @@ impl HarmonyMode {
 /// How the content of one message is emitted.
 #[derive(Debug)]
 enum Segment {
-    /// Visible text; `started` once the message emitted text.
-    Text { started: bool },
+    /// Visible text of `phase`; `started` once the message emitted text.
+    Text { phase: Phase, started: bool },
     /// Reasoning text; `started` once the message emitted text.
     Reasoning { started: bool },
     /// Arguments of the tool call `index`.
@@ -197,11 +202,11 @@ pub struct HarmonyUnifiedParser {
     markers: Markers,
     /// Number of calls emitted in the current response.
     emitted_call_count: usize,
-    /// Whether an earlier message emitted visible text, which the next one is
-    /// joined to with `\n`.
-    text_emitted: bool,
     /// Whether an earlier message emitted reasoning text.
     reasoning_emitted: bool,
+    /// The phase of the visible text emitted last, unless another event
+    /// followed it: the next visible message of that phase joins it.
+    text_phase: Option<Phase>,
 }
 
 impl HarmonyUnifiedParser {
@@ -212,8 +217,8 @@ impl HarmonyUnifiedParser {
             mode: HarmonyMode::prefilled_header(),
             markers: Markers::new(tokenizer.as_ref())?,
             emitted_call_count: 0,
-            text_emitted: false,
             reasoning_emitted: false,
+            text_phase: None,
         })
     }
 
@@ -306,7 +311,14 @@ impl HarmonyUnifiedParser {
         }
         match (header.channel.as_deref(), header.recipient) {
             (Some("analysis"), _) => Segment::Reasoning { started: false },
-            (Some("final"), _) | (Some("commentary"), None) => Segment::Text { started: false },
+            (Some("final"), _) => Segment::Text {
+                phase: Phase::FinalAnswer,
+                started: false,
+            },
+            (Some("commentary"), None) => Segment::Text {
+                phase: Phase::Commentary,
+                started: false,
+            },
             _ => Segment::Ignored { reasoning_tokens },
         }
     }
@@ -317,12 +329,12 @@ impl HarmonyUnifiedParser {
             unreachable!("content is parsed in content mode");
         };
         match segment {
-            Segment::Text { started } => {
+            Segment::Text { phase, started } => {
                 let first = !piece.text.is_empty() && !std::mem::replace(started, true);
-                if first && std::mem::replace(&mut self.text_emitted, true) {
-                    output.push_text("\n");
+                if first && last_text_phase(output, self.text_phase) == Some(*phase) {
+                    output.push_phased_text(DecodedText::unattributed("\n"), *phase);
                 }
-                output.push_text(piece.text);
+                output.push_phased_text(piece, *phase);
             }
             Segment::Reasoning { started } => {
                 let first = !piece.text.is_empty() && !std::mem::replace(started, true);
@@ -369,12 +381,12 @@ impl HarmonyUnifiedParser {
         }
     }
 
-    fn reset_state(&mut self) -> String {
+    fn reset_state(&mut self) -> DecodedText {
         self.mode = HarmonyMode::prefilled_header();
         self.emitted_call_count = 0;
-        self.text_emitted = false;
         self.reasoning_emitted = false;
-        self.buffer.take().text
+        self.text_phase = None;
+        self.buffer.take()
     }
 
     pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
@@ -423,6 +435,7 @@ impl UnifiedParser for HarmonyUnifiedParser {
             let piece = self.buffer.drain_prefix(consumed_len);
             self.apply_event(event, piece, output);
         }
+        self.text_phase = last_text_phase(output, self.text_phase);
 
         Ok(())
     }
@@ -435,7 +448,7 @@ impl UnifiedParser for HarmonyUnifiedParser {
             HarmonyMode::Header {
                 role_prefilled: true,
                 ..
-            } => output.push_text(self.buffer.take().text),
+            } => output.push_text(self.buffer.take()),
             HarmonyMode::Header {
                 role_prefilled: false,
                 ..
@@ -452,8 +465,18 @@ impl UnifiedParser for HarmonyUnifiedParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.reset_state()
+    }
+}
+
+/// The phase of the visible text emitted last, unless another event followed
+/// it, given `earlier` for the events before `output`.
+fn last_text_phase(output: &UnifiedParserOutput, earlier: Option<Phase>) -> Option<Phase> {
+    match output.events.last() {
+        Some(UnifiedParserEvent::Text { phase, .. }) => *phase,
+        Some(_) => None,
+        None => earlier,
     }
 }
 

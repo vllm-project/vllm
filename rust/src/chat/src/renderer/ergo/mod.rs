@@ -11,6 +11,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -24,7 +25,9 @@ use super::{
 };
 use crate::error::{Error, Result, bail_chat_template_render, chat_template_render};
 use crate::reasoning::ReasoningControl;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantToolCall};
 
 const INTERACTION_START: &str = "<ctrl0>";
@@ -101,7 +104,14 @@ impl ErgoChatRenderer {
         };
 
         let default_system = ChatMessage::system(DEFAULT_SYSTEM_PROMPT);
-        let mut messages: Vec<&ChatMessage> = request.messages.iter().collect();
+        // Tools are in the tool block, so a tool declaration is the message
+        // its text is, and writes no turn without text.
+        let messages: Vec<_> = request
+            .messages
+            .iter()
+            .filter_map(ChatMessage::without_declared_tools)
+            .collect();
+        let mut messages: Vec<&ChatMessage> = messages.iter().map(Cow::as_ref).collect();
         if !messages.iter().any(|message| {
             matches!(
                 message,
@@ -115,7 +125,7 @@ impl ErgoChatRenderer {
         let continuing = request.chat_options.continue_final_message();
 
         let tool_definitions =
-            request.tools().iter().map(tool_definition).collect::<Result<Vec<_>>>()?;
+            request.listed_tools().iter().map(tool_definition).collect::<Result<Vec<_>>>()?;
         let mut tool_block = if tool_definitions.is_empty() {
             None
         } else {
@@ -140,7 +150,7 @@ impl ErgoChatRenderer {
                     for block in content {
                         match block {
                             AssistantContentBlock::Reasoning { text } => reasoning.push_str(text),
-                            AssistantContentBlock::Text { text: part } => text.push_str(part),
+                            AssistantContentBlock::Text { text: part, .. } => text.push_str(part),
                             AssistantContentBlock::ToolCall(call) => tool_calls.push(call),
                         }
                     }
@@ -154,8 +164,8 @@ impl ErgoChatRenderer {
                         out.control(control.function_end);
                     }
                 }
-                ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
-                    let mut text = content_text(content)?;
+                ChatMessage::System { content } | ChatMessage::Developer { content } => {
+                    let mut text = content_text(&request.tool_context, content)?;
                     if let Some(block) = tool_block.take() {
                         // One string, so a system prompt ending in "\n" merges with
                         // the block's leading "\n" as in training.
@@ -164,7 +174,10 @@ impl ErgoChatRenderer {
                     out.text(&text)?;
                 }
                 ChatMessage::User { content } | ChatMessage::ToolResponse { content, .. } => {
-                    out.text(&content_text(content)?)?;
+                    out.text(&content_text(&request.tool_context, content)?)?;
+                }
+                ChatMessage::ToolDeclaration { .. } => {
+                    unreachable!("replaced by its text above")
                 }
                 ChatMessage::Custom { .. } => unreachable!("`label` rejects custom roles"),
             }
@@ -239,6 +252,7 @@ fn label(message: &ChatMessage) -> Result<&'static str> {
         ChatMessage::User { .. } => "User",
         ChatMessage::Assistant { .. } => "Assistant",
         ChatMessage::ToolResponse { .. } => "CodeExecutor",
+        ChatMessage::ToolDeclaration { .. } => unreachable!("replaced by its text"),
         ChatMessage::Custom { role, .. } => {
             return Err(Error::UnsupportedChatRole { role: role.clone() });
         }
@@ -247,9 +261,10 @@ fn label(message: &ChatMessage) -> Result<&'static str> {
 
 /// The text of a message; Ergo messages accept only text content. The
 /// Responses `input_text`, `output_text`, and `refusal` parts arrive here as
-/// text parts, lowered by `vllm-server`.
-fn content_text(content: &ChatContent) -> Result<String> {
-    match content {
+/// text parts, lowered by `vllm-server`, and a tool reference as the tool's
+/// schema line.
+fn content_text(tool_context: &ResolvedToolContext, content: &ChatContent) -> Result<String> {
+    match content.tool_references_as_schema_lines(tool_context).as_ref() {
         ChatContent::Text(text) => Ok(text.clone()),
         ChatContent::Parts(parts) => parts.iter().map(ChatContentPart::as_text).collect(),
     }

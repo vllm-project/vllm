@@ -11,16 +11,13 @@ use std::result::Result;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
 use thiserror_ext::AsReport as _;
-use tracing::{error, info};
-use tracing_futures::Instrument as _;
-use vllm_chat::multimodal::MultimodalInput;
+use tracing::{Instrument as _, error, info};
+use vllm_chat::multimodal::{MultimodalInput, RawMedia};
 use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_llm::FinishReason;
 use vllm_text::{
@@ -53,16 +50,18 @@ use crate::routes::openai::utils::validate_n_limit;
 use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
 use crate::utils::npy_base64;
-use crate::utils::{openai_sse_stream, resolve_request_context, sse_response, unix_timestamp};
+use crate::utils::{
+    InstrumentStreamExt as _, Json, openai_sse_stream, resolve_request_context, sse_response,
+    unix_timestamp,
+};
 
 /// Validate one token-in/token-out request and proxy it into the shared
 /// `vllm-text` stack.
 pub async fn generate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<GenerateRequest>, JsonRejection>,
+    Json(mut body): Json<GenerateRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(mut body) = body?;
     let request_context =
         resolve_request_context(&headers, "generate-tokens-", body.request_id.as_deref())?;
     let lora_resolution = state.resolve_model_with_loras(body.model.as_deref()).await;
@@ -75,11 +74,12 @@ pub async fn generate(
         }
         media.preprocessed = features;
     }
-    media.raw = body.content_parts.take().unwrap_or_default();
+    media.raw = RawMedia::Unexpanded(body.content_parts.take().unwrap_or_default());
     let has_content_parts = !media.raw.is_empty();
+    let mm_cache = state.chat.mm_cache_pins();
     let mm_features = state
         .chat
-        .prepare_media(media, &mut body.token_ids)
+        .prepare_media(media, &mut body.token_ids, mm_cache.as_ref())
         .instrument(vllm_chat::mm_request_span(&request_context.request_id))
         .await
         .map_err(|e| {
@@ -133,6 +133,7 @@ pub async fn generate(
     .instrument(request_span.clone())
     .await
     .map_err(|error| text_request_error("failed to submit raw generate request", error))?;
+    drop(mm_cache);
 
     if stream {
         let chunk_streams = text_streams
@@ -158,7 +159,7 @@ pub async fn generate(
             prompt_sent |= chunk.prompt_token_ids.is_some();
             chunk
         });
-        let sse_stream = openai_sse_stream(chunk_stream).instrument(request_span);
+        let sse_stream = openai_sse_stream(chunk_stream).instrument_stream(request_span);
 
         return Ok(sse_response(
             sse_stream,
@@ -265,6 +266,7 @@ async fn generate_chunk_stream(
 
     while let Some(next) = stream.next().await {
         let (text, sampled, finished) = match next {
+            Ok(DecodedTextEvent::PrefillProgress(_)) => continue,
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: start_prompt_token_ids,
                 ..
@@ -714,11 +716,8 @@ mod tests {
         DecodedPositionLogprobs {
             entries: entries
                 .iter()
-                .map(|&(token_id, logprob, rank)| DecodedTokenLogprob {
-                    token_id,
-                    token: String::new(),
-                    logprob,
-                    rank,
+                .map(|&(token_id, logprob, rank)| {
+                    DecodedTokenLogprob::from_text(token_id, "", logprob, rank)
                 })
                 .collect(),
         }
@@ -795,11 +794,8 @@ mod tests {
     /// `bytes`.
     #[test]
     fn text_logprobs_keep_candidates_and_drop_bytes_for_placeholders() {
-        let entry = |token_id: u32, token: &str, logprob: f32| DecodedTokenLogprob {
-            token_id,
-            token: token.to_string(),
-            logprob,
-            rank: 1,
+        let entry = |token_id: u32, token: &str, logprob: f32| {
+            DecodedTokenLogprob::from_text(token_id, token, logprob, 1)
         };
         let logprobs = DecodedLogprobs {
             positions: vec![DecodedPositionLogprobs {
@@ -914,6 +910,7 @@ mod tests {
             weight_versions,
             routed_experts: Default::default(),
             aux_objects: None,
+            remaining_prefill_tokens: None,
             timestamps: Default::default(),
         }
     }
@@ -980,6 +977,18 @@ mod tests {
         .try_collect()
         .await
         .expect("collect chunks")
+    }
+
+    #[tokio::test]
+    async fn generate_chunk_stream_ignores_prefill_progress() {
+        let mut progress = stream_output(None, Vec::new(), None);
+        progress.remaining_prefill_tokens = Some(16);
+        let output = stream_output(Some(&[11]), vec![33], Some(FinishReason::Length));
+
+        let chunks = collect_chunks(vec![progress, output], true, None).await;
+
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].choices[0].token_ids, vec![33]);
     }
 
     #[tokio::test]

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import contextlib
 import enum
 import functools
 import itertools
@@ -37,19 +36,23 @@ else:
 logger = init_logger(__name__)
 
 _assigned_physical_gpu_ids: list[int] | None = None
+_assigned_visible_device_ids: list[int] | None = None
 
 
-def set_assigned_physical_gpu_ids(ids: list[int]) -> None:
+def set_assigned_physical_gpu_ids(
+    ids: list[int], visible_ids: list[int] | None = None
+) -> None:
     """Set the physical GPU IDs assigned to this worker process.
     Called during worker init so that device_id_to_physical_device_id()
     can map local_rank to the correct physical device without relying
-    on CUDA_VISIBLE_DEVICES.
+    on CUDA_VISIBLE_DEVICES. Physical IDs can be ambiguous for MIG devices,
+    so visible_ids gives the visible ordinal of each ID when it is known.
 
     Idempotent: a second call with the same value is a no-op.
     Raises RuntimeError if called again with a different value.
 
     This is expected to run during single-threaded worker initialization."""
-    global _assigned_physical_gpu_ids
+    global _assigned_physical_gpu_ids, _assigned_visible_device_ids
     if _assigned_physical_gpu_ids is not None:
         if _assigned_physical_gpu_ids != ids:
             raise RuntimeError(
@@ -58,6 +61,7 @@ def set_assigned_physical_gpu_ids(ids: list[int]) -> None:
             )
         return
     _assigned_physical_gpu_ids = ids
+    _assigned_visible_device_ids = visible_ids
 
 
 def get_assigned_physical_gpu_ids() -> list[int] | None:
@@ -343,6 +347,11 @@ class Platform:
         at platform/topology boundaries. This helper performs the final
         translation needed by APIs such as `torch.device("cuda:N")`.
         """
+        if _assigned_physical_gpu_ids is None:
+            # Do not go through physical IDs: MIG devices can share one.
+            return device_id
+        if _assigned_visible_device_ids is not None:
+            return _assigned_visible_device_ids[device_id]
         physical_device_id = cls.device_id_to_physical_device_id(device_id)
         device_control_env = os.environ.get(cls.device_control_env_var, "")
         if not device_control_env:
@@ -389,8 +398,6 @@ class Platform:
             import vllm._C  # noqa: F401
         except ImportError as e:
             logger.warning_once("Failed to import from vllm._C: %s", repr(e))
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C_stable_libtorch  # noqa: F401
 
     @classmethod
     def register_triton_kernel_overrides(cls) -> None:
@@ -836,7 +843,10 @@ class Platform:
         # Phase 3: Align block/page sizes when multiple KV dtypes share the
         # block pool (e.g. nvfp4 primary + unquantized skip layers).
         # May override the user's --block-size.
-        if cache_config.kv_cache_dtype_skip_layers:
+        if (
+            cache_config.kv_cache_dtype_skip_layers
+            or cache_config.sliding_window_cache_dtype is not None
+        ):
             cls._align_heterogeneous_kv_block_size(vllm_config, backend_classes[0])
         cls._check_aligned_block_size(vllm_config, backend_classes, pre_block_size)
 
@@ -930,6 +940,14 @@ class Platform:
         padded_pages: list[int] = []
         if cache_config.kv_cache_dtype_skip_layers:
             padded_pages.append(per_token_page_bytes(model_config.dtype, "auto"))
+        sliding_window_dtype = cache_config.sliding_window_cache_dtype
+        if sliding_window_dtype is not None:
+            padded_pages.append(
+                per_token_page_bytes(
+                    STR_DTYPE_TO_TORCH_DTYPE[sliding_window_dtype],
+                    sliding_window_dtype,
+                )
+            )
         # To add the first/last-N sibling:
         #   padded_pages.append(per_token_page_bytes(<sibling_dtype>, "auto"))
         if not padded_pages:
@@ -976,7 +994,12 @@ class Platform:
 
         # The shared page that every padded spec (and mamba) pads up to.
         shared_page = cache_config.block_size * primary_page
-        if cache_config.kv_cache_dtype_skip_layers:
+        # Sliding-window specs pad to `skip_page_size_padded` (see
+        # `Attention.get_kv_cache_config`), so it also covers their own dtype.
+        if (
+            cache_config.kv_cache_dtype_skip_layers
+            or cache_config.sliding_window_cache_dtype is not None
+        ):
             cache_config.skip_page_size_padded = shared_page
         # To add the first/last-N sibling:
         #   cache_config.sibling_page_size_padded = shared_page
@@ -1336,6 +1359,14 @@ class Platform:
     def get_device_communicator_cls(cls) -> str:
         """Get device specific communicator class for distributed communication."""
         return "vllm.distributed.device_communicators.base_device_communicator.DeviceCommunicatorBase"  # noqa
+
+    @classmethod
+    def kv_cache_transient_reserve_bytes(cls, vllm_config: "VllmConfig") -> int:
+        """Bytes of torch memory growth to keep free for serving transients
+        when sizing the KV cache from the profile run (without the extensible
+        KV cache), at least. The sizing keeps the larger of this and the
+        profiled peak. 0: the profiled peak alone."""
+        return 0
 
     @classmethod
     def supports_eplb(cls) -> bool:
@@ -1738,6 +1769,15 @@ class Platform:
 
         """
         return "vllm.v1.core.kv_cache_planning.DefaultKVCacheConfigBuilder"
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(
+        cls, cpu_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        """Create an accelerator view of a CPU tensor via UVA."""
+        raise NotImplementedError(
+            f"UVA tensor views are not supported on {cls.device_name}"
+        )
 
 
 class UnspecifiedPlatform(Platform):

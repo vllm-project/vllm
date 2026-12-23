@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 
+from vllm.v1.kv_offload.base import Locality
+
 
 class BackpressurePolicy(ABC):
     """Decides what action to take when a detector signals pressure."""
@@ -145,18 +147,17 @@ class BackpressureDetector(ABC):
     @abstractmethod
     def reset(self) -> None: ...
 
-    def update(self, submit_time: float, num_bytes: int) -> None:
+    def update(self, elapsed_s: float, num_bytes: int) -> None:
         """Update pressure state from a completed store job.
 
         Args:
-            submit_time: `time.monotonic()` when the job was submitted.
+            elapsed_s: Seconds from the job's submission until it finished.
             num_bytes: Total bytes written (num_blocks * block_size_bytes).
 
         """
         if num_bytes <= 0:
             return
-        elapsed = time.monotonic() - submit_time
-        self.on_store_completed(elapsed, num_bytes)
+        self.on_store_completed(elapsed_s, num_bytes)
 
     def should_store(self, num_blocks: int) -> bool:
         """Check policy and record skip if rejected."""
@@ -167,16 +168,16 @@ class BackpressureDetector(ABC):
 
     @classmethod
     def default_config(
-        cls, tier_type: str, *, locality: str | None = None
+        cls, tier_type: str, *, locality: Locality | None = None
     ) -> dict | None:
         """Return default constructor kwargs for `tier_type`, or None.
 
         Args:
             tier_type: The tier type string (e.g. `"fs"`, `"obj"`).
-            locality: Optional locality hint from the tier config
-                (`"LOCAL"` or `"REMOTE"`). When `"REMOTE"`, tiers
-                that would normally get local-storage watermarks (e.g.
-                `"fs"`) receive network watermarks instead.
+            locality: Optional locality hint from the tier config.
+                When `Locality.REMOTE`, tiers that would normally get
+                local-storage watermarks (e.g. `"fs"`) receive network
+                watermarks instead.
 
         """
         return None
@@ -256,9 +257,10 @@ class EMABackpressureDetector(BackpressureDetector):
     _STORAGE_TIER_TYPES = frozenset({"fs", "obj"})
 
     @classmethod
-    def default_config(cls, tier_type: str, *, locality: str | None = None) -> dict:
-        is_remote = locality is not None and locality.upper() == "REMOTE"
-        if is_remote or tier_type in cls._NETWORK_TIER_TYPES:
+    def default_config(
+        cls, tier_type: str, *, locality: Locality | None = None
+    ) -> dict:
+        if locality is Locality.REMOTE or tier_type in cls._NETWORK_TIER_TYPES:
             config: dict = {
                 "high_water_s": cls.NETWORK_HIGH_WATER_S,
                 "low_water_s": cls.NETWORK_LOW_WATER_S,

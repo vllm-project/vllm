@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
+    KVLoadRange,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -334,6 +335,30 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             request, blocks, num_external_tokens
         )
 
+    @property
+    def supports_load_range(self) -> bool:
+        sched = self.connector_scheduler
+        return sched is not None and sched.supports_load_range
+
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        sched = self.connector_scheduler
+        return sched is not None and sched.completes_divergent_hits
+
+    def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
+        sched = self.connector_scheduler
+        if sched is None:
+            return super().get_loaded_kv_cache_group_ids(request)
+        return sched.loaded_group_ids(request)
+
+    def update_state_after_alloc_for_range(
+        self, request: Request, blocks: KVCacheBlocks, load_range: KVLoadRange
+    ) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.update_state_after_alloc_for_range(
+            request, blocks, load_range
+        )
+
     def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
@@ -343,8 +368,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
 
         def local_cache_hit(group_id: int, block_hash: bytes) -> bool:
-            manager = kv_cache_manager.coordinator.single_type_managers[group_id]
-            return bool(manager.block_pool.get_cached_block(block_hash, [group_id]))
+            return kv_cache_manager.has_cached_block(block_hash, group_id)
 
         self.connector_scheduler.bind_local_cache_lookup(local_cache_hit)
 
