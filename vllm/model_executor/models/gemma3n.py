@@ -733,6 +733,15 @@ class Gemma3nSelfDecoder(nn.Module):
         else:
             hidden_states_0 = self.embed_input_ids(input_ids)
 
+        # Text-only runners pass input_ids and omit per-layer embeddings.
+        # Multimodal wrappers precompute them; profiling may omit both.
+        if per_layer_inputs is None and input_ids is not None:
+            per_layer_inputs = self.get_per_layer_input_embeddings(input_ids).reshape(
+                *hidden_states_0.shape[:-1],
+                self.config.num_hidden_layers,
+                self.config.hidden_size_per_layer_input,
+            )
+
         adjusted_per_layer_inputs = self.get_per_layer_inputs(
             hidden_states_0, per_layer_inputs
         )
