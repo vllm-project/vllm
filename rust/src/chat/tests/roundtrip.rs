@@ -166,6 +166,14 @@ enum ToolCallMixVariant {
     /// `auto` with a JSON schema, answered with tool calls only: builder
     /// grammars hold either schema-valid content or the calls.
     AutoSchemaCalls,
+    /// `auto` with a JSON schema and `parallel_tool_calls: false`, answered
+    /// with a single tool call.
+    AutoSchemaSingleCall,
+    /// `required` with a JSON schema, answered with tool calls only.
+    RequiredSchema,
+    /// `auto` with a JSON schema, answered with schema-valid content and then
+    /// tool calls: the content is a preamble, which the schema governs.
+    AutoSchemaContentThenCalls,
 }
 
 /// The schema-valid content of the schema variants answered with content.
@@ -181,8 +189,12 @@ impl ToolCallMixVariant {
 
     fn tool_choice(self) -> ChatToolChoice {
         match self {
-            Self::Auto | Self::AutoSchemaContent | Self::AutoSchemaCalls => ChatToolChoice::Auto,
-            Self::Required => ChatToolChoice::Required,
+            Self::Auto
+            | Self::AutoSchemaContent
+            | Self::AutoSchemaCalls
+            | Self::AutoSchemaSingleCall
+            | Self::AutoSchemaContentThenCalls => ChatToolChoice::Auto,
+            Self::Required | Self::RequiredSchema => ChatToolChoice::Required,
             Self::Named => ChatToolChoice::Function {
                 name: "get_weather".to_string(),
             },
@@ -190,12 +202,12 @@ impl ToolCallMixVariant {
         }
     }
 
+    fn parallel_tool_calls(self) -> bool {
+        self != Self::AutoSchemaSingleCall
+    }
+
     fn structured_outputs(self) -> Option<StructuredOutputsParams> {
-        matches!(
-            self,
-            Self::NoneSchema | Self::AutoSchemaContent | Self::AutoSchemaCalls
-        )
-        .then(|| {
+        (!matches!(self, Self::Auto | Self::Required | Self::Named)).then(|| {
             StructuredOutputsParams::json(serde_json::json!({
                 "type": "object",
                 "properties": { "answer": { "type": "string" } },
@@ -208,9 +220,10 @@ impl ToolCallMixVariant {
     fn expected(self) -> (Option<&'static str>, usize) {
         match self {
             Self::Auto => (Some("I will call the tools."), 2),
-            Self::Required | Self::AutoSchemaCalls => (None, 2),
-            Self::Named => (None, 1),
+            Self::Required | Self::AutoSchemaCalls | Self::RequiredSchema => (None, 2),
+            Self::Named | Self::AutoSchemaSingleCall => (None, 1),
             Self::NoneSchema | Self::AutoSchemaContent => (Some(SCHEMA_CONTENT), 0),
+            Self::AutoSchemaContentThenCalls => (Some(SCHEMA_CONTENT), 2),
         }
     }
 }
@@ -580,7 +593,14 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Compact,
             sort_json_keys: false,
-            with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
+            // Harmony builds its own grammar, so the case also runs a single
+            // call, a forced call, and a schema-valid preamble before calls.
+            with_schema: &[
+                ToolCallMixVariant::AutoSchemaCalls,
+                ToolCallMixVariant::AutoSchemaSingleCall,
+                ToolCallMixVariant::RequiredSchema,
+                ToolCallMixVariant::AutoSchemaContentThenCalls,
+            ],
         }
     }
 
@@ -866,6 +886,7 @@ async fn run_roundtrip_tool_call_mix_inner(
         case.thinking_behavior,
     );
     request.sampling_params.structured_outputs = variant.structured_outputs();
+    request.tool_context.parallel_tool_calls = variant.parallel_tool_calls();
     let expected_reasoning = "Need call the weather and add tools.";
     let (expected_text, tool_call_count) = variant.expected();
 
