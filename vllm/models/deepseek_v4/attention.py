@@ -455,7 +455,6 @@ class CompressedAttention(nn.Module, AttentionLayerBase, ABC):
             positions: Token positions, [num_tokens].
 
         """
-        assert self.compressor is not None
         kv_score = self.compressor.fused_wkv_wgate(hidden_states)
         self.compressor(kv_score, positions, self.rotary_emb)
         if (indexer := self.indexer) is not None:

@@ -314,10 +314,12 @@ def test_supported_backend_preserves_dcp_eligibility(backend_name, default_vllm_
     assert backend_cls.validate_configuration(**kwargs) == invalid_without_dcp
 
 
-def _mla_dims(qk_nope_head_dim: int, qk_rope_head_dim: int = 64) -> MLADims:
+def _mla_dims(
+    qk_nope_head_dim: int, qk_rope_head_dim: int = 64, kv_lora_rank: int = 512
+) -> MLADims:
     return MLADims(
         q_lora_rank=None,
-        kv_lora_rank=512,
+        kv_lora_rank=kv_lora_rank,
         qk_nope_head_dim=qk_nope_head_dim,
         qk_rope_head_dim=qk_rope_head_dim,
         v_head_dim=128,
@@ -364,7 +366,7 @@ def test_mla_layers_select_backends_by_their_own_dims(dist_init, default_vllm_co
         ("TOKENSPEED_MLA", _mla_dims(128), _mla_dims(192)),
         ("FLASHINFER_MLA_SPARSE", _mla_dims(192), _mla_dims(64)),
         ("FLASHINFER_MLA_SPARSE", _mla_dims(256, 0), _mla_dims(192, 0)),
-        ("FLASHINFER_MLA_SPARSE_SM90", _mla_dims(128), _mla_dims(128, 32)),
+        ("FLASHINFER_MLA_SPARSE_SM90", _mla_dims(128), _mla_dims(128, 64, 448)),
     ],
 )
 def test_backend_rejects_unsupported_mla_dims(backend_name, supported, unsupported):

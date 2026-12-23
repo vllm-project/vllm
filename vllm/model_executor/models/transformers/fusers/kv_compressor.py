@@ -29,7 +29,6 @@ class KVCompressor(nn.Module):
 
     def bind(self, attn: "CompressedAttention") -> None:
         """Compress for `attn` and load its weights by their Transformers names."""
-        assert attn.compressor is not None
         # Not a submodule here, the Transformers attention module holds it
         object.__setattr__(self, "attn", attn)
         compressors = [(self, attn.compressor)]
