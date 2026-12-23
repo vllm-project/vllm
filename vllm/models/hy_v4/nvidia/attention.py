@@ -327,26 +327,6 @@ class HYV4MLAAttention(nn.Module):
             # FLASHMLA_SPARSE stores both as fp8_ds_mla but only lists `fp8`.
             kv_cache_dtype = "fp8"
 
-        # Do not silently degrade sparse layers into dense attention. Probe the
-        # sparse MLA backend directly and fail fast with the real error.
-        if self.is_sparse:
-            try:
-                get_attn_backend(
-                    head_size=self.kv_lora_rank + self.qk_rope_head_dim,
-                    dtype=torch.get_default_dtype(),
-                    kv_cache_dtype=kv_cache_dtype,
-                    use_mla=True,
-                    has_sink=False,
-                    use_sparse=True,
-                    num_heads=self.num_local_heads,
-                )
-            except Exception as exc:
-                raise RuntimeError(
-                    "HYV4 sparse attention was requested, but no valid sparse MLA "
-                    "backend is available for current runtime/config. "
-                    "Refusing to fall back to dense attention."
-                ) from exc
-
         self.scaling = self.qk_head_dim**-0.5
         self.max_position_embeddings = max_position_embeddings
         self.fused_qkv_a_proj = None
