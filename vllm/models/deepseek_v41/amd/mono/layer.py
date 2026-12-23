@@ -81,12 +81,11 @@ from .stages.moe_shape import (
 
 _STREAM = fx.Stream(None)
 MAX_TOKENS = 48
-# routed experts and top-k of the DSpark draft's layers, on the tuned paths at
-# TP4 / TP8
+# routed experts and top-k of the DSpark draft's layers, on the tuned paths
 DRAFT_ROUTING = (128, 3)
-# At TP4 / TP8 the tp4_tuned extras (tag-free peer words, a shorter pre-MoE chain,
-# `MonoBuild.tp4_tuned`) serve steps of up to this many rows (1 - 4 requests
-# with 5 DSpark drafts); wider steps keep the plain tuned build.
+# At TP2 / TP4 / TP8 the tp4_tuned extras (tag-free peer words, a shorter
+# pre-MoE chain, `MonoBuild.tp4_tuned`) serve steps of up to this many rows
+# (1 - 4 requests with 5 DSpark drafts); wider steps keep the plain tuned build.
 TP4_TUNED_MAX_ROWS = 24
 X_WORDS = HIDDEN // 4
 X_GROUPS = HIDDEN // 32
@@ -192,9 +191,10 @@ class MonoBuild:
     @property
     def tuned(self) -> bool:
         """A layer on gfx950 whose tuned paths are on (bit-exact against the
-        generic ones): a target layer at TP2, or a target or DSpark draft layer
-        at TP4 / TP8. No tuned path reads the compress ratio, so every ratio
-        takes them. Its scratch layout is its own (`scratch_layout`)."""
+        generic ones): a target or DSpark draft layer at TP2 / TP4 / TP8 (a
+        target layer at TP2 on the two-group ug split). No tuned path reads
+        the compress ratio, so every ratio takes them. Its scratch layout is
+        its own (`scratch_layout`)."""
         target = (self.experts, self.topk, self.swa_width) == (EXPERTS, TOPK, WINDOW)
         return (
             not GFX942
@@ -203,7 +203,7 @@ class MonoBuild:
             and (
                 (self.tp == 2 and target and self.ug_groups == 2)
                 or (
-                    self.tp in (4, 8)
+                    self.tp in (2, 4, 8)
                     and self.ug_groups in (1, 2)
                     and (target or (self.experts, self.topk) == DRAFT_ROUTING)
                 )
@@ -214,11 +214,12 @@ class MonoBuild:
 
     @property
     def tp4_tuned(self) -> bool:
-        """The tuned build of a target compress-ratio-2 layer at TP4 / TP8, for steps of
-        up to `TP4_TUNED_MAX_ROWS` rows: its FFN seam and MoE all-gathers move
-        tag-free words, and the serial chain in front of the MoE is shortened
-        (all bit-exact against the generic code). Other tuned builds at TP4 / TP8
-        (ratios 0 and 1, the DSpark draft, wider steps) keep the plain tuned build."""
+        """The tuned build of a target compress-ratio-2 layer at TP2 / TP4 /
+        TP8, for steps of up to `TP4_TUNED_MAX_ROWS` rows: its FFN seam and
+        MoE all-gathers move tag-free words, and the serial chain in front of
+        the MoE is shortened (all bit-exact against the generic code). Other
+        tuned builds (ratios 0 and 1, the DSpark draft, wider steps) keep the
+        plain tuned build."""
         return (
             self.tuned
             and self.tp in TAG_FREE_TPS
@@ -231,9 +232,10 @@ class MonoBuild:
     @property
     def dense_seam(self) -> bool:
         """The FFN seam's peer all-gather moves tag-free words: every layer's K2
-        and the FFN launch at TP4 / TP8, for steps of up to `TP4_TUNED_MAX_ROWS`
-        rows. Not gfx942's `fast` build: its attention all-reduce's RS and AG
-        regions sit where the tag-free ones would (`rsag_shift`)."""
+        and the FFN launch at TP2 / TP4 / TP8, for steps of up to
+        `TP4_TUNED_MAX_ROWS` rows. Not gfx942's `fast` build: its attention
+        all-reduce's RS and AG regions sit where the tag-free ones would
+        (`rsag_shift`)."""
         return (
             self.tuned_seam
             and not self.fast
@@ -245,7 +247,7 @@ class MonoBuild:
     def tuned_front(self) -> bool:
         """K1's tuned seam and attention front (bit-exact against the generic
         ones, on the generic scratch layout plus the front's flag copies):
-        gfx950 at TP4 / TP8, gfx942's `fast` build."""
+        gfx950, gfx942's `fast` build."""
         from vllm.platforms.rocm import get_cdna_version
 
         if self.tuned:
@@ -254,12 +256,12 @@ class MonoBuild:
             return False
         if GFX942:
             return self.fast and not self.plain_fp8_kv
-        return get_cdna_version() == 4 and self.tp in (4, 8)
+        return get_cdna_version() == 4 and self.tp in (2, 4, 8)
 
     @property
     def tuned_seam(self) -> bool:
         """K2's and the FFN launch's FFN seam: tuned wherever K1 is (on the
-        generic scratch layout at TP4 / TP8)."""
+        generic scratch layout)."""
         return self.tuned_front
 
     @property
@@ -336,7 +338,6 @@ def _back_key(key: MonoBuild):
         and key.ratio == 0
         and not key.index
         and key.swa_width == WINDOW
-        and key.tp in (4, 8)
         and mb_back.chunk_keys(Dims(key.tp), key.tokens) >= WINDOW,
         fast=key.back_fast,
     )
@@ -462,8 +463,8 @@ def rsag_bytes() -> int:
 
 def has_err_word(tp: int) -> bool:
     """A rank's peer buffer has the tag-free waits' sticky error word
-    (`dense_err_offset`): TP4 / TP8 on gfx950. gfx942 runs no tag-free wait
-    (`MonoBuild.tuned` and `dense_seam` are off there) and keeps main's buffer."""
+    (`dense_err_offset`): TP2 / TP4 / TP8 on gfx950. gfx942 runs no tag-free
+    wait (`MonoBuild.tuned` and `dense_seam` are off there) and keeps main's buffer."""
     return tp in TAG_FREE_TPS and not GFX942
 
 
@@ -681,7 +682,7 @@ def _k1_tasks(key: MonoBuild):
 
 def _rls(tp: int) -> int:
     """The LDS row stride of the seam's `rl` / `fl`."""
-    return seam.RL_STRIDE if tp in (4, 8) and not GFX942 else seam.KT
+    return seam.KT if GFX942 else seam.RL_STRIDE
 
 
 def _k1_lds(key: MonoBuild):
@@ -1280,7 +1281,7 @@ def _seam_task(key: MonoBuild, b, base):
 # MI355X only: gfx942's fast build keeps single copies.
 DUAL = not GFX942
 # The TPs the dual-copy mailbox serves.
-DUAL_TPS = (4, 8)
+DUAL_TPS = (2, 4, 8)
 DUAL_REGIONS = (
     "lin",
     "pmix",
@@ -1431,7 +1432,7 @@ def run_ffn(
         "rl": sl.rl.ptr,
         "fl": sl.fl.ptr,
         "rls": _rls(tp),
-        "early_fl": tp in (4, 8) and not GFX942,
+        "early_fl": not GFX942,
         "red": sl.red.ptr,
         "pend_lds": sl.pl.ptr,
         "tuned": key.tuned_seam,
@@ -1492,7 +1493,7 @@ def run_ffn(
         cb["route_fast"] = True
     cb["early_bias"] = key.tuned_seam
     cb["router_early"] = key.fast and key.tuned_seam
-    cb["push_bases"] = a.get("push_bases") if tp in (4, 8) else None
+    cb["push_bases"] = a.get("push_bases")
     cb["tag"] = ep & 255
     for i, region in enumerate(COUNTERS):
         cb[region] = sreg(a["epoch"], 4 * (EPOCH_COUNTERS + i * moe.TAGS), region)
@@ -1658,8 +1659,8 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
         for n in back_scratch(s, Dims(tp), start=0, tuned=key.tuned, fast=key.back_fast)
     }
     # the split unit's first loads go out ahead of the epoch and peer table
-    # loads (gfx950 TP4 / TP8)
-    ahead = not GFX942 and tp in (4, 8)
+    # loads (gfx950)
+    ahead = not GFX942
     pre = rows = None
     if const_expr(not ahead):
         ep = ep_of()

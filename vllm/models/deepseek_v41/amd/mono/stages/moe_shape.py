@@ -45,7 +45,7 @@ SORT_NETS = {
 
 # The TP sizes whose tuned builds move tag-free peer words (`layer.MonoBuild
 # .tp4_tuned` / `dense_seam`).
-TAG_FREE_TPS = (4, 8)
+TAG_FREE_TPS = (2, 4, 8)
 
 
 @dataclass(frozen=True, slots=True)
