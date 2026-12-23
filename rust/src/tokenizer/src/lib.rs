@@ -128,7 +128,8 @@ pub trait Tokenizer: Send + Sync {
     /// tokens.
     ///
     /// The prompt tokens provide left context for the first generated token;
-    /// the decoder does not re-emit prompt text.
+    /// the decoder does not re-emit prompt text. `min_chars_to_buffer` holds
+    /// back Unicode scalar values between chunks. Attribution offsets stay in bytes.
     fn create_decode_stream(
         &self,
         prompt_token_ids: &[u32],

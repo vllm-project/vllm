@@ -1412,48 +1412,47 @@ mod tests {
 
     #[tokio::test]
     async fn stream_stop_string_holds_back_characters_across_updates() {
-        for (stops, input, expected, matched) in [
-            (vec!["끝"], "AB끝", &["A", "B", "", "", ""][..], "끝"),
-            (
-                vec!["!", "세계"],
-                "AB세계",
-                &["", "A", "", "", "B", "", "", ""],
-                "세계",
-            ),
-            (
-                vec!["세계!"],
-                "A세계!",
-                &["", "", "", "", "", "", "A", ""],
-                "세계!",
-            ),
+        // One byte per update. Record only when text becomes visible, including
+        // the update that completes a multibyte character.
+        for (stop, expected) in [
+            ("끝", &[(1, "A"), (2, "B")][..]),
+            ("세계", &[(2, "A"), (5, "B")]),
+            ("세계!", &[(5, "A"), (8, "B")]),
         ] {
+            let input = format!("AB{stop}");
             let outputs = input
                 .bytes()
                 .enumerate()
                 .map(|(i, byte)| {
                     GenerateOutput::for_test(
                         (i == 0).then(|| Arc::from([])),
-                        vec![u32::from(byte)],
-                        (i + 1 == input.len()).then_some(FinishReason::Length),
+                        vec![byte.into()],
+                        None,
                     )
                 })
                 .collect();
-            let events = run_intermediate(outputs, opts(&stops, 0)).await;
-            let mut deltas = Vec::new();
+            let events = run_intermediate(outputs, opts(&["?", stop], 0)).await;
+            let mut visible = Vec::new();
             let mut reason = None;
-            for event in events {
+            let mut bytes = 0;
+            for event in &events {
                 if let DecodedTextEvent::TextDelta {
-                    decoded, finished, ..
+                    decoded,
+                    sampled,
+                    finished,
                 } = event
                 {
-                    deltas.push(decoded.text);
-                    reason = finished.map(|f| f.finish_reason);
+                    bytes += sampled.token_ids.len();
+                    if !decoded.text.is_empty() {
+                        visible.push((bytes, decoded.text.as_str()));
+                    }
+                    reason = finished.as_ref().map(|f| &f.finish_reason);
                 }
             }
-            assert_eq!(deltas, expected, "{stops:?}");
+            assert_eq!(visible, expected, "{stop}");
             assert_eq!(
                 reason,
-                Some(FinishReason::Stop(Some(StopReason::Text(matched.into()))))
+                Some(&FinishReason::Stop(Some(StopReason::Text(stop.into()))))
             );
         }
     }
