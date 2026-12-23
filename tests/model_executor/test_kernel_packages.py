@@ -94,12 +94,13 @@ def test_site_fit_rules(monkeypatch):
     stats = pytest.importorskip("flashinfer.trace_apply").stats
     site = f"{__name__}.Doubler.forward"
     inputs = {"x": {"shape": ["T", "H"]}, "k": {"optional": True}, "scale": {}}
-    pinned = {"inputs": inputs, "axes": {"T": {"type": "const", "value": 2}}}
+    fixed = {"type": "const", "value": 2}
+    pinned = {"inputs": inputs, "axes": {"T": fixed, "pitch": fixed}}  # pitch: unused
     absent = {"inputs": {**inputs, "ghost": {"optional": True}}}  # not a parameter
     routes = [
         (absent, lambda **kwargs: None, "a"),  # never fits: the next package is tried
         (pinned, lambda x, k, scale: x + 1, "b"),
-        ({"inputs": inputs}, lambda x, k, scale: x - 1, "c"),
+        ({"inputs": inputs, "constraints": []}, lambda x, k, scale: x - 1, "c"),
     ]
     monkeypatch.setitem(kernel_packages._routes, site, routes)
     forward = Doubler().forward
@@ -114,15 +115,17 @@ def test_site_fit_rules(monkeypatch):
     # A compiler tracing the call: a pinned size is not matched against a symbolic
     # one, the package that fits is compiled in, and no request is counted.
     trace = make_fx(lambda x: forward(x), tracing_mode="symbolic")
-    traced = trace(torch.zeros(2, 4))
+    with ir.enable_torch_wrap(True):
+        traced = trace(torch.zeros(2, 4))
     assert "sub" in traced.code and "add" not in traced.code
     assert stats()[site] == counts
 
     # The other rules that send a call back to the stock function.
-    x, t = torch.zeros(2), {"shape": ["T"]}
+    x, t = torch.zeros(2), {"shape": ["T"], "dtype": "float32"}
     misfits = {
-        "": ({"x": {**t, "dtype": "float32"}}, {"x": x}),
-        "dtype_x": ({"x": {**t, "dtype": "float16"}}, {"x": x}),
+        "": ({"x": t, "k": {"dtype": "float32"}}, {"x": x, "k": 1.0}),
+        "dtype_x": ({"x": t}, {"x": x.half()}),
+        "dtype_k": ({"x": t, "k": {"dtype": "float16"}}, {"x": x, "k": x}),  # no shape
         "axis_T": ({"x": t, "y": t}, {"x": x, "y": x[:1]}),
         "axis_4": ({"x": {"shape": [4]}}, {"x": x}),
         "missing_x": ({"x": {}}, {"x": None}),
@@ -130,13 +133,16 @@ def test_site_fit_rules(monkeypatch):
     }
     for reason, (inputs, arguments) in misfits.items():
         assert kernel_packages._misfit({"inputs": inputs}, arguments) == reason
+    scalar = {"inputs": {"k": {}}, "axes": {"k": fixed}}  # k: listed, then not
+    for d in (scalar, {**scalar, "inputs": {}}, {"inputs": {}, "constraints": ["k>1"]}):
+        assert kernel_packages._misfit(d, {"k": 2}) == "constraints"  # not checked
 
 
 def test_package_is_compiled_into_a_lowered_norm(monkeypatch, default_vllm_config):
-    stats = pytest.importorskip("flashinfer.trace_apply").stats
+    trace_apply = pytest.importorskip("flashinfer.trace_apply")
     site = "vllm.ir.ops.layernorm.rms_norm"
     inputs = {"x": {"shape": ["T", "H"]}, "weight": {"shape": ["H"]}, "epsilon": {}}
-    route = ({"inputs": inputs}, Mock(side_effect=lambda x, weight, epsilon: x + 1))
+    route = ({"inputs": inputs}, Mock(spec=[], side_effect=lambda x, **_: x + 1))
     config = get_current_vllm_config()
     lowering = VllmIRLoweringPass(config)
     keys = lambda: (lowering.uuid(), compute_env_and_config_hashes(config)[0])
@@ -153,7 +159,20 @@ def test_package_is_compiled_into_a_lowered_norm(monkeypatch, default_vllm_confi
             norm = torch.compile(fn, backend=TestBackend(lowering), fullgraph=True)
             assert torch.equal(norm(x), x + 1) == wrap
     assert route[1].call_count == 1  # traced once, when the node is lowered
-    assert site not in stats()  # chosen at compile time: no request is counted
+    assert site not in trace_apply.stats()  # compiled in: no request is counted
+
+    # A setup step is refused before it can keep state made from fake tensors.
+    setup = Mock()
+    run = trace_apply.SetupBoundCallable(
+        lambda s, x, **_: x, setup, None, name="n", setup_inputs=(), state_param="s"
+    )
+    monkeypatch.setitem(kernel_packages._routes, site, [(route[0], run, "f")])
+    with ir.ops.rms_norm.set_priority(["native"]), ir.enable_torch_wrap(True):
+        with pytest.raises(Exception, match="has a setup step"):
+            torch.compile(fn, backend=TestBackend(lowering), fullgraph=True)(x)
+        with ir.enable_torch_wrap(False):  # a fusion pass traces its pattern: no error
+            make_fx(ir.ops.rms_norm, tracing_mode="fake")(x, weight, 1e-5)
+    setup.assert_not_called()
 
 
 def test_package_serves_mamba2_chunk_scan(tmp_path, monkeypatch):

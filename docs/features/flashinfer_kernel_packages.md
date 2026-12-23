@@ -20,6 +20,8 @@ shapes and dtypes fit, and every other argument is `None`. A buffer the function
 fills, such as `out`, is listed under `inputs`. The call then runs the package's
 Solution with the Definition inputs as keyword arguments; other calls run the
 function itself. A Solution must not write to any other input.
+A Definition with `constraints`, or a `const` axis named after an argument, never
+matches: vLLM checks neither. Strides are not checked: a Solution must read them itself.
 `FLASHINFER_KERNEL_PLUGINS_DISABLE=1` turns packages off.
 
 The worker log names each package and its site at start, warns about a package it
@@ -41,4 +43,4 @@ is served only if that op is a site. Without compilation, vLLM on CUDA prefers i
 A package with a setup step keeps state derived from the weights. With FlashInfer
 0.7.7+ vLLM refuses it alongside sleep mode, EPLB, weight transfer, CPU offload,
 loading weights from a peer engine (model share), `reload_weights` or
-`reset_weights`, and engine start fails if it is routed to a compiled norm.
+`reset_weights`, and engine start fails if a lowered norm matches it.

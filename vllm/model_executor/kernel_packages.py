@@ -37,11 +37,17 @@ def kernel_site(fn: FunctionType) -> Callable[..., Any]:
             bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()
             arguments = bound.arguments
-            # On fake tensors the lowering pass is tracing this call: the choice
-            # made here is compiled into its graph, and no request is being served.
             traced = any(map(is_fake, arguments.values()))
-            for definition, run, _ in routes:
+            if traced and not sys.modules["vllm.ir.op"]._ENABLE_TORCH_WRAP:
+                return fn(*args, **kwargs)  # a fusion pass is tracing its pattern
+            # If traced, the lowering pass compiles the choice made here into its graph.
+            for definition, run, digest in routes:
                 if not (reason := _misfit(definition, arguments)):
+                    if traced and hasattr(run, "setup_inputs"):  # it keeps state
+                        raise ValueError(
+                            f"FlashInfer kernel package {digest[:12]} has a setup step "
+                            f"and cannot be compiled into {site}."
+                        )
                     result = run(**{n: arguments[n] for n in definition["inputs"]})
                     _count(site, "hit", traced)
                     return result
@@ -118,17 +124,20 @@ def _misfit(definition: dict[str, Any], arguments: dict[str, Any]) -> str:
         for name, axis in (definition.get("axes") or {}).items()
         if axis.get("type") == "const"
     }
+    if definition.get("constraints") or axes.keys() & arguments.keys():
+        return "constraints"  # not checked here, so never assumed to hold
     for name, spec in inputs.items():
         if (value := arguments.get(name)) is None:
             if spec.get("optional") and name in arguments:
                 continue
             return f"missing_{name}"
+        dtype = getattr(value, "dtype", None)  # a Python scalar has none
+        if dtype and spec.get("dtype") not in (None, str(dtype).removeprefix("torch.")):
+            return f"dtype_{name}"
         if not (shape := spec.get("shape")):
             continue
         if getattr(value, "ndim", None) != len(shape):
             return f"rank_{name}"
-        if spec.get("dtype") not in (None, str(value.dtype).removeprefix("torch.")):
-            return f"dtype_{name}"
         for axis, size in zip(shape, value.shape):
             bound = axes.setdefault(axis, int(axis) if str(axis).isdigit() else size)
             # A pinned size is never compared with a symbolic one: a compiled
