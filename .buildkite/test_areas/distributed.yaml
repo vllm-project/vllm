@@ -132,6 +132,9 @@ steps:
   - tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py
   - tests/v1/e2e/spec_decode/test_sharded_sampling.py
   - tests/v1/e2e/spec_decode/utils.py
+  - vllm/entrypoints/rl/online/api_router.py
+  - vllm/model_executor/model_loader/weight_checksum.py
+  - tests/entrypoints/e2e/rl/state_transitions/test_weight_checker.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
@@ -146,6 +149,7 @@ steps:
   # Batch-sharded sampling requires TP=2
   - pytest -v -s tests/v1/e2e/general/test_sharded_sampling.py
   - pytest -v -s tests/v1/e2e/spec_decode/test_sharded_sampling.py
+  - pytest -v -s tests/entrypoints/e2e/rl/state_transitions/test_weight_checker.py -m distributed
   mirror:
     amd:
       label: ":amd: (MI355) Distributed DP Basic"
@@ -171,6 +175,9 @@ steps:
       - tests/models/inkling2/test_model.py
       - vllm/models/inkling2/
       - vllm/models/inkling/
+      - vllm/entrypoints/rl/online/api_router.py
+      - vllm/model_executor/model_loader/weight_checksum.py
+      - tests/entrypoints/e2e/rl/state_transitions/test_weight_checker.py
       - vllm/platforms/rocm.py
       - csrc/core/
       - csrc/activation_kernels.cu
@@ -754,6 +761,58 @@ steps:
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'distributed(num_gpus=2)'
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v32/test_shardq_sequence_parallel.py -k rocm
 
+- label: ":nvidia: (H100) Context Parallel Core (2 GPUs)"
+  key: cp-correctness-2xh100
+  device: h100
+  num_devices: 2
+  optional: false
+  soft_fail: false
+  automatic_shard: false
+  source_file_dependencies:
+    - vllm/v1/worker/gpu/pcp_manager.py
+    - vllm/v1/worker/gpu/cp_utils.py
+    - vllm/v1/worker/cp_utils.py
+    - vllm/v1/attention/ops/pcp.py
+    - vllm/v1/attention/ops/dcp.py
+    - vllm/v1/attention/ops/cp_common.py
+    - vllm/config/parallel.py
+    - vllm/distributed/parallel_state.py
+    - vllm/model_executor/layers/attention/mla_attention.py
+    - vllm/v1/worker/gpu/block_table.py
+    - vllm/v1/worker/gpu/model_runner.py
+    - vllm/v1/attention/backends/mla/flashmla.py
+    - vllm/v1/attention/backends/flashinfer.py
+    - tests/distributed/test_cp_correctness.py
+    - tests/distributed/test_context_parallel.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/distributed/test_cp_correctness.py
+
+- label: ":nvidia: (B200) Sparse MLA Context Parallel Core (2 GPUs)"
+  key: cp-sparse-correctness-2xb200
+  device: b200-k8s
+  num_devices: 2
+  automatic_shard: false
+  optional: false
+  soft_fail: false
+  timeout_in_minutes: 25
+  source_file_dependencies:
+    - vllm/config/parallel.py
+    - vllm/distributed/parallel_state.py
+    - vllm/model_executor/layers/attention/
+    - vllm/model_executor/layers/fused_moe/
+    - vllm/models/deepseek_v32/
+    - vllm/models/glm5next/
+    - vllm/v1/attention/
+    - vllm/v1/worker/gpu/
+    - tests/distributed/test_cp_correctness.py
+    - tests/distributed/test_context_parallel.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - >-
+      pytest -v -s tests/distributed/test_cp_correctness.py
+      -k test_glm53_sparse_pcp_dcp
+
 - label: ":nvidia: (H100) [Nightly] Distributed Features"
   key: distributed-tests-2xh100-2xmi300
   automatic_shard: true
@@ -767,7 +826,6 @@ steps:
     - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference
     - pytest -v -s tests/v1/attention/test_shardq.py
     - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
-    - pytest -v -s tests/distributed/test_flashinfer_dcp.py
     - pytest -v -s tests/v1/distributed/test_dbo.py
     # nccl.m2n uses ncclDevCommCreate, which requires NVLink/SM90+.
     - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
