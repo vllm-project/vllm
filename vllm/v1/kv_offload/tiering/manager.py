@@ -767,19 +767,21 @@ class TieringOffloadingManager(OffloadingManager):
         self._process_finished_jobs()
 
     def _maybe_update_plan_sources(
-        self, job_metadata: JobMetadata, failed_keys: Collection[OffloadKey]
+        self,
+        job_metadata: JobMetadata,
+        failed_keys: Collection[OffloadKey],
+        skipped_keys: Collection[OffloadKey] = (),
     ):
-        """Update request load sources for failed keys of a transfer job"""
+        """Update request load sources for the keys a transfer job failed to
+        deliver, or skipped because another store had taken their slots."""
         transfer_job = job_metadata.transfer_job
         state = self._req_state.get(transfer_job.req_context.req_id)
         if state is not None:
             source = self.secondary_tiers[job_metadata.tier_idx].cache_hit_source
-            for key in failed_keys:
+            for key in (*failed_keys, *skipped_keys):
                 if state.plan_sources.get(key) == source:
-                    if key in state.commit_pins:
-                        # Pinned, so it landed in the primary tier another way
-                        # and the load reads it there. Keeping it in the plan
-                        # keeps every commit pin in plan_sources.
+                    if key in skipped_keys or key in state.commit_pins:
+                        # A host hit: another store lands it in the primary tier.
                         state.plan_sources[key] = CacheHitSource.HOST
                     else:
                         del state.plan_sources[key]
@@ -817,9 +819,9 @@ class TieringOffloadingManager(OffloadingManager):
 
         # Keys the promotion skipped because they were already in the
         # primary and were not fetched from the tier for this request are
-        # host hits (see _maybe_update_plan_sources).
+        # host hits.
         already_in_primary = set(transfer_job.requested_keys) - set(transfer_job.keys)
-        self._maybe_update_plan_sources(job_metadata, failed_keys | already_in_primary)
+        self._maybe_update_plan_sources(job_metadata, failed_keys, already_in_primary)
 
         if successful_keys:
             self.primary_tier.complete_write(
