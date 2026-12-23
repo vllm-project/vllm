@@ -11,6 +11,7 @@ from transformers import TokenizersBackend
 from vllm.config import DeviceConfig, ModelConfig, VllmConfig
 from vllm.renderers import ChatParams
 from vllm.renderers import prefix_token_cache as ptc
+from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.hf import HfRenderer, safe_apply_chat_template
 
 SPECIALS = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
@@ -148,9 +149,9 @@ CHAT_TEMPLATE = (
 )
 
 
-def _conversations(n: int) -> list[list[dict[str, str]]]:
+def _conversations(n: int) -> list[list[ConversationMessage]]:
     """A growing multi-turn chat; user text also contains added tokens."""
-    messages: list[dict[str, str]] = []
+    messages: list[ConversationMessage] = []
     out = []
     for i in range(n):
         messages.append({"role": "user", "content": f"the and </think> {i} " * 40})
