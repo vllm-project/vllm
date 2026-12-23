@@ -85,7 +85,11 @@ if current_platform.is_rocm():
 ACTIVATION_KEYS = [None, kMxfp4Dynamic, kFp8StaticTensorSym]
 
 
-def _make_moe_config(moe_backend: MoEBackend) -> FusedMoEConfig:
+def _make_moe_config(
+    moe_backend: MoEBackend,
+    activation: MoEActivation = MoEActivation.SILU,
+    has_bias: bool = False,
+) -> FusedMoEConfig:
     return FusedMoEConfig(
         num_experts=8,
         experts_per_token=2,
@@ -94,11 +98,12 @@ def _make_moe_config(moe_backend: MoEBackend) -> FusedMoEConfig:
         num_local_experts=8,
         num_logical_experts=8,
         moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
-        activation=MoEActivation.SILU,
+        activation=activation,
         in_dtype=torch.bfloat16,
         device="cuda",
         routing_method=RoutingMethodType.Renormalize,
         moe_backend=moe_backend,
+        has_bias=has_bias,
     )
 
 
@@ -135,6 +140,19 @@ def test_explicit_rdna3_backend(no_user_override, activation_key: QuantKey | Non
 def test_auto_w4a16_selects_rdna3(no_user_override):
     with _with_quark(True):
         backend, _ = select_mxfp4_moe_backend(_make_moe_config("auto"))
+    assert backend == Mxfp4MoeBackend.RDNA3_MXFP4
+
+
+@pytest.mark.skipif(not ON_GFX1100, reason="Requires gfx1100")
+@pytest.mark.parametrize("moe_backend", ["rdna3", "auto"])
+def test_gpt_oss_expert_bias_selects_rdna3(no_user_override, moe_backend):
+    """GPT-OSS has per-expert bias and SwiGLU-OAI; the native kernel applies the
+    bias itself, so it must not be rejected for has_bias."""
+    config = _make_moe_config(
+        moe_backend, activation=MoEActivation.SWIGLUOAI, has_bias=True
+    )
+    with _with_quark(True):
+        backend, _ = select_mxfp4_moe_backend(config)
     assert backend == Mxfp4MoeBackend.RDNA3_MXFP4
 
 

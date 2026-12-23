@@ -173,6 +173,10 @@ class RDNA3Mxfp4Experts(mk.FusedMoEExpertsModular):
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
         return True
 
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         # The kernel/epilogue applies the topk weights and reduces, so the
         # prepare/finalize step must not reduce again.
