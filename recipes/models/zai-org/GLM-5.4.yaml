@@ -75,6 +75,12 @@ features:
             args:
               - "--speculative-config"
               - '{"method":"dflash","model":"Inferact/GLM-5.4-DFlash2-NVFP4","num_speculative_tokens":7,"draft_tensor_parallel_size":1,"attention_backend":"TRITON_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      dflash_mxfp8:
+        label: "DFlash2 (MXFP8)"
+        description: "External DFlash2 drafter (systalyze/GLM-5.4-DFlash2-MXFP8), trained against the MXFP8 weights, with 5 draft tokens, replicated on every TP rank. Drafts are sampled and verified with lossless block verification."
+        args:
+          - "--speculative-config"
+          - '{"method":"dflash","model":"systalyze/GLM-5.4-DFlash2-MXFP8","num_speculative_tokens":5,"draft_tensor_parallel_size":1,"attention_backend":"FLASH_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
   text_only:
     description: "Skip the vision encoder for text-only workloads; frees its memory for KV cache."
     args:
