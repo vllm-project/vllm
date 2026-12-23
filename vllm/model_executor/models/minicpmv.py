@@ -43,12 +43,16 @@ from transformers.dynamic_module_utils import (
 )
 from typing_extensions import TypedDict, TypeVar
 
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.multimodal import (
     ImageDummyOptions,
     MultiModalDummyOptions,
 )
 from vllm.inputs import ModalityData, MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.resampler import (
     BaseResampler,
@@ -97,6 +101,7 @@ from vllm.transformers_utils.processor import (
 from vllm.transformers_utils.utils import convert_model_repo_to_path
 from vllm.utils.collection_utils import flatten_2d_lists, is_list_of
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.jsontree import json_map_leaves
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d, set_default_torch_dtype
 from vllm.v1.worker.encoder_cudagraph_defs import (
@@ -471,6 +476,12 @@ class Resampler4_5(Resampler2_5):
         x = self.ln_post(x)
         x = x @ self.proj
         return x
+
+
+def _get_image_norm(model_config: ModelConfig) -> tuple[list[float], list[float]]:
+    """Mean and std of the remote-code image processor, with its defaults."""
+    config = model_config.hf_image_processor_config
+    return config.get("norm_mean", [0.5] * 3), config.get("norm_std", [0.5] * 3)
 
 
 def get_version_by_config(config: PreTrainedConfig) -> tuple[int, ...]:
@@ -1074,7 +1085,30 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
                     assert len(v) == 1, (k, len(v))
                     inputs[k].append(v[0])
 
-        return {k: inputs[k] for k in out_keys}
+        outputs = {k: inputs[k] for k in out_keys}
+        mm_config = self.info.ctx.get_mm_config()
+        if "pixel_values" in outputs and mm_config.mm_device_do_normalize:
+            merged_kwargs = mm_config.merge_mm_processor_kwargs(mm_kwargs)
+            if merged_kwargs.keys() & {"norm_mean", "norm_std"}:
+                raise ValueError(
+                    "`norm_mean` and `norm_std` cannot be overridden while "
+                    "`mm_device_do_normalize` is enabled."
+                )
+
+            # The remote-code image processor always rescales and normalizes;
+            # map its output back to raw pixels: `(x / 255 - mean) / std -> x`.
+            mean, std = _get_image_norm(self.info.ctx.model_config)
+            scale = 255 * torch.tensor(std).view(-1, 1, 1)
+            offset = 255 * torch.tensor(mean).view(-1, 1, 1)
+
+            def to_raw_pixels(x: torch.Tensor) -> torch.Tensor:
+                raw = torch.addcmul(offset, x, scale)
+                return raw.round_().clamp_(0, 255).to(torch.uint8)
+
+            outputs["pixel_values"] = json_map_leaves(
+                to_raw_pixels, outputs["pixel_values"]
+            )
+        return outputs
 
     def _apply_hf_processor_main(
         self,
@@ -1247,6 +1281,7 @@ class MiniCPMVBaseModel(nn.Module, SupportsMultiModal, SupportsPP):
     """
 
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -1283,6 +1318,13 @@ class MiniCPMVBaseModel(nn.Module, SupportsMultiModal, SupportsPP):
             self.vpm = self.init_vision_module(
                 config, quant_config, prefix=maybe_prefix(prefix, "vpm")
             )
+            self.input_norm = (
+                FusedMMInputNorm(
+                    *_get_image_norm(vllm_config.model_config), 1 / 255, layout="bchw"
+                )
+                if multimodal_config.mm_device_do_normalize
+                else IdentityInputNorm()
+            )
             self.vision_dim = (
                 self.vpm.embed_dim
                 if self.version == (2, 0)
@@ -1299,6 +1341,10 @@ class MiniCPMVBaseModel(nn.Module, SupportsMultiModal, SupportsPP):
             self._resampler_moved = False
 
         self.make_empty_intermediate_tensors = self.llm.make_empty_intermediate_tensors
+
+    def _normalize_pixel_values(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        dtype = self.vpm.embeddings.patch_embedding.weight.dtype
+        return self.input_norm(pixel_values, dtype)
 
     def _ensure_resampler_device(self) -> None:
         if self._resampler_moved:
@@ -1547,8 +1593,6 @@ def _mcpmv_pack_flat_pixels(
     tgt_sizes: torch.Tensor,
 ) -> torch.Tensor:
     """Pack slice tensors into a fixed `(max_num_slices, 3*H*W)` buffer."""
-    import torch.nn.functional as F
-
     flat_dim = 3 * pixel_height * pixel_width
     grid_h = pixel_height // patch_size
     grid_w = pixel_width // patch_size
@@ -1564,25 +1608,19 @@ def _mcpmv_pack_flat_pixels(
             nb_h, nb_w = int(tgt_list[i][0]), int(tgt_list[i][1])
             num_patches = nb_h * nb_w
 
-            patches = (
+            # One (patch_size, patch_size) patch per cell of the capture grid,
+            # in row-major order.
+            patches = slc.new_zeros(C, max_grid_patches, patch_size, patch_size)
+            patches[:, :num_patches] = (
                 slc.view(C, patch_size, nb_h, nb_w, patch_size)
                 .permute(0, 2, 3, 1, 4)
                 .reshape(C, num_patches, patch_size, patch_size)
             )
-
-            col = patches.permute(0, 2, 3, 1).reshape(
-                1, C * patch_size * patch_size, num_patches
+            packed[i] = (
+                patches.view(C, grid_h, grid_w, patch_size, patch_size)
+                .permute(0, 1, 3, 2, 4)
+                .reshape(-1)
             )
-            col_padded = col.new_zeros(1, C * patch_size * patch_size, max_grid_patches)
-            col_padded[..., :num_patches] = col
-
-            folded = F.fold(
-                col_padded,
-                output_size=(pixel_height, pixel_width),
-                kernel_size=patch_size,
-                stride=patch_size,
-            )
-            packed[i] = folded.reshape(-1)
         else:
             packed[i].view(3, pixel_height, pixel_width)[:, :h, :w] = slc
     return packed
@@ -1768,7 +1806,9 @@ class _MiniCPMVEncoderCudaGraphMixin(MiniCPMVBaseModel, SupportsEncoderCudaGraph
                     pixel_values_key: [],
                     tgt_key: torch.zeros((0, 2), dtype=torch.long, device=device),
                     flat_key: torch.zeros(
-                        (0, 3 * pixel_h * pixel_w), device=device, dtype=vpm_dtype
+                        (0, 3 * pixel_h * pixel_w),
+                        device=device,
+                        dtype=self.input_norm.input_dtype or vpm_dtype,
                     ),
                 }
             )
@@ -1851,7 +1891,9 @@ class _MiniCPMVEncoderCudaGraphMixin(MiniCPMVBaseModel, SupportsEncoderCudaGraph
             max_frames_per_batch,
         )
         pixel_buffer = torch.zeros(
-            (max_num_slices, 3, pixel_h, pixel_w), device=device, dtype=dtype
+            (max_num_slices, 3, pixel_h, pixel_w),
+            device=device,
+            dtype=self.input_norm.input_dtype or dtype,
         )
         dummy_tgt_sizes = torch.zeros(
             (max_num_slices, 2), dtype=torch.long, device=device
@@ -1922,7 +1964,7 @@ class _MiniCPMVEncoderCudaGraphMixin(MiniCPMVBaseModel, SupportsEncoderCudaGraph
         # v2.5 infers patch layout from the attention mask; pass tgt_sizes=None.
         vpm_tgt_sizes = None if self.version == (2, 5) else tgt_sizes
         vision_embedding = self.vpm(
-            all_pixel_values,
+            self._normalize_pixel_values(all_pixel_values),
             patch_attention_mask=patch_attention_mask,
             tgt_sizes=vpm_tgt_sizes,
         )
@@ -2048,7 +2090,7 @@ class MiniCPMV2_0(MiniCPMVBaseModel):
             H, W = pixel_value[0].shape[-2:]
             tgt_size = (math.ceil(H / P_h), math.ceil(W / P_w))
             vision_embedding = self.vpm.forward_features(
-                pixel_value.unsqueeze(0).type(dtype)
+                self.input_norm(pixel_value.unsqueeze(0), dtype)
             )
 
             if num_prefix_tokens > 0:
@@ -2142,7 +2184,7 @@ class MiniCPMV2_5(_MiniCPMVEncoderCudaGraphMixin, SupportsLoRA):
             patch_attn_mask[i, :num_patches_item] = True
 
         vision_embedding = self.vpm(
-            all_pixel_values,
+            self._normalize_pixel_values(all_pixel_values),
             patch_attention_mask=patch_attn_mask.unsqueeze(1),
             tgt_sizes=None,
             use_varlen=True,
@@ -2243,7 +2285,7 @@ class MiniCPMV2_6(_MiniCPMVEncoderCudaGraphMixin, SupportsLoRA):
             patch_attn_mask[i, :num_patches_item] = True
 
         vision_embedding = self.vpm(
-            all_pixel_values,
+            self._normalize_pixel_values(all_pixel_values),
             patch_attention_mask=patch_attn_mask.unsqueeze(1),
             tgt_sizes=tgt_sizes,
             use_varlen=True,
@@ -2343,7 +2385,7 @@ class MiniCPMV4_0(_MiniCPMVEncoderCudaGraphMixin, SupportsLoRA):
             patch_attn_mask[i, :num_patches_item] = True
 
         vision_embedding = self.vpm(
-            all_pixel_values,
+            self._normalize_pixel_values(all_pixel_values),
             patch_attention_mask=patch_attn_mask.unsqueeze(1),
             tgt_sizes=tgt_sizes,
             use_varlen=True,
@@ -2448,7 +2490,7 @@ class MiniCPMV4_5(MiniCPMVBaseModel, SupportsLoRA):
             patch_attn_mask[i, :num_patches_item] = True
 
         vision_embedding = self.vpm(
-            all_pixel_values,
+            self._normalize_pixel_values(all_pixel_values),
             patch_attention_mask=patch_attn_mask.unsqueeze(1),
             tgt_sizes=tgt_sizes,
             use_varlen=True,
