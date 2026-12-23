@@ -127,7 +127,10 @@ def config(tmp_path, request, monkeypatch):
             is_encoder_decoder=False,
             enable_chunked_prefill=True,
         ),
-        cache_config={"enable_prefix_caching": True},
+        # As `vllm serve` resolves it without --enable-prefix-caching
+        # (`NemotronDecisionConfig.default_prefix_caching`): on only for a
+        # block-causal read.
+        cache_config={"enable_prefix_caching": BLOCK_CAUSAL in declared},
     )
 
 
@@ -609,6 +612,8 @@ def test_packed_reads_run_where_the_model_backend_runs_every_read(
                 model=str(tmp_path), skip_tokenizer_init=True, dtype=dtype
             ),
             attention_config=AttentionConfig(**attention),
+            # Off, as `vllm serve` resolves it without --enable-prefix-caching.
+            cache_config={"enable_prefix_caching": False},
         )
 
     config = start(STATE_END, **server)
@@ -961,3 +966,75 @@ def test_block_causal_page_keys_cover_the_whole_block():
     assert layout.page_key(prompt, 24) == other.page_key(changed, 24)
     # Pages past the prompt depend on where it ends.
     assert layout.page_key(prompt, 44) != BlockLayout(42, []).page_key(prompt, 44)
+
+
+@pytest.mark.parametrize(
+    ("declared", "argv", "cached"),
+    [
+        (PACKED, [], False),
+        (PACKED, ["--enable-prefix-caching"], True),
+        (BLOCK_CAUSAL_CONFIG, [], True),
+        (BLOCK_CAUSAL_CONFIG, ["--no-enable-prefix-caching"], False),
+    ],
+    ids=["plain-default", "plain-explicit", "block-causal-default", "block-causal-off"],
+)
+def test_prefix_caching_is_on_by_default_only_for_block_causal_reads(
+    tmp_path, declared, argv, cached
+):
+    """Without a block-causal read every state token can attend to the
+    question, so prefix caching is off unless it is asked for."""
+    save_checkpoint(tmp_path, **declared)
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        [str(tmp_path), "--skip-tokenizer-init", *argv]
+    )
+    args.model = args.model_tag
+    engine_args = AsyncEngineArgs.from_cli_args(args)
+    engine_args._set_default_chunked_prefill_and_prefix_caching_args(
+        engine_args.create_model_config()
+    )
+    assert engine_args.enable_prefix_caching is cached
+
+
+def whole_state_server(tmp_path, checkpoint, max_num_batched_tokens=64):
+    save_checkpoint(tmp_path, **checkpoint)
+    return VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), skip_tokenizer_init=True),
+        cache_config={"enable_prefix_caching": True},
+        scheduler_config=SchedulerConfig(
+            max_model_len=128,
+            max_num_seqs=2,
+            max_num_batched_tokens=max_num_batched_tokens,
+            is_encoder_decoder=False,
+            enable_chunked_prefill=True,
+        ),
+    )
+
+
+def test_explicit_prefix_caching_reads_the_whole_state_as_one_block(tmp_path):
+    """`--enable-prefix-caching` with `state_sees_no_questions` and no
+    block-causal read shares a state's KV across its questions: the read with
+    `max_blocks: 1`, the whole state one block that a step computes."""
+    config = whole_state_server(tmp_path, PACKED)
+    hf_config = config.model_config.hf_config
+    spec = BlockCausalSpec.from_config(hf_config)
+    assert spec is not None
+    assert (spec.max_blocks, spec.state_end_token_id) == (1, 30)
+    assert hf_config.is_causal
+    assert config.cache_config.enable_prefix_caching
+    assert config.scheduler_config.scheduler_cls.endswith("BlockCausalScheduler")
+    # The whole state fits one step.
+    assert config.scheduler_config.max_num_batched_tokens == 128
+
+
+@pytest.mark.parametrize(
+    "checkpoint",
+    [{ATTENTION_LAYOUT: OWN_QUESTION, **STATE_END}, STATE_END],
+    ids=["own-question", "own-question-by-default"],
+)
+def test_explicit_prefix_caching_needs_a_state_that_does_not_see_the_question(
+    tmp_path, checkpoint
+):
+    # Without chunked prefill a step holds the longest prompt.
+    config = whole_state_server(tmp_path, checkpoint, max_num_batched_tokens=128)
+    assert BlockCausalSpec.from_config(config.model_config.hf_config) is None
+    assert not config.cache_config.enable_prefix_caching

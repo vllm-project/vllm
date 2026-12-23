@@ -33,6 +33,12 @@ class VerifyAndUpdateConfig:
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         return
 
+    @staticmethod
+    def default_prefix_caching(model_config: "ModelConfig") -> bool | None:
+        """Whether prefix caching is on when `--enable-prefix-caching` is not
+        given, or None for the default of the model's attention type."""
+        return None
+
 
 class AliceAIForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -1431,6 +1437,16 @@ class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
 
 class NemotronDecisionConfig(VerifyAndUpdateConfig):
     @staticmethod
+    def default_prefix_caching(model_config: "ModelConfig") -> bool | None:
+        from .nemotron_block_causal import BlockCausalSpec
+
+        # Without a block-causal read every state token can attend to the
+        # question, so there is nothing to share by default. An explicit
+        # `--enable-prefix-caching` reads the state as one block whose KV the
+        # questions of a state share (`verify_and_update_config`).
+        return BlockCausalSpec.from_config(model_config.hf_config) is not None
+
+    @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         from .nemotron_block_causal import BlockCausalSpec
         from .nemotron_packed_layout import (
@@ -1480,6 +1496,10 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
 
         model_config = vllm_config.model_config
         spec = BlockCausalSpec.from_config(model_config.hf_config)
+        if spec is None and vllm_config.cache_config.enable_prefix_caching:
+            # Prefix caching is off by default without a block-causal read
+            # (`default_prefix_caching`), so here it was asked for.
+            spec = NemotronDecisionConfig._whole_state_read(vllm_config)
         if spec is not None:
             NemotronDecisionConfig._configure_block_causal(vllm_config, spec)
         else:
@@ -1523,6 +1543,56 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
             model_config.logits_processors = [*processors, name]
 
     @staticmethod
+    def _whole_state_read(vllm_config: "VllmConfig") -> "BlockCausalSpec | None":
+        """The read an explicit `--enable-prefix-caching` asks for without a
+        block-causal read: `state_sees_no_questions` with the whole state as
+        one block (`max_blocks: 1`), whose KV the questions of a state share.
+        None, and prefix caching off, for a layout whose state sees a
+        question."""
+        from .nemotron_block_causal import BlockCausalSpec
+        from .nemotron_packed_layout import (
+            ATTENTION_LAYOUT,
+            BLOCK_CAUSAL,
+            NO_QUESTIONS,
+            attention_layout,
+            state_end_token_id,
+        )
+
+        model_config = vllm_config.model_config
+        hf_config = model_config.hf_config
+        layout = attention_layout(hf_config)
+        state_end = state_end_token_id(hf_config)
+        if layout != NO_QUESTIONS or state_end is None:
+            logger.info(
+                "NemotronForDecision caches a state only when it reads %s %s, "
+                "whose state does not see the question; prefix caching is off.",
+                ATTENTION_LAYOUT,
+                NO_QUESTIONS,
+            )
+            return None
+        spec = BlockCausalSpec(1, 1, 1, state_end)
+        # The engine core and the workers read the read from the config.
+        setattr(hf_config, BLOCK_CAUSAL, spec.to_config())
+        hf_config.is_causal = True
+        # The whole state is one block, computed in one step.
+        scheduler_config = vllm_config.scheduler_config
+        if scheduler_config.max_num_batched_tokens < model_config.max_model_len:
+            logger.info(
+                "Raising max_num_batched_tokens from %d to %d: NemotronForDecision "
+                "computes a whole state in one step",
+                scheduler_config.max_num_batched_tokens,
+                model_config.max_model_len,
+            )
+            scheduler_config.max_num_batched_tokens = model_config.max_model_len
+        logger.info(
+            "NemotronForDecision caches whole states (--enable-prefix-caching): "
+            "%s %s with the state read as one block.",
+            ATTENTION_LAYOUT,
+            NO_QUESTIONS,
+        )
+        return spec
+
+    @staticmethod
     def _configure_block_causal(
         vllm_config: "VllmConfig", spec: "BlockCausalSpec"
     ) -> None:
@@ -1555,7 +1625,8 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
                 f"--max-num-batched-tokens ({budget}) must be at least "
                 f"{BLOCK_CAUSAL}.max_block_len ({spec.max_block_len})."
             )
-        if not spec.delimiter_token_ids:
+        # One block runs to the state-end token: no delimiter closes it.
+        if not spec.delimiter_token_ids and spec.max_blocks > 1:
             tokenizer = cached_tokenizer_from_config(model_config)
             if tokenizer is None:
                 raise ValueError(

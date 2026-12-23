@@ -684,6 +684,12 @@ and a request that names another layout returns 400.
   question a request, with the state's KV shared across its questions through
   the prefix cache. The state is computed in one step, so it has to fit
   `--max-num-batched-tokens`.
+- Without `decision_block_causal`, prefix caching is off by default and the
+  server runs its packed or plain reads. `--enable-prefix-caching` with
+  `state_sees_no_questions` turns on the `"max_blocks": 1` read above, and
+  raises `--max-num-batched-tokens` to `--max-model-len` so a whole state fits
+  a step. With another layout the state sees the question, so there is no KV
+  to share and prefix caching stays off.
 - Reads run over the KV cache, so prefix caching and chunked prefill stay on.
   The state does not depend on the question, so the questions of a state, and
   prompts that start with the same closed blocks, share its KV, and a cache

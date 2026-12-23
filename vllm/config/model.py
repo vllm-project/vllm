@@ -2541,6 +2541,13 @@ class ModelConfig:
 
     @property
     def is_prefix_caching_supported(self) -> bool:
+        from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+        hook = MODELS_CONFIG_MAP.get(self.architecture or "")
+        default = hook.default_prefix_caching(self) if hook is not None else None
+        if default is not None:
+            return default
+
         attn_type = self.attn_type
 
         if pooler_config := self.pooler_config:
