@@ -19,7 +19,7 @@ import functools
 import importlib
 import inspect
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import Any
 
 import torch
 from torch import nn
@@ -816,8 +816,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         super().bind_kv_cache(kv_cache)
         if self.gdp_replay_trackers is None:
             return
+        # Keep the plain tuple for eager decode. Prefill and publication
+        # share a named view of those same tensors, bound once per layer.
         page = self.gdp_replay_trackers.bind_pools(self.gdp_replay_layer, self.kv_cache)
-        self.kv_cache = page
         if self.gdp_replay_layer == 0:
             self.gdp_replay_trackers.bind(page.conv)
 
@@ -1188,18 +1189,18 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
         conv_start = self.value_dim
         gates_start = conv_start + self.conv_dim
-        page = cast("GdpReplayPage[torch.Tensor]", self.kv_cache)
+        conv_state, state, k_ring, u_ring, g_ring = self.kv_cache
         result = gdp_conv_replay(
             rows[:, conv_start:gates_start],
             rows[:, gates_start:],
             self.conv1d.weight.view(self.conv_dim, self.conv_kernel_size),
-            page.conv,
+            conv_state,
             step.slots,
             self.gate_params,
-            page.checkpoint,
-            page.k_ring,
-            page.u_ring,
-            page.g_ring,
+            state,
+            k_ring,
+            u_ring,
+            g_ring,
             step.slots,
             step.base,
             step.hist_len,
@@ -1263,13 +1264,13 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             ],
             dim=-1,
         )
-        assert has_initial_state is not None
+        assert has_initial_state is not None and self.gdp_replay_trackers is not None
         out = self._prefill(
             mixed_vkq,
             b,
             a,
             self.conv1d.weight.view(self.conv_dim, self.conv_kernel_size),
-            cast("GdpReplayPage[torch.Tensor]", self.kv_cache),
+            self.gdp_replay_trackers.pools[self.gdp_replay_layer],
             query_start_loc,
             state_indices,
             has_initial_state,

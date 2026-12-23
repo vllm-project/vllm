@@ -22,7 +22,6 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
     gdp_replay_state_shape,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
-    GdpReplayPage,
     GdpReplayTrackers,
 )
 
@@ -232,7 +231,7 @@ def _mixer(
     mixer.replay_capture_sizes = []
     shapes = gdp_replay_state_shape(1, HEADS, HEADS, 128, 64, 4, 3, num_spec)
     dtypes = gdp_replay_state_dtype(torch.bfloat16, "auto")
-    mixer.kv_cache = GdpReplayPage._make(
+    mixer.kv_cache = tuple(
         torch.zeros(NUM_BLOCKS, *shape, dtype=dtype)
         for shape, dtype in zip(shapes, dtypes, strict=True)
     )
@@ -240,6 +239,22 @@ def _mixer(
     if bind:
         mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
     return mixer
+
+
+def test_replay_binds_the_same_tensors_for_decode_and_prefill(forward_context):
+    mixer = _mixer(3, "model.layers.0.mixer", bind=False)
+    mixer.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    trackers = mixer.gdp_replay_trackers
+    assert trackers is not None
+    size = sum(t[0].numel() * t.element_size() for t in mixer.kv_cache)
+    for blocks in (3, 5):
+        raw = torch.zeros(blocks, 1, 1, size + 16, dtype=torch.int8)
+        mixer.bind_kv_cache(raw)
+        page = trackers.pools[mixer.gdp_replay_layer]
+        assert type(mixer.kv_cache) is tuple
+        assert all(a is b for a, b in zip(page, mixer.kv_cache, strict=True))
+        assert page.conv.data_ptr() == raw.data_ptr()
+        assert trackers.num_blocks == blocks
 
 
 def _bind(mixers: list[NemotronShortcutGDPMixer]) -> None:
