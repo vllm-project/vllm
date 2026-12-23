@@ -269,10 +269,7 @@ def _normalize_cmd4_grounding(value: Any) -> str:
     slip through to `render_cmd4` and surface as a generic
     `Invalid config: grounding` from melody.
     """
-    try:
-        out = _CMD4_GROUNDING_FROM_MODE.get(value.lower())
-    except AttributeError:
-        out = None
+    out = _CMD4_GROUNDING_FROM_MODE.get(str(value).lower())
     if out is None:
         raise ValueError(
             f"Unrecognized cmd4 grounding value: {value!r}. Expected one "
