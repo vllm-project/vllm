@@ -383,6 +383,7 @@ class KVCacheCoordinator(ABC):
                     len(group_blocks),
                     manager.block_size,
                     group_idx,
+                    cached_blocks=group_blocks,
                 )
 
     def reset_prefix_cache(self) -> bool:
