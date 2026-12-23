@@ -21,6 +21,7 @@ Covers two bugs:
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 import pytest
@@ -388,3 +389,34 @@ def test_nullable_string_keeps_raw_text(raw: str, expected: Any, stream: bool) -
     else:
         calls = parser.extract_tool_calls(output, request).tool_calls
     assert [json.loads(c.function.arguments) for c in calls] == [{"note": expected}]
+
+
+def test_streaming_work_per_delta_does_not_grow_with_arguments() -> None:
+    """A delta must not re-parse the arguments that were already streamed."""
+
+    def lines_executed_for_last_delta(content_length: int) -> int:
+        request = _build_chat_request(tool_choice="auto")
+        parser = _make_parser(request)
+        head = "<tool_call>write_file\n<arg_key>content</arg_key><arg_value>"
+        run_tool_extraction_streaming(
+            parser, [head, *["abcd"] * (content_length // 4)], request
+        )
+        num_lines = 0
+
+        def trace(frame, event, arg):
+            nonlocal num_lines
+            num_lines += event == "line"
+            return trace
+
+        previous_trace = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            delta = parser.extract_tool_calls_streaming(
+                "", "", "abcd", [], [], [], request
+            )
+        finally:
+            sys.settrace(previous_trace)
+        assert delta.tool_calls[0].function.arguments == "abcd"
+        return num_lines
+
+    assert lines_executed_for_last_delta(4000) == lines_executed_for_last_delta(40)

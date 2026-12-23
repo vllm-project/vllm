@@ -14,10 +14,8 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
-import partial_json_parser.core.complete
 import regex as re
 from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
-from partial_json_parser.core.options import Allow
 
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
@@ -522,40 +520,9 @@ class PoolsideV1ToolParser(ToolParser):
         if delta.function.arguments is None:
             delta.function.arguments = ""
 
-    @staticmethod
-    def _complete_json_prefix(
-        json_prefix: str,
-        allowed_partial_types: Allow,
-    ) -> dict | None:
-        """Complete a partial JSON prefix into a valid JSON object.
-
-        Returns (formatted_prefix, parsed_dict) or None on failure.
-
-        Note: `partial_json_parser` strips trailing whitespace before
-        parsing (`complete.py:20`), which means the returned slice is
-        shorter than `json_prefix` when it has trailing whitespace.
-        Since the parser controls the construction of the json_prefix value,
-        this code relies on it being a valid prefix and we only use the fix for
-        the completion of the JSON object.
-        """
-        try:
-            _, partial_str_completion = partial_json_parser.core.complete.fix(
-                json_prefix,
-                allowed_partial_types,
-            )
-            return json.loads(json_prefix + partial_str_completion)
-        except Exception:
-            return None
-
     def _update_tool_args(
         self, pending: dict[int, DeltaToolCall], fragment: str
     ) -> None:
-        result = self._complete_json_prefix(
-            self.streamed_args_for_tool[self.current_tool_id],
-            Allow.ALL,
-        )
-        if result is not None:
-            self.prev_tool_call_arr[self.current_tool_id]["arguments"] = result
         delta = self._get_or_create_delta(pending)
         assert delta.function is not None
         if delta.function.arguments is None:
