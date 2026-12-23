@@ -44,6 +44,7 @@ The three supported scoring functions are as illustrated in the figure below.
 | Architecture | Models | Example HF Models | Score template (see note) | [LoRA](../../features/lora.md) | [PP](../../serving/parallelism_scaling.md) |
 | ------------ | ------ | ----------------- | ------------------------- | --------------------------- | --------------------------------------- |
 | `BertForSequenceClassification` | BERT-based | `cross-encoder/ms-marco-MiniLM-L-6-v2`, etc. | N/A | ✅︎ | |
+| `DebertaV2ForSequenceClassification` | DeBERTa-v2/v3 | `naver/trecdl22-crossencoder-debertav3` | N/A | | |
 | `GemmaForSequenceClassification` | Gemma-based | `BAAI/bge-reranker-v2-gemma`(see note), etc. | [bge-reranker-v2-gemma.jinja](../../../examples/pooling/score/template/bge-reranker-v2-gemma.jinja) | ✅︎ | ✅︎ |
 | `GteForSequenceClassification` | mGTE-TRM, native Transformers checkpoint (see note) | `alibaba-nlp-community/gte-multilingual-reranker-base`, etc. | N/A | ✅︎ | |
 | `GteNewForSequenceClassification` | mGTE-TRM (see note) | `Alibaba-NLP/gte-multilingual-reranker-base`, etc. | N/A | ✅︎ | |

@@ -27,7 +27,7 @@ from transformers import (
     PreTrainedModel,
 )
 
-from vllm.config.utils import getattr_iter
+from vllm.config.pooler import TOK_POOLING_TYPES
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.model_executor.layers.pooler.tokwise import pooler_for_token_classify
 from vllm.model_executor.models.interfaces import SupportsCrossEncoding
@@ -36,23 +36,82 @@ from vllm.model_executor.models.utils import WeightsMapper
 
 from .base import Base
 from .causal import _OpaqueBaseModel
+from .fx_utils import forward_parameters
+from .packed_encoder import PACKED_ENCODER_TYPES
+from .utils import get_default_seq_pooling_type
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config.pooler import SequencePoolingType, TokenPoolingType
 
 
-class ClassifierWithReshape(nn.Module):
-    """Token extraction has already been applied in `pooler.pooling`.
+def get_default_pooling_types(
+    model_config: "ModelConfig", default_tok: "TokenPoolingType"
+) -> tuple["SequencePoolingType", "TokenPoolingType"]:
+    if model_config.hf_text_config.model_type in PACKED_ENCODER_TYPES:
+        tok = getattr(model_config.hf_config, "default_tok_pooling_type", None)
+        return "CLS", tok if tok in TOK_POOLING_TYPES else default_tok
+    return get_default_seq_pooling_type(model_config), default_tok
 
-    Add dim to match expected input shape of `classifier.forward`, and remove it
-    again if the classifier is applied at every position (e.g. LayoutLMv3's).
-    """
 
-    def forward(self, *args, **kwargs):
-        if len(args) > 0:
-            args = (args[0].unsqueeze(1), *args[1:])
-        output = super().forward(*args, **kwargs)
-        return output.squeeze(1) if output.dim() == 3 else output
+class ClassificationHead(nn.Module):
+    """Run the HF task forward on hidden states in place of its base model."""
+
+    def __init__(self, task: PreTrainedModel, pooled: bool):
+        super().__init__()
+        self.task = task
+        self.pooled = pooled
+        self.takes_mask = "attention_mask" in forward_parameters(type(task))
+
+    def forward(self, states: torch.Tensor) -> torch.Tensor:
+        kwargs = {}
+        if self.takes_mask:
+            kwargs["attention_mask"] = states.new_ones(
+                states.shape[:2], dtype=torch.long
+            )
+        return self.task(inputs_embeds=states, return_dict=True, **kwargs).logits
+
+    def classify(self, states: torch.Tensor) -> torch.Tensor:
+        # vLLM has already pooled sequences or selected the tokens to classify.
+        return self(states[:, None]) if self.pooled else self(states[None])[0]
+
+    @torch.no_grad()
+    def probe(self, hidden_size: int, pooling: "SequencePoolingType | None") -> None:
+        """Check pooling and request isolation without materializing the encoder."""
+        rng = torch.Generator().manual_seed(0)
+
+        def random(shape):
+            return torch.randn(shape, device="cpu", dtype=torch.float32, generator=rng)
+
+        params = {name: random(p.shape) * 0.02 for name, p in self.named_parameters()}
+        states = random((1, 5, hidden_size))
+
+        def run(x: torch.Tensor) -> torch.Tensor:
+            try:
+                with torch.device("cpu"):
+                    return torch.func.functional_call(self, params, (x,))
+            except Exception as e:
+                raise ValueError(
+                    f"Cannot run {type(self.task).__name__} on hidden states: {e}"
+                ) from e
+
+        if self.pooled:
+            if pooling == "MEAN":
+                pooled = states.mean(1, keepdim=True)
+            else:
+                pooled = states[:, -1:] if pooling == "LAST" else states[:, :1]
+            actual = run(pooled)
+            if pooling is None:  # Explicit user override.
+                return
+            reason = f"does not match {pooling} pooling"
+        else:
+            actual = torch.cat([run(states[:, :2]), run(states[:, 2:])], dim=1)
+            reason = "mixes tokens from different requests"
+        expected = run(states)
+        if actual.shape != expected.shape or not torch.allclose(
+            actual, expected, rtol=1e-4, atol=1e-5
+        ):
+            raise ValueError(f"{type(self.task).__name__} {reason}")
 
 
 class EmbeddingMixin(VllmModelForPooling, Base):
@@ -72,8 +131,9 @@ class EmbeddingMixin(VllmModelForPooling, Base):
         self.ignore_unexpected_prefixes.append("classifier.")
 
 
-class TokenClassificationMixin(VllmModelForPooling, Base):
+class ClassificationMixin(VllmModelForPooling, Base):
     default_seq_pooling_type = "CLS"
+    pooled: bool
 
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         super(VllmModelForPooling, self).__init__(
@@ -81,29 +141,32 @@ class TokenClassificationMixin(VllmModelForPooling, Base):
         )
         pooler_config = self.model_config.pooler_config
         assert pooler_config is not None
-        head = self._head
+        head = ClassificationHead(self._head, self.pooled)
         del self._head
+        sources = getattr(self.model_config, "_pooler_config_sources", {})
+        pooling = pooler_config.seq_pooling_type
+        if sources.get("seq_pooling_type") == "user":
+            pooling = None
+        head.probe(self.text_config.hidden_size, pooling)
         self.init_parameters(head, dtype=self.model_config.head_dtype)
-        # Unlike legacy sequence heads, token heads use the checkpoint bias.
-        self.hf_to_vllm_mapper |= WeightsMapper(
-            orig_to_new_substr={"score.bias": "score.bias"}
+        make_pooler = (
+            DispatchPooler.for_seq_cls if self.pooled else pooler_for_token_classify
         )
-        # Keep the task forward, but register weights under their checkpoint names.
-        for name, child in head.named_children():
-            if next(child.parameters(), None) is None:
-                continue
-            if hasattr(self, name):
-                raise ValueError(f"Classification head would overwrite {name!r}")
-            self.add_module(name, child)
+        self.pooler = make_pooler(pooler_config, classifier=head.classify)
 
-        def classify(hidden_states: torch.Tensor) -> torch.Tensor:
-            output = head(inputs_embeds=hidden_states[None], return_dict=True)
-            return output.logits[0]
-
-        self.pooler = pooler_for_token_classify(pooler_config, classifier=classify)
+        # LegacyMixin drops score.bias, but some task heads use it.
+        if "score.bias" in dict(head.task.named_parameters()):
+            self.hf_to_vllm_mapper |= WeightsMapper(
+                orig_to_new_substr={"score.bias": "score.bias"}
+            )
 
     def _create_model(self) -> PreTrainedModel:
-        task = AutoModelForTokenClassification.from_config(**self._from_config_kwargs)
+        auto_cls = (
+            AutoModelForSequenceClassification
+            if self.pooled
+            else AutoModelForTokenClassification
+        )
+        task = auto_cls.from_config(**self._from_config_kwargs)
         base = task.base_model
         if base is task:
             raise ValueError(f"Cannot separate the encoder from {type(task).__name__}")
@@ -124,56 +187,21 @@ class TokenClassificationMixin(VllmModelForPooling, Base):
             )
             self.hf_to_vllm_mapper = outer | self.hf_to_vllm_mapper
 
+        # Keep checkpoint names unless a task module conflicts with a vLLM attribute.
+        for name, child in self._head.named_children():
+            if next(child.parameters(), None) is None:
+                continue
+            if name == "pooler" or hasattr(self, name):
+                self.hf_to_vllm_mapper |= WeightsMapper(
+                    orig_to_new_prefix={f"{name}.": f"hf_{name}."}
+                )
+                name = f"hf_{name}"
+            self.add_module(name, child)
 
-class SequenceClassificationMixin(SupportsCrossEncoding, VllmModelForPooling, Base):
-    default_seq_pooling_type = "CLS"
 
-    def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
-        # Skip VllmModelForPooling.__init__ and call the next class in MRO
-        super(VllmModelForPooling, self).__init__(
-            vllm_config=vllm_config, prefix=prefix
-        )
+class TokenClassificationMixin(ClassificationMixin):
+    pooled = False
 
-        pooler_config = vllm_config.model_config.pooler_config
-        assert pooler_config is not None
 
-        # Certain information about the model and classifier can only be
-        # inferred from the `ForSequenceClassification` class. Therefore, we
-        # instantiate it on the "meta" device to avoid allocating GPU memory.
-        with torch.device("meta"):
-            seq_cls_model = AutoModelForSequenceClassification.from_config(
-                self.config,
-                dtype=self.model_config.dtype,
-                trust_remote_code=self.model_config.trust_remote_code,
-            )
-
-        # When used for sequence classification, some models have their
-        # pooling layers removed. Make sure this is reflected in vLLM.
-        for module in seq_cls_model.modules():
-            if hasattr(module, "pooler") and module.pooler is None:
-                self.model.pooler = None
-                break
-
-        # Unlike `lm_head`, `classifier` is not always `nn.Linear`.
-        self.classifier = getattr_iter(seq_cls_model, ["classifier", "score"], None)
-        if self.classifier is None:
-            raise ValueError(
-                "Could not find `classifier` or `score` layer in the "
-                "`AutoModelForSequenceClassification` instance."
-            )
-        self.init_parameters(self.classifier, dtype=self.model_config.head_dtype)
-
-        # `nn.Linear` heads need no reshape. For other heads, order
-        # `ClassifierWithReshape` ahead of the classifier's own class so that
-        # its `super().forward(...)` reaches the original implementation.
-        if not isinstance(self.classifier, nn.Linear):
-            self.classifier.__class__ = type(
-                "ClassifierWithReshape",
-                (ClassifierWithReshape, type(self.classifier)),
-                {},
-            )
-
-        self.pooler = DispatchPooler.for_seq_cls(
-            pooler_config,
-            classifier=self.classifier,
-        )
+class SequenceClassificationMixin(ClassificationMixin, SupportsCrossEncoding):
+    pooled = True

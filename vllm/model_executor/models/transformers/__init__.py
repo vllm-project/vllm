@@ -225,7 +225,7 @@ class TransformersForTokenClassification(
 
 # Sequence classification models
 class TransformersForSequenceClassification(
-    SequenceClassificationMixin, LegacyMixin
+    SequenceClassificationMixin, PackedEncoderMixin, LegacyMixin
 ): ...
 
 
@@ -240,7 +240,7 @@ class TransformersMoEForSequenceClassification(
     dummy_inputs=MultiModalDummyInputsBuilder,
 )
 class TransformersMultiModalForSequenceClassification(
-    SequenceClassificationMixin, MultiModalMixin
+    MultiModalMixin, SequenceClassificationMixin
 ): ...
 
 

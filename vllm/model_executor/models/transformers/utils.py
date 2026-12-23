@@ -47,7 +47,6 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from vllm.model_executor.models.config import PACKED_ENCODER_TYPES
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.transformers_utils.config import iter_rope_parameters
 
@@ -522,8 +521,6 @@ def has_bidirectional_attention(model: nn.Module) -> bool:
 
 def get_default_seq_pooling_type(model_config: "ModelConfig") -> "SequencePoolingType":
     """`CLS` for encoders and `LAST` for decoders, like vLLM's own pooling models."""
-    if model_config.hf_text_config.model_type in PACKED_ENCODER_TYPES:
-        return "CLS"
     with torch.device("meta"):
         model = AutoModel.from_config(
             model_config.hf_config, trust_remote_code=model_config.trust_remote_code
