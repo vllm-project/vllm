@@ -366,9 +366,9 @@ class DeepseekCompressor(nn.Module):
     ) -> torch.Tensor | None:
         """Save states and return the BF16 latent for cache insertion and indexing.
 
-        Only valid group-boundary rows are written. Under PCP each rank pools
-        its own rows and gathers chunk tails to close cross-rank groups and
-        keep every rank's rollback ring equal.
+        Valid group-boundary rows hold the normalized latent; other rows are
+        zeroed. Under PCP each rank pools its own rows and gathers chunk tails
+        to close cross-rank groups and keep every rank's rollback ring equal.
         """
         attn_metadata = get_forward_context().attn_metadata
         if not isinstance(attn_metadata, dict):
@@ -413,7 +413,7 @@ class DeepseekCompressor(nn.Module):
                     kv_cache, kv_slot_mapping = main_cache, main_slots
                     cos_sin_cache = rotary_emb.cos_sin_cache
 
-        latent = torch.empty(
+        latent = torch.zeros(
             kv_score.shape[0],
             self.head_dim,
             dtype=torch.bfloat16,
