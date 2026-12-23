@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Mapping
 from typing import Any
 
 from typing_extensions import override
 
+from vllm import envs
 from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_space
 from vllm.logger import init_logger
-from vllm.utils.math_utils import round_up
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingCounterMetadata,
@@ -14,11 +16,14 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingMetricMetadata,
+    OffloadingParent,
     OffloadingSpec,
     OffloadingWorker,
+    StoreTrigger,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -33,14 +38,21 @@ _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
 
 
 def _all_workers_barrier() -> None:
-    """Block until every worker rank has reached this point (gloo cpu group).
-
-    A superset of the node-local mmap openers suffices: once the barrier
-    releases, every worker sharing the region file has mapped it."""
+    """Wait for the workers sharing an offload region during startup."""
     from vllm.distributed.parallel_state import (
         get_inner_dp_world_group,
+        get_pcp_group,
+        get_tp_group,
         get_world_group,
     )
+
+    if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+        # Serving replicas never enter this barrier. With PP=1, TP x PCP
+        # covers every worker in the joining replica.
+        for group in (get_tp_group(), get_pcp_group()):
+            if group.world_size > 1:
+                group.barrier()
+        return
 
     try:
         group = get_inner_dp_world_group()
@@ -52,12 +64,46 @@ def _all_workers_barrier() -> None:
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
+    _shared_region_barrier = staticmethod(_all_workers_barrier)
+    STORE_TRIGGERS_ALLOWED = (
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_PREEMPTION,
+    )
+    extra_config_keys = OffloadingSpec.extra_config_keys | {
+        "async_init",
+        "async_init_pin_pace",
+        "cache_policy_module_path",
+        "cpu_bytes_to_use",
+        "eviction_policy",
+        "max_tracker_size",
+        "store_threshold",
+    }
+
+    @staticmethod
+    def _store_threshold(extra_config: Mapping[str, Any]) -> int:
+        """Read the `store_threshold` option."""
+        return int(extra_config.get("store_threshold", 0))
 
     @classmethod
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
         definitions: dict[str, OffloadingMetricMetadata] = {
+            CPUOffloadingMetrics.HINT_ACTIONS: OffloadingCounterMetadata(
+                documentation=(
+                    "KV hint actions the CPU offloading tier acted on, labeled "
+                    "by action type and outcome (applied, ignored, rejected)."
+                ),
+                labelnames=("action_type", "outcome"),
+            ),
+            CPUOffloadingMetrics.HINT_KEYS: OffloadingCounterMetadata(
+                documentation=(
+                    "Keys targeted by applied KV hint actions, labeled by "
+                    "action type and outcome (applied, not_cached, "
+                    "lease_limit, retained)."
+                ),
+                labelnames=("action_type", "outcome"),
+            ),
             CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
                     "Fraction of CPU KV-cache space currently pinned by active "
@@ -94,9 +140,9 @@ class CPUOffloadingSpec(OffloadingSpec):
             CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC: OffloadingGaugeMetadata(
                 documentation=(
                     "Fraction of the CPU KV-cache pool that holds KV at all: "
-                    "allocated chunks minus the free ones, whether they are "
-                    "leased or idle (0.0 = empty, 1.0 = the pool is full). A "
-                    "full pool with a falling "
+                    "allocated chunks minus free and quarantined ones, whether "
+                    "they are leased or idle (0.0 = empty, 1.0 = the pool is "
+                    "full). A full pool with a falling "
                     "vllm:kv_offload_cpu_cache_retained_perc means leased KV "
                     "is being evicted to make room."
                 ),
@@ -118,8 +164,12 @@ class CPUOffloadingSpec(OffloadingSpec):
                 )
             ),
             CPUOffloadingMetrics.CPU_CHUNK_LIFETIME: OffloadingHistogramMetadata(
-                documentation="Seconds from CPU chunk readiness to capacity eviction.",
+                documentation=(
+                    "Seconds from CPU chunk readiness to its removal, by whether "
+                    "a capacity eviction or a cpu.invalidate hint removed it."
+                ),
                 buckets=_CHUNK_AGE_BUCKETS,
+                labelnames=("reason",),
             ),
             CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS: OffloadingCounterMetadata(
                 documentation=(
@@ -137,8 +187,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 )
             ),
         }
-        store_threshold = int(extra_config.get("store_threshold", 0))
-        if store_threshold >= 2:
+        if cls._store_threshold(extra_config) >= 2:
             definitions[CPUOffloadingMetrics.STORES_SKIPPED] = (
                 OffloadingCounterMetadata(
                     documentation=(
@@ -155,7 +204,7 @@ class CPUOffloadingSpec(OffloadingSpec):
 
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
-        self.async_init = bool(self.extra_config.get("async_init", False))
+        self.async_init = get_bool_option(self.extra_config, "async_init", False)
         if self.async_init and not self._runtime.capabilities.async_init:
             # Pinning would race graph capture without a capture-mode guard.
             logger.warning(
@@ -170,8 +219,10 @@ class CPUOffloadingSpec(OffloadingSpec):
         if not 0 <= self.async_init_pin_pace < float("inf"):
             raise ValueError("async_init_pin_pace must be a finite number >= 0")
 
-        cpu_bytes_to_use = self.extra_config.get("cpu_bytes_to_use")
-        if not cpu_bytes_to_use:
+        cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use") or 0)
+        if cpu_bytes_to_use < 0:
+            raise ValueError(f"cpu_bytes_to_use must be >= 0, got {cpu_bytes_to_use}")
+        if not cpu_bytes_to_use and config.default_num_blocks is None:
             raise Exception(
                 "cpu_bytes_to_use must be specified in kv_connector_extra_config"
             )
@@ -209,6 +260,9 @@ class CPUOffloadingSpec(OffloadingSpec):
                     self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
                 )
             self.num_chunks = region_budget // aligned_kv_bytes_per_chunk
+            if not cpu_bytes_to_use:
+                assert config.default_num_blocks is not None
+                self.num_chunks = cdiv(config.default_num_blocks, self.blocks_per_chunk)
             if self.num_chunks < shared_row_chunks and config.parallel.rank == 0:
                 logger.info(
                     "Per-rank CPU offload regions page-align each rank's slot: "
@@ -239,6 +293,16 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.cache_policy_module_path: str | None = self.extra_config.get(
             "cache_policy_module_path"
         )
+        # How many times a chunk must be offered before it is eligible
+        # for offloading. Values < 2 disable filtering (0 is the default).
+        self.store_threshold = self._store_threshold(self.extra_config)
+        # Maximum entries in the internal tracker's LRU table.
+        self.max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
+        if self.store_threshold >= 2 and self.max_tracker_size < 1:
+            raise ValueError(
+                f"max_tracker_size must be >= 1 when store_threshold >= 2, "
+                f"got {self.max_tracker_size}"
+            )
 
     @classmethod
     @override
@@ -246,26 +310,24 @@ class CPUOffloadingSpec(OffloadingSpec):
         """Return the label names CPUOffloadingManager.config_info() fills."""
         return CPUOffloadingInfo.config_info_keys()
 
+    def _cpu_manager_kwargs(self) -> dict[str, Any]:
+        """CPUOffloadingManager arguments derived from extra_config."""
+        return {
+            "cache_policy": self.eviction_policy,
+            "cache_policy_module_path": self.cache_policy_module_path,
+            "enable_events": self.kv_events_config.enable_kv_cache_events,
+            "store_threshold": self.store_threshold,
+            "max_tracker_size": self.max_tracker_size,
+            "info": self.cpu_info,
+        }
+
     @override
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         if not self._manager:
-            # store_threshold: how many times a chunk must be offered for
-            # storage before it is eligible for CPU offloading.  Values < 2
-            # disable filtering (a threshold of 1 equals no filter; 0 is the
-            # default).
-            store_threshold = int(self.extra_config.get("store_threshold", 0))
-
-            # Maximum entries in the internal tracker's LRU table.
-            max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
-
             self._manager = CPUOffloadingManager(
-                num_chunks=self.num_chunks,
-                cache_policy=self.eviction_policy,
-                cache_policy_module_path=self.cache_policy_module_path,
-                enable_events=self.kv_events_config.enable_kv_cache_events,
-                store_threshold=store_threshold,
-                max_tracker_size=max_tracker_size,
-                info=self.cpu_info,
+                num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
             )
         return self._manager
 
@@ -278,11 +340,29 @@ class CPUOffloadingSpec(OffloadingSpec):
         return self._runtime.capabilities.shared_region
 
     @property
+    def _workers_per_engine(self) -> int:
+        parallel = self.config.parallel
+        return parallel.tp_size * parallel.pp_size * parallel.pcp_size
+
+    @property
+    def worker_rank(self) -> int:
+        """Return this worker's rank within its local engine topology."""
+        from vllm.distributed.parallel_state import get_world_group
+
+        try:
+            local_rank = get_world_group().local_rank
+        except AssertionError:
+            local_rank = self.config.parallel.rank
+        return local_rank % self._workers_per_engine
+
+    @property
     def _replicated_prefault_shard(self) -> tuple[int, int] | None:
         if not self.replicated_layout:
             return None
-        parallel = self.config.parallel
-        return parallel.rank % parallel.local_world_size, parallel.local_world_size
+        local_size = min(
+            self.config.parallel.local_world_size, self._workers_per_engine
+        )
+        return self.worker_rank % local_size, local_size
 
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         runtime = self._runtime
@@ -291,13 +371,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         # num_chunks == 0 would size the region to zero bytes, which cannot be
         # mmap'd; fall back to the tensor path (empty tensors) as before.
         if self._uses_shared_region() and self.num_chunks > 0:
-            # Replicated workers share one region per host. Otherwise they use
-            # independent regions keyed by their logical rank.
             engine_id = self.config.engine_id
             row_bytes = self.kv_bytes_per_chunk
             prefault_shard = self._replicated_prefault_shard
             if not self.replicated_layout:
-                engine_id += f"_{self.config.parallel.rank}"
+                engine_id += f"_{self.worker_rank}"
                 row_bytes = round_up(
                     self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
                 )
@@ -310,7 +388,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                         allocation_name="CPU KV offload regions in /dev/shm",
                     )
                 finally:
-                    _all_workers_barrier()
+                    self._shared_region_barrier()
 
             mmap_region = SharedOffloadRegion(
                 engine_id=engine_id,
@@ -318,27 +396,28 @@ class CPUOffloadingSpec(OffloadingSpec):
                 rank=0,
                 kv_bytes_per_chunk=row_bytes,
                 cpu_page_size=self.cpu_page_size_per_worker,
-                barrier=_all_workers_barrier if self.replicated_layout else None,
+                barrier=self._shared_region_barrier if self.replicated_layout else None,
                 num_segments=REGION_SEGMENTS,
                 private=not self.replicated_layout,
+                unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
                 registrar=runtime,
             )
+        endpoint = LocalCPUEndpoint(
+            kv_caches=kv_caches,
+            blocks_per_chunk=self.blocks_per_chunk,
+            num_cpu_chunks=self.num_chunks,
+            mmap_region=mmap_region,
+            defer_host_setup=self.async_init,
+            prefault_shard=prefault_shard,
+            pin_pace=self.async_init_pin_pace,
+            runtime=runtime,
+        )
         try:
-            return CPUOffloadingWorker(
-                kv_caches=kv_caches,
-                blocks_per_chunk=self.blocks_per_chunk,
-                num_cpu_chunks=self.num_chunks,
-                mmap_region=mmap_region,
-                defer_host_setup=self.async_init,
-                prefault_shard=prefault_shard,
-                pin_pace=self.async_init_pin_pace,
-                runtime=runtime,
-            )
+            return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
-            if mmap_region is not None:
-                mmap_region.cleanup()
+            endpoint.abort_startup_cleanup()
             raise
 
     @override

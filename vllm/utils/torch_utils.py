@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import array
 import contextlib
+import functools
 import os
 import random
 import sys
@@ -568,6 +569,52 @@ def nvfp4_kv_cache_full_dim(head_size: int) -> int:
     return head_size // 2 + head_size // 16
 
 
+def nvfp4_mla_kv_cache_full_dim(head_size: int, rope_dim: int = 64) -> int:
+    """Packed last dim for NVFP4 MLA KV cache: fp4 NoPE + fp8 RoPE + fp8 scales."""
+    nope_dim = head_size - rope_dim
+    return nope_dim // 2 + rope_dim + nope_dim // 16
+
+
+def nvfp4_mla_kv_cache_split_views(
+    kv_cache: torch.Tensor, rope_dim: int = 64
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Split an NVFP4 MLA KV cache into zero-copy NoPE, RoPE and scale views.
+
+    Each token entry has the nvfp4_ds_mla byte layout:
+    `(head_size - rope_dim) // 2` packed-fp4 NoPE bytes (even element in the
+    low nibble), `rope_dim` fp8-e4m3 RoPE bytes, then
+    `(head_size - rope_dim) // 16` fp8-e4m3 NoPE scales, here in plain order.
+    These are the `ckv_cache` / `kpe_cache` / `ckv_sf_cache` operands of
+    FlashInfer's Cake NVFP4 MLA decode.
+
+    Args:
+        kv_cache: uint8 tensor of shape `(num_pages, block_size, full_dim)`,
+            where `full_dim = nvfp4_mla_kv_cache_full_dim(head_size,
+            rope_dim)`.
+        rope_dim: number of RoPE dims stored as fp8 (default 64).
+
+    Returns:
+        `(nope, rope, scale)`: a uint8 `(num_pages, block_size, nope_dim //
+        2)` view and float8_e4m3fn `(num_pages, block_size, rope_dim)` and
+        `(num_pages, block_size, nope_dim // 16)` views.
+
+    """
+    assert kv_cache.dim() == 3, f"MLA NVFP4 KV cache must be 3D, got {kv_cache.dim()}D"
+    assert kv_cache.dtype == torch.uint8
+
+    # full_dim = nope_dim // 2 + rope_dim + nope_dim // 16
+    #          = 9 * nope_dim / 16 + rope_dim
+    full_dim = kv_cache.shape[-1]
+    nope_dim = (full_dim - rope_dim) * 16 // 9
+    data_dim = nope_dim // 2 + rope_dim
+    assert data_dim + nope_dim // 16 == full_dim
+
+    nope = kv_cache[..., : nope_dim // 2]
+    rope = kv_cache[..., nope_dim // 2 : data_dim].view(torch.float8_e4m3fn)
+    scale = kv_cache[..., data_dim:].view(torch.float8_e4m3fn)
+    return nope, rope, scale
+
+
 def nvfp4_split_data_scale(
     kv_side: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -841,6 +888,44 @@ def current_stream() -> torch.cuda.Stream:
     return _current_stream_tls.value
 
 
+_CUDA_STREAM_NON_BLOCKING = 0x01
+
+
+@functools.cache
+def _cuda_rt_library():
+    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+
+    return CudaRTLibrary()
+
+
+def new_unpooled_stream(
+    device: torch.device | str | int | None = None,
+) -> torch.Stream:
+    """Create a stream that no `torch.Stream()` call can return: on NVIDIA GPUs
+    it is created outside torch's 32-stream pool; other platforms get
+    `torch.Stream(device=device)`. The stream is never destroyed, so create it
+    once per process."""
+    from vllm.platforms import current_platform
+
+    if device is None:
+        device = torch.device(current_platform.device_type)
+    elif not isinstance(device, torch.device):
+        device = torch.device(device)
+    if not current_platform.is_cuda() or device.type != "cuda":
+        return torch.Stream(device=device)
+    # Pass an explicit index: on CUDA 12+ torch can defer a device switch, and
+    # device_index(None) does not apply it, so the CUDA runtime could create the
+    # stream on another device.
+    index = (
+        torch.accelerator.current_device_index()
+        if device.index is None
+        else device.index
+    )
+    with torch.accelerator.device_index(index):
+        handle = _cuda_rt_library().cudaStreamCreateWithFlags(_CUDA_STREAM_NON_BLOCKING)
+    return torch.cuda.ExternalStream(handle, device=torch.device("cuda", index))
+
+
 # Global auxiliary stream for running operations in background streams.
 # We have single global auxiliary stream to avoid an explosion of streams
 # for every layer (and make profiling look sane).
@@ -851,13 +936,17 @@ _aux_stream: torch.cuda.Stream | None = None
 
 
 def aux_stream() -> torch.cuda.Stream | None:
-    """Ensures aux_stream is initialized only once."""
+    """Ensures aux_stream is initialized only once. On NVIDIA GPUs it is created
+    with `new_unpooled_stream()`, outside torch's stream pool; on other platforms
+    it behaves the same as `torch.Stream`."""
     global _aux_stream
 
     from vllm.platforms import current_platform
 
     if _aux_stream is None and current_platform.is_cuda_alike():
-        _aux_stream = torch.cuda.Stream()
+        _aux_stream = (
+            new_unpooled_stream() if current_platform.is_cuda() else torch.cuda.Stream()
+        )
 
     return _aux_stream
 
@@ -904,33 +993,13 @@ def weak_ref_tensors(
     raise ValueError(f"Invalid type for tensors: {type(tensors)}")
 
 
-def get_accelerator_view_from_cpu_tensor(cpu_tensor: torch.Tensor) -> torch.Tensor:
-    """Get an accelerator view of a CPU tensor via Unified Virtual Addressing."""
+def get_accelerator_view_from_cpu_tensor(
+    cpu_tensor: torch.Tensor,
+) -> torch.Tensor:
+    """Get an accelerator view of a CPU tensor via UVA."""
     from vllm.platforms import current_platform
 
-    if current_platform.is_xpu():
-        # Remove once the vllm-xpu-kernels fix for empty and non-pinned inputs
-        # (vllm-project/vllm-xpu-kernels#513) is in a released package.
-        if cpu_tensor.numel() == 0:
-            return torch.empty(cpu_tensor.shape, dtype=cpu_tensor.dtype, device="xpu")
-        if not cpu_tensor.is_pinned():
-            pinned = torch.empty_strided(
-                cpu_tensor.size(),
-                cpu_tensor.stride(),
-                dtype=cpu_tensor.dtype,
-                device="cpu",
-                pin_memory=True,
-            )
-            pinned.copy_(cpu_tensor)
-            return torch.ops._C.get_xpu_view_from_cpu_tensor(pinned)
-        return torch.ops._C.get_xpu_view_from_cpu_tensor(cpu_tensor)
-    elif current_platform.is_cuda_alike():
-        return torch.ops._C.get_cuda_view_from_cpu_tensor(cpu_tensor)
-    else:
-        raise ValueError(
-            f"`get_accelerator_view_from_cpu_tensor` is currently "
-            f"not supported in: {current_platform.device_name}"
-        )
+    return current_platform.get_accelerator_view_from_cpu_tensor(cpu_tensor)
 
 
 HAS_CUSTOM_CLASS = is_torch_equal_or_newer("2.14.0.dev")

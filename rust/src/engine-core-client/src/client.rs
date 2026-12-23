@@ -19,7 +19,7 @@ use crate::client::readiness::{RecheckGuard, run_readiness_loop};
 use crate::coordinator::CoordinatorHandle;
 use crate::error::{Error, Result, bail_invalid_client_config};
 use crate::kv_events::{KvEventRelays, SequencedKvEventBatch};
-use crate::metrics::EngineSleepState;
+use crate::metrics::{EngineLoadReport, EngineSleepState};
 use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::EngineCoreReadyResponse;
@@ -65,8 +65,9 @@ pub enum TransportMode {
         /// `engine_count` when frontends partition ranks across nodes (hybrid
         /// or external DP LB).
         data_parallel_size: usize,
-        /// Maximum time to wait for each startup phase to complete.
-        ready_timeout: Duration,
+        /// Maximum time to wait for each startup phase to complete, or `None`
+        /// to wait without limit.
+        ready_timeout: Option<Duration>,
         /// Optional explicit bind address for the input ROUTER socket.
         local_input_address: Option<String>,
         /// Optional explicit bind address for the output PULL socket.
@@ -90,8 +91,9 @@ pub enum TransportMode {
         /// Deployment-wide data-parallel size. This may be larger than
         /// `engine_count` when a supervisor partitions ranks across frontends.
         data_parallel_size: usize,
-        /// Maximum time to wait for all expected engines to register.
-        ready_timeout: Duration,
+        /// Maximum time to wait for all expected engines to register, or
+        /// `None` to wait without limit.
+        ready_timeout: Option<Duration>,
     },
 }
 
@@ -214,7 +216,7 @@ impl EngineCoreClientConfig {
                 engine_start_index: 0,
                 engine_count: 1,
                 data_parallel_size: 1,
-                ready_timeout: Duration::from_secs(30),
+                ready_timeout: Some(Duration::from_secs(30)),
                 local_input_address: None,
                 local_output_address: None,
             },
@@ -665,6 +667,18 @@ impl EngineCoreClient {
             .then_some(size)
     }
 
+    /// Return the tokens after each block that its prefix hash also covers, if
+    /// every engine hashes blocks and all report the same value.
+    pub fn num_hash_lookahead_tokens(&self) -> Option<u32> {
+        let tokens = (self.engines.iter())
+            .map(|engine| {
+                Some(engine.ready_response.prefix_hash_config.as_ref()?.num_lookahead_tokens)
+            })
+            .all_equal_value()
+            .ok()??;
+        u32::try_from(tokens).ok()
+    }
+
     /// Return the minimum engine-reported `max_model_len` across all engines.
     ///
     /// This is the auto-fitted value after KV cache profiling and may differ
@@ -695,6 +709,13 @@ impl EngineCoreClient {
     /// Return whether the connected engines record stats.
     pub fn engine_stats_enabled(&self) -> bool {
         self.config.engine_stats_enabled
+    }
+
+    /// Return the latest load of the connected engines, combined across
+    /// data-parallel engines. `None` when the engines do not record stats
+    /// (`--disable-log-stats`) or none has sent them yet.
+    pub fn load_report(&self) -> Option<EngineLoadReport> {
+        self.inner.load_report()
     }
 
     /// Return whether the client still considers the engine healthy.
@@ -799,8 +820,9 @@ impl EngineCoreClient {
         req.validate()?;
         if req.block_hashes.is_none()
             && let Some(hasher) = &self.prompt_block_hasher
+            && let Some(hash_request) = req.to_hash_request()
         {
-            req.block_hashes = hasher.hash_request(&req);
+            req.block_hashes = hasher.hash(hash_request);
         }
         trace!(
             request_id = %req.request_id,
@@ -816,6 +838,8 @@ impl EngineCoreClient {
         let stream_interval = (req.sampling_params.as_ref())
             .and_then(|params| params.stream_interval)
             .unwrap_or(NonZeroU32::MIN);
+        let sample_logprobs_width =
+            (req.sampling_params.as_ref()).and_then(|params| params.sample_logprobs_width());
         let (engine_id, rx) = self.inner.register_request(
             request_id.clone(),
             lora_name,
@@ -830,6 +854,7 @@ impl EngineCoreClient {
         let stream = EngineCoreOutputStream::new(
             request_id.clone(),
             engine_id.engine_index().unwrap_or(0),
+            sample_logprobs_width,
             self.abort_tx.clone(),
             rx,
         );
@@ -1219,6 +1244,11 @@ impl EngineCoreClient {
     }
 
     /// Start profiling the engine.
+    ///
+    /// Fails with [`Error::ProfileAlreadyActive`] until [`Self::stop_profile`]
+    /// ends the current session, even after the engine stopped collecting at
+    /// `max_iterations`, and with [`Error::InvalidProfilePrefix`] for a prefix
+    /// that is not a safe file name part.
     pub async fn start_profile(
         &self,
         profile_prefix: Option<&str>,
@@ -1229,6 +1259,9 @@ impl EngineCoreClient {
         let mut active = self.profile_active.lock().await;
         if *active {
             return Err(Error::ProfileAlreadyActive);
+        }
+        if profile_prefix.is_some_and(|prefix| !valid_profile_prefix(prefix)) {
+            return Err(Error::InvalidProfilePrefix);
         }
 
         // A cancelled start may still reach the engine, so only a reported
@@ -1303,4 +1336,15 @@ impl EngineCoreClient {
         info!("engine-core client shut down");
         Ok(())
     }
+}
+
+/// Whether `prefix` is a safe trace file name prefix, as Python's
+/// `validate_profile_prefix` decides.
+pub(crate) fn valid_profile_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    (1..=128).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
