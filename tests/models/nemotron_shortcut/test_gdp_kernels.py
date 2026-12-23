@@ -16,10 +16,7 @@ from tests.utils import multi_gpu_only
 from vllm.config import SpeculativeConfig, get_current_vllm_config
 from vllm.config.mamba import MambaConfig
 from vllm.forward_context import set_forward_context
-from vllm.model_executor.layers.mamba.checkpoint import (
-    MambaPrefillCheckpointExporter,
-    MambaPrefillCheckpointMetadata,
-)
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.models.nemotron_shortcut.nvidia import (
@@ -480,9 +477,11 @@ def test_mixed_prefill_state_copy_skips_padding(cache_dtype):
     backing = torch.randn(5, 4, 8, 16, dtype=cache_dtype, device=device)
     cache = backing[:, :3]
     dtype = torch.float32 if cache_dtype == torch.float16 else torch.float16
-    state = torch.empty(4, 3, 8, 16, dtype=dtype, device=device)
-    slots = torch.tensor([[-1, 0], [1, 0], [0, 0], [3, 0]], device=device)[:, 0]
-    has_state = torch.tensor([True, False, True, True], device=device)
+    state = torch.empty(5, 3, 8, 16, dtype=dtype, device=device)
+    slots = torch.tensor(
+        [[-1, 0], [1, 0], [0, 0], [3, 0], [cache.size(0), 0]], device=device
+    )[:, 0]
+    has_state = torch.tensor([True, False, True, True, True], device=device)
     pdl = current_platform.is_arch_support_pdl()
     _copy_mixed_prefill_state(cache, state, slots, has_initial_state=has_state, pdl=pdl)
     expected = torch.zeros_like(state)
@@ -495,6 +494,8 @@ def test_mixed_prefill_state_copy_skips_padding(cache_dtype):
     expected[3, :3].copy_(state[3])
     _copy_mixed_prefill_state(cache, state, slots, pdl=pdl)
     assert torch.equal(backing, expected)
+    with pytest.raises(AssertionError, match="one cache slot"):
+        _copy_mixed_prefill_state(cache, state, slots[:-1], pdl=pdl)
 
 
 @pytest.mark.parametrize("heads", [4, 24])
@@ -902,10 +903,13 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
         ((2100, 2304, 2048), (1024, 0, 1984), False, torch.float16),
     ],
 )
-def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered, cache_dtype):
-    """Match an FP32 two-pass reference, including exported checkpoints.
-    The two calls must match exactly. The whole-row path uses a different
-    cuDNN plan, so we apply the prefill kernel's tolerance there."""
+def test_split_prefill_matches_fp32_reference(
+    lengths, offsets, phase_ordered, cache_dtype
+):
+    """Compare split output and cache writes with an FP32 recurrence reference.
+
+    The whole-row cuDNN plan uses the prefill kernel's numerical tolerance.
+    """
     mixer = _mixer(4, num_householder=3)
     device = mixer.A_log.device
     torch.manual_seed(sum(offsets))
@@ -923,11 +927,12 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered, cache
     conv = torch.zeros(2 * rows + 1, mixer.conv_dim, 3, device=device)
     conv = conv.to(torch.bfloat16)
     slots = torch.arange(1, rows + 1, device=device, dtype=torch.int32)
+    checkpoint_slots = [rows + 1 + i if o else 0 for i, o in enumerate(offsets)]
     checkpoint = MambaPrefillCheckpointMetadata(
         checkpoint_offsets=torch.tensor(offsets, device=device, dtype=torch.int32),
         # Rows without a checkpoint point at the null block.
         state_indices=torch.tensor(
-            [rows + 1 + i if o else 0 for i, o in enumerate(offsets)],
+            checkpoint_slots,
             device=device,
             dtype=torch.int32,
         ),
@@ -957,7 +962,7 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered, cache
         )
         return index, out, last
 
-    expected_ssm, expected_conv = ssm.float().clone(), conv.clone()
+    expected_ssm, expected_conv = ssm.clone(), conv.clone()
     expected_out = torch.empty(tokens, heads, VALUE, device=device, dtype=q.dtype)
     ranges_a = [
         (lo, lo + (o or hi - lo))
@@ -965,23 +970,17 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered, cache
     ]
     index, out, last_a = run(ranges_a, initial)
     expected_out[index] = out
-    expected_ssm[slots.long()] = last_a
-    MambaPrefillCheckpointExporter(state_len=3).export(
-        checkpoint,
-        raw_qkv=raw,
-        conv_state=expected_conv,
-        cu_seqlens=cu_seqlens,
-        recurrent_checkpoint=last_a,
-        recurrent_state=expected_ssm,
-    )
+    expected_ssm[slots.long()] = last_a.to(cache_dtype)
     tails = [i for i, o in enumerate(offsets) if o]
+    for i in tails:
+        dst = checkpoint_slots[i]
+        end = starts[i] + offsets[i]
+        expected_ssm[dst] = last_a[i].to(cache_dtype)
+        expected_conv[dst] = raw[end - 3 : end].T
     ranges_b = [(starts[i] + offsets[i], starts[i + 1]) for i in tails]
-    index, out, last_b = run(
-        ranges_b, expected_ssm[checkpoint.state_indices[tails].long()].clone()
-    )
+    index, out, last_b = run(ranges_b, last_a[tails])
     expected_out[index] = out
-    expected_ssm[slots[tails].long()] = last_b
-    expected_ssm = expected_ssm.to(cache_dtype)
+    expected_ssm[slots[tails].long()] = last_b.to(cache_dtype)
 
     split = plan_gdp_checkpoint_split(list(offsets), list(lengths), device)
     on_cadence = all(o % gdp_series.CADENCE_TOKENS == 0 for o in offsets)

@@ -254,6 +254,7 @@ def _copy_mixed_prefill_state(
     pdl: bool,
 ) -> None:
     """Gather and cast input rows, or cast and scatter the final states."""
+    assert slots.numel() == state.size(0), "one cache slot is required per state row"
     gather = has_initial_state is not None
     row_size = state.shape[1:].numel()
     # Small copies need more CTAs to fill the GPU. Larger copies get more
@@ -1824,8 +1825,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         Everything before the recurrence (conv, l2norm, gates) is per token and
         runs once over the whole query: a token's conv reads the same three
         inputs whether they come from the conv state or the query. Phase 1 is
-        pass A's call, its returned states are the checkpoints; phase 2
-        continues from those states in the working dtype. `pdl`: gdp_pdl.py.
+        pass A's call and returns the checkpoints. Phase 2 continues from
+        those states in the working dtype. A later prefix-cache hit starts
+        from the stored checkpoint, so an FP16 cache can introduce rounding
+        that the FP32 tail of the original request did not see.
+        `pdl`: gdp_pdl.py.
         With `phase_ordered` the fused front end already gathered the operands.
         """
         # The front end can pad the operands between phases.
