@@ -20,7 +20,11 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
     gdp_replay_state_dtype,
     gdp_replay_state_shape,
 )
-from vllm.models.nemotron_shortcut.nvidia.gdp_replay import validate_gdp_replay
+from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
+    GdpReplayPage,
+    validate_gdp_replay,
+)
+from vllm.v1.kv_cache_interface import MambaSpec
 
 # The geometry the op supports: K / Q 128, V 64, 3 householder steps, width 4.
 KEY_DIM, VALUE_DIM, HOUSEHOLDER, CONV_KERNEL = 128, 64, 3, 4
@@ -70,6 +74,29 @@ def test_replay_states_are_16_byte_aligned(local_heads, num_spec, ssm_dtype):
         assert offset % 16 == 0
         offset += prod(shape) * dtype.itemsize
     assert offset % 16 == 0
+
+
+@pytest.mark.parametrize("ssm_dtype", ["auto", "float16", "bfloat16", "float32"])
+def test_prefill_resumes_only_the_selected_checkpoints(ssm_dtype):
+    """A chunk must resume from storage precision and leave adjacent pages intact."""
+    spec = MambaSpec(
+        block_size=16,
+        shapes=_replay_shape(2, 1, 3),
+        dtypes=gdp_replay_state_dtype(torch.bfloat16, "auto", ssm_dtype),
+    )
+    raw = torch.zeros(4, 1, 1, spec.page_size_bytes + 16, dtype=torch.int8)
+    page = GdpReplayPage._make(spec.split_states(raw))
+    slots = torch.tensor([3, 1], dtype=torch.int32)
+    state = torch.linspace(-1, 1, 2 * 2 * 64 * 128).view(2, 2, 64, 128)
+    page.store_checkpoint(slots, state)
+    initial = page.load_checkpoint(slots.flip(0), torch.tensor([True, False]))
+    expected = state[1].to(page.checkpoint.dtype).float()
+    assert initial.dtype == torch.float32
+    assert torch.equal(initial[0], expected)
+    assert not initial[1].any()
+    assert torch.equal(page.checkpoint[3], state[0].to(page.checkpoint.dtype))
+    assert not raw[::2].any()
+    assert not raw[..., spec.page_size_bytes :].any()
 
 
 @pytest.mark.parametrize("use_replayssm,blocks", [(False, 3), (True, 0)])
