@@ -416,21 +416,28 @@ pub async fn decoded_text_event_stream(
             }
             let weight_versions = std::mem::take(&mut weight_versions).spans();
             let routed_experts = std::mem::take(&mut routed_experts).concat()?;
-            // Flush any remaining buffered text.
-            let (last_chunk, full_decoded) = decoder.flush(truncate_output_to)?;
-            let text_len = full_decoded.text.len();
-            let full_text = tracing::enabled!(Level::TRACE).then(|| full_decoded.text.clone());
-            let decoded = if intermediate {
-                if let Some(chunk) = last_chunk {
-                    decoded.append(chunk);
-                }
+            // Only tracing needs the complete text after earlier chunks were emitted.
+            let (decoded, text_len) = if tracing::enabled!(Level::TRACE) {
+                let (last, full) = decoder.flush(truncate_output_to)?;
+                trace!(
+                    full_text = full.text,
+                    "request finished with terminal decoded text"
+                );
+                let len = full.text.len();
+                let output = if intermediate {
+                    last.unwrap_or_default()
+                } else {
+                    full
+                };
+                (output, len)
+            } else {
+                decoder.flush_remaining(truncate_output_to)?
+            };
+            if intermediate {
                 sampled_token_ids = new_token_ids;
                 sampled_logprobs = decoded_logprobs;
                 sampled_sampling_mask = new_sampling_mask;
-                decoded
-            } else {
-                full_decoded
-            };
+            }
 
             debug!(
                 finish_reason = ?reason,
@@ -438,9 +445,6 @@ pub async fn decoded_text_event_stream(
                 output_token_count = output_token_count,
                 "request finished with terminal output"
             );
-            if let Some(full_text) = full_text {
-                trace!(full_text, "request finished with terminal decoded text");
-            }
 
             // Intentionally drop the stream with explicit cause, so that the engine core
             // can distinguish between such normal completion vs an unexpected

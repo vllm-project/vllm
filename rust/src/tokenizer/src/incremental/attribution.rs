@@ -351,6 +351,20 @@ impl AttributedTextBuffer {
     /// Emit the final chunk and take the complete decoded output.
     pub(super) fn finish(&mut self) -> (Option<DecodedText>, DecodedText) {
         let last_chunk = self.take_ready(self.text.len());
+        (last_chunk, self.take_full())
+    }
+
+    pub(super) fn finish_remaining(&mut self) -> (DecodedText, usize) {
+        let len = self.text.len();
+        if self.emitted_byte_offset == 0 && self.emitted_attribution_count == 0 {
+            return (self.take_full(), len);
+        }
+        let remaining = self.take_ready(len).unwrap_or_default();
+        *self = Self::default();
+        (remaining, len)
+    }
+
+    fn take_full(&mut self) -> DecodedText {
         let attributions = take(&mut self.attributions)
             .into_iter()
             .zip(0..)
@@ -372,7 +386,7 @@ impl AttributedTextBuffer {
         self.emitted_byte_offset = 0;
         self.emitted_attribution_count = 0;
         self.pending_start = None;
-        (last_chunk, full)
+        full
     }
 }
 

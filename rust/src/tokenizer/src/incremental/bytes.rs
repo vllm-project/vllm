@@ -183,6 +183,25 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<'_, T> {
         &mut self,
         truncate_output_to: Option<usize>,
     ) -> Result<(Option<DecodedText>, DecodedText)> {
+        self.finish_decoding(truncate_output_to);
+        Ok(self.decoded.finish())
+    }
+
+    fn flush_remaining(
+        &mut self,
+        truncate_output_to: Option<usize>,
+    ) -> Result<(DecodedText, usize)> {
+        self.finish_decoding(truncate_output_to);
+        Ok(self.decoded.finish_remaining())
+    }
+
+    fn output(&self) -> &str {
+        self.decoded.text()
+    }
+}
+
+impl<T: Tokenizer + ?Sized> ByteDecodeStream<'_, T> {
+    fn finish_decoding(&mut self, truncate_output_to: Option<usize>) {
         if !self.bytes.is_empty() && !self.prompt_tail_only {
             self.decoded.append_visible_text(&String::from_utf8_lossy(&self.bytes));
         }
@@ -191,11 +210,6 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<'_, T> {
         if let Some(truncate_output_to) = truncate_output_to {
             self.decoded.truncate(truncate_output_to);
         }
-        Ok(self.decoded.finish())
-    }
-
-    fn output(&self) -> &str {
-        self.decoded.text()
     }
 }
 

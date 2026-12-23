@@ -41,6 +41,16 @@ pub trait IncrementalDecoder: Send {
         truncate_output_to: Option<usize>,
     ) -> Result<(Option<DecodedText>, DecodedText)>;
 
+    /// Flush only the unconsumed output and report the total decoded byte length.
+    /// Without prior calls to `next_chunk`, the remainder is the full output.
+    fn flush_remaining(
+        &mut self,
+        truncate_output_to: Option<usize>,
+    ) -> Result<(DecodedText, usize)> {
+        let (last, full) = self.flush(truncate_output_to)?;
+        Ok((last.unwrap_or_default(), full.text.len()))
+    }
+
     /// Return cumulative decoded text so far.
     fn output(&self) -> &str;
 }

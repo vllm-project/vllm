@@ -372,14 +372,37 @@ struct AttributionCase<'a> {
     expected_full: DecodedText,
 }
 
-fn run_attribution_case(case: AttributionCase<'_>) {
-    for mut decoder in decoders(
-        case.tokenizer,
-        &case.prompt_token_ids,
-        case.skip_special_tokens,
-        case.min_bytes_to_buffer,
-    ) {
+fn run_attribution_case(mut case: AttributionCase<'_>) {
+    for (attribution, position) in case.expected_full.attributions.iter_mut().zip(0..) {
+        attribution.position = position;
+    }
+    let fresh = || {
+        decoders(
+            case.tokenizer,
+            &case.prompt_token_ids,
+            case.skip_special_tokens,
+            case.min_bytes_to_buffer,
+        )
+    };
+    for mut decoder in fresh() {
         check_attribution(&case, &mut *decoder);
+    }
+
+    for intermediate in [false, true] {
+        for mut decoder in fresh() {
+            let mut output = DecodedText::default();
+            for &id in &case.token_ids {
+                decoder.push_token(id).unwrap();
+                if intermediate && let Some(chunk) = decoder.next_chunk() {
+                    output.append(chunk);
+                }
+            }
+            let (last, len) = decoder.flush_remaining(case.truncate_output_to).unwrap();
+            output.append(last);
+            assert_eq!(len, case.expected_full.text.len());
+            assert_eq!(output, case.expected_full);
+            assert!(decoder.output().is_empty());
+        }
     }
 }
 
@@ -399,20 +422,13 @@ fn check_attribution(case: &AttributionCase<'_>, decoder: &mut dyn IncrementalDe
 
     // Positions count the pushed tokens across chunks.
     let mut expected_chunks = case.expected_chunks.clone();
-    let mut expected_full = case.expected_full.clone();
-    for attributions in [
-        expected_chunks
-            .iter_mut()
-            .flat_map(|chunk| &mut chunk.attributions)
-            .collect::<Vec<_>>(),
-        expected_full.attributions.iter_mut().collect(),
-    ] {
-        for (attribution, position) in attributions.into_iter().zip(0..) {
-            attribution.position = position;
-        }
+    for (attribution, position) in
+        expected_chunks.iter_mut().flat_map(|chunk| &mut chunk.attributions).zip(0..)
+    {
+        attribution.position = position;
     }
     assert_eq!(chunks, expected_chunks, "chunks");
-    assert_eq!(full, expected_full, "full output");
+    assert_eq!(full, case.expected_full, "full output");
     assert_eq!(
         full.attributions.len(),
         case.token_ids.len(),

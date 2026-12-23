@@ -336,6 +336,25 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
         &mut self,
         truncate_output_to: Option<usize>,
     ) -> Result<(Option<DecodedText>, DecodedText)> {
+        self.finish_decoding(truncate_output_to)?;
+        Ok(self.decoded.finish())
+    }
+
+    fn flush_remaining(
+        &mut self,
+        truncate_output_to: Option<usize>,
+    ) -> Result<(DecodedText, usize)> {
+        self.finish_decoding(truncate_output_to)?;
+        Ok(self.decoded.finish_remaining())
+    }
+
+    fn output(&self) -> &str {
+        self.decoded.text()
+    }
+}
+
+impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
+    fn finish_decoding(&mut self, truncate_output_to: Option<usize>) -> Result<()> {
         // Only pushed tokens leave text pending. Without them `ids` holds only
         // prompt context, and decoding it would re-emit prompt text.
         if self.pending_string.is_some() {
@@ -356,11 +375,7 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
         if let Some(truncate_output_to) = truncate_output_to {
             self.decoded.truncate(truncate_output_to);
         }
-        Ok(self.decoded.finish())
-    }
-
-    fn output(&self) -> &str {
-        self.decoded.text()
+        Ok(())
     }
 }
 
