@@ -555,6 +555,12 @@ impl ChatLlm {
         self.text.served_model_name()
     }
 
+    /// Whether a processor outside this crate takes the media.
+    pub fn has_external_mm_processor(&self) -> bool {
+        (self.processor.backend.multimodal_model_info())
+            .is_some_and(multimodal::MultimodalModelInfo::is_external)
+    }
+
     /// Whether the loaded backend has a registered multimodal processor.
     pub fn supports_multimodal(&self) -> bool {
         self.processor.backend.multimodal_model_info().is_some()

@@ -628,6 +628,10 @@ impl MultimodalModelInfo {
         }
     }
 
+    pub(crate) fn is_external(&self) -> bool {
+        matches!(self.processor, ProcessorKind::External { .. })
+    }
+
     /// Load and resolve multimodal support from model files.
     ///
     /// Returns `Ok(None)` for a text-only model: no registered model spec and
