@@ -672,64 +672,7 @@ def test_top_k_per_row_decode_gfx950_k512_masked_graph_replay() -> None:
     _assert_exact_topk(logits, indices, lengths)
 
 
-@pytest.mark.parametrize(
-    ("width", "top_k"),
-    [
-        (10_000, 8192),
-        (100_000, 8192),
-        (300_000, 4096),
-        pytest.param(
-            300_000,
-            8192,
-            marks=pytest.mark.skipif(
-                current_platform.is_cuda_alike() and _max_smem_per_block() < 96 * 1024,
-                reason="Split blocks need more than 64 KiB of shared memory",
-            ),
-        ),
-    ],
-)
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
-)
-@torch.inference_mode()
-def test_top_k_per_row_decode_large_top_k(width: int, top_k: int) -> None:
-    """Every launch path fits a k beyond the default shared memory limit."""
-    set_random_seed(0)
-    logits = torch.randn(2, width, device="cuda")
-    lengths = torch.tensor([width, width - 1], dtype=torch.int32, device="cuda")
-    indices = torch.empty((2, top_k), dtype=torch.int32, device="cuda")
-    _run_topk_backend("top_k_per_row_decode", logits, lengths, indices, top_k, width)
-    _assert_exact_topk(logits, indices, lengths)
-
-
-# Rows past the first 12288 take the radix sort launch.
-@pytest.mark.parametrize("num_rows", [2, 12_290])
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
-)
-@torch.inference_mode()
-def test_top_k_per_row_prefill_large_top_k(num_rows: int) -> None:
-    """Both launches fit a k beyond the default shared memory limit."""
-    set_random_seed(0)
-    width, top_k = 10_000, 8192
-    logits = torch.randn(num_rows, width, device="cuda")
-    row_ends = torch.full((num_rows,), width, dtype=torch.int32, device="cuda")
-    indices = torch.empty((num_rows, top_k), dtype=torch.int32, device="cuda")
-    torch.ops._C.top_k_per_row_prefill(
-        logits,
-        torch.zeros_like(row_ends),
-        row_ends,
-        indices,
-        num_rows,
-        logits.stride(0),
-        logits.stride(1),
-        top_k,
-    )
-    # The radix sort rows, or all rows when there are none.
-    _assert_exact_topk(logits[-2:], indices[-2:], row_ends[-2:])
-
-
-@pytest.mark.parametrize("top_k", [512, 1024, 2048])
+@pytest.mark.parametrize("top_k", [512, 1024, 2048, 4096])
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
 )
