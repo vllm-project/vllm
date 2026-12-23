@@ -16,6 +16,7 @@ from vllm.model_executor.models.transformers.fusers import (
     MergedColumnParallelFuser,
     MHCFuser,
     MLAFuser,
+    MMEncoderAttentionFuser,
     PackedQKVFuser,
     QKVFuser,
     RewriteFuser,
@@ -47,6 +48,7 @@ FUSERS: tuple[type[BaseFuser], ...] = (
     # Put fusers that don't redefine forward from a trace after this comment
     AttentionFuser,
     MHCFuser,
+    MMEncoderAttentionFuser,
 )
 """Every fuser, in priority order: those that redefine the forward from a trace first,
 then the rest. A new fuser is added here."""
