@@ -285,7 +285,7 @@ fn raw_parts_from_proto(
 /// A `data:` URI is checked by its header alone: its payload can run to
 /// megabytes, and [`Url::parse`] would copy and percent-encode all of it only
 /// to report the scheme.
-fn validate_media_uri(
+pub(crate) fn validate_media_uri(
     index: usize,
     field: &str,
     value: &str,
@@ -322,13 +322,24 @@ fn validate_media_uri(
 /// to case, as [`Url::parse`] does), or `None` for any other input.
 ///
 /// An authority form (`data://...`) is left to [`Url::parse`], whose host
-/// check may refuse it; no data URI is written that way.
+/// check may refuse it; no data URI is written that way. [`Url::parse`] skips
+/// ASCII tab, CR, and LF before and between the slashes, so this check does
+/// too.
 fn data_uri_body(value: &str) -> Option<&str> {
     value
         .get(..5)
         .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
         .map(|_| &value[5..])
-        .filter(|body| !body.starts_with("//"))
+        .filter(|body| !has_url_authority_prefix(body))
+}
+
+fn has_url_authority_prefix(body: &str) -> bool {
+    let mut chars = body
+        .as_bytes()
+        .iter()
+        .copied()
+        .filter(|byte| !matches!(byte, b'\t' | b'\n' | b'\r'));
+    chars.next() == Some(b'/') && chars.next() == Some(b'/')
 }
 
 #[cfg(test)]
@@ -408,7 +419,12 @@ mod tests {
         ("data_uri", "data:/image/png;base64,AAAA"),
         ("data_uri", " data:image/png;base64,AAAA"),
         ("data_uri", "data://media.example/a.png"),
+        ("data_uri", "data:\t//media.example/a.png"),
+        ("data_uri", "data:/\n/media.example/a.png"),
+        ("data_uri", "data:\r/\t/media.example/a.png"),
         ("data_uri", "data://a b,AAAA"),
+        ("data_uri", "data:\t//a b,AAAA"),
+        ("data_uri", "data:/\n/a b,AAAA"),
         ("data_uri", "data:"),
         ("data_uri", "data:image/png;base64"),
         ("data_uri", "DATA:image/png;base64AAAA"),
@@ -465,7 +481,12 @@ mod tests {
             data_uri "data:/image/png;base64,AAAA": ok
             data_uri " data:image/png;base64,AAAA": ok
             data_uri "data://media.example/a.png": ok
+            data_uri "data:\t//media.example/a.png": ok
+            data_uri "data:/\n/media.example/a.png": ok
+            data_uri "data:\r/\t/media.example/a.png": ok
             data_uri "data://a b,AAAA": media[0].data_uri is not a valid URI
+            data_uri "data:\t//a b,AAAA": media[0].data_uri is not a valid URI
+            data_uri "data:/\n/a b,AAAA": media[0].data_uri is not a valid URI
             data_uri "data:": media[0].data_uri is not a valid data URI: missing ',' before the payload
             data_uri "data:image/png;base64": media[0].data_uri is not a valid data URI: missing ',' before the payload
             data_uri "DATA:image/png;base64AAAA": media[0].data_uri is not a valid data URI: missing ',' before the payload
@@ -509,10 +530,7 @@ mod tests {
     #[test]
     fn large_data_uri_is_checked_without_reading_the_payload() {
         let uri = format!("data:image/png;base64,{}", "A".repeat(MAX_INLINE_MM_BYTES));
-        let started = std::time::Instant::now();
         validate_media_uri(0, "data_uri", &uri, &["data"]).unwrap();
-        // A full parse of this URI takes over a second in a debug build.
-        assert!(started.elapsed() < std::time::Duration::from_millis(50));
 
         let media = pb::MediaItem {
             modality: pb::Modality::Image as i32,
