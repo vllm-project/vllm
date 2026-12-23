@@ -81,7 +81,7 @@ class CompressedSlotMappingKernel(
             slot = tl.load(
                 slot_mapping_ptr + query_start + offset, mask=mask, other=PAD_ID
             )
-            is_valid = ((pos + 1) % COMPRESS_RATIO == 0) & (slot != PAD_ID)
+            is_valid = (pos >= 0) & ((pos + 1) % COMPRESS_RATIO == 0) & (slot != PAD_ID)
             # Under DCP a PAD slot also marks tokens owned by other ranks; the
             # interleave is a multiple of COMPRESS_RATIO, so a state lives
             # entirely on the rank owning its last token.
@@ -92,10 +92,19 @@ class CompressedSlotMappingKernel(
             pos_after_compress = local_pos // COMPRESS_RATIO
 
             block_ids = pos_after_compress // block_size
-            block_numbers = tl.load(
-                block_table_ptr + batch_idx * block_table_stride + block_ids,
-                mask=mask & is_valid,
+            in_bounds = (
+                mask & is_valid & (block_ids >= 0) & (block_ids < block_table_stride)
             )
+            safe_block_ids = tl.where(in_bounds, block_ids, 0)
+            block_numbers = tl.load(
+                block_table_ptr
+                + batch_idx.to(tl.int64) * block_table_stride
+                + safe_block_ids,
+                mask=in_bounds,
+                other=0,
+            )
+            # Physical block 0 is the reserved null block; never emit a writable slot.
+            is_valid = in_bounds & (block_numbers > 0)
             slot_ids = block_numbers.to(tl.int64) * block_size + (
                 pos_after_compress % block_size
             )

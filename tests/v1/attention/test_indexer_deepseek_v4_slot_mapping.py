@@ -184,9 +184,9 @@ def test_indexer_draft_decode_metadata_update_is_capture_safe():
     num_reqs = 3
     seq_lens = torch.tensor([17, 33, 65], dtype=torch.int32, device=device)
     decode_seq_lens = torch.zeros((num_reqs, 1), dtype=torch.int32, device=device)
-    block_table = torch.arange(num_reqs * 4, dtype=torch.int32, device=device).view(
-        num_reqs, 4
-    )
+    block_table = torch.arange(
+        1, num_reqs * 4 + 1, dtype=torch.int32, device=device
+    ).view(num_reqs, 4)
     num_sms = torch.cuda.get_device_properties(device).multi_processor_count
     # SM100's paged MQA logits only take varlen rows.
     indices = (
