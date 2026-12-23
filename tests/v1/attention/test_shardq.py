@@ -656,13 +656,17 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                 assert getattr(layer.impl, "use_shardq", None) == enabled
                 metadata = builder.build(0, common)
                 assert (metadata.shardq is not None) == enabled
-                assert metadata.prefill is not None
-                expected = (
-                    SparseMLAPrefillRoute.SPARSE_MQA
-                    if enabled or hisparse
-                    else SparseMLAPrefillRoute.DENSE_MHA
-                )
-                assert metadata.prefill.route is expected, metadata.prefill.route
+                if hisparse:
+                    assert metadata.prefill is None
+                    assert metadata.hisparse_prefill is not None
+                else:
+                    assert metadata.prefill is not None
+                    expected = (
+                        SparseMLAPrefillRoute.SPARSE_MQA
+                        if enabled
+                        else SparseMLAPrefillRoute.DENSE_MHA
+                    )
+                    assert metadata.prefill.route is expected
 
             if hisparse:
                 mixed = create_common_attn_metadata(
@@ -691,9 +695,13 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                 assert isinstance(local, FlashMLASparseMetadata)
                 assert local.num_decodes == 0
                 assert local.num_decode_tokens == 0
-                assert local.prefill is not None
-                assert local.prefill.host_staging_plan is not None
-                assert local.prefill.host_staging_plan.first_request == 1
+                assert local.prefill is None
+                assert local.hisparse_prefill is not None
+                assert mixed_metadata.hisparse_prefill is not None
+                assert (
+                    local.hisparse_prefill.plan is mixed_metadata.hisparse_prefill.plan
+                )
+                assert local.hisparse_prefill.plan.first_request == 1
 
                 expected_ids = mixed_metadata.req_id_per_token[
                     mixed_metadata.shardq.local_token_ids
@@ -706,6 +714,9 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                     rtol=0,
                 )
 
+                torch.testing.assert_close(
+                    local.hisparse_prefill.req_ids, expected_ids - 1
+                )
                 local_fp8 = local.fp8_extra_metadata
                 assert isinstance(
                     local_fp8,

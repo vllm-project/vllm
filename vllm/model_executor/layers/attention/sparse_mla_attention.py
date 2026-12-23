@@ -44,6 +44,7 @@ from vllm.v1.attention.backend import AttentionLayer, AttentionMetadataBuilder
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
+    HiSparsePrefill,
     SparseMLAIndexGroup,
     SparseMLAIndexGroupBuilder,
 )
@@ -61,11 +62,6 @@ from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
     ShardQSplit,
     build_shardq_split,
-)
-from vllm.v1.hisparse.runtime import (
-    HiSparsePrefillStagingPlan,
-    build_hisparse_prefill_staging_plan,
-    hisparse_staging_block_capacity,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 from vllm.v1.worker.ubatching import dbo_current_ubatch_context
@@ -268,7 +264,6 @@ def _is_masked_mha_available(
 
 @dataclass
 class SparseMLAPrefillMetadata(MLACommonPrefillMetadata):
-    host_staging_plan: HiSparsePrefillStagingPlan | None = None
     route: SparseMLAPrefillRoute = field(kw_only=True)
 
 
@@ -285,6 +280,7 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     decode_max_query_len: int = 0
     prefill_max_seq_len: int = 0
     prefill: SparseMLAPrefillMetadata | None = None
+    hisparse_prefill: HiSparsePrefill | None = None
     cp_kv_cache_interleave_size: int = 1
     # Index of the first query token's top-k in the top-k buffer.
     topk_start: int = 0
@@ -326,8 +322,12 @@ def build_shardq_metadata(
             kv_gathered=True,
         )
     # The indexer wrote these tokens' top-k compactly after the decodes.
+    staged = metadata.hisparse_prefill
+    if staged is not None:
+        staged = replace(staged, req_ids=staged.req_ids[shardq.local_token_ids])
     shardq.attn_metadata = replace(
         metadata,
+        hisparse_prefill=staged,
         num_decodes=0,
         num_decode_tokens=0,
         req_id_per_token=metadata.req_id_per_token[
@@ -392,7 +392,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         attention_layer = vllm_config.compilation_config.static_forward_context[
             layer_names[0]
         ]
-        layer_prefill_backend = attention_layer.prefill_backend
+        layer_prefill_backend = (
+            None if self.use_hisparse else attention_layer.prefill_backend
+        )
         kv_cache_dtype = attention_layer.kv_cache_dtype
         self.q_data_type = self.model_config.dtype
         self._align_chunked_context_indptr = False
@@ -430,7 +432,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             device=device,
         )
         self.topk_mask_workspace: torch.Tensor | None = None
-        if _is_masked_mha_available(
+        if layer_prefill_backend is not None and _is_masked_mha_available(
             self.model_config.model_arch_config.total_num_attention_heads,
             self.mla_dims.kv_lora_rank,
             self.mla_dims.qk_nope_head_dim,
@@ -488,13 +490,17 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             )
         )
 
+    @property
+    def use_hisparse(self) -> bool:
+        return self.vllm_config.attention_config.hisparse_config is not None
+
     def _init_reorder_batch_threshold(
         self,
         reorder_batch_threshold: int | None = 1,
         supports_spec_as_decode: bool = False,
         supports_dcp_with_varlen: bool = False,
     ) -> None:
-        if self.vllm_config.attention_config.hisparse_config is not None:
+        if self.use_hisparse:
             reorder_batch_threshold = 1
         super()._init_reorder_batch_threshold(
             reorder_batch_threshold,
@@ -533,11 +539,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         common_attn_metadata: "CommonAttentionMetadata",
         num_decodes: int,
         num_prefills: int,
-        prefill_query_lens_cpu: torch.Tensor | None,
+        prefill_query_lens_cpu: torch.Tensor,
     ) -> "MLACommonPrefillMetadata.ChunkedContextMetadata | None":
-        if num_prefills == 0 or prefill_query_lens_cpu is None:
-            return None
-
         seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
         assert seq_lens_cpu is not None
         context_lens_cpu = self._context_lens_cpu[:num_prefills]
@@ -578,11 +581,6 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             treat_short_extends_as_decodes=not self.use_pcp,
             require_uniform=self.require_uniform_decodes,
         )
-        (
-            prefill_query_start_loc,
-            prefill_max_query_len,
-            prefill_query_lens_cpu,
-        ) = self._build_prefill_fields(common_attn_metadata, num_decodes, num_prefills)
         decode_max_query_len = 0
         if num_decodes:
             if common_attn_metadata.max_logits_per_req is not None:
@@ -611,10 +609,20 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 shardq_split = None
         prefill_max_seq_len = 0
         prefill: SparseMLAPrefillMetadata | None = None
-        if num_prefills > 0 and (
-            self._prefill_backend is not None
-            or self.vllm_config.attention_config.hisparse_config is not None
-        ):
+        hisparse_prefill = None
+        if num_prefills and self.use_hisparse:
+            hisparse_prefill = HiSparsePrefill.build(
+                common_attn_metadata,
+                self.kv_cache_spec.block_size,
+                num_decodes,
+                req_id_per_token[num_decode_tokens:],
+            )
+        elif num_prefills and self._prefill_backend is not None:
+            (
+                prefill_query_start_loc,
+                prefill_max_query_len,
+                prefill_query_lens_cpu,
+            ) = self._build_prefill_fields(common_attn_metadata, num_decodes)
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
             prefill_max_seq_len = int(
@@ -627,20 +635,6 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 num_prefills,
                 prefill_query_lens_cpu,
             )
-            staging_plan = None
-            if self.vllm_config.attention_config.hisparse_config is not None:
-                staging_plan = build_hisparse_prefill_staging_plan(
-                    block_table,
-                    common_attn_metadata.seq_lens[num_decodes:],
-                    self.kv_cache_spec.block_size,
-                    hisparse_staging_block_capacity(
-                        seq_lens_cpu[num_decodes : num_decodes + num_prefills],
-                        self.kv_cache_spec.block_size,
-                    ),
-                    first_request=num_decodes,
-                )
-                if chunked_context is not None:
-                    block_table = staging_plan.block_table
             route = self._prefill_route(
                 prefill_max_seq_len,
                 prefill_max_query_len,
@@ -658,11 +652,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 output_dtype=self.model_config.dtype,
                 prefill_backend=self._prefill_backend,
                 topk_mask_workspace=self.topk_mask_workspace,
-                host_staging_plan=staging_plan,
                 route=route,
             )
-            if self._prefill_backend is not None:
-                self._prefill_backend.prepare_metadata(prefill)
+            self._prefill_backend.prepare_metadata(prefill)
 
         metadata = self.metadata_cls(  # type: ignore[call-arg]
             num_reqs=common_attn_metadata.num_reqs,
@@ -683,6 +675,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             decode_max_query_len=decode_max_query_len,
             prefill_max_seq_len=prefill_max_seq_len,
             prefill=prefill,
+            hisparse_prefill=hisparse_prefill,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
         )
         if shardq_split is not None:
@@ -699,13 +692,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         chunked_context: "MLACommonPrefillMetadata.ChunkedContextMetadata | None",
         use_shardq: bool,
     ) -> SparseMLAPrefillRoute:
-        attention_config = self.vllm_config.attention_config
         # ShardQ's top-k are compact per rank, so its prefills run in forward_mqa.
-        if (
-            attention_config.sparse_mla_force_mqa
-            or attention_config.hisparse_config is not None
-            or use_shardq
-        ):
+        if self.vllm_config.attention_config.sparse_mla_force_mqa or use_shardq:
             return SparseMLAPrefillRoute.SPARSE_MQA
         if prefill_max_seq_len <= self.topk_tokens:
             # Dense MHA cannot be used under PCP+DCP.
@@ -767,23 +755,15 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
     def _build_prefill_fields(
         common_attn_metadata: "CommonAttentionMetadata",
         num_decodes: int,
-        num_prefills: int,
-    ) -> tuple[
-        torch.Tensor | None,  # prefill_query_start_loc
-        int,  # prefill_max_query_len
-        torch.Tensor | None,  # prefill_query_lens_cpu
-    ]:
-        if num_prefills == 0:
-            return None, 0, None
-
+    ) -> tuple[torch.Tensor, int, torch.Tensor]:
         offset = common_attn_metadata.query_start_loc[num_decodes]
         prefill_query_start_loc = (
             common_attn_metadata.query_start_loc[num_decodes:] - offset
         )
 
-        qsl_cpu = common_attn_metadata.query_start_loc_cpu
-        prefill_qsl_cpu = qsl_cpu[num_decodes:] - qsl_cpu[num_decodes]
-        prefill_query_lens = prefill_qsl_cpu[1:] - prefill_qsl_cpu[:-1]
+        prefill_query_lens = torch.diff(
+            common_attn_metadata.query_start_loc_cpu[num_decodes:]
+        )
         prefill_max_query_len = int(prefill_query_lens.max().item())
 
         return (
@@ -1180,7 +1160,6 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
 
         assert self.dcp_world_size == 1
         outputs = []
-        lses = []
         for batch in index_group.mqa_inputs(
             self.index_group_index, topk, attn_metadata
         ):
@@ -1190,7 +1169,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                 if isinstance(q, tuple)
                 else batch.select_query(q)
             )
-            out, lse = self._forward_mqa_kernel(
+            out, _ = self._forward_mqa_kernel(
                 query,
                 batch.kv_cache.view(kv_c_and_k_pe_cache.dtype),
                 batch.topk,
@@ -1199,13 +1178,8 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                 block_size=block_size,
                 is_decode=batch.rows.stop <= num_decode_tokens,
             )
-            if batch.topk.shape[0] == num_tokens:
-                return out, lse
             outputs.append(out)
-            if lse is not None:
-                lses.append(lse)
-        assert not lses or len(lses) == len(outputs)
-        return torch.cat(outputs), torch.cat(lses) if lses else None
+        return torch.cat(outputs) if len(outputs) > 1 else outputs[0], None
 
     def _forward_mqa_kernel(
         self,

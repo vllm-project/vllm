@@ -843,14 +843,14 @@ def _hisparse_fp8_mqa_inputs(
     prefill_inputs: Iterable[SparseMQAInput] = ()
     if workspace is not None:
         prefill = fp8.prefill
-        assert prefill is not None and metadata.prefill is not None
-        plan = metadata.prefill.host_staging_plan
-        assert plan is not None
-        kv_chunks = group.prefetch_fp8_kv(layer_index, plan, workspace, prefill.chunks)
+        assert prefill is not None and metadata.hisparse_prefill is not None
+        kv_chunks = group.prefetch_fp8_kv(
+            layer_index, metadata.hisparse_prefill.plan, workspace, prefill.chunks
+        )
         indices, counts = prefill.workspace_indices(topk, metadata, start=num_decode)
 
         def prefill_batches() -> Iterator[SparseMQAInput]:
-            for chunk, kv in zip(prefill.chunks, kv_chunks, strict=True):
+            for chunk, kv in kv_chunks:
                 rows = chunk.tokens_slice
                 local = slice(rows.start - num_decode, rows.stop - num_decode)
                 yield SparseMQAInput(rows, kv, (indices[local], counts[local]))
@@ -1084,19 +1084,15 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             for batch in index_group.mqa_inputs(
                 self.index_group_index, topk_indices, attn_metadata
             ):
-                out, lse = self._bf16_flash_mla_kernel(
+                out, _ = self._bf16_flash_mla_kernel(
                     batch.select_query(q),
                     batch.kv_cache,
                     batch.topk,
                     batch.valid_counts,
                     actual_num_heads,
                 )
-                if batch.topk.shape[0] == q.shape[0]:
-                    if q.shape[0] == attn_metadata.num_decode_tokens:
-                        return out, None
-                    return out, lse
                 outputs.append(out)
-            return torch.cat(outputs), None
+            return torch.cat(outputs) if len(outputs) > 1 else outputs[0], None
 
         block_table = attn_metadata.block_table
         # req_id_per_token covers the whole batch; slice it to the MQA tokens

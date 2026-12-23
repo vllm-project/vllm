@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from enum import Enum, auto
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 import torch
 
@@ -13,7 +14,7 @@ from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.utils.torch_utils import current_stream
-from vllm.v1.attention.backend import max_decode_query_len
+from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
@@ -21,7 +22,9 @@ from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparsePrefillStagingPlan,
     HiSparseTopKResult,
+    build_hisparse_prefill_staging_plan,
     create_hisparse_cache_handle,
+    hisparse_staging_block_capacity,
 )
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
@@ -31,16 +34,48 @@ if TYPE_CHECKING:
     )
 
 
-class StagedPrefill(NamedTuple):
-    kv_cache: torch.Tensor
-    block_table: torch.Tensor
+class KVSource(Enum):
+    HOT = auto()
+    DEVICE = auto()
+    STAGED = auto()
+
+
+@dataclass(slots=True)
+class HiSparsePrefill:
+    """A shared staging plan and the table row for each local prefill token."""
+
+    plan: HiSparsePrefillStagingPlan
     req_ids: torch.Tensor
+
+    @classmethod
+    def build(
+        cls,
+        cm: CommonAttentionMetadata,
+        block_size: int,
+        num_decodes: int,
+        prefill_req_ids: torch.Tensor,
+    ) -> HiSparsePrefill:
+        lengths = cm.seq_lens_cpu_upper_bound
+        assert lengths is not None
+        requests = slice(num_decodes, cm.num_reqs)
+        plan = build_hisparse_prefill_staging_plan(
+            cm.block_table_tensor[requests],
+            cm.seq_lens[requests],
+            block_size,
+            hisparse_staging_block_capacity(lengths[requests], block_size),
+            first_request=num_decodes,
+        )
+        req_ids = prefill_req_ids - num_decodes if num_decodes else prefill_req_ids
+        return cls(plan, req_ids)
 
 
 class FP8PrefillChunk(Protocol):
     req_start_idx: int
     workspace_starts: torch.Tensor
     chunk_tot_seqlen: int
+
+
+_Chunk = TypeVar("_Chunk", bound=FP8PrefillChunk)
 
 
 class SparseMQAInput:
@@ -288,22 +323,30 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         )
 
     def kv_batches(
-        self, layer_index: int, num_tokens: int, attn_metadata: Any
-    ) -> Iterator[tuple[slice, StagedPrefill | None]]:
-        """Yield device rows first, staging prefill only after decode consumes KV."""
-        num_decode = attn_metadata.num_decode_tokens
-        if (
-            num_decode >= num_tokens
-            or self.cache(layer_index).all_context_pages_on_device
-        ):
-            yield slice(0, num_tokens), None
-            return
-        if num_decode:
-            yield slice(0, num_decode), None
-        yield (
-            slice(num_decode, num_tokens),
-            self.stage_prefill_rows(layer_index, attn_metadata),
-        )
+        self, layer_index: int, num_tokens: int, num_decode: int
+    ) -> Iterator[tuple[slice, KVSource]]:
+        if num_decode >= num_tokens:
+            yield slice(0, num_tokens), KVSource.HOT
+        elif self.cache(layer_index).all_context_pages_on_device:
+            yield slice(0, num_tokens), KVSource.DEVICE
+        else:
+            if num_decode:
+                yield slice(0, num_decode), KVSource.HOT
+            yield slice(num_decode, num_tokens), KVSource.STAGED
+
+    def device_pages(
+        self, layer_index: int, num_reqs: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return resident pages and their table in request order."""
+        cache = self.cache(layer_index)
+        state_indices = cache.runtime.request_state_indices
+        assert cache.view is not None and cache.block_table is not None
+        assert state_indices is not None
+        return cache.view.cache, cache.block_table[state_indices[:num_reqs]]
+
+    def hot_unit_pages(self, layer_index: int) -> torch.Tensor:
+        runtime = self.cache(layer_index).runtime
+        return runtime.hot_units.view(-1, runtime.rows_per_unit, runtime.row_width)
 
     def mqa_inputs(
         self,
@@ -313,9 +356,11 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         *,
         return_valid_counts: bool = True,
     ) -> Iterator[SparseMQAInput]:
-        for rows, staged in self.kv_batches(layer_index, topk.shape[0], attn_metadata):
+        for rows, source in self.kv_batches(
+            layer_index, topk.shape[0], attn_metadata.num_decode_tokens
+        ):
             indices = topk if rows.stop - rows.start == topk.shape[0] else topk[rows]
-            if staged is None:
+            if source is not KVSource.STAGED:
                 physical = self.convert_logical_to_physical_topk(
                     layer_index,
                     indices,
@@ -325,10 +370,12 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
                 )
                 kv_cache = self.physical_kv_cache(layer_index)
             else:
-                kv_cache, block_table, req_ids = staged
+                kv_cache, table, req_ids = self.stage_prefill_rows(
+                    layer_index, attn_metadata.hisparse_prefill
+                )
                 physical = triton_convert_req_index_to_global_index(
                     req_ids,
-                    block_table,
+                    table,
                     indices,
                     BLOCK_SIZE=attn_metadata.block_size,
                     NUM_TOPK_TOKENS=topk.shape[1],
@@ -336,27 +383,27 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
                 )
             yield SparseMQAInput(rows, kv_cache, physical)
 
-    def stage_prefill_rows(self, layer_index: int, attn_metadata: Any) -> StagedPrefill:
+    def stage_prefill_rows(
+        self, layer_index: int, prefill: HiSparsePrefill | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert prefill is not None
         cache = self.cache(layer_index)
-        staging_plan = attn_metadata.prefill.host_staging_plan
-        assert staging_plan is not None
         runtime = cache.runtime
-        host_rows = runtime.host_cache.view(
-            -1, attn_metadata.block_size, runtime.row_width
+        plan = prefill.plan
+        host_rows = runtime.host_cache.view(-1, plan.block_size, runtime.row_width)
+        return (
+            cache.stage_prefill_rows(host_rows, plan),
+            plan.block_table,
+            prefill.req_ids,
         )
-        staged_cache = cache.stage_prefill_rows(host_rows, staging_plan)
-        req_ids = attn_metadata.req_id_per_token[attn_metadata.num_decode_tokens :]
-        if staging_plan.first_request > 0:
-            req_ids = req_ids - staging_plan.first_request
-        return StagedPrefill(staged_cache, staging_plan.block_table, req_ids)
 
     def prefetch_fp8_kv(
         self,
         layer_index: int,
         plan: HiSparsePrefillStagingPlan,
         workspace: torch.Tensor,
-        chunks: Sequence[FP8PrefillChunk],
-    ) -> Iterator[torch.Tensor]:
+        chunks: Sequence[_Chunk],
+    ) -> Iterator[tuple[_Chunk, torch.Tensor]]:
         """Start the first gather now and wait only when its KV is consumed."""
         cache = self.cache(layer_index)
         cache.ensure_prefill_gpu_sources(plan)
@@ -387,13 +434,13 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
 
         first = gather(chunks[0])
 
-        def consume() -> Iterator[torch.Tensor]:
+        def consume() -> Iterator[tuple[_Chunk, torch.Tensor]]:
             # All chunks reuse the same workspace. Queue the next gather
             # only after the caller has enqueued the previous attention.
             for i, chunk in enumerate(chunks):
                 kv = first if i == 0 else gather(chunk)
                 ready.wait()
-                yield kv
+                yield chunk, kv
 
         return consume()
 

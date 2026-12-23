@@ -23,14 +23,10 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
+    HiSparsePrefill,
+    KVSource,
     SparseMLAIndexGroupBuilder,
     get_sparse_mla_index_group_max_rows,
-)
-from vllm.v1.hisparse.runtime import (
-    HiSparsePrefillStagingPlan,
-    HiSparseRuntime,
-    build_hisparse_prefill_staging_plan,
-    hisparse_staging_block_capacity,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -41,6 +37,7 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_max_workspace_size,
 )
 from .qsa_metadata import (
+    QSAPagedInput,
     QSAPagedRows,
     Qwen4ExpQSANvidiaMetadata,
     Qwen4ExpQSANvidiaMetadataBuilder,
@@ -191,13 +188,6 @@ def build_qsa_hisparse_index_group(
     return group
 
 
-@dataclass
-class Qwen4ExpQSAHiSparsePrefillMetadata:
-    host_staging_plan: HiSparsePrefillStagingPlan
-    # PrimTS over the prefill rows alone (SM100 NVFP4).
-    nvfp4_primts: QSAPrimTSMetadata | None
-
-
 @dataclass(kw_only=True)
 class Qwen4ExpQSAHiSparseMetadata(Qwen4ExpQSANvidiaMetadata):
     """The batch fields `HiSparseMLAIndexGroup` reads."""
@@ -206,9 +196,10 @@ class Qwen4ExpQSAHiSparseMetadata(Qwen4ExpQSANvidiaMetadata):
     block_size: int
     req_id_per_token: torch.Tensor
     query_start_loc: torch.Tensor
-    prefill: Qwen4ExpQSAHiSparsePrefillMetadata | None
+    hisparse_prefill: HiSparsePrefill | None
     decode_rows: QSADecodeRows
-    # PrimTS over the relabeled decode rows (SM100 NVFP4).
+    # Separate PrimTS plans for relabeled decode and staged prefill (SM100 NVFP4).
+    prefill_nvfp4_primts: QSAPrimTSMetadata | None = None
     decode_nvfp4_primts: QSAPrimTSMetadata | None = None
     topk_start: int = 0
 
@@ -296,11 +287,12 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
                 workspace_buffer=self._decode_workspace(),
                 cache_group=tuple(self.layer_names),
             )
-        prefill = None
+        req_ids = cm.token_to_req_indices(self.token_to_req_buffer)
+        prefill = prefill_primts = None
         if num_decodes < cm.num_reqs:
-            seq_lens_cpu = cm.seq_lens_cpu_upper_bound
-            assert seq_lens_cpu is not None
-            prefill_primts = None
+            prefill = HiSparsePrefill.build(
+                cm, block_size, num_decodes, req_ids[num_decode_tokens:]
+            )
             if self.use_primts:
                 query_offsets = cm.query_start_loc_cpu[num_decodes : cm.num_reqs + 1]
                 assert metadata.nvfp4_primts is not None
@@ -321,32 +313,17 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
                     cache_group=tuple(self.layer_names),
                     workspace_buffer=metadata.nvfp4_primts.workspace_buffer,
                 )
-            prefill = Qwen4ExpQSAHiSparsePrefillMetadata(
-                build_hisparse_prefill_staging_plan(
-                    cm.block_table_tensor[num_decodes:],
-                    cm.seq_lens[num_decodes:],
-                    block_size,
-                    hisparse_staging_block_capacity(
-                        seq_lens_cpu[num_decodes:], block_size
-                    ),
-                    first_request=num_decodes,
-                ),
-                prefill_primts,
-            )
         return Qwen4ExpQSAHiSparseMetadata(
             **vars(metadata),
             num_reqs=cm.num_reqs,
             block_size=block_size,
-            req_id_per_token=cm.token_to_req_indices(self.token_to_req_buffer),
+            req_id_per_token=req_ids,
             query_start_loc=cm.query_start_loc,
-            prefill=prefill,
+            hisparse_prefill=prefill,
+            prefill_nvfp4_primts=prefill_primts,
             decode_rows=self.decode_rows,
             decode_nvfp4_primts=decode_primts,
         )
-
-
-def _decode_pages(runtime: HiSparseRuntime) -> torch.Tensor:
-    return runtime.hot_units.view(-1, runtime.rows_per_unit, runtime.row_width)
 
 
 def hisparse_decode_paged_cache(
@@ -355,25 +332,33 @@ def hisparse_decode_paged_cache(
     """The paged K/V view and block table used for decode warmup."""
     runtime = owner.index_group.cache(0).runtime
     return (
-        owner.impl.kv_view(_decode_pages(runtime)),
+        owner.impl.kv_view(owner.index_group.hot_unit_pages(0)),
         runtime.index_group.shared_topk.physical_topk_indices,
     )
 
 
-def _paged_metadata(
-    metadata: Qwen4ExpQSANvidiaMetadata, block_table: torch.Tensor, page_size: int
-) -> Qwen4ExpQSANvidiaMetadata:
+def _paged_input(
+    metadata: Qwen4ExpQSAHiSparseMetadata,
+    block_table: torch.Tensor,
+    page_size: int,
+    *,
+    staged: bool,
+) -> QSAPagedInput:
     """Bound the FlashInfer plans' KV length by the table they read."""
     kv_len = block_table.shape[1] * page_size
-    primts = metadata.nvfp4_primts
+    primts = metadata.prefill_nvfp4_primts if staged else metadata.nvfp4_primts
     if primts is not None and kv_len < primts.max_seq_len:
         primts = replace(primts, max_seq_len=kv_len)
     prefill = metadata.flashinfer_prefill
     if prefill is not None and kv_len < prefill.max_seq_len_kv:
         prefill = replace(prefill, max_seq_len_kv=kv_len)
-    return replace(
-        metadata,
+    seq_lens = metadata.seq_lens
+    assert seq_lens is not None
+    return QSAPagedInput(
         block_table=block_table,
+        seq_lens=seq_lens[metadata.num_decodes :] if staged else seq_lens,
+        num_decodes=0 if staged else metadata.num_decodes,
+        num_decode_tokens=0 if staged else metadata.num_decode_tokens,
         nvfp4_primts=primts,
         flashinfer_prefill=prefill,
     )
@@ -383,36 +368,23 @@ def hisparse_qsa_inputs(
     group: HiSparseMLAIndexGroup,
     rows: QSAPagedRows,
     metadata: Qwen4ExpQSAHiSparseMetadata,
-) -> Iterator[tuple[QSAPagedRows, torch.Tensor, Qwen4ExpQSANvidiaMetadata]]:
+) -> Iterator[tuple[QSAPagedRows, torch.Tensor, QSAPagedInput]]:
     """Map each KV batch to QSA's paged block IDs and query positions."""
-    cache = group.cache(0)
-    runtime = cache.runtime
-    for span, staged in group.kv_batches(0, rows.query.shape[0], metadata):
-        if staged is not None:
-            assert metadata.prefill is not None and metadata.seq_lens is not None
-            prefill = replace(
-                metadata,
-                seq_lens=metadata.seq_lens[metadata.num_decodes :],
-                num_decodes=0,
-                num_decode_tokens=0,
-                nvfp4_primts=metadata.prefill.nvfp4_primts,
-            )
+    for span, source in group.kv_batches(
+        0, rows.query.shape[0], metadata.num_decode_tokens
+    ):
+        if source is KVSource.STAGED:
+            kv, table, req_ids = group.stage_prefill_rows(0, metadata.hisparse_prefill)
             yield (
-                replace(rows[span], token_to_req=staged.req_ids),
-                staged.kv_cache,
-                _paged_metadata(prefill, staged.block_table, metadata.block_size),
+                replace(rows[span], token_to_req=req_ids),
+                kv,
+                _paged_input(metadata, table, kv.shape[1], staged=True),
             )
-        elif span.stop > metadata.num_decode_tokens:
-            state_indices = runtime.request_state_indices
-            assert cache.view is not None and cache.block_table is not None
-            assert state_indices is not None
-            table = cache.block_table[state_indices[: metadata.num_reqs]]
-            yield (
-                rows,
-                cache.view.cache,
-                _paged_metadata(metadata, table, cache.view.block_size),
-            )
+        elif source is KVSource.DEVICE:
+            kv, table = group.device_pages(0, metadata.num_reqs)
+            yield rows, kv, _paged_input(metadata, table, kv.shape[1], staged=False)
         else:
+            pages = group.hot_unit_pages(0)
             decode = rows[span]
             logical_units = group.logical_topk_indices[span]
             assert metadata.seq_lens is not None
@@ -422,12 +394,11 @@ def hisparse_qsa_inputs(
                 decode.positions,
                 decode.token_to_req,
                 metadata.seq_lens,
-                runtime.rows_per_unit,
+                pages.shape[1],
                 logical_units,
                 decode_rows,
             )
             group.set_logical_topk_ready(0)
-            assert span.stop <= runtime.max_swap_rows
             hot_units = group.convert_logical_to_physical_topk(
                 0,
                 logical_units,
@@ -443,9 +414,8 @@ def hisparse_qsa_inputs(
                     positions=decode_rows.positions[span],
                     token_to_req=decode_rows.token_to_req[span],
                 ),
-                _decode_pages(runtime),
-                replace(
-                    metadata,
+                pages,
+                QSAPagedInput(
                     block_table=hot_units,
                     seq_lens=decode_rows.seq_lens[span],
                     num_decodes=span.stop,

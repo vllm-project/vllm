@@ -273,6 +273,7 @@ def test_hisparse_forward_reads_physical_caches(
     for fake, rows in ((state, num_decodes or num_tokens), (prefill_state, 4)):
         fake.kv_indptr.copy_(torch.arange(fake.kv_indptr.numel()).clamp(max=rows))
     meta = SimpleNamespace(
+        hisparse_prefill=None,
         num_decode_tokens=num_decodes,
         topk_start=0,
         block_size=BLOCK_SIZE,
@@ -326,11 +327,7 @@ def test_builder_plans_hisparse_prefill_rows_separately(
     builder.prefill_state = prefill_state
     builder._batch_rows = torch.arange(16, dtype=torch.int32)
     metadata = object.__new__(sm90_mod.FlashInferMLASparseSM90Metadata)
-    metadata.prefill = (
-        SimpleNamespace(route=SparseMLAPrefillRoute.SPARSE_MQA)
-        if num_decodes < num_tokens
-        else None
-    )
+    metadata.prefill = None
     metadata.req_id_per_token = None
     metadata.num_prefills = int(num_decodes < num_tokens)
     metadata.num_decode_tokens = num_decodes

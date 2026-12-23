@@ -75,18 +75,24 @@ class Qwen4ExpQSAFlashInferPrefillMetadata:
     workspace_size: int
 
 
-@dataclass
-class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
-    num_actual_tokens: int
-    max_query_len: int
+@dataclass(kw_only=True)
+class QSAPagedInput:
+    """The page table and kernel plans for one call over QSAPagedRows."""
+
     block_table: torch.Tensor
-    slot_mapping: torch.Tensor
     # Decode requests lead the batch.
     num_decodes: int
     num_decode_tokens: int
     flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
     nvfp4_primts: QSAPrimTSMetadata | None = None
     seq_lens: torch.Tensor | None = None
+
+
+@dataclass
+class Qwen4ExpQSANvidiaMetadata(QSAPagedInput, AttentionMetadata):
+    num_actual_tokens: int
+    max_query_len: int
+    slot_mapping: torch.Tensor
 
 
 class Qwen4ExpQSANvidiaMetadataBuilder(

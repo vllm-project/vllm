@@ -49,7 +49,6 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
     GLOBAL_TOPK_MASK_MAX_BYTES,
     SparseMLACommonImpl,
     SparseMLACommonMetadataBuilder,
-    SparseMLAPrefillMetadata,
     _is_masked_mha_available,
     _masked_mha_workspace_fits,
     _topk_mask_shape,
@@ -553,12 +552,10 @@ def test_layer_takes_mha_for_mha_routes(route, uses_mha):
         (2048, {}, _DENSE),
         (2049, {}, _MASKED),
         (2048, {"force_mqa": True}, _MQA),
-        (2048, {"hisparse": True}, _MQA),
         (2048, {"pcp": True, "dcp": 2}, _MQA),
         (2048, {"dcp": 2}, _DENSE),
         (8192, {}, _MASKED),
         (8192, {"force_mqa": True}, _MQA),
-        (8192, {"hisparse": True}, _MQA),
         (8192, {"shardq": True}, _MQA),
         (8192, {"dcp": 2}, _MQA),
         (8192, {"context": True}, _MQA),
@@ -576,7 +573,6 @@ def test_prefill_route(seq_len, overrides, expected):
     builder.vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(
             sparse_mla_force_mqa=overrides.get("force_mqa", False),
-            hisparse_config=object() if overrides.get("hisparse") else None,
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
@@ -4736,7 +4732,12 @@ def test_hisparse_mixed_batch_row_split(
     metadata = builder.build(
         common_prefix_len=0, common_attn_metadata=common_attn_metadata
     )
-    assert isinstance(metadata.prefill, SparseMLAPrefillMetadata)
+    assert metadata.prefill is None
+    assert metadata.hisparse_prefill is not None
+    torch.testing.assert_close(
+        metadata.hisparse_prefill.req_ids,
+        metadata.req_id_per_token[4:] - 2,
+    )
 
     # Per-token sparse indices bounded by each token's position, with unique
     # offsets and -1 padding (same construction as the decode parity test).
@@ -4898,9 +4899,10 @@ def test_hisparse_mixed_batch_row_split(
     )
     reference, _ = impl._bf16_flash_mla_kernel(q, kv_cache, ref_topk, ref_topk_length)
 
-    backend_output, _ = impl._forward_bf16_kv(
+    backend_output, lse = impl._forward_bf16_kv(
         q, kv_pool, sparse_indices, metadata, q.shape[1]
     )
+    assert lse is None
     torch.testing.assert_close(backend_output, reference, rtol=0.01, atol=0.01)
 
     # The SM120 kernel consumes padded indices without a separate length tensor.
@@ -5512,6 +5514,7 @@ def test_sparse_mqa_hisparse_lanes(monkeypatch, num_decode_tokens, all_device, s
     staged = torch.zeros(3, block_size, head_dim, dtype=torch.bfloat16)
     q = torch.arange(num_tokens, dtype=torch.float32).view(num_tokens, 1, 1)
     metadata = SimpleNamespace(
+        hisparse_prefill=None,
         num_decode_tokens=num_decode_tokens,
         block_size=block_size,
         topk_start=0,
@@ -6633,11 +6636,16 @@ def test_bf16_dcp_filters_topk_and_neutralizes_empty_rows(monkeypatch):
 
 def test_hisparse_prefill_reuses_builder_staging_plan():
     """Every layer must reuse the batch plan instead of synchronizing to dedupe."""
-    plan = SimpleNamespace(
-        block_table=torch.tensor([[0]], dtype=torch.int32),
-        ensure_gpu_sources=MagicMock(),
-        first_request=0,
+    cm = create_common_attn_metadata(
+        BatchSpec(seq_lens=[4, 3, 2], query_lens=[1, 2, 2]),
+        block_size=1,
+        device=torch.device("cpu"),
+        arange_block_indices=True,
     )
+    staging = index_group_module.HiSparsePrefill.build(
+        cm, 1, 1, torch.tensor([1, 1, 2, 2], dtype=torch.int32)
+    )
+    plan = staging.plan
     staged = torch.empty((1, 1, 8))
     calls = []
 
@@ -6647,51 +6655,28 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
 
     source = torch.empty((1, 8))
     device_cache = torch.empty((1, 1, 8))
-    device_block_table = torch.tensor([[1]], dtype=torch.int32)
+    device_block_table = torch.zeros_like(cm.block_table_tensor)
     cache = _StubHiSparseCacheHandle(
         runtime=SimpleNamespace(
             gather_prefill_cache=gather,
             host_cache=source,
             row_width=8,
-            request_state_indices=torch.tensor([0], dtype=torch.int32),
+            request_state_indices=torch.arange(3, dtype=torch.int32),
         ),
         view=SimpleNamespace(cache=device_cache, block_size=1),
         block_table=device_block_table,
     )
-    ensure_offsets = []
-    original_ensure = cache.ensure_prefill_gpu_sources
-
-    def record_ensure(plan):
-        ensure_offsets.append(plan.first_request)
-        return original_ensure(plan)
-
-    cache.ensure_prefill_gpu_sources = record_ensure  # type: ignore[method-assign]
     index_group = object.__new__(HiSparseMLAIndexGroup)
-    index_group.caches = [cache]
-    metadata = SimpleNamespace(
-        block_size=1,
-        num_decodes=0,
-        num_decode_tokens=0,
-        seq_lens=torch.tensor([1], dtype=torch.int32),
-        prefill=SimpleNamespace(host_staging_plan=plan),
-        req_id_per_token=torch.tensor([0], dtype=torch.int32),
+    index_group.caches = [cache, cache]
+    for layer_index in range(2):
+        result, table, req_ids = index_group.stage_prefill_rows(layer_index, staging)
+        assert result is staged
+        assert table is plan.block_table
+        assert req_ids is staging.req_ids
+    torch.testing.assert_close(
+        staging.req_ids, torch.tensor([0, 0, 1, 1], dtype=torch.int32)
     )
-
-    result, block_table, request_ids = index_group.stage_prefill_rows(0, metadata)
-
-    assert result is staged
-    assert block_table is plan.block_table
-    torch.testing.assert_close(request_ids, metadata.req_id_per_token)
-    assert calls == [(source.data_ptr(), plan, device_cache)]
-    assert ensure_offsets == [0]
-
-    cache.runtime.request_state_indices = torch.tensor([0, 1, 2], dtype=torch.int32)
-    plan.first_request = 1
-    metadata.req_id_per_token = torch.tensor([1, 2], dtype=torch.int32)
-    _, _, request_ids = index_group.stage_prefill_rows(0, metadata)
-    torch.testing.assert_close(request_ids, torch.tensor([0, 1], dtype=torch.int32))
-    assert ensure_offsets == [0, 1]
-    assert calls[-1] == (source.data_ptr(), plan, device_cache)
+    assert calls == [(source.data_ptr(), plan, device_cache)] * 2
 
 
 class _SparseMLACommonBuilder(SparseMLACommonMetadataBuilder[SparseMLACommonMetadata]):
@@ -6773,11 +6758,9 @@ def test_hisparse_prefill_staging_plan_without_dense_prefill_backend(
     )
 
     assert metadata.num_prefills == 1
-    assert metadata.prefill is not None
-    assert metadata.prefill.prefill_backend is None
-    assert metadata.prefill.route is SparseMLAPrefillRoute.SPARSE_MQA
-    plan = metadata.prefill.host_staging_plan
-    assert plan is not None
+    assert metadata.prefill is None
+    assert metadata.hisparse_prefill is not None
+    plan = metadata.hisparse_prefill.plan
     assert plan.block_size == block_size
     num_blocks = cdiv(seq_len, block_size)
     num_staged_rows = num_blocks * block_size
@@ -6841,7 +6824,8 @@ def test_hisparse_fp8_prefill_gather_uses_dedicated_stream(monkeypatch):
     prefill_stream.wait_stream.assert_called_once_with(compute_stream)
     ready.record.assert_called_once_with(prefill_stream)
     ready.wait.assert_not_called()
-    (result,) = chunks
+    ((gathered, result),) = chunks
+    assert gathered is chunk
     ready.wait.assert_called_once_with()
     assert result.data_ptr() == dst.data_ptr()
     gather.assert_called_once()

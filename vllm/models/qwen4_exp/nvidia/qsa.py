@@ -83,6 +83,7 @@ from .qsa_hisparse import (
 )
 from .qsa_indexer import QSAIndexer
 from .qsa_metadata import (
+    QSAPagedInput,
     QSAPagedRows,
     Qwen4ExpQSANvidiaMetadata,
     Qwen4ExpQSANvidiaMetadataBuilder,
@@ -363,7 +364,7 @@ class Qwen4ExpQSAImpl(
         layer: torch.nn.Module,
         rows: QSAPagedRows,
         kv_cache: torch.Tensor,
-        metadata: Qwen4ExpQSANvidiaMetadata,
+        metadata: QSAPagedInput,
         *,
         use_prefill_config: bool,
     ) -> None:
