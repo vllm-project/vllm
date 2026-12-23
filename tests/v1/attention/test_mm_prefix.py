@@ -917,7 +917,7 @@ def test_xpu_mm_prefix_backend_selection(
 
 @pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
 @pytest.mark.parametrize("clamp_window", [False, True])
-@pytest.mark.parametrize("sliding_window", [None, 128])
+@pytest.mark.parametrize("sliding_window", [None, 64])
 def test_xpu_flash_attn_mm_prefix_matches_reference(clamp_window, sliding_window):
     """End-to-end XPU FlashAttentionImpl.forward with mm_prefix_query_range_tensor
     matches the float32 dense reference."""
