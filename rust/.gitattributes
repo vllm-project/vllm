@@ -1,2 +1,3 @@
 src/chat/src/renderer/deepseek_v32/fixtures/** linguist-generated=true
 src/chat/tests/templates/** linguist-vendored=true
+src/chat/tests/grammar_replay/*.jsonl linguist-generated=true
