@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Prefetch hints driven through a real Scheduler + OffloadingConnector pair.
 
-`test_prefetch.py` covers the arithmetic of a hint, and the tiering manager's
-tests cover the job a hint runs. What is covered here is the wiring: a hint
-that arrives on a request is turned into keys and positions and handed to the
-manager's `prefetch()`, once per hint, and the connector keeps no state of its
-own for it -- the manager owns the job's lifetime.
+The tiering manager's tests cover the job a hint runs. What is covered here is
+the wiring: a hint that arrives on a request is expressed as the load it
+precedes, named by the load path's own chunk-range rule, and handed to the
+manager's `prefetch()`, once per `cpu.prefetch` action, and the connector keeps
+no state of its own for it -- the manager owns the job's lifetime.
 """
 
 import torch
@@ -17,12 +17,11 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.utils import EOS_TOKEN_ID
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.prefetch import (
-    plan_prefetch,
-)
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import get_offload_group_idx
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu.hints import PREFETCH_ACTION_TYPE
 
 BLOCK_SIZE = 4
@@ -56,40 +55,43 @@ def make_runner(
     return runner
 
 
-def prefetch_envelope(hashes):
+def attention_layer():
+    return AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+    )
+
+
+def prefetch_envelope(hint_sets):
     return KvHintsEnvelope(
         protocol_version="0.1",
         message_id="hint-1",
         actions=[
             KvHintAction(
-                action_id="prefetch-1",
+                action_id=f"prefetch-{i}",
                 action_type=PREFETCH_ACTION_TYPE,
                 action_version=PREFETCH_ACTION_VERSION,
                 payload={"block_hashes": [h.hex() for h in hashes]},
             )
+            for i, hashes in enumerate(hint_sets)
         ],
     )
 
 
 def plan_for(runner, hashes):
     """The keys and positions the connector should build for these hashes."""
-    cs = runner.connector_scheduler
-    plan = plan_prefetch(
-        hashes,
-        tokens_per_hash=cs.config.tokens_per_hash,
-        hashes_per_chunk={
-            group.group_idx: group.hashes_per_chunk
-            for group in cs.config.kv_group_configs
-        },
-        load_window=cs._prefetch_load_window,
-    )
+    plan = runner.connector_scheduler._plan_prefetch(hashes)
     assert plan is not None
     return plan
 
 
-def add_hint(runner, hashes, req_id="carrier"):
+def add_hint(runner, *hint_sets, req_id="carrier"):
     runner.new_request(
-        token_ids=CARRIER_TOKENS, req_id=req_id, kv_hints=prefetch_envelope(hashes)
+        token_ids=CARRIER_TOKENS,
+        req_id=req_id,
+        kv_hints=prefetch_envelope(hint_sets),
     )
 
 
@@ -123,15 +125,7 @@ def test_hint_keys_a_sliding_window_group_only_where_it_loads(request_runner):
     runner = make_runner(
         request_runner,
         kv_cache_groups=[
-            make_kv_cache_group(
-                ["layer0"],
-                AttentionSpec(
-                    block_size=BLOCK_SIZE,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
+            make_kv_cache_group(["layer0"], attention_layer()),
             make_kv_cache_group(
                 ["layer1"],
                 sliding_window_layer(
@@ -160,13 +154,62 @@ def test_hint_keys_a_sliding_window_group_only_where_it_loads(request_runner):
     assert windowed_positions == [28, 32]
 
 
+def test_a_dflash_hint_keys_the_anchor_load(request_runner):
+    runner = make_runner(
+        request_runner,
+        kv_cache_groups=[
+            make_kv_cache_group(["layer0"], attention_layer()),
+            make_kv_cache_group(
+                ["draft"],
+                DFlashSlidingWindowManager.layer_config(
+                    attention_layer(),
+                    sliding_window=2 * BLOCK_SIZE,
+                ),
+            ),
+        ],
+    )
+
+    add_hint(runner, HINT_HASHES)
+
+    keys, positions = handed_over(runner)[0]
+    # 32 hinted tokens with a 7-token reach: the drafter reads chunks 6 and 7.
+    draft_positions = [
+        position
+        for key, position in zip(keys, positions)
+        if get_offload_group_idx(key) == 1
+    ]
+    assert draft_positions == [28, 32]
+
+
 def test_a_hint_without_a_whole_chunk_is_declined(request_runner):
     runner = make_runner(request_runner, blocks_per_chunk=2)
 
     add_hint(runner, HINT_HASHES[:1])
-    run_carrier(runner)
 
     assert handed_over(runner) == []
+
+
+def test_a_hint_stops_at_a_boundary_every_group_shares(request_runner):
+    """A hint ends where the load's end is a whole chunk in every group."""
+    runner = make_runner(request_runner)
+    cs = runner.connector_scheduler
+    config = cs.config
+    assert config.tokens_per_hash == BLOCK_SIZE
+    group = config.kv_group_configs[0]
+    cs.config = config._replace(
+        kv_group_configs=(
+            group._replace(tokens_per_chunk=2 * BLOCK_SIZE, hashes_per_chunk=2),
+            group._replace(
+                group_idx=1, tokens_per_chunk=4 * BLOCK_SIZE, hashes_per_chunk=4
+            ),
+        )
+    )
+
+    # Six hashes: the longest prefix whole in both groups is four hashes,
+    # ending at token 16; the two groups key 2 and 1 chunks of it.
+    assert cs._plan_prefetch(HINT_HASHES[:6]) is not None
+    assert plan_for(runner, HINT_HASHES[:6])[1] == (8, 16, 16)
+    assert cs._plan_prefetch(HINT_HASHES[:2]) is None
 
 
 def test_each_hint_is_handed_over_once(request_runner):
@@ -180,6 +223,41 @@ def test_each_hint_is_handed_over_once(request_runner):
         plan_for(runner, HINT_HASHES[:2]),
         plan_for(runner, HINT_HASHES[2:4]),
     ]
+
+
+def test_every_prefetch_action_is_handed_over(request_runner):
+    runner = make_runner(request_runner, blocks_per_chunk=2)
+
+    add_hint(runner, HINT_HASHES[:4], HINT_HASHES[4:])
+
+    assert handed_over(runner) == [
+        plan_for(runner, HINT_HASHES[:4]),
+        plan_for(runner, HINT_HASHES[4:]),
+    ]
+
+
+def test_a_connector_that_does_not_read_ignores_hints(request_runner):
+    runner = make_runner(request_runner)
+    runner.connector_scheduler.access_mode = OffloadAccessMode.WRITE
+
+    add_hint(runner, HINT_HASHES[:2])
+
+    assert handed_over(runner) == []
+
+
+def test_a_hint_the_manager_refuses_does_not_fail_its_carrier(request_runner):
+    runner = make_runner(request_runner, blocks_per_chunk=2)
+    runner.manager.prefetch.side_effect = [RuntimeError("advisory hint"), None]
+
+    add_hint(runner, HINT_HASHES[:2], HINT_HASHES[2:4])
+    run_carrier(runner)
+
+    # The refused hint is logged and the next one still handed over.
+    assert handed_over(runner) == [
+        plan_for(runner, HINT_HASHES[:2]),
+        plan_for(runner, HINT_HASHES[2:4]),
+    ]
+    assert "carrier" not in runner.connector_scheduler._req_status
 
 
 def test_a_hint_leaves_no_state_for_the_connector_to_keep(request_runner):
