@@ -546,7 +546,7 @@ class KernelConfig:
     - "aiter": Use AMD AITer kernels (ROCm only)
     - "aiter_mega_moe": Use the AITER MegaMoE fused dispatch/GEMM/combine
       kernel (ROCm gfx950, requires DP+EP with a MoRI all2all backend;
-    DeepSeek-V4 and V4.1 only)
+      DeepSeek-V4 and V4.1 only)
     - "aiter_mega_moe_tp": Opt-in true-TP AITER MegaMoeTP with native FP8
       shared experts (gfx950, original DeepSeek-V4-Pro, TP8/DP1/PP1)
     - "aiter_triton_mxfp4_bf16": Use the AITER Triton MXFP4 W4A16
