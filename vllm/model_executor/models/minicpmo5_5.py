@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MiniCPM-o 5 series multimodal understanding with a Qwen3.5 MoE backbone."""
+"""MiniCPM-o 5.5 multimodal understanding with a Qwen3.5 MoE backbone."""
 
 from collections.abc import Iterable, Mapping
 from functools import cached_property
@@ -31,9 +31,9 @@ from .qwen3_5 import Qwen3_5_MoeMixtureOfExperts
 from .utils import WeightsMapper, maybe_prefix
 
 
-class MiniCPMO5ImageProcessor(MiniCPMV4_6ImageProcessor):
+class MiniCPMO5_5ImageProcessor(MiniCPMV4_6ImageProcessor):
     def find_best_resize(self, image_size, scale_resolution, patch_size, **kwargs):
-        # O5 always aligns both dimensions to four patches. The requested
+        # MiniCPM-o 5.5 aligns both dimensions to four patches. The requested
         # downsampling changes the token count, not the input pixel grid.
         if "downsample_mode" in kwargs:
             kwargs["downsample_mode"] = "16x"
@@ -42,7 +42,7 @@ class MiniCPMO5ImageProcessor(MiniCPMV4_6ImageProcessor):
         )
 
 
-class MiniCPMO5ProcessingInfo(MiniCPMOProcessingInfo, MiniCPMV4_7ProcessingInfo):
+class MiniCPMO5_5ProcessingInfo(MiniCPMOProcessingInfo, MiniCPMV4_7ProcessingInfo):
     def _get_checkpoint_image_processor(self, **kwargs: object):
         return self.get_image_processor(**kwargs)
 
@@ -70,7 +70,7 @@ class MiniCPMO5ProcessingInfo(MiniCPMOProcessingInfo, MiniCPMV4_7ProcessingInfo)
         # The vision path expects fused NaViT patches and target_sizes, while
         # the checkpoint's omni processor returns a nested per-image list.
         config = self.get_hf_config()
-        return MiniCPMO5ImageProcessor(
+        return MiniCPMO5_5ImageProcessor(
             patch_size=config.vision_config.patch_size,
             scale_resolution=config.slice_config.scale_resolution,
             max_slice_nums=self.get_image_max_slice_num(),
@@ -81,7 +81,7 @@ class MiniCPMO5ProcessingInfo(MiniCPMOProcessingInfo, MiniCPMV4_7ProcessingInfo)
         return self._image_processor
 
 
-class MiniCPMO5MultiModalProcessor(
+class MiniCPMO5_5MultiModalProcessor(
     MiniCPMOMultiModalProcessor, MiniCPMV4_7MultiModalProcessor[MiniCPMOProcessingInfo]
 ):
     def _get_mm_fields_config(
@@ -97,11 +97,11 @@ class MiniCPMO5MultiModalProcessor(
 
 
 @MULTIMODAL_REGISTRY.register_processor(
-    MiniCPMO5MultiModalProcessor,
-    info=MiniCPMO5ProcessingInfo,
+    MiniCPMO5_5MultiModalProcessor,
+    info=MiniCPMO5_5ProcessingInfo,
     dummy_inputs=MiniCPMODummyInputsBuilder,
 )
-class MiniCPMO5_0(
+class MiniCPMO5_5(
     MiniCPMOAudioMixin,
     MiniCPMV4_7ForConditionalGeneration,
     Qwen3_5_MoeMixtureOfExperts,
@@ -113,13 +113,7 @@ class MiniCPMO5_0(
         orig_to_new_prefix={
             "llm.": "language_model.",
             "vpm.vit_merger.": "vit_merger.",
-            "resampler.mlp.0.mlp.0.": "merger.mlp.0.linear_1.",
-            "resampler.mlp.0.mlp.2.": "merger.mlp.0.linear_2.",
             "resampler.": "merger.",
-            # The window merger uses pre_norm and linear_1/2 instead of
-            # the original SigLIP block's second norm and MLP.
-            "vit_merger.layer_norm2.": None,
-            "vit_merger.mlp.": None,
             "tts.": None,
         }
     )
@@ -136,7 +130,7 @@ class MiniCPMO5_0(
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("audio"):
-            return MiniCPMO5ProcessingInfo.audio_pattern
+            return MiniCPMO5_5ProcessingInfo.audio_pattern
         return MiniCPMV4_7ForConditionalGeneration.get_placeholder_str(modality, i)
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:

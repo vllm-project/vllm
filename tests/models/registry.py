@@ -1190,7 +1190,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
             "hf": "Custom processor code is not compatible with Transformers v5."
         },
     ),
-    "MiniCPMO5_0": _HfExamplesInfo(
+    "MiniCPMO5_5": _HfExamplesInfo(
         "openbmb/MiniCPM-o-5_5", trust_remote_code=True, is_available_online=False
     ),
     "MiniCPMOcrForConditionalGeneration": _HfExamplesInfo(

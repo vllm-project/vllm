@@ -903,12 +903,6 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`.
 
 !!! note
-    MiniCPM-o 5.5 uses the checkpoint's chat template. With the default
-    `auto` content format, vLLM inserts audio, image, and video placeholders
-    in message order before rendering. Custom templates use the usual
-    content format detection.
-
-!!! note
     The official `openbmb/MiniCPM-V-2` doesn't work yet, so we need to use a fork (`HwwwH/MiniCPM-V-2`) for now.
     For more details, please see: <https://github.com/vllm-project/vllm/pull/4087#issuecomment-2250397630>
 

@@ -652,10 +652,12 @@ class MiniCPMOModelArchConfigConvertor(ModelArchConfigConvertorBase):
         revision: str | None = None,
     ):
         super().__init__(hf_config, hf_text_config, revision)
-        # Resolve the hybrid backbone and processor before model inspection.
-        version = str(getattr(hf_config, "version", "")).split(".")[:2]
-        if self.get_architectures() == ["MiniCPMO"] and version == ["5", "0"]:
-            hf_config.architectures = ["MiniCPMO5_0"]
+        # MiniCPM-o 5.5 shares its HF architecture with earlier dense models.
+        if (
+            self.get_architectures() == ["MiniCPMO"]
+            and getattr(hf_config, "text_model_type", None) == "qwen3_5_moe_text"
+        ):
+            hf_config.architectures = ["MiniCPMO5_5"]
 
 
 def _select_joint_schema_head(

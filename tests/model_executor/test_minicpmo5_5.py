@@ -7,35 +7,33 @@ import regex as re
 from PIL import Image
 
 from vllm.assets.audio import AudioAsset
-from vllm.model_executor.models.minicpmo5 import MiniCPMO5_0
+from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5
 from vllm.multimodal.utils import encode_audio_url
 from vllm.sampling_params import SamplingParams
 from vllm.transformers_utils.utils import maybe_model_redirect
 
 
-def test_minicpmo_version_dispatch(tmp_path):
+def test_minicpmo_version_dispatch():
     """A shared HF architecture must not share model capabilities across versions."""
     from transformers import Qwen3_5MoeTextConfig
 
-    from vllm.config import ModelConfig
+    from tests.config_utils import create_test_model_config
     from vllm.model_executor.model_loader.utils import get_model_cls
     from vllm.model_executor.models.minicpmo import MiniCPMO
 
-    # Use the 5.0 text backbone locally without loading checkpoint code.
-    Qwen3_5MoeTextConfig(architectures=["MiniCPMO"]).save_pretrained(tmp_path)
-    for version in (None, "4.5", "5.0", 5.0, "5.0.0", "2.6"):
-        overrides = {"model_type": "minicpmo"}
-        if version is not None:
-            overrides["version"] = version
-        config = ModelConfig(
-            model=str(tmp_path),
-            skip_tokenizer_init=True,
-            hf_overrides=overrides,
+    backbone = Qwen3_5MoeTextConfig(architectures=["MiniCPMO"])
+    for overrides, expected in (
+        ({}, MiniCPMO),
+        ({"version": "4.5"}, MiniCPMO),
+        ({"text_model_type": backbone.model_type}, MiniCPMO5_5),
+        ({"version": "2.6"}, MiniCPMO),
+    ):
+        config = create_test_model_config(
+            backbone, hf_overrides={"model_type": "minicpmo", **overrides}
         )
-        is_o5 = version in ("5.0", 5.0, "5.0.0")
-        assert config.architecture == ("MiniCPMO5_0" if is_o5 else "MiniCPMO")
-        assert config.is_hybrid is is_o5
-        assert get_model_cls(config) is (MiniCPMO5_0 if is_o5 else MiniCPMO)
+        assert config.architecture == expected.__name__
+        assert config.is_hybrid is (expected is MiniCPMO5_5)
+        assert get_model_cls(config) is expected
 
 
 @pytest.mark.parametrize("model_id", ["openbmb/MiniCPM-o-4_5", "openbmb/MiniCPM-o-5_5"])
@@ -59,21 +57,15 @@ def test_minicpmo_audio_prompt(model_id):
     )
 
 
-@pytest.mark.parametrize(
-    ("vit_prefix", "linear"),
-    [("vit_merger", "mlp.2"), ("vpm.vit_merger", "linear_2")],
-)
-def test_minicpmo5_weight_mapping(vit_prefix, linear):
-    """Both checkpoint layouts must load the merger outside the vision tower."""
-    mapper = MiniCPMO5_0.hf_to_vllm_mapper
+def test_minicpmo5_5_weight_mapping():
+    """Load the vision merger outside the tower and skip the TTS weights."""
+    mapper = MiniCPMO5_5.hf_to_vllm_mapper
     assert mapper.apply_list(
         [
             "llm.model.layers.0.mlp.experts.gate_up_proj",
-            f"resampler.mlp.0.{linear}.weight",
-            "vit_merger.mlp.fc1.weight",
-            "vit_merger.layer_norm2.weight",
-            f"{vit_prefix}.linear_1.weight",
-            f"{vit_prefix}.self_attn.qkv_proj.weight",
+            "resampler.mlp.0.linear_2.weight",
+            "vpm.vit_merger.linear_1.weight",
+            "vpm.vit_merger.self_attn.qkv_proj.weight",
             "vpm.encoder.layers.0.layer_norm1.weight",
             "audio_projection_layer.linear1.weight",
             "tts.emb_text.weight",
@@ -88,7 +80,7 @@ def test_minicpmo5_weight_mapping(vit_prefix, linear):
     ]
 
 
-def test_minicpmo5_mixed_audio_image(vllm_runner):
+def test_minicpmo5_5_mixed_audio_image(vllm_runner):
     """Audio before an image must not displace the visual embeddings."""
     audio = AudioAsset("mary_had_lamb").audio_and_sample_rate
     image = Image.new("RGB", (448, 448), color="red")
@@ -148,7 +140,7 @@ def test_minicpmo5_mixed_audio_image(vllm_runner):
     assert "little lamb" in transcript[0].outputs[0].text.lower()
 
 
-def test_minicpmo5_image_and_video_normalization():
+def test_minicpmo5_5_image_and_video_normalization():
     """Images and video frames must reach the vision tower normalized."""
     import torch
 
@@ -171,11 +163,11 @@ def test_minicpmo5_image_and_video_normalization():
         assert pixels[0, :, 0, 0].tolist() == [1.0, -1.0, -1.0]
 
 
-def test_minicpmo5_4x_resize_uses_four_patch_alignment():
+def test_minicpmo5_5_4x_resize_uses_four_patch_alignment():
     """4x changes embedding count but keeps the same resized pixels as 16x."""
-    from vllm.model_executor.models.minicpmo5 import MiniCPMO5ImageProcessor
+    from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5ImageProcessor
 
-    processor = MiniCPMO5ImageProcessor(patch_size=14, scale_resolution=448)
+    processor = MiniCPMO5_5ImageProcessor(patch_size=14, scale_resolution=448)
     image = Image.new("RGB", (104, 27))
     for mode in ("4x", "16x"):
         out = processor([image], downsample_mode=mode, return_tensors="pt")
