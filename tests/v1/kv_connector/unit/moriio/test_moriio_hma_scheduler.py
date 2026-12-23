@@ -594,6 +594,72 @@ def test_handshake_window_reach_mismatch(
         worker._moriio_handshake("peer", 6001, 1, "peer", remote_tp_rank=0)
 
 
+@pytest.mark.parametrize(
+    ("pipeline_stage", "peer_attn", "peer_mamba", "refused"),
+    [
+        (True, True, True, False),
+        (True, False, True, True),
+        (True, True, False, True),
+        (False, False, False, False),
+    ],
+)
+def test_handshake_refuses_a_peer_without_strides(
+    pipeline_stage, peer_attn, peer_mamba, refused, monkeypatch
+):
+    """A pipeline stage under a block-outermost layout addresses the peer by
+    its advertised strides; a peer on an older vLLM is refused at the
+    handshake, so the decode is told instead of waiting for KV."""
+    peer = moriio_common.MoRIIOAgentMetadata(
+        engine_id="peer",
+        agent_metadata=b"",
+        kv_caches_base_addr=[],
+        num_blocks=1,
+        block_len=1,
+        attn_backend_name="x",
+        attention_block_strides={"attn": 8192} if peer_attn else {},
+        mamba_state_layouts={"kda": [512, 512, 64, 24]} if peer_mamba else {},
+    )
+
+    @contextlib.contextmanager
+    def handshake_socket(_socket_type, _path):
+        frame = [b"", msgspec.msgpack.encode(peer)]
+        yield SimpleNamespace(send=lambda _m: None, recv_multipart=lambda: frame)
+
+    class _Validated(Exception):
+        pass
+
+    def register_remote_engine(_metadata):
+        raise _Validated
+
+    monkeypatch.setattr(moriio_connector, "zmq_ctx", handshake_socket)
+    monkeypatch.setattr(moriio_connector, "validate_peer_dcp_layout", Mock())
+    worker = _FakeWorker(
+        mode=MoRIIOMode.WRITE,
+        _has_mamba=True,
+        sliding_window_reaches=[],
+        moriio_wrapper=SimpleNamespace(register_remote_engine=register_remote_engine),
+        dcp_size=1,
+        cp_kv_cache_interleave_size=1,
+        is_producer=True,
+        block_size=16,
+        world_size=1,
+        _block_stride_differs_from_peer=pipeline_stage,
+        attention_block_strides={"attn": 4096, "draft": 4096},
+        mamba_state_layouts={"kda": None},
+        # The peer reports only the layers it holds; "draft" is not written.
+        _transfer_layer_names={"attn", "kda"},
+    )
+    worker._non_mla_dcp_layer = lambda _meta: None
+    worker._whole_block_dcp_layer = lambda _size, _meta: None
+    expected = (
+        pytest.raises(moriio_common.HandshakeRefusedError, match="older vLLM")
+        if refused
+        else pytest.raises(_Validated)
+    )
+    with expected:
+        worker._moriio_handshake("peer", 6001, 1, "peer", remote_tp_rank=0)
+
+
 def test_split_block_groups_separates_attention_and_mamba():
     sched = _FakeScheduler(_has_mamba=True, _attn_group_ids=[0], _mamba_group_ids=[1])
     block_ids = ([1, 2], [99])

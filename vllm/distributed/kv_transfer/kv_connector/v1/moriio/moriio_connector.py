@@ -2979,6 +2979,7 @@ class MoRIIOConnectorWorker:
                     validate_peer_window_reaches(
                         self.sliding_window_reaches, metadata.sliding_window_reaches
                     )
+                self._validate_peer_strides(metadata)
             except ValueError as e:
                 raise HandshakeRefusedError(
                     f"Cannot transfer KV with {expected_engine_id}: {e}"
@@ -4632,6 +4633,24 @@ class MoRIIOConnectorWorker:
         return self._apply_layer_mr_offsets(
             layer_name, (local, remote, sizes), remote_moriio_meta, remote_engine_id
         )
+
+    def _validate_peer_strides(self, metadata: MoRIIOAgentMetadata) -> None:
+        """A pipeline stage under a block-outermost layout addresses the
+        peer's blocks and state slots by the strides the peer advertises."""
+        if not self._block_stride_differs_from_peer:
+            return
+        missing = sorted(
+            (self._transfer_layer_names & self.attention_block_strides.keys())
+            - metadata.attention_block_strides.keys()
+            | (self._transfer_layer_names & self.mamba_state_layouts.keys())
+            - metadata.mamba_state_layouts.keys()
+        )
+        if missing:
+            raise ValueError(
+                "MoRIIOConnector with pipeline_parallel_size > 1 and a "
+                "block-outermost KV cache layout needs the peer's strides of "
+                f"layers {missing}; the peer runs an older vLLM"
+            )
 
     def _peer_block_stride(
         self, layer_name: str, remote_moriio_meta: MoRIIOAgentMetadata
