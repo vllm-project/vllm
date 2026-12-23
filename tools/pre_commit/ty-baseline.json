@@ -13133,14 +13133,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/transformers_utils/processors/cohere_asr.py": [
-      {
-        "rule": "unsupported-operator",
-        "startColumn": 43,
-        "endColumn": 78,
-        "lineCount": 1
-      }
-    ],
     "vllm/transformers_utils/processors/isaac.py": [
       {
         "rule": "invalid-type-form",
