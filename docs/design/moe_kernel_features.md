@@ -2,6 +2,25 @@
 
 The purpose of this document is to provide an overview of the various MoE kernels (both modular and non-modular) so it will be easier to select an appropriate set of kernels for any particular situation. This includes information about the all2all backends used by modular kernels.
 
+## Optional SM90 FP8 expert pairs
+
+For DiffusionGemma with compressed-tensors FP8 weights, use
+`--moe-backend cutlass` and set `VLLM_SM90_FP8_EXPERT_PAIRS=1` before loading
+the model. This opt-in requires CUDA Python bindings and NVRTC with SM90a
+support. It targets 132-SM Hopper devices, TP1 without expert parallelism,
+128 experts, top-8 routing, hidden size 2816, intermediate size 704,
+per-token activation scales, per-channel weight scales and BF16 output.
+
+The down projection retains an additional packed weight for wide stores:
+242 MiB per layer, about 7.09 GiB for 30 layers. This reduces the memory
+available for KV cache. The original weights remain available to CUTLASS.
+Use static inference weights; do not modify weights in place during serving.
+
+For 4,097–131,072 expanded rows (tokens times top-k), the two projections
+build their worklists on the GPU from the live routing offsets, including
+on CUDA graph replay. Smaller and larger batches use the existing CUTLASS
+path. Activation, quantization and unpermutation are unchanged.
+
 ## Fused MoE Modular All2All backends
 
 There are a number of all2all communication backends that are used to implement expert parallelism (EP) for the `MoERunner` layer. The different `FusedMoEPrepareAndFinalizeModular` subclasses provide an interface for each all2all backend.

@@ -1005,6 +1005,118 @@ def test_cutlass_moe_8_bit_EP_large(
     )
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(90),
+    reason="Paired FP8 experts require 132-SM Hopper",
+)
+@torch.inference_mode()
+def test_sm90_fp8_expert_pairs(monkeypatch, workspace_init):
+    """Compare both projections and changing routes on replay to stock CUTLASS."""
+    from vllm import envs
+    from vllm.model_executor.layers.fused_moe.experts import sm90_fp8
+    from vllm.model_executor.layers.fused_moe.experts.triton_cutlass_moe import (
+        TritonOrCutlassExperts,
+    )
+
+    if torch.cuda.get_device_properties(0).multi_processor_count != 132:
+        pytest.skip("Paired FP8 experts require 132 SMs")
+    envs.disable_envs_cache()
+    set_random_seed(7)
+    e, k, n, topk = 128, 2816, 704, 8
+    fp8 = torch.float8_e4m3fn
+    activation = MoEActivation.GELU_TANH
+
+    def fp8_tensor(*shape):
+        return torch.randint(-2, 3, shape, device="cuda", dtype=torch.float32).to(fp8)
+
+    layer = torch.nn.Module()
+    layer.w13_weight = fp8_tensor(e, 2 * n, k)
+    layer.w2_weight = fp8_tensor(e, k, n)
+    cfg = make_dummy_moe_config(
+        num_experts=e,
+        experts_per_token=topk,
+        hidden_dim=k,
+        intermediate_size=n,
+        activation=activation,
+        max_num_tokens=16384,
+    )
+    quant = fp8_w8a8_moe_quant_config(
+        torch.rand(e, 2 * n, 1, device="cuda") / 32,
+        torch.rand(e, k, 1, device="cuda") / 32,
+        per_act_token_quant=True,
+        per_out_ch_quant=True,
+    )
+    with set_current_vllm_config(vllm_config):
+        original = TritonOrCutlassExperts(cfg, quant)
+        candidate = TritonOrCutlassExperts(cfg, quant)
+        monkeypatch.setenv("VLLM_SM90_FP8_EXPERT_PAIRS", "0")
+        original.keep_constants(layer)
+        assert isinstance(original.experts, CutlassExpertsFp8)
+        assert original.experts.packed_w2 is None
+        monkeypatch.setenv("VLLM_SM90_FP8_EXPERT_PAIRS", "1")
+        candidate.keep_constants(layer)
+        assert isinstance(candidate.experts, CutlassExpertsFp8)
+        packed = candidate.experts.packed_w2
+        assert packed is not None
+        assert torch.equal(
+            sm90_fp8.pack_w2(packed).view(torch.uint8),
+            layer.w2_weight.view(torch.uint8),
+        )
+
+        for tokens in (512, 513, 7168, 16384):
+            rows = tokens * topk
+            x = fp8_tensor(tokens, k)
+            xs = torch.rand(tokens, 1, device="cuda")
+            weights = torch.full((tokens, topk), 1 / topk, device="cuda")
+            ids = torch.arange(rows, device="cuda", dtype=torch.int32).view(tokens, -1)
+            ids.remainder_(e)
+            work1 = torch.empty(rows * k, device="cuda", dtype=torch.bfloat16)
+            work2 = torch.empty_like(work1)
+            expected = torch.empty((tokens, k), device="cuda", dtype=torch.bfloat16)
+            actual = torch.empty_like(expected)
+
+            args = (
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                weights,
+                ids,
+                activation,
+                e,
+                None,
+                xs,
+                None,
+                work1,
+                work2,
+                None,
+                False,
+            )
+            original.apply(expected, *args)
+            # Do not let silent fallback turn this into CUTLASS vs CUTLASS.
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU]
+            ) as profile:
+                candidate.apply(actual, *args)
+            calls = sum(
+                event.count
+                for event in profile.key_averages()
+                if event.key == "_C::cutlass_moe_mm"
+            )
+            assert calls == (2 if rows <= 4096 else 0)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                candidate.apply(actual, *args)
+            # Change the distribution and leave invalid routes at the end.
+            ids.remainder_(topk)
+            ids[-1].fill_(-1)
+            weights[-1].zero_()
+            original.apply(expected, *args)
+            actual.fill_(float("nan"))
+            graph.replay()
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("m,n,k,topk", [(1, 8192, 5120, 31)])
 @pytest.mark.parametrize("e", [128])
 @pytest.mark.parametrize("per_act_token", [False])
