@@ -50,6 +50,7 @@ from vllm.v1.engine import (
     EngineCoreRequest,
     EngineCoreRequestType,
     EngineHealthState,
+    ExpertReshufflePolicy,
     KVCacheGroupMetadata,
     PauseMode,
     ReconfigureDistributedRequest,
@@ -298,7 +299,11 @@ class EngineCoreClient(ABC):
     async def commit_elastic_ep(self) -> None:
         raise NotImplementedError
 
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def prepare_elastic_ep(
+        self,
+        new_data_parallel_size: int,
+        expert_reshuffle_policy: ExpertReshufflePolicy = "rebalance",
+    ) -> None:
         raise NotImplementedError
 
     async def abort_external_elastic_ep(self, error: str) -> None:
@@ -1823,7 +1828,11 @@ class DPAsyncMPClient(AsyncMPClient):
         assert coordinator is not None
         return coordinator
 
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def prepare_elastic_ep(
+        self,
+        new_data_parallel_size: int,
+        expert_reshuffle_policy: ExpertReshufflePolicy = "rebalance",
+    ) -> None:
         cur_data_parallel_size = self.vllm_config.parallel_config.data_parallel_size
 
         assert new_data_parallel_size != cur_data_parallel_size, (
@@ -1831,7 +1840,7 @@ class DPAsyncMPClient(AsyncMPClient):
             f"different from cur_data_parallel_size {cur_data_parallel_size}"
         )
         await self._get_external_eep_coordinator().prepare(
-            cur_data_parallel_size, new_data_parallel_size
+            cur_data_parallel_size, new_data_parallel_size, expert_reshuffle_policy
         )
 
     async def commit_elastic_ep(self) -> None:
@@ -1886,7 +1895,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         )
 
         assert len(self.core_engines) > 1
-        self._prepared_elastic_ep: tuple[int, int] | None = None
+        self._prepared_elastic_ep: tuple[int, int, ExpertReshufflePolicy] | None = None
 
         self.eng_start_index = (
             len(self.core_engines) * self.client_index
@@ -2066,7 +2075,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         prepared = self._prepared_elastic_ep
         if prepared is None:
             raise RuntimeError("Elastic EP scaling has not been prepared")
-        new_data_parallel_size, num_redundant_experts = prepared
+        new_data_parallel_size, num_redundant_experts, _ = prepared
         cur_data_parallel_size = len(self.core_engines)
         if new_data_parallel_size > cur_data_parallel_size:
             await self._commit_scale_up_elastic_ep(new_data_parallel_size)
@@ -2077,10 +2086,17 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         )
         self._prepared_elastic_ep = None
 
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
+    async def prepare_elastic_ep(
+        self,
+        new_data_parallel_size: int,
+        expert_reshuffle_policy: ExpertReshufflePolicy = "rebalance",
+    ) -> None:
         """Prepare elastic EP scaling without routing requests to new engines."""
         if (prepared := self._prepared_elastic_ep) is not None:
-            if prepared[0] == new_data_parallel_size:
+            if (
+                prepared[0] == new_data_parallel_size
+                and prepared[2] == expert_reshuffle_policy
+            ):
                 return
             raise RuntimeError("Elastic EP scaling is already prepared")
         cur_data_parallel_size = len(self.core_engines)
@@ -2114,9 +2130,13 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             await self._prepare_scale_down_elastic_ep(new_data_parallel_size)
         else:
             await self._prepare_scale_up_elastic_ep(
-                new_data_parallel_size, num_redundant_experts
+                new_data_parallel_size, num_redundant_experts, expert_reshuffle_policy
             )
-        self._prepared_elastic_ep = new_data_parallel_size, num_redundant_experts
+        self._prepared_elastic_ep = (
+            new_data_parallel_size,
+            num_redundant_experts,
+            expert_reshuffle_policy,
+        )
 
     def _eep_wait_for_setup_switch_complete(self) -> asyncio.Future:
         """Wait for core engines to switch to the new setup.
@@ -2168,6 +2188,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         self,
         new_data_parallel_size: int,
         num_redundant_experts: int,
+        expert_reshuffle_policy: ExpertReshufflePolicy,
     ) -> None:
         """Prepare scale up by creating new engine cores and reconfiguring
         existing ones."""
@@ -2175,8 +2196,9 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
         # Phase 1: Send reconfig messages to existing engines
         reconfig_futures = []
+        reconfig_request = self._make_reconfig_request(new_data_parallel_size)
+        reconfig_request.expert_reshuffle_policy = expert_reshuffle_policy
         for engine in self.core_engines:
-            reconfig_request = self._make_reconfig_request(new_data_parallel_size)
             coro = self._call_utility_async(
                 "reinitialize_distributed", reconfig_request, engine=engine
             )

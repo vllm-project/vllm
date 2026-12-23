@@ -297,20 +297,19 @@ def test_restore_capacity_rejects_invalid_placement(slots):
         restore_capacity(torch.tensor([slots]), 2, 2)
 
 
-@pytest.mark.parametrize("policy", ["rebalance", "restore_capacity"])
-def test_scale_up_policy_only_overrides_one_async_cycle(model_state, policy):
+@pytest.mark.parametrize("restore", [False, True])
+def test_restore_only_overrides_one_async_cycle(model_state, restore):
     class ReversePolicy(DefaultEplbPolicy):
         def rebalance_experts(self, stats, old_global_expert_indices=None):
             return old_global_expert_indices.flip(-1)
 
     state = _State(ReversePolicy())
-    state.parallel_config.eplb_config = EPLBConfig(scale_up_policy=policy)
     state.is_async = True
     state.model_states["test"] = model_state
     placement = model_state.physical_to_logical_map
-    state.rearrange(use_last_expert_load=True)
+    state.rearrange(use_last_expert_load=True, restore_capacity=restore)
     state.rearrange_event.wait_on_device(None)
-    expected = placement if policy == "restore_capacity" else placement.flip(-1)
+    expected = placement if restore else placement.flip(-1)
     assert torch.equal(
         run_rebalance_experts(model_state, state, placement, None), expected
     )

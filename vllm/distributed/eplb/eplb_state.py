@@ -1084,6 +1084,7 @@ class EplbState:
         is_profile: bool = False,
         rank_mapping: dict[int, int] | None = None,
         use_last_expert_load: bool = False,
+        restore_capacity: bool = False,
     ) -> torch.Tensor | None:
         """Rearrange the experts according to the current load.
 
@@ -1094,6 +1095,7 @@ class EplbState:
             rank_mapping (dict[int, int] | None): The rank mapping
                 when scaling is done in EEP.
             use_last_expert_load: Use the last reshuffle's logical-expert totals.
+            restore_capacity: Only fill vacant ranks during this async scale-up.
 
         """
         ep_group = get_ep_group().device_group
@@ -1284,12 +1286,7 @@ class EplbState:
             else:
                 # Snapshot the windows on the main thread so that the async
                 # worker can read them safely while the main thread runs.
-                eplb_model_state.restore_capacity = (
-                    use_last_expert_load
-                    and rank_mapping is None
-                    and self.parallel_config.eplb_config.scale_up_policy
-                    == "restore_capacity"
-                )
+                eplb_model_state.restore_capacity = restore_capacity
                 eplb_model_state.eplb_stats = _planning_stats(
                     global_expert_load_window.clone(),
                     topology,

@@ -184,7 +184,7 @@ class ElasticEPScalingState:
             if not self.commit_requested:
                 return False
             self._commit_new_dp_group()
-            self._collective_rpc("elastic_ep_execute", args=("commit_scale_up", True))
+            self._commit_scale_up()
             self.state = ScaleUpExistingEngineState.COMPLETE
             self._update_parallel_config()
             self._send_reconfigure_finished()
@@ -209,17 +209,7 @@ class ElasticEPScalingState:
         elif state == ScaleUpNewEngineState.PREPARE:
             self._collective_rpc("elastic_ep_execute", args=("warmup_new_worker",))
             self._mark_ready_for_switch()
-            tensor = torch.tensor([0, 0, 0], dtype=torch.int32, device="cpu")
-            torch.distributed.all_reduce(
-                tensor,
-                op=torch.distributed.ReduceOp.MAX,
-                group=self.new_dp_group,
-            )
-            data = tensor.tolist()
-            self.engine_core.engines_running = bool(data[0])
-            self.engine_core.current_wave = int(data[1])
-            self.engine_core.step_counter = int(data[2])
-            self._collective_rpc("elastic_ep_execute", args=("commit_scale_up", False))
+            self._commit_scale_up()
             self.state = ScaleUpNewEngineState.COMPLETE
             return True
 
@@ -243,6 +233,7 @@ class ElasticEPScalingState:
                 return False
             self._commit_scale_down(removing=False)
             self._commit_new_dp_group()
+            self._sync_engine_state()
             self._update_parallel_config()
             self.state = ScaleDownRemainingEngineState.COMPLETE
             self._send_reconfigure_finished()
@@ -380,23 +371,42 @@ class ElasticEPScalingState:
         self.engine_core.dp_group = new_dp_group
         self.engine_core.dp_rank = new_dp_group.rank()
         self.engine_core.dp_store = self.new_dp_store
-        engines_running = int(self.engine_core.engines_running)
-        current_wave = self.engine_core.current_wave
-        step_counter = self.engine_core.step_counter
-        tensor = torch.tensor(
-            [engines_running, current_wave, step_counter],
-            dtype=torch.int32,
-            device="cpu",
-        )
-        torch.distributed.all_reduce(
-            tensor, op=torch.distributed.ReduceOp.MAX, group=new_dp_group
-        )
-        data = tensor.tolist()
-        self.engine_core.engines_running = bool(data[0])
-        self.engine_core.current_wave = int(data[1])
-        self.engine_core.step_counter = int(data[2])
         if new_dp_group.rank() == 0:
             logger.info("[Elastic EP] Switched to new setup")
+
+    def _commit_scale_up(self) -> None:
+        restore_capacity = self._sync_engine_state()
+        self._collective_rpc(
+            "elastic_ep_execute",
+            args=("commit_scale_up", self.worker_type == "existing", restore_capacity),
+        )
+
+    def _sync_engine_state(self) -> bool:
+        # New engines have no reconfiguration request. Share the restore flag
+        # with them in the existing DP state collective.
+        assert self.new_dp_group is not None
+        if self.worker_type == "new":
+            tensor = torch.zeros(4, dtype=torch.int32, device="cpu")
+        else:
+            assert self.reconfig_request is not None
+            tensor = torch.tensor(
+                [
+                    int(self.engine_core.engines_running),
+                    self.engine_core.current_wave,
+                    self.engine_core.step_counter,
+                    int(self.reconfig_request.expert_reshuffle_policy == "restore"),
+                ],
+                dtype=torch.int32,
+                device="cpu",
+            )
+        torch.distributed.all_reduce(
+            tensor, op=torch.distributed.ReduceOp.MAX, group=self.new_dp_group
+        )
+        running, wave, step, restore = tensor.tolist()
+        self.engine_core.engines_running = bool(running)
+        self.engine_core.current_wave = wave
+        self.engine_core.step_counter = step
+        return bool(restore)
 
     def _send_reconfigure_finished(self):
         assert self.new_dp_group is not None
