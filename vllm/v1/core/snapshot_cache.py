@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain, islice
 from typing import TYPE_CHECKING
 
-from vllm.utils.math_utils import cdiv, round_down
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 
 if TYPE_CHECKING:
@@ -17,29 +17,18 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class SnapshotNode:
-    parent: BlockHash | None
+    key: BlockHash
+    parent: SnapshotNode | None
     num_tokens: int
     # Each group needs blocks from first_block onwards. Only the suffix
     # beyond the parent's complete blocks is stored here.
     first_block: list[int]
     blocks: list[list[KVCacheBlock]]
-    children: set[BlockHash] = field(default_factory=set)
+    block_hashes: Sequence[BlockHash] = ()
+    children: list[SnapshotNode] = field(default_factory=list)
     completed_prompt: bool = False
-
-    def inherited_range(
-        self, gid: int, size: int | None, first_block: int
-    ) -> tuple[int, int]:
-        """Inherit all optional blocks, or the complete blocks still in context."""
-        if size is None:
-            return 0, len(self.blocks[gid])
-        offset = cdiv(self.num_tokens, size) - len(self.blocks[gid])
-        start = max(first_block, offset)
-        end = self.num_tokens // size
-        if start >= end:
-            return 0, 0
-        return start - offset, end - offset
 
 
 class SnapshotCache:
@@ -54,6 +43,9 @@ class SnapshotCache:
         self.hash_block_size = hash_block_size
         self.block_pools = block_pools
         self.nodes: dict[BlockHash, SnapshotNode] = {}
+        self.root = SnapshotNode(
+            BlockHash(b""), None, 0, [0 for _ in block_pools], [[] for _ in block_pools]
+        )
         self.max_tokens = 0
         self._evict_first: OrderedDict[BlockHash, None] = OrderedDict()
         self.lru: OrderedDict[BlockHash, None] = OrderedDict()
@@ -62,6 +54,9 @@ class SnapshotCache:
         self.optional_context_groups = [
             g for g in groups if g.manager_cls.can_refill_context
         ]
+        self.optional_group_ids = {
+            i for g in self.optional_context_groups for i in g.group_ids
+        }
         self.fixed_context_groups = [
             g for g in groups if not g.manager_cls.can_refill_context
         ]
@@ -73,28 +68,30 @@ class SnapshotCache:
         self,
         block_hashes: Sequence[BlockHash],
         max_length: int,
-        alignment: int,
-    ) -> BlockHash | None:
-        """Find the longest indexed prefix at an aligned token boundary."""
-        if not self.nodes:
-            return None
-        max_length = min(max_length, self.max_tokens)
-        end = round_down(max_length, alignment) // self.hash_block_size
-        step = alignment // self.hash_block_size
-        for pos in range(end, 0, -step):
-            key = block_hashes[pos - 1]
-            if key in self.nodes:
-                return key
-        return None
+        hit_granularity: int,
+    ) -> SnapshotNode:
+        """Snapshots and max_length are multiples of hit_granularity."""
+        hash_size = self.hash_block_size
+        end = min(max_length, self.max_tokens)
+        node, children = self.root, iter(self.root.children)
+        while node.num_tokens < end:
+            # Alternate with a backward search to bound the cost of many siblings.
+            if exact := self.nodes.get(block_hashes[end // hash_size - 1]):
+                return exact
+            end -= hit_granularity
+            if (child := next(children, None)) is None:
+                break
+            n = child.num_tokens
+            if n <= end and block_hashes[n // hash_size - 1] == child.key:
+                node, children = child, iter(child.children)
+        return node
 
     def get_snapshot_blocks(
         self,
-        node: SnapshotNode | None,
+        node: SnapshotNode,
         blocks_by_group: list[list[KVCacheBlock]],
         null_block: KVCacheBlock,
     ) -> int:
-        if node is None:
-            return 0
         for gid, size in self.block_sizes.items():
             first = node.first_block[gid]
             # Fill the missing prefix backwards, leaving nulls before the window.
@@ -103,10 +100,9 @@ class SnapshotCache:
             blocks.extend(node.blocks[gid])
             ancestor = node
             while offset > first:
-                assert ancestor.parent is not None
-                ancestor = self.nodes[ancestor.parent]
-                start, end = ancestor.inherited_range(gid, size, first)
-                inherited = ancestor.blocks[gid][start:end]
+                ancestor = ancestor.parent
+                assert ancestor is not None
+                inherited = self._inherited_blocks(ancestor, node, gid)
                 blocks[offset - len(inherited) : offset] = inherited
                 offset -= len(inherited)
             blocks_by_group[gid] = blocks
@@ -122,14 +118,11 @@ class SnapshotCache:
         # For consecutive prompts A → B → C, evict A first. Intermediate
         # prefill chunks and decode snapshots break the chain.
         for _ in range(2):
-            if node.parent is None:
-                return
-            key = node.parent
-            node = self.nodes[key]
-            if not node.completed_prompt:
+            node = node.parent
+            if node is None or not node.completed_prompt:
                 return
         if len(node.children) <= 2:
-            self._deprioritize(key)
+            self._deprioritize(node.key)
 
     def _deprioritize(self, key: BlockHash) -> None:
         if key in self.lru:
@@ -161,28 +154,33 @@ class SnapshotCache:
         elif key in self._evict_first:
             self.lru[key] = self._evict_first.pop(key)
 
-    def insert(
-        self, prefix_hash: BlockHash, node: SnapshotNode, num_prompt_tokens: int
-    ) -> None:
-        self.nodes[prefix_hash] = node
+    def insert(self, node: SnapshotNode, num_prompt_tokens: int) -> None:
+        self.nodes[node.key] = node
         self.max_tokens = max(self.max_tokens, node.num_tokens)
+        # A snapshot holds one reference to each block it stores.
         for pool, blocks in zip(self.block_pools, node.blocks):
             pool.retain_cache_blocks(blocks)
 
-        decode = node.num_tokens > num_prompt_tokens
-        if decode:
-            self._evict_first[prefix_hash] = None
-        else:
-            self.lru[prefix_hash] = None
+        # A -> B becomes A -> X -> B.
+        parent = node.parent
+        assert parent is not None
+        end = node.num_tokens // self.hash_block_size
+        for child in tuple(parent.children):
+            if (
+                child.num_tokens > node.num_tokens
+                and child.block_hashes[end - 1] == node.key
+            ):
+                self._reparent(child, node)
+                self._drop_inherited_blocks(node, child)
+        parent.children.append(node)
 
-        if node.parent is None:
-            return
-        parent = self.nodes[node.parent]
-        parent.children.add(prefix_hash)
+        decode = node.num_tokens > num_prompt_tokens
+        queue = self._evict_first if decode else self.lru
+        queue[node.key] = None
         if decode and parent.num_tokens <= num_prompt_tokens:
-            self.touch(node.parent)
+            self.touch(parent.key)
         elif decode:
-            self._deprioritize(node.parent)
+            self._deprioritize(parent.key)
 
     def add_optional_blocks(
         self, node: SnapshotNode, gid: int, blocks: list[KVCacheBlock]
@@ -199,56 +197,42 @@ class SnapshotCache:
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         """Preview lazy offload candidates without changing snapshot ownership."""
+        copies: dict[SnapshotNode, SnapshotNode] = {}
+
+        def copy(node: SnapshotNode) -> SnapshotNode:
+            if node not in copies:
+                blocks = [group.copy() for group in node.blocks]
+                copies[node] = replace(node, blocks=blocks, children=[])
+            return copies[node]
+
         shared = []
-        successor: dict[BlockHash, BlockHash | None] = {}
-        copies: dict[BlockHash, SnapshotNode] = {}
+        successor: dict[SnapshotNode, SnapshotNode | None] = {}
         for key in islice(chain(self._evict_first, self.lru), limit):
             node = self.nodes[key]
             # Shared prefixes normally get another pass through the LRU.
             if len(node.children) > 1:
-                shared.append(key)
+                shared.append(node)
                 continue
 
             # Skip children already evicted in this preview.
             child = next(iter(node.children), None)
-            while child is not None and child in successor:
+            while child in successor:
                 child = successor[child]
-            successor[key] = child
-
-            if child is None:
-                yield from chain.from_iterable(copies.pop(key, node).blocks)
-            else:
-                parent = copies.pop(key, None) or self._preview_node(node, limit)
-                if child not in copies:
-                    copies[child] = self._preview_node(self.nodes[child], limit)
-                self._transfer_blocks(parent, copies[child])
-                for gid in self.block_sizes:
-                    yield from parent.blocks[gid]
+            successor[node] = child
+            if child is not None:
+                self._take_inherited_blocks(copy(node), copy(child))
+            yield from chain.from_iterable(copy(node).blocks)
 
         # A full drain eventually releases the shared prefixes as well.
-        for key in islice(shared, max(0, limit - len(self.nodes))):
-            yield from chain.from_iterable(copies.get(key, self.nodes[key]).blocks)
-
-    def _preview_node(self, node: SnapshotNode, limit: int) -> SnapshotNode:
-        groups = node.blocks.copy()
-        for gid, blocks in enumerate(groups):
-            if gid not in self.block_sizes:
-                groups[gid] = blocks[:limit]
-            elif len(blocks) > limit and any(
-                g.manager_cls.requires_full_context and gid in g.group_ids
-                for g in self.fixed_context_groups
-            ):
-                # Full attention releases a partial tail or the prefix in order.
-                groups[gid] = blocks[:limit] + blocks[-1:]
-            else:
-                groups[gid] = blocks.copy()
-        return SnapshotNode(node.parent, node.num_tokens, node.first_block, groups)
+        for node in islice(shared, max(0, limit - len(self.nodes))):
+            yield from chain.from_iterable(copy(node).blocks)
 
     def clear(self) -> None:
         for node in self.nodes.values():
             for pool, blocks in zip(self.block_pools, node.blocks):
                 pool.release_cache_blocks(blocks)
         self.nodes.clear()
+        self.root.children.clear()
         self.max_tokens = 0
         self.lru.clear()
         self._evict_first.clear()
@@ -256,13 +240,13 @@ class SnapshotCache:
     def invalidate(self) -> None:
         """Drop snapshots that lost a required block, directly or by inheritance."""
         # An invalidated block has lost its hash. IDs are local to each pool.
-        # Parents precede children. Eviction transfers only the blocks a child
-        # needs, so we check inherited blocks when we reach that child.
-        for key in list(self.nodes):
+        # Visit parents first. Eviction transfers only the blocks a child needs,
+        # so we check inherited blocks when we reach that child.
+        for key in sorted(self.nodes, key=lambda k: self.nodes[k].num_tokens):
             node = self.nodes[key]
             invalid = False
             for gid, blocks in enumerate(node.blocks):
-                if gid in self.block_sizes:
+                if gid not in self.optional_group_ids:
                     invalid = invalid or any(b.block_hash is None for b in blocks)
                 elif lost := [b for b in blocks if b.block_hash is None]:
                     # The next request may refill the missing context.
@@ -277,40 +261,61 @@ class SnapshotCache:
         node = self.nodes.pop(prefix_hash)
         if not self.nodes:
             self.max_tokens = 0
-        if node.parent is not None:
-            parent = self.nodes[node.parent]
-            parent.children.remove(prefix_hash)
-            parent.children.update(node.children)
-            if not node.children and parent.children:
-                # The surviving continuations still share this prefix.
-                self.touch(node.parent)
+        parent = node.parent
+        assert parent is not None
+        parent.children.remove(node)
+        if not node.children and parent.children:
+            # The surviving continuations still share this prefix.
+            self.touch(parent.key)
 
-        groups = self.block_sizes if node.children else range(len(node.blocks))
-        while node.children:
-            child = self.nodes[node.children.pop()]
-            child.parent = node.parent
-            self._transfer_blocks(node, child)
-        for gid in groups:
-            self.block_pools[gid].release_cache_blocks(node.blocks[gid])
+        # A -> X -> B becomes A -> B.
+        for child in tuple(node.children):
+            self._reparent(child, parent)
+            self._take_inherited_blocks(node, child)
+        for pool, blocks in zip(self.block_pools, node.blocks):
+            pool.release_cache_blocks(blocks)
 
-    def _transfer_blocks(self, parent: SnapshotNode, child: SnapshotNode) -> None:
+    def _reparent(self, node: SnapshotNode, parent: SnapshotNode) -> None:
+        """A -> B becomes X -> B, where B is the node and X the new parent."""
+        assert node.parent is not None
+        node.parent.children.remove(node)
+        node.parent = parent
+        parent.children.append(node)
+
+    def _inherited_blocks(
+        self, ancestor: SnapshotNode, node: SnapshotNode, gid: int, take: bool = False
+    ) -> list[KVCacheBlock]:
+        """Blocks the node inherits, optionally taking them from the ancestor."""
+        blocks, size = ancestor.blocks[gid], self.block_sizes[gid]
+        offset = cdiv(ancestor.num_tokens, size) - len(blocks)
+        start = max(0, node.first_block[gid] - offset)
+        # A partial last block can't be inherited.
+        end = ancestor.num_tokens // size - offset
+        inherited = blocks[start:end]
+        if take:
+            del blocks[start:end]
+        return inherited
+
+    def _drop_inherited_blocks(self, parent: SnapshotNode, child: SnapshotNode) -> None:
+        """The parent now stores the blocks they share, so the child no longer does."""
+        for gid in self.block_sizes:
+            inherited = self._inherited_blocks(parent, child, gid)
+            del child.blocks[gid][: len(inherited)]
+            self.block_pools[gid].release_cache_blocks(inherited)
+
+    def _take_inherited_blocks(self, parent: SnapshotNode, child: SnapshotNode) -> None:
         """The last child takes over the parent's references. Others need their own."""
-        for gid, blocks in enumerate(parent.blocks):
-            start, end = parent.inherited_range(
-                gid, self.block_sizes.get(gid), child.first_block[gid]
-            )
-            if start == end:
+        last = not parent.children
+        for gid, pool in enumerate(self.block_pools):
+            if not parent.blocks[gid]:
                 continue
-            if parent.children:
-                inherited = blocks[start:end]
-                self.block_pools[gid].retain_cache_blocks(inherited)
-            elif start == 0:
-                # Avoid copying a growing prefix down a chain of evictions.
-                inherited = blocks
-                parent.blocks[gid] = blocks[end:]
-                del blocks[end:]
+            if gid in self.optional_group_ids:
+                # These all move, even those before the child's window.
+                inherited = parent.blocks[gid]
+                if last:
+                    parent.blocks[gid] = []
             else:
-                inherited = blocks[start:end]
-                del blocks[start:end]
-            inherited.extend(child.blocks[gid])
-            child.blocks[gid] = inherited
+                inherited = self._inherited_blocks(parent, child, gid, take=last)
+            if not last:
+                pool.retain_cache_blocks(inherited)
+            child.blocks[gid] = inherited + child.blocks[gid]
