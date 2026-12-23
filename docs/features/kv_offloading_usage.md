@@ -347,14 +347,19 @@ Implement `CachePolicy` (`vllm/v1/kv_offload/cpu/policies/base.py`) in your own 
 }
 ```
 
-Custom policies must implement `insert(self, key, chunk, req_context)`. The request
-context provides each key's token position through `get_offload_key_position(key)`
-so a policy can establish prefix ordering during insertion. Policies that do not
-use request-specific insertion ordering can accept and ignore `req_context`.
+Custom policies must implement `insert(self, key, chunk, position, req_context)`.
+`position` is the key's end-token position in the storing request, or `None` when
+the store has none (for example, a promotion for another instance), so a policy can
+establish prefix ordering during insertion. Policies that do not use
+request-specific insertion ordering can accept and ignore `position` and
+`req_context`.
+
+Policies that override `on_request_access(self, keys, positions, req_context)`
+receive a mapping from each key with a known position to its end token.
 
 Custom policies must also implement `on_request_finished`, which receives the
-request's keys per KV cache group in head-to-tail order and applies the request's
-cache access once, when it finishes. `CachePolicy` no longer has a `touch` method;
+request's keys in head-to-tail order across KV cache groups and applies the
+request's cache access once, when it finishes. `CachePolicy` no longer has a `touch` method;
 recency updates belong in this hook.
 
 `eviction_policy` is checked against the built-in registry first; if it isn't a registered name, vLLM imports `cache_policy_module_path` and looks up `eviction_policy` as a class name in that module — the same fallback `spec_module_path` provides for a custom `OffloadingSpec`. No import or registration call needs to run before the server starts.

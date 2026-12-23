@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import os
+from contextlib import contextmanager
 from functools import partial
 from unittest.mock import patch
 
@@ -8,7 +10,18 @@ import pytest
 import regex as re
 import requests
 import torch
-from transformers import AutoModelForCausalLM
+from safetensors.torch import save_file
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from torch import nn
+from transformers import (
+    AutoModelForCausalLM,
+    LlamaConfig,
+    LlamaForCausalLM,
+    LlamaModel,
+    TokenizersBackend,
+)
 
 from tests.entrypoints.e2e.rl.conftest import (
     MODEL_NAME,
@@ -17,7 +30,7 @@ from tests.entrypoints.e2e.rl.conftest import (
     ok,
     server,
 )
-from tests.utils import multi_gpu_test
+from tests.utils import RemoteOpenAIServer, multi_gpu_test
 from vllm.distributed.weight_transfer import (
     HTTPVLLMWeightSyncClient,
     ModuleSource,
@@ -27,15 +40,19 @@ from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
 from vllm.platforms import current_platform
 
 
-def weight_checker(url: str, action: str, baseline=None) -> requests.Response:
+def weight_checker(
+    url: str, action: str, baseline=None, model=None
+) -> requests.Response:
     body = {"action": action}
     if baseline is not None:
         body["baseline"] = baseline
+    if model is not None:
+        body["model"] = model
     return requests.post(f"{url}/weight_checker", json=body, timeout=300)
 
 
-def checksums(url: str) -> dict[str, str]:
-    response = weight_checker(url, "checksum")
+def checksums(url: str, model=None) -> dict[str, str]:
+    response = weight_checker(url, "checksum", model=model)
     response.raise_for_status()
     return response.json()["checksums"]
 
@@ -69,7 +86,14 @@ def server_url():
 class TestSingleGPU:
     @pytest.mark.parametrize(
         "payload",
-        [{}, {"action": "frobnicate"}, {"action": "compare"}, [], None],
+        [
+            {},
+            {"action": "frobnicate"},
+            {"action": "compare"},
+            {"action": "checksum", "model": "invalid"},
+            [],
+            None,
+        ],
     )
     def test_invalid_request_returns_400(self, server_url, payload):
         response = requests.post(
@@ -78,12 +102,21 @@ class TestSingleGPU:
         assert response.status_code == 400, response.text
         assert health(server_url) == 200
 
+    def test_missing_draft_returns_409_before_any_reset(self, server_url):
+        target = checksums(server_url)
+        for action in ("checksum", "reset"):
+            response = weight_checker(server_url, action, model="both")
+            assert response.status_code == 409, response.text
+            assert "resident speculative draft model" in response.text
+        assert checksums(server_url) == target
+
     def test_checksum_is_stable_and_compare_reports_differences(self, server_url):
         baseline = checksums(server_url)
         assert all(
             re.fullmatch(r"[0-9a-f]{64}", digest) for digest in baseline.values()
         )
         assert checksums(server_url) == baseline
+        assert checksums(server_url, model="target") == baseline
 
         changed, missing, *_ = baseline
         altered = {**baseline, changed: "0" * 64}
@@ -142,6 +175,170 @@ def test_ipc_weight_transfer_restores_reset_weights():
     ],
 )
 def test_checksum_and_reset_cover_every_worker(args, expected):
+    args = [*draft_args(), *args, "--weight-transfer-config", '{"backend": "nccl"}']
     with server(extra_args=args, port=8771, timeout=600) as url:
+        requests.post(f"{url}/pause?mode=abort", timeout=30).raise_for_status()
         assert ranks(checksums(url)) == expected
         reset_reload_and_compare(url)
+
+        expected_both = expected | {f"draft:{rank}" for rank in expected}
+        baseline = checksums(url, "both")
+        assert ranks(baseline) == expected_both
+        weight_checker(url, "reset", model="both").raise_for_status()
+        comparison = weight_checker(url, "compare", baseline, model="both")
+        comparison.raise_for_status()
+        result = comparison.json()
+        assert result["match"] is False
+        assert ranks(result["mismatches"]) == expected_both
+
+
+def draft_args():
+    return [
+        "--speculative-config",
+        json.dumps(
+            {
+                "method": "draft_model",
+                "model": MODEL_NAME,
+                "num_speculative_tokens": 2,
+            }
+        ),
+    ]
+
+
+class DraftWeightSyncClient(HTTPVLLMWeightSyncClient):
+    def start_weight_update(self) -> None:
+        self._post("start_draft_weight_update")
+
+
+def send_ipc_weights(client: HTTPVLLMWeightSyncClient, module: nn.Module) -> None:
+    WeightTransferTrainerFactory.trainer_init(
+        IPCTrainerInitInfo(rank=0), client=client, source=ModuleSource(module.cuda())
+    ).send_weights()
+
+
+@pytest.fixture
+def eagle_checkpoints(tmp_path):
+    """Small Llama target and an EAGLE checkpoint with no embed or head weights."""
+    target_path = tmp_path / "target"
+    draft_path = tmp_path / "eagle-draft"
+    draft_path.mkdir()
+    config = LlamaConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+        tie_word_embeddings=False,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        target = LlamaForCausalLM(config).to(torch.bfloat16)
+        target.save_pretrained(target_path)
+        draft_config = LlamaConfig.from_pretrained(target_path, num_hidden_layers=1)
+        draft = LlamaModel(draft_config)
+        del draft.embed_tokens, draft.norm
+        draft.layers[0].input_layernorm = nn.Identity()
+        draft.fc = nn.Linear(2 * config.hidden_size, config.hidden_size, bias=False)
+        draft.to(torch.bfloat16)
+    draft_config.save_pretrained(draft_path)
+    save_file(draft.state_dict(), draft_path / "model.safetensors")
+
+    vocab = {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3}
+    vocab.update({f"token{i}": i for i in range(4, config.vocab_size)})
+    tokenizer = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = Whitespace()
+    TokenizersBackend(
+        tokenizer_object=tokenizer,
+        pad_token="<pad>",
+        bos_token="<s>",
+        eos_token="</s>",
+        unk_token="<unk>",
+    ).save_pretrained(target_path)
+    return target_path, draft_path, target, draft
+
+
+@contextmanager
+def paused_eagle_server(eagle_checkpoints):
+    target_path, draft_path, _, _ = eagle_checkpoints
+    args = [
+        "--served-model-name",
+        "m",
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "128",
+        "--max-num-seqs",
+        "4",
+        "--enforce-eager",
+        "--weight-transfer-config",
+        '{"backend": "ipc"}',
+        "--speculative-config",
+        json.dumps(
+            {"method": "eagle", "model": str(draft_path), "num_speculative_tokens": 2}
+        ),
+    ]
+    env = {"VLLM_SERVER_DEV_MODE": "1", "VLLM_ALLOW_INSECURE_SERIALIZATION": "1"}
+    with RemoteOpenAIServer(str(target_path), args, env_dict=env) as running:
+        url = running.url_root
+        prompt = "token4 token5 token6"
+        assert ok(gen(url, prompt))
+        requests.post(f"{url}/pause?mode=abort", timeout=30).raise_for_status()
+
+        baseline = checksums(url, "both")
+        # EAGLE reuses the target embedding and head.
+        shared = {
+            f"draft:dp0:pp0:pcp0:tp0:{name}"
+            for name in ("model.embed_tokens.weight", "lm_head.weight")
+        }
+        assert all(
+            baseline[key] == baseline[key.removeprefix("draft:")] for key in shared
+        )
+        yield url, baseline, shared
+
+        requests.post(f"{url}/resume", timeout=30).raise_for_status()
+        assert ok(gen(url, prompt))
+
+
+def assert_mismatches(url, baseline, expected):
+    comparison = weight_checker(url, "compare", baseline, model="both")
+    comparison.raise_for_status()
+    assert comparison.json() == {"match": not expected, "mismatches": sorted(expected)}
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="IPC weight transfer uses CUDA IPC."
+)
+def test_eagle_reset_and_recover(eagle_checkpoints):
+    _, _, target, draft = eagle_checkpoints
+    with paused_eagle_server(eagle_checkpoints) as (url, baseline, shared):
+        target_keys = {key for key in baseline if not key.startswith("draft:")}
+        draft_keys = baseline.keys() - target_keys
+        target_shared = {key.removeprefix("draft:") for key in shared}
+        target_client = HTTPVLLMWeightSyncClient(url)
+        draft_client = DraftWeightSyncClient(url)
+        draft_with_shared = nn.ModuleDict(
+            {
+                **dict(draft.named_children()),
+                "embed_tokens": target.model.embed_tokens,
+                "lm_head": target.lm_head,
+            }
+        )
+        for model, reset_keys, restore in [
+            ("target", target_keys | shared, [(target_client, target)]),
+            ("draft", draft_keys | target_shared, [(draft_client, draft_with_shared)]),
+            (
+                "both",
+                baseline.keys(),
+                [(target_client, target), (draft_client, draft)],
+            ),
+        ]:
+            weight_checker(url, "reset", model=model).raise_for_status()
+            assert_mismatches(url, baseline, reset_keys)
+            for client, module in restore:
+                send_ipc_weights(client, module)
+            assert_mismatches(url, baseline, set())
