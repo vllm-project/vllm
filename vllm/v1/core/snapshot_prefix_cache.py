@@ -471,9 +471,11 @@ class SnapshotCache:
             )
         return self._take_released()
 
-    def _eviction_candidates(self) -> Iterator[tuple[Snapshot, Iterable[KVCacheBlock]]]:
+    def _eviction_candidates(
+        self, include_parked: bool = False
+    ) -> Iterator[tuple[Snapshot, Iterable[KVCacheBlock]]]:
         """A branch can lose its state, but its children still need its KV."""
-        for node in self.eviction:
+        for node in self.eviction.iter_all() if include_parked else self.eviction:
             blocks = node.state if node.children else node.iter_blocks()
             assert blocks is not None
             yield node, blocks
@@ -483,7 +485,7 @@ class SnapshotCache:
         as soon as dropping a shared block or a child can make one eligible.
         """
         batch = []
-        shared = None
+        blocked = []
         for node, blocks in self._eviction_candidates():
             independent = node.parent is None and not node.children
             freed = 0
@@ -496,15 +498,29 @@ class SnapshotCache:
                         break
                 else:
                     independent = False
-                    if shared is None:
-                        shared = node
             if freed:
                 batch.append(node)
                 num_blocks -= freed
                 if num_blocks <= 0 or not independent:
                     break
-        if batch or shared is None:
+            elif node.children and self._child_holds_window(node):
+                blocked.append(node)
+        for node in blocked:
+            self.eviction.park(node)
+        if batch:
             return batch
+
+        # Nothing frees a block directly, so every idle block here is shared.
+        shared = next(
+            (
+                node
+                for node, blocks in self._eviction_candidates(include_parked=True)
+                if any(not block.ref_cnt for block in blocks)
+            ),
+            None,
+        )
+        if shared is None:
+            return []
         if not self.layout.composable or self.sub_block or not shared.children:
             return [shared]
 
@@ -512,7 +528,7 @@ class SnapshotCache:
         # block at most once. With k holds, at most k - 1 drops are safe
         # before we must reconsider a newly unique block in policy order.
         limit = len(self.nodes)
-        for node, blocks in self._eviction_candidates():
+        for node, blocks in self._eviction_candidates(include_parked=True):
             holds = min((b.cache_ref_cnt for b in blocks if not b.ref_cnt), default=0)
             if not holds:
                 continue
@@ -523,12 +539,43 @@ class SnapshotCache:
                 break
         return batch
 
+    def _child_holds_window(self, node: Snapshot) -> bool:
+        """Whether a child also holds every window block of `node`. Then `node`
+        cannot free a block until that child goes or loses its state."""
+        # A recurrent state belongs to one snapshot.
+        if self.layout.pending_group_ids:
+            return False
+        children = (self.nodes[key] for key in node.children)
+        return any(self._holds_window(child, node) for child in children)
+
+    def _holds_window(self, child: Snapshot, node: Snapshot) -> bool:
+        if child.state is None or node.state is None:
+            return False
+        # Both states list the windows of the same groups in the same order.
+        # Comparing slices is much faster than comparing sets of blocks.
+        at_child = at_node = 0
+        for group in self.layout.state_groups.values():
+            window = group.get_required_context_block_range
+            start, end = window(node.position, node.position)
+            first, last = window(child.position, child.position)
+            i, size = at_child + start - first, end - start
+            if (
+                not first <= start <= end <= last
+                or child.state[i : i + size] != node.state[at_node : at_node + size]
+            ):
+                return False
+            at_child += last - first
+            at_node += size
+        return at_child == len(child.state) and at_node == len(node.state)
+
     def iter_eviction_candidates(self, limit: int) -> Iterator[KVCacheBlock]:
         """Prefer current victims for lazy offload. Eviction can expose new
         candidates as children disappear or the last shared reference drops.
         """
         # Bound work even when earlier candidates are all active or shared.
-        candidates = itertools.islice(self._eviction_candidates(), limit)
+        candidates = itertools.islice(
+            self._eviction_candidates(include_parked=True), limit
+        )
         blocks = itertools.chain.from_iterable(group for _, group in candidates)
         seen = set()
         for block in itertools.islice(blocks, limit):
@@ -591,6 +638,7 @@ class SnapshotCache:
         assert node.state is not None
         state, node.state = node.state, None
         self.eviction.discard(node)
+        self._unpark_parent(node)
         moved = self._reclaim(state)
         if not node.children and not node.pins:
             moved += self._remove(node)
@@ -628,7 +676,13 @@ class SnapshotCache:
         node.alive = False
         del self.nodes[node.key]
         self.eviction.discard(node)
+        self._unpark_parent(node)
         return self._reclaim(node.iter_blocks())
+
+    def _unpark_parent(self, node: Snapshot) -> None:
+        """`node` no longer holds its window, so its parent may free blocks."""
+        if node.parent is not None:
+            self.eviction.unpark(node.parent)
 
     def _replace_block(
         self, group: list[KVCacheBlock], block: KVCacheBlock, copy: KVCacheBlock

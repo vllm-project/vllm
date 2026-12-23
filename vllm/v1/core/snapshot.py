@@ -34,6 +34,7 @@ class Snapshot:
         "pins",
         "alive",
         "last_use",
+        "seq",
     )
 
     def __init__(
@@ -60,6 +61,8 @@ class Snapshot:
         self.alive = True
         # Clock value of the last release through it or unpin.
         self.last_use = 0
+        # Place in the eviction order.
+        self.seq = 0
         gc_untrack(self)
 
     @classmethod
