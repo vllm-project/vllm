@@ -225,11 +225,17 @@ steps:
   - tests/models/qwen4_exp/amd_specialized_decode/reference.py
   - tests/models/qwen4_exp/amd_specialized_decode/test_primitives.py
   - tests/models/qwen4_exp/amd_specialized_decode/test_stages.py
+  - tests/models/qwen4_exp/amd_specialized_decode/test_layers.py
   commands:
   - >-
     VLLM_ROCM_USE_AITER=1 pytest -v -s
     tests/models/qwen4_exp/amd_specialized_decode/test_primitives.py
     tests/models/qwen4_exp/amd_specialized_decode/test_stages.py
+  # the TP1 layer replay; the TP2 one runs on the 2-GPU step below
+  - >-
+    VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1
+    VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1 pytest -v -s
+    tests/models/qwen4_exp/amd_specialized_decode/test_layers.py::test_tp1_specialized_decode_layers
 
 - label: ':amd: (MI355) Qwen3.8-Flash-Next Specialized Decode TP2'
   key: qwen38-flash-next-specialized-decode-tp2-amd
@@ -249,4 +255,4 @@ steps:
   - >-
     VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1
     VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1 pytest -v -s
-    tests/models/qwen4_exp/amd_specialized_decode/test_layers.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_layers.py::test_tp2_specialized_decode_layers

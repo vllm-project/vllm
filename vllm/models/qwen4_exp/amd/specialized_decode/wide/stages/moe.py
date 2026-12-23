@@ -592,7 +592,8 @@ def unit(
     pipelined(HIDDEN // 128, s.up_depth, issue, compute)
     fx.barrier()
     # the f32 bridge panel [16 tokens][ri] aliases the gathered rows
-    assert TILE * s.ri <= lds_words(s).x, "the bridge panel fits lds.x"
+    if TILE * s.ri > lds_words(s).x:
+        raise ValueError(f"the bridge panel of {s.ri} rows does not fit lds.x")
     for t in range_constexpr(s.up_tiles):
         if i32(t) < tiles:
             col = (base_tile + t) * TILE + group * 4

@@ -248,7 +248,10 @@ def _proj_streamed(g, gemm, w, b, rows: int, fold0: int, pending, plan, source):
     bplan = ba_plan(b)
     bw = ba_weights(w)
     ba_epilogue = tiled.partial_epilogue(gemm, bplan, b.ba)
-    assert bplan.units <= plan.groups, (bplan.units, plan.groups)
+    if bplan.units > plan.groups:
+        raise ValueError(
+            f"{bplan.units} [b | a] units, more than the {plan.groups} row groups"
+        )
 
     @traced
     def ba_unit(group):

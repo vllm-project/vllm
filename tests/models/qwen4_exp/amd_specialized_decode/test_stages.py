@@ -1240,8 +1240,8 @@ def _padded_states(sh, slots, gen, pad_conv, pad_ssm):
     return conv_raw, ssm_raw, conv, ssm
 
 
-@pytest.mark.parametrize("rows", [1, 4, 16, 32, 128])
-def test_gated_delta_net_prefix_cache_boundary(harness, rows):
+@pytest.mark.parametrize("tp, rows", tp_cases([1, 4, 16, 32, 128], (1, 32)))
+def test_gated_delta_net_prefix_cache_boundary(harness, tp, rows):
     """GDN prefix caching (`--enable-prefix-caching`) across a block boundary,
     on slots padded as vLLM pads them. Step 1 decodes every row on its old
     block's slot. vLLM's pre-forward copy then moves each state to the new
@@ -1252,7 +1252,7 @@ def test_gated_delta_net_prefix_cache_boundary(harness, rows):
     The last row of two or more is a graph pad row (slot 0) in both steps."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN, shard
 
-    sh = shard(2)
+    sh = shard(tp)
     gen = torch.Generator().manual_seed(5)
     w, (wq, wba, wconv, a_log, dt_bias, normw, wo) = _gdn_weights(gen, sh)
     slots = 2 * rows + 9
@@ -1286,9 +1286,9 @@ def test_gated_delta_net_prefix_cache_boundary(harness, rows):
     core1 = _gdn_step(harness, sh, rows, w, x1.cuda(), old_d, conv_d, ssm_d)
     live = [r for r in range(rows) if r not in pads]
     o, n = old_idx[live].long(), new_idx[live].long()
-    assert rel(core1, core1_r) < 1e-2
-    assert rel(conv_d[o], cs1_r[o]) < 1e-2
-    assert rel(ssm_d[o], ss1_r[o]) < 1e-2
+    assert rel(core1, core1_r) < GDN_RTOL
+    assert rel(conv_d[o], cs1_r[o]) < GDN_RTOL
+    assert rel(ssm_d[o], ss1_r[o]) < GDN_RTOL
 
     # vLLM's prefix-caching pre-copy: the whole state of the old block's slot to
     # the new block's slot, before the next forward.
@@ -1297,9 +1297,9 @@ def test_gated_delta_net_prefix_cache_boundary(harness, rows):
     after1_conv, after1_ssm = conv_raw_d.clone(), ssm_raw_d.clone()
 
     core2 = _gdn_step(harness, sh, rows, w, x2.cuda(), new_d, conv_d, ssm_d)
-    assert rel(core2, core2_r) < 1e-2
-    assert rel(conv_d[n], cs2_r[o]) < 1e-2
-    assert rel(ssm_d[n], ss2_r[o]) < 1e-2
+    assert rel(core2, core2_r) < GDN_RTOL
+    assert rel(conv_d[n], cs2_r[o]) < GDN_RTOL
+    assert rel(ssm_d[n], ss2_r[o]) < GDN_RTOL
     for p in pads:
         assert core2[p].abs().max().item() == 0
     # Only the new slots changed in step 2: the old slots keep the cached
@@ -3111,21 +3111,23 @@ def _two_sided_qsa_attn() -> dict:
     }
 
 
-def test_two_sided_numerics_report(harness, monkeypatch):
+@pytest.mark.parametrize("tp", [2, 1], ids=["tp2", "tp1"])
+def test_two_sided_numerics_report(harness, monkeypatch, tp):
     """Two-sided `mono` vs `stock vLLM/AITER` vs `exact float64` comparison
     across dense MXFP4 GEMM, GDN, MoE (small and wide), and QSA sparse
-    attention, saving durable Markdown and JSON reports."""
+    attention, saving durable Markdown and JSON reports. TP1 runs the stages
+    whose shapes follow the TP (GDN, MoE); its QSA attention is vLLM's."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
 
     monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "1")
-    sh = shard(2)
+    sh = shard(tp)
     rows = [
-        _two_sided_gemm(harness),
         _two_sided_gdn(harness, sh),
         _two_sided_moe(harness, sh, 8),
         _two_sided_moe(harness, sh, 32),
-        _two_sided_qsa_attn(),
     ]
+    if tp == 2:
+        rows = [_two_sided_gemm(harness), *rows, _two_sided_qsa_attn()]
     for r in rows:
         assert r["mono"]["max"] <= max(
             TWO_SIDED_SLACK * r["stock"]["max"], QSA_ATTN_RTOL
@@ -3137,11 +3139,12 @@ def test_two_sided_numerics_report(harness, monkeypatch):
     if report_env:
         report_dir = Path(report_env)
         report_dir.mkdir(parents=True, exist_ok=True)
-        (report_dir / "two_sided_errors.json").write_text(
-            json.dumps(rows, indent=2) + "\n"
-        )
+        stem = "two_sided_errors" if tp == 2 else f"two_sided_errors_tp{tp}"
+        (report_dir / f"{stem}.json").write_text(json.dumps(rows, indent=2) + "\n")
         lines = [
-            "# Two-Sided Stage Numerics vs Exact Float64 (MI355X)",
+            "# Two-Sided Stage Numerics vs Exact Float64 (MI355X"
+            + ("" if tp == 2 else f", TP{tp}")
+            + ")",
             "",
             (
                 "| Stage | Mono Median Rel L2 | Mono Max Rel L2 | "
@@ -3155,4 +3158,4 @@ def test_two_sided_numerics_report(harness, monkeypatch):
                 f"{r['mono']['max']:.4e} | {r['stock']['median']:.4e} | "
                 f"{r['stock']['max']:.4e} |"
             )
-        (report_dir / "two_sided_errors.md").write_text("\n".join(lines) + "\n")
+        (report_dir / f"{stem}.md").write_text("\n".join(lines) + "\n")

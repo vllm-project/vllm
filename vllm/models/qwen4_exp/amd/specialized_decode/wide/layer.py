@@ -297,7 +297,8 @@ def build(key: LayerBuild):
 
     if key.kind == "qsa_front":
         part_bytes = scratch_layout(sh, S)["part"][1]
-        assert qsa_.partial_words(sh, S) * 4 <= part_bytes, "qsa_proj partials"
+        if qsa_.partial_words(sh, S) * 4 > part_bytes:
+            raise ValueError(f"qsa_proj partials at TP{tp} exceed the scratch")
     keyed = key_tuple(key)
     name = f"q4w_{key.kind}_s{S}_tp{tp}" + ("_st" if key.stats else "")
     name += "" if key.allreduce == "bf16" else f"_{key.allreduce}"

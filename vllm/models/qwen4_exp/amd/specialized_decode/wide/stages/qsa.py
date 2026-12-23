@@ -59,8 +59,10 @@ def partial_words(sh, rows: int) -> int:
     return qkv_plan(sh).partial_words(rows) + ix_plan().partial_words(rows)
 
 
-assert all(qkv_plan(shard(tp)).units + ix_plan().units <= BLOCKS for tp in TPS)
-assert all(qkv_plan(shard(tp)).groups <= FOLD_IX[tp] for tp in TPS)
+if not all(qkv_plan(shard(tp)).units + ix_plan().units <= BLOCKS for tp in TPS):
+    raise ValueError("qsa_proj: the qkv and ix units exceed the grid")
+if not all(qkv_plan(shard(tp)).groups <= FOLD_IX[tp] for tp in TPS):
+    raise ValueError("qsa_proj: the qkv fold counters reach the ix ones")
 
 
 @traced

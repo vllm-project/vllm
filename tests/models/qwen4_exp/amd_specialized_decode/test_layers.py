@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""T2 model/layer tests for Qwen3.8-Flash-Next specialized decode (TP2):
+"""T2 model/layer tests for Qwen3.8-Flash-Next specialized decode, at TP2 on two
+GPUs and at TP1 on one (at TP1 vLLM's QSA indexer and attention run between
+`qsa_front` and `qsa_back`):
 
 - Two-sided decode accuracy across widths (1, 5, 16, 48): `SpecializedDecode`
   and stock `Qwen4ExpForCausalLM.forward` against a pure-torch float64
   reference on identical weights and caches, with execution proof (`epoch`
   increment and `SpecializedDecode.run` call count).
-- Clean fallback at `M = 193` (`MAX_TOKENS + 1`) and uncaptured width (`M = 7`).
+- Clean fallback at `M = 193` (TP1: 65; `Shard.MAX_TOKENS + 1`) and uncaptured
+  width (`M = 7`).
 - Weight-reload refusal (`model.load_weights([])` raises `RuntimeError`).
 - Padded `FULL_DECODE_ONLY` CUDA-graph capture & replay (`5 -> 8`, `45 -> 48`)
   with `NULL_BLOCK_ID` / `-1` state-slot padding.
@@ -42,7 +45,8 @@ from tests.models.qwen4_exp.amd_specialized_decode import reference as ref  # no
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L  # noqa: E402
 
 CAPTURE_WIDTHS = [1, 5, 8, 16, 48]
-T2_EXACT_RTOL = 7e-2  # 3-layer TP2 worst-row rel L2 vs exact f64 (meas <=5.5e-2)
+# 3-layer worst-row rel L2 vs exact f64 (TP2 measured <=5.5e-2; TP1 unmeasured)
+T2_EXACT_RTOL = 7e-2
 T2_TWO_SIDED_SLACK = 1.05  # mono error <= 1.05x stock error vs exact f64
 T2_GRAPH_RTOL = 2e-3  # measured ~9e-4 (within 1 bf16 ulp across 3 layers)
 
@@ -268,7 +272,7 @@ def _bind_test_caches(
             attn.kv_cache = (
                 torch.randn(
                     blocks,
-                    1,
+                    attn.num_kv_heads,
                     page,
                     2 * L.QSA_DIM,
                     generator=g_sharded,
@@ -596,25 +600,51 @@ def _ref_model_f64(
             comp_m = md[ix.compressed_key_cache.prefix]
             qkv = mixed @ attn.qkv_proj.weight.cpu().double().T
             ixqk = mixed @ ix.index_qk_proj.weight.cpu().double().T
-            mq, mgate, mk, mv, ix_q, _, _ = ref.qsa_prepare_ref(
-                ixqk,
-                qkv,
-                positions.cpu(),
-                ix.rotary_emb.cos_sin_cache.cpu(),
-                attn.q_norm.weight.cpu(),
-                attn.k_norm.weight.cpu(),
-                ix.q_layernorm.weight.cpu(),
-                ix.k_layernorm.weight.cpu(),
-                attn.q_norm.variance_epsilon,
-                ix.q_layernorm.variance_epsilon,
-                (11, 10),
-                ring_s.squeeze(2).cpu(),
-                raw_m.block_table.cpu(),
-                comp_m.token_to_req.cpu(),
-                comp_m.logical_positions.cpu(),
-                comp_m.slot_mapping.cpu(),
-                4,
-            )
+            hd = L.QSA_DIM
+            heads, kv_heads = attn.num_heads, attn.num_kv_heads
+            group = heads // kv_heads  # query heads a KV head serves
+            q_end = 2 * heads * hd  # [q | gate] a head, then k and v
+            # the prepare reference reads one KV head's layout: its query
+            # heads' [q | gate], then its k and v
+            preps = [
+                ref.qsa_prepare_ref(
+                    ixqk,
+                    torch.cat(
+                        [
+                            qkv[:, 2 * j * group * hd : 2 * (j + 1) * group * hd],
+                            qkv[:, q_end + j * hd : q_end + (j + 1) * hd],
+                            qkv[
+                                :,
+                                q_end + (kv_heads + j) * hd : q_end
+                                + (kv_heads + j + 1) * hd,
+                            ],
+                        ],
+                        dim=1,
+                    ),
+                    positions.cpu(),
+                    ix.rotary_emb.cos_sin_cache.cpu(),
+                    attn.q_norm.weight.cpu(),
+                    attn.k_norm.weight.cpu(),
+                    ix.q_layernorm.weight.cpu(),
+                    ix.k_layernorm.weight.cpu(),
+                    attn.q_norm.variance_epsilon,
+                    ix.q_layernorm.variance_epsilon,
+                    (11, 10),
+                    ring_s.squeeze(2).cpu(),
+                    raw_m.block_table.cpu(),
+                    comp_m.token_to_req.cpu(),
+                    comp_m.logical_positions.cpu(),
+                    comp_m.slot_mapping.cpu(),
+                    4,
+                    main_heads=group,
+                )
+                for j in range(kv_heads)
+            ]
+            mq = torch.cat([p[0] for p in preps], dim=1)
+            mgate = torch.cat([p[1] for p in preps], dim=1)
+            mk = torch.stack([p[2] for p in preps], dim=1)
+            mv = torch.stack([p[3] for p in preps], dim=1)
+            ix_q = preps[0][4]
             _, _, sel = ref.qsa_score_select(
                 ix_q,
                 kc_s.cpu(),
@@ -625,15 +655,14 @@ def _ref_model_f64(
                 512,
             )
             page = kv_s.shape[2]
-            hd = L.QSA_DIM
-            attn_out = torch.zeros(rows, L.QSA_HEADS // sh.TP, hd, dtype=torch.float64)
+            attn_out = torch.zeros(rows, heads, hd, dtype=torch.float64)
             kv_cpu = kv_s.cpu().double().clone()
             ms_cpu = main_m.slot_mapping.cpu()
             for r in range(rows):
                 ms = int(ms_cpu[r])
                 if ms >= 0:
-                    kv_cpu[ms // page, 0, ms % page, :hd] = mk[r]
-                    kv_cpu[ms // page, 0, ms % page, hd:] = mv[r]
+                    kv_cpu[ms // page, :, ms % page, :hd] = mk[r]
+                    kv_cpu[ms // page, :, ms % page, hd:] = mv[r]
             tbl_cpu = main_m.block_table.cpu()
             seq_cpu = comp_m.seq_lens.cpu()
             t2r_cpu = comp_m.token_to_req.cpu()
@@ -648,10 +677,12 @@ def _ref_model_f64(
                         torch.arange(c // 4 * 4, c),
                     ]
                 )
-                rec = kv_cpu[tbl_cpu[r, t // page].long(), 0, t % page]
-                k, v = rec[:, :hd], rec[:, hd:]
-                p = torch.softmax(mq[r] @ k.T / hd**0.5, dim=-1)
-                attn_out[r] = p @ v
+                for j in range(kv_heads):
+                    rec = kv_cpu[tbl_cpu[r, t // page].long(), j, t % page]
+                    k, v = rec[:, :hd], rec[:, hd:]
+                    hs = slice(j * group, (j + 1) * group)
+                    p = torch.softmax(mq[r, hs] @ k.T / hd**0.5, dim=-1)
+                    attn_out[r, hs] = p @ v
             core = (attn_out * torch.sigmoid(mgate)).reshape(rows, -1)
             y_loc = core @ attn.o_proj.weight.cpu().double().T
 
@@ -823,7 +854,8 @@ def _worker(rank: int, port: int, tp: int) -> None:
                 f"stock vs exact_f64 ({stock_exact_err:.4e})"
             )
 
-        # (b) M = Shard.MAX_TOKENS + 1 and uncaptured width (M = 7) clean fallback
+        # (b) M = Shard.MAX_TOKENS + 1 (193, TP1: 65) and uncaptured width (M = 7)
+        # clean fallback
         for fb_rows in (7, sh.MAX_TOKENS + 1):
             ids, pos, md = _make_step_inputs(model, fb_rows, seed=500 + fb_rows)
             prev_epoch = decode.launch.epoch[0].item()
@@ -892,3 +924,12 @@ def test_tp2_specialized_decode_layers():
 
     port = get_open_port()
     mp.spawn(_worker, args=(port, 2), nprocs=2, join=True)
+
+
+def test_tp1_specialized_decode_layers():
+    """The same verification at TP1 on one GPU: widths up to 64, fallback at 65,
+    and vLLM's QSA indexer and attention between `qsa_front` and `qsa_back`."""
+    from vllm.utils.network_utils import get_open_port
+
+    port = get_open_port()
+    mp.spawn(_worker, args=(port, 1), nprocs=1, join=True)
