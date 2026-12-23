@@ -62,7 +62,7 @@ class _Xfer:
         "is_store",
         "ready_event",
         "future",
-        "files",
+        "n_files",
         "publish",
         "reg",
         "handle",
@@ -82,7 +82,7 @@ class _Xfer:
         self.future: Future[None] = Future()
         # Files registered with NIXL, which holds each one open until the
         # registration is released.
-        self.files = 0
+        self.n_files = 0
         # (temp path, final path) of each stored file.
         self.publish: list[tuple[str, str]] = []
         self.reg: Any = None
@@ -230,7 +230,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         path = os.path.join(root_dir, f".nixl_probe_{uuid.uuid4().hex}")
         ops = [FileOp(kv.tensor[-1].data_ptr(), kv.page_size_bytes, 0)]
 
-        def cleanup(_: object = None) -> None:
+        def cleanup() -> None:
             # A store that did not finish leaves its temp file. Remove it
             # first: renaming it would create the path.
             for p in (*glob.glob(f"{glob.escape(path)}_*.tmp"), path):
@@ -317,7 +317,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             while pending and (
                 not self._inflight
                 or (
-                    sum(x.files for x in self._inflight) + len(pending[0].file_ops)
+                    sum(x.n_files for x in self._inflight) + len(pending[0].file_ops)
                     <= self._max_files
                     and pending[0].ready()
                 )
@@ -366,7 +366,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             if mem:
                 agent = self._agent
                 x.reg = agent.register_memory(regs, "FILE")
-                x.files = len(regs)
+                x.n_files = len(regs)
                 x.handle = agent.initialize_xfer(
                     "WRITE" if x.is_store else "READ",
                     agent.get_xfer_descs(mem, "VRAM"),
@@ -427,7 +427,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 # NIXL closes the files.
                 self._agent.deregister_memory(x.reg)
                 x.reg = None
-                x.files = 0
+                x.n_files = 0
         except Exception as e:
             # NIXL may still use the files: keep them rather than release.
             msg = f"NIXL transfer could not be released, keeping its files: {e}"

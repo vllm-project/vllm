@@ -840,3 +840,4 @@ def test_dispatcher_failure_while_polling_keeps_finished_transfers(
     with pytest.raises(AbandonedIOError, match="dispatcher failed"):
         second.result(timeout=_TIMEOUT_S)
     assert xfer_a.releases == 1 and xfer_b.releases == 0
+    assert _files_under(tmp_path) == ["a.bin"]
