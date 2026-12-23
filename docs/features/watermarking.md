@@ -369,20 +369,20 @@ result = GumbelWatermarkDetector(key=42, prf="philox").detect(token_ids)
 print(result.p_value, result.is_watermarked)
 ```
 
-For SBW, use `SBWWatermarkDetector` with the same key, scheme, and gamma used
-at generation time:
+For SBW, use `SBWWatermarkDetector` with the same key, scheme, gamma, and
+context width used at generation time:
 
 ```python
 from vllm.v1.watermarking import SBWWatermarkDetector
 
 token_ids = tokenizer.encode(text, add_special_tokens=False)
-result = SBWWatermarkDetector(key=42, scheme="selfhash", gamma=0.5).detect(token_ids)
+result = SBWWatermarkDetector(key=42).detect(token_ids)
 print(result.p_value, result.is_watermarked)
 ```
 
-The detector configuration must match generation exactly: `gamma` determines
-which tokens count as green, so a mismatched gamma scores the text against a
-different green list rather than merely rescaling the p-value.
+This example uses the same default scheme, gamma, and context width as the
+serve example above. These settings determine which tokens count as green,
+so a mismatch can change the green list itself.
 
 The detection configuration must match the generation configuration, including
 the tokenizer, PRF, watermarking algorithm, algorithm-specific watermarking
