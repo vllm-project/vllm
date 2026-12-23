@@ -11,8 +11,8 @@ programs after the filter's levels launch, instead of its persistent kernel:
       last program to arrive masks the bin's logits past the cut.
 The kept set is the FP64 nucleus of some p within 1e-6 of the row's (FP32 exp, fixed
 point), the same on every run. A row holding +inf keeps no logit, as in the filter.
-Runtime ints are not specialized: one compiled variant for slices of one block, one
-for longer slices.
+Runtime ints are not specialized, so one compiled variant of each kernel serves every
+row count.
 """
 
 import functools
@@ -117,12 +117,7 @@ def _args(logits, p, splits: int, stats) -> tuple[int, dict, dict]:
         BLOCK=TOPP_BLOCK.value,
         WARPS=TOPP_WARPS,
     )
-    cut = dict(
-        common,
-        value_ptr=b["tvalue"],
-        index_ptr=b["tindex"],
-        ONE_BLOCK=length <= TOPP_BLOCK.value,
-    )
+    cut = dict(common, value_ptr=b["tvalue"], index_ptr=b["tindex"])
     return grid, hist, cut
 
 
@@ -259,7 +254,6 @@ def _topp_cut(
     value_ptr,
     index_ptr,
     MAX_SPLITS: tl.constexpr,
-    ONE_BLOCK: tl.constexpr,
 ):
     """Top-p route, after the histogram kernel: see the module docstring."""
     pid = tl.program_id(0)
@@ -271,9 +265,10 @@ def _topp_cut(
     hi = tl.minimum(lo + slice_len, vocab)
     row_ptr = logits_ptr + row.to(tl.int64) * stride
     offs = tl.arange(0, TOPP_BLOCK)
-    # The slice and the group sums are in flight before p and the row max arrive.
-    if ONE_BLOCK:
-        x0 = tl.load(row_ptr + lo + offs, mask=lo + offs < hi, other=-float("inf"))
+    # The slice's first block (all of it at few rows) and the group sums are in flight
+    # before p and the row max arrive.
+    i0 = lo + offs
+    x0 = tl.load(row_ptr + i0, mask=i0 < hi, other=-float("inf"))
     first = row.to(tl.int64) * slices
     g = tl.arange(0, TOPP_GROUPS)
     sums = tl.zeros([TOPP_GROUPS], tl.int64)
@@ -326,27 +321,14 @@ def _topp_cut(
         return
     at = row.to(tl.int64) * TOPP_CAP + tl.sum(tl.where(sl < s, per_slice, 0), 0)
     collect = tl.sum(tl.where(sl == s, per_slice, 0), 0) > 0
-    if ONE_BLOCK:
-        i = lo + offs
-        live = x0 > -float("inf")
-        x_bin = _bin(x0, row_max, TOPP_BIN_SCALE, TOPP_NBIN + 1)
-        if collect:
-            hit = live & (x_bin == cut_bin)
-            slot = at + tl.cumsum(hit.to(tl.int32), 0) - 1
-            tl.store(value_ptr + slot, x0, mask=hit, cache_modifier=".wt")
-            tl.store(index_ptr + slot, i, mask=hit, cache_modifier=".wt")
-    else:
-        if collect:
-            for start in range(lo, hi, TOPP_BLOCK):
-                i = start + offs
-                x = tl.load(row_ptr + i, mask=i < hi, other=-float("inf"))
-                hit = (x > -float("inf")) & (
-                    _bin(x, row_max, TOPP_BIN_SCALE, TOPP_NBIN + 1) == cut_bin
-                )
-                slot = at + tl.cumsum(hit.to(tl.int32), 0) - 1
-                tl.store(value_ptr + slot, x, mask=hit, cache_modifier=".wt")
-                tl.store(index_ptr + slot, i, mask=hit, cache_modifier=".wt")
-                at += tl.sum(hit.to(tl.int32), 0)
+    bin0 = _bin(x0, row_max, TOPP_BIN_SCALE, TOPP_NBIN + 1)
+    if collect:
+        at += _topp_collect(x0, bin0, i0, cut_bin, value_ptr + at, index_ptr + at)
+        for start in range(lo + TOPP_BLOCK, hi, TOPP_BLOCK):
+            i = start + offs
+            x = tl.load(row_ptr + i, mask=i < hi, other=-float("inf"))
+            x_bin = _bin(x, row_max, TOPP_BIN_SCALE, TOPP_NBIN + 1)
+            at += _topp_collect(x, x_bin, i, cut_bin, value_ptr + at, index_ptr + at)
     # The candidates are stored write-through (sc0 sc1) and every wave waits for its
     # stores (vmcnt(0); the barrier orders only LDS) before the relaxed arrival. The
     # last program to arrive, on any XCD, reads them with system-scope (sc0 sc1) loads
@@ -356,16 +338,12 @@ def _topp_cut(
     )
     tl.debug_barrier()
     arrived = tl.atomic_add(counter, 1, sem="relaxed", scope="gpu")
-    if ONE_BLOCK:
-        below = (x0 != x0) | (live & (x_bin > cut_bin))
-        tl.store(row_ptr + i, -float("inf"), mask=(i < hi) & below)
-    else:
-        for start in range(lo, hi, TOPP_BLOCK):
-            i = start + offs
-            x = tl.load(row_ptr + i, mask=i < hi, other=-float("inf"))
-            x_bin = _bin(x, row_max, TOPP_BIN_SCALE, TOPP_NBIN + 1)
-            below = (x != x) | ((x > -float("inf")) & (x_bin > cut_bin))
-            tl.store(row_ptr + i, -float("inf"), mask=(i < hi) & below)
+    _topp_mask_below(row_ptr, x0, bin0, i0, hi, cut_bin)
+    for start in range(lo + TOPP_BLOCK, hi, TOPP_BLOCK):
+        i = start + offs
+        x = tl.load(row_ptr + i, mask=i < hi, other=-float("inf"))
+        x_bin = _bin(x, row_max, TOPP_BIN_SCALE, TOPP_NBIN + 1)
+        _topp_mask_below(row_ptr, x, x_bin, i, hi, cut_bin)
     if arrived == slices - 1:
         values = value_ptr + row.to(tl.int64) * TOPP_CAP
         indices = index_ptr + row.to(tl.int64) * TOPP_CAP
@@ -378,6 +356,23 @@ def _topp_cut(
             _topp_rank(
                 row_ptr, vocab, values, indices, n, row_max, need, TOPP_CAP, True
             )
+
+
+@triton.jit
+def _topp_collect(x, x_bin, i, cut_bin, value_ptr, index_ptr):
+    """Stores a block's logits in the cut bin and their indices; returns their count."""
+    hit = (x > -float("inf")) & (x_bin == cut_bin)
+    slot = tl.cumsum(hit.to(tl.int32), 0) - 1
+    tl.store(value_ptr + slot, x, mask=hit, cache_modifier=".wt")
+    tl.store(index_ptr + slot, i, mask=hit, cache_modifier=".wt")
+    return tl.sum(hit.to(tl.int32), 0)
+
+
+@triton.jit
+def _topp_mask_below(row_ptr, x, x_bin, i, hi, cut_bin):
+    """Masks a block's logits below the cut bin, and its NaNs."""
+    below = (x != x) | ((x > -float("inf")) & (x_bin > cut_bin))
+    tl.store(row_ptr + i, -float("inf"), mask=(i < hi) & below)
 
 
 @triton.jit
@@ -497,14 +492,12 @@ def _topp_select(row_ptr, lo, hi, row_max, cut_bin, need, buckets, counter, slic
 
 
 def _warmup_inputs(vllm_config: Any) -> list[dict[str, Any]]:
-    """The route's variants: one-block slices (few rows) and looped ones."""
     vocab = vllm_config.model_config.get_vocab_size()
     return [
         dict(
-            logits=TritonWarmupTensor(torch.float32, shape=(rows, vocab)),
+            logits=TritonWarmupTensor(torch.float32, shape=(TOPP_ROWS, vocab)),
             p=TritonWarmupTensor(torch.float32),
         )
-        for rows in (1, TOPP_ROWS)
     ]
 
 

@@ -1012,7 +1012,7 @@ class TestTritonTopkTopp:
         for owner in owners:
             owner.compile_many(owner.get_warmup_keys(vllm_config=config))
         warmed = [_num_compiled(kernel) for kernel in kernels]
-        assert warmed[:2] == [1, 1]
+        assert warmed == [1] * len(kernels)
         for (k, p), batch in itertools.product(
             ((20, 0.9), (None, 0.95), (3000, None)), (8, 32)
         ):
