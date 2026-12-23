@@ -2109,7 +2109,8 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         *,
         start_idx: int = 0,
     ) -> Generator[PromptTargetMatch, None, None]:
-        """Yield each instance of `update.target` found in `prompt_text`."""
+        """Yield each instance of `update.target` found in `prompt_text`,
+        including overlapping ones, since the caller may reject some."""
         target = update.target
 
         if isinstance(target, PromptIndex):
@@ -2125,9 +2126,8 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
         idx = prompt_text.find(target_text, start_idx)
         while idx != -1:
-            end_idx = idx + len(target_text)
-            yield PromptTargetMatch(idx, end_idx)
-            idx = prompt_text.find(target_text, end_idx)
+            yield PromptTargetMatch(idx, idx + len(target_text))
+            idx = prompt_text.find(target_text, idx + 1)
 
     def _apply_prompt_updates_via_text(
         self,

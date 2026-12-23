@@ -1478,6 +1478,30 @@ def test_text_fallback_skips_occurrences_with_special_tokens(target, expected):
     assert new_token_ids == expected
 
 
+@pytest.mark.parametrize("replace_special", [False, True])
+def test_text_fallback_finds_match_overlapping_rejected_one(replace_special):
+    """An occurrence rejected for containing the real `<s>` must not hide a valid
+    one that overlaps it, whether or not another item replaces that `<s>`.
+    """
+    processor = _TextFallbackProcessor(_FakeSpecialTokenizer())
+    spelled = [ord(c) for c in "<s>"]
+    targets = [[*spelled, *spelled], [101, 111, 111]]
+    if replace_special:
+        targets.append([7])
+
+    new_token_ids, _ = processor._apply_prompt_updates(
+        [7, *spelled, *spelled, 1000],  # "<s><s><s>food", only the first is special
+        {
+            "image": [
+                [PromptReplacement("image", target, [200 + i]).resolve(i)]
+                for i, target in enumerate(targets)
+            ]
+        },
+    )
+
+    assert new_token_ids == [202 if replace_special else 7, 200, 201, ord("d")]
+
+
 def test_text_fallback_keeps_untouched_token_ids():
     """Tokens outside the match keep their IDs, so a text spelling of `<s>`
     elsewhere in the prompt stays plain text.
