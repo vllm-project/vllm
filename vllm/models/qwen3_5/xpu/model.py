@@ -517,10 +517,9 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             self.residual_sp_min_tokens,
         )
         use_sequence_parallel = self.use_sequence_parallel_moe or residual_sp_active
-        # `residual_sp_active` stays the guarded, TP-only flag the attention
-        # and MLP modules fuse their AG-GEMM/GEMM-RS on; it must not fold in
-        # `use_sequence_parallel_moe`, which carries none of those guards (see
-        # the fallback gather/shard in `Qwen3_5DecoderLayer.forward`).
+        # `residual_sp_active` stays the guarded flag the attention and MLP
+        # modules fuse their AG-GEMM/GEMM-RS on; it must not fold in
+        # `use_sequence_parallel_moe`, which carries none of those guards.
         get_forward_context().additional_kwargs.update(
             residual_sp_active=residual_sp_active, full_num_tokens=full_num_tokens
         )
