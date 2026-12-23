@@ -1124,7 +1124,6 @@ class precompiled_wheel_utils:
                             "vllm/_C_stable_libtorch.abi3.so",
                             "vllm/_moe_C_stable_libtorch.abi3.so",
                             "vllm/_flashmla_C.abi3.so",
-                            "vllm/_flashmla_extension_C.abi3.so",
                             "vllm/_flashkda_C.abi3.so",
                             "vllm/_sparse_flashmla_C.abi3.so",
                             "vllm/_deepselect_C.abi3.so",
@@ -1582,9 +1581,6 @@ if _is_cuda():
     ):
         # These extensions are optional on unsupported GPU architectures.
         ext_modules.append(CMakeExtension(name="vllm._flashmla_C", optional=True))
-        ext_modules.append(
-            CMakeExtension(name="vllm._flashmla_extension_C", optional=True)
-        )
         ext_modules.append(CMakeExtension(name="vllm._deepselect_C", optional=True))
         ext_modules.append(CMakeExtension(name="vllm._deep_gemm_C", optional=True))
     ext_modules.append(CMakeExtension(name="vllm._flashkda_C", optional=True))

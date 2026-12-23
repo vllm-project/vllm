@@ -384,6 +384,8 @@ class MultiModalConfig:
     """
     Move the do_normalize computation in the mm preprocessing to before the ViT, 
     and let the device do it, so that CPU computation can be saved.
+    When enabled, image and video pixels passed as NumPy arrays or tensors must
+    be `uint8`.
     """
     mm_processor_cache_gb: float = Field(default=4, ge=0)
     """The size (in GiB) of the multi-modal processor cache, which is used to

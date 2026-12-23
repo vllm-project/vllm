@@ -820,10 +820,9 @@ def test_init_hisparse_rolls_back_host_pool(monkeypatch, failure_phase, shared):
     )
     region = _FakeSharedHostRegion()
     registered = torch.empty(4096, dtype=torch.int8)
-    cudart = MagicMock()
-    cudart.cudaHostUnregister.return_value = 0
+    unregister = MagicMock(return_value=0)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
-    monkeypatch.setattr(host_memory, "_cudart", lambda: cudart)
+    monkeypatch.setattr(host_memory, "unregister_host_range", unregister)
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
@@ -868,7 +867,7 @@ def test_init_hisparse_rolls_back_host_pool(monkeypatch, failure_phase, shared):
             SimpleNamespace(),
         )
     assert region.abort_calls == int(shared)
-    cudart.cudaHostUnregister.assert_called_once_with(registered.data_ptr())
+    unregister.assert_called_once_with(registered.data_ptr())
     assert attn_utils_module.get_hisparse_host_pool(vllm_config, None) is not pools[0]
     hisparse_runtime_module.drop_hisparse_host_pool(vllm_config)
 
