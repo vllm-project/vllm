@@ -64,29 +64,41 @@ pub(super) fn build_output_grammar(
     prompt_ended_message: bool,
 ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
     let calls = normalize_tool_choice(ctx)?;
-    let format = match ctx.answer {
-        Some(answer) => constrained(answer, calls),
-        None => {
-            let Some(NormalizedToolChoice {
-                function_tools,
-                choice,
-                ..
-            }) = calls
-            else {
-                return Ok(None);
-            };
-            let calls = function_tools.iter().flat_map(call_tags);
-            let content = match choice {
-                BuilderToolChoice::Auto => {
-                    let free_answers = [JSON_CONSTRAINS[0], JSON_CONSTRAINS[1], ""]
-                        .map(|constrain| final_tag(constrain, Format::any_text()));
-                    Format::or(calls.chain(free_answers).collect())
+    let format = match (ctx.answer, ctx.commentary) {
+        (Some(answer), None) => constrained(answer, calls),
+        (answer, commentary) => {
+            // Free without an answer constraint, and in the route's format
+            // when it labels commentary apart from the answer.
+            let free_commentary = Format::any_text();
+            let commentary = commentary.unwrap_or(&free_commentary);
+            let content = match (calls, answer.map(self::answer)) {
+                (None, None) => return Ok(None),
+                (None, Some(answer)) => answer,
+                (
+                    Some(NormalizedToolChoice {
+                        function_tools,
+                        choice,
+                        ..
+                    }),
+                    answer,
+                ) => {
+                    let calls = function_tools.iter().flat_map(call_tags);
+                    match (choice, answer) {
+                        (BuilderToolChoice::Auto, None) => {
+                            let free_answers = [JSON_CONSTRAINS[0], JSON_CONSTRAINS[1], ""]
+                                .map(|constrain| final_tag(constrain, Format::any_text()));
+                            Format::or(calls.chain(free_answers).collect())
+                        }
+                        (BuilderToolChoice::Auto, Some(answer)) => {
+                            Format::or(calls.chain([answer]).collect())
+                        }
+                        (BuilderToolChoice::Required | BuilderToolChoice::Forced, _) => {
+                            Format::or(calls.collect())
+                        }
+                    }
                 }
-                BuilderToolChoice::Required | BuilderToolChoice::Forced => {
-                    Format::or(calls.collect())
-                }
             };
-            assemble(content)
+            assemble(commentary, content)
         }
     };
 
@@ -99,20 +111,20 @@ pub(super) fn build_output_grammar(
     Ok(Some(BuiltOutputGrammar::from_token_zero(format)))
 }
 
-/// Any number of `analysis` messages and `commentary` preambles, then
-/// `content`. Python's `_assemble_tag`.
-fn assemble(content: Format) -> Format {
+/// Any number of `analysis` messages and `commentary` preambles in the format
+/// `commentary`, then `content`. Python's `_assemble_tag`.
+fn assemble(commentary: &Format, content: Format) -> Format {
     let messages = Format::or(vec![
         message("analysis", Format::any_text()),
-        message("commentary", Format::any_text()),
+        message("commentary", commentary.clone()),
     ]);
     Format::sequence(vec![Format::star(messages), content])
 }
 
-/// The output under the answer constraint `answer`, with the calls `calls`
-/// allows, if any: any number of `analysis` messages, then the answer, or at
-/// most one `commentary` preamble holding the answer format among them and
-/// then a call.
+/// The output under the answer constraint `answer` on a route that labels no
+/// commentary, with the calls `calls` allows, if any: any number of
+/// `analysis` messages, then the answer, or at most one `commentary` preamble
+/// holding the answer format among them and then a call.
 fn constrained(answer: &Format, calls: Option<NormalizedToolChoice>) -> Format {
     let reasoning = || Format::star(message("analysis", Format::any_text()));
     let answer_output = Format::sequence(vec![reasoning(), self::answer(answer)]);

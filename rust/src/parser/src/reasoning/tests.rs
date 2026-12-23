@@ -766,6 +766,7 @@ fn grammar_excludes_opener_tokens_from_reasoning() {
         tool_strict_level: Default::default(),
         parallel_tool_calls: true,
         answer: None,
+        commentary: None,
     };
     let visible = Format::const_string("visible");
     for (name, create, _, token) in implicit_end_families() {
