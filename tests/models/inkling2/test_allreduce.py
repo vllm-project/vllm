@@ -179,7 +179,7 @@ def test_fused_all_reduce_matches_unfused(world, dim):
 
 
 def _seq_parallel_worker(rank: int, world: int, dim: int, port: int, queue) -> None:
-    import vllm._C_stable_libtorch  # noqa: F401
+    import vllm._C  # noqa: F401
 
     from vllm.models.inkling2.nvidia.ops.conv_mix import conv_mix
     from vllm.models.inkling2.nvidia.ops.moe import combine as moe_combine
