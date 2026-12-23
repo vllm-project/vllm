@@ -97,8 +97,7 @@ def call_row_parallel(
     x: torch.Tensor | QuantizedActivation,
 ) -> tuple[torch.Tensor, nn.Parameter | None]:
     """Run `linear(x)`, or fused SM100 GEMM+RS when active in SP residual."""
-    # The ContextVar is not traceable by torch.compile and ROCm never runs the
-    # SM100 sequence-parallel residual path.
+    # ROCm does not run the SM100 sequence-parallel residual path.
     if current_platform.is_rocm():
         return linear(x)
     active = _active_sp.get()

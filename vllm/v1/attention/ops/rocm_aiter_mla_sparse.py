@@ -883,9 +883,8 @@ def rocm_fp8_paged_mqa_logits(
 
     # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
     # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
-    # On RDNA4 the same rule applies: only NORMAL/C4A caches are block-flat, so
-    # a SHUFFLE cache falls through to the shuffled-aware fallback instead of
-    # being read as flat rows by the Triton kernel.
+    # Only NORMAL/C4A caches are block-flat. SHUFFLE caches use the
+    # shuffled-aware fallback.
     block_flat = cache_layout == "NORMAL" or _indexer_k_is_c4a_block_flat(
         compress_ratio
     )
@@ -1025,9 +1024,7 @@ def fp8_mqa_logits_torch(
     device = q.device
     num_rows, num_heads, _ = q.shape
 
-    # Accumulate one head at a time so the peak is a single [M, N] tile
-    # instead of [H, M, N] fp32 plus its temporaries (the 4-head peak was
-    # about 4x the logits buffer and OOM'd a 128K prefill on gfx1201).
+    # Accumulate one head at a time to avoid a full [H, M, N] fp32 tensor.
     logits = None
     k_t = k.transpose(0, 1)
     scale_flat = scale.reshape(-1)
@@ -1091,9 +1088,7 @@ def _dense_fp8_mqa_logits_kernel(
     BLOCK_N: tl.constexpr,
 ):
     # One program computes BLOCK_M query rows over a BLOCK_N key tile. All
-    # rows' heads are packed into one [BLOCK_M*H, D] operand so the fp8 dot
-    # has a tensor-core-sized reduction output, instead of one tiny [BN, H]
-    # dot per row.
+    # row heads are packed into one [BLOCK_M*H, D] fp8 operand.
     m_tile = tl.program_id(0)
     n_tile = tl.program_id(1)
     m0 = m_tile * BLOCK_M

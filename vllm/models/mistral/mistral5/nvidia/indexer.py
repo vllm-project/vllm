@@ -652,11 +652,9 @@ class Mistral5Indexer(nn.Module):
             topk_indices_buffer,
             skip_k_cache_insert=self.use_fused_fp8,
             skip_topk_buffer_clear=self.use_fused_fp8,
-            # The Mistral 5 indexer cache is a strided section of the packed
-            # hybrid KV cache with block-flat rows. On ROCm the default layout
-            # rule would pick SHUFFLE, which the ML5 writer and readers do not
-            # match; set NORMAL for both write and read, including when a
-            # guard skips the fused path.
+            # The Mistral 5 cache is a strided block-flat section of the
+            # packed hybrid KV cache. ROCm's default rule picks SHUFFLE, which
+            # its writer and readers do not match, so set NORMAL here.
             cache_layout="NORMAL" if current_platform.is_rocm() else None,
         )
 
