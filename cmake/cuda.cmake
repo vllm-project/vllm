@@ -1,9 +1,11 @@
 # CUDA architecture selection and source compilation helpers.
 #
-# Register related vLLM kernels together in cmake/kernels/ using
+# Register related CUDA kernels together in cmake/kernels/cuda/ using
 # optional_cuda_sources. Keep dependency setup in cmake/external_projects/.
 # Include family modules from the CUDA branch of CMakeLists.txt after their
 # dependencies are available. Use generate_cuda_sources for generated kernels.
+# Sources built identically on both backends belong in cmake/kernels/common.cmake.
+# Keep backend-specific rules in cuda/ or rocm/, even for shared .cu files.
 # Selection starts from CUDA_ARCHS after filtering the requested targets.
 # Reuse a shared list such as SM90_PLUS_ARCHS when its requirements match.
 #

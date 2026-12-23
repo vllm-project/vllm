@@ -22,6 +22,8 @@ amd_run_all_patterns:
   - "csrc/"
   - "CMakeLists.txt"
   - "cmake/hipify.py"
+  - "cmake/kernels/common.cmake"
+  - "cmake/kernels/rocm/"
   - "docker/Dockerfile.rocm$"
   - "docker/docker-bake-rocm.hcl"
   - ".buildkite/scripts/rocm/build.sh"
@@ -36,6 +38,7 @@ run_all_exclude_patterns:
   - "csrc/cpu/"
   - "csrc/rocm/"
   - "cmake/hipify.py"
+  - "cmake/kernels/rocm/"
   - "cmake/cpu_extension.cmake"
 # run_all_patterns matches that only the CUDA build reads (the cmake files only
 # when VLLM_GPU_LANG is CUDA): they run every CUDA step but not every AMD step.
@@ -45,6 +48,7 @@ cuda_only_run_all_patterns:
   - "requirements/kv_connectors.txt"
   - "requirements/build/cuda.txt"
   - "requirements/test/cuda.txt"
+  - "cmake/kernels/cuda/"
   - "cmake/external_projects/deepgemm.cmake"
   - "cmake/external_projects/deepselect.cmake"
   - "cmake/external_projects/flashkda.cmake"

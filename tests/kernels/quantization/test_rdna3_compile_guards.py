@@ -12,14 +12,14 @@ Verifies that the gfx1100 compilation and dispatch guards are hermetic:
 The negative (non-gfx1100) tests verify at three layers:
   1. Compile-level: on non-gfx1100 hardware, the RDNA3 ops are absent
      from the _rocm_C op namespace — real binary verification.
-  2. Static source analysis: parses CMakeLists.txt and
+  2. Static source analysis: parses the ROCm kernel declarations and
      torch_bindings.cpp to verify that all RDNA3 .cu files and op
      registrations are inside gfx1100-only guards.
   3. Runtime mock: patches on_gfx1100() to False and verifies that the
      Python dispatch chain rejects the RDNA3 path.
 
 The int4 x int8 MoE decode kernel (GFX11_OPS) supports every gfx11 GPU, so it
-has its own guard (VLLM_ROCM_HAS_GFX11 / VLLM_ROCM_GFX11) and is checked
+has its own guard (VLLM_ROCM_GFX11) and is checked
 separately.
 
 Run `pytest tests/kernels/quantization/test_rdna3_compile_guards.py`.
@@ -153,7 +153,7 @@ def test_op_registered_on_gfx1100(op_name):
     assert hasattr(torch.ops, "_rocm_C"), "_rocm_C module not loaded"
     assert hasattr(torch.ops._rocm_C, op_name), (
         f"_rocm_C.{op_name} not registered — "
-        "check CMakeLists.txt VLLM_ROCM_HAS_GFX1100 "
+        "check cmake/kernels/rocm/misc.cmake "
         "and torch_bindings.cpp #ifdef VLLM_ROCM_GFX1100"
     )
 
@@ -182,8 +182,8 @@ def test_gfx11_op_registered_on_gfx11(op_name):
     """On any gfx11 GPU (not only gfx1100) the gfx11 ops must be registered."""
     assert hasattr(torch.ops, "_rocm_C"), "_rocm_C module not loaded"
     assert hasattr(torch.ops._rocm_C, op_name), (
-        f"_rocm_C.{op_name} not registered — check CMakeLists.txt "
-        "VLLM_ROCM_HAS_GFX11 and torch_bindings.cpp #ifdef VLLM_ROCM_GFX11"
+        f"_rocm_C.{op_name} not registered — check cmake/kernels/rocm/misc.cmake "
+        "and torch_bindings.cpp #ifdef VLLM_ROCM_GFX11"
     )
 
 
@@ -204,8 +204,8 @@ def test_op_absent_on_non_gfx1100(op_name):
         return
     assert not hasattr(torch.ops._rocm_C, op_name), (
         f"_rocm_C.{op_name} is registered on non-gfx1100 hardware — "
-        "compile guard is broken: check CMakeLists.txt "
-        "VLLM_ROCM_HAS_GFX1100 and torch_bindings.cpp #ifdef"
+        "compile guard is broken: check cmake/kernels/rocm/misc.cmake "
+        "and torch_bindings.cpp #ifdef VLLM_ROCM_GFX1100"
     )
 
 
@@ -251,66 +251,28 @@ def test_dense_kernel_rejects_on_non_gfx1100():
 
 @needs_source
 class TestCMakeGuards:
-    """Verify CMakeLists.txt only compiles RDNA3 .cu files for gfx1100."""
-
-    @staticmethod
-    def _read_cmake():
-        return _read_source_or_skip("CMakeLists.txt")
+    """Keep RDNA sources and binding defines under the same architecture gate."""
 
     @pytest.mark.parametrize(
-        "arch_marker,cu_files",
+        "pattern,cu_files,define",
         [
-            ('VLLM_GPU_ARCHES MATCHES "gfx1100"', RDNA3_CU_FILES),
-            ('VLLM_GPU_ARCHES MATCHES "gfx11[0-9]+"', GFX11_CU_FILES),
+            ("gfx1100", RDNA3_CU_FILES, "VLLM_ROCM_GFX1100"),
+            ("gfx11[0-9]+", GFX11_CU_FILES, "VLLM_ROCM_GFX11"),
         ],
         ids=["gfx1100", "gfx11"],
     )
-    def test_cu_files_inside_arch_conditional(self, arch_marker, cu_files):
-        """RDNA .cu files must be listed inside their
-        `if(VLLM_GPU_ARCHES MATCHES ...)` block, not unconditionally, so CDNA
-        builds do not compile them (and, for gfx11, a gfx1151-only build does).
-        """
-        cmake = self._read_cmake()
-        for cu_file in cu_files:
-            assert cu_file in cmake, f"{cu_file} not found in CMakeLists.txt"
-            in_block = False
-            for line in cmake.splitlines():
-                if arch_marker in line:
-                    in_block = True
-                if in_block and "endif()" in line:
-                    in_block = False
-                if cu_file in line:
-                    assert in_block, (
-                        f"{cu_file} is listed outside the {arch_marker!r} "
-                        f"conditional in CMakeLists.txt. Line: {line.strip()}"
-                    )
-
-    @pytest.mark.parametrize(
-        "has_flag,define",
-        [
-            ("VLLM_ROCM_HAS_GFX1100", "VLLM_ROCM_GFX1100"),
-            ("VLLM_ROCM_HAS_GFX11", "VLLM_ROCM_GFX11"),
-        ],
-        ids=["gfx1100", "gfx11"],
-    )
-    def test_compile_definition_inside_conditional(self, has_flag, define):
-        """The compile definition must only be set inside
-        `if(<has_flag>)`, or CDNA builds would define it."""
-        cmake = self._read_cmake()
-        in_block = False
-        for line in cmake.splitlines():
-            if f"{has_flag})" in line:
-                in_block = True
-            if in_block and "endif()" in line:
-                in_block = False
-            if (
-                re.search(rf"\b{define}\b", line)
-                and "target_compile_definitions" in line
-            ):
-                assert in_block, (
-                    f"{define} compile definition is set outside the "
-                    f"{has_flag} conditional. Line: {line.strip()}"
-                )
+    def test_sources_and_define_inside_arch_conditional(
+        self, pattern, cu_files, define
+    ):
+        cmake = _read_source_or_skip("cmake", "kernels", "rocm", "misc.cmake")
+        marker = f'if(VLLM_GPU_ARCHES MATCHES "{pattern}")'
+        assert marker in cmake
+        before, _, rest = cmake.partition(marker)
+        guarded, _, after = rest.partition("endif()")
+        for entry in [*cu_files, define]:
+            token = rf"\b{re.escape(entry)}\b"
+            assert re.search(token, guarded), f"{entry} missing from {marker}"
+            assert not re.search(token, before + after), f"{entry} outside {marker}"
 
 
 @needs_source

@@ -35,8 +35,8 @@ struct LaunchArgs {
 using LaunchFn = void (*)(const LaunchArgs&);
 
 // The launch function of each entry of GPU family `arch`'s decode table, null
-// until its unit (cmake/rocm_rdna_attn.cmake) registers it. Defined in
-// rdna_registry.cu.
+// until its unit (cmake/kernels/rocm/rdna_attention.cmake) registers it.
+// Defined in rdna_registry.cu.
 LaunchFn* decode_launchers(Arch arch);
 // Likewise for the batched decode tables.
 LaunchFn* decode_batch_launchers(Arch arch);
