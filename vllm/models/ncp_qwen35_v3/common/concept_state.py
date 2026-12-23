@@ -281,7 +281,7 @@ class ConceptState:
             plan.per_text_base[:rows],
             plan.per_text_before[:rows],
             plan.per_text_slot[:rows],
-            tail[: plan.requests].to(sources.dtype),
+            tail[: plan.requests],
             plan.per_concept_seeded,
             plan.per_text_decode,
             plan.slot_decode,

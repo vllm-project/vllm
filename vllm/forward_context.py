@@ -49,7 +49,7 @@ class BatchDescriptor:
     """
     concept_phase: int | None = None
     """
-    Concept-clock phase for models implementing SupportsConceptClock. FULL
+    Concept-clock phase for models with `ModelConfig.concept_stride`. FULL
     decode CUDA graphs are captured per phase because only closing phases
     execute concept-clock layers. None for single-clock models.
     """
@@ -165,7 +165,7 @@ class ForwardContext:
 
     ubatch_slices: UBatchSlices | None = None
 
-    # Active concept-clock phase for models implementing SupportsConceptClock.
+    # Active concept-clock phase for models with ModelConfig.concept_stride.
     concept_phase: int | None = None
 
     # Boolean mask over the token axis: True for padding rows that are not real

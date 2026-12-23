@@ -186,6 +186,10 @@ _TEXT_GENERATION_MODELS = {
         "vllm.models.ncp_qwen35_v3",
         "NCPQwen35V3ForCausalLM",
     ),
+    "SageNCPForCausalLM": (
+        "vllm.models.ncp_qwen35_v3",
+        "NCPQwen35V3ForCausalLM",
+    ),
     "NemotronForCausalLM": ("nemotron", "NemotronForCausalLM"),
     "NemotronHForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
     "NemotronHPuzzleForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),

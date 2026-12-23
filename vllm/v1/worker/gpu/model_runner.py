@@ -2131,6 +2131,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             batch_descriptor = BatchDescriptor(
                 num_tokens=input_batch.num_tokens_after_padding,
                 has_lora=self.lora_config is not None,
+                concept_phase=batch_desc.concept_phase,
                 num_active_loras=batch_desc.num_active_loras,
             )
             with set_forward_context(

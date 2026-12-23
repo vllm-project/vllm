@@ -173,6 +173,8 @@ class NCPQwen35V3ForCausalLM(nn.Module, IsHybrid):
             quant_config=vllm_config.quant_config,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
+        if config.tie_word_embeddings:
+            self.lm_head = self.lm_head.tie_weights(self.embed_tokens)
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
     @staticmethod

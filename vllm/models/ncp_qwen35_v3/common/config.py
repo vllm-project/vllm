@@ -110,9 +110,13 @@ class NCPQwen35V3Config(PretrainedConfig):
             self.original_max_position_embeddings = int(
                 original_max_position_embeddings
             )
-        self.rotary_base = float(rotary_base)
-        if kwargs.get("rope_theta") is None:
-            kwargs["rope_theta"] = self.rotary_base
+        effective_theta = float(
+            kwargs["rope_theta"]
+            if kwargs.get("rope_theta") is not None
+            else rotary_base
+        )
+        self.rotary_base = effective_theta
+        kwargs["rope_theta"] = effective_theta
         self.rope_parameters = rope_parameters
         super().__init__(**kwargs)
 
@@ -166,6 +170,16 @@ class NCPQwen35V3Config(PretrainedConfig):
                 f"hidden_size {self.hidden_size} must be divisible by "
                 f"num_codebooks {self.num_codebooks}"
             )
+
+
+class SageNCPConfig(NCPQwen35V3Config):
+    """Configuration alias for Sage-NCP checkpoints."""
+
+    model_type = "sage_ncp"
+
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("architectures", ["SageNCPForCausalLM"])
+        super().__init__(**kwargs)
 
 
 class NCPQwen35V3VLConfig(PretrainedConfig):

@@ -2054,9 +2054,8 @@ class ModelConfig:
 
         A concept model runs part of itself once per chunk of this many
         positions, so a decode step has work for those layers only when a chunk
-        closes. The scheduler reads this to keep a batch in one phase; the
-        worker asks the model itself, which also implements
-        `SupportsConceptClock`.
+        closes. The scheduler and worker read this stride to keep a batch in
+        one concept-clock phase.
         """
         stride = getattr(self.hf_text_config, "concept_stride", None)
         if stride is None:

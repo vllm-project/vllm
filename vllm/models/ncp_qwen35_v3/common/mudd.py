@@ -569,8 +569,9 @@ class CrossMuddRoute(nn.Module):
 
     def fold_absorbed(self) -> None:
         full_gated = (
-            torch.tanh(self.gate_param).unsqueeze(-1) * self.post_norm_weight
-        ).contiguous()
+            torch.tanh(self.gate_param.float()).unsqueeze(-1)
+            * self.post_norm_weight.float()
+        ).to(self.post_norm_weight.dtype).contiguous()
         self.gated_post = full_gated
         w1 = self.router_w1.weight.data
         norm = self.router_norm_weight.data

@@ -1674,3 +1674,18 @@ def test_yarn_rope_parameter_standardization():
     assert custom_base_cfg.mla_rope_parameters["rope_theta"] == 500_000.0
     patch_rope_parameters(custom_base_cfg)
     assert custom_base_cfg.rope_parameters["rope_theta"] == 500_000.0
+
+    explicit_theta_cfg = NCPQwen35V3Config(
+        shift_tokens=3, max_position_embeddings=8192, rope_theta=250_000.0
+    )
+    assert explicit_theta_cfg.rotary_base == 250_000.0
+    assert explicit_theta_cfg.rope_parameters["rope_theta"] == 250_000.0
+    assert explicit_theta_cfg.mla_rope_parameters["rope_theta"] == 250_000.0
+
+    from vllm.models.ncp_qwen35_v3.common.config import SageNCPConfig
+
+    sage_cfg = SageNCPConfig(shift_tokens=3, max_position_embeddings=8192)
+    assert sage_cfg.model_type == "sage_ncp"
+    assert sage_cfg.architectures == ["SageNCPForCausalLM"]
+    assert sage_cfg.rope_parameters["rope_theta"] == 10_000_000.0
+    assert sage_cfg.mla_rope_parameters["rope_theta"] == 10_000_000.0

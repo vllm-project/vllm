@@ -1304,6 +1304,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "MambaForCausalLM": MambaModelConfig,
     "NCPQwen35V3ForCausalLM": NCPQwen35V3ModelConfig,
     "NCPQwen35V3VLForConditionalGeneration": NCPQwen35V3ModelConfig,
+    "SageNCPForCausalLM": NCPQwen35V3ModelConfig,
     "MiniMaxM3SparseForConditionalGeneration": (
         MiniMaxM3SparseForConditionalGenerationConfig
     ),
