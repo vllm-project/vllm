@@ -33,6 +33,7 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
 
     # The b8 weights fix these layer assignments. Feature taps are numbered
     # after the target block, whereas GDN consumes the input to its block.
+    history_rows = 3
     block_size = 8
     target_layers = (19, 23, 27, 31, 35)
     qsa_layers = (23, 27, 31, 35, 39)
@@ -173,17 +174,34 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
         for size in (
             "pipeline_parallel_size",
             "decode_context_parallel_size",
-            "data_parallel_size",
             "prefill_context_parallel_size",
         ):
             if getattr(parallel, size) != 1:
                 raise NotImplementedError(f"DSpine2 requires {size} == 1.")
-        # A remote prefix can skip the rows needed to seed both GDN convolutions.
-        # PP auxiliary-state relay only covers the current forward pass.
+        # Decode replicas own independent target pools and request histories.
+        # A connector must transfer state *before* the suffix, not merely
+        # reduce its hit count after transferring the final recurrent state.
         transfer = vllm_config.kv_transfer_config
-        if transfer is not None and transfer.is_kv_consumer:
+        consumer = transfer is not None and transfer.is_kv_consumer
+        if consumer:
+            extra = transfer.kv_connector_extra_config
+            if (
+                transfer.kv_role != "kv_consumer"
+                or transfer.kv_connector != "MooncakeConnectorV2"
+                or extra.get("use_layerwise", False)
+                or extra.get("dspine2_replay_tokens") != self.history_rows
+            ):
+                raise NotImplementedError(
+                    "DSpine2 GDN input history requires MooncakeConnectorV2 pull "
+                    "with dspine2_replay_tokens=3 on both services."
+                )
+        if parallel.data_parallel_size != 1 and not (
+            consumer
+            and parallel.data_parallel_size == 2
+            and parallel.tensor_parallel_size == 1
+        ):
             raise NotImplementedError(
-                "DSpine2 cannot restore GDN input history from remote KV."
+                "DSpine2 requires data_parallel_size=1 or TP1/DP2 decode."
             )
         if parallel.tensor_parallel_size != spec.draft_tensor_parallel_size:
             raise NotImplementedError("DSpine2 requires matching target and draft TP.")

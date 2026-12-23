@@ -276,7 +276,7 @@ def test_dspine_lm_head_must_allow_direct_weight_reads():
     "pp, dp, reason",
     [
         (2, 1, "pipeline_parallel_size"),
-        (1, 2, "data_parallel_size"),
+        (1, 2, "GDN input history"),
         (1, 1, "GDN input history"),
     ],
 )
@@ -298,6 +298,71 @@ def test_dspine2_needs_local_target_state(pp, dp, reason):
     )
     with pytest.raises(NotImplementedError, match=reason):
         DSpine2SpeculatorConfig(SimpleNamespace()).verify_and_update_config(config)
+
+
+def test_dspine2_mooncake_decode_replays_local_suffix():
+    from vllm.config.kv_transfer import KVTransferConfig
+
+    spec = SimpleNamespace(
+        draft_tensor_parallel_size=1,
+        enable_adaptive_verification=False,
+        draft_early_exit=False,
+        uses_dynamic_speculative_decoding=lambda: False,
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            data_parallel_size=2,
+            tensor_parallel_size=1,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeConnectorV2",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"dspine2_replay_tokens": 3},
+        ),
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
+        scheduler_config=SimpleNamespace(),
+        model_config=SimpleNamespace(),
+        lora_config=None,
+    )
+    dspine = DSpine2SpeculatorConfig(spec)
+    dspine.verify_and_update_config(config)
+    assert config.model_config.enforce_eager
+    assert not config.cache_config.enable_prefix_caching
+    assert not config.scheduler_config.async_scheduling
+    config.kv_transfer_config.kv_connector_extra_config["use_layerwise"] = True
+    with pytest.raises(NotImplementedError, match="pull"):
+        dspine.verify_and_update_config(config)
+
+
+@pytest.mark.parametrize("chunks", [(3,), (1, 2), (2, 1), (1, 1, 1)])
+def test_remote_suffix_matches_full_gdn_history(chunks):
+    spec = object.__new__(DSpine2Speculator)
+    spec.device = torch.device("cpu")
+    spec._bnd = {lid: torch.zeros(2, 3, 2) for lid in (34, 38)}
+    spec._bnd_valid = torch.zeros(2, 3, dtype=torch.bool)
+    taps = [torch.arange(4100).view(-1, 2).float() + i for i in range(7)]
+
+    def commit(slot, start, length):
+        spec._update_gdn_history(
+            torch.tensor([slot]),
+            torch.tensor([length - 1]),
+            torch.tensor([length]),
+            [t[start : start + length] for t in taps],
+        )
+
+    commit(0, 0, 2050)
+    start = 2047
+    for length in chunks:
+        commit(1, start, length)
+        start += length
+    assert spec._bnd_valid.all()
+    for history in spec._bnd.values():
+        torch.testing.assert_close(history[0], history[1], rtol=0, atol=0)
 
 
 def test_dspine2_aux_layers():
