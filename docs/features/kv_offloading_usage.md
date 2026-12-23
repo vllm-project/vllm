@@ -451,6 +451,8 @@ The exception is the non-cryptographic `xxhash` and `xxhash_cbor` values of `--p
 PYTHONHASHSEED=<shared-value> vllm serve ...
 ```
 
+Hosts with different base page sizes can share a `root_dir`: files hold the KV payload padded to a multiple of 4 KiB, whatever the page size of the host. Older vLLM versions padded files to the host page size instead. If instances of both versions share a `root_dir` during a rolling upgrade, an older instance on a host with larger pages (e.g., 64 KiB on some aarch64 kernels) treats the smaller new files as truncated: the load fails, the file is deleted, and the KV blocks are recomputed. Hosts with 4 KiB pages are not affected, and new versions can load the older, larger files.
+
 ### Object Store
 
 Set `type: "obj"` to use the object-storage tier. The `client` field selects the storage client: `nixl-obj` (the default) for S3-compatible storage, `nixl-azure-blob` for Azure Blob Storage, or `nixl-infinia` for Infinia storage.

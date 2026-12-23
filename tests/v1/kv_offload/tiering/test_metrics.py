@@ -223,7 +223,16 @@ def test_tiering_metrics_tracker_records_finished_job_metrics():
     tracker.assert_idle()
 
 
-def test_tiering_metrics_tracker_records_partial_promotion_success_bytes():
+@pytest.mark.parametrize(
+    "transfer_bytes, expected_read_bytes",
+    [
+        pytest.param(48, 32, id="capped-at-loaded-rows"),
+        pytest.param(20, 20, id="files-smaller-than-rows"),
+    ],
+)
+def test_tiering_metrics_tracker_records_partial_promotion_success_bytes(
+    transfer_bytes, expected_read_bytes
+):
     tracker = TieringMetricsTracker(
         tier_types=["fs"],
         num_primary_chunks=5,
@@ -243,7 +252,7 @@ def test_tiering_metrics_tracker_records_partial_promotion_success_bytes():
             success=False,
             successful_keys=(keys[0], keys[2]),
             transfer_time=0.5,
-            transfer_bytes=48,
+            transfer_bytes=transfer_bytes,
         ),
     )
 
@@ -251,7 +260,7 @@ def test_tiering_metrics_tracker_records_partial_promotion_success_bytes():
     assert stats is not None
     values = stats.data["data"]
     label = ("1:fs",)
-    assert values[TieringOffloadingMetrics.READ_BYTES][label] == 32
+    assert values[TieringOffloadingMetrics.READ_BYTES][label] == expected_read_bytes
     assert values[TieringOffloadingMetrics.READ_TIME][label] == 0.5
     assert values[TieringOffloadingMetrics.PROMOTION_JOB_FAILURES][label] == 1
     tracker.assert_idle()

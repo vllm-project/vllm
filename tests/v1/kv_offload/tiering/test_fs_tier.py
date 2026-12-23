@@ -345,7 +345,7 @@ def test_store_accepts_block_published_by_another_writer(fs_tier, monkeypatch):
     assert len(results) == 1
     assert results[0].success
     # The bytes were written before the rename lost, so they count.
-    assert results[0].transfer_bytes == tier._block_size
+    assert results[0].transfer_bytes == tier._file_size
     assert os.listdir(os.path.dirname(dest)) == [os.path.basename(dest)]
     with open(dest, "rb") as f:
         assert f.read() == published
@@ -652,7 +652,7 @@ def test_store_load_data_integrity(fs_tier, monkeypatch, use_c_ext, batch_size):
     load_results = drain(tier)
     assert len(load_results) == 1
     assert load_results[0].success
-    assert load_results[0].transfer_bytes == len(keys) * tier._block_size
+    assert load_results[0].transfer_bytes == len(keys) * tier._file_size
 
     for i, cid in enumerate(load_chunk_ids):
         assert torch.allclose(tensor[cid], expected[i]), (
@@ -677,7 +677,7 @@ def test_store_reports_only_newly_written_blocks(fs_tier, monkeypatch, use_c_ext
     results = drain(tier)
     assert len(results) == 1
     assert results[0].success
-    assert results[0].transfer_bytes == 2 * tier._block_size
+    assert results[0].transfer_bytes == 2 * tier._file_size
     with open(published, "rb") as f:
         published_bytes = f.read()
 
@@ -687,7 +687,7 @@ def test_store_reports_only_newly_written_blocks(fs_tier, monkeypatch, use_c_ext
     results = drain(tier)
     assert len(results) == 1
     assert results[0].success
-    assert results[0].transfer_bytes == tier._block_size
+    assert results[0].transfer_bytes == tier._file_size
     with open(published, "rb") as f:
         assert f.read() == published_bytes
     assert os.path.exists(tier.file_mapper.get_file_name(key(3)))
@@ -1507,6 +1507,35 @@ def test_files_padded_to_a_64k_page_still_load(tmp_path, monkeypatch, reader_pag
     assert torch.equal(rows[[3, 2], :payload_size], expected)
 
 
+def test_file_padding_stays_within_the_cpu_row(tmp_path, monkeypatch):
+    """With pages below 4 KiB, a row can end before the next 4 KiB boundary.
+    Files are then one row long, so that I/O stays inside the row."""
+    # Buffered I/O: a row that is not a multiple of 4 KiB may not suit O_DIRECT.
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.tiering.fs.manager.probe_o_direct", lambda _dir: False
+    )
+    expected = _page_size_test_payload()
+    payload_size = expected.shape[1]
+    keys = [key(7), key(8)]
+    tier, rows = _open_tier_with_page_size(tmp_path, monkeypatch, 2048)
+    row_size = rows.shape[1]
+    try:
+        assert payload_size < row_size < round_up(payload_size, 4096)
+        rows[:2, :payload_size] = expected
+        tier.submit_store(make_job(1, keys, [0, 1]))
+        [stored] = drain(tier)
+        # Row 3 is the last one, so a longer read would pass the end of the buffer.
+        tier.submit_load(make_job(2, keys, [3, 2], is_promotion=True))
+        [loaded] = drain(tier)
+        paths = [tier.file_mapper.get_file_name(k) for k in keys]
+    finally:
+        tier.shutdown()
+    assert stored.success and stored.transfer_bytes == 2 * row_size
+    assert loaded.success and loaded.transfer_bytes == 2 * row_size
+    assert [os.path.getsize(p) for p in paths] == [row_size] * 2
+    assert torch.equal(rows[[3, 2], :payload_size], expected)
+
+
 @pytest.mark.parametrize("layout,family", [("LBNHC", "nhd"), ("LBHNC", "hnd")])
 def test_canonical_fs_upgrade_isolates_legacy_files(
     tmp_path, monkeypatch, layout, family
@@ -1755,7 +1784,7 @@ def test_fs_finished_store_results(fs_tier, already_stored, expected_blocks):
     assert result.job_id == 2
     assert result.success is True
     assert result.successful_keys is None
-    assert result.transfer_bytes == expected_blocks * tier._block_size
+    assert result.transfer_bytes == expected_blocks * tier._file_size
     assert list(tier.get_finished_jobs()) == []
 
 
@@ -1797,7 +1826,7 @@ def test_fs_finished_load_results(
     expected_keys = None if successful_ids is None else tuple(map(key, successful_ids))
     assert result.successful_keys == expected_keys
     expected_transfer_bytes = (
-        expected_blocks * tier._block_size if expected_blocks is not None else None
+        expected_blocks * tier._file_size if expected_blocks is not None else None
     )
     assert result.transfer_bytes == expected_transfer_bytes
     assert list(tier.get_finished_jobs()) == []

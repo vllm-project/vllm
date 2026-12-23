@@ -152,11 +152,13 @@ class FileSystemTierManager(SecondaryTierManager):
         # Fatal errors recorded by FS worker threads.
         self._job_errors: dict[JobId, Exception] = {}
 
-        self._block_size: int = self.block_size_bytes
-        self._file_size: int = round_up(
-            offloading_spec.kv_payload_bytes_per_chunk, FILE_SIZE_ALIGNMENT
+        self._row_stride: int = self.block_size_bytes
+        payload_bytes = offloading_spec.kv_payload_bytes_per_chunk
+        assert payload_bytes <= self._row_stride
+        # Pad for direct I/O, but never past the end of the CPU row.
+        self._file_size: int = min(
+            round_up(payload_bytes, FILE_SIZE_ALIGNMENT), self._row_stride
         )
-        assert self._file_size <= self._block_size
 
         # Opt in; FileMapper enables it only for a parallelism-invariant block.
         self.file_mapper = FileMapper.from_offloading_spec(
@@ -217,7 +219,7 @@ class FileSystemTierManager(SecondaryTierManager):
 
         keys = list(job_metadata.keys)
         paths = [self.file_mapper.get_file_name(key) for key in keys]
-        offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+        offsets = [int(cid) * self._row_stride for cid in job_metadata.chunk_ids]
 
         def store_task() -> None:
             record.transferred_blocks = batch_store_block(
@@ -251,7 +253,7 @@ class FileSystemTierManager(SecondaryTierManager):
             # TODO (varun): Path generation is expensive. Consider doing in
             # Scheduler thread.
             paths = [self.file_mapper.get_file_name(k) for k in keys]
-            offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+            offsets = [int(cid) * self._row_stride for cid in job_metadata.chunk_ids]
             assert len(paths) == len(offsets)
 
             try:
@@ -294,6 +296,7 @@ class FileSystemTierManager(SecondaryTierManager):
             job_id = finished.job_id
             record = self._job_records.pop(job_id)
 
+            # On partial promotion, count only files loaded before the failure.
             block_count = record.transferred_blocks
             transfer_bytes = (
                 block_count * self._file_size if block_count is not None else None
