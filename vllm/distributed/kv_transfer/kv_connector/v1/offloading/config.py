@@ -167,7 +167,10 @@ def build_offloading_config(
     elif tokens_per_chunk is not None:
         tokens_per_chunk_int = int(tokens_per_chunk)
         if tokens_per_chunk_int <= 0:
-            raise ValueError("'block_size' must be greater than 0.")
+            raise ValueError(
+                f"'block_size'={tokens_per_chunk_int} in kv_connector_extra_config "
+                "must be greater than 0."
+            )
 
         unique_tokens_per_block = set(group_tokens_per_block)
 
