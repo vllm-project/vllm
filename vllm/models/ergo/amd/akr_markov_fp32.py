@@ -14,9 +14,9 @@ for the other ranks' words; the maximum word is the step's token on every rank.
 After the last step the shards are all-gathered once into the replicated
 draft-logits cache, so every verify sampler reads it unchanged. Under
 batch-sharded sampling an all-to-all instead gives each rank the full rows of
-the requests it verifies, for its rows of the batch-sharded cache. Up to
-CHAIN_ROWS requests take all the steps in one launch (`_chain_kernel`), in place
-of a round and a combine kernel per step.
+the requests it verifies, for its rows of the batch-sharded cache. With the
+replicated cache, up to CHAIN_ROWS requests take all the steps in one launch
+(`_chain_kernel`), in place of a round and a combine kernel per step.
 
 A combine that waits too long for a peer rank sets a health word; the model
 state checks it every step (asynchronous copy) and raises (fail-stop).
@@ -44,7 +44,8 @@ BLOCK = 1024
 POLL_LIMIT = tl.constexpr(1 << 26)
 TAG_MOD = tl.constexpr((1 << 14) - 1)
 CHAIN_BV = 128  # vocabulary columns of a chain program
-CHAIN_ROWS = tl.constexpr(2)  # most rows (requests) a chain launch takes
+CHAIN_ROWS = tl.constexpr(4)  # most rows (requests) a chain launch takes
+MIN_DOT = tl.constexpr(16)
 
 
 @triton.jit
@@ -227,25 +228,29 @@ def _chain_kernel(
     NPROG: tl.constexpr,
     BV: tl.constexpr,
     RANK_DIM: tl.constexpr,
-    R_P2: tl.constexpr,
 ):
     """All the Markov steps of the rows in one launch of NPROG resident programs.
 
     Program p owns columns [p BV, (p + 1) BV) of the shard and keeps their
-    `markov_w2` rows across the steps. A step of a row: the bias of the previous
-    token's `markov_w1` row, the biased logits into the cache shard, and the
-    Gumbel-max of the columns as a tagged word in the program's slot. Program 0
-    folds the NPROG slots of every row into the rank's word and puts it into every
-    rank's mailbox (as `_combine_kernel`); every program waits for the WORLD
-    words, whose maximum is the step's token."""
+    `markov_w2` rows across the steps. A step takes all rows together: the bias
+    from the previous tokens' `markov_w1` rows, the biased logits into the cache
+    shard, and per row the Gumbel-max of the columns as a tagged word in the
+    program's slot. Program r < NROWS folds the NPROG slots of row r into the
+    rank's word and puts it into every rank's mailbox (as `_combine_kernel`);
+    every program waits for the WORLD words of every row, whose maximum is the
+    row's token."""
     p = tl.program_id(0)
     v = p * BV + tl.arange(0, BV)
     kk = tl.arange(0, RANK_DIM)
     w2 = tl.load(w2_ptr + v[:, None] * w2_stride + kk[None, :])
-    rr = tl.arange(0, R_P2)
+    # MIN_DOT rows: the smallest tile of the matrix instructions
+    rr = tl.arange(0, MIN_DOT)
     rm = rr < NROWS
     epoch = tl.load(epoch_ptr + rr, mask=rm, other=0) + 1
     prev = tl.load(prev_ptr + rr, mask=rm, other=0).to(tl.int64)
+    req = tl.load(idx_map_ptr + rr * idx_stride, mask=rm, other=-1).to(tl.int64)
+    temps = tl.load(temp_ptr + req, mask=req >= 0, other=0.0).to(tl.float32)
+    seeds = tl.load(seeds_ptr + req, mask=req >= 0, other=0)
     jj = tl.arange(0, WORLD)
     pp = tl.arange(0, NPROG)
     own = tl.load(peers_ptr + rank).to(tl.pointer_type(tl.int64))
@@ -253,56 +258,60 @@ def _chain_kernel(
     polls = p * 0
     for i in range(NSPEC):
         tags = (1 + (epoch * NSPEC + i) % TAG_MOD).to(tl.int64)
+        poss = tl.load(pos_ptr + rr * pos_stride + i, mask=rm, other=0) - 1
+        base = tl.load(
+            base_ptr + (rr * base_stride_r)[:, None] + i * base_stride_s + v[None, :],
+            mask=rm[:, None],
+            other=0.0,
+        )
+        e = tl.load(
+            w1_ptr + (prev * w1_stride)[:, None] + kk[None, :],
+            mask=rm[:, None],
+            other=0.0,
+        )
+        logits = base + tl.dot(e, tl.trans(w2), out_dtype=tl.float32)
+        tl.store(
+            cache_ptr
+            + (rr * cache_stride_r)[:, None]
+            + i * cache_stride_s
+            + v[None, :],
+            logits,
+            mask=rm[:, None],
+        )
+        words = tl.zeros([MIN_DOT], tl.int64)
         for r in tl.static_range(NROWS):
-            tok = tl.sum(tl.where(rr == r, prev, 0))
-            e = tl.load(w1_ptr + tok * w1_stride + kk).to(tl.float32)
-            logits = tl.load(base_ptr + r * base_stride_r + i * base_stride_s + v)
-            logits = logits + tl.sum(w2.to(tl.float32) * e[None, :], axis=1)
-            tl.store(cache_ptr + r * cache_stride_r + i * cache_stride_s + v, logits)
-            req = tl.load(idx_map_ptr + r * idx_stride + i).to(tl.int64)
-            valid = req >= 0
-            temp = tl.load(temp_ptr + req, mask=valid, other=0.0).to(tl.float32)
-            seed = tl.load(seeds_ptr + req, mask=valid, other=0)
-            pos = tl.load(pos_ptr + r * pos_stride + i) - 1
+            here = rr == r
             value, idx = gumbel_noised_argmax(
-                logits,
+                tl.sum(tl.where(here[:, None], logits, 0.0), axis=0),
                 vocab_start + v,
                 v >= 0,
-                spec_step_seed(seed, i),
-                pos,
-                temp,
+                spec_step_seed(tl.sum(tl.where(here, seeds, 0)), i),
+                tl.sum(tl.where(here, poss, 0)),
+                tl.sum(tl.where(here, temps, 0.0)),
                 IS_DRAFTING=True,
                 USE_FP64=False,
                 APPLY_TEMPERATURE=True,
             )
-            tag = tl.sum(tl.where(rr == r, tags, 0))
-            word = _word(value, vocab_start + p * BV + idx, tag)
-            slot = own + part_offset + (i * CHAIN_ROWS + r) * NPROG + p
-            tl.atomic_xchg(slot, word, sem="relaxed", scope="sys")
-        if p == 0:
-            slots = own + part_offset + (i * CHAIN_ROWS + rr[:, None]) * NPROG
-            parts, polls = _wait_tags(
-                slots + pp[None, :],
-                tags[:, None],
-                rm[:, None] & (pp >= 0)[None, :],
-                health_ptr,
-                i,
-                polls,
+            word = _word(
+                value, vocab_start + p * BV + idx, tl.sum(tl.where(here, tags, 0))
             )
-            best = tl.max(parts, axis=1)
+            words = tl.where(here, word, words)
+        tl.atomic_xchg(
+            own + part_offset + (i * CHAIN_ROWS + rr) * NPROG + p,
+            words,
+            mask=rm,
+            sem="relaxed",
+            scope="sys",
+        )
+        if p < NROWS:
+            slots = own + part_offset + (i * CHAIN_ROWS + p) * NPROG + pp
+            tag = tl.sum(tl.where(rr == p, tags, 0))
+            parts, polls = _wait_tags(slots, tag, pp >= 0, health_ptr, i, polls)
             # consumed: a later epoch of the row can carry the same tag
+            tl.atomic_xchg(slots, parts * 0, sem="relaxed", scope="sys")
             tl.atomic_xchg(
-                slots + pp[None, :],
-                parts * 0,
-                mask=rm[:, None] & (pp >= 0)[None, :],
-                sem="relaxed",
-                scope="sys",
-            )
-            dst = peer[None, :] + (i * max_rows + rr[:, None]) * WORLD + rank
-            tl.atomic_xchg(
-                dst,
-                best[:, None] + tl.zeros([R_P2, WORLD], tl.int64),
-                mask=rm[:, None] & (jj >= 0)[None, :],
+                peer + (i * max_rows + p) * WORLD + rank,
+                tl.max(parts, axis=0) + tl.zeros([WORLD], tl.int64),
                 sem="relaxed",
                 scope="sys",
             )
@@ -363,7 +372,7 @@ class Fp32ShardedMarkov:
         num_steps: int,
         max_rows: int,
         vocab_shard: int,
-        expert_parallel: bool = False,
+        eplb: bool = False,
     ) -> None:
         from amd_kernels.common.rank8_comm import Rank8Comm
 
@@ -403,19 +412,19 @@ class Fp32ShardedMarkov:
         )
         self.epoch = torch.zeros(self.max_rows, dtype=torch.int64, device=device)
         # One launch for all steps (_chain_kernel) of up to CHAIN_ROWS rows. Its
-        # programs wait on each other, so all of them must be resident at once:
-        # each takes a whole CU, so the launch needs every CU free when it is
-        # dispatched (no CU mask, no other process on the GPU, no kernel of
-        # another stream that waits on a peer rank). Otherwise the launch's waits
-        # run out of polls and the health word stops the server. That holds for
-        # plain TP; with expert parallelism (whose EPLB transfers run on their own
-        # stream) the per-step kernels serve. Its slots follow the mailboxes in the
-        # uncached Rank8Comm block: the polls cross the XCDs' L2 caches.
+        # programs wait on each other, so all of them must be resident at once,
+        # each on a CU of its own. A kernel of another stream that ends by itself
+        # only delays that. One that waits on a peer rank, as EPLB's transfers
+        # do, can keep it from ever happening: with EPLB, a CU mask or too few
+        # CUs the per-step kernels serve. A launch that stalls all the same runs
+        # out of polls, and the health word stops the server. Its slots follow
+        # the mailboxes in the uncached Rank8Comm block: the polls cross the
+        # XCDs' L2 caches.
         programs = vocab_shard // CHAIN_BV
         cus = torch.cuda.get_device_properties(device).multi_processor_count
         masked = any(os.environ.get(k) for k in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK"))
         fits = vocab_shard % CHAIN_BV == 0 and programs & (programs - 1) == 0
-        resident = fits and programs <= cus and not masked and not expert_parallel
+        resident = fits and programs <= cus and not masked and not eplb
         self.chain_programs = programs if resident else 0
         self.part_offset = self.nspec * self.max_rows * self.world
         parts = self.nspec * CHAIN_ROWS.value * self.chain_programs
@@ -548,7 +557,9 @@ class Fp32ShardedMarkov:
         n_spec = self.nspec
         num_sample = num_reqs * n_spec
         cache = self.cache_local
-        chain = self.chain_programs and num_reqs <= CHAIN_ROWS.value
+        chain = (
+            self.chain_programs and num_reqs <= CHAIN_ROWS.value and row_mapping is None
+        )
         if chain:
             launch(
                 _chain_kernel,
@@ -585,7 +596,6 @@ class Fp32ShardedMarkov:
                 NPROG=self.chain_programs,
                 BV=CHAIN_BV,
                 RANK_DIM=self.rank_dim,
-                R_P2=triton.next_power_of_2(num_reqs),
                 num_warps=8,
             )
         for i in range(0 if chain else n_spec):

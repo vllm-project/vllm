@@ -33,7 +33,7 @@ pytestmark = pytest.mark.skipif(
 WORLD = 8
 VOCAB, RANK_DIM, NSPEC, HIDDEN = 262144, 256, 6, 1024
 MAX_ROWS = 8
-ROWS = (1, 2, 4, 8)
+ROWS = (1, 2, 3, 4, 8)
 ITERS = 6
 # batch-sharded layout: several cache rows per rank, ragged batches
 SHARDED_MAX_ROWS = 24
