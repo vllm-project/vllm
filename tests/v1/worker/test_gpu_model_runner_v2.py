@@ -798,7 +798,8 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
 
 
-def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
+@pytest.mark.parametrize("aux_layers", [None, [1, 2]])
+def test_aux_output_window_through_llm(vllm_runner, monkeypatch, aux_layers):
     """Real async generation exports the same hidden rows through a window."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
@@ -812,6 +813,8 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
         enforce_eager=True,
         aux_output_config=AuxOutputConfig(
             enable_return_hidden_states=True,
+            aux_hidden_state_layer_ids=aux_layers,
+            return_topk_logprobs=8 if aux_layers is not None else None,
             object_key_prefix="window-e2e",
             object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
         ),
@@ -825,6 +828,7 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
                 temperature=0,
             ),
         )[0].outputs[0]
+        runner.llm.llm_engine.step()
         store = DictObjectStore.created[-1]
         assert full.aux_objects is not None
         reference, _, _ = read_aux_tensors(store, full.aux_objects, "hidden_states")
@@ -848,6 +852,7 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
                 ),
             ],
         )
+        runner.llm.llm_engine.step()
         window, rollout, off = [output.outputs[0] for output in outputs]
         assert window.token_ids == rollout.token_ids == off.token_ids == full.token_ids
         assert off.aux_objects == []
@@ -861,3 +866,14 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
         )
         assert positions.tolist() == list(range(39, 43))
         assert torch.equal(got, reference[39:43])
+        if aux_layers is not None:
+            for field in ("aux_hidden_states", "topk_logprobs", "topk_token_ids"):
+                reference, _, _ = read_aux_tensors(store, full.aux_objects, field)
+                if field == "aux_hidden_states":
+                    assert reference.shape[1:] == (len(aux_layers), got.shape[-1])
+                for output, start, end in ((window, 7, 19), (rollout, 39, 43)):
+                    rows, _, positions = read_aux_tensors(
+                        store, output.aux_objects, field
+                    )
+                    assert positions.tolist() == list(range(start, end))
+                    assert torch.equal(rows, reference[start:end])

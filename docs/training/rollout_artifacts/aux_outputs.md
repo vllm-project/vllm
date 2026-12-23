@@ -173,9 +173,60 @@ On Mooncake: `"mode": "standalone-store"` and `"global_segment_size": 0` in the 
 
 ## Configuration
 
+### Windowed hidden states for draft training
+
+Models implementing `SupportsEagle3` can export selected intermediate hidden
+states through the same object-store channel as final hidden states and raw
+top-k logprobs. For example, on Qwen3 with at least three decoder layers:
+
+```python
+from vllm import LLM, SamplingParams
+from vllm.config import AuxOutputConfig
+
+llm = LLM(
+    model="Qwen/Qwen3-4B",
+    aux_output_config=AuxOutputConfig(
+        object_key_prefix="draft-training",
+        aux_hidden_state_layer_ids=[1, 2, 3],
+        enable_return_hidden_states=True,
+        return_topk_logprobs=128,
+    ),
+)
+params = SamplingParams(max_tokens=1056, aux_output_range=(1000, 1032))
+```
+
+Layer IDs follow the model's EAGLE capture convention. For Qwen3, `0` is
+the embedding boundary and `i + 1` is the residual output after decoder layer
+`i`, before the final output norm. IDs must be nonnegative, unique and ascending;
+the last boundary is `num_hidden_layers`. These tensors retain the model's
+auxiliary-tap semantics, which can differ across architectures. They are stored
+as `aux_hidden_states` with shape `[rows, layers, hidden_size]`; object metadata
+`aux_hidden_state_layer_ids` records the ordered IDs as a JSON list.
+
+The separate `hidden_states` field is the LM-head input, which for Qwen3 is
+already output-normalized. Do not apply the output norm to it again. Training
+consumers can flatten the auxiliary layer axis and use the final hidden states
+to compute teacher distributions, or consume `topk_logprobs` and
+`topk_token_ids` directly. The top-k probabilities come from raw logits, before
+sampling temperature and truncation. Hidden state at absolute sequence position
+`p` predicts token `p + 1`; consumers must preserve this alignment.
+
+All enabled fields share `aux_output_range`, using absolute positions in the
+prompt-plus-output sequence and a half-open interval. Read `aux_hidden_states`
+using `read_aux_tensors` or `read_aux_tensors_batch`, as for other fields.
+Auxiliary-layer export requires PP=1. With an auxiliary-state drafter, the
+exported layer IDs must exactly match its configured taps; export reuses those
+tensors without changing the drafter's layout. No extra capture runs when the
+export option is unset. With export enabled, windowing reduces CPU copies and
+stored rows, but does not skip model tap collection, GPU snapshots or extra
+top-k computation outside the window.
+
 | `AuxOutputConfig` field | Meaning |
 | --- | --- |
-| `enable_return_routed_experts` | Capture routed experts. Without it nothing is delivered. |
+| `enable_return_routed_experts` | Capture routed experts. |
+| `enable_return_hidden_states` | Store final LM-head inputs as `hidden_states`; requires `object_key_prefix`. |
+| `aux_hidden_state_layer_ids` | Store ordered auxiliary layer taps as `aux_hidden_states`; requires `object_key_prefix`. Changes the model computation graph. |
+| `return_topk_logprobs` | Store raw top-k logprobs and token IDs; requires `object_key_prefix`. |
 | `object_key_prefix` | Delivers every request's rows as objects instead of inline, scoped by `cache_salt`. Non-empty, without `/`; the first segment of every key. |
 | `object_store` | `"mooncake"` (default), or the qualified name of a class implementing `AuxObjectStore`, `create` included ([the store](#the-store)). |
 | `object_store_extra_config` | Keyword arguments of the store's `create`. Mooncake: `"config_path"`, its configuration file (default `MOONCAKE_CONFIG_PATH`); `"hard_pin"`, pin objects in memory (default `false`). |

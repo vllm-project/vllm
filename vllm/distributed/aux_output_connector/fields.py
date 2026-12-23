@@ -11,8 +11,10 @@ TP rank of the output PP stage (e.g. vocab-parallel `topk_logprobs`).
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 HIDDEN_STATES = "hidden_states"
+AUX_HIDDEN_STATES = "aux_hidden_states"
 TOPK_LOGPROBS = "topk_logprobs"
 TOPK_TOKEN_IDS = "topk_token_ids"
 
@@ -30,6 +33,39 @@ class FieldCaptureContext:
     """Per-step model outputs passed to every registered `FieldSnapshot`."""
 
     hidden_states: torch.Tensor | None = None
+    aux_hidden_states: list[torch.Tensor] | None = None
+
+
+def configure_aux_hidden_state_export(
+    model: torch.nn.Module, vllm_config: VllmConfig
+) -> bool:
+    """Configure existing model taps without changing a drafter's layer layout."""
+    layers = vllm_config.aux_output_config.aux_hidden_state_layer_ids
+    if layers is None:
+        return False
+    from vllm.model_executor.models.interfaces import (
+        get_eagle_decoder,
+        supports_eagle3,
+    )
+
+    if vllm_config.parallel_config.pipeline_parallel_size != 1:
+        raise ValueError("Auxiliary hidden-state export requires PP=1.")
+    if not supports_eagle3(model):
+        raise ValueError("Auxiliary hidden-state export requires SupportsEagle3.")
+    decoder = get_eagle_decoder(model)
+    if decoder is None:
+        raise ValueError("Auxiliary hidden-state export requires an EAGLE decoder.")
+    if layers[-1] > decoder.end_layer:
+        raise ValueError("aux_hidden_state_layer_ids exceed the model's layer count.")
+    spec = vllm_config.speculative_config
+    if spec is not None and spec.uses_aux_hidden_states:
+        if tuple(layers) != decoder.aux_hidden_state_layers:
+            raise ValueError(
+                "aux_hidden_state_layer_ids must match the drafter's auxiliary layers."
+            )
+    else:
+        model.set_aux_hidden_state_layers(tuple(layers))
+    return True
 
 
 FieldSnapshot = Callable[
@@ -79,6 +115,35 @@ def _snapshot_hidden_states(
         raise ValueError("enable_return_hidden_states requires LM-head hidden_states.")
     tensor, meta = snapshot_field_tensor(HIDDEN_STATES, ctx.hidden_states, num_rows)
     return {HIDDEN_STATES: tensor}, meta
+
+
+def _snapshot_aux_hidden_states(
+    num_rows: int,
+    ctx: FieldCaptureContext,
+    *,
+    layer_ids: tuple[int, ...],
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    states = ctx.aux_hidden_states
+    if states is None or len(states) != len(layer_ids):
+        raise ValueError("Auxiliary hidden states do not match the configured layers.")
+    if any(state.ndim != 2 or state.shape[0] < num_rows for state in states):
+        raise ValueError("Auxiliary hidden states must cover all scheduled rows.")
+    rows = torch.stack([state[:num_rows] for state in states], dim=1)
+    dtype_name = str(rows.dtype).removeprefix("torch.")
+    if rows.dtype == torch.bfloat16:
+        rows = rows.view(torch.int16)
+    return {AUX_HIDDEN_STATES: rows}, {
+        f"{AUX_HIDDEN_STATES}_dtype": dtype_name,
+        "aux_hidden_state_layer_ids": json.dumps(layer_ids),
+    }
+
+
+def _bind_aux_hidden_states(
+    model: torch.nn.Module, vllm_config: VllmConfig
+) -> FieldSnapshot:
+    layers = vllm_config.aux_output_config.aux_hidden_state_layer_ids
+    assert layers is not None
+    return partial(_snapshot_aux_hidden_states, layer_ids=tuple(layers))
 
 
 def _resolve_topk_head(model: torch.nn.Module, k: int) -> tuple[Any, Any]:
@@ -184,6 +249,7 @@ def _bind_topk_logprobs(
 
 
 FIELD_BINDERS: dict[str, FieldBinder] = {
+    AUX_HIDDEN_STATES: _bind_aux_hidden_states,
     HIDDEN_STATES: lambda _model, _vllm_config: _snapshot_hidden_states,
     TOPK_LOGPROBS: FieldSpec(_bind_topk_logprobs, tp_collective=True),
 }
