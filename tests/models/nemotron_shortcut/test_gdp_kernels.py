@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tests.config_utils import create_test_model_config
 from tests.utils import multi_gpu_only
 from vllm.config import SpeculativeConfig, get_current_vllm_config
 from vllm.config.mamba import MambaConfig
@@ -20,6 +21,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast, gdp_recur, gdp_series
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
@@ -303,9 +305,45 @@ def test_fp16_decode_replay_skips_padded_rows(width):
 
 
 @pytest.mark.parametrize(
+    "capability,prefill_dtype,warmup_plans",
+    [(90, "float32", 0), (100, "float16", 0), (100, "float32", 1)],
+)
+def test_prefill_registers_warmup_only_for_cudnn(
+    monkeypatch, capability, prefill_dtype, warmup_plans
+):
+    cfg = get_current_vllm_config()
+    monkeypatch.setattr(cfg, "model_config", create_test_model_config())
+    monkeypatch.setattr(
+        cfg, "additional_config", {"gdp_prefill_state_dtype": prefill_dtype}
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda expected: expected == capability,
+    )
+    registry = JitWarmupRegistry(cfg)
+    with registry.activate():
+        _mixer(4, num_householder=3)
+    assert len(registry) == warmup_plans
+
+
+@pytest.mark.skipif(
+    current_platform.is_device_capability(90), reason="CAKE shape limit on SM100/103"
+)
+def test_fp16_prefill_rejects_unsupported_householder_count(monkeypatch):
+    cfg = get_current_vllm_config()
+    monkeypatch.setattr(
+        cfg, "additional_config", {"gdp_prefill_state_dtype": "float16"}
+    )
+    with pytest.raises(ValueError, match="gdp_num_householder=3"):
+        _mixer(4, num_householder=2)
+
+
+@pytest.mark.parametrize("num_decodes", [0, 1])
+@pytest.mark.parametrize(
     "prefill_dtype,cache_dtype", [("float32", "float16"), ("float16", "float32")]
 )
-def test_mixed_prefill_state_handoff(prefill_dtype, cache_dtype):
+def test_mixed_prefill_state_handoff(prefill_dtype, cache_dtype, num_decodes):
     """The decode slot contains the prefill checkpoint in the cache dtype."""
     cfg = get_current_vllm_config()
     cfg.cache_config.enable_prefix_caching = True
@@ -326,18 +364,20 @@ def test_mixed_prefill_state_handoff(prefill_dtype, cache_dtype):
     mixer.kv_cache = (conv.clone(), state.clone())
     reference.kv_cache = (conv.clone(), state.to(getattr(torch, prefill_dtype)))
     slots = torch.tensor([3, 1], device=device, dtype=torch.int32)
-    starts = torch.tensor([0, 11, 17], dtype=torch.int32, device="cpu")
+    lengths = (1, 6) if num_decodes else (11, 6)
+    num_tokens = sum(lengths)
+    starts = torch.tensor([0, lengths[0], num_tokens], dtype=torch.int32, device="cpu")
     nums, batch_ptr, chunk_offsets = compute_causal_conv1d_metadata(
         starts, device=device
     )
     prefill = GDNAttentionMetadata(
-        2,
-        17,
+        2 - num_decodes,
+        num_tokens - num_decodes,
+        num_decodes,
+        num_decodes,
         0,
         0,
-        0,
-        0,
-        17,
+        num_tokens,
         has_initial_state=torch.tensor([True, False], device=device),
         non_spec_query_start_loc=starts.to(device),
         non_spec_query_start_loc_cpu=starts,
@@ -346,13 +386,17 @@ def test_mixed_prefill_state_handoff(prefill_dtype, cache_dtype):
         batch_ptr=batch_ptr,
         token_chunk_offset_ptr=chunk_offsets,
     )
-    if prefill_dtype == "float32" and not current_platform.is_device_capability(90):
+    if (
+        not num_decodes
+        and prefill_dtype == "float32"
+        and not current_platform.is_device_capability(90)
+    ):
         assert mixer.get_cache_checkpoint_alignment() == 1
         prefill.checkpoint = MambaPrefillCheckpointMetadata(
             checkpoint_offsets=torch.tensor([5, 0], device=device, dtype=torch.int32),
             state_indices=torch.tensor([2, 0], device=device, dtype=torch.int32),
             offsets=[5, 0],
-            query_lens=[11, 6],
+            query_lens=list(lengths),
         )
 
     def run(layer, metadata, inputs):
@@ -370,14 +414,14 @@ def test_mixed_prefill_state_handoff(prefill_dtype, cache_dtype):
         return out
 
     inputs = [
-        torch.randn(19, width, device=device, dtype=torch.bfloat16)
+        torch.randn(num_tokens + 2, width, device=device, dtype=torch.bfloat16)
         for width in (
             mixer.conv_dim,
             mixer.num_householder * mixer.num_heads,
             mixer.num_heads,
         )
     ]
-    prefill_inputs = [x[:17] for x in inputs]
+    prefill_inputs = [x[:num_tokens] for x in inputs]
     actual = run(mixer, prefill, prefill_inputs)
     expected = run(reference, prefill, prefill_inputs)
     torch.testing.assert_close(actual, expected)
@@ -408,7 +452,7 @@ def test_mixed_prefill_state_handoff(prefill_dtype, cache_dtype):
         non_spec_query_start_loc=torch.arange(3, device=device, dtype=torch.int32),
         non_spec_state_indices_tensor=slots,
     )
-    decode_inputs = [x[17:] for x in inputs]
+    decode_inputs = [x[num_tokens:] for x in inputs]
     actual = run(mixer, decode, decode_inputs)
     mixer.kv_cache = (expected_conv, expected_state.to(cache_type))
     expected = run(mixer, decode, decode_inputs)

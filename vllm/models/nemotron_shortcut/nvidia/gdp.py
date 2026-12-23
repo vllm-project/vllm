@@ -801,6 +801,20 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         fp16_prefill = prefill_dtype == "float16" or (
             prefill_dtype == "auto" and fp16_state
         )
+        # Match the backend selection in gdp_prefill.
+        cake_prefill = fp16_prefill or current_platform.is_device_capability(90)
+        if (
+            fp16_prefill
+            and self.num_householder != 3
+            and (
+                current_platform.is_device_capability(100)
+                or current_platform.is_device_capability(103)
+            )
+        ):
+            raise ValueError(
+                "FP16 GDP prefill on SM100/SM103 requires gdp_num_householder=3. "
+                "Set gdp_prefill_state_dtype to float32 for this model."
+            )
         if (fp16_state or fp16_prefill) and not (
             self.philox_rounds == 0 or 5 <= self.philox_rounds <= 16
         ):
@@ -837,9 +851,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # CAKE writes the final state only. Let the scheduler end the chunk
         # at the checkpoint instead of exporting an intermediate cuDNN state.
         self._single_pass = (
-            vllm_config.cache_config.enable_prefix_caching
-            and not fp16_prefill
-            and not current_platform.is_device_capability(90)
+            vllm_config.cache_config.enable_prefix_caching and not cake_prefill
         )
         if self._single_pass:
             # Checkpoint offsets on the prefix-cache grid: whole blocks.
@@ -848,7 +860,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             state_len=self.conv_kernel_size - 1
         )
         scheduler_config = vllm_config.scheduler_config
-        if vllm_config.model_config is not None:  # None in mixer unit tests
+        if not cake_prefill and vllm_config.model_config is not None:
             GDP_PREFILL_PLANS.register_warmup(
                 heads=self.num_heads,
                 head_dim=self.head_dim,
@@ -1484,6 +1496,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         state_indices = attn_metadata.non_spec_state_indices_tensor
         query_start_loc = attn_metadata.non_spec_query_start_loc
         assert state_indices is not None and query_start_loc is not None
+        # One packed prefill call also advances the ordinary one-token rows
+        # in a mixed step, using the same working dtype for the whole call.
         prefill = attn_metadata.num_prefills > 0
         if not prefill:
             # Decode rows of the projection: the conv update and the decode

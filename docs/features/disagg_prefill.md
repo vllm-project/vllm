@@ -63,7 +63,13 @@ offload, and transfer use that cache representation, and subsequent prefill
 chunks read from it in the configured prefill dtype.
 
 The prefill option also accepts `float16` or `auto`. The default, `auto`, uses
-the recurrent cache dtype.
+the recurrent cache dtype. FP16 prefill uses CAKE, which requires
+`gdp_num_householder=3` on SM100 and SM103.
+
+When a worker batches an ordinary one-token decode with prefill, GDP runs
+both rows through the packed prefill kernel in the configured prefill dtype.
+The cache stores both results in the configured cache dtype. Decode-only
+steps and speculative verification use the cache dtype for recurrent state.
 
 ## Benchmarking long-prefix prefill
 
