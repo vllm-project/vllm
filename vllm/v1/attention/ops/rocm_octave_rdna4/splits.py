@@ -81,8 +81,8 @@ def recommend_splits(
                 target = 128 if capacity <= 2048 else 256
                 splits = min(_ceil2(target / tokens), _ceil2(capacity / 64))
                 return min(maximum, max(2, splits))
-            # The target uses one wave per query with either tile width.
-            # Four draft queries share a wave. Aim for 1024 waves in total.
+            # Each wave handles one causal query or four bidirectional
+            # queries. Aim for 1024 waves in total.
             tile = 8 if causal else 16
             waves = 8 if causal else 4
             blocks = math.ceil(tokens / tile) * kv_heads
@@ -96,8 +96,8 @@ def recommend_splits(
             if prefill and tokens >= 16 and tokens > requests
             else 1
         )
-        # DFlash2 uses the four-query GQA4 decode tile. Count workgroups,
-        # not query tokens, when deciding how much split parallelism to add.
+        # A bidirectional GQA4 tile spans four queries. Count workgroups
+        # when choosing how much split parallelism to add.
         draft_tile = head_dim == 128 and not prefill and not causal and group == 4
         if draft_tile:
             tile_queries = 4

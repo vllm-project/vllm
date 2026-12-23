@@ -169,6 +169,18 @@ int dense_dim(const Tensor& x, bool geometry) {
   return x.size(2);
 }
 
+auto grouped_decode_kernel(int tokens, int64_t requests, int64_t splits,
+                           const PagedCache& cache) {
+  using geometry::GroupedDecode;
+  if (cache.non_causal_lens) return GroupedDecode<4, true>::launch;
+  if (tokens < 8 * requests) return GroupedDecode<1>::launch;
+  // Prefer 16-position tiles for complete groups of 32 workgroups.
+  const int64_t blocks = requests * cache.heads * splits;
+  if (tokens == 16 * requests && blocks % 32 == 0)
+    return GroupedDecode<16>::launch;
+  return GroupedDecode<8>::launch;
+}
+
 }  // namespace
 
 void cache_store(const Tensor& key, const Tensor& value, const Tensor& cache,
@@ -225,10 +237,11 @@ void decode(const Tensor& out, const Tensor& query, const Tensor& cache,
       !(x.cache.page_size & (x.cache.page_size - 1)) &&
       reinterpret_cast<uintptr_t>(x.out) % 16 == 0 && std::isfinite(scale) &&
       scale > 0) {
-    check_launch(geometry::launch_grouped_decode(
-        x.out, x.partials, x.query, x.cache, x.table, block_table.stride(0),
-        map, lengths, x.signs, x.tokens, requests, splits, scale, x.dtype,
-        stream));
+    const auto launch =
+        grouped_decode_kernel(x.tokens, requests, splits, x.cache);
+    check_launch(launch(x.out, x.partials, x.query, x.cache, x.table,
+                        block_table.stride(0), map, lengths, x.signs, x.tokens,
+                        splits, scale, x.dtype, stream));
     return;
   }
   const auto launch = dim == 128     ? geometry::Dense<128>::launch_decode
@@ -273,13 +286,16 @@ void prefill(const Tensor& out, const Tensor& query, const Tensor& key,
             reinterpret_cast<uintptr_t>(tiles->const_data_ptr()) % 16 == 0,
         "Expected aligned FP16 staging with a multiple of 32 keys");
     if (x.tokens == 0) return;
-    check_launch(geometry::launch_tiled_prefill(
-        x.out, static_cast<_Float16*>(tiles->mutable_data_ptr()), x.query, k, v,
-        x.cache, x.table, block_table.stride(0),
-        vector_data<int32_t>(starts, requests + 1, device),
-        vector_data<int32_t>(lengths, requests, device), x.signs, requests,
-        x.tokens, buffers, capacity, scale, x.dtype,
-        get_current_cuda_stream(device.index())));
+    const auto launch = window || x.tokens <= 128
+                            ? geometry::TiledPrefill<4>::launch
+                            : geometry::TiledPrefill<8>::launch;
+    check_launch(launch(x.out,
+                        static_cast<_Float16*>(tiles->mutable_data_ptr()),
+                        x.query, k, v, x.cache, x.table, block_table.stride(0),
+                        vector_data<int32_t>(starts, requests + 1, device),
+                        vector_data<int32_t>(lengths, requests, device),
+                        x.signs, requests, x.tokens, buffers, capacity, scale,
+                        x.dtype, get_current_cuda_stream(device.index())));
     return;
   }
   if (!causal)

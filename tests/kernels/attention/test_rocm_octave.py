@@ -1573,7 +1573,7 @@ def test_sparse_decode_matches_reference(
 
 @pytest.mark.skipif(ARCH != "rdna4", reason="RDNA4 D128 split budget")
 @pytest.mark.parametrize("kv_heads,capacity", [(2, 24576), (8, 2048)])
-def test_glimmer_packed_workspace_covers_split_schedule(kv_heads, capacity):
+def test_d128_packed_workspace_covers_split_schedule(kv_heads, capacity):
     from vllm.v1.attention.ops.rocm_octave_rdna4.splits import recommend_splits
     from vllm.v1.attention.ops.rocm_octave_rdna4.tuned import startup_scratch_bytes
 
@@ -1604,10 +1604,10 @@ def test_glimmer_packed_workspace_covers_split_schedule(kv_heads, capacity):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     "group,window,causal",
-    [(16, 0, True), (16, 2048, True), (4, 2048, False), (4, 5, False)],
+    [(16, 0, True), (16, 2048, True), (8, 37, True), (4, 2048, False), (4, 5, False)],
 )
-def test_rdna4_glimmer_attention(cache_dtype, dtype, group, window, causal):
-    """Target and DFlash2 with an unaligned window and shuffled pages."""
+def test_rdna4_d128_attention(cache_dtype, dtype, group, window, causal):
+    """Check grouped and fallback paths with shuffled pages and window masks."""
     from vllm.v1.attention.ops.rocm_octave_rdna4 import TunedHipOctave
 
     torch.manual_seed(88)
@@ -1633,7 +1633,7 @@ def test_rdna4_glimmer_attention(cache_dtype, dtype, group, window, causal):
     assert (packed != expected).float().mean().item() < 1e-4
     k, v = sq.reference_dequantize(packed, fmt)
     q = torch.randn(chunk, heads, 128, device=dev, dtype=dtype)
-    # A concentrated Glimmer query fits WMMA after rotation. The next row
+    # A concentrated query fits WMMA after rotation. The next row
     # is still out of range after rotation and needs the FP32 repair.
     q[0, 0, 0] = 40
     q[1, 0].fill_(1000)
@@ -1730,7 +1730,7 @@ def test_rdna4_glimmer_attention(cache_dtype, dtype, group, window, causal):
 
 @pytest.mark.skipif(ARCH != "rdna4", reason="RDNA4 D128 vector loads")
 @pytest.mark.parametrize("kv_heads", [2, 8])
-def test_rdna4_glimmer_packed_tile_tail(kv_heads):
+def test_rdna4_d128_packed_tile_tail(kv_heads):
     """Check both nibble planes, independent K scales and a poisoned tail."""
     from vllm.v1.attention.ops.rocm_octave_rdna4 import TunedHipOctave
 
@@ -1770,7 +1770,7 @@ def test_rdna4_glimmer_packed_tile_tail(kv_heads):
 
 
 @pytest.mark.skipif(ARCH != "rdna4", reason="RDNA4 draft tiles")
-def test_rdna4_glimmer_draft_boundaries_and_padding():
+def test_rdna4_d128_draft_boundaries_and_padding():
     """One four-query tile spans requests. Padding must not read a page."""
     from vllm.v1.attention.ops.rocm_octave_rdna4 import TunedHipOctave
 
@@ -1806,7 +1806,7 @@ def test_rdna4_glimmer_draft_boundaries_and_padding():
 
 
 @pytest.mark.skipif(ARCH != "rdna4", reason="RDNA4 grouped verification")
-def test_rdna4_glimmer_graph_live_splits():
+def test_rdna4_d128_graph_live_splits():
     """The graph reads only the populated splits as the prefix grows."""
     from vllm.v1.attention.ops.rocm_octave_rdna4 import TunedHipOctave
 
@@ -1857,7 +1857,7 @@ def test_rdna4_glimmer_graph_live_splits():
 @pytest.mark.parametrize(
     "kv_heads,page,window", [(2, 256, 0), (2, 256, 37), (8, 64, 37)]
 )
-def test_rdna4_glimmer_grouped_verification(kv_heads, page, window):
+def test_rdna4_d128_grouped_verification(kv_heads, page, window):
     """Exercise complete, mixed-request and padded tiles in a single launch."""
     from vllm.v1.attention.ops.rocm_octave_rdna4 import TunedHipOctave
 
@@ -1921,7 +1921,7 @@ def test_rdna4_glimmer_grouped_verification(kv_heads, page, window):
 @pytest.mark.skipif(ARCH != "rdna4", reason="RDNA4 tiled prefill")
 @pytest.mark.parametrize("window", [0, 2048])
 @pytest.mark.parametrize("activation", [torch.bfloat16, torch.float16])
-def test_rdna4_glimmer_ragged_prefill_replay(window, activation):
+def test_rdna4_d128_ragged_prefill_replay(window, activation):
     """Reuse one staging buffer across requests and graph replays."""
     from vllm.v1.attention.ops.rocm_octave_rdna4 import TunedHipOctave
 

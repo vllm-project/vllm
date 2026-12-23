@@ -107,20 +107,25 @@ int launch_prefill_expanded(float* out, void* keys, void* values,
 
 namespace geometry {
 
-int launch_grouped_decode(float* out, float* partials, Activation query,
-                          PagedCache cache, const int32_t* table,
-                          int64_t stride, const int32_t* map,
-                          const int32_t* lengths, const uint32_t* signs,
-                          int tokens, int requests, int splits, float scale,
-                          int dtype, hipStream_t stream);
+template <int Waves, bool Bidirectional = false>
+struct GroupedDecode {
+  static int launch(float* out, float* partials, Activation query,
+                    PagedCache cache, const int32_t* table, int64_t stride,
+                    const int32_t* map, const int32_t* lengths,
+                    const uint32_t* signs, int tokens, int splits, float scale,
+                    int dtype, hipStream_t stream);
+};
 
-int launch_tiled_prefill(float* out, _Float16* tiles, Activation query,
-                         Activation key, Activation value, PagedCache cache,
-                         const int32_t* table, int64_t table_stride,
-                         const int32_t* starts, const int32_t* lengths,
-                         const uint32_t* signs, int requests, int tokens,
-                         int buffers, int capacity, float scale, int dtype,
-                         hipStream_t stream);
+template <int Waves>
+struct TiledPrefill {
+  static int launch(float* out, _Float16* tiles, Activation query,
+                    Activation key, Activation value, PagedCache cache,
+                    const int32_t* table, int64_t table_stride,
+                    const int32_t* starts, const int32_t* lengths,
+                    const uint32_t* signs, int requests, int tokens,
+                    int buffers, int capacity, float scale, int dtype,
+                    hipStream_t stream);
+};
 
 template <int D>
 struct Dense {

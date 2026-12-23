@@ -185,36 +185,48 @@ To add an architecture:
    against the PyTorch reference, and `test_decode_matches_reference` runs
    both the fast and the portable decode tier.
 
-### D128 target and draft attention
+### D128 grouped decode and tiled prefill
 
-For D128 `octave_k3v4` with 32 query heads, the two-KV-head target and
-eight-KV-head DFlash2 assistant use grouped WMMA verification. A target
-wave covers 16 heads of one query. A draft wave covers four queries with
-four heads each. Up to 16 positions share one unpacked K/V tile. For a
-full 16-position target block, eight waves load K and eight load V.
-Smaller batches or uneven grids use eight-position target tiles.
-When a tile crosses a request boundary, the kernel
-processes each consecutive run separately. Padding produces empty partials
-without a page lookup. The packed geometry path handles other formats and
-head counts, small draft batches and calls without split workspace.
+The RDNA4 build compiles the grouped decode and tiled prefill kernels
+ahead of time. Both share the D128 WMMA operations in `d128_wmma.cuh`.
+At runtime `ops.cu` selects a launch from the attention geometry, mask,
+batch shape and available workspace. The general packed path handles
+other supported head counts and formats.
+
+For D128 `octave_k3v4` with 32 query heads and split workspace, grouped
+decode uses two layouts.
+
+| Mask | KV heads | Work per wave | Waves per workgroup |
+| --- | ---: | --- | --- |
+| Causal | 2 | 16 heads of one query | 1, 8 or 16 |
+| Bidirectional | 8 | 4 heads each of four queries | 4 |
+
+Up to 16 positions share one unpacked K/V tile. For a full 16-position
+causal block, eight waves load K and eight load V. Uneven grids use
+eight waves. Below eight tokens per request on average, causal decode
+uses a single wave and bidirectional decode uses the packed path.
+When a tile crosses a request boundary, the kernel processes each
+consecutive run separately. Padding produces empty partials without a page
+lookup.
 
 The block reads only the union of visible keys and masks the scores of
 each query independently. Page indices remain absolute. For
 position `p` and window `W`, the first visible key is `max(0, p-W+1)`.
-The target ends at `p`. The bidirectional draft can read through
+Causal attention ends at `p`. Bidirectional attention can read through
 `min(sequence_length-1, p+W-1)`. Full attention has no left bound beyond
 the start of the request.
 
 The verification kernel partitions the prefix in units of 16 keys. It
-prefetches two tiles for the target and one for the draft. The lanes
-decode the two nibble planes of each packed word and transpose V in
-shared memory. The small-batch target path uses a single wave and feeds
+prefetches two tiles for causal blocks and one for bidirectional blocks.
+The lanes decode the two nibble planes of each packed word and transpose V in
+shared memory. The small-batch causal path uses a single wave and feeds
 K directly into WMMA. Its graph can reserve up to 256 splits and choose
 the active count from the live sequence length on the GPU. The last
 kernel merges FP32 partials and inverts the value rotation once per row.
 
-For longer target prefills, a staging kernel restores packed prefix
-rows to the original basis and appends the current unquantized K/V
+For longer causal prefills with two KV heads and 32 query heads, a
+staging kernel restores packed prefix rows to the original basis and
+appends the current unquantized K/V
 chunk. The two matrices share an FP16 workspace in WMMA operand order.
 A sliding layer stages at most `W-1` prefix rows plus the chunk. Each
 staging buffer costs 1,024 bytes per position, rounded to 32 positions.
@@ -222,7 +234,7 @@ Buffers are reused across requests within the shared workspace budget.
 Small chunks and calls that cannot fit one buffer use the packed path.
 The persistent page format is unchanged.
 
-Glimmer's normalized queries can have large individual components. The D128
+Normalized queries can have large individual components. The D128
 kernel checks the magnitude of the rotated query used with packed keys.
 For raw keys, large FP16 and BF16 query values that fit FP16 can be used
 directly with FP32 accumulation. Rows outside the supported numerical range

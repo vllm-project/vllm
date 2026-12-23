@@ -445,8 +445,8 @@ struct alignas(16) Shared {
   uint32_t unsafe, valid, kv_unsafe;
   int boundary;
 };
-// Group 16 fills the matrix with one target query. The DFlash2 draft
-// shares a KV tile across four adjacent queries, each with four heads.
+// Group 16 covers one query. Group 4 shares a KV tile across four
+// adjacent queries with four heads each.
 // Group 0 retains the general runtime GQA and ragged prefill mapping.
 template <class F, class T, bool P, int Group = 0>
 __global__ __launch_bounds__(32 * F::Waves) void matrix(
@@ -534,7 +534,7 @@ __global__ __launch_bounds__(32 * F::Waves) void matrix(
 #pragma unroll
     for (int i = 0; i < F::VL; ++i) {
       safe &= __builtin_isfinite(raw[i]) && __builtin_isfinite(rot[i]);
-      // Glimmer concentrates Q in a few channels. Packed keys only see
+      // Q can be concentrated in a few channels. Packed keys only see
       // rotated Q. For a raw chunk, large FP16/BF16 inputs within FP16
       // range are exactly representable and WMMA accumulates in FP32.
       const bool raw_safe = F::D == 128 ? fabsf(raw[i]) <= 65504.f
