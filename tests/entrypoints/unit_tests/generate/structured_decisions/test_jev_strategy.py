@@ -217,6 +217,7 @@ async def test_reads_slice_each_head(tokenizer):
         ({"audio": []}, "1 to 2 audios"),
         ({"audio": ["file:///a"] * 3}, "1 to 2 audios"),
         ({"state": "some text"}, "state is null"),
+        ({"state": {"audio": [{"id": "a", "role": []}]}}, "state is null"),
         (
             {"state": {"audio": [{"id": "audio_0", "role": "input"}] * 2}},
             "names 2 audios",

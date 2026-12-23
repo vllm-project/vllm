@@ -249,6 +249,17 @@ class JevConv1d(nn.Module):
         return self.conv(x)
 
 
+def _subsample(
+    conv1: JevConv1d, conv2: JevConv1d, speech: torch.Tensor, lengths: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`[batch, frames, mels]` to a quarter of the frames, and their lengths."""
+    x = F.gelu(conv1(speech.transpose(1, 2)))
+    lengths = (lengths + 1) // 2
+    # conv2 would read the padding's activations into the last valid frame.
+    x = x.masked_fill(~_valid_mask(lengths, x.shape[2])[:, None], 0)
+    return F.gelu(conv2(x)).transpose(1, 2), (lengths + 1) // 2
+
+
 class JevFsmnAttention(nn.Module):
     """Self-attention with rotary positions plus an FSMN memory of the values."""
 
@@ -332,13 +343,11 @@ class JevAudioEncoder(nn.Module):
     def forward(
         self, speech: torch.Tensor, lengths: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        x = F.gelu(self.conv1(speech.transpose(1, 2)))
-        x = F.gelu(self.conv2(x)).transpose(1, 2)
-        lengths = ((lengths + 1) // 2 + 1) // 2
+        x, lengths = _subsample(self.conv1, self.conv2, speech, lengths)
         mask = _valid_mask(lengths, x.shape[1])
         for block in self.blocks:
             x = block(x, mask)
-        return self.ln_post(x), lengths
+        return self.ln_post(x).masked_fill(~mask[..., None], 0), lengths
 
 
 class JevRMSNorm(nn.Module):
@@ -439,9 +448,7 @@ class JevTinyAudioEncoder(nn.Module):
     def forward(
         self, speech: torch.Tensor, lengths: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        x = F.gelu(self.conv1(speech.transpose(1, 2)))
-        x = F.gelu(self.conv2(x)).transpose(1, 2)
-        lengths = ((lengths + 1) // 2 + 1) // 2
+        x, lengths = _subsample(self.conv1, self.conv2, speech, lengths)
         valid = _valid_mask(lengths, x.shape[1])
         positions = torch.arange(x.shape[1], device=x.device)
         blocks = positions // self.block_size

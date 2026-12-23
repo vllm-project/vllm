@@ -2336,6 +2336,7 @@ class JevAudioStrategy(ReadStrategy):
                 and a.keys() == {"id", "role"}
                 and isinstance(a["id"], str)
                 and a["id"].strip()
+                and isinstance(a["role"], str)
                 and a["role"] in jev_prompt.AUDIO_ROLES
                 for a in state["audio"]
             )
