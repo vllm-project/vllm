@@ -11419,3 +11419,21 @@ def test_ready_matched_tokens_leaves_the_real_lookup_unchanged():
 def test_ready_matched_tokens_skips_chunks_still_being_stored():
     scheduler, _, request = _cpu_tier_with_ready_prefix(complete=False)
     assert scheduler.get_num_ready_matched_tokens(request, 0) == 0
+
+
+def test_anchored_window_lookup_reads_only_the_peek_tier():
+    """The tail-anchored walk honours a read-only probe like the other walks."""
+    manager = MagicMock(name="manager")
+    manager.lookup.side_effect = AssertionError("peek walk touched the manager")
+    peek = MagicMock(name="peek_tier")
+    keys = [MagicMock(name=f"key{i}") for i in range(4)]
+    hits = set(keys[1:3])
+    peek.lookup.side_effect = lambda key, req_context, **_: (
+        LookupResult.HIT if key in hits else LookupResult.MISS
+    )
+    probe = scheduler_module._LookupProbe(scheduling=False, peek_tier=peek)
+    end = OffloadingConnectorScheduler._anchored_window_lookup(
+        SimpleNamespace(manager=manager), keys, 1, MagicMock(), probe=probe
+    )
+    assert end == 3
+    manager.lookup.assert_not_called()

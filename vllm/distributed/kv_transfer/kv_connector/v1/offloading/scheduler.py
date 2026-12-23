@@ -648,8 +648,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return len(keys)
         defer_lookup = False
         boundary = len(keys)
+        lookup = _manager_lookup if probe.peek_tier is None else _peek_lookup
         for idx in range(first_needed_idx, len(keys)):
-            match _manager_lookup(self, keys[idx], req_context, probe=probe):
+            match lookup(self, keys[idx], req_context, probe=probe):
                 case LookupResult.HIT:
                     probe.readable_keys.add(keys[idx])
                 case LookupResult.HIT_PENDING:
