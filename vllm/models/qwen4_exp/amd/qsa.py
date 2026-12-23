@@ -186,6 +186,14 @@ class Qwen4ExpQSABackend(AttentionBackend):
             RocmOctaveAttentionBackend,
         )
 
+        # The sparse kernels and their exact shadow tables use D=256.
+        if spec.kv_quant_mode.is_octave and _on_rdna4():
+            rope_dim = rocm_octave.registered_rope_dim(spec.head_size)
+            if (spec.head_size, rope_dim) != (256, 64):
+                raise ValueError(
+                    "RDNA4 sparse Octave supports only head dimension 256 "
+                    "with 64 RoPE dimensions"
+                )
         return RocmOctaveAttentionBackend.customize_spec(spec)
 
     @staticmethod

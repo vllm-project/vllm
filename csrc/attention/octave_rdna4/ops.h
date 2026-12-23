@@ -19,14 +19,16 @@ void decode(const Tensor& out, const Tensor& query, const Tensor& cache,
             const Tensor& block_table, const Tensor& q_to_req,
             const Tensor& q_to_klen, const std::optional<Tensor>& scratch,
             const Tensor& signs, double scale, int64_t splits, int64_t fmt,
-            bool use_geometry);
+            bool use_geometry, int64_t window,
+            const std::optional<Tensor>& non_causal_lens);
 
 void prefill(const Tensor& out, const Tensor& query, const Tensor& key,
              const Tensor& value, const Tensor& cache,
              const Tensor& block_table, const Tensor& starts,
              const Tensor& lengths, const std::optional<Tensor>& scratch,
              const Tensor& signs, double scale, int64_t splits, int64_t fmt,
-             bool use_geometry);
+             bool use_geometry, int64_t window, bool causal,
+             const std::optional<Tensor>& tiles);
 
 void prefill_expanded(const Tensor& out, const Tensor& query, const Tensor& key,
                       const Tensor& value, const Tensor& cache,

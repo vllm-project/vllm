@@ -16,6 +16,9 @@ struct PagedCache {
   uint8_t* data;
   int64_t page_stride, head_stride, token_stride;
   int page_size, heads;
+  int window = 0;
+  // For bidirectional draft blocks the causal lengths still locate each Q.
+  const int32_t* non_causal_lens = nullptr;
 
   __device__ uint8_t* at(int page, int head, int offset) const {
     return data + page * page_stride + head * head_stride +
@@ -104,9 +107,28 @@ int launch_prefill_expanded(float* out, void* keys, void* values,
 
 namespace geometry {
 
-decltype(octave_rdna4::launch_store) launch_store;
-decltype(octave_rdna4::launch_decode) launch_decode;
-decltype(octave_rdna4::launch_prefill) launch_prefill;
+int launch_grouped_decode(float* out, float* partials, Activation query,
+                          PagedCache cache, const int32_t* table,
+                          int64_t stride, const int32_t* map,
+                          const int32_t* lengths, const uint32_t* signs,
+                          int tokens, int requests, int splits, float scale,
+                          int dtype, hipStream_t stream);
+
+int launch_tiled_prefill(float* out, _Float16* tiles, Activation query,
+                         Activation key, Activation value, PagedCache cache,
+                         const int32_t* table, int64_t table_stride,
+                         const int32_t* starts, const int32_t* lengths,
+                         const uint32_t* signs, int requests, int tokens,
+                         int buffers, int capacity, float scale, int dtype,
+                         hipStream_t stream);
+
+template <int D>
+struct Dense {
+  static int slot_bytes(int64_t format);
+  static decltype(octave_rdna4::launch_store) launch_store;
+  static decltype(octave_rdna4::launch_decode) launch_decode;
+  static decltype(octave_rdna4::launch_prefill) launch_prefill;
+};
 
 int launch_window_store(Activation key, Activation value, const int64_t* slots,
                         const int32_t* positions, Shadow recent, Shadow sinks,
