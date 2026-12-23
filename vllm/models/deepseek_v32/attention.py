@@ -34,7 +34,6 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
 from vllm.model_executor.models.deepseek_v2 import (
     DeepSeekV2FusedQkvAProjLinear,
     DeepseekV32IndexerCache,
-    get_mla_q_proj_cls,
     yarn_get_mscale,
 )
 from vllm.model_executor.models.utils import (
@@ -202,7 +201,7 @@ class DeepseekV32Attention(MLAAttention):
 
         parallel_config = vllm_config.parallel_config
         q_proj_cls = (
-            get_mla_q_proj_cls(parallel_config)
+            DCPGroupColumnParallelLinear.get_layer_cls(parallel_config)
             if current_platform.is_cuda()
             else ColumnParallelLinear
         )
