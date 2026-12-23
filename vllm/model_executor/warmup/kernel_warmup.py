@@ -712,9 +712,15 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
             replayssm_autotune_warmup(runner)
             _autotune_kimi_k3_kda_qkvg(runner.get_model())
             if "mxfp8_gemm" not in (skip_ops or ()):
-                for layer, kernel in linear_kernels(runner.get_model()):
-                    if isinstance(kernel, FlashInferCutedslMxfp8LinearKernel):
-                        kernel.autotune_small_m(layer)
+                # Tune FlashInfer's low-latency MXFP8 GEMM for M <= 8 so the
+                # CuTe-DSL linear can use it in decode. The drafter is outside
+                # the target's module tree, so it is tuned separately.
+                for model in (runner.get_model(), runner.get_draft_model()):
+                    if model is None:
+                        continue
+                    for layer, kernel in linear_kernels(model):
+                        if isinstance(kernel, FlashInferCutedslMxfp8LinearKernel):
+                            kernel.autotune_small_m(layer)
     finally:
         set_autotune_process_group(None)
 

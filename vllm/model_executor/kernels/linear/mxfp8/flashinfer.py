@@ -253,6 +253,11 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
 
         Tuned, it is 7-34% faster than cute-dsl on B200 / B300 at K >= 2048;
         at smaller K the gain is small and not on every shape.
+
+        This is a stop-gap: FlashInfer's own autotuner does not consider
+        cutedsl_low_latency for small M yet. Once it does, remove this method,
+        its warm-up call and `_cutedsl_mxfp8_gemm_op`, and call `mm_mxfp8`
+        directly again.
         """
         K = layer.weight.shape[0]
         if K < 2048 or K % 128 != 0:

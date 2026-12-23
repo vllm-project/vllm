@@ -94,16 +94,6 @@ def test_selected_mxfp8_linear_numerics(m: int, n: int) -> None:
     _check_linear_numerics(init_mxfp8_linear_kernel(weight_shape=(n, 256)), m)
 
 
-def _cutedsl_layer(m: int, k: int = 2048):
-    kernel = FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearLayerConfig((1024, k)))
-    torch.manual_seed(0)
-    layer, _ = _make_layer(
-        torch.randn((1024, k), dtype=torch.bfloat16, device="cuda") * 0.05
-    )
-    kernel.process_weights_after_loading(layer)
-    return kernel, layer, torch.randn((m, k), dtype=torch.bfloat16, device="cuda")
-
-
 @pytest.mark.skipif(not has_flashinfer_cutedsl(), reason="requires FlashInfer CuTe-DSL")
 @pytest.mark.parametrize(
     "m,k,backend",
@@ -114,7 +104,14 @@ def test_cutedsl_mxfp8_autotune_small_m(m: int, k: int, backend: str) -> None:
     """M <= 8 runs cutedsl_low_latency once warm-up has tuned it (K >= 2048)."""
     from vllm.utils.flashinfer import mm_mxfp8
 
-    kernel, layer, x = _cutedsl_layer(m, k)
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    kernel = FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearLayerConfig((1024, k)))
+    layer, _ = _make_layer(
+        torch.randn((1024, k), generator=gen, dtype=torch.bfloat16, device="cuda")
+        * 0.05
+    )
+    kernel.process_weights_after_loading(layer)
+    x = torch.randn((m, k), generator=gen, dtype=torch.bfloat16, device="cuda")
     with autotune(tune_mode=True):
         kernel.autotune_small_m(layer)
     x_mxfp8, x_scale = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=True)
