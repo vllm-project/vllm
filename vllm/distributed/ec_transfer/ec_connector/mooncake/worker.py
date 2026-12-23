@@ -98,7 +98,6 @@ class ECMooncakeWorker:
     def __init__(self, vllm_config: VllmConfig) -> None:
         ensure_mooncake_available()
         config = MooncakeECConfig.from_vllm_config(vllm_config)
-        self._max_pending_items = config.store_max_pending_items
         self._max_put_pool_bytes = config.store_max_put_pool_bytes
         self._store_config = None
         if config.cross_encoder_cache:
@@ -106,6 +105,7 @@ class ECMooncakeWorker:
             assert ec_config is not None
             self._store_config = (
                 build_embedding_namespace(vllm_config),
+                config.store_max_pending_items,
                 config.store_max_pending_bytes,
                 config.store_read_buffer_bytes,
                 ec_config.get_from_extra_config("preferred_segment", None),
@@ -215,20 +215,15 @@ class ECMooncakeWorker:
                 create_mooncake_embedding_store_client,
             )
 
-            (
-                namespace,
-                max_bytes,
-                read_bytes,
-                segment,
-            ) = self._store_config
+            namespace, max_items, max_bytes, read_bytes, segment = self._store_config
             self._output_store = MooncakeEmbeddingStoreBackend(
                 create_mooncake_embedding_store_client(
                     read_buffer_bytes=read_bytes,
                     preferred_segment=segment,
                 ),
                 namespace,
+                max_pending_items=max_items,
                 max_pending_bytes=max_bytes,
-                max_pending_items=self._max_pending_items,
                 defer_saves=self.is_producer,
                 max_put_pool_bytes=self._max_put_pool_bytes,
             )
@@ -539,11 +534,7 @@ class ECMooncakeWorker:
             self._output_store.prepare_saves(metadata.store_candidates)
             if self._store_loader is not None:
                 for load_id, read_spec in metadata.store_loads.items():
-                    self._store_loader.submit(
-                        load_id,
-                        read_spec,
-                        self._buffer_device,
-                    )
+                    self._store_loader.submit(load_id, read_spec, self._buffer_device)
                 self._store_read_results, self._store_copy_done = (
                     self._store_loader.progress(
                         encoder_cache, self._buffer_device, self._bind_push_source
@@ -551,9 +542,7 @@ class ECMooncakeWorker:
                 )
                 return
             loaded = self._output_store.resolve_inputs(
-                metadata.store_candidates,
-                encoder_cache,
-                self._buffer_device,
+                metadata.store_candidates, encoder_cache, self._buffer_device
             )
             # Loaded entries precede the runner's new-output snapshot, so they
             # need explicit P2P source binding here.
