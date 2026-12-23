@@ -342,9 +342,14 @@ def prefill_indexer(
 
 
 def prefill_rows(metadata) -> tuple[int, int] | None:
-    """This rank's query rows when one chunk holds them all (else None)."""
+    """This rank's query rows when one chunk holds them all (else None).
+
+    Also None under ShardQ: its chunks index the gathered tokens, not `q`.
+    """
     plans = getattr(metadata, "plans", None)
     if not plans or len(plans) != 1 or not plans[0].queries:
+        return None
+    if metadata.shardq_gather_indices is not None:
         return None
     return plans[0].queries[0].start, plans[0].queries[-1].end
 
