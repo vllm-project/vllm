@@ -2015,20 +2015,31 @@ def test_ipc_cache_key_tracks_replicated_moe(
 
     import torch
 
-    from vllm.config import (
-        AttentionConfig,
-        CacheConfig,
-        KernelConfig,
-        LoadConfig,
-        ParallelConfig,
-    )
+    import vllm.config.parallel as parallel_module
+    from vllm.config import AttentionConfig, CacheConfig, KernelConfig, LoadConfig
     from vllm.model_executor.model_loader import ipc_weight_cache_loader
     from vllm.preload import daemon
     from vllm.preload.protocol import WeightCacheKey, WeightCacheState
 
+    platform = parallel_module.current_platform
+
+    class RocmView:
+        """The platform as `vllm.config.parallel` sees it: ROCm."""
+
+        def __getattr__(self, name):
+            if name == "is_rocm":
+                return lambda: True
+            return getattr(platform, name)
+
+    # The flag validates on ROCm only, and the daemon re-validates the config
+    # when it stamps its rank.
+    monkeypatch.setattr(parallel_module, "current_platform", RocmView())
+
     def parallel_config(overrides):
-        # Set after construction: validation needs ROCm and TP=2 for the flag.
-        config = ParallelConfig()
+        # Set after construction, on a config the flag accepts: TP=2 with
+        # --enable-hc-sp.
+        config = _parallel_config(tp=2)
+        config.enable_hc_sp = True
         for name, value in overrides.items():
             setattr(config, name, value)
         return config
