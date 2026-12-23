@@ -81,6 +81,7 @@ from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
+    JobKind,
     TieringOffloadingManager,
     TieringTransferJob,
 )
@@ -300,7 +301,7 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
                 0,
                 seed,
                 keys,
-                is_promotion=False,
+                kind=JobKind.STORE,
                 chunk_ids=np.array([0], dtype=np.int32),
             )
         )
@@ -588,7 +589,7 @@ def _make_deferred_promotion_job(alloc_fn, keys=None):
     if keys is None:
         keys = to_keys([1, 2])
     return TieringTransferJob(
-        is_promotion=True,
+        kind=JobKind.PROMOTION,
         job_id=1,
         req_context=_CTX,
         keys=keys,
@@ -658,7 +659,7 @@ class TestTieringTransferJobCascade:
         keys = to_keys([1])
         chunk_ids = np.array([0], dtype=np.int32)
         job = TieringTransferJob(
-            is_promotion=False,
+            kind=JobKind.STORE,
             job_id=1,
             req_context=_CTX,
             keys=keys,
@@ -829,7 +830,7 @@ class TestTieringOffloadingManager:
             return keys, np.array([0, 1], dtype=np.int32)
 
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=job_id,
             req_context=_CTX,
             keys=to_keys([1, 2]),
@@ -858,7 +859,7 @@ class TestTieringOffloadingManager:
             req_context=_CTX,
             keys=to_keys([1, 2]),
             alloc_fn=lambda keys, _positions, ctx: None,
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
         )
         self.manager._register_job(job, 0)
         failed = JobResult(job_id=job.job_id, success=False)
@@ -878,7 +879,7 @@ class TestTieringOffloadingManager:
             req_context=_CTX,
             keys=to_keys([1, 2]),
             alloc_fn=lambda keys, _positions, ctx: None,
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
         )
         self.manager._register_job(job, 0)
 
@@ -912,7 +913,7 @@ class TestTieringOffloadingManager:
 
         positions = {to_keys([1])[0]: 16}
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=job_id,
             req_context=_CTX,
             keys=to_keys([1]),
@@ -1302,6 +1303,29 @@ class TestTieringOffloadingManager:
 
         self._simulate_on_schedule_end()
         assert count_hits(self.manager, keys[:5]) == 5
+
+    def test_each_tier_gets_a_key_report_once(self, manager_setup, monkeypatch):
+        """The manager forwards a report, and storing or committing the keys
+        does not repeat it."""
+        calls = []
+        tiers = (self.secondary_tier1, self.secondary_tier2)
+        for tier in tiers:
+            monkeypatch.setattr(
+                tier,
+                "on_request_keys",
+                lambda *args, tier=tier: calls.append((tier, *args)),
+            )
+        self._start_request()
+        keys, positions = to_keys(range(2)), [16, 32]
+        trigger = StoreTrigger.ON_COMPUTE
+        self.manager.on_request_keys(keys, positions, _CTX)
+        self.manager.prepare_store(keys, positions, _CTX, trigger=trigger)
+        self.manager.complete_store(
+            keys, positions, _CTX, trigger=trigger, success=True
+        )
+        self._simulate_on_schedule_end()
+        assert self.manager.commit_hits(keys, positions, _CTX) is not None
+        assert calls == [(tier, keys, positions, _CTX) for tier in tiers]
 
     def test_promotions_share_the_primary_space_across_requests(self, manager_setup):
         """A promotion queued for one request holds its room until it claims a
@@ -2721,7 +2745,9 @@ class TestTieringOffloadingManager:
         self.secondary_tier1.chunks[secondary] = True
         self.manager._promotions_held = True
 
-        claim = self.manager._claim([resident, secondary], {}, _CTX, 0)
+        claim = self.manager._claim(
+            [resident, secondary], {}, _CTX, 0, kind=JobKind.SERVE
+        )
 
         assert claim.job is not None
         assert list(claim.job.keys) == [resident]
@@ -2742,8 +2768,8 @@ class TestTieringOffloadingManager:
         prepare_write = MagicMock(wraps=self.primary_tier.prepare_write)
         monkeypatch.setattr(self.primary_tier, "prepare_write", prepare_write)
 
-        first = self.manager._claim([chunk], {}, _CTX, 0)
-        second = self.manager._claim([chunk], {}, _CTX, 0)
+        first = self.manager._claim([chunk], {}, _CTX, 0, kind=JobKind.SERVE)
+        second = self.manager._claim([chunk], {}, _CTX, 0, kind=JobKind.SERVE)
 
         assert first.pending_keys == [chunk]
         assert second.pending_keys == [chunk]
@@ -2762,7 +2788,7 @@ class TestTieringOffloadingManager:
         for key in to_keys(range(70, 74)):
             assert self.primary_tier.prepare_write([key], {}, _CTX) is not None
 
-        claim = self.manager._claim([first, second], {}, _CTX, 0)
+        claim = self.manager._claim([first, second], {}, _CTX, 0, kind=JobKind.SERVE)
 
         assert claim.pending_keys == [first]
         assert claim.rejected_keys == [second]
@@ -2773,7 +2799,9 @@ class TestTieringOffloadingManager:
         prepare_write = MagicMock(wraps=self.primary_tier.prepare_write)
         monkeypatch.setattr(self.primary_tier, "prepare_write", prepare_write)
 
-        claim = self.manager._claim([chunk], {}, _CTX, 0, promote=False)
+        claim = self.manager._claim(
+            [chunk], {}, _CTX, 0, kind=JobKind.SERVE, promote=False
+        )
 
         assert claim.job is None
         assert claim.missing_keys == [chunk]
@@ -2802,7 +2830,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.MISS
 
-        claim = self.manager._claim([chunk], {}, _CTX, 0)
+        claim = self.manager._claim([chunk], {}, _CTX, 0, kind=JobKind.SERVE)
 
         assert claim.rejected_keys == [chunk]
 
@@ -2957,17 +2985,28 @@ class TestTieringOffloadingManager:
         tier1_on_request_finished.assert_not_called()
         tier2_on_request_finished.assert_not_called()
 
+        # Completing only a subset of the admitted keys must not finalize yet.
         self.manager.complete_store(
-            chunks, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            [chunks[0]], [16], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        tier1_on_request_finished.assert_not_called()
+        tier2_on_request_finished.assert_not_called()
+        assert ctx.req_id in self.manager._req_state
+
+        self.manager.complete_store(
+            [chunks[1]], [32], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         assert calls == [
             ("primary_finish", ctx.req_id),
             ("submit_store_1", ctx.req_id),
             ("submit_store_2", ctx.req_id),
+            ("submit_store_1", ctx.req_id),
+            ("submit_store_2", ctx.req_id),
             ("secondary_finish_1", ctx.req_id),
             ("secondary_finish_2", ctx.req_id),
         ]
+        assert ctx.req_id not in self.manager._req_state
 
     def test_failed_store_finalizes_finished_request(self, manager_setup, monkeypatch):
         """Failed primary stores still unblock secondary finalization."""
@@ -3000,8 +3039,28 @@ class TestTieringOffloadingManager:
         tier1_on_request_finished.assert_not_called()
         tier2_on_request_finished.assert_not_called()
 
+        # Quarantine the first key and fail the second separately: finalization
+        # waits until every admitted key finishes.
+        self.manager.on_step_end(
+            StepEndContext(
+                transfers=[
+                    CompletedTransfer(
+                        keys=[chunks[0]],
+                        positions=[16],
+                        req_context=ctx,
+                        trigger=StoreTrigger.ON_COMPUTE,
+                        success=False,
+                        fatal=True,
+                    )
+                ]
+            )
+        )
+        tier1_on_request_finished.assert_not_called()
+        tier2_on_request_finished.assert_not_called()
+        assert ctx.req_id in self.manager._req_state
+
         self.manager.complete_store(
-            chunks, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
+            [chunks[1]], [32], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
         )
 
         tier1_submit_store.assert_not_called()
@@ -3141,12 +3200,12 @@ class TestTieringOffloadingManager:
         self.manager.prepare_store(
             initial_chunks, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
         )
-        assert self.manager._req_state[ctx.req_id].pending_primary_stores == 1
+        assert self.manager._req_state[ctx.req_id].pending_primary_store_keys == 2
 
         self.manager.reset_cache()
 
         assert ctx.req_id in self.manager._req_state
-        assert self.manager._req_state[ctx.req_id].pending_primary_stores == 0
+        assert self.manager._req_state[ctx.req_id].pending_primary_store_keys == 0
         tier1_on_request_finished.assert_not_called()
         tier2_on_request_finished.assert_not_called()
 
