@@ -188,3 +188,36 @@ def test_cute_dsl_mxfp8_experts_apply_the_clamp(
         assert torch.all(captured_up == a)
         assert torch.all(captured_down == b)
         assert kernel._alpha is alpha
+
+
+@pytest.mark.parametrize("tokens", [4, 5, 19])
+@torch.inference_mode()
+def test_bf16_experts_preserve_route_order_on_graph_replay(tokens):
+    """Replay changed routes on both sides of the Hopper threshold and across tiles."""
+    from vllm.models.nemotron_shortcut.nvidia.moe.kernels import routed_experts
+
+    torch.manual_seed(7)
+    with torch.device("cuda"):
+        x = torch.randn(tokens, 128, dtype=torch.bfloat16)
+        up = torch.randn(4, 256, 128, dtype=x.dtype)
+        down = torch.randn(4, 128, 256, dtype=x.dtype)
+        ids = torch.tensor([[5, 3, 4]] * len(x), dtype=torch.int32)
+        weights = torch.rand(ids.shape)
+
+    # An extra zero intermediate preserves the projection but forces the
+    # original unaligned, per-assignment GEMMs on every architecture.
+    ref_up = F.pad(up, (0, 0, 0, 1))
+    ref_down = F.pad(down, (0, 1))
+
+    routed_experts(x, up, down, ids, weights, 3, 0.5)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = routed_experts(x, up, down, ids, weights, 3, 0.5)
+    for shift in (0, 1):
+        if shift:
+            ids[::2, 0] = -1
+            ids[1::2, 1] = 7
+            weights.uniform_()
+        graph.replay()
+        expected = routed_experts(x, ref_up, ref_down, ids, weights, 3, 0.5)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)

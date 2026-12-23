@@ -30,7 +30,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
 )
 from vllm.v1.kv_offload.tiering.base import ClaimResult
-from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
+from vllm.v1.kv_offload.tiering.manager import JobKind, TieringTransferJob
 from vllm.v1.kv_offload.tiering.p2p.data.base import ConnectCompatField
 from vllm.v1.kv_offload.tiering.p2p.data.nixl import UCX_ERROR_HANDLING_MODE_KEY
 from vllm.v1.kv_offload.tiering.p2p.session import (
@@ -351,7 +351,7 @@ class FakeParent:
                 job_id=job_id,
                 keys=claimed,
                 chunk_ids=chunk_ids,
-                is_promotion=False,
+                kind=JobKind.SERVE,
                 req_context=ctx,
             )
         return ClaimResult(job, pending, missing, rejected)
@@ -1945,14 +1945,12 @@ def _lookup_resps(conn: FakeConnection, since: int = 0) -> list[dict]:
 
 
 class TestServerLookupHandling:
-    def test_immediate_hits_create_one_store_job(self):
-        """All-HIT batch: one claim_hits call with all keys, one
-        LookupRespMsg with hits=[True]*N, on_request_finished fires at the
-        end of serve, and `available` is populated for the eventual fetch."""
+    @pytest.mark.parametrize("completion", ["later", "immediate", "close"])
+    def test_only_fetched_hits_are_claimed(self, completion):
         cb = FakeParent(
             stored={OffloadKey(b"hA"): 1, OffloadKey(b"hB"): 2, OffloadKey(b"hC"): 3}
         )
-        session, conn, _ = _make_session()
+        session, conn, transport = _make_session()
         _activate(session, conn)
 
         sent_before = len(conn._sent)
@@ -1965,18 +1963,56 @@ class TestServerLookupHandling:
         assert resps[0][LookupRespMsg.KEYS] == [b"hA", b"hB", b"hC"]
         assert resps[0][LookupRespMsg.HITS] == [True, True, True]
 
-        kinds = [c[0] for c in cb.calls]
-        assert kinds.count("claim_hits") == 1
-        cs = next(c for c in cb.calls if c[0] == "claim_hits")
-        assert cs[1] == (b"hA", b"hB", b"hC")
+        assert all(c[0] != "claim_hits" for c in cb.calls)
         assert cb.calls[-1][0] == "on_request_finished"
 
-        # Hits are pinned in outbound state for the upcoming FetchMsg match.
-        assert set(_srv_outbound(session, "req-1").available) == {
-            b"hA",
-            b"hB",
-            b"hC",
-        }
+        _fetch(conn, "req-1", [b"hC", b"hA"], [10, 11])
+        session.poll()
+        if completion != "later":
+            transport._poll_done.append(0)
+        _serve(session, cb)
+        assert [c[1] for c in cb.calls if c[0] == "claim_hits"] == [(b"hC", b"hA")]
+        ((_, local, remote),) = transport._transfers.values()
+        assert (local, remote) == ([3, 1], [10, 11])
+        assert session.has_pending_work
+        if completion == "later":
+            transport._poll_done.append(0)
+        else:
+            assert conn._sent[-1][TransferDoneMsg.SUCCESS] is True
+        if completion == "close":
+            assert session.close().failed_stores == [1000]
+            return
+        assert session.poll().stores == [StoreResult(1000, True)]
+        assert not session.has_pending_work
+        assert not session.poll().stores
+
+    def test_completed_fetch_replies_before_next_write(self):
+        class ImmediateTransport(FakeDataTransport):
+            def write_blocks(self, peer_id, local_idxs, remote_idxs):
+                if self._transfers:
+                    assert conn._sent[-1][TYPE_KEY] == TransferDoneMsg.TYPE
+                    assert conn._sent[-1][TransferDoneMsg.KV_REQUEST_ID] == "first"
+                tid = super().write_blocks(peer_id, local_idxs, remote_idxs)
+                assert tid is not None
+                self._poll_done.append(tid)
+                return tid
+
+        cb = FakeParent(stored={OffloadKey(b"hA"): 1})
+        session, conn, _ = _make_session(transport=ImmediateTransport())
+        _activate(session, conn)
+        for req_id in ("first", "second"):
+            _send_lookup(conn, req_id, [b"hA"])
+        session.poll()
+        _serve(session, cb)
+        for req_id in ("first", "second"):
+            _fetch(conn, req_id, [b"hA"], [10])
+        session.poll()
+        _serve(session, cb)
+        assert conn._sent[-1][TransferDoneMsg.KV_REQUEST_ID] == "second"
+        assert session.poll().stores == [
+            StoreResult(1000, True),
+            StoreResult(1001, True),
+        ]
 
     def test_all_misses_no_store_job_finish_fires(self):
         """All-MISS batch: no claim_hits call; one LookupRespMsg
@@ -1996,11 +2032,7 @@ class TestServerLookupHandling:
         assert all(c[0] != "claim_hits" for c in cb.calls)
         assert cb.calls[-1][0] == "on_request_finished"
 
-    def test_mixed_hit_miss_pending_defers_response_until_aggregate(self):
-        """HIT/MISS resolutions do not go out on first sight when any
-        key is still HIT_PENDING / RETRY. The lookup parks until every
-        key has settled (or the deadline fires), then one
-        LookupRespMsg carries all keys in wire order."""
+    def test_only_retry_defers_the_lookup_response(self):
         cb = FakeParent(
             stored={OffloadKey(b"hA"): 1},
             pending={OffloadKey(b"hB")},
@@ -2008,275 +2040,128 @@ class TestServerLookupHandling:
         )
         session, conn, _ = _make_session()
         _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA", b"hB", b"hC", b"hD"])
+        keys = [b"hA", b"hB", b"hC", b"hD"]
+        _send_lookup(conn, "req-1", keys)
         session.poll()
         _serve(session, cb)
+        assert not _lookup_resps(conn)
 
-        # No LookupRespMsg yet — hB and hD are still pending.
-        assert _lookup_resps(conn, sent_before) == []
-        # HIT is pinned immediately so the eventual FetchMsg matches, and the
-        # pending key is claimed in the same call so its promotion starts.
-        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
-        assert len(cs_calls) == 1
-        assert cs_calls[0][1] == (b"hA", b"hB")
-        # Lookup is parked; on_request_finished not yet called.
-        assert all(c[0] != "on_request_finished" for c in cb.calls)
-        assert len(_srv_lookups(session)) == 1
+        cb.retry.clear()
+        cb.pending.add(OffloadKey(b"hD"))
+        _serve(session, cb)
+        (resp,) = _lookup_resps(conn)
+        assert resp[LookupRespMsg.KEYS] == keys
+        assert resp[LookupRespMsg.HITS] == [True, True, False, True]
+        assert all(c[0] != "claim_hits" for c in cb.calls)
+        assert sum(c[0] == "on_request_finished" for c in cb.calls) == 1
 
-    def test_pending_resolves_then_aggregate_response_fires(self):
-        """A HIT_PENDING key that becomes HIT on a later poll releases
-        the deferred aggregate response: one LookupRespMsg carrying
-        both keys in wire order. The first claim covers hA and the
-        then-pending hB; the second pins hB once it is readable, not when
-        the response goes out."""
-        cb = FakeParent(stored={OffloadKey(b"hA"): 1}, pending={OffloadKey(b"hB")})
+    def test_retry_timeout_replies_miss(self, lookup_clock):
+        cb = FakeParent(retry={OffloadKey(b"hA")})
         session, conn, _ = _make_session()
         _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA", b"hB"])
-        session.poll()
-        _serve(session, cb)
-        # No response yet — hB still pending.
-        assert _lookup_resps(conn, sent_before) == []
-
-        # Promote hB.
-        cb.pending.discard(OffloadKey(b"hB"))
-        cb.stored[OffloadKey(b"hB")] = 2
-
-        # Drive resolver via a second serve_external_requests.
-        _serve(session, cb)
-
-        resps = _lookup_resps(conn, sent_before)
-        assert len(resps) == 1
-        assert resps[0][LookupRespMsg.KEYS] == [b"hA", b"hB"]
-        assert resps[0][LookupRespMsg.HITS] == [True, True]
-
-        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
-        assert len(cs_calls) == 2
-        assert cs_calls[0][1] == (b"hA", b"hB")
-        assert cs_calls[1][1] == (b"hB",)
-        # on_request_finished fires once after the aggregate resolve.
-        assert sum(1 for c in cb.calls if c[0] == "on_request_finished") == 1
-        assert b"hA" in _srv_outbound(session, "req-1").available
-        assert b"hB" in _srv_outbound(session, "req-1").available
-
-    def test_hit_rejected_by_the_claim_resolves_miss(self):
-        """A key that looked up HIT but that the claim rejects (evicted, and no
-        room to promote it back) is answered MISS, not HIT."""
-        key = OffloadKey(b"hA")
-
-        class RejectedAtClaim(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-                return LookupResult.HIT
-
-        cb = RejectedAtClaim(rejected={key})
-        session, conn, _ = _make_session()
-        _activate(session, conn)
-
-        sent_before = len(conn._sent)
         _send_lookup(conn, "req-1", [b"hA"])
         session.poll()
         _serve(session, cb)
+        assert not _lookup_resps(conn)
 
-        resps = _lookup_resps(conn, sent_before)
-        assert [r[LookupRespMsg.HITS] for r in resps] == [[False]]
-
-    @pytest.mark.parametrize("readable_again", [True, False])
-    def test_hit_evicted_before_the_claim_is_not_answered(self, readable_again):
-        """A key that looked up HIT but that the claim reports pending (it was
-        evicted in between) is not answered HIT with nothing pinned. The next
-        serve claims it again: HIT and pinned once readable, MISS if gone."""
-        key = OffloadKey(b"hA")
-
-        class EvictedAfterLookup(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-                return LookupResult.HIT
-
-        cb = EvictedAfterLookup(pending={key})
-        session, conn, _ = _make_session()
-        _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA"])
-        session.poll()
+        lookup_clock.now += 6
         _serve(session, cb)
-
-        assert _lookup_resps(conn, sent_before) == []
-
-        cb.pending.discard(key)
-        if readable_again:
-            cb.stored[key] = 7
-        _serve(session, cb)
-
-        resps = _lookup_resps(conn, sent_before)
-        assert [r[LookupRespMsg.HITS] for r in resps] == [[readable_again]]
-        outbound = _srv_outbound(session, "req-1")
-        pinned = outbound is not None and b"hA" in outbound.available
-        assert pinned is readable_again
+        assert _lookup_resps(conn)[0][LookupRespMsg.HITS] == [False]
+        assert cb.calls[-1][0] == "on_request_finished"
 
     def test_partial_claim_serves_one_fetch_from_two_claim_jobs(self):
-        """Both keys look up HIT but the first claim pins only hA (hB was
-        evicted in between); the next serve claims hB. The peer gets one
-        `[True, True]` answer, one fetch reads both pinned chunks, and the
-        transfer releases both claim jobs."""
-        h_a, h_b = OffloadKey(b"hA"), OffloadKey(b"hB")
-
-        class EvictedAfterLookup(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-                return LookupResult.HIT
-
-        cb = EvictedAfterLookup(stored={h_a: 7}, pending={h_b})
+        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
+        cb = FakeParent(stored={a: 7}, pending={b})
         session, conn, transport = _make_session()
         _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA", b"hB"])
+        _send_lookup(conn, "req-1", [a, b])
         session.poll()
         _serve(session, cb)
-        assert _lookup_resps(conn, sent_before) == []
+        assert _lookup_resps(conn)[0][LookupRespMsg.HITS] == [True, True]
 
-        cb.pending.discard(h_b)
-        cb.stored[h_b] = 8
-        _serve(session, cb)
-        resps = _lookup_resps(conn, sent_before)
-        assert [r[LookupRespMsg.HITS] for r in resps] == [[True, True]]
-
-        conn.enqueue(
-            {
-                TYPE_KEY: FetchMsg.TYPE,
-                FetchMsg.ROUND_SEQ: 0,
-                FetchMsg.KV_REQUEST_ID: "req-1",
-                FetchMsg.KEYS: [b"hA", b"hB"],
-                FetchMsg.BLOCK_INDEXES: [20, 21],
-            }
-        )
+        _fetch(conn, "req-1", [a, b], [20, 21])
         session.poll()
-        assert len(transport._transfers) == 1
-        _, (_peer, local, remote) = next(iter(transport._transfers.items()))
+        _serve(session, cb)
+        _serve(session, cb)
+        assert not transport._transfers
+        assert [c[1] for c in cb.calls if c[0] == "claim_hits"] == [(a, b)]
+
+        cb.pending.clear()
+        cb.stored[b] = 8
+        _serve(session, cb)
+        assert [c[1] for c in cb.calls if c[0] == "claim_hits"] == [(a, b), (b,)]
+        ((_, local, remote),) = transport._transfers.values()
         assert (local, remote) == ([7, 8], [20, 21])
-
         transport._poll_done.append(0)
-        result = session.poll()
-        # FakeParent numbers jobs from 1000: hA's claim, then hB's.
-        assert sorted(s.job_id for s in result.stores if s.success) == [1000, 1001]
+        assert sorted(session.poll().stores) == [
+            StoreResult(1000, True),
+            StoreResult(1001, True),
+        ]
 
-    def test_pending_timeout_replies_miss_no_store_job(self):
-        """A HIT_PENDING key that stays pending past the batch
-        `deadline` is force-MISS and never pinned; the deferred
-        aggregate response fires with hits=[False]."""
-        cb = FakeParent(pending={OffloadKey(b"hA")})
-        session, conn, _ = _make_session()
+    @pytest.mark.parametrize(
+        "failure", ["evicted", "rejected", "timeout", "abort", "close", "reset"]
+    )
+    def test_failed_fetch_releases_partial_claim(self, failure, lookup_clock):
+        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
+        cb = FakeParent(stored={a: 7}, pending={b})
+        session, conn, transport = _make_session()
         _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA"])
+        _send_lookup(conn, "req-1", [a, b])
         session.poll()
         _serve(session, cb)
-        # Initial serve: nothing immediate, lookup parked, no LookupRespMsg.
-        assert _lookup_resps(conn, sent_before) == []
-
-        # Forge the deadline into the past to trigger the timeout branch.
-        lookup = _srv_lookups(session)[0]
-        lookup.deadline = time.monotonic() - 0.1
-
+        if failure == "evicted":
+            cb.pending.clear()
+        elif failure == "rejected":
+            cb.rejected.add(b)
+        _fetch(conn, "req-1", [a, b], [20, 21])
+        session.poll()
         _serve(session, cb)
+        if failure == "close":
+            result = session.close()
+            assert result.failed_stores == [1000]
+            assert len(result.failed_serves) == 1
+            return
+        if failure == "reset":
+            assert session.drain_stores().stores == [StoreResult(1000, False)]
+        elif failure == "abort":
+            conn.enqueue(
+                {
+                    TYPE_KEY: AbortFetchMsg.TYPE,
+                    AbortFetchMsg.KV_REQUEST_ID: "req-1",
+                    AbortFetchMsg.ROUND_SEQ: 0,
+                }
+            )
+        elif failure == "timeout":
+            lookup_clock.now += 6
+            _serve(session, cb)
 
-        resps = _lookup_resps(conn, sent_before)
-        assert len(resps) == 1
-        assert resps[0][LookupRespMsg.KEYS] == [b"hA"]
-        assert resps[0][LookupRespMsg.HITS] == [False]
-        # The pending key is claimed once; while its promotion is landing it is
-        # not claimed again. Nothing is pinned, so no store job.
-        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
-        assert [c[1] for c in cs_calls] == [(b"hA",)]
-        assert _srv_outbound(session, "req-1") is None
-        assert sum(1 for c in cb.calls if c[0] == "on_request_finished") == 1
+        if failure != "reset":
+            assert session.poll().stores == [StoreResult(1000, False)]
+        _serve(session, cb)
+        assert not transport._transfers
+        assert sum(c[0] == "on_request_finished" for c in cb.calls) == 2
+        if failure == "abort":
+            assert conn._sent[-1][TYPE_KEY] == AbortAckMsg.TYPE
+        else:
+            assert conn._sent[-1][TransferDoneMsg.SUCCESS] is False
 
     def test_pending_key_is_claimed_again_once_it_stops_landing(self):
-        """A pending key whose promotion stopped landing (its transfer failed,
-        the copy is still on the tier) is claimed again on the next serve."""
         key = OffloadKey(b"hA")
         cb = FakeParent(pending={key})
         session, conn, _ = _make_session()
         _activate(session, conn)
-
-        _send_lookup(conn, "req-1", [b"hA"])
+        _send_lookup(conn, "req-1", [key])
+        session.poll()
+        _serve(session, cb)
+        _fetch(conn, "req-1", [key], [20])
         session.poll()
         _serve(session, cb)
         _serve(session, cb)
-        assert [c[1] for c in cb.calls if c[0] == "claim_hits"] == [(b"hA",)]
+        assert [c[1] for c in cb.calls if c[0] == "claim_hits"] == [(key,)]
 
         cb.not_landing.add(key)
         _serve(session, cb)
-
-        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
-        assert [c[1] for c in cs_calls] == [(b"hA",), (b"hA",)]
-
-    def test_pending_key_pinned_by_the_claim_is_answered(self):
-        """A key pending at lookup but readable by claim time is pinned by the
-        claim and answered at once, not claimed again on every serve."""
-        key = OffloadKey(b"hA")
-
-        class ReadyAtClaim(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-                return LookupResult.HIT_PENDING
-
-        cb = ReadyAtClaim(stored={key: 3})
-        session, conn, _ = _make_session()
-        _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA"])
-        session.poll()
-        _serve(session, cb)
-        _serve(session, cb)
-
-        resps = _lookup_resps(conn, sent_before)
-        assert [r[LookupRespMsg.HITS] for r in resps] == [[True]]
-        assert sum(call[0] == "claim_hits" for call in cb.calls) == 1
-        assert b"hA" in _srv_outbound(session, "req-1").available
-
-    def test_rejected_claim_resolves_miss_immediately(self):
-        """A pending key the producer's primary cannot take resolves MISS at
-        once, instead of parking the consumer until the lookup deadline."""
-        key = OffloadKey(b"hA")
-        cb = FakeParent(pending={key}, rejected={key})
-        session, conn, _ = _make_session()
-        _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA"])
-        session.poll()
-        _serve(session, cb)
-
-        resps = _lookup_resps(conn, sent_before)
-        assert len(resps) == 1
-        assert resps[0][LookupRespMsg.KEYS] == [b"hA"]
-        assert resps[0][LookupRespMsg.HITS] == [False]
-
-    def test_retry_then_pending_claims_the_key(self):
-        """A key that starts as RETRY and converges to a secondary copy is
-        claimed even though it was already parked as pending."""
-        key = OffloadKey(b"hA")
-        cb = FakeParent(retry={key})
-        session, conn, _ = _make_session()
-        _activate(session, conn)
-
-        _send_lookup(conn, "req-1", [b"hA"])
-        session.poll()
-        _serve(session, cb)
-        assert all(c[0] != "claim_hits" for c in cb.calls)
-
-        # The probe converges: the copy is present, not readable.
-        cb.retry.discard(key)
-        cb.pending.add(key)
-        _serve(session, cb)
-
-        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
-        assert [c[1] for c in cs_calls] == [(b"hA",)]
+        assert [c[1] for c in cb.calls if c[0] == "claim_hits"] == [(key,), (key,)]
 
     def test_finish_request_called_per_lookup_msg_not_per_kv_request_id(self):
         """Two LookupMsgs for the same kv_request_id get distinct ctxs
@@ -2305,7 +2190,7 @@ class TestServerLookupHandling:
         synthetic ctx as a failed serve (no parent handle at teardown) so
         the manager can release the TieringManager's state on its next
         serve."""
-        cb = FakeParent(pending={OffloadKey(b"hA")})
+        cb = FakeParent(retry={OffloadKey(b"hA")})
         session, conn, _ = _make_session()
         _activate(session, conn)
 
@@ -2326,7 +2211,7 @@ class TestServerLookupHandling:
         """`ServerRole.finish(kv_request_id)` drops every parked batch
         whose kv_request_id matches and queues its ctx for the next
         serve's on_request_finished."""
-        cb = FakeParent(pending={OffloadKey(b"hA"), OffloadKey(b"hB")})
+        cb = FakeParent(retry={OffloadKey(b"hA"), OffloadKey(b"hB")})
         session, conn, _ = _make_session()
         _activate(session, conn)
 
@@ -2357,7 +2242,7 @@ class TestServerLookupHandling:
         """A peer FetchMsg terminates the lookup phase for its id: parked
         lookups with matching kv_request_id are dropped and their
         ctx queued for on_request_finished; other kv_request_ids untouched."""
-        cb = FakeParent(pending={OffloadKey(b"hA"), OffloadKey(b"hB")})
+        cb = FakeParent(retry={OffloadKey(b"hA"), OffloadKey(b"hB")})
         session, conn, _ = _make_session()
         _activate(session, conn)
 
@@ -2394,48 +2279,6 @@ class TestServerLookupHandling:
         finish_calls = [c for c in cb.calls if c[0] == "on_request_finished"]
         assert len(finish_calls) == 1
         assert ":req-1:" in finish_calls[0][1]
-
-    def test_lookup_then_fetch_round_trip_emits_store_result(self):
-        """End-to-end: lookup pins primary slots → fetch matches them →
-        NIXL transfer completes → StoreResult surfaces with the
-        claim_hits's job_id (the engine releases the pin)."""
-        cb = FakeParent(stored={OffloadKey(b"hA"): 7, OffloadKey(b"hB"): 8})
-        session, conn, transport = _make_session()
-        _activate(session, conn)
-
-        _send_lookup(conn, "req-1", [b"hA", b"hB"])
-        session.poll()
-        _serve(session, cb)
-        cs = next(c for c in cb.calls if c[0] == "claim_hits")
-        # FakeParent issues monotonic job_ids starting at 1000.
-        expected_job_id = 1000
-
-        # Consumer issues FetchMsg on the resolved hits.
-        conn.enqueue(
-            {
-                TYPE_KEY: FetchMsg.TYPE,
-                FetchMsg.ROUND_SEQ: 0,
-                FetchMsg.KV_REQUEST_ID: "req-1",
-                FetchMsg.KEYS: [b"hA", b"hB"],
-                FetchMsg.BLOCK_INDEXES: [20, 21],
-            }
-        )
-        session.poll()
-
-        # NIXL write_blocks called with our pinned local block_ids.
-        assert len(transport._transfers) == 1
-        _, (_peer, local, remote) = next(iter(transport._transfers.items()))
-        assert local == [7, 8]
-        assert remote == [20, 21]
-
-        # Drive the transport completion.
-        transport._poll_done.append(0)
-        result = session.poll()
-
-        store_results = [s for s in result.stores if s.success]
-        assert any(s.job_id == expected_job_id for s in store_results)
-        # Sanity: kv mention in synthetic ctx.
-        assert cs[2].startswith("p2p:")
 
 
 # ---------------------------------------------------------------------------
@@ -3087,35 +2930,29 @@ class TestServerFlows:
         assert session.poll().stores == []
         assert sum(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent) == 1
 
-    def test_fetch_after_symmetric_supply_timed_out_reads_nothing(self):
-        """A lookup pin whose store job timed out has been reported failed,
-        so the engine unpinned the primary slot. A late FetchMsg must not
-        read that slot: the round fails fast instead."""
-        parent = FakeParent(stored={OffloadKey(b"hA"): 7})
+    def test_duplicate_fetch_keys_disconnect_peer(self):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        _send_lookup(conn, "req-1", [b"hA"])
+        session.poll()
+        _serve(session, FakeParent(stored={OffloadKey(b"hA"): 7}))
+        _fetch(conn, "req-1", [b"hA", b"hA"], [20, 21])
+        session.poll()
+        assert not session.alive
+        assert any(m[TYPE_KEY] == DisconnectMsg.TYPE for m in conn._sent)
+
+    def test_fetch_cannot_claim_a_key_outside_the_lookup(self):
+        parent = FakeParent(stored={OffloadKey(b"hA"): 7, OffloadKey(b"hB"): 8})
         session, conn, transport = _make_session()
         _activate(session, conn)
         _send_lookup(conn, "req-1", [b"hA"])
         session.poll()
         _serve(session, parent)
-        (job_id,) = session._server._store_jobs
-
-        session._server._store_jobs[job_id] = time.monotonic() - 60.0
-        assert StoreResult(job_id=job_id, success=False) in session.poll().stores
-
-        conn.enqueue(
-            {
-                TYPE_KEY: FetchMsg.TYPE,
-                FetchMsg.ROUND_SEQ: 0,
-                FetchMsg.KV_REQUEST_ID: "req-1",
-                FetchMsg.KEYS: [b"hA"],
-                FetchMsg.BLOCK_INDEXES: [20],
-            }
-        )
+        _fetch(conn, "req-1", [b"hB"], [20])
         session.poll()
-
-        assert transport._transfers == {}
-        dones = [m for m in conn._sent if m[TYPE_KEY] == TransferDoneMsg.TYPE]
-        assert dones and dones[-1][TransferDoneMsg.SUCCESS] is False
+        _serve(session, parent)
+        assert not transport._transfers
+        assert conn._sent[-1][TransferDoneMsg.SUCCESS] is False
 
 
 # ---------------------------------------------------------------------------
@@ -4819,9 +4656,10 @@ def test_drain_rejects_unfetched_lookup_round_without_timeout():
         }
     )
     session.poll()
+    _serve(session, parent)
     (tid,) = transport._transfers
     transport._poll_done.append(tid)
-    assert session.poll().stores == [StoreResult(1001, True)]
+    assert session.poll().stores == [StoreResult(1000, True)]
     assert conn._sent[-1][TransferDoneMsg.SUCCESS] is True
 
 

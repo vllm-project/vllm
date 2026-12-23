@@ -14,7 +14,6 @@ from vllm.entrypoints.generate.base.serving import (
 )
 from vllm.entrypoints.openai.chat_completion.message_assembly import (
     assemble_chat_message_fields,
-    get_chat_response_role,
     get_echo_content,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -82,7 +81,6 @@ class OnlineDerenderer:
         self.online_renderer = online_renderer
         self.model_config = online_renderer.model_config
         self.renderer = renderer = online_renderer.renderer
-        self.parser = online_renderer.parser
         self.return_tokens_as_token_ids = return_tokens_as_token_ids
         self.response_role = response_role
 
@@ -117,6 +115,10 @@ class OnlineDerenderer:
             self._derender_chat_stream_parsed, executor=renderer._executor
         )
 
+    @property
+    def parser(self) -> type[Parser] | None:
+        return self.online_renderer.parser
+
     async def derender_chat(
         self,
         generate_response: GenerateTokensResponse,
@@ -133,11 +135,6 @@ class OnlineDerenderer:
         return await self._derender_chat_async(
             generate_response, chat_request, prompt_token_ids
         )
-
-    def _response_role(self, request: ChatCompletionRequest | None) -> str:
-        if request is None:
-            return self.response_role
-        return get_chat_response_role(request, self.response_role)
 
     def _echo_content(self, request: ChatCompletionRequest | None, role: str) -> str:
         if request is None or not request.echo:
@@ -285,11 +282,16 @@ class OnlineDerenderer:
             skip_special_tokens=skip_special,
         )
 
-        chat_template_kwargs = (
-            self.online_renderer.effective_chat_template_kwargs(chat_request)
+        chat_params = (
+            self.online_renderer.effective_chat_params(chat_request)
             if has_parser and chat_request is not None
-            else {}
+            else None
         )
+        role = self.online_renderer.get_chat_response_role(
+            chat_request, self.response_role, chat_params
+        )
+        chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
+
         # Like the coupled chat endpoint, hide per-token metadata (logprobs,
         # token ids) when a parser is configured and reasoning is hidden:
         # either would otherwise leak the reasoning text.
@@ -305,7 +307,6 @@ class OnlineDerenderer:
         )
         top_limit = _chat_top_logprobs_limit(chat_request)
         return_tokens_as_token_ids = self._return_tokens_as_token_ids(chat_request)
-        role = self._response_role(chat_request)
 
         for choice in generate_response.choices:
             if not choice.token_ids:
@@ -340,7 +341,6 @@ class OnlineDerenderer:
             if has_parser:
                 assert chat_request is not None
                 message, choice_reasoning_tokens = self._parse_and_assemble(
-                    tokenizer,
                     decoded_text,
                     choice.token_ids,
                     chat_request,
@@ -364,6 +364,7 @@ class OnlineDerenderer:
                     ),
                     stop_reason=stop_reason,
                     token_ids=choice.token_ids if return_token_ids else None,
+                    routed_experts=choice.routed_experts,
                 )
             )
 
@@ -415,16 +416,16 @@ class OnlineDerenderer:
         history_tool_call_cnt: int,
         prompt_token_ids: list[int] | None,
     ) -> tuple[list[tuple[ChatMessage, str]], CompletionTokenUsageInfo | None]:
-        tokenizer = self.renderer.get_tokenizer()
         results: list[tuple[ChatMessage, str]] = []
-        role = self._response_role(chat_request)
+        role = self.online_renderer.get_chat_response_role(
+            chat_request, self.response_role
+        )
         reasoning_tokens = 0
         for output in outputs:
             if self.parser is None or chat_request is None:
                 message = ChatMessage(role=role, content=output.text)
             else:
                 message, choice_reasoning_tokens = self._parse_and_assemble(
-                    tokenizer,
                     output.text,
                     output.token_ids,
                     chat_request,
@@ -504,11 +505,8 @@ class OnlineDerenderer:
                 enable_auto_tools=self.online_renderer.enable_auto_tools,
                 parser_cls=None,
             )
-        parser = self.parser(
-            self.renderer.get_tokenizer(),
-            chat_request.tools,
-            chat_template_kwargs=chat_request.chat_template_kwargs or {},
-            model_config=self.model_config,
+        parser = self.online_renderer.make_parser(
+            chat_request, chat_request.chat_template_kwargs or {}
         )
         parser.set_history_tool_call_count(history_tool_call_cnt)
         return ChatStreamProcessor(
@@ -520,7 +518,6 @@ class OnlineDerenderer:
 
     def _parse_and_assemble(
         self,
-        tokenizer: TokenizerLike,
         text: str,
         token_ids: Sequence[int],
         chat_request: ChatCompletionRequest,
@@ -532,7 +529,6 @@ class OnlineDerenderer:
         """Parse decoded output text into an assistant `ChatMessage`.
 
         Args:
-            tokenizer: Tokenizer handed to the parser.
             text: Decoded output text to parse.
             token_ids: Output token IDs the text was decoded from.
             chat_request: Request supplying tools, `tool_choice` and
@@ -550,13 +546,7 @@ class OnlineDerenderer:
             parser).
 
         """
-        assert self.parser is not None
-        parser = self.parser(
-            tokenizer,
-            chat_request.tools,
-            chat_template_kwargs=chat_template_kwargs,
-            model_config=self.model_config,
-        )
+        parser = self.online_renderer.make_parser(chat_request, chat_template_kwargs)
         if prompt_token_ids is not None:
             parser.set_prompt_token_ids(prompt_token_ids)
         if history_tool_call_count is not None:
@@ -719,8 +709,7 @@ class OnlineDerenderer:
                 "derender_chat_stream expects at most one choice per chunk"
             )
 
-        parser_cls = self.parser
-        if parser_cls is not None:
+        if self.parser is not None:
             # Fail (mirrors ServingDerender's pre-check) because a parser
             # configured model must never fall through to plain detok or
             # reasoning/tool markup would leak into `delta.content`.
@@ -730,7 +719,6 @@ class OnlineDerenderer:
                     "when a tool or reasoning parser is configured"
                 )
             return await self._derender_chat_stream_parsed_async(
-                parser_cls,
                 model,
                 generate_chunk,
                 state if state is not None else DerenderStreamState(),
@@ -791,7 +779,9 @@ class OnlineDerenderer:
 
             role: str | None = None
             if include_role:
-                role = self._response_role(chat_request)
+                role = self.online_renderer.get_chat_response_role(
+                    chat_request, self.response_role
+                )
                 new_text = self._echo_content(chat_request, role) + new_text
             delta = DeltaMessage(
                 role=role,
@@ -831,7 +821,6 @@ class OnlineDerenderer:
 
     def _derender_chat_stream_parsed(
         self,
-        parser_cls: type[Parser],
         model: str,
         generate_chunk: GenerateTokensStreamResponse,
         state: DerenderStreamState,
@@ -867,19 +856,13 @@ class OnlineDerenderer:
         top_limit = _chat_top_logprobs_limit(chat_request)
         return_tokens_as_token_ids = self._return_tokens_as_token_ids(chat_request)
 
-        parser = parser_cls(
-            tokenizer,
-            chat_request.tools,
-            chat_template_kwargs=self.online_renderer.effective_chat_template_kwargs(
-                chat_request
-            ),
-            model_config=self.model_config,
-        )
+        parser, chat_params = self.online_renderer.prepare_parser(chat_request)
+        assert parser is not None
         processor = ChatStreamProcessor(
             chat_request,
             parser,
             enable_auto_tools=self.online_renderer.enable_auto_tools,
-            parser_cls=parser_cls,
+            parser_cls=self.parser,
         )
 
         # Ephemeral incremental detok window, local to this call. Threaded
@@ -997,7 +980,9 @@ class OnlineDerenderer:
                         last_tool_call_ids.append(tc.id)
 
             if not role_sent:
-                delta_message.role = self._response_role(chat_request)
+                delta_message.role = self.online_renderer.get_chat_response_role(
+                    chat_request, self.response_role, chat_params
+                )
                 if echo := self._echo_content(chat_request, delta_message.role):
                     delta_message.content = echo + (delta_message.content or "")
                 role_sent = True
@@ -1155,6 +1140,7 @@ class OnlineDerenderer:
                         ),
                         token_ids=choice.token_ids if return_token_ids else None,
                         prompt_logprobs=prompt_logprobs,
+                        routed_experts=choice.routed_experts,
                     )
                 )
                 total_completion_tokens += len(choice.token_ids)
