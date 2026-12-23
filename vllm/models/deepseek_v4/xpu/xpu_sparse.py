@@ -12,12 +12,12 @@ from typing import TYPE_CHECKING, ClassVar, cast
 import torch
 
 from vllm.config import VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
+from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
 from vllm.models.deepseek_v4.attention import (
     DeepseekV4Attention,
     DeepseekV4Indexer,
@@ -33,14 +33,18 @@ from vllm.models.deepseek_v4.sparse_mla import (
     DeepseekV4SparseMLABackend,
     DeepseekV4SparseMLAMetadataBuilder,
 )
+from vllm.models.deepseek_v4.xpu.ops.sequence_parallel import (
+    get_full_num_tokens,
+    is_hc_sequence_parallel_enabled,
+    is_hc_sp_active,
+    sp_gather,
+)
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from . import shardq
-
-logger = init_logger(__name__)
 
 
 def _xpu_ops():
@@ -50,27 +54,8 @@ def _xpu_ops():
 
 
 def _use_sp_shardq(vllm_config: VllmConfig, prefix: str) -> bool:
-    attention_config = vllm_config.attention_config
-    parallel_config = vllm_config.parallel_config
-    config = vllm_config.model_config.hf_config
-    enabled = (
-        attention_config.sparse_mla_shard_q
-        and attention_config.sparse_mla_shard_q_mode == "fuse_sp"
-        and get_tensor_model_parallel_world_size() > 1
-        and parallel_config.decode_context_parallel_size == 1
-        and parallel_config.prefill_context_parallel_size == 1
-        and attention_config.hisparse_config is None
-        and extract_layer_index(prefix) < config.num_hidden_layers
-    )
-    if not enabled:
-        return False
-    if not _xpu_ops().has_qnorm_rope_kv_quant_insert():
-        logger.warning_once(
-            "sparse_mla_shard_q_mode='fuse_sp' on XPU requires DeepKLOX "
-            "qnorm_rope_kv_quant_insert; disabling SP ShardQ."
-        )
-        return False
-    return True
+    num_layers = vllm_config.model_config.hf_config.num_hidden_layers
+    return extract_layer_index(prefix) < num_layers and shardq.is_enabled(vllm_config)
 
 
 if TYPE_CHECKING:
@@ -207,6 +192,16 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                 self.indexer.k_cache.use_shardq = True
                 self.indexer.k_cache.use_q_proj_pcp = True
                 self.indexer._shardq_shard = None
+        self.ag_gemm = None
+        self.gemm_rs = None
+        if is_hc_sequence_parallel_enabled(vllm_config):
+            # Fuse AG+GEMM on fused_wqa_wkv only when no other branch consumes
+            # hidden_states (SWA-only layers). Layers with compressor/indexer
+            # gather hidden_states once and share it across all input
+            # projections.
+            if self.compressor is None and self.indexer is None:
+                self.ag_gemm = get_ag_gemm(self.fused_wqa_wkv)
+            self.gemm_rs = get_gemm_rs(self.wo_b)
 
     def _init_replicated_sp_shardq_weights(
         self, vllm_config: VllmConfig, prefix: str
@@ -277,6 +272,38 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             return self.tp_weights.attn_sink
         return self.attn_sink
 
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not is_hc_sp_active():
+            return super().forward(positions, hidden_states, llama_4_scaling)
+
+        full_num_tokens = get_full_num_tokens()
+        if self.ag_gemm is None:
+            hidden_states = sp_gather(hidden_states, True, full_num_tokens)
+            return super().forward(positions, hidden_states, llama_4_scaling)
+
+        attn_out = self._alloc_attn_out(full_num_tokens, hidden_states)
+        qr_kv = self.ag_gemm(hidden_states, full_num_tokens)
+        qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+        self._prepare_and_attn(
+            hidden_states,
+            qr,
+            kv,
+            qr_scale,
+            None,
+            None,
+            None,
+            positions,
+            attn_out,
+        )
+        if isinstance(attn_out, torch.Tensor):
+            attn_out = attn_out[:, : self.n_local_heads, :]
+        return self._o_proj(attn_out, positions)
+
     def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
         from typing import cast
 
@@ -340,6 +367,8 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
         )
 
         z = z.transpose(0, 1).flatten(1)
+        if self.gemm_rs is not None and is_hc_sp_active():
+            return self.gemm_rs(z)
         wo_b = self.wo_b if self.tp_weights is None else self.tp_weights.wo_b
         return wo_b(z)
 
