@@ -353,8 +353,8 @@ class ConversationMessage(TypedDict, total=False):
 # Passed in by user
 ChatTemplateContentFormatOption = Literal["auto", "string", "openai"]
 
-# Resolved formats. "interleaved" keeps media placeholders inline in a string.
-ChatTemplateContentFormat = Literal["string", "openai", "interleaved"]
+# After resolving "auto"
+ChatTemplateContentFormat = Literal["string", "openai"]
 
 
 ModalityStr = Literal[

@@ -122,6 +122,14 @@ class DeepseekV32ForCausalLM(VerifyAndUpdateConfig):
         _set_deepseek_indexer_logits_dtype(vllm_config)
 
 
+class MiniCPMO5_5Config(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # Keep media placeholders between the surrounding text parts.
+        if model_config.multimodal_config is not None:
+            model_config.multimodal_config.interleave_mm_strings = True
+
+
 class MiniMaxM3SparseConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2322,6 +2330,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "LlamaBidirectionalModel": LlamaBidirectionalConfig,
     "LlamaNemotronVLForSequenceClassification": LlamaNemotronVLConfig,
     "LlamaNemotronVLModel": LlamaNemotronVLConfig,
+    "MiniCPMO5_5": MiniCPMO5_5Config,
     "MiniMaxM3SparseForCausalLM": MiniMaxM3SparseConfig,
     "Mamba2ForCausalLM": MambaModelConfig,
     "MiniMaxM3SparseForConditionalGeneration": (
