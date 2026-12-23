@@ -236,6 +236,12 @@ void rms_norm_per_block_quant_dispatch(
   const int max_block_size =
       batch_invariant_launch ? 512 : ((num_tokens <= 256) ? 512 : 256);
   dim3 block(std::min(hidden_size, max_block_size));
+  // The kernel splits the block evenly, so each group needs at least one
+  // thread.
+  STD_TORCH_CHECK(hidden_size / group_size <= static_cast<int32_t>(block.x),
+                  "rms_norm_per_block_quant supports at most ", block.x,
+                  " groups per token for ", num_tokens, " tokens, got ",
+                  hidden_size / group_size);
   const torch::stable::accelerator::DeviceGuard device_guard(
       input.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
