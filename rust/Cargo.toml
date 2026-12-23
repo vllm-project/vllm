@@ -10,6 +10,7 @@ members = [
     "src/managed-engine",
     "src/metrics",
     "src/mm-cache",
+    "src/mm-processor",
     "src/mock-engine",
     "src/parser",
     "src/remote-llm",
@@ -171,6 +172,7 @@ vllm-llm = { path = "src/llm" }
 vllm-managed-engine = { path = "src/managed-engine" }
 vllm-metrics = { path = "src/metrics" }
 vllm-mm-cache = { path = "src/mm-cache" }
+vllm-mm-processor = { path = "src/mm-processor" }
 vllm-parser = { path = "src/parser" }
 vllm-proto = { path = "proto" }
 vllm-remote-llm = { path = "src/remote-llm" }

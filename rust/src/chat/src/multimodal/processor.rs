@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use llm_multimodal::MediaContentPart;
+use serde::Deserialize;
 use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmModality};
 
 use super::preprocessed;
@@ -42,7 +43,7 @@ pub trait MultimodalProcessor: Send + Sync {
 }
 
 /// How a [`MultimodalProcessor`] takes one modality.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ProcessorModality {
     /// The text that stands for one item in a rendered prompt, for chat
     /// templates that do not write it themselves. `None` if there is no such

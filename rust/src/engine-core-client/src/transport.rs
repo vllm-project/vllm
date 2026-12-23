@@ -509,7 +509,7 @@ pub(crate) impl<S: Socket> S {
 }
 
 /// Adopt the inherited listener `fd` for the socket of `role`.
-fn adopt_listener(role: &str, fd: RawFd) -> Result<zeromq::Listener> {
+pub fn adopt_listener(role: &str, fd: RawFd) -> Result<zeromq::Listener> {
     if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
         return Err(Error::InvalidClientConfig {
             message: format!("inherited {role} ZMQ listener fd {fd} is not open"),
@@ -517,8 +517,8 @@ fn adopt_listener(role: &str, fd: RawFd) -> Result<zeromq::Listener> {
     }
 
     // SAFETY: Python's Popen(pass_fds) gives the frontend its own descriptor.
-    // The bootstrapped startup path calls this function once per descriptor,
-    // transferring ownership to the listener constructed below.
+    // The startup paths call this function once per descriptor, transferring
+    // ownership to the listener constructed below.
     let socket: socket2::Socket = unsafe { OwnedFd::from_raw_fd(fd) }.into();
     // `Socket::domain` (SO_DOMAIN) exists only on Linux, Android, FreeBSD and
     // Fuchsia; the bound address carries the family on every platform.

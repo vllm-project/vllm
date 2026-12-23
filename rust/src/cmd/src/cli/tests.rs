@@ -2795,6 +2795,7 @@ fn frontend_args_accept_json() {
                     output_listener_fd: Some(
                         999998,
                     ),
+                    mm_processor_listener_fd: None,
                     coordinator_address: Some(
                         "tcp://127.0.0.1:7000",
                     ),
