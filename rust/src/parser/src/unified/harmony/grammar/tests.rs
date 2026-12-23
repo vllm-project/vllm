@@ -39,6 +39,7 @@ fn build(
             tool_strict_level,
             parallel_tool_calls: true,
             answer,
+            commentary: None,
         },
         false,
     )
@@ -281,6 +282,53 @@ fn answer_goes_into_the_final_channel() {
 }
 
 #[test]
+fn labeled_commentary_comes_before_a_constrained_answer_for_every_tool_choice() {
+    // A route that labels commentary apart from the answer leaves it free.
+    let schema = Format::json_schema(json!({ "type": "object" }));
+    let commentary = Format::any_text();
+    let tools = [tool("get_weather")];
+    let build = |tools: &[Tool], tool_choice: ToolChoice| {
+        let grammar = build_output_grammar(
+            &OutputGrammarContext {
+                tools,
+                tool_choice: &tool_choice,
+                tool_strict_level: ToolStrictLevel::Auto,
+                parallel_tool_calls: true,
+                answer: Some(&schema),
+                commentary: Some(&commentary),
+            },
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let Format::Sequence(sequence) = grammar.format else {
+            panic!("messages, then the final message");
+        };
+        sequence.elements
+    };
+
+    let answer_only = build(&[], ToolChoice::none());
+    expect![[r#"
+        sequence
+          star
+            or
+              sequence
+                tag `<|channel|>analysis<|message|>` text `<|end|>`
+                `<|start|>assistant`
+              sequence
+                tag `<|channel|>commentary<|message|>` text `<|end|>`
+                `<|start|>assistant`
+          or
+            tag `<|channel|>final json<|message|>` json(object) `<|end|>` | ``
+            tag `<|channel|>final <|constrain|>json<|message|>` json(object) `<|end|>` | ``
+    "#]]
+    .assert_eq(&outline(&Format::sequence(answer_only.clone())));
+    for tool_choice in [ToolChoice::auto(), ToolChoice::required()] {
+        assert_eq!(build(&tools, tool_choice)[0], answer_only[0]);
+    }
+}
+
+#[test]
 fn prompt_without_generation_prompt_opens_the_first_message() {
     // With `add_generation_prompt: false` the prompt ends after a message, and
     // the model writes `<|start|>assistant` first.
@@ -291,6 +339,7 @@ fn prompt_without_generation_prompt_opens_the_first_message() {
         tool_strict_level: ToolStrictLevel::Auto,
         parallel_tool_calls: true,
         answer: None,
+        commentary: None,
     };
     let after_generation_prompt = build_output_grammar(&ctx, false).unwrap().unwrap();
     let after_message = build_output_grammar(&ctx, true).unwrap().unwrap();
@@ -372,7 +421,7 @@ fn parser_routes_every_header_the_grammar_admits() {
                 format!("call {}", delta.name.as_deref().unwrap())
             }
             Some(UnifiedParserEvent::Reasoning(_)) => "reasoning".to_string(),
-            Some(UnifiedParserEvent::Text(_)) => "text".to_string(),
+            Some(UnifiedParserEvent::Text { .. }) => "text".to_string(),
             None => "dropped".to_string(),
         };
         assert_eq!(actual, expected, "{begin:?}");
