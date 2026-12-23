@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import copy
 import hashlib
 import importlib
 import json
@@ -20,13 +19,14 @@ import vllm.v1.core.kv_cache_planning as kv_cache_planning
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from tests.v1.core.utils import (
     full_layer,
-    get_kv_cache_configs,
     mamba_layer,
     new_kv_cache_group,
     new_kv_cache_spec,
     new_mamba_layer,
     new_mla_spec,
+    plan_kv_cache,
     sliding_window_layer,
+    uniform_spec,
 )
 from vllm.config import (
     CacheConfig,
@@ -67,7 +67,6 @@ from vllm.v1.core.kv_cache_utils import (
     FreeKVCacheBlockQueue,
     KVCacheBlock,
     generate_block_hash_extra_keys,
-    generate_scheduler_kv_cache_config,
     get_kv_cache_capacity,
     get_max_concurrency_for_kv_cache_config,
     get_request_block_hasher,
@@ -80,7 +79,6 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
-    FullAttentionManager,
     HiSparseDeviceManager,
     HiSparseHostManager,
     HiSparseHotManager,
@@ -399,7 +397,7 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
     hot_groups = [g for g in groups if issubclass(g.manager_cls, HiSparseHotManager)]
     assert len(hot_groups) == 1
     assert len(hot_groups[0].layer_names) == 2
-    (hot_spec,) = hot_groups[0].distinct_specs
+    hot_spec = uniform_spec(hot_groups[0])
     assert hot_spec.get_block_stride_alignment() == hot_alignment
     (indexer_group,) = (
         g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER
@@ -534,7 +532,7 @@ def test_effective_attention_block_size_matches_events(dcp):
         ],
     )
     manager = KVCacheManager(
-        generate_scheduler_kv_cache_config([config]),
+        config,
         max_model_len=256,
         scheduler_block_size=16 * dcp,
         hash_block_size=16 * dcp,
@@ -1090,6 +1088,35 @@ def test_free_kv_cache_block_queue_reset_cached_head():
     queue.insert_before_cached([blocks[2]])
     queue.append(blocks[3])
     assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3]
+
+
+def test_block_pool_free_and_deprioritize_blocks_ordering():
+    """free_blocks + deprioritize_blocks keeps [uncached, deprioritized, LRU]."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
+    c_lru, d1, d2, d3, pinned, uncached = pool.get_new_blocks(6)
+    for idx, blk in enumerate((c_lru, d1, d2, d3, pinned)):
+        blk.set_block_hash(
+            make_block_hash_with_group_id(BlockHash(f"h{idx}".encode()), 0)
+        )
+    pool.touch([pinned])  # ref_cnt == 2; stays referenced after one free_blocks.
+
+    pool.free_blocks([c_lru])
+    for batch in ([d1, d2, pinned], [d3, uncached]):
+        pool.free_blocks(batch)
+        before_count = pool.free_block_queue.num_free_blocks
+        pool.deprioritize_blocks(b for b in batch if b.block_hash is not None)
+        assert pool.free_block_queue.num_free_blocks == before_count
+
+    # 8 blocks total: 1 null block + 1 still-pinned block -> 6 free blocks.
+    assert pool.free_block_queue.num_free_blocks == 6
+    free_ids = [b.block_id for b in pool.free_block_queue.get_all_free_blocks()]
+    assert free_ids[0] == uncached.block_id
+    assert free_ids[-4:] == [d1.block_id, d2.block_id, d3.block_id, c_lru.block_id]
+    assert pinned.block_id not in free_ids
+    assert pool.get_new_blocks(1)[0].block_id == uncached.block_id
+    assert d1.block_hash is not None
 
 
 def test_generate_block_hash_extra_keys():
@@ -1796,13 +1823,9 @@ def test_dcp_target_allocates_replicated_draft_independently(
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
         config, groups, num_blocks=128
     )
-    scheduler_config = generate_scheduler_kv_cache_config([cache_config])
     assert get_max_concurrency_for_kv_cache_config(config, cache_config) > 0
-    assert get_max_concurrency_for_kv_cache_config(config, cache_config) == (
-        get_max_concurrency_for_kv_cache_config(config, scheduler_config)
-    )
     manager = KVCacheManager(
-        scheduler_config,
+        cache_config,
         max_model_len=1024,
         hash_block_size=16,
         scheduler_block_size=64,
@@ -2066,17 +2089,6 @@ def test_get_max_concurrency_for_kv_cache_config():
         == 3
     )
 
-    # Capacity must not change between the two shapes (the engine computes
-    # on the scheduler config, the worker loop on the worker config).
-    kv_cache_config_scheduler_shape = generate_scheduler_kv_cache_config(
-        [copy.deepcopy(kv_cache_config_uniform_group)]
-    )
-    assert get_max_concurrency_for_kv_cache_config(
-        vllm_config, kv_cache_config_scheduler_shape
-    ) == get_max_concurrency_for_kv_cache_config(
-        vllm_config, kv_cache_config_uniform_group
-    )
-
 
 def test_allocate_with_lookahead():
     """Verify that lookahead tokens correctly affect block allocation."""
@@ -2152,24 +2164,6 @@ def test_allocate_with_lookahead():
     assert len(blocks.get_block_ids()[0]) == 2
 
 
-def test_generate_scheduler_kv_cache_config():
-    kv_cache_specs = {
-        "layer_1": new_kv_cache_spec(),
-        "layer_2": new_kv_cache_spec(head_size=128),
-    }
-    kv_cache_configs = [
-        KVCacheConfig(
-            num_blocks=10,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroup(kv_cache_specs, FullAttentionManager.config(), 16),
-            ],
-        )
-    ]
-    scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
-    assert scheduler_kv_cache_config == kv_cache_configs[0]
-
-
 @pytest.mark.parametrize(
     "first_dtype,second_dtype,needs_zeroing",
     [
@@ -2178,30 +2172,28 @@ def test_generate_scheduler_kv_cache_config():
         (torch.float32, torch.float16, True),
     ],
 )
-def test_generate_scheduler_kv_cache_config_keeps_zeroing(
-    first_dtype, second_dtype, needs_zeroing
-):
-    """Scheduler projection and PP workers must agree on the zeroing contract."""
+def test_pp_stages_share_the_zeroing_contract(first_dtype, second_dtype, needs_zeroing):
+    """The scheduler and every PP stage's workers agree on the zeroing contract,
+    which one stage's mixed precision decides."""
     config = VllmConfig(model_config=ModelConfig(max_model_len=128))
     config.cache_config.kv_cache_layout = "LBNHC"
-    configs = get_kv_cache_configs(
-        config,
-        [
-            {
-                "layer_0": full_layer(new_kv_cache_spec()),
-                "layer_1": full_layer(new_kv_cache_spec(dtype=first_dtype)),
-            },
-            {
-                "layer_2": full_layer(new_kv_cache_spec()),
-                "layer_3": full_layer(new_kv_cache_spec(dtype=second_dtype)),
-            },
-        ],
-        [2**20, 2**20],
+    config.parallel_config.pipeline_parallel_size = 2
+    layer_configs = [
+        {
+            "layer_0": full_layer(new_kv_cache_spec()),
+            "layer_1": full_layer(new_kv_cache_spec(dtype=first_dtype)),
+        },
+        {
+            "layer_2": full_layer(new_kv_cache_spec()),
+            "layer_3": full_layer(new_kv_cache_spec(dtype=second_dtype)),
+        },
+    ]
+    kv_cache_config, worker_configs = plan_kv_cache(
+        config, layer_configs, [2**20, 2**20]
     )
-    scheduler_config = generate_scheduler_kv_cache_config(configs)
-    assert configs[0].needs_kv_cache_zeroing is needs_zeroing
-    assert configs[1].needs_kv_cache_zeroing is needs_zeroing
-    assert scheduler_config.needs_kv_cache_zeroing is needs_zeroing
+    assert kv_cache_config.needs_kv_cache_zeroing is needs_zeroing
+    for worker_config in worker_configs:
+        assert worker_config.needs_kv_cache_zeroing is needs_zeroing
 
 
 def test_resolve_dcp_kv_block_size_scales_only_sharded_groups():
@@ -2618,11 +2610,9 @@ def test_mamba_group_requires_block_zeroing():
         shapes=((4, 1),),
         dtypes=(torch.float32,),
     )
-    config = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[new_kv_cache_group(["mamba"], mamba)],
-    )
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=128))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    config, _ = plan_kv_cache(vllm_config, [{"mamba": mamba_layer(mamba)}], [2**20])
 
     assert config.needs_kv_cache_zeroing
 
