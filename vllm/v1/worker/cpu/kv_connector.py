@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 class KVConnector:
     """KV-transfer interface used by the CPU model runner."""
 
+    def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
+        pass
+
     def pre_forward(
         self,
         scheduler_output: "SchedulerOutput",
@@ -64,6 +67,14 @@ class ActiveKVConnector(KVConnector):
         self._pending_load_kwargs: dict[str, Any] | None = None
         self._disabled = False
 
+    def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
+        if self._disabled:
+            return
+
+        kv_connector_metadata = scheduler_output.kv_connector_metadata
+        assert kv_connector_metadata is not None
+        self.kv_connector.handle_preemptions(kv_connector_metadata)
+
     def pre_forward(
         self,
         scheduler_output: "SchedulerOutput",
@@ -75,7 +86,6 @@ class ActiveKVConnector(KVConnector):
 
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
-        self.kv_connector.handle_preemptions(kv_connector_metadata)
         self.kv_connector.bind_connector_metadata(kv_connector_metadata)
         self._pending_load_kwargs = self._build_load_kwargs(
             scheduler_output, input_batch, attn_metadata
