@@ -8,7 +8,7 @@ The IPC weight transfer engine uses **CUDA IPC** (Inter-Process Communication) h
 
 ## How It Works
 
-1. The trainer creates CUDA tensors for each weight and generates IPC handles using `torch.multiprocessing.reductions.reduce_tensor`. In multi-GPU setups (e.g. FSDP), each trainer rank materializes the full tensor for each parameter onto its own GPU before generating the handle — which `ModuleSource` does for you. With the built-in `IPCTrainerWeightTransferEngine` helper, every rank must own every parameter (partitioned sources are rejected at `trainer_init`); if workers need different parameter subsets (such as EP-local MoE experts without cross-rank all-gather), use the underlying `/update_weights` + `GPUWorker` protocol with [Rank-Local Updates](#rank-local-updates).
+1. The trainer creates CUDA tensors for each weight and generates IPC handles using `torch.multiprocessing.reductions.reduce_tensor`. In multi-GPU setups (e.g. FSDP), each trainer rank materializes the full tensor for each parameter onto its own GPU before generating the handle — which `ModuleSource` does for you. With `IPCTrainerWeightTransferEngine`, every rank must own every parameter; for per-worker subsets (e.g. EP-local MoE experts without cross-rank all-gather), use [Rank-Local Updates](#rank-local-updates).
 2. Every trainer rank contributes its handles to an all-gather; the sender merges them so each payload maps every GPU UUID to its args, and ships the merged handles to the inference engine through the client. Each worker reads only the handle for its own GPU.
 3. The inference worker reconstructs the tensors from the handles using `rebuild_cuda_tensor`, reading directly from the trainer's GPU memory.
 
@@ -155,93 +155,32 @@ the first `/update_weights` returns 500. Reference:
 
 ## Rank-Local Updates
 
-While `IPCTrainerWeightTransferEngine` merges handles for every parameter into a
-single shared `update_info` dict, the underlying `/update_weights` endpoint and
-`GPUWorker` protocol (as well as `HTTPVLLMWeightSyncClient`,
-`RayVLLMWeightSyncClient`, and `LLMWeightSyncClient`) also accept `update_info`
-as a `list[dict]` to send different parameter subsets to each worker (for
-example, EP-local MoE experts without cross-rank all-gather). This form is
-IPC-only because collective backends require every worker to participate in the
-same sequence of broadcasts.
-
-### Indexing Rule
-
-Each worker selects its own entry from the list in
-`GPUWorker._local_update_info`:
-
-```python
-update_info[parallel_config.data_parallel_index * parallel_config.world_size + worker.rank]
-```
-
-Here `world_size` is the per-DP-replica worker count (`tensor_parallel_size * pipeline_parallel_size`),
-and `data_parallel_index` is preserved even when `data_parallel_rank` is reset
-for independent DP ranks.
-
-### HTTP JSON Payload Example
-
-Over HTTP, `POST /update_weights` accepts `{"update_info": [...]}` with one
-`IPCWeightTransferUpdateInfo` dict per worker:
+For per-worker parameter subsets (e.g. EP-local MoE experts without cross-rank
+all-gather), pass `update_info: list[dict]` to `/update_weights` (IPC-only;
+collective backends require every worker to participate). `GPUWorker._local_update_info`
+indexes it by `parallel_config.data_parallel_index * parallel_config.world_size + worker.rank`:
 
 ```json
 {
   "update_info": [
-    {
-      "names": ["model.layers.0.mlp.experts.0.gate_proj.weight"],
-      "dtype_names": ["bfloat16"],
-      "shapes": [[2048, 4096]],
-      "ipc_handles_pickled": "<base64(pickle.dumps([{gpu0_uuid: args0}]))>"
-    },
-    {
-      "names": [],
-      "dtype_names": [],
-      "shapes": [],
-      "ipc_handles": []
-    }
+    {"names": ["model.layers.0.mlp.experts.0.gate_proj.weight"], "dtype_names": ["bfloat16"], "shapes": [[2048, 4096]], "ipc_handles_pickled": "<base64(pickle.dumps([{gpu0_uuid: args0}]))>"},
+    {"names": [], "dtype_names": [], "shapes": [], "ipc_handles": []}
   ]
 }
 ```
 
-- **Empty entries and `packed` mode:** Every worker's entry is validated against
-  `IPCWeightTransferUpdateInfo`, so a bare `{}` is rejected. In **unpacked**
-  mode, pass empty lists (`{"names": [], "dtype_names": [], "shapes": [], "ipc_handles": []}`,
-  or `ipc_handles_pickled` encoding `[]`) for a worker that has no parameters in
-  that call. In **packed** mode (`init_info: {"packed": true}`), each worker
-  runs its own `PackedIpcConsumer`: each entry carries that worker's packed
-  chunk fields (`chunk_capacity` and the buffer handle dict in
-  `ipc_handles_pickled` on its first chunk, pickled `{}` on subsequent chunks,
-  and `"last": true` on its final chunk). In packed mode, an empty `names: []`
-  is only valid on a continuation chunk of a split tensor, and every worker must
-  reach `"last": true` before `/finish_weight_update`.
-- **Trainer rank to physical GPU alignment:** `IPCWeightTransferEngine` matches
-  each handle by physical GPU UUID (`str(torch.cuda.get_device_properties(i).uuid)`).
-  Ensure the entry at `data_parallel_index * world_size + worker.rank` carries
-  handles exported from the exact physical GPU assigned to that vLLM worker
-  (especially when `CUDA_VISIBLE_DEVICES` or Ray placement remaps logical device
-  indices).
-- **Per-server slicing at scale:** When driving multiple independent vLLM
-  servers, send each server only the slice of `update_info` entries for that
-  server's own workers (indexed `0..local_workers - 1`) rather than broadcasting
-  a cluster-wide list to every server, avoiding `O(N^2)` HTTP payload fan-out.
+- **Empty / `packed` entries:** Each entry is validated as `IPCWeightTransferUpdateInfo` (bare `{}` fails). Use empty lists for no-op workers in unpacked mode; in `packed` mode, each worker runs an independent `PackedIpcConsumer` and must send its own chunk sequence ending in `"last": true`.
+- **GPU UUID & slicing:** Each entry's handles must come from the physical GPU assigned to that worker rank (`torch.cuda.get_device_properties(i).uuid`). With multiple independent vLLM servers, send each server only its local workers' slice to avoid `O(N^2)` HTTP fan-out.
 
 ## Limitations
 
 - **Colocated only.** Each trainer rank shares memory with the inference worker
   on its own GPU; trainer and inference on separate GPUs need another backend.
-- **Partitioned sources in `IPCTrainerWeightTransferEngine` (work in progress).**
-  The built-in `IPCTrainerWeightTransferEngine` helper requires every trainer
-  rank to own every parameter and rejects partitioned sources (such as pipeline
-  stages or rank-local MoE experts) at `trainer_init`. The underlying
-  `/update_weights` + `GPUWorker` protocol supports per-worker parameter subsets
-  via `update_info: list[dict]` — see [Rank-Local Updates](#rank-local-updates).
-- **A full copy per GPU (with `IPCTrainerWeightTransferEngine`).** Each rank
-  materializes every parameter in full on its GPU when using
-  `IPCTrainerWeightTransferEngine`. Unpacked, the whole model stays resident
-  until the round finishes; set `packed=True` to bound it to one chunk, or use
-  [Rank-Local Updates](#rank-local-updates) directly to transfer only each
-  worker's local subset.
-- **Default process group (with `IPCTrainerWeightTransferEngine`).** Its handle
-  all-gather runs over the default process group, which must be exactly the
-  colocated trainer ranks.
+- **`IPCTrainerWeightTransferEngine` helper limits:** Rejects partitioned sources
+  (PP stages, rank-local MoE experts) at `trainer_init`, requires a full copy
+  per GPU (use `packed=True` to bound to one chunk), and runs handle all-gather
+  over the default process group. To send per-worker subsets directly, use
+  [Rank-Local Updates](#rank-local-updates).
 
 ## Examples
 
