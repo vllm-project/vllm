@@ -997,11 +997,6 @@ class TransferTopology:
         # MLA is always replicated as the hidden dim can't be split.
         return self.is_mla or self.is_kv_replicated(remote_engine_id, remote_pp_rank)
 
-    @property
-    def local_replicates_kv_cache(self) -> bool:
-        """Whether the local engine's KV cache is replicated."""
-        return self.is_mla or self.tp_size > self.total_num_kv_heads
-
     def handshake_target_ranks(
         self, remote_tp_size: int, remote_dcp_size: int = 1
     ) -> list[int]:
