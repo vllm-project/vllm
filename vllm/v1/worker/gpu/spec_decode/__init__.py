@@ -30,6 +30,16 @@ def init_speculator(
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     speculator_config = speculative_config.speculator_config
+    if (
+        speculative_config.use_grammar_drafter
+        and not speculator_config.supports_grammar_drafter
+    ):
+        actual_method = speculative_config.custom_method or speculative_config.method
+        raise ValueError(
+            "speculative_config.grammar_drafter_mode is not supported on "
+            f"GPUModelRunner with speculative method {actual_method!r} "
+            f"({type(speculator_config).__name__})."
+        )
     qualname = speculator_config.speculator_class
     if qualname is None:
         raise NotImplementedError(f"{speculative_config.method} is not supported yet.")

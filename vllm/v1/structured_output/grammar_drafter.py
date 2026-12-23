@@ -5,9 +5,11 @@
 Where a structured-output request's grammar admits exactly one continuation
 string, the canonical tokens of that continuation are placed into the request's
 draft row with flag `DRAFT_FLAG_GRAMMAR`; grammar-valid model drafts at free
-positions keep flag `DRAFT_FLAG_MODEL`. Planning runs in `EngineCore` when
-draft proposals reach `Scheduler.update_draft_token_ids` under synchronous
-scheduling, starting from the grammar state committed by the previous step.
+positions keep flag `DRAFT_FLAG_MODEL`, and `DRAFT_FLAG_EMPTY` (`0`) is
+reserved for empty/padded slots on backends with static-width rows. Planning
+runs in `EngineCore` when draft proposals reach `Scheduler.update_draft_token_ids`
+under synchronous scheduling, starting from the grammar state committed by the
+previous step.
 
 Row merge rules:
 * a model draft matching the grammar-forced token is flagged `GRAMMAR`;
@@ -23,7 +25,7 @@ free-text spans.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
     from vllm.v1.structured_output import StructuredOutputManager
 
+DRAFT_FLAG_EMPTY = 0
 DRAFT_FLAG_MODEL = 1
 DRAFT_FLAG_GRAMMAR = 2
 
@@ -303,6 +306,39 @@ class GrammarDrafter:
             self._rows[request.request_id] = (normalized_tokens, flags)
         return True
 
+    def _match_planned_flags(
+        self,
+        req_id: str,
+        scheduled: Sequence[int] | None,
+    ) -> list[int] | None:
+        if not scheduled:
+            return None
+        planned = self._rows.get(req_id)
+        if planned is None:
+            return None
+        tokens, flags = planned
+        # Scheduler may schedule a prefix of the planned row under a token
+        # budget; any mismatch means this row was not planned by GaaD.
+        if list(scheduled) != tokens[: len(scheduled)]:
+            return None
+        return list(flags[: len(scheduled)])
+
+    def get_scheduled_flags(
+        self,
+        scheduled_spec_decode_tokens: Mapping[str, Sequence[int]],
+    ) -> dict[str, list[int]] | None:
+        """Return per-slot draft source flags aligned with
+        `scheduled_spec_decode_tokens` for GaaD-planned requests, or `None`
+        when no GaaD-planned rows are scheduled in this step."""
+        if not self._rows or not scheduled_spec_decode_tokens:
+            return None
+        scheduled_flags: dict[str, list[int]] = {}
+        for req_id, scheduled in scheduled_spec_decode_tokens.items():
+            flags = self._match_planned_flags(req_id, scheduled)
+            if flags is not None:
+                scheduled_flags[req_id] = flags
+        return scheduled_flags or None
+
     def force_grammar_slots(
         self,
         grammar_bitmask: np.ndarray | None,
@@ -324,14 +360,9 @@ class GrammarDrafter:
         vocab_size = self._get_vocab_size()
         num_forced = 0
         for index, req_id in enumerate(structured_output_request_ids):
-            planned = self._rows.get(req_id)
             scheduled = scheduled_spec_decode_tokens.get(req_id)
-            if planned is None or not scheduled:
-                continue
-            tokens, flags = planned
-            # Scheduler may schedule a prefix of the planned row under a token
-            # budget; any mismatch means this row was not planned by GaaD.
-            if list(scheduled) != tokens[: len(scheduled)]:
+            flags = self._match_planned_flags(req_id, scheduled)
+            if flags is None or scheduled is None:
                 continue
             base = index * stride
             for slot, (token, flag) in enumerate(zip(scheduled, flags)):

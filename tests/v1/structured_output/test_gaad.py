@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import pickle
 from collections.abc import Sequence
 from contextlib import nullcontext
 from types import SimpleNamespace as NS
@@ -17,15 +18,14 @@ import torch
 from vllm.config import DeviceConfig, SchedulerConfig, VllmConfig
 from vllm.config import vllm as vllm_cfg_mod
 from vllm.config.compilation import CUDAGraphMode
-from vllm.config.speculative import (
-    SUPPORTED_GRAMMAR_DRAFTER_METHODS,
-    SpeculativeConfig,
-)
+from vllm.config.speculative import SpeculativeConfig
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import DraftTokenIds
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.structured_output import grammar_drafter as gd
 from vllm.v1.structured_output.backend_guidance import GuidanceGrammar
@@ -34,11 +34,14 @@ from vllm.v1.structured_output.backend_xgrammar import XgrammarGrammar
 from vllm.v1.structured_output.utils import allocate_token_bitmask
 from vllm.v1.worker.gpu import model_runner as mr_mod
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.spec_decode import init_speculator
+from vllm.v1.worker.gpu.spec_decode import speculator_config as spec_cfg_mod
 from vllm.v1.worker.gpu.spec_decode.autoregressive import cudagraph_utils as cg_mod
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
-M, G = gd.DRAFT_FLAG_MODEL, gd.DRAFT_FLAG_GRAMMAR
+E, M, G = gd.DRAFT_FLAG_EMPTY, gd.DRAFT_FLAG_MODEL, gd.DRAFT_FLAG_GRAMMAR
 CHAR_TOK: Any = NS(
     encode=lambda s, add_special_tokens=False: [ord(c) for c in s],
     decode=lambda ids, skip_special_tokens=False: "".join(chr(t) for t in ids),
@@ -195,6 +198,8 @@ def _cpu_vc(spec: SpeculativeConfig, async_s: bool | None = False) -> VllmConfig
 
 
 def test_plan_pad_eligibility_and_pre_publish_validation():
+    assert (E, M, G) == (0, 1, 2)
+    assert SchedulerOutput.make_empty().scheduled_spec_decode_flags is None
     xgr, vocab, eos, ctx, _, tok, _, _, _, _ = _xgr_setup()
     n_vocab = len(vocab)
 
@@ -305,24 +310,88 @@ def test_config_validation_and_cudagraph_sizes(monkeypatch):
     ):
         with pytest.raises(ValueError):
             SpeculativeConfig(method="ngram", num_speculative_tokens=8, **bad)
-    for m in SUPPORTED_GRAMMAR_DRAFTER_METHODS:
-        _spec(
+    gpu_supported = ("eagle", "eagle3", "mtp", "ngram", "ngram_gpu", "suffix")
+    for m in gpu_supported:
+        sc_m = _spec(
             method=m, grammar_drafter_mode="fast", drafter_num_speculative_tokens=3
-        )._verify_grammar_drafter()
+        )
+        sc_m._verify_grammar_drafter()
+        assert sc_m.speculator_config.supports_grammar_drafter
 
+    # Shared SpeculativeConfig allows non-GPU-supported methods (e.g., dflash,
+    # draft_model, multi-module MTP, and custom_method such as standalone
+    # grammar-only GaaD on TPU); GPUModelRunner / init_speculator rejects them.
     mm = _spec(
         method="mtp",
         num_speculative_tokens=4,
         grammar_drafter_mode="fast",
         draft_model_config=NS(hf_config=NS(n_predict=2, model_type="deepseek_mtp")),
     )
-    with pytest.raises(ValueError, match="multi-module MTP"):
-        mm._verify_grammar_drafter()
+    mm._verify_grammar_drafter()
+    assert not mm.speculator_config.supports_grammar_drafter
+
+    for m in ("dflash", "draft_model", "dspark"):
+        sc_other = _spec(method=m, grammar_drafter_mode="fast")
+        sc_other._verify_grammar_drafter()
+        assert not sc_other.speculator_config.supports_grammar_drafter
+
+    monkeypatch.setattr(spec_cfg_mod, "_CUSTOM_CONFIGS", {})
+
+    class _DummySpec(BaseSpeculator):
+        def __init__(self, vllm_config: Any, device: Any):
+            self.vllm_config = vllm_config
+            self.device = device
+
+        def init_cudagraph_manager(self, *args: Any, **kwargs: Any) -> None: ...
+        def capture(self, *args: Any, **kwargs: Any) -> None: ...
+        def propose(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+    class _GrammarOnlyConfig(spec_cfg_mod.SpeculatorConfig):
+        speculator_class = f"{__name__}._DummySpec"
+
+    class _OptInGPUSpecConfig(spec_cfg_mod.SpeculatorConfig):
+        speculator_class = f"{__name__}._DummySpec"
+        supports_grammar_drafter = True
+
+    # Make local classes resolvable for init_speculator opt-in check.
+    monkeypatch.setitem(globals(), "_DummySpec", _DummySpec)
+    spec_cfg_mod.register_speculative_method("grammar_only", _GrammarOnlyConfig)
+    spec_cfg_mod.register_speculative_method("gpu_opt_in_gaad", _OptInGPUSpecConfig)
+
+    custom_sc = SpeculativeConfig(
+        method="grammar_only", num_speculative_tokens=4, grammar_drafter_mode="fast"
+    )
+    assert custom_sc.custom_method == "grammar_only"
+    assert custom_sc.method is None
+    assert not custom_sc.speculator_config.supports_grammar_drafter
+
+    for gpu_bad in (
+        _spec(method="dflash", grammar_drafter_mode="fast"),
+        _spec(method="draft_model", grammar_drafter_mode="lossless"),
+        mm,
+        custom_sc,
+    ):
+        with pytest.raises(ValueError, match="not supported on GPUModelRunner"):
+            init_speculator(
+                NS(speculative_config=gpu_bad),  # type: ignore[arg-type]
+                torch.device("cpu"),
+                NS(),  # type: ignore[arg-type]
+            )
+
+    opt_in_sc = SpeculativeConfig(
+        method="gpu_opt_in_gaad", num_speculative_tokens=4, grammar_drafter_mode="fast"
+    )
+    built = init_speculator(
+        NS(speculative_config=opt_in_sc),  # type: ignore[arg-type]
+        torch.device("cpu"),
+        NS(),  # type: ignore[arg-type]
+    )
+    assert isinstance(built, _DummySpec)
 
     bad_pairs: list[tuple[str, Any]] = [
-        *(("method", m) for m in ("dflash", "draft_model", "extract_hidden_states")),
+        ("method", "extract_hidden_states"),
         *(("rejection_sample_method", r) for r in ("synthetic", "block", "fly")),
-        ("custom_method", "custom_mtp"),
         ("draft_sample_method", "probabilistic"),
         ("num_speculative_tokens_per_batch_size", [(1, 16, 3)]),
         ("enable_adaptive_verification", True),
@@ -489,11 +558,21 @@ def test_scheduler_xgrammar_edge_cases_multireq_bitmask_and_e2e(monkeypatch):
     sched = Scheduler(vc, kv, mgr, block_size=16)
     assert sched.grammar_drafter is not None and sched.num_spec_tokens == 8
     assert sched.drafter_num_spec_tokens == 2
-    assert sched.schedule().num_spec_tokens_to_schedule == 2
+    idle_out = sched.schedule()
+    assert idle_out.num_spec_tokens_to_schedule == 2
+    assert idle_out.scheduled_spec_decode_flags is None
+
+    # Non-GaaD scheduler leaves scheduled_spec_decode_flags as None.
+    vc_off = _cpu_vc(SpeculativeConfig(method="ngram", num_speculative_tokens=8))
+    vc_off.model_config = vc.model_config
+    vc_off.cache_config.num_gpu_blocks = 16
+    sched_off = Scheduler(vc_off, kv, _mgr(8, n_vocab, tok), block_size=16)
+    assert sched_off.schedule().scheduled_spec_decode_flags is None
 
     vc.scheduler_config.async_scheduling = True
     with pytest.raises(ValueError, match="async_scheduling=False"):
         Scheduler(vc, kv, mgr, block_size=16)
+    vc.scheduler_config.async_scheduling = False
 
     g_inel = XgrammarGrammar(n_vocab, xgr.GrammarMatcher(ctx), ctx)
     g_s = XgrammarGrammar(n_vocab, xgr.GrammarMatcher(ctx), ctx)
@@ -543,6 +622,93 @@ def test_scheduler_xgrammar_edge_cases_multireq_bitmask_and_e2e(monkeypatch):
         gm.grammar_bitmask, ["inel", "s"], {"s": _ids('{"name')}
     )
     assert forced == 0
+    assert sched.grammar_drafter.get_scheduled_flags({"s": _ids('{"name')}) is None
+
+    # 2b. Real Scheduler.schedule() exposes aligned scheduled_spec_decode_flags
+    #     for GaaD-planned rows (including budget-truncated prefixes) while
+    #     omitting plain/ineligible rows and returning None when no GaaD rows
+    #     are scheduled.
+    def _mk_real_req(
+        rid: str,
+        grammar: Any | None,
+        sp: SamplingParams,
+    ) -> Request:
+        req = Request(
+            request_id=rid,
+            prompt_token_ids=[1, 2],
+            sampling_params=sp,
+            pooling_params=None,
+        )
+        if grammar is not None:
+            req.structured_output_request = NS(  # type: ignore[assignment]
+                grammar=grammar, reasoning_ended=True
+            )
+        req.status = RequestStatus.RUNNING
+        req.append_output_token_ids(3)
+        req.num_computed_tokens = 2
+        return req
+
+    vc_sched = _cpu_vc(sc)
+    vc_sched.model_config = vc.model_config
+    vc_sched.cache_config.num_gpu_blocks = 16
+    vc_sched.scheduler_config.max_num_batched_tokens = 17
+    sched_live = Scheduler(vc_sched, kv, _mgr(8, n_vocab, tok), block_size=16)
+
+    g_mix = XgrammarGrammar(n_vocab, xgr.GrammarMatcher(ctx), ctx)
+    assert g_mix.accept_tokens("mix", _ids('{"name":"B'))
+    g_trunc = XgrammarGrammar(n_vocab, xgr.GrammarMatcher(ctx), ctx)
+    g_inel2 = XgrammarGrammar(n_vocab, xgr.GrammarMatcher(ctx), ctx)
+
+    r_plain = _mk_real_req("plain", None, SamplingParams(max_tokens=32, temperature=0))
+    r_inel2 = _mk_real_req(
+        "inel",
+        g_inel2,
+        SamplingParams(max_tokens=32, temperature=0, allowed_token_ids=[ord("{")]),
+    )
+    r_mix = _mk_real_req("mix", g_mix, SamplingParams(max_tokens=32, temperature=0))
+    r_trunc = _mk_real_req(
+        "trunc", g_trunc, SamplingParams(max_tokens=32, temperature=0)
+    )
+    for r in (r_plain, r_inel2, r_mix, r_trunc):
+        sched_live.requests[r.request_id] = r
+        sched_live.running.append(r)
+
+    # First verify plain-only draft step emits scheduled_spec_decode_flags=None.
+    sched_live.update_draft_token_ids(DraftTokenIds(["plain"], [[10, 11]]))
+    assert (
+        sched_live.grammar_drafter is not None
+        and sched_live.grammar_drafter.get_scheduled_flags({"plain": [-1, -1]}) is None
+    )
+
+    # Mixed batch: plain (1+2=3), inel (1+1=2), mix (1+8=9) -> 14 tokens,
+    # leaving budget 3 for trunc (1 + 2 truncated spec tokens = 3).
+    sched_live.update_draft_token_ids(
+        DraftTokenIds(
+            ["plain", "inel", "mix", "trunc"],
+            [[10, 11], [ord("{")], [ord('"'), -1], [ord("{")]],
+        )
+    )
+    # Allocate KV blocks for pre-existing tokens before calling schedule().
+    for r in (r_plain, r_inel2, r_mix, r_trunc):
+        assert sched_live.kv_cache_manager.allocate_slots(r, 2) is not None
+    out = sched_live.schedule()
+    assert out.scheduled_spec_decode_tokens["plain"] == [-1, -1]
+    assert out.scheduled_spec_decode_tokens["inel"] == [ord("{")]
+    assert out.scheduled_spec_decode_tokens["mix"] == _ids('","age":')
+    assert out.scheduled_spec_decode_tokens["trunc"] == _ids('{"')
+    assert out.scheduled_spec_decode_flags == {
+        "mix": [M] + [G] * 7,
+        "trunc": [G, G],
+    }
+    for rid, flags in out.scheduled_spec_decode_flags.items():
+        assert len(flags) == len(out.scheduled_spec_decode_tokens[rid])
+    assert "plain" not in out.scheduled_spec_decode_flags
+    assert "inel" not in out.scheduled_spec_decode_flags
+    assert (
+        pickle.loads(pickle.dumps(out)).scheduled_spec_decode_flags
+        == out.scheduled_spec_decode_flags
+    )
+    assert sched_live.grammar_drafter.get_scheduled_flags({"mix": [999]}) is None
 
     # 3. Multi-step partial rejection E2E -> valid JSON + EOS; lossless parity.
     gen: list[int] = []
@@ -567,6 +733,9 @@ def test_scheduler_xgrammar_edge_cases_multireq_bitmask_and_e2e(monkeypatch):
     sched.grammar_drafter = gd.GrammarDrafter(8, False, mgr)
     sched.update_draft_token_ids(DraftTokenIds(["x"], [[ord("{")]]))
     planned = list(r_ll.spec_token_ids)
+    assert sched.grammar_drafter.get_scheduled_flags({"x": planned}) == {
+        "x": [G] * len(planned)
+    }
     out_ll = sched.get_grammar_bitmask(_so({"x": 1 + len(planned)}, {"x": planned}))
     base = _mgr(8, n_vocab, tok).grammar_bitmask({"x": r_off}, ["x"], {"x": planned})
     assert out_ll is not None and out_ll.grammar_bitmask is not None

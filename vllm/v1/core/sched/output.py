@@ -379,6 +379,12 @@ class SchedulerOutput:
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
 
+    # Optional per-slot draft source flags for Grammar-as-a-Drafter (GaaD),
+    # aligned with `scheduled_spec_decode_tokens[req_id]`
+    # (`DRAFT_FLAG_EMPTY = 0`, `DRAFT_FLAG_MODEL = 1`, `DRAFT_FLAG_GRAMMAR = 2`).
+    # None when GaaD is disabled or no GaaD-planned rows are scheduled.
+    scheduled_spec_decode_flags: dict[str, list[int]] | None = None
+
     # Whether no scheduled request can use the drafts proposed after this step
     # (non-final prefill chunks, or requests sure to reach max_tokens), so the
     # drafter can skip proposing them.

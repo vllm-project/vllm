@@ -2008,12 +2008,19 @@ class Scheduler(SchedulerInterface):
         elif self.grammar_drafter is not None:
             num_spec_tokens_to_schedule = self.drafter_num_spec_tokens
 
+        scheduled_spec_decode_flags = (
+            self.grammar_drafter.get_scheduled_flags(scheduled_spec_decode_tokens)
+            if self.grammar_drafter is not None
+            else None
+        )
+
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
             num_scheduled_tokens=num_scheduled_tokens,
             total_num_scheduled_tokens=total_num_scheduled_tokens,
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
+            scheduled_spec_decode_flags=scheduled_spec_decode_flags,
             scheduled_encoder_inputs=scheduled_encoder_inputs,
             iteration_details=iteration_details,
             preempted_req_ids=self.reset_preempted_req_ids,

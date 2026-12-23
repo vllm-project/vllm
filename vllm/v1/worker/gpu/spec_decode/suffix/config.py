@@ -17,6 +17,7 @@ class SuffixSpeculatorConfig(SpeculatorConfig):
         "vllm.v1.worker.gpu.spec_decode.suffix.speculator.SuffixSpeculator"
     )
     prefer_dense_token_history = True
+    supports_grammar_drafter = True
     # Confidences come from acceptance rates learned online, not draft logits.
     adaptive_verification_uses_draft_logits = False
 

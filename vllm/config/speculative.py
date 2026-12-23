@@ -130,15 +130,6 @@ RejectionSampleMethod = Literal["standard", "synthetic", "block", "fly"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
 GrammarDrafterMode = Literal["fast", "lossless"]
 
-SUPPORTED_GRAMMAR_DRAFTER_METHODS: tuple[str, ...] = (
-    "eagle",
-    "eagle3",
-    "mtp",
-    "ngram",
-    "ngram_gpu",
-    "suffix",
-)
-
 _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 # See `SpeculatorConfig.supported_options`.
 _METHOD_SPECIFIC_OPTIONS = (
@@ -2232,26 +2223,11 @@ class SpeculativeConfig:
                     "grammar_drafter_mode to be set."
                 )
             return
-        if (
-            self.custom_method is not None
-            or self.method not in SUPPORTED_GRAMMAR_DRAFTER_METHODS
-        ):
-            actual_method = self.custom_method or self.method
-            raise ValueError(
-                "grammar_drafter_mode only supports built-in speculative "
-                f"methods {SUPPORTED_GRAMMAR_DRAFTER_METHODS}, got "
-                f"{actual_method!r}."
-            )
         if not self.speculator_config.proposes_draft_tokens:
             raise ValueError(
                 f"grammar_drafter_mode is not compatible with "
                 f"method={self.custom_method or self.method!r}, which does not "
                 "propose draft tokens."
-            )
-        if self.use_multi_module_mtp():
-            raise ValueError(
-                "grammar_drafter_mode is not supported with multi-module MTP "
-                "(n_predict > 1); single-module MTP is supported."
             )
         if self.draft_sample_method == "probabilistic":
             raise ValueError(

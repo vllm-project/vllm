@@ -14,6 +14,7 @@ class NgramSpeculatorConfig(SpeculatorConfig):
         "vllm.v1.worker.gpu.spec_decode.ngram.speculator.NgramGPUSpeculator"
     )
     prefer_dense_token_history = True
+    supports_grammar_drafter = True
 
     @classmethod
     def configure(cls, spec: "SpeculativeConfig") -> None:
