@@ -17,7 +17,8 @@ use crate::error::{Error, Result, bail_invalid_messages};
 use crate::reasoning::ReasoningControl;
 use crate::renderer::tool_call_arguments_or_empty;
 use crate::request::{
-    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, ResolvedToolContext,
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, OperatorRole,
+    OperatorText, ResolvedToolContext,
 };
 use crate::{AssistantContentBlock, AssistantMessageExt, AssistantToolCall};
 
@@ -133,13 +134,38 @@ fn render_message(
             Some(&content.tool_references_as_schema_lines(tool_context)),
             &[],
         ),
-        ChatMessage::Developer { content, tools } => render_developer_message(
+        ChatMessage::Developer { content } => render_developer_message(
             out,
             &content.tool_references_as_schema_lines(tool_context),
-            tools.as_deref().unwrap_or(&[]),
+            &[],
             thinking_mode == ThinkingMode::Thinking && opens_thinking,
             add_generation_prompt,
         ),
+        // A system turn and a developer turn each carry tools. Without text,
+        // a declaration is a developer turn.
+        ChatMessage::ToolDeclaration {
+            tools,
+            text:
+                Some(OperatorText {
+                    role: OperatorRole::System,
+                    content,
+                }),
+        } => render_system_message(
+            out,
+            Some(&content.tool_references_as_schema_lines(tool_context)),
+            tools,
+        ),
+        ChatMessage::ToolDeclaration { tools, text } => {
+            let empty = ChatContent::Text(String::new());
+            let content = text.as_ref().map_or(&empty, |text| &text.content);
+            render_developer_message(
+                out,
+                &content.tool_references_as_schema_lines(tool_context),
+                tools,
+                thinking_mode == ThinkingMode::Thinking && opens_thinking,
+                add_generation_prompt,
+            )
+        }
         ChatMessage::User { content } => render_user_message(
             out,
             &content.tool_references_as_schema_lines(tool_context),
