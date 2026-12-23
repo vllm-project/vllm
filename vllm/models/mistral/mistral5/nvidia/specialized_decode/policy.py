@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 IMPLEMENTATIONS: dict[str, dict[str, str]] = {stage.name: {} for stage in STAGES}
 IMPLEMENTATIONS["gdp"]["fused"] = "gdp:FusedGdp"
 IMPLEMENTATIONS["attention"]["fused"] = "attention:FusedAttention"
+IMPLEMENTATIONS["moe"]["overlap"] = "moe:OverlappedMoe"
 
 # Model -> stage name -> "rows:implementation", e.g. "1-4:stock,8-64:fused". Rows
 # that an entry leaves out run stock. `additional_config["policy"]` replaces entries.
