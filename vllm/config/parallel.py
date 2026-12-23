@@ -236,8 +236,8 @@ class EPLBConfig:
     - "torch_xccl": Use torch.distributed XCCL device P2P on XPU
     - "nixl": Use NIXL with staged send/recv buffers
     - "pynccl": Use PyNccl send/recv
-    - "symm_mem": Push expert rows over CUDA symmetric memory; needs all EP
-      ranks in one NVLink domain (MNNVL across nodes)
+    - "symm_mem": Push expert rows over symmetric memory; needs all EP ranks
+      in one NVLink domain (MNNVL across nodes) on CUDA, or one node on XPU
     - None: Auto-select backend ("torch_xccl" on XPU, prefers "nixl" 
       on CUDA, falls back to "torch_gloo")
     """
