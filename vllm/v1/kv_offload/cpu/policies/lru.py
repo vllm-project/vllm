@@ -120,6 +120,8 @@ class LRUCachePolicy(CachePolicy):
         req_context: ReqContext,
     ) -> None:
         request_rank = self._get_request_rank(req_context)
+        if isinstance(keys, Sequence):
+            keys = reversed(keys)
         for key in keys:
             position = positions.get(key)
             if position is None or key not in self.chunks:
