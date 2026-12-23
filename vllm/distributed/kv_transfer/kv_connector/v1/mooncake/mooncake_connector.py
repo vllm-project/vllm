@@ -557,9 +557,9 @@ def _coalesce_contiguous_transfer_regions(
     """Merge aligned packed slices that are adjacent on both sides.
 
     Page-contiguous views stay addressable by layer name for hetero PP
-    (#56033). KV groups overlay one row and must stay separate: each group
-    owns a different block-id space. A run that starts at row offset 0 is
-    lifted to the full row so consecutive blocks can coalesce.
+    (#56033). When promoting full rows, row-start runs that share a packed
+    storage row collapse into one shared full-row region and subsume covered
+    row_offset > 0 tails.
     """
     if len(local_regions) != len(remote_regions):
         return local_regions, remote_regions
@@ -602,6 +602,7 @@ def _coalesce_contiguous_transfer_regions(
         # same stride, so row_offset does not need a second compare in align.
         promoted_local: list[TransferRegion] = []
         promoted_remote: list[TransferRegion] = []
+        full_rows: dict[tuple[int, int, int], tuple[int, set[int]]] = {}
         for local_region, remote_region in zip(merged_local, merged_remote):
             if (
                 local_region.row_offset == 0
@@ -610,12 +611,71 @@ def _coalesce_contiguous_transfer_regions(
                 and local_region.kv_block_len <= local_region.block_len
                 and remote_region.kv_block_len <= remote_region.block_len
             ):
-                promoted_local.append(span(local_region, local_region.block_len))
-                promoted_remote.append(span(remote_region, remote_region.block_len))
+                loc_full = span(local_region, local_region.block_len)
+                rem_full = span(remote_region, remote_region.block_len)
+                loc_groups = frozenset(_region_group_ids(loc_full))
+                if loc_groups and loc_groups == frozenset(_region_group_ids(rem_full)):
+                    key = (loc_full.base_addr, rem_full.base_addr, loc_full.block_len)
+                    entry = full_rows.get(key)
+                    if entry is None:
+                        full_rows[key] = (len(promoted_local), set(loc_groups))
+                        promoted_local.append(loc_full)
+                        promoted_remote.append(rem_full)
+                    else:
+                        entry[1].update(loc_groups)
+                    continue
+                promoted_local.append(loc_full)
+                promoted_remote.append(rem_full)
             else:
                 promoted_local.append(local_region)
                 promoted_remote.append(remote_region)
-        return promoted_local, promoted_remote
+
+        for idx, group_set in full_rows.values():
+            groups = tuple(sorted(group_set))
+            if len(groups) > 1 and (
+                promoted_local[idx].group_index != _SHARED_REGION_GROUP_ID
+                or promoted_local[idx].shared_group_ids != groups
+                or promoted_remote[idx].shared_group_ids != groups
+            ):
+                for regs in (promoted_local, promoted_remote):
+                    regs[idx] = replace(
+                        regs[idx],
+                        group_index=_SHARED_REGION_GROUP_ID,
+                        shared_group_ids=groups,
+                    )
+
+        if not full_rows:
+            return promoted_local, promoted_remote
+
+        # Drop partial-alias tails (row_offset > 0) already covered at the
+        # identical offset on both endpoints by a promoted full-row region.
+        final_local: list[TransferRegion] = []
+        final_remote: list[TransferRegion] = []
+        for loc, rem in zip(promoted_local, promoted_remote):
+            if (
+                loc.row_offset > 0
+                and loc.row_offset == rem.row_offset
+                and loc.block_len == rem.block_len
+                and loc.kv_block_len == rem.kv_block_len
+                and loc.row_offset + loc.kv_block_len <= loc.block_len
+            ):
+                key = (
+                    loc.base_addr - loc.row_offset,
+                    rem.base_addr - rem.row_offset,
+                    loc.block_len,
+                )
+                entry = full_rows.get(key)
+                tail_groups = frozenset(_region_group_ids(loc))
+                if (
+                    tail_groups
+                    and entry is not None
+                    and tail_groups == frozenset(_region_group_ids(rem))
+                    and tail_groups <= entry[1]
+                ):
+                    continue
+            final_local.append(loc)
+            final_remote.append(rem)
+        return final_local, final_remote
 
     if len(local_regions) <= 1:
         return promote(list(local_regions), list(remote_regions))

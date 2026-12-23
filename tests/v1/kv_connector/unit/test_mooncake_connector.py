@@ -3493,7 +3493,7 @@ def test_coalesce_spans_padding_between_pages():
 
 
 def test_coalesce_promotes_each_group_that_starts_at_row_zero():
-    """Groups overlay one row, so each row-start run is its own full-row copy."""
+    """Groups sharing one packed row collapse into a single shared full-row copy."""
     page, gap, row = 1000, 1024, 4096
 
     def side(origin: int) -> list[TransferRegion]:
@@ -3518,11 +3518,83 @@ def test_coalesce_promotes_each_group_that_starts_at_row_zero():
     merged_local, merged_remote = _coalesce_contiguous_transfer_regions(
         side(0), side(8000), promote_full_row=True
     )
-    assert [region.group_index for region in merged_local] == [0, 1]
-    assert [region.kv_block_len for region in merged_local] == [row, row]
-    assert [region.kv_block_len for region in merged_remote] == [row, row]
-    assert merged_local[1].base_addr == 0
-    assert merged_remote[1].base_addr == 8000
+    assert len(merged_local) == len(merged_remote) == 1
+    assert merged_local[0].group_index == _SHARED_REGION_GROUP_ID
+    assert merged_remote[0].group_index == _SHARED_REGION_GROUP_ID
+    assert merged_local[0].shared_group_ids == (0, 1)
+    assert merged_remote[0].shared_group_ids == (0, 1)
+    assert merged_local[0].kv_block_len == merged_remote[0].kv_block_len == row
+    assert merged_local[0].base_addr == 0
+    assert merged_remote[0].base_addr == 8000
+
+
+def test_coalesce_drops_subsumed_tail_but_keeps_uncovered_group():
+    """Full-row promotion drops covered tails only and preserves mismatches."""
+    page, row = 1024, 4096
+
+    def side(origin: int, extra_off: int) -> list[TransferRegion]:
+        return [
+            _region(
+                origin,
+                block_len=row,
+                kv_block_len=page,
+                row_offset=0,
+                group_index=_SHARED_REGION_GROUP_ID,
+                shared_group_ids=(0, 1),
+            ),
+            # Covered tail on the same row: dropped.
+            _region(
+                origin + page,
+                block_len=row,
+                kv_block_len=page,
+                row_offset=page,
+                group_index=0,
+            ),
+            # Uncovered group on same row: preserved.
+            _region(
+                origin + 2 * page,
+                block_len=row,
+                kv_block_len=page,
+                row_offset=2 * page,
+                group_index=2,
+            ),
+            # Distinct storage segment (base_addr - row_offset != origin): preserved.
+            _region(
+                origin + 8192 + page,
+                block_len=row,
+                kv_block_len=page,
+                row_offset=page,
+                group_index=0,
+            ),
+            # Mismatched row_offset between peers: preserved.
+            _region(
+                origin + extra_off,
+                block_len=row,
+                kv_block_len=page,
+                row_offset=extra_off,
+                group_index=1,
+            ),
+            # Non-packed region (row_offset == -1): preserved.
+            _region(
+                origin + 16384,
+                block_len=row,
+                kv_block_len=page,
+                row_offset=-1,
+                group_index=0,
+            ),
+        ]
+
+    merged_local, merged_remote = _coalesce_contiguous_transfer_regions(
+        side(0, page), side(32000, 2 * page), promote_full_row=True
+    )
+    assert len(merged_local) == len(merged_remote) == 5
+    assert (
+        merged_local[0].shared_group_ids == merged_remote[0].shared_group_ids == (0, 1)
+    )
+    assert merged_local[0].kv_block_len == merged_remote[0].kv_block_len == row
+    assert [r.group_index for r in merged_local[1:]] == [2, 0, 1, 0]
+    assert [r.row_offset for r in merged_local[1:]] == [2 * page, page, page, -1]
+    assert [r.row_offset for r in merged_remote[1:]] == [2 * page, page, 2 * page, -1]
 
 
 def test_coalesce_does_not_promote_a_mid_row_run():
