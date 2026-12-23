@@ -360,6 +360,13 @@ class AmdKernelsConfig:
     target verifies with its own bf16 head, so only the acceptance length can
     change."""
 
+    target_lm_head_mxfp8: bool = False
+    """DeepSeek-V4.1 `lm_head` route: the target computes its logits on the
+    same MXFP8 copy of the lm_head (+0.66 GiB per GPU unless the draft already
+    keeps it), the normed hidden quantized by the GEMM entry. Unlike
+    `draft_lm_head_mxfp8`, it changes the logits every token is verified and
+    sampled with."""
+
     ergo_replicated_vocab_table: bool = False
     """Ergo `ergo_vocab_embed` route: keep the whole fp32 vocabulary table on
     every rank (+7.5 GiB per GPU at TP8) so that the embedding lookup and the

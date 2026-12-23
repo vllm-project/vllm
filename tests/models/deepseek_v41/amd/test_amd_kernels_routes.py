@@ -427,6 +427,26 @@ def test_draft_lm_head_matches_logits_processor(vllm_config):
     assert akr_draft.draft_lm_head_logits(model, x) is None
 
 
+def test_target_lm_head_matches_logits_processor(vllm_config):
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.models.deepseek_v41.amd import akr_draft
+
+    weight = torch.randn(129280, H, device="cuda", dtype=torch.bfloat16) * 0.02
+    head = types.SimpleNamespace(weight=weight, tp_size=1)
+    akr_draft._post_load_draft_lm_head(head)
+    head.akr_target_lm_head_mxfp8 = head.akr_lm_head_mxfp8
+    processor = LogitsProcessor(129280)
+    for m in (6, 432, 1024):
+        x = torch.randn(m, H, device="cuda", dtype=torch.bfloat16)
+        out = akr_draft.target_lm_head_logits(processor, head, x)
+        assert out is not None and cos(out, x @ weight.T) > 0.999
+    x = torch.randn(432, H, device="cuda", dtype=torch.bfloat16)
+    _check_replay(
+        lambda: akr_draft.target_lm_head_logits(processor, head, x),
+        lambda: x.copy_(torch.randn_like(x)),
+    )
+
+
 def _eplb_experts(vllm_config):
     """MegaMoE experts of a 384-expert layer with 8 redundant slots, for the
     EPLB tables the router reads (their weights are never used)."""

@@ -1775,8 +1775,15 @@ class DeepseekV41LLMForCausalLM(
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
         head = self.quantized_lm_head or self.lm_head
-        # amd_kernels route `lm_head` (gemm.bf16_gemm)
-        logits = akr_draft.lm_head_logits(self.logits_processor, head, hidden_states)
+        # amd_kernels route `lm_head` (gemm.mxfp8_linear on the MXFP8 copy with
+        # `target_lm_head_mxfp8`, else gemm.bf16_gemm)
+        logits = akr_draft.target_lm_head_logits(
+            self.logits_processor, head, hidden_states
+        )
+        if logits is None:
+            logits = akr_draft.lm_head_logits(
+                self.logits_processor, head, hidden_states
+            )
         if logits is None:
             logits = self.logits_processor(head, hidden_states)
         return logits
