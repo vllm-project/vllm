@@ -150,6 +150,15 @@ class StoreTriggerHandler(ABC):
         """
         return
 
+    def on_load_failed(self, req_status: RequestOffloadState) -> None:
+        """Called when a load fails after Core has updated computed tokens.
+
+        Args:
+            req_status: the request whose load failed.
+
+        """
+        return
+
     def reset(self) -> None:
         """Called when the scheduler resets the cache, after it clears the jobs."""
         return
@@ -170,8 +179,8 @@ class StoreTriggerHandler(ABC):
         """The first chunk of a group whose GPU block ids this handler may
         still read.
 
-        The scheduler zeroes stale sliding-window block ids only from the
-        lowest of these chunks on.
+        The scheduler zeroes stale block ids of groups that free running
+        blocks only from the lowest of these chunks on.
 
         Args:
             req_status: the request that holds the group.

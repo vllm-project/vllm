@@ -282,6 +282,17 @@ pub trait UnifiedParser: Send {
 
     /// Build the request output grammar after prompt-based initialization.
     ///
+    /// Under an answer constraint ([`OutputGrammarContext::answer`]), the
+    /// grammar keeps the visible-text contract:
+    ///
+    /// - Visible text, which the parser returns as content, matches the answer
+    ///   format or is absent.
+    /// - A format whose message headers name commentary, such as Harmony's
+    ///   `commentary` channel, admits at most one commentary message, in the
+    ///   answer format, before the calls, and a call must follow it. None
+    ///   comes before the final answer.
+    /// - A tool choice that obliges a call obeys the answer constraint too.
+    ///
     /// The default builds none, so the request's own constraint applies
     /// unchanged, and refuses an answer constraint that would have to be
     /// composed with tool calls.
