@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.model_executor.layers.mamba.mamba_utils import create_conv_temporal_state_spec
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -233,6 +234,12 @@ def gdn_canonical_mapping(
         for dtype in spec.dtypes
     ):
         return None
+    # Equal shapes do not imply the projection order or the sharding contract.
+    expected = create_conv_temporal_state_spec(
+        spec, {"q": widths[0], "k": widths[1], "v": widths[2]}, dim_first=layout == "ds"
+    )
+    if spec.component_specs != expected.component_specs:
+        return None
     conv_elem, recurrent_elem = (dtype.itemsize for dtype in spec.dtypes)
     geometry = _GdnGeometry(
         kh=kh,
@@ -259,7 +266,7 @@ def gdn_canonical_mapping(
         str(dtype).removeprefix("torch.") for dtype in spec.dtypes
     )
     identity = (
-        f"gdn-v3-rankmajor-{layout}-{conv_dtype}-{recurrent_dtype}"
+        f"gdn-v4-rankmajor-{layout}-{conv_dtype}-{recurrent_dtype}"
         f"-k{kh}x{kd}-v{vh}x{vd}-w{window}"
     )
     return CanonicalPageMapping(
