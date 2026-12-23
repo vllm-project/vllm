@@ -57,12 +57,7 @@ from vllm.multimodal.media import (
 from vllm.multimodal.processing import cached_encode
 from vllm.outputs import RequestOutput
 from vllm.pooling_params import PoolingParams
-from vllm.renderers import (
-    ChatParams,
-    RawChatParams,
-    TokenizeParams,
-    filter_unset_kwargs,
-)
+from vllm.renderers import RawChatParams, TokenizeParams, filter_unset_kwargs
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
@@ -2982,7 +2977,7 @@ class KnowLineStrategy(ReadStrategy):
             )
         try:
             self.labels, label_ids = knowline.discover_labels(
-                self.tokenizer, self._chat_params(None)
+                self.tokenizer, self._template_kwargs(None)
             )
         except Exception as e:
             # Startup disables the endpoints on ValueError.
@@ -3001,11 +2996,16 @@ class KnowLineStrategy(ReadStrategy):
     def render_state(self, state: Any) -> Any:
         return state
 
-    def _chat_params(self, chat_template_kwargs: dict[str, Any] | None) -> ChatParams:
+    def _template_kwargs(
+        self, chat_template_kwargs: dict[str, Any] | None
+    ) -> dict[str, Any]:
         kwargs = _read_template_kwargs(chat_template_kwargs)
         kwargs["tokenize"] = False
         renderer = self.context.online_renderer.renderer
-        return renderer.resolve_chat_params(RawChatParams(chat_template_kwargs=kwargs))
+        template_chat_params = renderer.resolve_chat_params(
+            RawChatParams(chat_template_kwargs=kwargs)
+        )
+        return template_chat_params.get_apply_chat_template_kwargs()
 
     def _as_trained(self, question: Question) -> Question:
         """Use the trained labels and options for OpenAI decisions questions."""
@@ -3056,7 +3056,7 @@ class KnowLineStrategy(ReadStrategy):
             self.tokenizer,
             state,
             questions,
-            chat_params=self._chat_params(chat_template_kwargs),
+            template_kwargs=self._template_kwargs(chat_template_kwargs),
             twice_max_tokens=self.twice_max_tokens,
             max_model_len=self.max_model_len,
         )

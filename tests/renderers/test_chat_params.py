@@ -117,34 +117,19 @@ class TestResolveChatParamsTemplate:
             ("request", {}, "request"),
             ("", "nested", ""),
             (None, "nested", "nested"),
-            (None, "auto", None),
-            (None, None, None),
-        ],
-    )
-    def test_resolve_template_and_kwargs(self, requested, nested, expected):
-        kwargs = {"chat_template": nested, "foo": "bar", "mode": "auto"}
-        request = RawChatParams(chat_template=requested, chat_template_kwargs=kwargs)
-        assert request.resolve_template_and_kwargs() == (expected, {"foo": "bar"})
-        assert kwargs == {"chat_template": nested, "foo": "bar", "mode": "auto"}
-
-    @pytest.mark.parametrize(
-        "requested, nested, expected",
-        [
-            ("", "nested", ""),
-            (None, "nested", "nested"),
             (None, "auto", "server"),
             (None, None, "server"),
         ],
     )
     def test_request_before_server_default(self, requested, nested, expected):
         config = ChatTemplateConfig(chat_template="server")
-        request = RawChatParams(
-            chat_template=requested, chat_template_kwargs={"chat_template": nested}
-        )
+        kwargs = {"chat_template": nested, "foo": "bar", "mode": "auto"}
+        request = RawChatParams(chat_template=requested, chat_template_kwargs=kwargs)
         params = request.resolve(config)
         assert params.chat_template == expected
         assert params.get_apply_chat_template_kwargs()["chat_template"] == expected
-        assert "chat_template" not in params.chat_template_kwargs
+        assert params.chat_template_kwargs == {"foo": "bar"}
+        assert kwargs == {"chat_template": nested, "foo": "bar", "mode": "auto"}
 
     @pytest.mark.parametrize("template", [None, "", "server"])
     def test_nested_default_template_is_fallback(self, template):

@@ -454,7 +454,7 @@ class OnlineRenderer:
                 self.exclude_tools_when_tool_choice_none
             ),
         )
-        chat_params = self.effective_chat_params(request, tool_dicts)
+        chat_params = self._validate_and_resolve_chat_params(request, tool_dicts)
         messages = construct_input_messages(
             request_instructions=request.instructions,
             request_input=request.input,
@@ -466,11 +466,8 @@ class OnlineRenderer:
                 else None
             ),
         )
-        _, engine_inputs = await self.preprocess_chat(
-            request,
-            messages,
-            chat_params=chat_params,
-            skip_mm_cache=skip_mm_cache,
+        _, engine_inputs = await self._preprocess_chat(
+            request, messages, chat_params, skip_mm_cache=skip_mm_cache
         )
         return self._responses_render_result(messages, engine_inputs)
 
@@ -869,32 +866,49 @@ class OnlineRenderer:
             skip_mm_cache=skip_mm_cache,
         )
 
+    def _validate_and_resolve_chat_params(
+        self, request: _ChatRequest, tool_dicts: list[dict[str, Any]] | None
+    ) -> ChatParams:
+        self.renderer.validate_request_chat_template_kwargs(
+            getattr(request, "chat_template_kwargs", None)
+        )
+        self.renderer.validate_request_mm_kwargs(
+            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
+            media_io_kwargs=getattr(request, "media_io_kwargs", None),
+        )
+        return self.effective_chat_params(request, tool_dicts)
+
     async def preprocess_chat(
         self,
         request: _ChatRequest,
         messages: list[Any],
         tool_dicts: list[dict[str, Any]] | None = None,
         *,
-        chat_params: ChatParams | None = None,
         skip_mm_cache: bool = False,
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
-        """Render messages and apply parser adjustments to generation requests."""
-        if chat_params is not None and tool_dicts is not None:
-            raise TypeError("tool_dicts and chat_params are mutually exclusive")
+        chat_params = self._validate_and_resolve_chat_params(request, tool_dicts)
+        return await self._preprocess_chat(
+            request,
+            messages,
+            chat_params,
+            skip_mm_cache=skip_mm_cache,
+            tok_params=tok_params,
+        )
 
+    async def _preprocess_chat(
+        self,
+        request: _ChatRequest,
+        messages: list[Any],
+        chat_params: ChatParams,
+        *,
+        skip_mm_cache: bool,
+        tok_params: TokenizeParams | None = None,
+    ) -> tuple[list[ConversationMessage], list[EngineInput]]:
+        """Render messages and apply parser adjustments to generation requests."""
         renderer = self.renderer
-        renderer.validate_request_chat_template_kwargs(
-            getattr(request, "chat_template_kwargs", None)
-        )
-        renderer.validate_request_mm_kwargs(
-            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
-            media_io_kwargs=getattr(request, "media_io_kwargs", None),
-        )
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
-        if chat_params is None:
-            chat_params = self.effective_chat_params(request, tool_dicts)
 
         reuse_ids = _reused_prompt_token_ids(
             request,

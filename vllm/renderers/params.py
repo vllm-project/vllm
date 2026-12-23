@@ -149,18 +149,11 @@ class RawChatParams(_BaseChatParams):
     tools: list[dict[str, Any]] | None = None
     """Tool definitions selected for the template by the caller."""
 
-    def resolve_template_and_kwargs(self) -> tuple[str | None, dict[str, Any]]:
-        """Resolve the request template before applying renderer defaults."""
-        kwargs = filter_unset_kwargs(self.chat_template_kwargs)
-        nested = kwargs.pop("chat_template", None)
-        template = self.chat_template if self.chat_template is not None else nested
-        return template, kwargs
-
     def resolve(self, config: "ChatTemplateConfig") -> "ChatParams":
         """Apply chat defaults without consulting the model or tokenizer."""
-        template, kwargs = self.resolve_template_and_kwargs()
-        if template is None:
-            template = config.chat_template
+        kwargs = filter_unset_kwargs(self.chat_template_kwargs)
+        nested = kwargs.pop("chat_template", config.chat_template)
+        template = self.chat_template if self.chat_template is not None else nested
         content_format = config.resolve_content_format(
             self.chat_template_content_format
         )

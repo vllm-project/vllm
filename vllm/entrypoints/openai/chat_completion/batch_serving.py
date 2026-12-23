@@ -97,6 +97,8 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             if error_check_ret is not None:
                 return error_check_ret
 
+        tool_dicts: list[dict] | None = None
+
         single_requests: list[ChatCompletionRequest] = []
         all_conversations: list[list[ConversationMessage]] = []
         all_engine_prompts: list[EngineInput] = []
@@ -106,12 +108,13 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             if renderer.use_harmony:
                 renderer.adjust_harmony_request(single_request)
                 conversation, engine_prompts = renderer._make_request_with_harmony(
-                    single_request, should_include_tools=False
+                    single_request, should_include_tools=tool_dicts is not None
                 )
             else:
                 conversation, engine_prompts = await renderer.preprocess_chat(
                     single_request,
                     messages,
+                    tool_dicts=tool_dicts,
                 )
             single_requests.append(single_request)
             all_conversations.append(conversation)

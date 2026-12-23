@@ -6,10 +6,9 @@ import itertools
 import math
 import string
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from vllm.renderers import ChatParams
 from vllm.tokenizers import TokenizerLike
 
 from .question_types import (
@@ -280,13 +279,12 @@ def _scaffold(
     tokenizer: TokenizerLike,
     state: Any,
     twice: bool,
-    chat_params: ChatParams,
+    template_kwargs: Mapping[str, Any],
 ) -> tuple[str, str | None, str]:
     """Fold adjacent turns or flatten the chat when the template rejects its roles."""
     m1 = f"KNOWLINE_{uuid.uuid4().hex}"
     m2 = f"KNOWLINE_{uuid.uuid4().hex}" if twice else None
     msgs = state_messages(state)
-    template_kwargs = chat_params.get_apply_chat_template_kwargs()
     try:
         text = tokenizer.apply_chat_template(_conv(msgs, m1, m2), **template_kwargs)
     except Exception:
@@ -323,12 +321,12 @@ def render_prompts(
     state: Any,
     questions: list[Question],
     *,
-    chat_params: ChatParams,
+    template_kwargs: Mapping[str, Any],
     twice_max_tokens: int,
     max_model_len: int | None = None,
 ) -> list[list[int]]:
     """Encode the questions in request order, counting the shared state once."""
-    prefix, _, ending = _scaffold(tokenizer, state, False, chat_params)
+    prefix, _, ending = _scaffold(tokenizer, state, False, template_kwargs)
     state_tokens = len(tokenizer.encode(prefix, add_special_tokens=False))
     if max_model_len is not None and state_tokens + 1 > max_model_len:
         raise StructuredDecisionError(
@@ -343,7 +341,7 @@ def render_prompts(
     once_tokens = state_tokens + sum(len(ids) - state_tokens for ids in once)
     if once_tokens > twice_max_tokens:
         return once
-    prefix, middle, ending = _scaffold(tokenizer, state, True, chat_params)
+    prefix, middle, ending = _scaffold(tokenizer, state, True, template_kwargs)
     assert middle is not None
     return [
         tokenizer.encode(
@@ -354,10 +352,10 @@ def render_prompts(
 
 
 def discover_labels(
-    tokenizer: TokenizerLike, chat_params: ChatParams, n: int = MAX_LABELS
+    tokenizer: TokenizerLike, template_kwargs: Mapping[str, Any], n: int = MAX_LABELS
 ) -> tuple[list[str], list[int]]:
     """Discover labels that add exactly one token at the trained answer boundary."""
-    prefix, _, ending = _scaffold(tokenizer, "x", False, chat_params)
+    prefix, _, ending = _scaffold(tokenizer, "x", False, template_kwargs)
     block = (
         "Question: Answer using the options below.\nOptions:\nA. Yes: yes\nB. No: no"
     )

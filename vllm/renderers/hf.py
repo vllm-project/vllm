@@ -844,10 +844,11 @@ def resolve_chat_template_kwargs(
     chat_template_kwargs: dict[str, Any],
     raise_on_unexpected: bool = True,
 ) -> dict[str, Any]:
+    # We exclude chat_template from kwargs here, because
+    # chat template has been already resolved at this stage
     unexpected_vars = {"chat_template", "tokenize"}
-    unexpected_in_kwargs = unexpected_vars & chat_template_kwargs.keys()
-    if unexpected_in_kwargs and (
-        raise_on_unexpected or "chat_template" in unexpected_in_kwargs
+    if raise_on_unexpected and (
+        unexpected_in_kwargs := unexpected_vars & chat_template_kwargs.keys()
     ):
         raise ValueError(
             "Found unexpected chat template kwargs from request: "
