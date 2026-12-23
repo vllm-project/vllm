@@ -8,6 +8,8 @@ import os
 import random
 import time
 import warnings
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import torch
@@ -591,12 +593,22 @@ def _to_serve_args(args: argparse.Namespace) -> argparse.Namespace:
     return argparse.Namespace(**d)
 
 
-def get_requests(args, tokenizer):
+def get_requests(
+    args,
+    tokenizer,
+    *,
+    tokenizer_factory: Callable[[], TokenizerLike] | None = None,
+):
     serve_args = _to_serve_args(args)
     # Both offline vLLM backends forward multi_modal_data to the engine;
     # "hf" and "mii" are text-only and get rejected inside get_samples.
     mm_backends = ("vllm", "vllm-chat")
-    requests = get_samples(serve_args, tokenizer, multimodal_backends=mm_backends)
+    requests = get_samples(
+        serve_args,
+        tokenizer,
+        multimodal_backends=mm_backends,
+        tokenizer_factory=tokenizer_factory,
+    )
     requests = assign_loras(requests, args)
     requests = filter_requests_for_dp(requests, args.data_parallel_size)
     return requests
@@ -1034,20 +1046,24 @@ def main(args: argparse.Namespace):
         # mistral_common tokenizer is only supported on vllm and vllm-chat backends;
         # for hf and mii backends, we use hf tokenizer
         args.tokenizer_mode = "hf"
-    tokenizer = get_tokenizer(
+    tokenizer_factory = partial(
+        get_tokenizer,
         args.tokenizer,
         tokenizer_mode=args.tokenizer_mode,
         trust_remote_code=args.trust_remote_code,
     )
+    tokenizer = tokenizer_factory()
     num_warmups = args.num_warmups
     warmup_requests: list[SampleRequest] | None = None
     if num_warmups > 0:
         warmup_args = argparse.Namespace(**vars(args))
         warmup_args.num_prompts = num_warmups
         warmup_args.seed += 1
-        warmup_requests = get_requests(warmup_args, tokenizer)
+        warmup_requests = get_requests(
+            warmup_args, tokenizer, tokenizer_factory=tokenizer_factory
+        )
 
-    requests = get_requests(args, tokenizer)
+    requests = get_requests(args, tokenizer, tokenizer_factory=tokenizer_factory)
     is_multi_modal = any(request.multi_modal_data is not None for request in requests)
     request_outputs: list[RequestOutput] | None = None
     if args.backend == "vllm":
