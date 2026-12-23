@@ -26,7 +26,7 @@ class FsAsyncLookupManager(AsyncLookupManager):
         super().__init__(tier_type=tier_type)
         self._file_mapper = file_mapper
         # Direct FS: each worker reads its own file, so a hit needs all of them.
-        self._ranks = file_mapper.ranks if all_ranks else (file_mapper.rank,)
+        self._ranks = tuple(file_mapper.ranks) if all_ranks else (file_mapper.rank,)
 
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
