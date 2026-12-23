@@ -1559,11 +1559,14 @@ def test_candidate_indexer_matches_dense(
         )
         assert metadata.num_prefill_tokens == rows - metadata.num_decode_tokens
         plan = metadata.candidate
-        if batch_kind in ("dense_prefill", "mixed_dense_prefill", "full_prefill"):
+        if batch_kind in ("dense_prefill", "full_prefill"):
             assert plan is None
         else:
             assert plan is not None and plan.prepared
-            torch.testing.assert_close(plan.row_lens, row_lens)
+            plan_rows = rows
+            if batch_kind == "mixed_dense_prefill":
+                plan_rows = metadata.num_decode_tokens
+            torch.testing.assert_close(plan.row_lens, row_lens[:plan_rows])
             if batch_kind == "chunked_prefill":
                 assert plan.logits.shape[0] < rows
         # The compact and dense selectors may order equal-score ties differently.
