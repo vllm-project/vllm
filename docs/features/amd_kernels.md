@@ -114,7 +114,7 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 | `shared_ffn` / `dense_ffn` | shared expert / layer-0 dense ReLU² MLP | 1-72 | `ergo_ffn_packed_weights` |
 | `shared_overlap` | shared expert GEMMs on the aux stream beside the routed experts | | `moe_experts` |
 | `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 1-16384 (without a shared-expert term: 4-112, 4096-16384) | |
-| `ergo_vocab_embed` | vocab-parallel embedding + all-reduce + layer-0 input norm | all | `ergo_replicated_vocab_table` |
+| `ergo_vocab_embed` | vocab-parallel embedding + all-reduce + layer-0 input norm | all | TP8 on one node without sleep mode or weight transfer, or `ergo_replicated_vocab_table` |
 | `ergo_aux_staging` | concatenation of DSpark aux hidden states and DBO micro-batch outputs | all | |
 | `ergo_lm_head` | TP8 `lm_head` shard GEMM (weight permuted in place at load, so every caller uses it) | all | |
 | `ergo_draft_markov` | the k sequential DSpark Markov steps in one launch | all | |

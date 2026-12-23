@@ -105,13 +105,13 @@ def sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
     return tensor_model_parallel_reduce_scatter(x, 0)
 
 
-def sp_shard(x: torch.Tensor) -> torch.Tensor:
+def sp_shard(x: torch.Tensor, pad_value: float = 0) -> torch.Tensor:
     tp_size = get_tensor_model_parallel_world_size()
     tp_rank = get_tensor_model_parallel_rank()
     sp_pad = (-x.shape[0]) % tp_size
     if sp_pad > 0:
         pad = (0, 0) * (x.ndim - 1) + (0, sp_pad)
-        x = torch.nn.functional.pad(x, pad)
+        x = torch.nn.functional.pad(x, pad, value=pad_value)
     chunk = x.shape[0] // tp_size
     return x[tp_rank * chunk : (tp_rank + 1) * chunk]
 

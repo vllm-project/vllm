@@ -19,6 +19,7 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_gather,
 )
+from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -45,6 +46,7 @@ from ..configs import ErgoConfig
 from .akr_glue import (
     ROUTES,
     check_package,
+    map_vocab_shards,
     prepared,
     replicated_vocab_table_enabled,
 )
@@ -262,12 +264,21 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             layer.attention.ulysses = self.ulysses_prefill
         self.vocab_table = None
         self.use_vocab_table = ROUTES.on("ergo_vocab_embed")
-        if self.use_vocab_table and not replicated_vocab_table_enabled():
-            logger.info(
-                "amd_kernels ergo_vocab_embed: stock path (needs "
-                "kernel_config.amd_kernels.ergo_replicated_vocab_table)"
-            )
-            self.use_vocab_table = False
+        self.replicate_vocab_table = replicated_vocab_table_enabled()
+        if self.use_vocab_table and not self.replicate_vocab_table:
+            # The other ranks' shards are read in place over IPC.
+            reason = None
+            if parallel_config.tensor_parallel_size != 8:
+                reason = "TP is not 8"
+            elif vllm_config.model_config.enable_sleep_mode:
+                reason = "sleep mode frees the shards"
+            elif vllm_config.weight_transfer_config is not None:
+                reason = "weight transfer may write the shards on another stream"
+            elif not all(in_the_same_node_as(get_tp_group().cpu_group, source_rank=0)):
+                reason = "the TP ranks span nodes"
+            if reason is not None:
+                logger.info("amd_kernels ergo_vocab_embed: stock path (%s)", reason)
+                self.use_vocab_table = False
         self.use_aux_staging = ROUTES.on("ergo_aux_staging")
         # Persistent outputs of `ergo_aux_staging`, allocated at the first
         # forward outside graph capture.
@@ -381,18 +392,33 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         )
 
         shard = self.embed_tokens.weight.data
-        vocab = self.config.vocab_size
         if self.vocab_table is None:
-            if shard.shape[0] * get_tensor_model_parallel_world_size() != vocab:
-                ROUTES.fail("ergo_vocab_embed", "padded vocabulary shards")
+            reason = "a TP rank cannot map the vocabulary shards"
+            tp_size = get_tensor_model_parallel_world_size()
+            if shard.shape[0] * tp_size != self.config.vocab_size:
+                reason = "padded vocabulary shards"
+            elif self.replicate_vocab_table:
+                table = tensor_model_parallel_all_gather(shard.contiguous(), dim=0)
+                self.vocab_table = VocabTable(table)
+            else:
+                self.vocab_table = map_vocab_shards(shard)
+            if self.vocab_table is None:
+                ROUTES.fail("ergo_vocab_embed", reason)
                 self.use_vocab_table = False
                 return
-            table = tensor_model_parallel_all_gather(shard.contiguous(), dim=0)
-            self.vocab_table = VocabTable(table)
-        else:
+        elif self.replicate_vocab_table:
             self.vocab_table.table.copy_(
                 tensor_model_parallel_all_gather(shard.contiguous(), dim=0)
             )
+        else:
+            # A reload: the shard was written in place, and captured graphs hold
+            # `vocab_table`'s pointers. Mapping it once more writes the new rows back
+            # from this GPU's L2, on every rank before any reads them.
+            assert shard.data_ptr() == self.vocab_table.table.data_ptr()
+            table = map_vocab_shards(shard)
+            if table is None:
+                raise RuntimeError("Ergo: cannot publish the reloaded embedding")
+            table.close()
         norm = self.layers[0].attention_norm
         warmup_vocab_embed_rmsnorm(self.vocab_table, norm.weight, norm.variance_epsilon)
 
@@ -448,6 +474,9 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         num_tokens = positions.shape[-1]
+        sequence_parallel = is_sequence_parallel_active(
+            self.sequence_parallel, num_tokens, self.sp_min_tokens
+        )
         if inputs_embeds is None and self.vocab_table is not None:
             from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import (
                 vocab_embed_rmsnorm,
@@ -455,6 +484,9 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
 
             # amd_kernels route `ergo_vocab_embed`
             norm = self.layers[0].attention_norm
+            if sequence_parallel:
+                assert input_ids is not None
+                input_ids = sp_shard(input_ids, pad_value=-1)  # -1: a zero row
             residual, hidden_states = vocab_embed_rmsnorm(
                 input_ids, self.vocab_table, norm.weight, norm.variance_epsilon
             )
@@ -463,14 +495,10 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 assert input_ids is not None
                 inputs_embeds = self.embed_input_ids(input_ids)
             residual = inputs_embeds.float()
+            if sequence_parallel:
+                residual = sp_shard(residual)
             hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
         aux_rows, out_rows = self._staging(num_tokens)
-        sequence_parallel = is_sequence_parallel_active(
-            self.sequence_parallel, num_tokens, self.sp_min_tokens
-        )
-        if sequence_parallel:
-            residual = sp_shard(residual)
-            hidden_states = sp_shard(hidden_states)
         aux_hidden_states: list[torch.Tensor] = []
         hidden = self.config.hidden_size
         for layer_id, layer in enumerate(self.layers):
