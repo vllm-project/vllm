@@ -5,7 +5,6 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
-from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 
@@ -103,31 +102,3 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             )
         else:
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
-
-
-def _get_kv_lease_duration(kv_transfer_config: KVTransferConfig) -> float | None:
-    """Return `kv_lease_duration` in seconds, or None when leases are off."""
-    duration = kv_transfer_config.get_from_extra_config("kv_lease_duration", None)
-    if duration is None:
-        return None
-    duration = float(duration)
-    if duration <= 0:
-        raise ValueError(f"kv_lease_duration must be positive, got {duration}.")
-    return duration
-
-
-def _use_layerwise(config: KVTransferConfig | None) -> bool:
-    assert config is not None
-    mode = config.get_from_extra_config("transfer_mode", "request")
-    if mode not in ("request", "layerwise"):
-        raise ValueError("Mooncake transfer_mode must be request or layerwise")
-    return mode == "layerwise"
-
-
-def _get_layerwise_transfer_interval(config: KVTransferConfig) -> int:
-    interval = config.get_from_extra_config("layerwise_transfer_interval", 1)
-    if type(interval) is not int or interval < 1:
-        raise ValueError(
-            "Mooncake layerwise_transfer_interval must be a positive integer"
-        )
-    return interval

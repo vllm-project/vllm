@@ -463,6 +463,40 @@ def test_max_video_tokens_fills_context(
     assert dummy_video_tokens == max_video_tokens
 
 
+@pytest.mark.parametrize(
+    ("mm_processor_kwargs", "expected"),
+    [
+        ({"cap_pixels_per_frame": True, "max_video_tokens": 4096}, 3686),
+        ({"cap_pixels_per_frame": True, "max_video_tokens": 8192}, 7372),
+        ({"cap_pixels_per_frame": True, "max_video_tokens": 32768}, 20000),
+        ({"max_video_tokens": 4096}, 20000),
+    ],
+)
+def test_max_video_tokens_honors_video_token_cap(
+    mm_processor_kwargs: dict[str, object], expected: int
+) -> None:
+    """With `cap_pixels_per_frame` the HF processor keeps every video within
+    90% of `max_video_tokens`, so profiling must not size the dummy video from
+    `max_model_len` alone."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        mm_processor_kwargs=mm_processor_kwargs,
+        model_config_kwargs={"max_model_len": 20000},
+        limit_mm_per_prompt={"image": 0, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    assert isinstance(processor.info, Qwen2VLProcessingInfo)
+
+    max_tokens = processor.info.get_mm_max_tokens_per_item(20000, {"video": 1})
+    max_video_tokens = max_tokens["video"]
+
+    assert max_video_tokens == expected
+    assert (
+        _count_video_tokens(processor.get_dummy_mm_inputs({"video": 1}))
+        == max_video_tokens
+    )
+
+
 _SCOPED_HALF_VIDEO_SIZE = {
     "videos_kwargs": {
         "size": {"shortest_edge": 56 * 56, "longest_edge": 8192 * 28 * 28}
