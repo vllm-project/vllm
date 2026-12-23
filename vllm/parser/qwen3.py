@@ -196,6 +196,7 @@ def qwen3_config(
     tool_start: str = TOOL_CALL_START,
     tool_end: str = TOOL_CALL_END,
     turn_boundary_tokens: frozenset[str] = frozenset(),
+    stream_array_arg_elements: bool = True,
 ) -> ParserEngineConfig:
     return ParserEngineConfig(
         name=name,
@@ -325,6 +326,7 @@ def qwen3_config(
         arg_converter=_qwen3_arg_converter,
         arg_value_extender=_qwen3_arg_value_extender,
         stream_arg_deltas=True,
+        stream_array_arg_elements=stream_array_arg_elements,
         strip_trailing_reasoning_whitespace=False,
         tool_args_json=False,
     )

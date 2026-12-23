@@ -67,6 +67,7 @@ class ToolCallSlot:
         "_args_joined_parts",
         "name_sent",
         "string_keys",
+        "array_schemas",
         "_streamed_parts",
         "_streamed_joined",
         "extend_open_value",
@@ -85,6 +86,7 @@ class ToolCallSlot:
         self._args_joined_parts = 0
         self.name_sent: bool = False
         self.string_keys: set[str] | None = None
+        self.array_schemas: dict[str, dict] | None = None
         self._streamed_parts: list[str] = []
         self._streamed_joined: str | None = ""
         self.extend_open_value: ArgValueExtender | None = None
@@ -209,6 +211,9 @@ class ParserEngine(Parser):
         self._arg_value_extender = parser_engine_config.arg_value_extender
         self._arg_member_key = parser_engine_config.arg_member_key
         self._stream_arg_deltas = parser_engine_config.stream_arg_deltas
+        self._stream_array_arg_elements = (
+            parser_engine_config.stream_array_arg_elements
+        )
         self._strip_trailing_reasoning_ws = (
             parser_engine_config.strip_trailing_reasoning_whitespace
         )
@@ -346,22 +351,39 @@ class ParserEngine(Parser):
     # ── Schema-aware type correction ─────────────────────────────────
 
     @staticmethod
-    def _coerce_value(value: object, schema: dict) -> tuple[object, bool]:
+    def _coerce_value(
+        value: object,
+        schema: dict,
+        *,
+        coerce_str_containers: bool = False,
+    ) -> tuple[object, bool]:
         """Coerce a single value according to its schema.
 
-        Returns `(coerced_value, changed)`.
+        Returns `(coerced_value, changed)`. With *coerce_str_containers*, a
+        string that parses into a list/dict is also coerced recursively using
+        the schema's ``items``/``properties`` (opt-in array element streaming).
         """
         if isinstance(value, str):
             types = extract_types_from_schema(schema)
             coerced = coerce_to_schema_type(value, types)
             if coerced is not value:
+                if coerce_str_containers and isinstance(coerced, (list, dict)):
+                    coerced, _ = ParserEngine._coerce_value(
+                        coerced,
+                        schema,
+                        coerce_str_containers=coerce_str_containers,
+                    )
                 return coerced, True
             return value, False
 
         if isinstance(value, dict):
             nested_props = schema.get("properties")
             if isinstance(nested_props, dict):
-                _, changed = ParserEngine._coerce_dict(value, nested_props)
+                _, changed = ParserEngine._coerce_dict(
+                    value,
+                    nested_props,
+                    coerce_str_containers=coerce_str_containers,
+                )
                 return value, changed
             return value, False
 
@@ -371,7 +393,9 @@ class ParserEngine(Parser):
                 changed = False
                 for i, item in enumerate(value):
                     coerced, item_changed = ParserEngine._coerce_value(
-                        item, items_schema
+                        item,
+                        items_schema,
+                        coerce_str_containers=coerce_str_containers,
                     )
                     if item_changed:
                         value[i] = coerced
@@ -387,38 +411,31 @@ class ParserEngine(Parser):
         return value, False
 
     @staticmethod
-    def _coerce_dict(args: dict, properties: dict) -> tuple[dict, bool]:
+    def _coerce_dict(
+        args: dict,
+        properties: dict,
+        *,
+        coerce_str_containers: bool = False,
+    ) -> tuple[dict, bool]:
         """Coerce all values in *args* using *properties* schemas."""
         changed = False
         for key, value in args.items():
             prop = properties.get(key)
             if not isinstance(prop, dict):
                 continue
-            coerced, val_changed = ParserEngine._coerce_value(value, prop)
+            coerced, val_changed = ParserEngine._coerce_value(
+                value,
+                prop,
+                coerce_str_containers=coerce_str_containers,
+            )
             if val_changed:
                 args[key] = coerced
                 changed = True
         return args, changed
 
     @staticmethod
-    def _safe_arg_prefix(
-        json_str: str, string_keys: set[str] | None = None
-    ) -> tuple[str, bool]:
-        """Return the prefix of *json_str* up to the last top-level value.
-
-        Middle values (followed by a comma) are stable across streaming
-        ticks and included.  The trailing value is excluded for non-string
-        values because type coercion may change its serialised form between
-        ticks, which would violate the `startswith(prev)` prefix invariant.
-        String values for keys in `string_keys` are prefix-stable, so stream
-        their unterminated content instead of buffering long arguments until
-        the closing tag arrives.
-
-        Also returns whether the returned prefix stops inside that trailing
-        string, so streamed text may be appended to it.  This holds even when
-        *json_str* closes the string: converters serialise an open raw value
-        as a closed JSON string.
-        """
+    def _last_top_level_colon(json_str: str) -> tuple[int, str | None]:
+        """Return `(index, key)` of the last top-level colon in *json_str*."""
         last_colon = -1
         last_key: str | None = None
         pending_key: str | None = None
@@ -449,6 +466,28 @@ class ParserEngine(Parser):
                 last_colon = i
                 last_key = pending_key
                 pending_key = None
+        return last_colon, last_key
+
+    @staticmethod
+    def _safe_arg_prefix(
+        json_str: str, string_keys: set[str] | None = None
+    ) -> tuple[str, bool]:
+        """Return the prefix of *json_str* up to the last top-level value.
+
+        Middle values (followed by a comma) are stable across streaming
+        ticks and included.  The trailing value is excluded for non-string
+        values because type coercion may change its serialised form between
+        ticks, which would violate the `startswith(prev)` prefix invariant.
+        String values for keys in `string_keys` are prefix-stable, so stream
+        their unterminated content instead of buffering long arguments until
+        the closing tag arrives.
+
+        Also returns whether the returned prefix stops inside that trailing
+        string, so streamed text may be appended to it.  This holds even when
+        *json_str* closes the string: converters serialise an open raw value
+        as a closed JSON string.
+        """
+        last_colon, last_key = ParserEngine._last_top_level_colon(json_str)
         return ParserEngine._safe_arg_prefix_tail(
             json_str, last_colon, last_key, string_keys
         )
@@ -503,6 +542,156 @@ class ParserEngine(Parser):
                 streamable.add(key)
         return streamable
 
+    @staticmethod
+    def _streamable_array_schemas(properties: dict | None) -> dict[str, dict] | None:
+        """Top-level properties declared strictly as ``array`` (and their schema)."""
+        if not properties:
+            return None
+        schemas: dict[str, dict] = {}
+        for key, schema in properties.items():
+            if not isinstance(schema, dict):
+                continue
+            if set(extract_types_from_schema(schema)) == {"array"}:
+                schemas[key] = schema
+        return schemas or None
+
+    @staticmethod
+    def _array_prefix_from_text(
+        text: str,
+        schema: dict,
+        *,
+        coerce_str_containers: bool,
+    ) -> str | None:
+        """Safe serialized prefix for a JSON array text, one element at a time.
+
+        Only closed elements that parse as strict JSON are included; each is
+        coerced with the array's ``items`` schema (when it is a dict) and
+        serialized the same way ``json.dumps`` serializes the final list.
+        Returns ``None`` when no element (or closed empty array) is available.
+        """
+        start = len(text) - len(text.lstrip())
+        if start >= len(text) or text[start] != "[":
+            return None
+        items_schema = schema.get("items")
+        items_is_dict = isinstance(items_schema, dict)
+        elements: list[object] = []
+        closed = False
+        index = start + 1
+        elem_start = index
+        depth = 0
+        in_string = False
+        escape = False
+        length = len(text)
+        while index < length:
+            c = text[index]
+            if in_string:
+                if escape:
+                    escape = False
+                elif c == "\\":
+                    escape = True
+                elif c == '"':
+                    in_string = False
+                index += 1
+                continue
+            if c == '"':
+                in_string = True
+            elif c in "{[":
+                depth += 1
+            elif c in "}]" and depth > 0:
+                depth -= 1
+            elif depth == 0 and c in ",]":
+                raw_elem = text[elem_start:index].strip()
+                if not raw_elem:
+                    if c == "]" and not elements:
+                        closed = True
+                        index += 1
+                        break
+                    return None
+                try:
+                    elem = json.loads(raw_elem)
+                except (json.JSONDecodeError, ValueError):
+                    return None
+                if items_is_dict:
+                    elem, _ = ParserEngine._coerce_value(
+                        elem,
+                        items_schema,
+                        coerce_str_containers=coerce_str_containers,
+                    )
+                elements.append(elem)
+                if c == "]":
+                    closed = True
+                    index += 1
+                    break
+                elem_start = index + 1
+            index += 1
+
+        if not elements and not closed:
+            return None
+        prefix = "[" + ", ".join(
+            json.dumps(element, ensure_ascii=False) for element in elements
+        )
+        if closed:
+            prefix += "]"
+        return prefix
+
+    def _safe_arg_prefix_with_arrays(
+        self,
+        json_str: str,
+        string_keys: set[str] | None,
+        array_schemas: dict[str, dict],
+    ) -> tuple[str, bool]:
+        """Like `_safe_arg_prefix`, but streams top-level array elements.
+
+        Handles both a string value that wraps the array text (e.g. Qwen3 XML
+        parameters serialized with `json.dumps`) and a real JSON array value.
+        """
+        last_colon, last_key = self._last_top_level_colon(json_str)
+        if last_colon < 0:
+            return "", False
+        if last_key in array_schemas:
+            end = last_colon + 1
+            while end < len(json_str) and json_str[end] in (" ", "\t", "\n", "\r"):
+                end += 1
+            schema = array_schemas[last_key]
+            if end < len(json_str):
+                char = json_str[end]
+                if char == '"':
+                    escape = False
+                    close = -1
+                    for i in range(end + 1, len(json_str)):
+                        c = json_str[i]
+                        if escape:
+                            escape = False
+                        elif c == "\\":
+                            escape = True
+                        elif c == '"':
+                            close = i
+                            break
+                    if close > end:
+                        try:
+                            inner = json.loads(json_str[end : close + 1])
+                        except (json.JSONDecodeError, ValueError):
+                            inner = None
+                        if isinstance(inner, str):
+                            prefix = self._array_prefix_from_text(
+                                inner,
+                                schema,
+                                coerce_str_containers=self._stream_array_arg_elements,
+                            )
+                            if prefix is not None:
+                                return json_str[:end] + prefix, False
+                elif char == "[":
+                    prefix = self._array_prefix_from_text(
+                        json_str[end:],
+                        schema,
+                        coerce_str_containers=self._stream_array_arg_elements,
+                    )
+                    if prefix is not None:
+                        return json_str[:end] + prefix, False
+        return self._safe_arg_prefix_tail(
+            json_str, last_colon, last_key, string_keys
+        )
+
     def _fix_arg_types(self, args_json: str, func_name: str, streamed: str = "") -> str:
         """Correct parameter types using the tool schema.
 
@@ -525,7 +714,11 @@ class ParserEngine(Parser):
         if not properties:
             return args_json
 
-        _, changed = self._coerce_dict(args, properties)
+        _, changed = self._coerce_dict(
+            args,
+            properties,
+            coerce_str_containers=self._stream_array_arg_elements,
+        )
 
         if changed:
             fixed = json.dumps(args, ensure_ascii=False)
@@ -1046,8 +1239,12 @@ class ParserEngine(Parser):
         slot = self._tool_slots[idx]
         slot.name = name
         slot.name_sent = True
-        slot.string_keys = self._streamable_string_keys(
-            find_tool_properties(self._tools, name)
+        properties = find_tool_properties(self._tools, name)
+        slot.string_keys = self._streamable_string_keys(properties)
+        slot.array_schemas = (
+            self._streamable_array_schemas(properties)
+            if self._stream_array_arg_elements
+            else None
         )
         self._ensure_tool_id(slot, name)
         deltas.append(
@@ -1104,8 +1301,12 @@ class ParserEngine(Parser):
             if self._accept_tool_name(name):
                 slot.name = name
                 slot.name_sent = True
-                slot.string_keys = self._streamable_string_keys(
-                    find_tool_properties(self._tools, name)
+                properties = find_tool_properties(self._tools, name)
+                slot.string_keys = self._streamable_string_keys(properties)
+                slot.array_schemas = (
+                    self._streamable_array_schemas(properties)
+                    if self._stream_array_arg_elements
+                    else None
                 )
                 self._ensure_tool_id(slot, name)
                 deltas.append(
@@ -1190,7 +1391,28 @@ class ParserEngine(Parser):
             return self._safe_arg_prefix_tail(
                 current_json, scan.last_colon, scan.last_key, slot.string_keys
             )
+        if self._stream_array_arg_elements and slot.array_schemas:
+            return self._safe_arg_prefix_with_arrays(
+                current_json, slot.string_keys, slot.array_schemas
+            )
         return self._safe_arg_prefix(current_json, slot.string_keys)
+
+    def _open_value_is_array_key(self, slot: ToolCallSlot) -> bool:
+        """Whether the trailing open value of *slot* is a streamable array key."""
+        if not slot.array_schemas:
+            return False
+        try:
+            current_json, _ = self._streaming_args_json(slot)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return False
+        if not current_json:
+            return False
+        last_colon, last_key = self._last_top_level_colon(current_json)
+        return (
+            last_colon >= 0
+            and last_key is not None
+            and last_key in slot.array_schemas
+        )
 
     def _new_value_extender(self, slot: ToolCallSlot) -> ArgValueExtender | None:
         scan = self._arg_scan(slot)
@@ -1220,10 +1442,19 @@ class ParserEngine(Parser):
             diff = slot.extend_open_value(raw_delta)
             if diff is not None:
                 if not diff or not slot.open_value_streams:
-                    return None
-                slot.append_streamed(diff)
-                return diff
-            slot.extend_open_value = None
+                    if not (
+                        self._stream_array_arg_elements
+                        and self._open_value_is_array_key(slot)
+                    ):
+                        return None
+                    # Array values stream element by element: drop the
+                    # hold-back extender and recompute from accumulated args.
+                    slot.extend_open_value = None
+                else:
+                    slot.append_streamed(diff)
+                    return diff
+            else:
+                slot.extend_open_value = None
         elif structural is not None and structural.isdisjoint(raw_delta):
             return None
 
