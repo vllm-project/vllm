@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -10,6 +11,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.utils import gdn_spec
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     _layer_mapping,
     _opaque_fallback_mapping,
@@ -20,8 +22,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
     derive_canonical_mappings,
     gdn_canonical_mapping,
 )
-from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+from vllm.model_executor.layers.mamba.mamba_utils import ConvComponentSpec
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
@@ -639,11 +642,12 @@ _GDN_HF = SimpleNamespace(
 
 
 def _gdn_spec(tp: int, layout: str = "ds", window: int = 4) -> MambaSpec:
-    """GDN MambaSpec sized for one rank at ``tp`` (kh=8, vh=16, kd=vd=4)."""
+    """GDN MambaSpec sized for one rank at `tp` (kh=8, vh=16, kd=vd=4)."""
     widths = (8 * 4 // tp, 8 * 4 // tp, 16 * 4 // tp)
     channels = sum(widths)
     conv_shape = (channels, window) if layout == "ds" else (window, channels)
-    return MambaSpec(
+    return gdn_spec(
+        conv_dim=0 if layout == "ds" else 1,
         block_size=16,
         shapes=(conv_shape, (16 // tp, 4, 4)),
         dtypes=(torch.float16, torch.float16),
@@ -680,10 +684,8 @@ def test_gdn_rank_major_mapping(tp, layout):
         assert mapping.runs == (CopyRun(0, rank * page, page, 1, page, page),)
         assert not mapping.parallelism_agnostic
         assert mapping.format_tag is not None
-        assert mapping.format_tag.startswith("gdn-v3-rankmajor")
+        assert mapping.format_tag.startswith("gdn-v4-rankmajor")
         assert mapping.num_writers == 1 and mapping.writer_index == 0
-    for rank in range(tp):
-        assert spec  # silence unused; per-rank cache validated by mapping
 
 
 @pytest.mark.parametrize(
@@ -764,6 +766,19 @@ def test_gdn_mapping_fails_closed(mutate):
     spec = mutate(_gdn_spec(4))
     cache = _gdn_cache(spec)
     assert _layer_mapping(spec, cache, NUM_BLOCKS, _ctx(0, tp=4), _GDN_HF) is None
+
+
+@pytest.mark.parametrize("layout", ["ds", "sd"])
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "qvk"])
+def test_gdn_rejects_unverified_component_order(layout, missing):
+    spec = _gdn_spec(4, layout)
+    conv, state = spec.components.values()
+    assert isinstance(conv, ConvComponentSpec)
+    q, k, v = conv.parts
+    bad = replace(conv, parts=(q, v, k))
+    components = () if missing else (("conv", bad), ("temporal", state))
+    wrong = replace(spec, component_specs=components)
+    assert gdn_canonical_mapping(wrong, _GDN_HF, 4, 0) is None
 
 
 def test_gdn_canonical_format_id_includes_state_formats():
