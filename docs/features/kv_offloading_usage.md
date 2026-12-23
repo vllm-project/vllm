@@ -237,7 +237,8 @@ Enable it on **every** instance that shares a secondary tier. The canonical form
 Requirements and limitations:
 
 - Supported layers: full and sliding-window attention whose KV heads divide evenly across TP ranks, MLA attention, and GDN (gated delta net) state layers whose key and value head counts divide evenly across TP ranks. Per-token-head KV-cache quantization isn't supported.
-- For rank-major GDN pages, the filesystem and object store tiers record the writer's TP size. A reader with a different TP size selects a copy plan for that writer. Every GDN layer must support the writer's TP size. Other tiers keep separate namespaces for each TP size.
+- Each rank stores its local GDN page in one contiguous span. The filesystem and object store tiers prefer pages written at the reader's TP size. For other compatible TP sizes, the reader uses the writer's TP size to reconstruct its local state.
+- Cross-TP GDN reuse requires a verified Q/K/V component order and sharding layout, matching physical row sizes, and a TP size supported by every GDN layer. If attention KV heads are replicated across ranks, GDN pages stay in a TP-specific namespace. Older GDN cache entries are ignored after the format change.
 - Tensor parallelism only: pipeline parallelism, prefill context parallelism (PCP), and decode context parallelism (DCP) are not supported, and the offload workers must be exactly the TP group.
 - Packed and cross-layer KV cache layouts are not supported.
 - Among the built-in specs, only `TieringOffloadingSpec` supports it. Others, including `CPUOffloadingSpec` and `FSOffloadingSpec`, fail at startup; for direct storage, use `TieringOffloadingSpec` with an `fs` secondary tier instead.
