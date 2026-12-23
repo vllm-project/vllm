@@ -46,6 +46,7 @@ from .akr_glue import (
     ROUTES,
     boundary_blocker,
     check_package,
+    pcie_only_gfx950,
     prepared,
     replicated_vocab_table_enabled,
 )
@@ -54,7 +55,7 @@ from .akr_spec import install_lm_head_method, model_state_cls, register_drafter
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
-from .ops.norm import AllReduceBoundary, residual_norm
+from .ops.norm import PACKED_MAX_ROWS, AllReduceBoundary, residual_norm
 
 logger = init_logger(__name__)
 
@@ -277,6 +278,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
 
     def process_weights_after_loading(self) -> None:
         self._prepare_boundaries()
+        self._prepare_packing()
         if self.ulysses_prefill:
             nbytes = sum(
                 w.nbytes for m in self.layers for w in m.attention.ulysses_weights
@@ -286,6 +288,19 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             )
         if self.use_vocab_table:
             self._prepare_vocab_table()
+
+    def _prepare_packing(self) -> None:
+        """On gfx950 without xGMI (MI350P) the FFN boundaries' stock path
+        all-reduces the routed and shared partials of a step in one call."""
+        boundaries = [m.ffn_boundary for m in self.layers if m.ffn_boundary]
+        if boundaries and pcie_only_gfx950(get_tp_group()):
+            for boundary in boundaries:
+                boundary.packed_max_rows = PACKED_MAX_ROWS
+            logger.info_once(
+                "Ergo FFN boundary: one all-reduce for both expert partials up to "
+                "%d rows (gfx950 without xGMI)",
+                PACKED_MAX_ROWS,
+            )
 
     def _prepare_boundaries(self) -> None:
         layers = [m for m in self.layers if m.attn_boundary or m.ffn_boundary]
