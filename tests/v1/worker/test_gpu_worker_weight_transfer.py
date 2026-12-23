@@ -87,6 +87,7 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
+    worker._unverified_weight_update = None
     worker._weight_update_is_draft = False
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
@@ -399,3 +400,45 @@ def test_missing_engine_raises():
     worker = _make_worker(None)
     with pytest.raises(RuntimeError, match="Weight transfer not configured"):
         Worker.start_weight_update(worker)
+
+
+def test_finish_keep_incomplete_until_confirmed():
+    engine = _RecordingEngine()
+    worker = _make_worker(engine)
+    Worker.start_weight_update(worker)
+    Worker.finish_weight_update(worker, keep_incomplete=True)
+
+    assert worker._weight_update_active is False
+    assert worker.model_runner.target_hook_calls == 1
+    assert Worker.has_incomplete_weight_update(worker)
+
+    Worker.confirm_weight_update(worker)
+    assert not Worker.has_incomplete_weight_update(worker)
+
+    # Confirming again is a safe no-op.
+    Worker.confirm_weight_update(worker)
+    assert not Worker.has_incomplete_weight_update(worker)
+
+
+def test_confirm_preserves_newer_or_unrelated_incomplete_updates():
+    engine = _RecordingEngine(raise_on_update=True)
+    worker = _make_worker(engine)
+    Worker.start_weight_update(worker)
+    Worker.finish_weight_update(worker, keep_incomplete=True)
+
+    # A newer update starts and fails before a stale confirmation arrives.
+    Worker.start_weight_update(worker)
+    with pytest.raises(ValueError, match="boom"):
+        Worker.update_weights(worker, {"names": ["w"]})
+
+    Worker.confirm_weight_update(worker)
+    assert Worker.has_incomplete_weight_update(worker)
+
+    # Confirming a target update does not clear an unrelated incomplete draft.
+    worker = _make_worker(_RecordingEngine())
+    worker._incomplete_weight_updates.add(True)
+    Worker.start_weight_update(worker)
+    Worker.finish_weight_update(worker, keep_incomplete=True)
+    Worker.confirm_weight_update(worker)
+    assert worker._incomplete_weight_updates == {True}
+    assert Worker.has_incomplete_weight_update(worker)

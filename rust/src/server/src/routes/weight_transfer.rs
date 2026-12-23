@@ -163,7 +163,7 @@ pub async fn update_weights(
     }))
 }
 
-/// Finish a weight update; with a baseline, also compare the weights against it.
+/// Finish a weight update; with a baseline, verify before confirming and advancing version.
 pub async fn finish_weight_update(
     State(state): State<Arc<AppState>>,
     body: Option<Json<FinishWeightUpdateRequest>>,
@@ -173,28 +173,60 @@ pub async fn finish_weight_update(
 
     let client = state.engine_core_client();
     let _recorder = METRICS.api_server.record_weight_operation("finish");
+    let Some(baseline) = request.baseline else {
+        client
+            .finish_weight_update()
+            .await
+            .map_err(|error| utility_call_error("finish_weight_update", error))?;
+        if let Some(version) = request.weight_version {
+            client
+                .set_weight_version(&version)
+                .await
+                .map_err(|error| utility_call_error("set_weight_version", error))?;
+        }
+        return Ok(Json(FinishWeightUpdateResponse {
+            message: "Weight update finished",
+            matched: None,
+            mismatches: None,
+        }));
+    };
+
     client
-        .finish_weight_update()
+        .collective_rpc(
+            "finish_weight_update",
+            None,
+            Vec::<JsonValue>::new(),
+            BTreeMap::from([("keep_incomplete".to_string(), JsonValue::Bool(true))]),
+        )
         .await
         .map_err(|error| utility_call_error("finish_weight_update", error))?;
-    if let Some(version) = request.weight_version {
+    let mismatches = mismatches(
+        &weight_checksums(client, WeightCheckerModel::Target).await?,
+        &baseline,
+    );
+    let matched = mismatches.is_empty();
+    if matched {
         client
-            .set_weight_version(&version)
+            .collective_rpc(
+                "confirm_weight_update",
+                None,
+                Vec::<JsonValue>::new(),
+                BTreeMap::<String, JsonValue>::new(),
+            )
             .await
-            .map_err(|error| utility_call_error("set_weight_version", error))?;
+            .map_err(|error| utility_call_error("confirm_weight_update", error))?;
+        if let Some(version) = request.weight_version {
+            client
+                .set_weight_version(&version)
+                .await
+                .map_err(|error| utility_call_error("set_weight_version", error))?;
+        }
     }
-    let mismatches = match request.baseline {
-        Some(baseline) => Some(mismatches(
-            &weight_checksums(client, WeightCheckerModel::Target).await?,
-            &baseline,
-        )),
-        None => None,
-    };
 
     Ok(Json(FinishWeightUpdateResponse {
         message: "Weight update finished",
-        matched: mismatches.as_ref().map(Vec::is_empty),
-        mismatches,
+        matched: Some(matched),
+        mismatches: Some(mismatches),
     }))
 }
 

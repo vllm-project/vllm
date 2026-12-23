@@ -225,14 +225,21 @@ async def finish_weight_update(
     weight_version: Annotated[str | None, Body(embed=True)] = None,
     baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
 ):
-    """Finish the weight update; with a baseline, also compare the weights."""
+    """Finish the weight update; with a baseline, verify before committing."""
     client = engine_client(raw_request)
     with weight_operation_metrics().record("finish"):
-        await client.finish_weight_update(weight_version)
-    content: dict[str, Any] = {"message": "Weight update finished"}
-    if baseline is not None:
-        content |= _compare(await _weight_checksums(client), baseline)
-    return JSONResponse(content=content)
+        if baseline is None:
+            await client.finish_weight_update(weight_version)
+            return JSONResponse(content={"message": "Weight update finished"})
+        await client.collective_rpc(
+            "finish_weight_update", kwargs={"keep_incomplete": True}
+        )
+    comparison = _compare(await _weight_checksums(client), baseline)
+    if comparison["match"]:
+        await client.collective_rpc("confirm_weight_update")
+        if weight_version is not None:
+            await client.update_weight_version(weight_version)
+    return JSONResponse(content={"message": "Weight update finished"} | comparison)
 
 
 @router.post("/update_weight_version")
