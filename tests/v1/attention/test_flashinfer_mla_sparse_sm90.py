@@ -248,7 +248,7 @@ def test_hisparse_forward_reads_physical_caches(
     mocks = {
         "convert_logical_to_physical_topk": MagicMock(
             side_effect=lambda _i, topk, *_a, **_k: (
-                torch.full_like(topk, 7),
+                topk + 4,
                 torch.zeros(topk.shape[0], dtype=torch.int32),
             )
         ),
@@ -268,7 +268,7 @@ def test_hisparse_forward_reads_physical_caches(
         monkeypatch.setattr(index_group, name, mock)
     impl.index_group = index_group
     impl.index_group_index = 0
-    impl.topk_indices_buffer[:, :1] = 3
+    impl.topk_indices_buffer[:num_tokens, 0] = torch.arange(num_tokens) + 3
     state, prefill_state = FakeState(TOPK), FakeState(TOPK)
     for fake, rows in ((state, num_decodes or num_tokens), (prefill_state, 4)):
         fake.kv_indptr.copy_(torch.arange(fake.kv_indptr.numel()).clamp(max=rows))
@@ -299,12 +299,16 @@ def test_hisparse_forward_reads_physical_caches(
             )
     if num_decodes == 0:
         assert prefill_state.wrapper.run_args is None
+    start = 0
     for fake, cache, slot, rows in expected_runs:
         assert fake.wrapper.run_args is not None
         q, _, ckv, _, _ = fake.wrapper.run_args
-        assert q.shape[0] == rows
+        torch.testing.assert_close(q, q_nope[start : start + rows])
         assert ckv.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
-        assert fake.kv_indices[:rows].tolist() == [slot] * rows
+        assert fake.kv_indices[:rows].tolist() == list(
+            range(slot + start, slot + start + rows)
+        )
+        start += rows
     if num_prefill:
         assert mocks["stage_prefill_rows"].called == (not on_device)
 

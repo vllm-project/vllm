@@ -806,31 +806,23 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
         if isinstance(index_group, HiSparseMLAIndexGroup):
             # The two wrapper plans stay separate even when both read the same KV.
             num_decode = attn_metadata.num_decode_tokens
-            num_prefill = num_tokens - num_decode
             outputs = []
             for batch in index_group.mqa_inputs(
                 self.index_group_index, topk_indices, attn_metadata
             ):
-                if batch.rows.start < num_decode:
-                    outputs.append(
-                        self._run_mqa_kernel(
-                            q_nope[:num_decode],
-                            q_pe[:num_decode],
-                            batch.kv_cache,
-                            batch.topk[:num_decode],
-                            attn_metadata.state,
-                            attn_metadata.block_size,
-                            layer,
-                        )
+                for part in batch.split_at(num_decode):
+                    state = (
+                        attn_metadata.state
+                        if part.rows.start < num_decode
+                        else attn_metadata.prefill_state
                     )
-                if batch.rows.stop > num_decode:
                     outputs.append(
                         self._run_mqa_kernel(
-                            q_nope[num_decode:],
-                            q_pe[num_decode:],
-                            batch.kv_cache,
-                            batch.topk[-num_prefill:],
-                            attn_metadata.prefill_state,
+                            part.select_query(q_nope),
+                            part.select_query(q_pe),
+                            part.kv_cache,
+                            part.topk,
+                            state,
                             attn_metadata.block_size,
                             layer,
                         )

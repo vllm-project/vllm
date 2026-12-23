@@ -724,14 +724,12 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                 )
                 assert local_fp8.is_shardq_local is True
                 assert local_fp8.prefill is not None
-                torch.testing.assert_close(
-                    local_fp8.prefill.request_ids,
-                    local.req_id_per_token - mixed_metadata.num_decodes,
-                    atol=0,
-                    rtol=0,
-                )
-
+                assert local_fp8.prefill.request_ids is local.hisparse_prefill.req_ids
                 assert fp8_metadata.prefill is not None
+                assert (
+                    fp8_metadata.prefill.request_ids
+                    is mixed_metadata.hisparse_prefill.req_ids
+                )
                 full_chunks = fp8_metadata.prefill.chunks
                 full_by_start = {chunk.req_start_idx: chunk for chunk in full_chunks}
                 covered = 0

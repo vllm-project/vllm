@@ -144,9 +144,9 @@ from vllm.v1.hisparse.runtime import (
 from vllm.v1.hisparse.types import HiSparseRowMirror
 
 
-def _make_prefill_chunk(chunk_cls, req_start_idx, num_reqs, chunk_tot_seqlen):
+def _make_prefill_chunk(chunk_cls, req_start_idx, num_reqs, chunk_tot_seqlen, start=0):
     return chunk_cls(
-        tokens_slice=slice(0, 0),
+        tokens_slice=slice(start, start + chunk_tot_seqlen),
         block_table=torch.zeros((num_reqs, 1), dtype=torch.int32),
         req_start_idx=req_start_idx,
         workspace_starts=torch.zeros(num_reqs, dtype=torch.int32),
@@ -158,48 +158,35 @@ def _make_prefill_chunk(chunk_cls, req_start_idx, num_reqs, chunk_tot_seqlen):
 def test_localize_prefill_chunks_matches_rank_token_ranges():
     chunk_cls = FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk
     # One decode token, then prefill requests of 10, 15 and 15 tokens.
-    query_start_loc = torch.tensor([0, 1, 11, 26, 41], dtype=torch.int32)
     chunks = [
-        _make_prefill_chunk(chunk_cls, 0, 2, 25),
-        _make_prefill_chunk(chunk_cls, 2, 1, 15),
+        _make_prefill_chunk(chunk_cls, 0, 2, 25, start=1),
+        _make_prefill_chunk(chunk_cls, 2, 1, 15, start=26),
     ]
-    local_ids = torch.tensor([0, 3, 9, 12, 24, 30, 39], dtype=torch.int32).numpy()
+    local_ids = torch.tensor([0, 3, 9, 12, 24, 25, 39], dtype=torch.int32).numpy()
 
-    request_ids, ranges = _localize_prefill_chunks(
-        query_start_loc, num_decodes=1, chunks=chunks, local_ids=local_ids
-    )
-
-    assert request_ids.tolist() == [0, 0, 0, 1, 1, 2, 2]
-    assert ranges == [(0, 0, 5), (1, 5, 7)]
+    local = _localize_prefill_chunks(chunks, local_ids, num_decode_tokens=1)
+    assert [chunk.tokens_slice for chunk in local] == [slice(0, 5), slice(5, 7)]
 
 
 def test_localize_prefill_chunks_skips_chunks_without_local_tokens():
     chunk_cls = FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk
-    query_start_loc = torch.tensor([0, 10, 20], dtype=torch.int32)
     chunks = [
         _make_prefill_chunk(chunk_cls, 0, 1, 10),
-        _make_prefill_chunk(chunk_cls, 1, 1, 10),
+        _make_prefill_chunk(chunk_cls, 1, 1, 10, start=10),
     ]
     local_ids = torch.tensor([0, 4, 9], dtype=torch.int32).numpy()
 
-    request_ids, ranges = _localize_prefill_chunks(
-        query_start_loc, num_decodes=0, chunks=chunks, local_ids=local_ids
-    )
-
-    assert request_ids.tolist() == [0, 0, 0]
-    assert ranges == [(0, 0, 3)]
+    local = _localize_prefill_chunks(chunks, local_ids, num_decode_tokens=0)
+    assert [chunk.tokens_slice for chunk in local] == [slice(0, 3)]
 
 
 def test_localize_prefill_chunks_rejects_uncovered_tokens():
     chunk_cls = FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk
-    query_start_loc = torch.tensor([0, 10, 20], dtype=torch.int32)
     chunks = [_make_prefill_chunk(chunk_cls, 0, 1, 10)]
     local_ids = torch.tensor([0, 10], dtype=torch.int32).numpy()
 
     with pytest.raises(AssertionError, match="cover every local token"):
-        _localize_prefill_chunks(
-            query_start_loc, num_decodes=0, chunks=chunks, local_ids=local_ids
-        )
+        _localize_prefill_chunks(chunks, local_ids, num_decode_tokens=0)
 
 
 if current_platform.is_rocm():
@@ -761,6 +748,19 @@ def test_hisparse_skips_sliding_window_sparse_layers(
             sliding_window=512,
         )
     assert layer.hisparse_cache is None
+    device = torch.device(DEVICE_TYPE)
+    builder = FlashMLASparseBackend.get_builder_cls()(
+        layer.get_kv_cache_config(vllm_config).spec,
+        ["placeholder"],
+        vllm_config,
+        device,
+    )
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[128], query_lens=[64]), block_size=64, device=device
+    )
+    metadata = builder.build(0, common)
+    assert metadata.num_prefills == 1
+    assert metadata.hisparse_prefill is None
 
 
 def test_unified_mla_prepares_batch_without_slot_mapping(monkeypatch):
@@ -4715,30 +4715,6 @@ def test_hisparse_mixed_batch_row_split(
         v_head_dim=v_head_dim,
         vllm_config=vllm_config,
     )
-    vllm_config.compilation_config.static_forward_context["placeholder"] = (
-        SimpleNamespace(
-            kv_cache_dtype=kv_cache_dtype,
-            prefill_backend=prefill_backend,
-            impl=SimpleNamespace(
-                masked_mha_available=True,
-                fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, True, False),
-            ),
-            get_attn_backend=lambda: FlashMLASparseBackend,
-        )
-    )
-
-    builder_cls = FlashMLASparseBackend.get_builder_cls()
-    builder = builder_cls(kv_cache_spec, ["placeholder"], vllm_config, device)
-    metadata = builder.build(
-        common_prefix_len=0, common_attn_metadata=common_attn_metadata
-    )
-    assert metadata.prefill is None
-    assert metadata.hisparse_prefill is not None
-    torch.testing.assert_close(
-        metadata.hisparse_prefill.req_ids,
-        metadata.req_id_per_token[4:] - 2,
-    )
-
     # Per-token sparse indices bounded by each token's position, with unique
     # offsets and -1 padding (same construction as the decode parity test).
     positions: list[int] = []
@@ -4795,6 +4771,30 @@ def test_hisparse_mixed_batch_row_split(
         impl = make_impl()
     assert isinstance(impl.index_group, HiSparseMLAIndexGroup)
     cache_handle = impl.index_group.cache(impl.index_group_index)
+
+    def build_metadata(impl, cache):
+        vllm_config.compilation_config.static_forward_context["placeholder"] = (
+            SimpleNamespace(
+                kv_cache_dtype=kv_cache_dtype,
+                prefill_backend=prefill_backend,
+                hisparse_cache=cache,
+                impl=impl,
+                get_attn_backend=lambda: FlashMLASparseBackend,
+            )
+        )
+        builder = FlashMLASparseBackend.get_builder_cls()(
+            kv_cache_spec, ["placeholder"], vllm_config, device
+        )
+        return builder.build(0, common_attn_metadata)
+
+    metadata = build_metadata(impl, cache_handle)
+    assert metadata.prefill is None
+    assert metadata.hisparse_prefill is not None
+    torch.testing.assert_close(
+        metadata.hisparse_prefill.req_ids,
+        metadata.req_id_per_token[4:] - 2,
+    )
+
     blocks_per_request = cdiv(cache_handle.runtime.hot_buffer_stride, block_size)
     num_hot_blocks = cache_handle.runtime.max_num_reqs * blocks_per_request
     hot_cache = torch.zeros(
@@ -4827,6 +4827,7 @@ def test_hisparse_mixed_batch_row_split(
         fp8_meta = metadata.fp8_extra_metadata
         assert isinstance(fp8_meta, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
         assert fp8_meta.prefill is not None and len(fp8_meta.prefill.chunks) == 2
+        assert fp8_meta.prefill.request_ids is metadata.hisparse_prefill.req_ids
         # The second chunk must read its last request from the device.
         device_blocks = torch.zeros_like(metadata.block_table)
         device_blocks[-1] = metadata.block_table[-1]
@@ -4844,9 +4845,8 @@ def test_hisparse_mixed_batch_row_split(
         with set_current_vllm_config(vllm_config):
             device_impl = make_impl()
         # The kernel schedule is specific to the cache page size.
-        device_metadata = builder.build(
-            common_prefix_len=0, common_attn_metadata=common_attn_metadata
-        )
+        device_metadata = build_metadata(device_impl, None)
+        assert device_metadata.hisparse_prefill is None
         expected, _ = device_impl.forward_mqa(
             q, kv_cache.squeeze(1), device_metadata, None
         )
@@ -6738,6 +6738,7 @@ def test_hisparse_prefill_staging_plan_without_dense_prefill_backend(
         SimpleNamespace(
             kv_cache_dtype="fp8_ds_mla",
             prefill_backend=None,
+            hisparse_cache=_make_hisparse_cache_handle(),
             impl=SimpleNamespace(masked_mha_available=False, fp8_use_mixed_batch=False),
             get_attn_backend=lambda: FlashMLASparseBackend,
         )

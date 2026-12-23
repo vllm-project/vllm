@@ -818,6 +818,45 @@ def nvfp4_owner(tmp_path, dist_init):
     return config, mtp.layers[0].self_attn
 
 
+@requires_primts_nvfp4
+def test_qsa_hisparse_primts_plans_follow_query_layout(nvfp4_owner, workspace_init):
+    """Only a mixed batch needs both full and prefill-only page plans."""
+    from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+
+    config, owner = nvfp4_owner
+    device = torch.device("cuda")
+    spec = owner.get_kv_cache_config(config).spec
+    builder = qsa_hisparse.Qwen4ExpQSAHiSparseMetadataBuilder(
+        spec, [owner.layer_name], config, device
+    )
+
+    def build(query_lens):
+        cm = create_common_attn_metadata(
+            BatchSpec(seq_lens=[16, 32], query_lens=query_lens),
+            spec.block_size,
+            device,
+            arange_block_indices=True,
+        )
+        return builder.build(0, cm)
+
+    decode = build([1, 1])
+    assert decode.decode_nvfp4_primts is not None
+    assert decode.nvfp4_primts is None and decode.staged_input is None
+
+    prefill = build([8, 8])
+    assert prefill.decode_nvfp4_primts is None
+    assert prefill.nvfp4_primts is not None and prefill.staged_input is not None
+    assert prefill.staged_input.nvfp4_primts is prefill.nvfp4_primts
+
+    mixed = build([1, 8])
+    assert mixed.decode_nvfp4_primts is not None and mixed.nvfp4_primts is not None
+    assert (
+        mixed.staged_input is not None and mixed.staged_input.nvfp4_primts is not None
+    )
+    assert mixed.staged_input.nvfp4_primts is not mixed.nvfp4_primts
+    torch.testing.assert_close(mixed.staged_input.seq_lens, mixed.seq_lens[1:])
+
+
 def _nvfp4_owner_runner(data, primts_metadata, seq_lens, is_prefill, out, nvfp4_owner):
     from vllm.forward_context import set_forward_context
     from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata

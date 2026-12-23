@@ -1395,7 +1395,28 @@ class HiSparseCacheHandle:
         self.block_table = block_table
         self.slot_mapping = slot_mapping
 
-    def ensure_prefill_gpu_sources(self, plan: HiSparsePrefillStagingPlan) -> None:
+    @property
+    def attention_cache(self) -> torch.Tensor:
+        return self.runtime.hot.attention_cache
+
+    def hot_unit_pages(self) -> torch.Tensor:
+        runtime = self.runtime
+        return runtime.hot_units.view(-1, runtime.rows_per_unit, runtime.row_width)
+
+    @property
+    def hot_unit_indices(self) -> torch.Tensor:
+        return self.runtime.index_group.shared_topk.physical_topk_indices
+
+    def device_pages(self, num_reqs: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return resident pages and their table in request order."""
+        state_indices = self.runtime.request_state_indices
+        assert self.view is not None and self.block_table is not None
+        assert state_indices is not None
+        return self.view.cache, self.block_table[state_indices[:num_reqs]]
+
+    def prefill_sources(
+        self, plan: HiSparsePrefillStagingPlan
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.view is not None and self.block_table is not None
         state_indices = self.runtime.request_state_indices
         assert state_indices is not None
@@ -1404,17 +1425,15 @@ class HiSparseCacheHandle:
             state_indices[plan.first_request :],
             self.view.block_size,
         )
+        return self.view.cache, self.runtime.host_cache
 
-    def stage_prefill_rows(
-        self, host_cache: torch.Tensor, plan: HiSparsePrefillStagingPlan
-    ) -> torch.Tensor:
-        device_cache = None
+    def stage_prefill_rows(self, plan: HiSparsePrefillStagingPlan) -> torch.Tensor:
         if self.view is not None and self.block_table is not None:
-            self.ensure_prefill_gpu_sources(plan)
-            device_cache = self.view.cache
-        return self.runtime.gather_prefill_cache(
-            host_cache, plan, device_cache=device_cache
-        )
+            device, host = self.prefill_sources(plan)
+        else:
+            device, host = None, self.runtime.host_cache
+        rows = host.view(-1, plan.block_size, self.runtime.row_width)
+        return self.runtime.gather_prefill_cache(rows, plan, device_cache=device)
 
     def resolve_residency(
         self,

@@ -316,9 +316,8 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
 
         @dataclass(slots=True)
         class Prefill:
-            # Request ID for each token: -1 for decode tokens, request index
-            # (0, 1, 2, ...) for prefill tokens.
-            # Shape: [num_actual_tokens]
+            # Workspace entry per converted token. Device-only mixed batches
+            # include the leading decode rows with entry -1.
             request_ids: torch.Tensor
 
             # Workspace start offsets for all prefill requests
@@ -362,7 +361,7 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
                     BLOCK_STRIDE_ROWS=block_stride_rows,
                     NUM_TOPK_TOKENS=topk.shape[1],
                     HAS_PREFILL_WORKSPACE=True,
-                    prefill_workspace_request_ids=self.request_ids[rows],
+                    prefill_workspace_request_ids=self.request_ids,
                     prefill_workspace_starts=self.workspace_starts,
                     return_valid_counts=True,
                 )
@@ -427,36 +426,25 @@ def _resolve_decode_rows(
 
 
 def _localize_prefill_chunks(
-    query_start_loc_cpu: torch.Tensor,
-    num_decodes: int,
     chunks: list["FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk"],
     local_ids: np.ndarray,
-) -> tuple[np.ndarray, list[tuple[int, int, int]]]:
-    """Per-token prefill request ids of a ShardQ rank's tokens, and the
-    `(chunk index, start, stop)` of each full-batch chunk holding some of them."""
-    bounds = query_start_loc_cpu[num_decodes:].numpy()
-    bounds = bounds - bounds[0]
-    request_ids = np.searchsorted(bounds[1:], local_ids, side="right").astype(np.int32)
-
-    ranges = []
-    for index, chunk in enumerate(chunks):
-        start = int(np.searchsorted(request_ids, chunk.req_start_idx, side="left"))
-        end = int(
-            np.searchsorted(
-                request_ids,
-                chunk.req_start_idx + len(chunk.block_table),
-                side="left",
-            )
-        )
-        if end != start:
-            ranges.append((index, start, end))
-
-    covered = sum(end - start for _, start, end in ranges)
+    num_decode_tokens: int,
+) -> list["FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk"]:
+    """Map full-batch chunk boundaries into the rank's sorted prefill tokens."""
+    local_chunks = []
+    covered = 0
+    for chunk in chunks:
+        rows = chunk.tokens_slice
+        start = int(local_ids.searchsorted(rows.start - num_decode_tokens))
+        end = int(local_ids.searchsorted(rows.stop - num_decode_tokens))
+        if start < end:
+            local_chunks.append(replace(chunk, tokens_slice=slice(start, end)))
+            covered += end - start
     assert covered == len(local_ids), (
         "ShardQ prefill chunks must cover every local token: "
         f"covered {covered}, local {len(local_ids)}"
     )
-    return request_ids, ranges
+    return local_chunks
 
 
 class FlashMLASparseMetadataBuilder(
@@ -612,14 +600,6 @@ class FlashMLASparseMetadataBuilder(
             num_prefill_tokens=num_prefill_tokens,
         )
 
-        # Extract prefill sequence lengths (context + query, not just query)
-        # Decode requests come first in the batch, prefill requests follow
-        prefill_request_id = None
-        prefill_workspace_starts = None
-        prefill_chunks = None
-
-        # For pure decode batches, prefill_request_id will be None
-        # For mixed batches, it will have -1 for decode and request_id for prefill
         if num_prefills > 0:
             # Upper bound is exact for prefill rows (the `[num_decodes:]`
             # slice below), so no D2H sync is needed.
@@ -661,22 +641,28 @@ class FlashMLASparseMetadataBuilder(
                 prefill_seq_lens = prefill_seq_lens.index_select(0, entry_rows)
             num_entries = len(workspace_rows)
 
-            # Build prefill_request_id: -1 for decode, request index for
-            # prefill. This enables a single
-            # convert_logical_index_to_physical_index call for all tokens
-            prefill_request_id = torch.full(
-                (num_tokens,), -1, dtype=torch.int32, device=self.device
-            )
-            # Map prefill tokens to their request IDs (0, 1, 2, ...)
-            for req_idx in range(num_entries):
-                # Get query token range for this prefill request
-                req_query_start = query_start_loc_cpu[
-                    num_decodes + int(row_bounds[req_idx])
-                ]
-                req_query_end = query_start_loc_cpu[
-                    num_decodes + int(row_bounds[req_idx + 1])
-                ]
-                prefill_request_id[req_query_start:req_query_end] = req_idx
+            if metadata.hisparse_prefill is not None:
+                prefill_request_id = metadata.hisparse_prefill.req_ids
+            else:
+                # Device-only conversion also covers decode and padding rows.
+                prefill_request_id = torch.full(
+                    (num_tokens,), -1, dtype=torch.int32, device=self.device
+                )
+                if self.pcp_dcp_kv_gather:
+                    # Several PCP shards may share one workspace entry.
+                    for entry in range(num_entries):
+                        start = num_decodes + int(row_bounds[entry])
+                        stop = num_decodes + int(row_bounds[entry + 1])
+                        prefill_request_id[
+                            query_start_loc_cpu[start] : query_start_loc_cpu[stop]
+                        ] = entry
+                else:
+                    rows = slice(num_decode_tokens, int(query_start_loc_cpu[-1]))
+                    torch.sub(
+                        metadata.req_id_per_token[rows],
+                        num_decodes,
+                        out=prefill_request_id[rows],
+                    )
 
             # will be adjusted by chunk loop
             prefill_workspace_starts_cpu = torch.zeros(
@@ -761,7 +747,6 @@ class FlashMLASparseMetadataBuilder(
 
     def _build_fp8_separate_prefill_decode_local(
         self,
-        common_attn_metadata: CommonAttentionMetadata,
         metadata: FlashMLASparseMetadata,
     ) -> "FlashMLASparseMetadata.FP8SeparatePrefillDecode":
         """Narrow the separate prefill metadata to a ShardQ rank's tokens,
@@ -775,23 +760,22 @@ class FlashMLASparseMetadataBuilder(
         local_ids = metadata.shardq.local_token_ids_cpu
         assert local_ids is not None
 
-        local_request_ids, chunk_ranges = _localize_prefill_chunks(
-            common_attn_metadata.query_start_loc_cpu,
-            metadata.num_decodes,
-            prefill.chunks,
-            local_ids,
+        local = metadata.shardq.attn_metadata
+        request_ids = (
+            local.hisparse_prefill.req_ids
+            if local.hisparse_prefill is not None
+            else local.req_id_per_token - metadata.num_decodes
         )
-        chunks = [
-            replace(prefill.chunks[index], tokens_slice=slice(start, end))
-            for index, start, end in chunk_ranges
-        ]
+        chunks = _localize_prefill_chunks(
+            prefill.chunks, local_ids, metadata.shardq.num_decode_tokens
+        )
 
         FP8Meta = FlashMLASparseMetadata.FP8SeparatePrefillDecode
         return FP8Meta(
             num_prefills=full.num_prefills,
             num_prefill_tokens=len(local_ids),
             prefill=FP8Meta.Prefill(
-                request_ids=async_tensor_h2d(local_request_ids, device=self.device),
+                request_ids=request_ids,
                 workspace_starts=prefill.workspace_starts,
                 chunks=chunks,
             ),
@@ -823,9 +807,7 @@ class FlashMLASparseMetadataBuilder(
             shardq_metadata.fp8_extra_metadata = (
                 self._build_fp8_mixed_decode_prefill()
                 if self.fp8_use_mixed_batch
-                else self._build_fp8_separate_prefill_decode_local(
-                    common_attn_metadata, metadata
-                )
+                else self._build_fp8_separate_prefill_decode_local(metadata)
             )
 
         return metadata

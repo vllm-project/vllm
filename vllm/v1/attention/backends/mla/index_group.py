@@ -78,6 +78,12 @@ class FP8PrefillChunk(Protocol):
 _Chunk = TypeVar("_Chunk", bound=FP8PrefillChunk)
 
 
+def _select_rows(tensor: torch.Tensor, rows: slice) -> torch.Tensor:
+    if rows.start == 0 and rows.stop == tensor.shape[0]:
+        return tensor
+    return tensor[rows]
+
+
 class SparseMQAInput:
     """Query rows whose physical top-k indices address the same KV tensor."""
 
@@ -91,7 +97,21 @@ class SparseMQAInput:
         )
 
     def select_query(self, q: torch.Tensor) -> torch.Tensor:
-        return q if self.topk.shape[0] == q.shape[0] else q[self.rows]
+        return _select_rows(q, self.rows)
+
+    def split_at(self, boundary: int) -> Iterator[SparseMQAInput]:
+        if not self.rows.start < boundary < self.rows.stop:
+            yield self
+            return
+        for rows in (slice(self.rows.start, boundary), slice(boundary, self.rows.stop)):
+            local = slice(rows.start - self.rows.start, rows.stop - self.rows.start)
+            indices = self.topk[local]
+            counts = self.valid_counts
+            yield SparseMQAInput(
+                rows,
+                self.kv_cache,
+                indices if counts is None else (indices, counts[local]),
+            )
 
 
 @dataclass
@@ -272,8 +292,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         return self.caches[layer_index]
 
     def physical_kv_cache(self, layer_index: int) -> torch.Tensor:
-        cache = self.cache(layer_index)
-        return cache.runtime.hot.attention_cache
+        return self.cache(layer_index).attention_cache
 
     def prepare_for_batch(self, layer_index: int, attn_metadata: Any | None) -> None:
         if layer_index == 0:
@@ -334,20 +353,6 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
                 yield slice(0, num_decode), KVSource.HOT
             yield slice(num_decode, num_tokens), KVSource.STAGED
 
-    def device_pages(
-        self, layer_index: int, num_reqs: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return resident pages and their table in request order."""
-        cache = self.cache(layer_index)
-        state_indices = cache.runtime.request_state_indices
-        assert cache.view is not None and cache.block_table is not None
-        assert state_indices is not None
-        return cache.view.cache, cache.block_table[state_indices[:num_reqs]]
-
-    def hot_unit_pages(self, layer_index: int) -> torch.Tensor:
-        runtime = self.cache(layer_index).runtime
-        return runtime.hot_units.view(-1, runtime.rows_per_unit, runtime.row_width)
-
     def mqa_inputs(
         self,
         layer_index: int,
@@ -359,7 +364,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         for rows, source in self.kv_batches(
             layer_index, topk.shape[0], attn_metadata.num_decode_tokens
         ):
-            indices = topk if rows.stop - rows.start == topk.shape[0] else topk[rows]
+            indices = _select_rows(topk, rows)
             if source is not KVSource.STAGED:
                 physical = self.convert_logical_to_physical_topk(
                     layer_index,
@@ -387,15 +392,8 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         self, layer_index: int, prefill: HiSparsePrefill | None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         assert prefill is not None
-        cache = self.cache(layer_index)
-        runtime = cache.runtime
-        plan = prefill.plan
-        host_rows = runtime.host_cache.view(-1, plan.block_size, runtime.row_width)
-        return (
-            cache.stage_prefill_rows(host_rows, plan),
-            plan.block_table,
-            prefill.req_ids,
-        )
+        kv = self.cache(layer_index).stage_prefill_rows(prefill.plan)
+        return kv, prefill.plan.block_table, prefill.req_ids
 
     def prefetch_fp8_kv(
         self,
@@ -406,12 +404,10 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
     ) -> Iterator[tuple[_Chunk, torch.Tensor]]:
         """Start the first gather now and wait only when its KV is consumed."""
         cache = self.cache(layer_index)
-        cache.ensure_prefill_gpu_sources(plan)
+        device_cache, host_cache = cache.prefill_sources(plan)
         stream = self.prefill_stream
         ready = self.prefill_ready_events[layer_index]
-        assert stream is not None and cache.view is not None
-        assert plan.gpu_row_ids is not None
-        device_cache = cache.view.cache
+        assert stream is not None and plan.gpu_row_ids is not None
 
         def gather(chunk: FP8PrefillChunk) -> torch.Tensor:
             start = chunk.req_start_idx
@@ -425,7 +421,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
                     plan.block_table[start : start + size],
                     chunk.workspace_starts,
                     size,
-                    host_cache=cache.runtime.host_cache,
+                    host_cache=host_cache,
                     host_row_ids=plan.row_ids,
                     device_row_ids=plan.gpu_row_ids,
                 )

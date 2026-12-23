@@ -392,6 +392,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         attention_layer = vllm_config.compilation_config.static_forward_context[
             layer_names[0]
         ]
+        self._has_hisparse_cache = (
+            getattr(attention_layer, "hisparse_cache", None) is not None
+        )
         layer_prefill_backend = (
             None if self.use_hisparse else attention_layer.prefill_backend
         )
@@ -610,7 +613,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         prefill_max_seq_len = 0
         prefill: SparseMLAPrefillMetadata | None = None
         hisparse_prefill = None
-        if num_prefills and self.use_hisparse:
+        if num_prefills and self._has_hisparse_cache:
             hisparse_prefill = HiSparsePrefill.build(
                 common_attn_metadata,
                 self.kv_cache_spec.block_size,
