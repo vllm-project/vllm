@@ -51,7 +51,14 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.models.qwen4_exp.amd import hyperconnection as hc_module
 from vllm.models.qwen4_exp.amd import model as model_module
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime import guards
+from vllm.models.qwen4_exp.amd.specialized_decode import hooks
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
+    DecodeConfig,
+    guards,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
+    decode as decode_module,
+)
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
@@ -333,6 +340,52 @@ def _check_separate_shared_expert_refused() -> None:
         model_module.Qwen4ExpDecoderLayer(config, "linear_attention", "model.layers.0")
 
 
+def _check_reload_refused(layout: str) -> None:
+    """The model's first `load_weights` (through the "copy" layout's second
+    copy of the experts) passes the reload guard; once the specialized decode
+    is built, a second one is refused before any weight changes."""
+    config = _make_config(
+        monokernel=True, hc_sp_replicated_moe_decode_layout=layout, **FLAG
+    )
+    config.model_config.head_dtype = torch.bfloat16  # read by the LM head's logits
+    rocm_aiter_moe.aiter_topK_meta_data = None
+    rocm_aiter_moe.init_aiter_topK_meta_data.cache_clear()
+    # The config check and the executor need gfx950; the guard reads only
+    # whether the executor was built.
+    with (
+        set_current_vllm_config(config),
+        patch.object(
+            hooks,
+            "specialized_decode_config",
+            lambda vllm_config: DecodeConfig(widths=(1,)),
+        ),
+    ):
+        lm = model_module.Qwen4ExpForCausalLM(vllm_config=config, prefix="")
+        for name, param in lm.named_parameters():
+            param.copy_(_seeded(name, param.shape))
+        checkpoint = {f"model.{k}": v for k, v in _checkpoint().items()}
+        lm.load_weights(iter(checkpoint.items()))
+    (layer,) = lm.model.layers
+    whole = layer.mlp.experts if layout == "shares" else layer.mlp.replicated["experts"]
+    down = [
+        checkpoint[f"model.layers.0.mlp.experts.{e}.down_proj.weight"] for e in range(E)
+    ]
+    down.append(checkpoint["model.layers.0.mlp.shared_expert.down_proj.weight"])
+    want = torch.stack(down).to(whole.routed_experts.w2_weight)
+    assert torch.equal(whole.routed_experts.w2_weight, want)
+    with patch.object(decode_module, "SpecializedDecode", lambda model, cfg: object()):
+        lm.build_specialized_decode()
+    before = {name: param.clone() for name, param in lm.named_parameters()}
+    reload = {name: weight + 1 for name, weight in checkpoint.items()}
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(RuntimeError, match="does not support reloading weights"),
+    ):
+        lm.load_weights(iter(reload.items()))
+    for name, param in lm.named_parameters():
+        assert torch.equal(param, before[name]), name
+
+
 def _run(rank: int, port: int, check) -> None:
     torch.set_num_threads(1)
     _patches()
@@ -401,3 +454,13 @@ def test_separate_shared_expert_is_refused() -> None:
     mp.spawn(
         _run, args=(get_open_port(), _check_separate_shared_expert_refused), nprocs=2
     )
+
+
+@pytest.mark.parametrize("layout", ["copy", "shares"])
+def test_weight_reload_refused_after_decode_build(layout: str) -> None:
+    """The reload guard (`check_specialized_decode_weight_reload`) lets the
+    model's first load through in either decode layout, "copy" teeing every
+    expert into `mlp.replicated.experts` as well, and refuses a later load,
+    which would leave the kernels' cached weight pointers stale."""
+    check = partial(_check_reload_refused, layout)
+    mp.spawn(_run, args=(get_open_port(), check), nprocs=2)
