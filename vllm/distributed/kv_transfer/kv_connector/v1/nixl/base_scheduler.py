@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     EngineId,
     clip_ssm_state_blocks,
+    sliding_window_transfer_blocks,
     yield_req_data,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -33,13 +34,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
-    SlidingWindowManager,
 )
 
 if TYPE_CHECKING:
@@ -147,19 +146,10 @@ class NixlBaseConnectorScheduler:
         # Requests tracked since the last heartbeat round, sent right away.
         self._new_heartbeat_reqs: set[tuple[EngineId, ReqId]] = set()
 
-        # Gather Sliding Window sizes for each kv cache group (if any) in number of
-        # blocks per KV cache group. This is used to clip the local attention window.
-        sw_sizes_tokens: list[tuple[int, int]] = [
-            (p.sliding_window, g.block_size)
-            if isinstance(p := g.manager_config.params, SlidingWindowManager.Params)
-            else (0, self.block_size)
-            for g in kv_cache_config.transfer_groups
-        ]
-        # cdiv(n_tokens, block_size) gives blocks/window; add 1 to conservatively
-        # account for boundary overlap eg window isn't fully aligned with blocks.
+        # Blocks of each transfer group's sliding window (0 if none), used to
+        # clip the local attention window.
         self.blocks_per_sw = [
-            cdiv(n_tokens, block_size) + 1 if n_tokens else 0
-            for n_tokens, block_size in sw_sizes_tokens
+            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
         ]
 
         # Trailing scratch slots that mamba managers co-allocate per request
@@ -196,6 +186,20 @@ class NixlBaseConnectorScheduler:
                 "bidirectional_kv_xfer", False
             )
         )
+        if (
+            self.is_bidirectional_kv_xfer_enabled
+            and vllm_config.cache_config.kv_cache_host_pinned
+        ):
+            # D->P pulls land in the producer's blocks: not validated with a
+            # host-pinned KV cache yet.
+            raise ValueError(
+                "kv_cache_host_pinned is not supported with bidirectional_kv_xfer yet."
+            )
+        if self.is_bidirectional_kv_xfer_enabled and self.use_host_buffer:
+            raise ValueError(
+                "Bidirectional KV transfer is not supported with "
+                "kv_buffer_device='cpu' (use_host_buffer=True)."
+            )
         self.decoder_kv_blocks_ttl = (
             vllm_config.kv_transfer_config.get_from_extra_config(
                 "decoder_kv_blocks_ttl", 480

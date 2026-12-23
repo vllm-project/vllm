@@ -92,7 +92,6 @@ import os
 import select
 import signal
 import socket
-import time
 from collections.abc import Callable, Iterable
 
 import torch
@@ -117,10 +116,18 @@ from vllm.distributed.device_communicators.flashinfer_all_reduce import (
 from vllm.logger import configure_logging, init_logger
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
+from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+    is_flashinfer_autotune_enabled,
+)
 from vllm.platforms import current_platform
 from vllm.preload.ipc_backends.base import StorageEntry, StorageRecord
 from vllm.preload.ipc_backends.memfd_storage import collect_shared_host_entries
 from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
+from vllm.preload.model_share import (
+    ModelShareEngine,
+    abort_async_model_load,
+    wait_for_async_model_load,
+)
 from vllm.preload.protocol import (
     WeightCacheKey,
     WeightCacheState,
@@ -131,21 +138,17 @@ from vllm.preload.protocol import (
     get_socket_path,
     verify_peer_is_owner,
 )
-from vllm.preload.transport import SeedConfig, SeedTransport
+from vllm.preload.transport import SeedConfig
 from vllm.preload.utils import (
     DaemonRole,
-    build_weight_cache_key,
     collect_tensors,
     export_model_attrs,
     exported_weight_bytes,
     format_daemon_role,
     is_draft_model_cacheable,
+    warmup_runner,
 )
-from vllm.preload.warmup_cache.base import WarmupCache
-from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
-from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
-from vllm.preload.weight_seed.loader import load_peer_model
-from vllm.preload.weight_seed.seed import WEIGHT_COPY_LEASE_TIMEOUT_S, WeightShardSeed
+from vllm.preload.weight_seed.seed import WEIGHT_COPY_LEASE_TIMEOUT_S
 from vllm.preload.weight_seed.utils import build_manifest
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -180,14 +183,6 @@ class WeightCacheDaemon:
             raise ValueError("The weight cache daemon does not support EPLB.")
         self.seed_config = seed_config or SeedConfig()
         warmup_cache_stores = tuple(warmup_cache_stores)
-        self.warmup_caches: list[WarmupCache] = [
-            FlashInferWarmupCache(warmup_cache_stores),
-            CompileArtifactWarmupCache(warmup_cache_stores),
-        ]
-        self.weight_seed = WeightShardSeed(self)
-        self.d2d = SeedTransport(
-            [*self.warmup_caches, self.weight_seed], self.seed_config
-        )
         self.tp_size = parallel_config.tensor_parallel_size
         self.pp_size = parallel_config.pipeline_parallel_size
         ranks_per_dp = self.pp_size * self.tp_size
@@ -230,17 +225,57 @@ class WeightCacheDaemon:
         self.state: WeightCacheState | None = None
         # Engine watch connections, held open for the daemon's lifetime.
         self._watchers: list[socket.socket] = []
+        self._warmup_cache_stores = warmup_cache_stores
         # Fingerprint before loading: process_weights_after_loading may
-        # mutate hf_config.quantization_config. Built by the shared helper
-        # so the peer loader requests exactly the shard fingerprinted here.
-        self.cache_key = build_weight_cache_key(
-            vllm_config, self.model_config, is_draft=is_draft
+        # mutate hf_config.quantization_config.
+        self.model_share = ModelShareEngine(
+            self.vllm_config,
+            self.model_config,
+            self.seed_config,
+            global_rank=global_rank,
+            role=self.role,
+            device_index=self.device_index,
+            is_draft=is_draft,
+            ipc_backend=self.backend,
+            warmup_cache_stores=warmup_cache_stores,
+            compile_cache_adopt_timeout_s=300.0,
         )
+        self.cache_key = self.model_share.cache_key
+        self.d2d = self.model_share.transport
 
     def warmup(self) -> None:
-        """Run each warmup cache's pass (adopting remote caches via D2D)."""
-        for cache in self.warmup_caches:
-            cache.warmup(self, self.d2d)
+        """Pull warmup caches, run daemon kernel warmups, and push caches."""
+        assert self.model is not None
+        vllm_config = self.vllm_config
+        allow_warmup = not is_draft_model_cacheable(vllm_config.speculative_config)
+        run_flashinfer = allow_warmup and is_flashinfer_autotune_enabled(vllm_config)
+        run_aiter = (
+            allow_warmup
+            and bool(self._warmup_cache_stores)
+            and current_platform.is_rocm()
+            and bool(os.environ.get("TRITON_CACHE_DIR"))
+            and vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup
+        )
+        if run_flashinfer or run_aiter:
+            from vllm.model_executor.warmup.kernel_warmup import (
+                flashinfer_autotune,
+                rocm_aiter_gemm_warmup,
+            )
+
+            with warmup_runner(self) as runner:
+                if run_flashinfer:
+                    self.model_share.pull_before_warmup(self.model)
+                    # The runner requires skip_attn when no KV cache exists.
+                    flashinfer_autotune(runner, skip_attn=True)
+                    logger.info(
+                        "Weight cache %s daemon rank %d tuned FlashInfer; the tuned "
+                        "configs are in the on-disk autotune cache",
+                        self.role,
+                        self.global_rank,
+                    )
+                if run_aiter:
+                    rocm_aiter_gemm_warmup(runner, skip_attn=True)
+        self.model_share.push_warmup_caches()
 
     def load_model(self) -> None:
         torch.accelerator.set_device_index(self.device_index)
@@ -259,8 +294,7 @@ class WeightCacheDaemon:
             with set_current_vllm_config(self.vllm_config):
                 ensure_model_parallel_initialized(self.tp_size, self.pp_size)
             return
-        for cache in self.warmup_caches:
-            cache.adopt_before_load(self, self.d2d)
+        self.model_share.pull_before_load()
         with set_current_vllm_config(self.vllm_config):
             ensure_model_parallel_initialized(self.tp_size, self.pp_size)
             with single_pp_stage() if self.is_draft else contextlib.nullcontext():
@@ -281,6 +315,7 @@ class WeightCacheDaemon:
     def capture_state(self) -> None:
         """Materialize canonical post-warmup storages and drop the model."""
         assert self.model is not None
+        wait_for_async_model_load(self.model)
         tensors, kinds, aliases = collect_tensors(self.model)
         manifest, source_storages = build_manifest(tensors, kinds)
         attrs = export_model_attrs(self.model)
@@ -313,6 +348,7 @@ class WeightCacheDaemon:
             aliases=aliases,
             attrs=attrs,
         )
+        self.model_share.share(self.state)
 
     def release_distributed(self) -> None:
         """Release process groups and BLAS workspaces after loading and warmup.
@@ -365,19 +401,7 @@ class WeightCacheDaemon:
         # engine's worker init.
         init_workspace_manager(target_device)
         if self.d2d.seeds_weights:
-            # The daemon is both ends of the weights kind: it fetches this
-            # rank's shard from its source over its own D2D endpoint, and
-            # load_peer_model installs the payload into a model.
-            payload = self.d2d.fetch(self.weight_seed, self)
-            # The weights kind answers a payload or an error, never a miss.
-            assert payload is not None
-            return load_peer_model(
-                vllm_config,
-                model_config,
-                is_draft=self.is_draft,
-                payload=payload,
-                transport=self.d2d,
-            )
+            return self.model_share.load_model()
         loader = get_model_loader(load_config)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
@@ -418,7 +442,6 @@ class WeightCacheDaemon:
         server.bind(socket_path)
         os.chmod(socket_path, 0o600)
         server.listen()
-        self.d2d.start_listener()
         logger.info(
             "Weight cache %s daemon rank %d serving on %s",
             self.role,
@@ -449,29 +472,27 @@ class WeightCacheDaemon:
                 with contextlib.suppress(OSError):
                     send_msg(conn, {"status": "error", "message": str(e)})
 
-    def _drain_shutdown_clients(self, server: socket.socket) -> None:
-        self.weight_seed.start_release()
-        deadline = time.monotonic() + WEIGHT_COPY_LEASE_TIMEOUT_S
-        # Keep accepting local lease acknowledgements until the source
-        # registrations and weights are safe to tear down.
-        while self.weight_seed.active_copies and time.monotonic() < deadline:
+    def _shutdown(self, server: socket.socket, socket_path: str, lock_fd: int) -> None:
+        server.settimeout(0.5)
+
+        def _accept_once() -> None:
             try:
                 conn, _ = server.accept()
             except TimeoutError:
-                continue
+                return
             conn.settimeout(5.0)
             self._serve_connection(conn)
-        self.weight_seed.finish_release()
 
-    def _shutdown(self, server: socket.socket, socket_path: str, lock_fd: int) -> None:
-        server.settimeout(0.5)
         try:
-            self._drain_shutdown_clients(server)
+            self.model_share.shutdown(
+                drain=_accept_once,
+                timeout_s=WEIGHT_COPY_LEASE_TIMEOUT_S,
+                raise_on_timeout=True,
+            )
         finally:
             server.close()
             for watcher in self._watchers:
                 watcher.close()
-            self.d2d.close()
             if os.path.exists(socket_path):
                 os.unlink(socket_path)
             os.close(lock_fd)
@@ -632,11 +653,12 @@ def _run_daemon(
     if not daemon.serves_model:
         daemon.release_distributed()
         return
-    daemon.warmup()
-    daemon.capture_state()
-    # FlashInfer warmup has populated the compiler caches before the source
-    # listener becomes available to target daemons.
-    daemon.d2d.start_listener()
+    try:
+        daemon.warmup()
+        daemon.capture_state()
+    except BaseException:
+        abort_async_model_load(daemon.model)
+        raise
     daemon.release_distributed()
     daemon.serve_forever(
         ready_callback=lambda: ready_queue.put((daemon.role, daemon.global_rank))

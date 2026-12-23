@@ -137,7 +137,7 @@ impl MistralToolParser {
     /// Apply one parsed event to parser state and output.
     fn apply_event(&mut self, event: MistralEvent, output: &mut ToolParserOutput) {
         match event {
-            MistralEvent::Text { len } => output.push_text(&self.buffer.text[..len]),
+            MistralEvent::Text { len } => output.push_text_prefix(&self.buffer, len),
             MistralEvent::ToolCallStart => self.mode = MistralMode::Name,
             MistralEvent::Name {
                 name,
@@ -202,7 +202,7 @@ impl ToolParser for MistralToolParser {
             })?
         {
             self.apply_event(event, output);
-            let _ = self.buffer.drain_prefix(consumed_len);
+            self.buffer.discard_prefix(consumed_len);
         }
 
         Ok(())
@@ -211,7 +211,7 @@ impl ToolParser for MistralToolParser {
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
         match self.mode {
-            MistralMode::Text => output.push_text(&self.buffer.text),
+            MistralMode::Text => output.push_text(self.buffer.take()),
             // Only whitespace can be left over after a complete call.
             MistralMode::BetweenCalls => {}
             MistralMode::Name | MistralMode::CallId { .. } | MistralMode::Arguments { .. } => {
@@ -222,11 +222,11 @@ impl ToolParser for MistralToolParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = MistralMode::Text;
         self.emitted_tool_count = 0;
         self.call_ids.clear();
-        std::mem::take(&mut self.buffer).text
+        std::mem::take(&mut self.buffer)
     }
 }
 
@@ -466,20 +466,15 @@ mod tests {
 
     #[test]
     fn mistral_without_args_token_parses_json_arrays() {
-        let tokenizer = TestTokenizer::new().with_special_token(TOOL_CALLS, 256);
+        let tokenizer = Arc::new(TestTokenizer::new().with_special_token(TOOL_CALLS, 256));
         let mut parser = MistralToolParser::create(ToolParserContext {
             tools: &test_tools(),
-            tokenizer: Arc::new(tokenizer),
+            tokenizer: tokenizer.clone(),
         })
         .unwrap();
-        let mut output = ToolParserOutput::default();
         let text = r#"[TOOL_CALLS] [{"name": "add", "arguments": {"x": 1}}]"#;
-        parser
-            .parse_into(vllm_tokenizer::DecodedText::unattributed(text), &mut output)
-            .unwrap();
-        output.append(parser.finish().unwrap());
-
-        let output = output.coalesce();
+        assert!(parser.preserve_special_tokens());
+        let output = collect_attributed_stream(parser.as_mut(), tokenizer.as_ref(), &[text]);
         assert_eq!(output.calls()[0].name.as_deref(), Some("add"));
         assert_eq!(output.calls()[0].arguments, r#"{"x": 1}"#);
     }
