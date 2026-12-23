@@ -130,30 +130,22 @@ target "openai-ubuntu2404" {
 }
 
 # Ubuntu 26.04 targets
-#
-# gdrcopy has no Ubuntu 26.04 package yet, so these targets build without it.
-# The base image and Python environment are otherwise identical.
+target "_ubuntu2604" {
+  args = {
+    UBUNTU_VERSION       = "26.04"
+    RUNTIME_CUDA_VERSION = "13.3.1"
+    GDRCOPY_CUDA_VERSION = "13.3"
+    GDRCOPY_OS_VERSION   = "Ubuntu26_04"
+    GDRCOPY_VERSION      = "2.6-1"
+  }
+}
 
 target "test-ubuntu2604" {
-  inherits = ["_common", "_labels"]
-  target   = "test"
+  inherits = ["test", "_ubuntu2604"]
   tags     = ["vllm:test-ubuntu26.04"]
-  args = {
-    UBUNTU_VERSION          = "26.04"
-    GDRCOPY_OS_VERSION      = "Ubuntu24_04"
-    INSTALL_GDRCOPY         = "false"
-  }
-  output = ["type=docker"]
 }
 
 target "openai-ubuntu2604" {
-  inherits = ["_common", "_labels"]
-  target   = "vllm-openai"
+  inherits = ["openai", "_ubuntu2604"]
   tags     = ["vllm:openai-ubuntu26.04"]
-  args = {
-    UBUNTU_VERSION          = "26.04"
-    GDRCOPY_OS_VERSION      = "Ubuntu24_04"
-    INSTALL_GDRCOPY         = "false"
-  }
-  output = ["type=docker"]
 }

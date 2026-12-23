@@ -99,8 +99,10 @@ ARG EFA_INSTALLER_SHA256=83993044fa4df3dc2f8b5c2f7051d61b9689441be023a2c92ea51d3
 
 # Build wheels against the same glibc floor as PyTorch's published wheels.
 ARG BUILD_BASE_IMAGE=pytorch/manylinux2_28-builder:cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e
-# Using cuda base image with minimal dependencies necessary for JIT compilation (FlashInfer, DeepGEMM, EP kernels)
-ARG FINAL_BASE_IMAGE=nvidia/cuda:${CUDA_VERSION}-base-ubuntu${UBUNTU_VERSION}
+# Ubuntu 26.04 needs a newer CUDA runtime than the builder and PyTorch wheels.
+ARG RUNTIME_CUDA_VERSION=${CUDA_VERSION}
+# Use a minimal CUDA base image for JIT compilation (FlashInfer, DeepGEMM, EP kernels).
+ARG FINAL_BASE_IMAGE=nvidia/cuda:${RUNTIME_CUDA_VERSION}-base-ubuntu${UBUNTU_VERSION}
 
 # By parameterizing the Deadsnakes repository URL, we allow third-party to use
 # their own mirror. When doing so, we don't benefit from the transparent
@@ -687,6 +689,8 @@ ARG INSTALL_RUBIN_PRERELEASE
 ARG TARGETPLATFORM
 ARG max_jobs=2
 ARG CUDA_VERSION
+ARG RUNTIME_CUDA_VERSION
+ARG UBUNTU_VERSION
 ARG PYTHON_VERSION
 ARG NCCL_VERSION
 ARG CUBLAS_VERSION
@@ -698,14 +702,16 @@ ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /vllm-workspace
 
 # Install Python and system dependencies
-RUN apt-get update -y \
+RUN turbojpeg=libturbojpeg \
+    && if [ "${UBUNTU_VERSION}" = "26.04" ]; then turbojpeg=libturbojpeg0; fi \
+    && apt-get update -y \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         software-properties-common \
         curl \
         sudo \
         ffmpeg \
-        libturbojpeg \
+        "${turbojpeg}" \
         libwebp7 \
         libsm6 \
         libxext6 \
@@ -717,7 +723,8 @@ RUN apt-get update -y \
             sudo chmod 644 /etc/apt/keyrings/deadsnakes.gpg ; \
             echo "deb [signed-by=/etc/apt/keyrings/deadsnakes.gpg] ${DEADSNAKES_MIRROR_URL} $(lsb_release -cs) main" > /etc/apt/sources.list.d/deadsnakes.list ; \
         fi ; \
-    else \
+    # Ubuntu 26.04 ships Python 3.14 in the distribution archive.
+    elif [ "${UBUNTU_VERSION}" != "26.04" ] || [ "${PYTHON_VERSION}" != "3.14" ]; then \
         for i in 1 2 3; do \
             add-apt-repository -y ppa:deadsnakes/ppa && break || \
             { echo "Attempt $i failed, retrying in 5s..."; sleep 5; }; \
@@ -739,7 +746,7 @@ RUN apt-get update -y \
 
 # Install CUDA development tools for runtime JIT compilation
 # (FlashInfer, DeepGEMM, EP kernels all require compilation at runtime)
-RUN CUDA_VERSION_DASH=$(echo $CUDA_VERSION | cut -d. -f1,2 | tr '.' '-') && \
+RUN CUDA_VERSION_DASH=$(echo "$RUNTIME_CUDA_VERSION" | cut -d. -f1,2 | tr '.' '-') && \
     apt-get update -y && \
     apt-get install -y --no-install-recommends --allow-change-held-packages \
         cuda-nvcc-${CUDA_VERSION_DASH} \
@@ -954,20 +961,16 @@ RUN if [ "$(printf '%s\n' 13.4 "${CUDA_VERSION}" | sort -V | head -n1)" = "13.4"
 # TODO (huydhn): There is no prebuilt gdrcopy package on 12.9 at the moment
 ARG GDRCOPY_CUDA_VERSION=12.8
 ARG GDRCOPY_OS_VERSION=Ubuntu24_04
-ARG INSTALL_GDRCOPY=true
+ARG GDRCOPY_VERSION
 COPY tools/install_gdrcopy.sh /tmp/install_gdrcopy.sh
 RUN set -eux; \
-    if [ "${INSTALL_GDRCOPY}" != "true" ]; then \
-      echo "Skipping gdrcopy (INSTALL_GDRCOPY=${INSTALL_GDRCOPY})"; \
-    else \
-      case "${TARGETPLATFORM}" in \
-        linux/arm64) UUARCH="aarch64" ;; \
-        linux/amd64) UUARCH="x64" ;; \
-        *) echo "Unsupported TARGETPLATFORM: ${TARGETPLATFORM}" >&2; exit 1 ;; \
-      esac; \
-      /tmp/install_gdrcopy.sh "${GDRCOPY_OS_VERSION}" "${GDRCOPY_CUDA_VERSION}" "${UUARCH}" && \
-      rm /tmp/install_gdrcopy.sh; \
-    fi
+    case "${TARGETPLATFORM}" in \
+      linux/arm64) UUARCH="aarch64" ;; \
+      linux/amd64) UUARCH="x64" ;; \
+      *) echo "Unsupported TARGETPLATFORM: ${TARGETPLATFORM}" >&2; exit 1 ;; \
+    esac; \
+    /tmp/install_gdrcopy.sh "${GDRCOPY_OS_VERSION}" "${GDRCOPY_CUDA_VERSION}" "${UUARCH}" && \
+    rm /tmp/install_gdrcopy.sh
 
 # Install the API server extras here so a new vLLM wheel does not reinstall them.
 # gguf reads NVFP4 GGUF checkpoints, e.g. RecursiveSI/flint-nvfp4-gguf.
@@ -993,6 +996,9 @@ ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib64:${LD_LIBRARY_PATH}
 # Stable dependencies for the unit testing image
 FROM vllm-runtime-base AS test-deps
 
+# Redeclare CUDA_VERSION for wheel installs. Each FROM restores the NVIDIA
+# image's CUDA_VERSION, which can differ from the PyTorch wheel version.
+ARG CUDA_VERSION
 ARG PIP_INDEX_URL UV_INDEX_URL
 ARG PIP_EXTRA_INDEX_URL UV_EXTRA_INDEX_URL
 ARG PIP_KEYRING_PROVIDER UV_KEYRING_PROVIDER
@@ -1126,6 +1132,7 @@ RUN --mount=type=bind,from=extensions-build,src=/tmp/ep_kernels_workspace/dist,t
 # Split the installed wheel into native, Rust and Python files.
 FROM test-deps AS test-wheel
 
+ARG CUDA_VERSION
 COPY tools/ci/split_vllm_install.py /tmp/split_vllm_install.py
 COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
 # Only vLLM files reach the final stage. Reject changes to other packages.
@@ -1185,6 +1192,7 @@ ENV VLLM_GPU_SYNC_CHECK=error
 #################### STAGE: vllm-base ####################
 FROM vllm-runtime-base AS vllm-base
 
+ARG CUDA_VERSION
 ARG PIP_INDEX_URL UV_INDEX_URL
 ARG PIP_EXTRA_INDEX_URL UV_EXTRA_INDEX_URL
 ARG PIP_KEYRING_PROVIDER UV_KEYRING_PROVIDER

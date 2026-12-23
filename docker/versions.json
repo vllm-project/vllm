@@ -28,6 +28,9 @@
     "BUILD_BASE_IMAGE": {
       "default": "pytorch/manylinux2_28-builder:cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e"
     },
+    "RUNTIME_CUDA_VERSION": {
+      "default": "13.2.1"
+    },
     "FINAL_BASE_IMAGE": {
       "default": "nvidia/cuda:13.2.1-base-ubuntu24.04"
     },
@@ -84,9 +87,6 @@
     },
     "GDRCOPY_OS_VERSION": {
       "default": "Ubuntu24_04"
-    },
-    "INSTALL_GDRCOPY": {
-      "default": "true"
     },
     "TIMM_VERSION": {
       "default": ">=1.0.17"

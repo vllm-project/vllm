@@ -298,17 +298,6 @@ release tags are no longer published. Use `latest` or `v<version>` instead of
 use `latest-x86_64` / `latest-aarch64` or `v<version>-x86_64` /
 `v<version>-aarch64`.
 
-To build an image on Ubuntu 26.04 instead, use the `openai-ubuntu2604` bake
-target:
-
-```bash
-cd docker && docker buildx bake openai-ubuntu2604
-```
-
-Ubuntu 26.04 images are currently built without gdrcopy because NVIDIA does
-not publish a 26.04 package yet. GPUDirect RDMA through gdrcopy is therefore
-unavailable in that image; everything else is unchanged.
-
 ```bash
 docker run --runtime nvidia --gpus all \
     -v ~/.cache/huggingface:/root/.cache/huggingface \
@@ -413,6 +402,19 @@ DOCKER_BUILDKIT=1 docker build . \
     *   **Override commit**: To use wheels from a specific commit, provide the `--build-arg VLLM_PRECOMPILED_WHEEL_COMMIT=<commit_hash>` argument.
 
     For a detailed explanation, refer to the documentation on 'Set up using Python-only build (without compilation)' part in [Build wheel from source](https://docs.vllm.ai/en/latest/contributing/ci/nightly_builds/#precompiled-wheels-usage), these args are similar.
+
+#### Building an Ubuntu 26.04 image
+
+From the repository root, build the Ubuntu 26.04 server image with Docker Bake:
+
+```bash
+docker buildx bake -f docker/docker-bake.hcl openai-ubuntu2604
+```
+
+This creates `vllm:openai-ubuntu26.04`. Use `test-ubuntu2604` for the test image.
+Both targets use the CUDA 13.3.1 runtime and GDRCopy 2.6 on Ubuntu 26.04
+while keeping the same CUDA 13.2 build toolchain and PyTorch wheels as the
+default Ubuntu 24.04 targets.
 
 #### Building vLLM's Docker Image from Source for Arm64/aarch64
 

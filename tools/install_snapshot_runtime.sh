@@ -36,10 +36,15 @@ snapshot_build_deps=(
     libnftables-dev
     uuid-dev
 )
+# Keep the runtime library required by CRIU when libnet1-dev is purged.
+libnet_runtime=libnet1
+if [[ "${UBUNTU_VERSION:-}" == "26.04" ]]; then
+    libnet_runtime=libnet9
+fi
 snapshot_runtime_deps=(
     libbsd0
     libcap2
-    libnet1
+    "$libnet_runtime"
     libnl-3-200
     libnl-route-3-200
     libprotobuf-c1
