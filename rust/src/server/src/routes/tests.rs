@@ -46,7 +46,9 @@ use vllm_engine_core_client::protocol::output::{
     RequestError, StopReason, UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
-use vllm_engine_core_client::protocol::stats::PrefillStats;
+use vllm_engine_core_client::protocol::stats::{
+    PrefillStats, QueuedWorkload, SchedulerIterationDetails, SchedulerStats,
+};
 use vllm_engine_core_client::protocol::tensor::{WireNdArray, WireTensor};
 use vllm_engine_core_client::protocol::utility::{
     EngineCoreUtilityRequest, UtilityOutput, UtilityResultEnvelope,
@@ -693,13 +695,9 @@ fn render_fake_message_content(
     message: &ChatMessage,
     placeholder: &str,
 ) -> vllm_chat::Result<String> {
-    match message {
-        ChatMessage::System { content }
-        | ChatMessage::Developer { content, .. }
-        | ChatMessage::User { content }
-        | ChatMessage::ToolResponse { content, .. }
-        | ChatMessage::Custom { content, .. } => render_fake_content(content, placeholder),
-        ChatMessage::Assistant { .. } => message.text_content(),
+    match message.content() {
+        Some(content) => render_fake_content(content, placeholder),
+        None => message.text_content(),
     }
 }
 
@@ -7758,10 +7756,43 @@ async fn skip_special_tokens_defaults_to_generation_config() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn non_stream_chat_image_url_reaches_engine_mm_features() {
+async fn non_stream_chat_retries_image_url_before_sending_mm_features() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::get;
+    use base64::Engine as _;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let media = axum::Router::new().route(
+        "/image.png",
+        get({
+            let attempts = Arc::clone(&attempts);
+            async move || {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Vec::new());
+                }
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1)
+                    .unwrap();
+                (StatusCode::OK, png)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+    let origin = tokio::spawn(async move { axum::serve(listener, media).await.unwrap() });
+
     let (app, engine_task) = test_app_with_backend_and_engine_request_check(
         Arc::new(FakeChatBackend::with_multimodal_model_info(
-            qwen_multimodal_model_info(),
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                Default::default(),
+                &vllm_chat::multimodal::MediaAccess {
+                    allowed_domains: Some(vec!["127.0.0.1".to_string()]),
+                    fetch_max_retries: 1,
+                    ..Default::default()
+                },
+            ),
         )),
         |request| {
             let prompt_token_ids = decode_prompt_token_ids(request).expect("prompt token ids");
@@ -7801,7 +7832,7 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
                                 {
                                     "type": "image_url",
                                     "image_url": {
-                                        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                                        "url": url,
                                         "detail": "original"
                                     },
                                     "uuid": "image-1"
@@ -7816,6 +7847,8 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
         .await
         .expect("call app");
 
+    origin.abort();
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     engine_task.await.expect("mock engine task");
@@ -12633,6 +12666,164 @@ async fn non_stream_completions_still_succeed() {
 
     assert_eq!(response.status(), StatusCode::OK);
     engine_task.await.expect("mock engine task");
+}
+
+/// A non-streaming chat or completions response carries an ORCA
+/// `endpoint-load-metrics` header in the format the request names, built from
+/// the engine's latest scheduler stats; it is left out when there are none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_non_stream_responses_report_orca_load_metrics() {
+    struct Case {
+        format: Option<&'static str>,
+        stream: bool,
+        send_stats: bool,
+        engine_core_client: bool,
+        status: StatusCode,
+        header: Option<&'static str>,
+    }
+    let ok = |format, header| Case {
+        format,
+        stream: false,
+        send_stats: true,
+        engine_core_client: true,
+        status: StatusCode::OK,
+        header,
+    };
+    let cases = [
+        ok(None, None),
+        ok(
+            Some("TEXT"),
+            Some(
+                "TEXT named_metrics.num_requests_running=4, \
+                 named_metrics.num_requests_waiting=3, \
+                 named_metrics.kv_cache_usage_perc=0.25, named_metrics.step_latency_ms=12.5, \
+                 named_metrics.prefill_tokens_queued=300",
+            ),
+        ),
+        ok(
+            Some("json"),
+            Some(
+                r#"JSON {"named_metrics":{"num_requests_running":4,"num_requests_waiting":3,"kv_cache_usage_perc":0.25,"step_latency_ms":12.5,"prefill_tokens_queued":300}}"#,
+            ),
+        ),
+        Case {
+            stream: true,
+            ..ok(Some("TEXT"), None)
+        },
+        Case {
+            send_stats: false,
+            ..ok(Some("TEXT"), None)
+        },
+        // A provided `Llm`, whose engines the server does not see.
+        Case {
+            engine_core_client: false,
+            ..ok(Some("TEXT"), None)
+        },
+        Case {
+            status: StatusCode::BAD_REQUEST,
+            ..ok(Some("xml"), None)
+        },
+    ];
+    for endpoint in ["/v1/chat/completions", "/v1/completions"] {
+        for case in &cases {
+            let ipc = IpcNamespace::new().expect("create ipc namespace");
+            let handshake_address = ipc.handshake_endpoint();
+            let submits = case.status == StatusCode::OK;
+            let send_stats = case.send_stats;
+            let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+                handshake_address.clone(),
+                // Engine index 0, so the client records this engine's stats.
+                0u16.to_le_bytes().to_vec(),
+                move |dealer, push| {
+                    boxed_test_future(async move {
+                        if !submits {
+                            return;
+                        }
+                        let add = recv_engine_message(dealer).await;
+                        let request = decode_add_request(&add);
+                        if send_stats {
+                            let stats = SchedulerStats {
+                                num_running_reqs: 4,
+                                num_waiting_reqs: 2,
+                                num_skipped_waiting_reqs: 1,
+                                kv_cache_usage: 0.25,
+                                iteration_records: vec![SchedulerIterationDetails {
+                                    elapsed_ms: Some(12.5),
+                                    ..Default::default()
+                                }],
+                                queued_workload: Some(QueuedWorkload {
+                                    sum_prefill_tokens: 300,
+                                }),
+                                ..Default::default()
+                            };
+                            let outputs = RequestBatchOutputs {
+                                scheduler_stats: Some(Box::new(stats)),
+                                ..Default::default()
+                            };
+                            send_outputs(push, outputs.into()).await;
+                        }
+                        send_outputs(
+                            push,
+                            engine_outputs_for_request(
+                                &request.request_id,
+                                default_stream_output_specs(),
+                            ),
+                        )
+                        .await;
+                    })
+                },
+            ));
+            let client = EngineCoreClient::connect(
+                EngineCoreClientConfig::new_single(handshake_address)
+                    .with_model_name("test-model")
+                    .with_local_input_output_addresses(
+                        Some(ipc.input_endpoint()),
+                        Some(ipc.output_endpoint()),
+                    ),
+            )
+            .await
+            .expect("connect client");
+            let chat =
+                ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
+            let mut state = AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat);
+            if case.engine_core_client {
+                state = state.with_engine_core_client();
+            }
+            let mut app = build_router(Arc::new(state));
+
+            let mut body = json!({"stream": case.stream});
+            if endpoint == "/v1/chat/completions" {
+                body["messages"] = json!([{"role": "user", "content": "hi"}]);
+            } else {
+                body["prompt"] = json!("hi");
+            }
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(endpoint)
+                .header("content-type", "application/json");
+            if let Some(format) = case.format {
+                request = request.header("endpoint-load-metrics-format", format);
+            }
+            let response = app
+                .call(request.body(Body::from(body.to_string())).expect("build request"))
+                .await
+                .expect("call app");
+            let status = response.status();
+            let header = response
+                .headers()
+                .get("endpoint-load-metrics")
+                .map(|value| value.to_str().expect("ascii header").to_string());
+            to_bytes(response.into_body(), usize::MAX).await.expect("drain response");
+            engine_task.await.expect("mock engine task");
+            let context = format!(
+                "{endpoint} format={:?} stream={} stats={} engine_core_client={}",
+                case.format, case.stream, case.send_stats, case.engine_core_client
+            );
+            assert_eq!(status, case.status, "{context}");
+            assert_eq!(header.as_deref(), case.header, "{context}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
