@@ -147,11 +147,21 @@ impl ChatRequestProcessor {
     }
 
     /// Rewrite the typed reasoning effort; `chat_template_kwargs` is left as-is.
+    ///
+    /// `none` without an entry, or mapped to `auto`, becomes the renderer's
+    /// fallback if it cannot turn reasoning off.
     fn map_reasoning_effort(&self, request: &mut ChatRequest) {
-        if let Some(EffortValue::String(effort)) = &mut request.chat_options.reasoning_effort
-            && let Some(mapped) = self.reasoning_effort_map.get(effort.as_str())
-        {
-            *effort = mapped.clone();
+        let Some(EffortValue::String(effort)) = &mut request.chat_options.reasoning_effort else {
+            return;
+        };
+        let mapped = match self.reasoning_effort_map.get(effort.as_str()).map(String::as_str) {
+            None | Some("auto") if effort == "none" => {
+                self.backend.chat_renderer().none_effort_fallback()
+            }
+            mapped => mapped,
+        };
+        if let Some(mapped) = mapped {
+            *effort = mapped.to_owned();
         }
     }
 
@@ -224,15 +234,30 @@ impl ChatRequestProcessor {
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
             let _permit = self.acquire_media_permit().await;
-            info.append_multimodal(
-                &mut features,
-                raw,
-                token_ids,
-                model_dtype,
-                self.max_model_len,
-                mm_cache,
-            )
-            .await?;
+            match raw {
+                multimodal::RawMedia::Unexpanded(parts) => {
+                    info.append_multimodal(
+                        &mut features,
+                        parts,
+                        token_ids,
+                        model_dtype,
+                        self.max_model_len,
+                        mm_cache,
+                    )
+                    .await?;
+                }
+                multimodal::RawMedia::AtPlaceholders(items) => {
+                    info.append_raw_at_placeholders(
+                        &mut features,
+                        items,
+                        token_ids,
+                        model_dtype,
+                        self.max_model_len,
+                        mm_cache,
+                    )
+                    .await?;
+                }
+            }
         }
         Ok(Some(features))
     }

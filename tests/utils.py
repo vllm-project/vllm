@@ -28,6 +28,7 @@ import anthropic
 import cloudpickle
 import httpx
 import openai
+import psutil
 import pytest
 import requests
 import torch
@@ -826,6 +827,19 @@ class RemoteLaunchRenderServer(RemoteVLLMServer):
         pass  # No GPU used
 
 
+def find_server_process(server: RemoteVLLMServer, process_name: str) -> psutil.Process:
+    """Return the server's only descendant with `process_name` in its command line."""
+    processes = []
+    for p in psutil.Process(server.proc.pid).children(recursive=True):
+        # Skip descendants that already exited: cmdline() raises ZombieProcess
+        # if unreaped, NoSuchProcess if reaped. A dead target still fails below.
+        with contextlib.suppress(psutil.ZombieProcess, psutil.NoSuchProcess):
+            if process_name in " ".join(p.cmdline()):
+                processes.append(p)
+    assert len(processes) == 1, f"expected 1 {process_name} proc, found: {processes}"
+    return processes[0]
+
+
 class RemoteOpenAIServerCustom(RemoteOpenAIServer):
     """Launch test server with custom child process."""
 
@@ -1474,6 +1488,9 @@ def multi_process_parallel(
     # declare the available GPUs explicitly to avoid that dependency.
     if current_platform.is_xpu():
         ray_init_kwargs["num_gpus"] = current_platform.device_count()
+    # Ray's metrics export thread outlives ray.shutdown() and can crash the
+    # process at exit (ray-project/ray#69152); these clusters do not need it.
+    monkeypatch.setenv("RAY_enable_open_telemetry", "0")
     ray.init(runtime_env={"env_vars": env_vars}, **ray_init_kwargs)
 
     distributed_init_port = get_open_port()
