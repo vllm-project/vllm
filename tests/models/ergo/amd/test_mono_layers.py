@@ -55,6 +55,8 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
     with set_current_vllm_config(vc):
         mono = M.make_mono(vc, model, ROWS)
     assert [k.tpx for k in mono.keys.values()] == [tpx and s <= 15 for s in ROWS]
+    row_owners = [k.row_owners for k in mono.keys.values()]
+    assert row_owners == [s > 4 and not k.tpx for s, k in mono.keys.items()]
     tpx_norm_scales = [mono.tpx_tensors[i]["enorm"] for i in M.MOE_LAYERS if tpx]
     tpx_saved = [t.clone() for t in tpx_norm_scales]
     assert all(model.layers[i].mono is mono for i in M.MOE_LAYERS)

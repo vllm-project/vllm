@@ -297,6 +297,7 @@ class _Rank:
         w["cos_sin"] = torch.cat([f.cos(), f.sin()], -1).contiguous()
         # the experts as AITER's MXFP4 MoE holds them, and their values
         w1 = self.randbytes(500 + r, (local, inter, h // 2))
+        w1[:, :512] = 0  # a K part of the row down without a live row
         w1s = self.randbytes(600 + r, (local, inter, h // 32), 119, 122)
         w2 = self.randbytes(700 + r, (local, h, inter // 2))
         w2s = self.randbytes(800 + r, (local, h, inter // 32), 119, 122)
