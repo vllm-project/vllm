@@ -1086,7 +1086,7 @@ class DeepseekV4Indexer(nn.Module):
             get_max_prefill_buffer_size(vllm_config) // self.compress_ratio
         )
 
-        assert cache_config is not None, "The sparse indexer requires cache_config"
+        assert cache_config is not None, "Deepseek V4 indexer requires cache_config"
         if self.use_fp4_kv:
             # MXFP4 stores two values per byte plus one UE8M0 byte per 32 values.
             # head_dim bytes = 64 packed values + 4 UE8M0 scales = 68.
