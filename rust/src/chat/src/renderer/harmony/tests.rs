@@ -18,9 +18,12 @@ use crate::EffortValue;
 use crate::error::{Error, ErrorKind};
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::renderer::test_utils::{
-    FixtureFile, FixtureRequestOptions, fixture_chat_request, tool_search_request,
+    FixtureFile, FixtureRequestOptions, fixture_chat_request, tool_declaration_request,
+    tool_search_request,
 };
-use crate::request::{ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode};
+use crate::request::{
+    ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode, OperatorRole,
+};
 
 const PINNED_DATE: &str = "2025-06-28";
 const FIXTURE_OPTIONS: FixtureRequestOptions = FixtureRequestOptions {
@@ -157,6 +160,60 @@ fn renders_mid_conversation_developer_tools_fixture() {
         "mid_developer_tools.json",
         expect_file!["fixtures/mid_developer_tools.txt"],
     );
+}
+
+/// A tool declaration is a developer message with a tools section, and its
+/// text is that message's instructions. System text in system-instructions
+/// mode is a system message before it instead, as without the tools.
+#[test]
+fn tool_declaration_text_follows_its_role() {
+    let system = tool_declaration_request(Some(OperatorRole::System));
+    let developer = tool_declaration_request(Some(OperatorRole::Developer));
+    assert_eq!(render_prompt_text(&system), render_prompt_text(&developer));
+
+    let renderer = test_renderer(true);
+    let after_user = |request| {
+        let prompt = render_prompt_text_with(&renderer, request);
+        let (_, declaration) = prompt.split_once("question<|end|>").unwrap();
+        declaration.to_string()
+    };
+    expect![[r#"
+        <|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.
+        policy
+        Knowledge cutoff: 2024-06
+        Current date: 2025-06-28
+
+        Reasoning: medium
+
+        # Valid channels: analysis, commentary, final. Channel must be included for every message.
+        Calls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools
+
+        ## functions
+
+        namespace functions {
+
+        // Look up
+        type lookup = (_: {
+        }) => any;
+
+        } // namespace functions<|end|><|start|>assistant"#]].assert_eq(&after_user(&system));
+    expect![[r#"
+        <|start|>developer<|message|># Instructions
+
+        policy
+
+        # Tools
+
+        ## functions
+
+        namespace functions {
+
+        // Look up
+        type lookup = (_: {
+        }) => any;
+
+        } // namespace functions<|end|><|start|>assistant"#]]
+    .assert_eq(&after_user(&developer));
 }
 
 #[test]
