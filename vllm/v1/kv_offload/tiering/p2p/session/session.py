@@ -208,6 +208,8 @@ class P2PSession:
             self._pending_registration is not None
             or self._client.has_active_loads
             or self._client.has_pending_results
+            or self._server.has_pending_fetches
+            or self._server.has_pending_results
             or self._server.has_inflight_transfers
         )
 
@@ -319,6 +321,10 @@ class P2PSession:
         `on_schedule_end()`. Probes wait for ConnectAckMsg before sending.
         """
         self._client.flush_pending_lookups(send_ready=self._send_ready)
+
+    def take_resolved_lookups(self) -> list[str]:
+        """Drain kv_request_ids whose outbound probes just resolved."""
+        return self._client.take_resolved_lookups()
 
     def serve_external_requests(self, parent: ParentManager) -> None:
         """Resolve inbound peer lookups against the tiering manager.

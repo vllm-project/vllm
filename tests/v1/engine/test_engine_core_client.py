@@ -165,17 +165,26 @@ def make_client(request, tmp_path, monkeypatch):
     return create
 
 
-def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch, make_client):
+# The launcher aborts startup if an engine exits, so engine startup has no
+# deadline unless VLLM_ENGINE_READY_TIMEOUT_S is set.
+@pytest.mark.parametrize(
+    ("timeout_value", "expected_poll_timeout"), [(654, 654_000), (None, None)]
+)
+def test_mp_client_uses_env_timeout(
+    monkeypatch: pytest.MonkeyPatch, make_client, timeout_value, expected_poll_timeout
+):
     import vllm.envs as envs_mod
 
-    timeout_value = 654
-    monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", str(timeout_value))
+    if timeout_value is None:
+        monkeypatch.delenv("VLLM_ENGINE_READY_TIMEOUT_S", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", str(timeout_value))
     envs_mod.disable_envs_cache()
     # Re-import with the test timeout without replacing existing client classes.
     monkeypatch.delitem(sys.modules, "vllm.v1.engine.core_client")
     monkeypatch.delattr("vllm.v1.engine.core_client")
 
-    poll_timeouts: list[int] = []
+    poll_timeouts: list[int | None] = []
     poll = zmq.Socket.poll
 
     def record_poll(socket, timeout):
@@ -184,7 +193,7 @@ def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch, make_client
 
     monkeypatch.setattr(zmq.Socket, "poll", record_poll)
     make_client(num_engines=1)
-    assert poll_timeouts == [timeout_value * 1000]
+    assert poll_timeouts == [expected_poll_timeout]
 
 
 def _make_pooling_request(
@@ -220,12 +229,12 @@ async def test_dplb_weight_checksums_gather_every_engine(make_client):
     client = make_client(num_engines=2, peers=peers)
     with client.ctx.socket(zmq.PUSH) as output:
         output.connect(client.output_address)
-        task = asyncio.create_task(client.compute_weight_checksums_async())
+        task = asyncio.create_task(client.compute_weight_checksums_async("both"))
         for rank, peer in enumerate(peers):
             kind, payload = await asyncio.wait_for(peer.recv_multipart(), timeout=5)
             assert kind == EngineCoreRequestType.UTILITY.value
             _, call_id, method, args = msgspec.msgpack.decode(payload)
-            assert (method, args) == ("compute_weight_checksums", [])
+            assert (method, args) == ("compute_weight_checksums", ["both"])
             result = [{f"dp{rank}:tp{tp}:w": "x"} for tp in (0, 1)]
             reply = UtilityOutput(call_id, result=UtilityResult(result))
             await output.send_multipart(
@@ -238,6 +247,23 @@ async def test_dplb_weight_checksums_gather_every_engine(make_client):
         "dp1:tp0:w",
         "dp1:tp1:w",
     ]
+
+
+def test_dplb_collective_rpc_gathers_every_engine(make_client):
+    client = make_client(num_engines=2)
+
+    async def call_utility(method, *args, engine):
+        assert (method, args) == (
+            "collective_rpc",
+            ("weight_checker_conflict", None, ("both", True), None),
+        )
+        return [None] if engine == client.core_engines[0] else ["conflict"]
+
+    client._call_utility_async = call_utility  # type: ignore[method-assign]
+    results = asyncio.run(
+        client.collective_rpc_async("weight_checker_conflict", args=("both", True))
+    )
+    assert results == [None, "conflict"]
 
 
 @pytest.mark.parametrize("mode", ["req_count", "prefill_tokens"])
@@ -1636,6 +1662,7 @@ def test_engine_core_proc_instantiation_cuda_empty(monkeypatch: pytest.MonkeyPat
         mock_executor.determine_available_memory.return_value = [1024 * 1024 * 1024]
         mock_executor.initialize_from_config.return_value = None
         mock_executor.supports_draft_weight_updates.return_value = False
+        mock_executor.supported_tasks = ("generate",)
 
         return mock_executor
 
