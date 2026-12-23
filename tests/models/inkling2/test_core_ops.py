@@ -328,7 +328,14 @@ def test_loop_blend_matches_per_stream_controllers(tokens):
 
 @pytest.mark.skipif(not _cuda_sm12x, reason="SM12x prefill controller")
 @pytest.mark.parametrize(
-    "tokens,streams,broadcast", [(769, 1, False), (1025, 3, True), (2051, 3, False)]
+    "tokens,streams,broadcast",
+    [
+        (769, 1, False),
+        (1025, 3, True),
+        (2051, 3, False),
+        (4096, 3, True),
+        (4096, 3, False),
+    ],
 )
 def test_sm12x_prefill_controller_matches_bmm_and_blend(tokens, streams, broadcast):
     from vllm.models.inkling2.nvidia.ops.loop import (
@@ -352,7 +359,7 @@ def test_sm12x_prefill_controller_matches_bmm_and_blend(tokens, streams, broadca
     gates = torch.bmm(hidden, up.transpose(1, 2), out_dtype=torch.float32)
     expected = blend_rms_norm(dest, message, gates, norm, 1e-6)
     actual = project_blend_rms_norm(dest, message, hidden, up, norm, 1e-6)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.skipif(not _cuda_sm12x, reason="SM12x prefill controller")

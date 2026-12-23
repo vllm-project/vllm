@@ -129,7 +129,6 @@ def project_blend_rms_norm(
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             num_warps=warps,
-            enable_fp_fusion=False,
         )
         _stream_rms_norm_kernel[(streams, tokens)](
             blend,
@@ -142,7 +141,6 @@ def project_blend_rms_norm(
             num_warps=(
                 16 if streams * tokens <= 256 and not envs.VLLM_BATCH_INVARIANT else 8
             ),
-            enable_fp_fusion=False,
         )
     return out
 
