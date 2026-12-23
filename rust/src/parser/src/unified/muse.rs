@@ -271,7 +271,7 @@ impl MuseUnifiedParser {
         output: &mut UnifiedParserOutput,
     ) -> Result<()> {
         match event {
-            MuseEvent::Text => self.push_text(piece, output)?,
+            MuseEvent::Text => self.push_text(piece, output),
             MuseEvent::Reasoning => {
                 output.push_reasoning(piece);
                 self.text_phase = None;
@@ -362,16 +362,15 @@ impl MuseUnifiedParser {
     }
 
     /// Emit one piece of the open visible segment.
-    fn push_text(&mut self, piece: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {
+    fn push_text(&mut self, piece: DecodedText, output: &mut UnifiedParserOutput) {
         let MuseMode::Text { phase, started } = &mut self.mode else {
-            return Err(parsing_failed!("Muse text outside a visible segment"));
+            unreachable!("visible text is parsed in text mode");
         };
         let first = !piece.text.is_empty() && !std::mem::replace(started, true);
         if first && self.text_phase.replace(*phase) == Some(*phase) {
             output.push_phased_text(DecodedText::unattributed("\n"), *phase);
         }
         output.push_phased_text(piece, *phase);
-        Ok(())
     }
 
     /// Close the open invoke and emit the rest of its call.
@@ -442,7 +441,7 @@ impl UnifiedParser for MuseUnifiedParser {
             MuseMode::Header { .. } => output.push_text(self.buffer.take()),
             MuseMode::Text { .. } => {
                 let rest = self.buffer.take();
-                self.push_text(rest, &mut output)?;
+                self.push_text(rest, &mut output);
             }
             MuseMode::Reasoning => output.push_reasoning(self.buffer.take()),
             MuseMode::Skip | MuseMode::Done => self.buffer.clear(),
