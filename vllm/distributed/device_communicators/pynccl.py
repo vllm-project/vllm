@@ -139,7 +139,6 @@ class PyNcclCommunicator:
 
         self.available = True
         self.disabled = False
-        self._suspended = False
 
         self.nccl_version = self.nccl.ncclGetRawVersion()
         if self.rank == 0:
@@ -178,6 +177,7 @@ class PyNcclCommunicator:
         # nccl communicator and stream will use this device
         # Streams with their own communicator; the others use self.comm.
         self._stream_comms: dict[int, PyNcclCommunicator] = {}
+        self._suspended = False
         with torch.accelerator.device_index(device.index):
             self.comm: ncclComm_t = self.nccl.ncclCommInitRank(
                 self.world_size, self.unique_id, self.rank

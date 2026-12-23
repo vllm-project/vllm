@@ -189,6 +189,28 @@ def _query_total_memory_from_amdsmi(physical_device_id: int) -> int:
     return amdsmi_get_gpu_memory_total(handle, AmdSmiMemoryType.VRAM)
 
 
+def pcie_links_only(physical_device_ids: list[int]) -> bool:
+    """Whether every pair of the GPUs is linked over PCIe and none over xGMI
+    (MI350P). False when the topology query fails, so PCIe-only paths stay
+    off when the topology is unknown (`is_fully_connected` is False then)."""
+
+    @with_amdsmi_context
+    def query() -> bool:
+        handles = amdsmi_get_processor_handles()
+        # type is 1 for PCIe
+        return all(
+            amdsmi_topo_get_link_type(handles[a], handles[b])["type"] == 1
+            for i, a in enumerate(physical_device_ids)
+            for b in physical_device_ids[i + 1 :]
+        )
+
+    try:
+        return query()
+    except AmdSmiException as error:
+        logger.warning("AMD PCIe link detection failed.", exc_info=error)
+        return False
+
+
 def _get_gcn_arch() -> str:
     """Get GCN arch via amdsmi (no CUDA init), fallback to torch.cuda.
     Called once at module level; result stored in _GCN_ARCH.

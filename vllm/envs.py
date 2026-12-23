@@ -298,6 +298,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
+    VLLM_ROCM_HIER_AR_MIN_BYTES: int = 512 * 1024
     VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM: int = 16
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
@@ -1614,6 +1615,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # QuickReduce. This does not affect QuickReduce eligibility.
     "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB": lambda: maybe_convert_int(
         os.environ.get("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB", None)
+    ),
+    # Smallest TP all-reduce (bytes) that takes the hierarchical all-reduce on
+    # gfx950 hosts whose TP GPUs sit on two or more CPU sockets without xGMI
+    # (MI350P): reduce-scatter inside each socket, all-reduce across the sockets,
+    # all-gather inside each socket. Messages above 192 MiB keep the flat
+    # all-reduce.
+    # Default: 512 KiB. 0 disables it.
+    "VLLM_ROCM_HIER_AR_MIN_BYTES": lambda: int(
+        os.getenv("VLLM_ROCM_HIER_AR_MIN_BYTES", str(512 * 1024))
     ),
     # Enable parallel decode top-16 selection for the MiniMax-M3.1 NVFP4
     # indexer on ROCm gfx950 (MI355X). Set to 1 to enable; disabled by default.
