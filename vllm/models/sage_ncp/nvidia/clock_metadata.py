@@ -552,11 +552,22 @@ def clock_layout(common: CommonAttentionMetadata, rate: int) -> ClockLayout:
         before.append((length - carried) // rate)
         if carried == 1 and length > 1:
             decoding.append(request)
-            decode_phase = (length - 1) % rate
+            phase = (length - 1) % rate
+            if decode_phase >= 0 and phase != decode_phase:
+                raise ValueError(
+                    f"mixed concept decode phases in one batch: "
+                    f"{decode_phase} vs {phase} (stride={rate})"
+                )
+            decode_phase = phase
             chunks = 1 if decode_phase == rate - 1 else 0
             if chunks:
                 closing_Indices.append(begin)
         else:
+            if (length - carried) % rate != 0:
+                raise ValueError(
+                    f"unaligned prefill start {length - carried} for "
+                    f"concept stride {rate}"
+                )
             chunks = carried // rate
             if chunks:
                 if closing_Indices:
