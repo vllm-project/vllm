@@ -26,6 +26,15 @@ pub(crate) fn to_grpc_request(
     // The worker decodes only when asked for text, and matching stop strings
     // needs decoding, so ask for the text then, although it goes unused.
     let output_text = !stop_strings.is_empty();
+    let lora_name = match request.lora_request {
+        Some(adapter) if adapter.name().is_empty() => {
+            return Err(LlmError::Unsupported {
+                field: "empty LoRA name",
+            });
+        }
+        Some(adapter) => adapter.name().to_owned(),
+        None => String::new(),
+    };
     let kwargs = request
         .reasoning_parser_kwargs
         .filter(|k| !k.chat_template_kwargs.is_empty())
@@ -118,6 +127,7 @@ pub(crate) fn to_grpc_request(
         priority: request.priority,
         session_id: request.session_id,
         stream_interval: sampling_params.stream_interval.map(NonZeroU32::get),
+        lora_name,
         watermarking: Some(sampling_params.watermarking),
         kv: Some(kv),
         engine_reasoning_gate: (request.reasoning_ended.is_some() || kwargs.is_some()).then_some(

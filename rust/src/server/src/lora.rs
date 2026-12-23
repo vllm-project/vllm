@@ -16,8 +16,10 @@ use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
+use vllm_llm::LoraSelection;
 
 use crate::config::{DefaultMmLoras, LoraModulePath};
+use crate::error::ApiError;
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
 
@@ -124,22 +126,31 @@ impl LoadedLora {
     }
 }
 
-/// Snapshot of the currently served model names plus the requested LoRA, if
-/// the model name resolves to a dynamic adapter.
+/// Accepted model names and the selected LoRA adapter, if any.
 #[derive(Debug, Clone)]
 pub(crate) struct LoraModelResolution {
     pub model_names: ServedModelNames,
-    pub lora_request: Option<LoraRequest>,
+    pub lora_request: Option<LoraSelection>,
 }
 
 impl LoraModelResolution {
-    /// The `model` reported in responses: the LoRA adapter name when the
-    /// request resolved to one, otherwise the first served model name.
+    /// A default multimodal adapter must not validate an unrelated model name.
+    pub fn check_model(&self, model: Option<&str>) -> Result<(), ApiError> {
+        if let Some(adapter) = &self.lora_request
+            && model == Some(adapter.name())
+        {
+            return Ok(());
+        }
+        self.model_names.check(model)
+    }
+
+    /// The public model ID reported in responses.
     pub fn response_model(&self) -> String {
         self.lora_request
             .as_ref()
-            .map(|request| request.lora_name.clone())
-            .unwrap_or_else(|| self.model_names.primary().to_string())
+            .map(LoraSelection::name)
+            .unwrap_or_else(|| self.model_names.primary())
+            .to_owned()
     }
 }
 
@@ -326,7 +337,6 @@ impl LoraManager {
         media_modalities: impl IntoIterator<Item = MmModality>,
     ) -> LoraModelResolution {
         let adapters = self.adapters.read().await;
-        let model_names = base_model_names.with_adapter_names(adapters.keys().cloned());
         let lora_request = model_name
             .and_then(|name| adapters.get(name))
             .or_else(|| {
@@ -343,10 +353,10 @@ impl LoraManager {
                     .exactly_one()
                     .ok()
             })
-            .map(LoadedLora::to_request);
+            .map(|adapter| LoraSelection::Resolved(adapter.to_request()));
 
         LoraModelResolution {
-            model_names,
+            model_names: base_model_names,
             lora_request,
         }
     }
@@ -542,7 +552,7 @@ mod tests {
 
         let resolution = manager.resolve_model(base.clone(), Some("adapter-a"), []).await;
         assert_eq!(
-            resolution.lora_request.expect("adapter selected").lora_name,
+            resolution.lora_request.expect("adapter selected").name(),
             "adapter-a"
         );
 
@@ -577,7 +587,7 @@ mod tests {
                 let base = ServedModelNames::new(vec!["base".to_string()]);
                 let resolution =
                     manager.resolve_model(base, Some(model), modalities.iter().copied()).await;
-                resolution.lora_request.map(|request| request.lora_name)
+                resolution.lora_request.map(|request| request.name().to_owned())
             }
         };
 
@@ -599,6 +609,11 @@ mod tests {
             resolve("adapter-a", &[MmModality::Audio]).await.as_deref(),
             Some("adapter-a")
         );
+
+        let base = ServedModelNames::new(vec!["base".to_string()]);
+        let resolution = manager.resolve_model(base, Some("missing"), [MmModality::Image]).await;
+        assert_eq!(resolution.response_model(), "image");
+        assert!(resolution.check_model(Some("missing")).is_err());
     }
 
     #[test]

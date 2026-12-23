@@ -65,7 +65,7 @@ pub(super) async fn messages(
 ) -> Result<Response, AnthropicError> {
     let Json(body) = body?;
     let model_resolution = state
-        .resolve_model_with_default_mm_loras(Some(&body.input.model), body.media_modalities())
+        .resolve_model_for_generation(Some(&body.input.model), body.media_modalities())
         .await;
     let options = state.api_server_options;
     let ctx = resolve_request_context(&headers, "msg_", None)?;

@@ -35,27 +35,27 @@ use crate::routes::tests::sse_json_payloads;
 
 /// The worker's gRPC server, with `worker` as its text backend and `script`
 /// as its engine, which reports `ready`, serving `vllm.Control` only with
-/// `serve_control`, and a `GrpcLlm` that generates on it.
-async fn remote_llm<F>(
+/// `serve_control`.
+async fn remote_worker<F>(
     worker: FakeTextBackend,
     ready: EngineCoreReadyResponse,
     serve_control: bool,
     script: F,
-) -> (GrpcLlm, tokio::task::JoinHandle<()>, MockEngineTask)
+) -> (Channel, tokio::task::JoinHandle<()>, MockEngineTask)
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    remote_llm_on_engine(b"engine-remote-llm", worker, ready, serve_control, script).await
+    remote_worker_on_engine(b"engine-remote-llm", worker, ready, serve_control, script).await
 }
 
-/// [`remote_llm`] with the worker's engine at `engine_id`.
-async fn remote_llm_on_engine<F>(
+/// [`remote_worker`] with the worker's engine at `engine_id`.
+async fn remote_worker_on_engine<F>(
     engine_id: impl Into<EngineId>,
     worker: FakeTextBackend,
     ready: EngineCoreReadyResponse,
     serve_control: bool,
     script: F,
-) -> (GrpcLlm, tokio::task::JoinHandle<()>, MockEngineTask)
+) -> (Channel, tokio::task::JoinHandle<()>, MockEngineTask)
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
@@ -69,12 +69,16 @@ where
         tokio_util::sync::CancellationToken::new(),
     )
     .await;
-    let llm = GrpcLlm::new(channel, NonZeroU32::new(1024).unwrap());
-    wait_ready(&llm).await;
-    (llm, server_task, engine_task)
+    (channel, server_task, engine_task)
 }
 
-/// `GrpcLlm` turns ready once it knows whether the worker has a tokenizer.
+async fn remote_llm(channel: Channel) -> GrpcLlm {
+    let llm = GrpcLlm::new(channel, NonZeroU32::new(1024).unwrap());
+    wait_ready(&llm).await;
+    llm
+}
+
+/// `GrpcLlm` reads the worker's capabilities before reporting readiness.
 async fn wait_ready(llm: &GrpcLlm) {
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -123,17 +127,38 @@ fn normalize_engine_request(request: EngineCoreRequest) -> EngineCoreRequest {
     }
 }
 
-/// Builds the HTTP router over `llm`, shared by `remote_llm_app` and
-/// `local_app` so both expose identical frontend options and rendering.
-fn frontend_app(llm: impl vllm_llm::Llm) -> axum::Router {
+/// Builds the HTTP router over `llm` with the same rendering for remote and local tests.
+fn frontend_app(
+    llm: impl vllm_llm::Llm,
+    model_names: &[&str],
+    options: ApiServerOptions,
+) -> axum::Router {
     let chat = ChatLlm::from_shared_backend(llm, Arc::new(FrontendBackend::default()));
-    let state = AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
+    let state = AppState::new(
+        model_names.iter().map(|name| name.to_string()).collect(),
+        chat,
+    )
+    .with_api_server_options(options);
+    build_router(Arc::new(state))
+}
+
+fn parity_frontend_app(llm: impl vllm_llm::Llm) -> axum::Router {
+    frontend_app(
+        llm,
+        &["test-model"],
         ApiServerOptions {
             enable_prompt_tokens_details: true,
             ..Default::default()
         },
-    );
-    build_router(Arc::new(state))
+    )
+}
+
+async fn remote_llm_app(
+    channel: &Channel,
+    model_names: &[&str],
+    options: ApiServerOptions,
+) -> axum::Router {
+    frontend_app(remote_llm(channel.clone()).await, model_names, options)
 }
 
 /// Runs `request` through both `GrpcLlm`, with `worker` as the worker's text
@@ -151,13 +176,14 @@ where
         + 'static,
 {
     let (remote_tx, remote_request) = tokio::sync::oneshot::channel();
-    let (remote, server_task, engine_task) = remote_llm(
+    let (channel, server_task, engine_task) = remote_worker(
         worker,
         default_ready_response(),
         true,
         serve_request(make_script(), |req| remote_tx.send(req).unwrap()),
     )
     .await;
+    let remote = remote_llm(channel).await;
     let remote_output = tokio::time::timeout(Duration::from_secs(10), async {
         remote.generate(request.clone()).await?.collect_output().await
     })
@@ -201,26 +227,27 @@ where
 
 /// The worker's gRPC server, with `worker` as its text backend and `script`
 /// as its engine, and an HTTP frontend that generates on it through `GrpcLlm`.
-async fn remote_llm_app<F>(
+async fn remote_parity_app<F>(
     worker: FakeTextBackend,
     script: F,
 ) -> (axum::Router, tokio::task::JoinHandle<()>, MockEngineTask)
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    let (llm, server_task, engine_task) =
-        remote_llm(worker, default_ready_response(), true, script).await;
-    (frontend_app(llm), server_task, engine_task)
+    let (channel, server_task, engine_task) =
+        remote_worker(worker, default_ready_response(), true, script).await;
+    let llm = remote_llm(channel).await;
+    (parity_frontend_app(llm), server_task, engine_task)
 }
 
-/// The same frontend as `remote_llm_app`, generating on a local mock engine
+/// The same frontend as `remote_parity_app`, generating on a local mock engine
 /// that runs `script`.
 async fn local_app<F>(script: F) -> (axum::Router, MockEngineTask)
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
     let (llm, engine_task) = local_llm(script).await;
-    (frontend_app(llm), engine_task)
+    (parity_frontend_app(llm), engine_task)
 }
 
 /// An engine script for one request, given its ID, as a function pointer so
@@ -497,7 +524,7 @@ async fn post_matching_local(
     script: Script,
 ) -> serde_json::Value {
     let (remote_tx, remote_request) = tokio::sync::oneshot::channel();
-    let (app, server_task, engine_task) = remote_llm_app(
+    let (app, server_task, engine_task) = remote_parity_app(
         FakeTextBackend::default(),
         serve_request(script, |request| remote_tx.send(request).unwrap()),
     )
@@ -554,7 +581,7 @@ async fn post_completion(app: axum::Router, body: serde_json::Value) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_completion_stops_on_a_stop_string_that_spans_tokens() {
-    let (app, server_task, engine_task) = remote_llm_app(
+    let (app, server_task, engine_task) = remote_parity_app(
         FakeTextBackend::default(),
         serve_request(hello_until_aborted, drop),
     )
@@ -606,13 +633,14 @@ async fn remote_llm_request_ends_with_the_worker_stop_string_finish_without_cont
 }
 
 async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
-    let (llm, server_task, engine_task) = remote_llm(
+    let (channel, server_task, engine_task) = remote_worker(
         FakeTextBackend::default(),
         default_ready_response(),
         serve_control,
         serve_request(hello_until_aborted, drop),
     )
     .await;
+    let llm = remote_llm(channel).await;
     let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
     let mut request = TextRequest::for_test();
     request.prompt = Prompt::Text("hello".to_string());
@@ -654,7 +682,7 @@ async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_completion_keeps_the_stop_string_on_request() {
-    let (app, server_task, engine_task) = remote_llm_app(
+    let (app, server_task, engine_task) = remote_parity_app(
         FakeTextBackend::default(),
         serve_request(hello_until_aborted, drop),
     )
@@ -704,7 +732,7 @@ async fn remote_llm_completion_stops_on_a_stop_string_without_a_worker_tokenizer
         ..Default::default()
     };
     let (app, server_task, engine_task) =
-        remote_llm_app(worker, serve_request(hello_until_aborted, drop)).await;
+        remote_parity_app(worker, serve_request(hello_until_aborted, drop)).await;
 
     let completion = post_completion(
         app,
@@ -758,7 +786,7 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
     ];
     let (received_tx, mut received) = tokio::sync::mpsc::unbounded_channel();
     let num_requests = cases.len();
-    let (llm, server_task, engine_task) = remote_llm(
+    let (channel, server_task, engine_task) = remote_worker(
         FakeTextBackend::default(),
         default_ready_response(),
         true,
@@ -783,6 +811,7 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
         },
     )
     .await;
+    let llm = remote_llm(channel).await;
     let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
 
     for (sent, parsed) in cases {
@@ -810,7 +839,7 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_pins_the_data_parallel_rank_on_the_worker() {
-    let (llm, server_task, engine_task) = remote_llm_on_engine(
+    let (channel, server_task, engine_task) = remote_worker_on_engine(
         EngineId::from_engine_index(3),
         FakeTextBackend::default(),
         default_ready_response(),
@@ -823,6 +852,7 @@ async fn remote_llm_pins_the_data_parallel_rank_on_the_worker() {
         },
     )
     .await;
+    let llm = remote_llm(channel).await;
     let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
     let request = |data_parallel_rank| {
         let mut request = TextRequest::for_test();
@@ -1120,7 +1150,7 @@ async fn remote_llm_http_routes_match_local() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_stream_disconnect_aborts_the_worker_request() {
-    let (mut app, server_task, engine_task) = remote_llm_app(
+    let (mut app, server_task, engine_task) = remote_parity_app(
         FakeTextBackend::default(),
         serve_request(hello_prefix_until_aborted, drop),
     )
@@ -1153,7 +1183,7 @@ async fn remote_llm_stream_disconnect_aborts_the_worker_request() {
 async fn remote_llm_non_stream_disconnect_aborts_the_worker_request() {
     let (generating_tx, generating_rx) = tokio::sync::oneshot::channel();
     let (app, server_task, engine_task) =
-        remote_llm_app(FakeTextBackend::default(), move |dealer, push| {
+        remote_parity_app(FakeTextBackend::default(), move |dealer, push| {
             boxed_test_future(async move {
                 let request_id = recv_add_request(dealer).await.request_id;
                 send_h_and_then(push, &request_id, b"e").await;
@@ -1268,7 +1298,7 @@ async fn remote_llm_engine_error_reaches_the_client() {
 #[serial]
 async fn remote_llm_responses_stream_engine_error_differs_from_local() {
     let body = json!({"model": "test-model", "input": "hello", "stream": true});
-    let (app, server_task, engine_task) = remote_llm_app(
+    let (app, server_task, engine_task) = remote_parity_app(
         FakeTextBackend::default(),
         serve_request(h_then_engine_error, drop),
     )
@@ -1384,7 +1414,7 @@ async fn scripted_worker_app(
     let llm = GrpcLlm::from_url(format!("http://{address}"), NonZeroU32::new(1024).unwrap())
         .expect("worker url");
     wait_ready(&llm).await;
-    (frontend_app(llm), server_task)
+    (parity_frontend_app(llm), server_task)
 }
 
 /// The worker's prompt frame for "hello", then one frame with the token "h".
@@ -1468,7 +1498,7 @@ async fn remote_llm_maps_worker_status_to_http() {
         .expect("free port");
     let llm = GrpcLlm::from_url(format!("http://{address}"), NonZeroU32::new(1024).unwrap())
         .expect("worker url");
-    let app = frontend_app(llm);
+    let app = parity_frontend_app(llm);
     lines.push(format!(
         "unreachable: {} | stream: {}",
         chat_error(app.clone(), false).await,
@@ -1492,8 +1522,8 @@ async fn remote_llm_maps_worker_status_to_http() {
         Unknown mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
         DeadlineExceeded before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
         DeadlineExceeded mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
-        NotFound before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
-        NotFound mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
+        NotFound before: 404 NotFoundError param=null | stream: 404 NotFoundError param=null
+        NotFound mid: 404 NotFoundError param=null | stream: 200 event NotFoundError param=null
         PermissionDenied before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
         PermissionDenied mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
         unreachable: 503 ServiceUnavailableError param=null | stream: 503 ServiceUnavailableError param=null"#]].assert_eq(&lines.join("\n"));
@@ -1567,12 +1597,12 @@ async fn remote_llm_worker_rejection_is_a_bad_request() {
         max_model_len: 4,
         ..default_ready_response()
     };
-    let (llm, server_task, engine_task) =
-        remote_llm(FakeTextBackend::default(), ready, true, |_, _| {
+    let (channel, server_task, engine_task) =
+        remote_worker(FakeTextBackend::default(), ready, true, |_, _| {
             boxed_test_future(async {})
         })
         .await;
-    let app = frontend_app(llm);
+    let app = parity_frontend_app(remote_llm(channel).await);
     let mut responses = Vec::new();
     for stream in [false, true] {
         let body = json!({
@@ -1612,4 +1642,170 @@ async fn remote_llm_worker_rejection_is_a_bad_request() {
             }
           }
         ]"#]].assert_eq(&pretty(&json!(responses)));
+}
+
+fn lora_ready_response() -> EngineCoreReadyResponse {
+    EngineCoreReadyResponse {
+        supports_lora: true,
+        max_loras: 1,
+        ..default_ready_response()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_completions_selects_lora_loaded_on_worker() {
+    let ready = lora_ready_response();
+    let (channel, server_task, engine_task) =
+        remote_worker(FakeTextBackend::default(), ready, true, |dealer, push| {
+            boxed_test_future(async move {
+                reply_utility_bool(dealer, push, "add_lora", true).await;
+                for expected in [Some("sql"), None, None, None, None, None, Some("sql")] {
+                    let request = recv_add_request(dealer).await;
+                    assert_eq!(
+                        request.lora_request.as_ref().map(|adapter| adapter.lora_name.as_str()),
+                        expected
+                    );
+                    send_outputs(
+                        push,
+                        engine_outputs_for_request(
+                            &request.request_id,
+                            vec![(vec![b'!' as u32], Some(EngineCoreFinishReason::Length))],
+                        ),
+                    )
+                    .await;
+                }
+            })
+        })
+        .await;
+    let strict = remote_llm_app(&channel, &["base"], Default::default()).await;
+    ControlClient::new(channel.clone())
+        .load_lora(pb::LoadLoraRequest {
+            lora_name: "sql".to_string(),
+            source_path: "sql".to_string(),
+        })
+        .await
+        .expect("load LoRA on worker");
+
+    let alias = remote_llm_app(&channel, &["base", "sql"], Default::default()).await;
+    let permissive = remote_llm_app(
+        &channel,
+        &["base"],
+        ApiServerOptions {
+            skip_model_name_validation: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    for (app, model, expected) in [
+        (&strict, Some("sql"), "sql"),
+        (&strict, None, "base"),
+        (&strict, Some(""), "base"),
+        (&alias, Some("sql"), "base"),
+        (&permissive, Some("gateway-alias"), "base"),
+        (&permissive, Some("sql"), "base"),
+    ] {
+        let mut body = json!({"prompt": "hello", "max_tokens": 1});
+        if let Some(model) = model {
+            body["model"] = json!(model);
+        }
+        let (status, response) = post_json(app.clone(), "/v1/completions", &body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["model"], expected);
+        assert_eq!(response["choices"][0]["text"], "!");
+    }
+
+    let chat = json!({"model": "sql", "messages": chat_messages()});
+    let (status, response) = post_json(strict.clone(), "/v1/chat/completions", &chat).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["model"], "sql");
+
+    for (name, stream) in [("missing", false), ("lora/sql", true)] {
+        let (status, response) = post_json(
+            strict.clone(),
+            "/v1/completions",
+            &json!({"model": name, "prompt": "hello", "max_tokens": 1, "stream": stream}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+        assert_eq!(response["error"]["type"], "NotFoundError");
+        assert_eq!(response["error"]["param"], "model");
+        assert_eq!(
+            response["error"]["message"],
+            format!("LoRA adapter `{name}` is not loaded")
+        );
+    }
+    finish_engine(engine_task).await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_lora_requires_worker_support() {
+    for (ready, serve_control) in [
+        (default_ready_response(), true),
+        (lora_ready_response(), false),
+    ] {
+        let (channel, server_task, engine_task) =
+            remote_worker(FakeTextBackend::default(), ready, serve_control, |_, _| {
+                boxed_test_future(async {})
+            })
+            .await;
+        let app = remote_llm_app(&channel, &["base"], Default::default()).await;
+        let (status, body) = post_json(
+            app,
+            "/v1/completions",
+            &json!({"model": "sql", "prompt": "hello", "max_tokens": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["param"], "model");
+        assert_eq!(
+            body["error"]["message"],
+            "The model `sql` does not exist. Valid aliases: base."
+        );
+        finish_engine(engine_task).await;
+        server_task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_lora_lookup_is_limited_to_generation() {
+    let ready = lora_ready_response();
+    let (channel, server_task, engine_task) =
+        remote_worker(FakeTextBackend::default(), ready, true, |_, _| {
+            boxed_test_future(async {})
+        })
+        .await;
+    let app = remote_llm_app(
+        &channel,
+        &["base"],
+        ApiServerOptions {
+            enable_scale_out: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    for (uri, body) in [
+        ("/tokenize", json!({"model": "missing", "prompt": "hello"})),
+        ("/detokenize", json!({"model": "missing", "tokens": [1]})),
+        (
+            "/v1/completions/render",
+            json!({"model": "missing", "prompt": "hello"}),
+        ),
+        (
+            "/v1/messages/count_tokens",
+            json!({"model": "missing", "messages": chat_messages()}),
+        ),
+    ] {
+        let (status, response) = post_json(app.clone(), uri, &body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {response}");
+        assert_eq!(
+            response["error"]["message"],
+            "The model `missing` does not exist. Valid aliases: base."
+        );
+    }
+    finish_engine(engine_task).await;
+    server_task.abort();
 }

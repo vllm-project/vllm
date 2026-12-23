@@ -64,7 +64,7 @@ pub(super) fn prepare_chat_request(
 ) -> Result<ChatRequest, ApiError> {
     input.strip_system_billing_headers();
     validate_messages_input(&input)?;
-    model.model_names.check(Some(&input.model))?;
+    model.check_model(Some(&input.model))?;
     let OutputConfig { effort, format } = input.output_config.unwrap_or_default();
     let (response_format, structured_outputs) = match format {
         Some(OutputFormat::JsonSchema { schema }) => {

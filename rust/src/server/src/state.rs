@@ -15,7 +15,7 @@ use vllm_chat::ChatLlm;
 use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::runtime::BackgroundShutdownRuntime;
-use vllm_llm::{EngineCoreLlm, Llm};
+use vllm_llm::{EngineCoreLlm, Llm, LoraSelection};
 
 use crate::config::{AccessLogConfig, ApiServerOptions, CorsConfig, LoraModulePath};
 use crate::lora::{
@@ -244,22 +244,30 @@ impl AppState {
             .with_accept_any(self.api_server_options.skip_model_name_validation)
     }
 
-    /// Resolve the requested model against one dynamic LoRA registry snapshot.
+    /// Resolve a model using only the frontend's LoRA registry.
     pub async fn resolve_model_with_loras(&self, model_name: Option<&str>) -> LoraModelResolution {
-        self.resolve_model_with_default_mm_loras(model_name, []).await
+        self.lora_manager.resolve_model(self.base_model_names(), model_name, []).await
     }
 
-    /// Like [`Self::resolve_model_with_loras`], but a request that names no
-    /// adapter takes the `--default-mm-loras` adapter of the media modality
-    /// it carries. Python applies these defaults on chat completions only.
-    pub async fn resolve_model_with_default_mm_loras(
+    /// Only generation can ask the worker to resolve an unknown model name.
+    /// Chat requests also pass their modalities for `--default-mm-loras`.
+    pub async fn resolve_model_for_generation(
         &self,
         model_name: Option<&str>,
         media_modalities: impl IntoIterator<Item = MmModality>,
     ) -> LoraModelResolution {
-        self.lora_manager
+        let mut resolution = self
+            .lora_manager
             .resolve_model(self.base_model_names(), model_name, media_modalities)
-            .await
+            .await;
+        if let Some(name) = model_name
+            && self.llm().supports_lora_by_name()
+            && resolution.lora_request.is_none()
+            && !resolution.model_names.accepts(Some(name))
+        {
+            resolution.lora_request = Some(LoraSelection::ByName(name.to_owned()));
+        }
+        resolution
     }
 
     /// Load one dynamic LoRA adapter and register it as a public model name.
