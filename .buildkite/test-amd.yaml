@@ -5418,8 +5418,9 @@ steps:
     tests/models/multimodal/test_mimo_v2_omni.py
   - VLLM_WORKER_MULTIPROC_METHOD=spawn pytest -v -s tests/models/multimodal/generation/test_whisper.py -m core_model
 
-- label: ":amd: (MI355 DPX) Multimodal Models (PPL)"
+- label: ":amd: (MI355 DPX) Multimodal Models (PPL) Shard %N"
   timeout_in_minutes: 90
+  parallelism: 3
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
   dind: false
   agent_pool: mi355_dpx
@@ -5429,7 +5430,7 @@ steps:
   - vllm/
   - tests/models/multimodal/generation_ppl_test/
   commands:
-  - pytest -v -s tests/models/multimodal/generation_ppl_test/
+  - pytest -v -s tests/models/multimodal/generation_ppl_test/ --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
 
 #-----------------------------------------------------  mi355 · models / quantized  -----------------------------------------------------#
 

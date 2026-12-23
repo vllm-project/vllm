@@ -14,6 +14,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TieringOffloadingMetrics,
 )
 from vllm.v1.kv_offload.tiering.manager import (
+    JobKind,
     JobMetadata,
     TieringTransferJob,
 )
@@ -41,7 +42,7 @@ def create_promotion_job(
         return (list(keys), np.array(chunk_ids, dtype=np.int32))
 
     return TieringTransferJob(
-        job_id, _CTX, keys, is_promotion=True, alloc_fn=primary_alloc_fn
+        job_id, _CTX, keys, kind=JobKind.PROMOTION, alloc_fn=primary_alloc_fn
     )
 
 
@@ -53,7 +54,7 @@ def create_cascade_job(
         job_id,
         _CTX,
         keys,
-        is_promotion=False,
+        kind=JobKind.STORE,
         chunk_ids=np.array(chunk_ids, dtype=np.int32),
     )
 
