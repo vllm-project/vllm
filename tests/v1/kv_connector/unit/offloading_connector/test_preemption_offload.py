@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 import pytest
 import torch
 
@@ -21,10 +24,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+    _StoreJobSink,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     KeyChunk,
     add_store_job,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_preemption import (  # noqa: E501
+    OnPreemptionStoreHandler,
+)
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
@@ -976,9 +986,7 @@ def test_preemption_split_interleaved_chunks(request_runner):
     )
     runner.new_request(token_ids=[3] * 20, req_id="req0")
     out1 = runner.scheduler.schedule()
-    runner.scheduler.update_from_output(
-        out1, create_model_runner_output(reqs=runner.scheduler.running, token_id=10)
-    )
+    _complete_step(runner.scheduler, out1, token_id=10)
     conn = runner.connector_scheduler
     req_status = conn._req_status["req0"]
     blocks = list(req_status.group_states[0].block_ids[:5])
@@ -988,6 +996,10 @@ def test_preemption_split_interleaved_chunks(request_runner):
     emitted: list[tuple[list[tuple[OffloadKey, int]], list[int], list[int]]] = []
 
     class _RecordingSink:
+        # Step 4 buckets chunks written at step 2 as cold at the
+        # configured lag (any lag up to two).
+        bucketing_step = 4
+
         def add_job(self, req_id, positions, src_spec, dst_spec, **_):
             assert isinstance(src_spec, GPULoadStoreSpec)
             assert isinstance(dst_spec, CPULoadStoreSpec)
@@ -1013,6 +1025,7 @@ def test_preemption_split_interleaved_chunks(request_runner):
         keys,
         offered_positions,
         [KeyChunk(0, i) for i in range(len(keys))],
+        [2] * len(keys),
         store_output,
         _RecordingSink(),
         write_candidate_block_ids={blocks[2], blocks[4]},
@@ -1091,3 +1104,160 @@ def test_preemption_abort_in_flight_cleans_up_fences(request_runner):
     _complete_step(sched, out3, token_id=12, completed_jobs={bg_id: 1})
     assert not conn._block_id_to_pending_jobs
     assert "req1" not in conn._req_status
+
+
+def test_preemption_stamps_bulk_and_tail_chunks(request_runner):
+    """The spill splits at the previous step's horizon: chunks scheduled
+    through the step before the last one are bulk (stamp K-2, cold at the
+    same-step submission); chunks past it were written by the last forward,
+    still in flight (stamp K-1)."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=16,
+        blocks_per_chunk=1,
+        async_scheduling=True,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=[1] * 16, req_id="req0")
+    out1 = runner.scheduler.schedule()
+    _complete_step(runner.scheduler, out1, token_id=10)
+    conn = runner.connector_scheduler
+    req_status = conn._req_status["req0"]
+    (group_state,) = req_status.group_states
+    handler = conn._store_handlers[StoreTrigger.ON_PREEMPTION]
+    # Two steps of tracking: chunks 0-1 (ends 4, 8) were scheduled through
+    # the step before the last one; chunks 2-3 (ends 12, 16) by the last.
+    handler._horizons["req0"] = (8, 16)
+
+    output = SchedulerOutput.make_empty()
+    output.preempted_req_ids = ["req0"]
+    sink = _StoreJobSink(conn, StoreTrigger.ON_PREEMPTION, 0)
+    handler.build_store_jobs(output, conn._req_status, sink)
+
+    step = conn._current_step
+    (cold, warm) = list(sink.jobs.values())
+    assert isinstance(cold.src_spec, GPULoadStoreSpec)
+    assert isinstance(warm.src_spec, GPULoadStoreSpec)
+    assert cold.src_spec.block_ids.tolist() == [1, 2]
+    assert warm.src_spec.block_ids.tolist() == [3, 4]
+    assert (cold.record_step, warm.record_step) == (step - 2, step - 1)
+
+
+def test_preemption_without_previous_horizon_keeps_every_chunk_warm(
+    request_runner,
+):
+    """A request first tracked in the step before its preemption has no
+    previous horizon: every chunk is the tail, stamped K-1, never cold."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=16,
+        blocks_per_chunk=1,
+        async_scheduling=True,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=[1] * 16, req_id="req0")
+    out1 = runner.scheduler.schedule()
+    _complete_step(runner.scheduler, out1, token_id=10)
+    conn = runner.connector_scheduler
+    handler = conn._store_handlers[StoreTrigger.ON_PREEMPTION]
+    # Tracked for exactly one step from admission: nothing was scheduled
+    # through the step before the last one, so every chunk is the tail.
+    handler._horizons["req0"] = (0, 16)
+
+    output = SchedulerOutput.make_empty()
+    output.preempted_req_ids = ["req0"]
+    sink = _StoreJobSink(conn, StoreTrigger.ON_PREEMPTION, 0)
+    handler.build_store_jobs(output, conn._req_status, sink)
+
+    step = conn._current_step
+    [job] = sink.jobs.values()
+    assert job.record_step == step - 1
+
+
+def test_preemption_tracking_captures_the_horizon_pair(request_runner):
+    """Each scheduled step records (pre-advance horizon, scheduled-through
+    horizon): the previous-step and last-step horizons a later preemption
+    splits its spill on."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=16,
+        blocks_per_chunk=1,
+        async_scheduling=True,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    runner.new_request(token_ids=[1] * 16, req_id="req0")
+    conn = runner.connector_scheduler
+    handler = conn._store_handlers[StoreTrigger.ON_PREEMPTION]
+
+    out1 = runner.scheduler.schedule()
+    assert handler._horizons["req0"] == (0, 16)
+    _complete_step(runner.scheduler, out1, token_id=10)
+
+    out2 = runner.scheduler.schedule()
+    assert handler._horizons["req0"] == (16, 17)
+    _complete_step(runner.scheduler, out2, token_id=11)
+
+
+def test_preemption_load_merge_raises_only_the_last_horizon():
+    """A load-scheduled merge raises the last horizon and leaves the
+    previous one untouched."""
+    handler = OnPreemptionStoreHandler(MagicMock(), MagicMock())
+    req_status = SimpleNamespace(req=SimpleNamespace(request_id="req"))
+    handler._horizons["req"] = (8, 16)
+    handler.on_load_scheduled(req_status, 20)
+    assert handler._horizons["req"] == (8, 20)
+    handler.on_load_scheduled(req_status, 12)
+    assert handler._horizons["req"] == (8, 20)
+
+
+def test_preemption_reload_refreshes_the_tracked_horizons(request_runner):
+    """A same-step cache-reset reload is re-tracked with the reloaded
+    incarnation's own horizon, so a later preemption never reads the
+    pre-reset pair."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=16,
+        blocks_per_chunk=1,
+        async_scheduling=True,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=[1] * 16, req_id="req0")
+    conn = runner.connector_scheduler
+    handler = conn._store_handlers[StoreTrigger.ON_PREEMPTION]
+    req = runner.scheduler.requests["req0"]
+
+    out1 = runner.scheduler.schedule()
+    assert handler._horizons["req0"] == (0, 16)
+    _complete_step(runner.scheduler, out1, token_id=10)
+
+    # Preempted and re-admitted in the same step: the spill is skipped but
+    # the tracking loop refreshes the entry from the reloaded request.
+    reload_output = SchedulerOutput.make_empty()
+    reload_output.preempted_req_ids = ["req0"]
+    reload_output.scheduled_new_reqs = [SimpleNamespace(req_id="req0")]
+    reload_output.num_scheduled_tokens["req0"] = 8
+    req.num_computed_tokens = 0
+    handler.build_store_jobs(
+        reload_output, conn._req_status, _StoreJobSink(conn, StoreTrigger.ON_PREEMPTION)
+    )
+    assert handler._horizons["req0"] == (0, 8)
+
+    # The next preemption splits on the refreshed pair, not the stale one.
+    output = SchedulerOutput.make_empty()
+    output.preempted_req_ids = ["req0"]
+    output.num_scheduled_tokens["req0"] = 8
+    sink = _StoreJobSink(conn, StoreTrigger.ON_PREEMPTION)
+    handler.build_store_jobs(output, conn._req_status, sink)
+    step = conn._current_step
+    [job] = sink.jobs.values()
+    # prev == 0: every chunk is the tail, stamped K-1, never cold.
+    assert job.record_step == step - 1

@@ -5,6 +5,9 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import NamedTuple
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    store_needs_tail,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
 )
@@ -48,6 +51,8 @@ class StoreCandidates(NamedTuple):
     key_chunks: list[KeyChunk]
     # (start_chunk_idx, end_chunk_idx) of each group
     group_ranges: list[tuple[int, int]]
+    # the engine step that wrote each key's data, or None for a load's
+    record_steps: list[int | None]
 
 
 def select_store_candidates(
@@ -55,6 +60,8 @@ def select_store_candidates(
     scheduler_output: SchedulerOutput,
     req_status: RequestOffloadState,
     start_chunk_idxs: Sequence[int],
+    *,
+    step: int,
 ) -> StoreCandidates:
     """Select the computed chunks of a request, from the given chunk of each group.
 
@@ -64,6 +71,7 @@ def select_store_candidates(
         req_status: the request.
         start_chunk_idxs: for each group, the first chunk that the trigger did
             not store yet.
+        step: the engine step building this offer.
 
     Returns:
         The keys and positions of the reachable chunks, and the chunk range of
@@ -75,11 +83,21 @@ def select_store_candidates(
 
     if req.status is RequestStatus.FINISHED_ABORTED:
         num_tokens_after_batch = req.num_computed_tokens
+        # An abort carries no age proof: the request's last forward may
+        # still be running.
+        cold_stamp = step - 1
+        prev_horizon = num_tokens_after_batch
     elif req.is_finished():
         num_tokens_after_batch = _committed_num_tokens(req)
+        # The finish is an age proof: the final output was processed by
+        # this build, so the final forward ran at most `lag` steps ago.
+        cold_stamp = step - config.store_lag
+        prev_horizon = num_tokens_after_batch
     else:
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req.request_id]
-        num_tokens_after_batch = req.num_computed_tokens + num_scheduled_tokens
+        prev_horizon = req.num_computed_tokens
+        num_tokens_after_batch = prev_horizon + num_scheduled_tokens
+        cold_stamp = step - 1
 
     num_offloadable_tokens = req_status.num_offloadable_tokens(num_tokens_after_batch)
     prompt_offloadable_tokens = req_status.num_offloadable_tokens(req.num_prompt_tokens)
@@ -90,6 +108,7 @@ def select_store_candidates(
     positions: list[int] = []
     new_offload_key_chunks: list[KeyChunk] = []
     group_store_ranges: list[tuple[int, int]] = []
+    record_steps: list[int | None] = []
 
     reachable_boundaries = store_boundaries(config, req)
 
@@ -161,9 +180,14 @@ def select_store_candidates(
                     for b in range(blocks_per_chunk)
                 ):
                     continue
+            end = (abs_chunk_idx + 1) * group_config.tokens_per_chunk
             new_offload_keys.append(group_state.offload_keys[abs_chunk_idx])
-            positions.append((abs_chunk_idx + 1) * group_config.tokens_per_chunk)
+            positions.append(end)
             new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
+            # A chunk past the previous step's horizon was completed by the
+            # current step's scheduled span, whose forward is still in
+            # flight. A finished request offers no such chunk.
+            record_steps.append(step if end > prev_horizon else cold_stamp)
 
     return StoreCandidates(
         num_offloadable_tokens,
@@ -171,6 +195,7 @@ def select_store_candidates(
         positions,
         new_offload_key_chunks,
         group_store_ranges,
+        record_steps,
     )
 
 
@@ -197,6 +222,7 @@ def _emit_store_job(
     positions: Mapping[OffloadKey, int],
     dst_spec: LoadStoreSpec,
     sink: StoreJobSink,
+    record_steps: Mapping[OffloadKey, int | None],
 ) -> None:
     """Build the GPU spec and fencing lists for one job and add it to the sink."""
     req = req_status.req
@@ -239,6 +265,9 @@ def _emit_store_job(
         group_sizes.append(num_group_blocks)
         block_indices.append(start_gpu_block_idx or 0)
 
+    # The newest data a job holds governs its fence; data written outside
+    # this engine never does.
+    stamps = (record_steps[key] for chunks in store_chunks for _, key in chunks)
     sink.add_job(
         req.request_id,
         positions,
@@ -250,6 +279,7 @@ def _emit_store_job(
         dst_spec,
         fenced_block_ids=fenced_block_ids or None,
         deferred_fence_block_ids=deferred_fence_block_ids or None,
+        record_step=max((rs for rs in stamps if rs is not None), default=None),
     )
 
 
@@ -260,6 +290,7 @@ def add_store_job(
     offered_keys: Sequence[OffloadKey],
     offered_positions: Sequence[int],
     offered_chunks: Sequence[KeyChunk],
+    record_steps: Sequence[int | None],
     store_output: PrepareStoreOutput,
     sink: StoreJobSink,
     *,
@@ -267,48 +298,84 @@ def add_store_job(
 ) -> None:
     """Build GPU spec(s) and fencing lists for accepted keys and add job(s).
 
-    When `write_candidate_block_ids` is non-empty and `store_output.store_spec`
-    implements `SupportsChunkSelection`, accepted chunks whose source GPU
-    blocks intersect `write_candidate_block_ids` are emitted in a separate job
-    from untouched chunks so only conflicting chunks need an immediate flush.
+    Chunks are bucketed cold/warm by the store rule at the sink's bucketing
+    step and urgent/background by `write_candidate_block_ids`, so only
+    conflicting chunks need an immediate flush and only young data waits
+    for the compute stream. Cold buckets are emitted first: the copies
+    share one transfer stream, so they must not queue behind a fenced one.
+    A spec without chunk selection gets one conservatively stamped job.
+
+    `record_steps` carries, parallel to `offered_keys`, the engine step that
+    wrote each chunk's data (`None` for data written outside this engine),
+    so a trigger with exact chunk-resident stamps can pass them unchanged.
     """
     # The manager can accept a subset. Keep its order and deduplicate keys.
     offered = {
-        key: (pos, chunk)
-        for key, pos, chunk in zip(
-            offered_keys, offered_positions, offered_chunks, strict=True
+        key: (pos, chunk, rs)
+        for key, pos, chunk, rs in zip(
+            offered_keys,
+            offered_positions,
+            offered_chunks,
+            record_steps,
+            strict=True,
         )
     }
-    can_split = bool(
-        write_candidate_block_ids
-        and isinstance(store_output.store_spec, SupportsChunkSelection)
-    )
+    record_step_of = {key: rs for key, (_, _, rs) in offered.items()}
+    can_split = isinstance(store_output.store_spec, SupportsChunkSelection)
     num_groups = len(config.kv_group_configs)
     blocks_per_chunk = config.blocks_per_chunk
-    bg = _StoreBucket.empty(num_groups)
-    urgent = _StoreBucket.empty(num_groups) if can_split else None
+    has_urgent = bool(write_candidate_block_ids)
 
+    # (warm, urgent) -> bucket of chunks.
+    buckets: dict[tuple[bool, bool], _StoreBucket] = {
+        (warm, urgent): _StoreBucket.empty(num_groups)
+        for warm in (False, True)
+        for urgent in (False, True)
+    }
     for spec_idx, key in enumerate(store_output.keys_to_store):
-        if key in bg.positions or (urgent is not None and key in urgent.positions):
+        if any(key in bucket.positions for bucket in buckets.values()):
             continue
-        pos, (group_idx, chunk_idx) = offered[key]
-        bucket = bg
-        if urgent is not None:
+        pos, (group_idx, chunk_idx), rs = offered[key]
+        warm = store_needs_tail(rs, sink.bucketing_step, config.store_lag)
+        urgent = False
+        if has_urgent:
             block_ids = req_status.group_states[group_idx].block_ids
             start = chunk_idx * blocks_per_chunk
-            if any(
+            urgent = any(
                 bid != 0 and bid in write_candidate_block_ids
                 for bid in block_ids[start : start + blocks_per_chunk]
-            ):
-                bucket = urgent
+            )
+        bucket = buckets[(warm, urgent)]
         bucket.chunks[group_idx].append((chunk_idx, key))
         bucket.positions[key] = pos
         bucket.spec_indices.append(spec_idx)
 
-    if urgent is not None and urgent.positions and bg.positions:
+    if can_split:
+        # A group's warm chunks are its higher chunk indices, so a split
+        # along warmth keeps the per-group chunk order of the spec.
+        for group_idx in range(num_groups):
+            cold = [
+                chunk_idx
+                for (warm, _), bucket in buckets.items()
+                if not warm
+                for chunk_idx, _ in bucket.chunks[group_idx]
+            ]
+            warm_chunks = [
+                chunk_idx
+                for (warm, _), bucket in buckets.items()
+                if warm
+                for chunk_idx, _ in bucket.chunks[group_idx]
+            ]
+            assert not cold or not warm_chunks or min(warm_chunks) > max(cold), (
+                "warm chunks must be the higher chunk indices of a group"
+            )
         store_spec = store_output.store_spec
         assert isinstance(store_spec, SupportsChunkSelection)
-        for bucket in (urgent, bg):
+        # Cold before warm, urgent before background within each class.
+        for key_ in ((False, True), (False, False), (True, True), (True, False)):
+            bucket = buckets[key_]
+            if not bucket.positions:
+                continue
             _emit_store_job(
                 config,
                 events_tracker,
@@ -317,19 +384,28 @@ def add_store_job(
                 bucket.positions,
                 store_spec.select_chunks(bucket.spec_indices),
                 sink,
+                record_step_of,
             )
         return
 
-    only = urgent if urgent is not None and urgent.positions else bg
-    _emit_store_job(
-        config,
-        events_tracker,
-        req_status,
-        only.chunks,
-        only.positions,
-        store_output.store_spec,
-        sink,
-    )
+    # One job over everything, stamped with the newest data it holds.
+    merged = _StoreBucket.empty(num_groups)
+    for bucket in buckets.values():
+        for group_idx, chunks in enumerate(bucket.chunks):
+            merged.chunks[group_idx].extend(chunks)
+        merged.positions.update(bucket.positions)
+        merged.spec_indices.extend(bucket.spec_indices)
+    if merged.positions:
+        _emit_store_job(
+            config,
+            events_tracker,
+            req_status,
+            merged.chunks,
+            merged.positions,
+            store_output.store_spec,
+            sink,
+            record_step_of,
+        )
 
 
 def store_boundaries(

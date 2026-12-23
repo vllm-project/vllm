@@ -13,6 +13,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
+    store_lag,
+    store_needs_tail,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
@@ -43,6 +45,9 @@ class _StoreJob(NamedTuple):
     job_id: int
     src_spec: GPULoadStoreSpec
     dst_spec: LoadStoreSpec
+    # The scheduler step that wrote the copied data, or None when the data was
+    # written outside this engine (a completed load).
+    record_step: int | None
 
 
 class _LoadJob(NamedTuple):
@@ -100,6 +105,9 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
+        # Steps between the data of a store and its copy that need no fence
+        # against the compute stream.
+        self._store_lag = store_lag(vllm_config)
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -210,6 +218,7 @@ class OffloadingConnectorWorker:
 
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
+        current_step = kv_connector_metadata.current_step
         jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
 
         # Pop the flushed jobs out of store_jobs so they run in this step
@@ -223,7 +232,9 @@ class OffloadingConnectorWorker:
                 self._connector_worker_meta.mark_completed(job_id)
                 continue
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
-            flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
+            flushed.append(
+                _StoreJob(job_id, entry.src_spec, entry.dst_spec, entry.record_step)
+            )
 
         if (
             kv_connector_metadata.store_jobs
@@ -236,40 +247,60 @@ class OffloadingConnectorWorker:
 
         deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
         if jobs_to_flush:
-            unflushed_deferred: list[_StoreJob] = []
-            for job in deferred:
-                if job.job_id in jobs_to_flush:
-                    self._submit_store(job)
-                else:
-                    unflushed_deferred.append(job)
-
-            # Loads may still be reading chunks that stores reuse after a reset.
+            flushed_deferred = [job for job in deferred if job.job_id in jobs_to_flush]
+            background = [job for job in deferred if job.job_id not in jobs_to_flush]
+            # One cold-first batch over every flushed job: the copies share
+            # one transfer stream, so a fenced copy enqueued first makes
+            # every later copy wait for the compute tail with it.
+            self._submit_stores_no_tail_first(
+                [*flushed_deferred, *flushed], current_step
+            )
+            # Loads may still be reading chunks that stores reuse after a
+            # reset. Both waits follow the flushed submissions, so each
+            # targets its newest transfer.
             flushed_loads = jobs_to_flush & self._load_jobs.keys()
             if flushed_loads:
                 self.worker.make_compute_wait(flushed_loads)
-            for job in flushed:
-                self._submit_store(job)
             if remaining := jobs_to_flush - flushed_loads:
                 self.worker.make_compute_wait(remaining)
-
-            for job in unflushed_deferred:
-                self._submit_store(job)
+            # Background copies submit after the compute wait, so they
+            # cannot delay it.
+            self._submit_stores_no_tail_first(background, current_step)
         else:
-            for job in deferred:
-                self._submit_store(job)
+            self._submit_stores_no_tail_first(deferred, current_step)
 
-    def _submit_store(self, job: _StoreJob) -> None:
+    def _store_needs_tail(self, job_record_step: int | None, current_step: int) -> bool:
+        """Whether a store copy must wait for the compute stream's tail."""
+        return store_needs_tail(job_record_step, current_step, self._store_lag)
+
+    def _submit_stores_no_tail_first(
+        self, jobs: list[_StoreJob], current_step: int
+    ) -> None:
+        """Submit store copies, the ones that wait for no compute tail first.
+
+        The copies share one transfer stream, so a fenced copy enqueued
+        first makes every later copy wait for the compute tail with it.
+        """
+        jobs.sort(key=lambda job: self._store_needs_tail(job.record_step, current_step))
+        for job in jobs:
+            self._submit_store(job, current_step)
+
+    def _submit_store(self, job: _StoreJob, current_step: int) -> None:
         assert self.worker is not None
         device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
-        if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
+        needs_tail = self._store_needs_tail(job.record_step, current_step)
+        if not self.worker.submit_store(
+            job.job_id, device_ptrs, job.dst_spec, wait_for_compute=needs_tail
+        ):
             self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
         if not metadata.offloading_enabled:
             assert not metadata.store_jobs and not metadata.load_jobs
-        for job in self._unsubmitted_store_jobs:
-            self._submit_store(job)
+        self._submit_stores_no_tail_first(
+            list(self._unsubmitted_store_jobs), metadata.current_step
+        )
         self._unsubmitted_store_jobs.clear()
 
         sync_job_ids: set[int] = set()
@@ -305,7 +336,7 @@ class OffloadingConnectorWorker:
             # handle_preemptions() drain in the same step after compute waits.
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             self._unsubmitted_store_jobs.append(
-                _StoreJob(job_id, entry.src_spec, entry.dst_spec)
+                _StoreJob(job_id, entry.src_spec, entry.dst_spec, entry.record_step)
             )
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:

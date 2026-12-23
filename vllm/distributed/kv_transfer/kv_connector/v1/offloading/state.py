@@ -7,6 +7,9 @@ from typing import Any, NamedTuple, overload
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    store_lag,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventGroupSpec,
     get_offloading_event_group_spec,
@@ -141,6 +144,8 @@ class SchedulerOffloadConfig(NamedTuple):
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
     store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
+    # Steps after which a store copy of a step's data needs no compute fence.
+    store_lag: int = 1
 
     @property
     def supports_handoff(self) -> bool:
@@ -310,6 +315,7 @@ class SchedulerOffloadConfig(NamedTuple):
             cache_hit_alignment_tokens=cache_hit_alignment,
             scheduler_block_size=scheduler_block_size,
             store_triggers=store_triggers,
+            store_lag=store_lag(vllm_config),
         )
 
 

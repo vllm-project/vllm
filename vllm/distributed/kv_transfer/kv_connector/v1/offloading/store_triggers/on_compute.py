@@ -61,6 +61,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
 
     trigger = StoreTrigger.ON_COMPUTE
 
+    # Deferred to the next step's start_kv_transfers. The same-step sweep of
+    # an ON_PREEMPTION config cannot reach these jobs: store_triggers holds
+    # one trigger, so the two handlers never coexist.
+    submission_offset = 1
+
     def __init__(
         self,
         config: SchedulerOffloadConfig,
@@ -276,6 +281,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             scheduler_output,
             req_status,
             next_idxs,
+            step=sink.current_step,
         )
         dropped = (
             self._dropped_pending_chunks(req_status, next_idxs, candidates)
@@ -345,6 +351,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             new_offload_keys,
             candidates.positions,
             candidates.key_chunks,
+            candidates.record_steps,
             store_output,
             sink,
         )

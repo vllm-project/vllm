@@ -86,7 +86,11 @@ def _allocate_kv_caches(
     )
 
 
-def _single_rank_vllm_config(total_kv_heads: int):
+def _single_rank_vllm_config(
+    total_kv_heads: int,
+    max_concurrent_batches: int = 1,
+    speculative_config=None,
+):
     """A one-rank (TP=1) parallel config, as canonical mappings are derived
     from it."""
     vllm_config = MagicMock()
@@ -98,6 +102,8 @@ def _single_rank_vllm_config(total_kv_heads: int):
     parallel_config.world_size = 1
     parallel_config.rank = 0
     vllm_config.model_config.get_total_num_kv_heads.return_value = total_kv_heads
+    vllm_config.max_concurrent_batches = max_concurrent_batches
+    vllm_config.speculative_config = speculative_config
     return vllm_config
 
 
@@ -108,6 +114,8 @@ def _make_worker(
     canonical_layout: bool = False,
     config_replicated_layout: bool = True,
     store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,),
+    max_concurrent_batches: int = 1,
+    speculative_config=None,
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -127,7 +135,9 @@ def _make_worker(
 
     worker = OffloadingConnectorWorker(
         spec=spec,
-        vllm_config=_single_rank_vllm_config(NUM_KV_HEADS),
+        vllm_config=_single_rank_vllm_config(
+            NUM_KV_HEADS, max_concurrent_batches, speculative_config
+        ),
         kv_cache_config=kv_cache_config,
     )
     worker.worker = MagicMock()
@@ -150,6 +160,8 @@ def _store_metadata(
     src_block_id: int = 0,
     dst_spec: LoadStoreSpec | None = None,
     jobs_to_flush: set[int] | None = None,
+    record_step: int | None = None,
+    step: int = 0,
 ) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={},
@@ -160,13 +172,17 @@ def _store_metadata(
                     [src_block_id], group_sizes=(1,), block_indices=(0,)
                 ),
                 dst_spec=dst_spec if dst_spec is not None else LoadStoreSpec(),
+                record_step=record_step,
             )
         },
         jobs_to_flush=jobs_to_flush,
+        current_step=step,
     )
 
 
-def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetadata:
+def _load_metadata(
+    job_id: int, sync: bool = False, step: int = 0
+) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={
             job_id: TransferJob(
@@ -174,14 +190,18 @@ def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetada
                 src_spec=LoadStoreSpec(),
                 dst_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
                 sync=sync,
+                record_step=None,
             )
         },
         store_jobs={},
+        current_step=step,
     )
 
 
-def _empty_metadata() -> OffloadingConnectorMetadata:
-    return OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
+def _empty_metadata(step: int = 0, jobs_to_flush: set[int] | None = None):
+    return OffloadingConnectorMetadata(
+        load_jobs={}, store_jobs={}, jobs_to_flush=jobs_to_flush, current_step=step
+    )
 
 
 def _offloading_config(rank: int = 0) -> OffloadingConfig:
@@ -1113,9 +1133,9 @@ def test_make_compute_wait_covers_only_the_flush_jobs():
 @pytest.mark.parametrize(
     ("jobs_to_flush", "expected"),
     [
-        ({59, 60, 62}, [("wait", {59}), ("submit", 62), ("wait", {60, 62})]),
+        ({59, 60, 62}, [("submit", 62), ("wait", {59}), ("wait", {60, 62})]),
         ({60, 62}, [("submit", 62), ("wait", {60, 62})]),
-        ({58, 60, 62}, [("wait", {58}), ("submit", 62), ("wait", {60, 62})]),
+        ({58, 60, 62}, [("submit", 62), ("wait", {58}), ("wait", {60, 62})]),
     ],
     ids=["async-load", "stores-only", "sync-load"],
 )
@@ -1126,7 +1146,7 @@ def test_flushed_loads_are_fenced_before_current_stores(
     worker, _ = _make_worker(_kv_cache_config(1))
     events: list[tuple[str, object]] = []
     assert worker.worker is not None
-    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+    worker.worker.submit_store.side_effect = lambda job_id, *_, **__: (
         events.append(("submit", job_id)) or True
     )
     worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
@@ -1158,7 +1178,7 @@ def test_preemption_stores_submit_in_handle_preemptions(
     )
     events: list[tuple[str, object]] = []
     assert worker.worker is not None
-    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+    worker.worker.submit_store.side_effect = lambda job_id, *_, **__: (
         events.append(("submit_store", job_id)) or True
     )
     worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
@@ -1391,3 +1411,117 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+
+# ---------------------------------------------------------------------------
+# Store ordering: when a store copy may skip the compute stream
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "lag,record_step,step,skips",
+    [
+        # The step that built the job: the copy must wait for that forward.
+        (1, 5, 5, False),
+        # The engine already consumed step 4's output when it scheduled step 5.
+        (1, 4, 5, True),
+        (2, 4, 5, False),
+        (2, 3, 5, True),
+        # A chunk that a completed load brought in was written by no step.
+        (2, None, 5, True),
+    ],
+)
+def test_store_skips_the_compute_wait_once_the_lag_passed(
+    lag: int, record_step: int | None, step: int, skips: bool
+):
+    worker, _ = _make_worker(_kv_cache_config(1), max_concurrent_batches=lag)
+
+    worker.prepare_store_kv(_store_metadata(21, record_step=record_step, step=step))
+    worker.start_kv_transfers(_empty_metadata(step))
+
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_called_once()
+    assert worker.worker.submit_store.call_args.kwargs["wait_for_compute"] is not skips
+
+
+def test_a_drafter_adds_a_step_of_lag():
+    """The drafter of step K - N runs after the output the engine waited for."""
+    worker, _ = _make_worker(
+        _kv_cache_config(1), max_concurrent_batches=1, speculative_config=MagicMock()
+    )
+    assert worker._store_lag == 2
+
+    worker.prepare_store_kv(_store_metadata(22, record_step=4, step=5))
+    worker.start_kv_transfers(_empty_metadata(5))
+
+    assert worker.worker is not None
+    assert worker.worker.submit_store.call_args.kwargs["wait_for_compute"] is True
+
+
+@pytest.mark.parametrize(("record_step", "skips"), [(3, True), (4, False)])
+def test_cold_store_skips_the_compute_wait_at_the_default_lag(record_step, skips):
+    """At the default lag of two, data written two steps before the
+    submission needs no fence; one step before still does."""
+    worker, _ = _make_worker(_kv_cache_config(1), max_concurrent_batches=2)
+    assert worker._store_lag == 2
+
+    worker.prepare_store_kv(_store_metadata(21, record_step=record_step, step=5))
+    worker.start_kv_transfers(_empty_metadata(5))
+
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_called_once()
+    assert worker.worker.submit_store.call_args.kwargs["wait_for_compute"] is not skips
+
+
+def test_store_submissions_put_no_tail_copies_first():
+    """Cold copies submit before fenced ones: the copies share one transfer
+    stream, so a fenced copy enqueued first delays the rest."""
+    worker, _ = _make_worker(_kv_cache_config(1), max_concurrent_batches=2)
+    events: list[int] = []
+    assert worker.worker is not None
+    worker.worker.submit_store.side_effect = lambda job_id, *_, **__: (
+        events.append(job_id) or True
+    )
+
+    # 60 is fenced at the submission step, 61 is not; 60 was queued first.
+    worker.prepare_store_kv(_store_metadata(60, record_step=4, step=5))
+    worker.prepare_store_kv(_store_metadata(61, record_step=2, step=5))
+    worker.handle_preemptions(_empty_metadata(5))
+
+    assert events == [61, 60]
+
+
+def test_a_drafter_fences_even_the_bulk_stamp():
+    """At lag 3 every stand-in stamp, including the preemption bulk's K-2,
+    still fences: the speculative lag bump is the safety net against a
+    horizon that over-reports."""
+    worker, _ = _make_worker(
+        _kv_cache_config(1), max_concurrent_batches=2, speculative_config=MagicMock()
+    )
+    assert worker._store_lag == 3
+
+    worker.prepare_store_kv(_store_metadata(22, record_step=3, step=5))
+    worker.start_kv_transfers(_empty_metadata(5))
+
+    assert worker.worker is not None
+    assert worker.worker.submit_store.call_args.kwargs["wait_for_compute"] is True
+
+
+def test_flushed_stores_submit_no_tail_copies_first():
+    """The flushed batch is one cold-first sort over deferred and metadata
+    jobs, so a warm flushed job queued first does not delay the cold ones."""
+    worker, _ = _make_worker(_kv_cache_config(1), max_concurrent_batches=2)
+    events: list[int] = []
+    assert worker.worker is not None
+    worker.worker.submit_store.side_effect = lambda job_id, *_, **__: (
+        events.append(job_id) or True
+    )
+
+    # 60 is fenced at the submission step; 61 and 62 are not. 60 and 61 are
+    # deferred-and-flushed, 62 is flushed straight from the metadata.
+    worker.prepare_store_kv(_store_metadata(60, record_step=4, step=5))
+    worker.prepare_store_kv(_store_metadata(61, record_step=2, step=5))
+    metadata = _store_metadata(62, record_step=2, step=5, jobs_to_flush={60, 61, 62})
+    worker.handle_preemptions(metadata)
+
+    assert events == [61, 62, 60]

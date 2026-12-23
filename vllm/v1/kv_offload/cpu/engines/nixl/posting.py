@@ -143,7 +143,7 @@ class Poster:
     def _post_job(self, job: Job) -> bool:
         """Post the job's requests. False when a fatal error stopped the engine."""
         deadline = time.monotonic() + self._timeout_s
-        while not job.fence.ready():
+        while job.fence is not None and not job.fence.ready():
             if self._dead is not None:
                 job.finalize("ERR", RuntimeError("NIXL engine closed"))
                 return False
