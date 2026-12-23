@@ -168,6 +168,14 @@ def test_no_match_clears_previous_proposal(max_model_len):
     assert drafts == [[42, 42]]
 
 
+def test_short_batch_ignores_stale_scores_past_its_grid():
+    """Scores a long batch left in later scratch blocks must not leak into a
+    shorter batch whose grid no longer covers them."""
+    spec = _make_speculator(min_n=2, max_n=2, k=2, max_model_len=300)
+    assert _propose(spec, [[0] * 295 + [1, 2, 3, 1, 2]]) == [[3, 1]]
+    assert _propose(spec, [[4, 5, 6, 4, 5]]) == [[6, 4]]
+
+
 def test_no_4gram_match_only():
     """No 4-gram match in [1,2,3,4,1,2,3] → 0 valid drafts."""
     spec = _make_speculator(min_n=4, max_n=4, k=2)

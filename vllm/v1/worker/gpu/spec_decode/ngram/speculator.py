@@ -68,23 +68,25 @@ def _ngram_scan_kernel(
     match_len = match.to(tl.int64)
 
     k = 1
+    # Check every 4 tokens so dense matches do not pay a block reduction per token.
     while (k < MAX_N) and (tl.max(match.to(tl.int32), axis=0) != 0):
-        tail_pos = seq_len - 1 - k
-        src_pos = end_pos - k
-        can_check = match & (src_pos >= 0)
-        suf_val = tl.load(
-            token_ids_ptr + row_off + tail_pos,
-            mask=tail_pos >= 0,
-            other=-1,
-        ).to(tl.int32)
-        tok = tl.load(
-            token_ids_ptr + row_off + src_pos,
-            mask=can_check,
-            other=0,
-        ).to(tl.int32)
-        match = can_check & (tok == suf_val)
-        match_len = tl.where(match, tl.cast(k + 1, tl.int64), match_len)
-        k += 1
+        for _ in tl.static_range(4):
+            tail_pos = seq_len - 1 - k
+            src_pos = end_pos - k
+            can_check = match & (src_pos >= 0) & (k < MAX_N)
+            suf_val = tl.load(
+                token_ids_ptr + row_off + tail_pos,
+                mask=(tail_pos >= 0) & (k < MAX_N),
+                other=-1,
+            ).to(tl.int32)
+            tok = tl.load(
+                token_ids_ptr + row_off + src_pos,
+                mask=can_check,
+                other=0,
+            ).to(tl.int32)
+            match = can_check & (tok == suf_val)
+            match_len = tl.where(match, tl.cast(k + 1, tl.int64), match_len)
+            k += 1
 
     # Pack (n, pos) so a single max yields longest-n, rightmost-pos.
     pos = end_pos - match_len + 1
