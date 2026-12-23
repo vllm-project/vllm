@@ -110,12 +110,13 @@ class _Model(_EplbTestModel):
         raise AssertionError("fixed topology")
 
 
-def _parallel(monkeypatch, *, tp=1, extra=16, **options):
+def _parallel(monkeypatch, *, tp=1, dp=8, extra=16, backend="auto", **options):
     monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
     return ParallelConfig(
-        data_parallel_size=8,
-        data_parallel_size_local=8,
+        data_parallel_size=dp,
+        data_parallel_size_local=dp,
         tensor_parallel_size=tp,
+        all2all_backend=backend,
         _data_parallel_master_port_list=[12345],
         distributed_executor_backend="mp",
         enable_expert_parallel=True,
@@ -145,6 +146,67 @@ def _parallel(monkeypatch, *, tp=1, extra=16, **options):
 def test_invalid_resident_config(monkeypatch, options):
     with pytest.raises(ValueError, match="Resident EPLB"):
         _parallel(monkeypatch, **options)
+
+
+@pytest.mark.parametrize("extra", [0, 8, 16])
+def test_resident_tp8_placement(monkeypatch, extra):
+    from vllm.distributed.eplb.local_dispatch import pack_local_split_descriptor
+    from vllm.distributed.eplb.resident_state import ResidentState
+
+    parallel = _parallel(
+        monkeypatch,
+        dp=1,
+        tp=8,
+        extra=extra,
+        communicator="symm_mem",
+        backend="allgather_reducescatter",
+    )
+    model = _EplbTestModel(256, parallel.eplb_config.num_redundant_experts)
+    layer = torch.nn.Module()
+    layer.eplb_plan_m = 128
+    model.moe_layers = [layer]
+    initial = eplb_state.EplbState.build_initial_global_physical_to_logical_map(
+        256, extra
+    )
+    resident = ResidentState(
+        model, initial, 8, 7, _EplbTestModelConfig("inkling"), local_dispatch=True
+    )
+    prev, active = resident.host_map, resident.active_slot_mask
+    assert active.equal((torch.arange(256 + extra) < 256).unsqueeze(0))
+    # Concentrate hot primaries on rank 0, including when there are no spares.
+    history = np.zeros((1, 1, 256), dtype=np.int32)
+    history[:, :, :16] = 4096
+    new, live = solve_resident(
+        history, prev.numpy(), active.numpy(), resident.plan_m, resident.protect, 8
+    )
+    slots = torch.from_numpy(new[0])
+    mask = torch.from_numpy(live[0])
+    inverse, counts = resident.maps(slots, mask)
+    assert inverse.shape == (256, 2 if extra else 1) and inverse.dtype == torch.int64
+    assert slots[inverse[:, 0]].equal(torch.arange(256))
+    assert counts.sum() == 256 + extra
+    if extra:
+        desc = pack_local_split_descriptor(inverse, 32 + extra // 8)
+        assert desc.shape == (801,) and desc.dtype == torch.int32
+        assert desc[:512].view(2, 256).equal(inverse.T)
+        assert desc[-1] == extra
+        split = desc[768 : 768 + extra]
+        assert split.equal(torch.where(counts == 2)[0])
+        assert desc[512 + split].equal(torch.arange(extra))
+    else:
+        assert mask.all() and (slots.view(8, -1) < 16).sum(1).max() < 16
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [{"extra": 4}, {"communicator": "torch_gloo"}, {"dp": 2}, {"backend": "deepep_v2"}],
+)
+def test_invalid_resident_tp8_config(monkeypatch, invalid):
+    options = dict(
+        tp=8, dp=1, communicator="symm_mem", backend="allgather_reducescatter"
+    )
+    with pytest.raises(ValueError, match="Resident EPLB"):
+        _parallel(monkeypatch, **(options | invalid))
 
 
 def _register(monkeypatch, *, native=True):

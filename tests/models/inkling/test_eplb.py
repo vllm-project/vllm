@@ -7,10 +7,12 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.distributed as dist
 from transformers import InklingTextConfig
 
+from tests.config_utils import create_test_model_config
 from tests.utils import multi_gpu_test
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import CompilationMode, VllmConfig, set_current_vllm_config
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
 from vllm.model_executor.layers.fused_moe import (
@@ -18,6 +20,7 @@ from vllm.model_executor.layers.fused_moe import (
     layer,
     unquantized_fused_moe_method,
 )
+from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 from vllm.model_executor.layers.quantization import fp8
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
@@ -32,8 +35,9 @@ from vllm.model_executor.model_loader.reload.direct import (
 )
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.models.inkling.nvidia import moe
-from vllm.models.inkling.nvidia.model import _TmlForCausalLMBase
+from vllm.models.inkling.nvidia.model import _TmlForCausalLMBase, _verify_resident_gates
 from vllm.platforms import current_platform
+from vllm.utils import deep_gemm
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 NUM_GPUS = 8
@@ -56,7 +60,16 @@ def make_moe(monkeypatch):
     for module in (fp8, compressed_tensors_moe_w8a8_fp8):
         monkeypatch.setattr(module, "select_fp8_moe_backend", lambda **kw: (None, None))
 
-    def make(num_experts=4, redundant=0, ep_size=1, rank=0, enabled=True, quant=None):
+    def make(
+        num_experts=4,
+        redundant=0,
+        ep_size=1,
+        rank=0,
+        enabled=True,
+        quant=None,
+        hidden_size=8,
+        top_k=1,
+    ):
         config = VllmConfig()
         config.parallel_config.enable_eplb = enabled
         config.parallel_config.enable_expert_parallel = ep_size > 1
@@ -72,10 +85,10 @@ def make_moe(monkeypatch):
         monkeypatch.setattr(layer, "make_parallel_config", lambda **kw: parallel)
         monkeypatch.setattr(moe, "_inkling_moe_ep_size", lambda: ep_size)
         text = InklingTextConfig(
-            hidden_size=8,
+            hidden_size=hidden_size,
             moe_intermediate_size=8,
             n_routed_experts=num_experts,
-            num_experts_per_tok=1,
+            num_experts_per_tok=top_k,
             gate_activation="sigmoid",
             norm_after_topk=True,
             use_global_scale=False,
@@ -124,6 +137,83 @@ def test_initial_replicas_across_ranks(make_moe, rank, expected):
     mlp.load_expert_weight("experts.w2_weight", checkpoint)
     mlp.finalize_load()
     assert torch.equal(mlp.experts.routed_experts.w2_weight, checkpoint[expected])
+
+
+@pytest.mark.parametrize("extra", [0, 8, 16])
+def test_resident_tp8_initial_slots_and_gates(make_moe, monkeypatch, extra):
+    monkeypatch.setattr(
+        compressed_tensors_moe_w8a8_fp8,
+        "select_fp8_moe_backend",
+        lambda **kw: (Fp8MoeBackend.DEEPGEMM, None),
+    )
+    monkeypatch.setattr(deep_gemm, "is_deep_gemm_e8m0_used", lambda: True)
+    monkeypatch.setattr(
+        deep_gemm, "get_mk_alignment_for_contiguous_layout", lambda: [128, 128]
+    )
+    model, config = make_moe(
+        256, extra, ep_size=8, rank=7, quant=_compressed(), hidden_size=6144, top_k=6
+    )
+    config.parallel_config.tensor_parallel_size = 8
+    config.parallel_config.eplb_config.policy = "resident"
+    config.model_config = create_test_model_config(dtype=torch.bfloat16)
+    config.compilation_config.mode = CompilationMode.NONE
+    config.scheduler_config.max_num_batched_tokens = 8192
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    with pytest.raises(ValueError, match="CUBLAS_WORKSPACE_CONFIG"):
+        model._init_moe(config, model.mlps)
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    model._init_moe(config, model.mlps)
+    excluded, fp8_mlp = model.mlps
+    assert excluded.gate.force_mm and fp8_mlp.gate.force_mm
+    assert model.moe_layers == [fp8_mlp.experts]
+    assert fp8_mlp.experts.eplb_plan_m == 128
+    scales = torch.arange(1, 257).float().view(-1, 1, 1).expand(-1, 6144, 1)
+    fp8_mlp.load_expert_weight("experts.w2_weight_scale", scales)
+    fp8_mlp.finalize_load()
+    rows = torch.arange(256 + extra).chunk(8)[7] % 256
+    assert torch.equal(fp8_mlp.experts.routed_experts.w2_weight_scale, scales[rows])
+
+
+def _check_gate_agreement(rank, path):
+    dist.init_process_group(
+        "gloo", store=dist.FileStore(path, 2), rank=rank, world_size=2
+    )
+    try:
+        gate = moe.InklingGate(8, 6, 2, 6, 1.0, use_gate_bias=True)
+        gate.weight.zero_()
+        gate.bias.zero_()
+        _verify_resident_gates([gate], dist.group.WORLD)
+        gate.bias[0] = rank
+        with pytest.raises(ValueError, match="gate parameters"):
+            _verify_resident_gates([gate], dist.group.WORLD)
+        gate.bias.zero_()
+        gate.route_scale += rank
+        with pytest.raises(ValueError, match="gate parameters"):
+            _verify_resident_gates([gate], dist.group.WORLD)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_resident_gate_agreement_gloo(tmp_path):
+    torch.multiprocessing.spawn(
+        _check_gate_agreement, args=(str(tmp_path / "gates"),), nprocs=2
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_resident_gate_masks_only_padded_routes():
+    from vllm.forward_context import ForwardContext, override_forward_context
+
+    gate = moe.InklingGate(8, 6, 2, 6, 1.0).to("cuda", torch.bfloat16)
+    gate.weight.zero_()
+    gate.force_mm = True
+    hidden = torch.ones(2, 8, device="cuda", dtype=torch.bfloat16)
+    mask = torch.tensor([False, True], device="cuda")
+    with override_forward_context(ForwardContext({}, {}, {}, is_padding=mask)):
+        weights, ids = gate.select_experts(gate.compute_logits(hidden))
+    assert ids.tolist() == [list(range(8)), [-1] * 6 + [6, 7]]
+    assert weights[1, :6].eq(0).all()
+    assert torch.equal(weights[0, 6:], weights[1, 6:])
 
 
 def test_permutation_preserves_repeated_local_replicas(make_moe):

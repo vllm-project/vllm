@@ -24,6 +24,11 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
 
 #ifdef USE_CUDA
   m.def(
+      "eplb_local_split_dispatch(Tensor ids, Tensor map, Tensor should_record, "
+      "Tensor num_unpadded_tokens, int ep_rank, Tensor(a!) expert_load_pass, "
+      "Tensor(b!) local_counts, Tensor(c!) chunks, Tensor(d!) q0, "
+      "Tensor(e!) out_ids) -> ()");
+  m.def(
       "muse_spark_routing(Tensor! topk_weights, Tensor! topk_ids, "
       "Tensor logits, Tensor bias, float multiplier, float route_scale, "
       "float division_eps, Tensor? is_padding) -> ()");
@@ -167,6 +172,7 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
   m.impl("topk_softmax", TORCH_BOX(&topk_softmax));
   m.impl("topk_sigmoid", TORCH_BOX(&topk_sigmoid));
 #ifdef USE_CUDA
+  m.impl("eplb_local_split_dispatch", TORCH_BOX(&eplb_local_split_dispatch));
   m.impl("muse_spark_routing", TORCH_BOX(&muse_spark_routing));
 #endif
   m.impl("topk_softplus_sqrt", TORCH_BOX(&topk_softplus_sqrt));

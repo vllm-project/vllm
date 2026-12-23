@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Resident expert weights, active routes and MegaMoE receive counters."""
+"""Resident expert weights, active routes and split dispatch."""
 
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 
 
 class ResidentState:
+    local_descriptors: torch.Tensor | None = None
+
     def __init__(
         self,
         model: "MixtureOfExperts",
@@ -26,14 +28,14 @@ class ResidentState:
         ranks: int,
         rank: int,
         model_config: "ModelConfig",
+        *,
+        local_dispatch: bool,
     ):
         self.ranks = ranks
         self.rank = rank
         self.max_splits = model.num_redundant_experts
         self.num_logical = model.num_logical_experts
         layers = model.moe_layers
-        if not all(hasattr(layer, "eplb_protect_tail") for layer in layers):
-            raise ValueError("Resident EPLB requires DeepSeek-V4.1 with native MegaMoE")
         if self.max_splits > self.num_logical:
             raise ValueError("Resident EPLB allows at most one spare per expert")
 
@@ -41,6 +43,16 @@ class ResidentState:
         self.host_map = torch.tensor(initial, device="cpu").repeat(len(layers), 1)
         self.active_slot_mask = torch.zeros_like(self.host_map, dtype=torch.bool)
         self.active_slot_mask[:, : self.num_logical] = True
+        self.local_dispatch = local_dispatch
+        if local_dispatch:
+            if not layers or not all(hasattr(layer, "eplb_plan_m") for layer in layers):
+                raise ValueError("Resident TP8 requires Inkling FP8")
+            self.protect = (False,) * len(layers)
+            self.plan_m = tuple(layer.eplb_plan_m for layer in layers)
+            return
+
+        if not all(hasattr(layer, "eplb_protect_tail") for layer in layers):
+            raise ValueError("Resident EPLB requires DeepSeek-V4.1 with native MegaMoE")
         self.protect = tuple(layer.eplb_protect_tail for layer in layers)
         plan = []
         for layer, row, tail in zip(layers, self.host_map, self.protect):
@@ -57,12 +69,33 @@ class ResidentState:
 
         # Dormant copies are migration sources only.
         return compute_logical_maps(
-            physical.masked_fill(~active, -1), self.num_logical, max_replicas=2
+            physical.masked_fill(~active, -1),
+            self.num_logical,
+            max_replicas=2 if self.max_splits else 1,
         )
 
     def bind_split_routes(
         self, model: "MixtureOfExperts", inverse: torch.Tensor, load: torch.Tensor
     ) -> torch.Tensor | None:
+        if self.local_dispatch:
+            from .local_dispatch import bind_local_dispatch, pack_local_split_descriptor
+
+            if self.max_splits:
+                self.width = model.num_local_physical_experts
+                self.local_descriptors = torch.stack(
+                    [pack_local_split_descriptor(row, self.width) for row in inverse]
+                ).to(load.device)
+            for i, layer in enumerate(model.moe_layers):
+                state = layer.eplb_state
+                assert state is not None
+                mapping = state.logical_to_physical_map
+                if self.local_descriptors is not None:
+                    mapping = self.local_descriptors[i]
+                assert mapping is not None
+                bind_local_dispatch(layer, mapping, self.rank)
+            # Local dispatch observes the shared recording flag itself.
+            return None
+
         if (self.ranks, self.num_logical, self.max_splits) != (8, 384, 16):
             return None
         from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
@@ -113,11 +146,16 @@ class ResidentState:
         state = ms.model.moe_layers[layer].eplb_state
         assert state is not None
         dst = state.split_route_cfg
-        if dst is not None:
+        if self.local_descriptors is not None:
+            from .local_dispatch import pack_local_split_descriptor
+
+            dst = self.local_descriptors[layer]
+            cfg = pack_local_split_descriptor(inverse, self.width)
+        elif dst is not None:
             cfg = self.pack(inverse, self.ranks, self.rank, self.max_splits)
-            if PIN_MEMORY:
-                cfg = cfg.pin_memory()
         if PIN_MEMORY:
+            if dst is not None:
+                cfg = cfg.pin_memory()
             physical = physical.pin_memory()
             inverse, counts = inverse.pin_memory(), counts.pin_memory()
 

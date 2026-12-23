@@ -40,6 +40,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     UnquantizedFusedMoEMethod,
 )
+from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
@@ -86,6 +87,7 @@ def _inkling_gate_select_kernel(
     logits_ptr,  # [T, G] fp32 gate logits (stride_logits_0 may include pad)
     bias_ptr,  # [R] fp32 selection bias (or 0 ptr if HAS_BIAS=False)
     global_scale_ptr,  # [1] fp32 (or unused if HAS_GSCALE=False)
+    is_padding,
     ids_ptr,  # [T, K + S] int32 out: selected expert ids
     weights_ptr,  # [T, K + S] fp32 out: renormalized weights
     route_scale,
@@ -148,6 +150,10 @@ def _inkling_gate_select_kernel(
     exp_shifted = tldevice.exp(log_probs - max_lp)
     sum_exp = tl.sum(exp_shifted, axis=0)
     weights = exp_shifted / sum_exp * scale
+    if is_padding is not None:
+        skip = tl.load(is_padding + pid) & (offs_a < K)
+        top_ids = tl.where(skip, -1, top_ids)
+        weights = tl.where(skip, 0.0, weights)
 
     tl.store(ids_ptr + pid * A + offs_a, top_ids)
     tl.store(weights_ptr + pid * A + offs_a, weights)
@@ -162,6 +168,7 @@ def inkling_gate_select(
     bias: torch.Tensor | None,
     route_scale: float,
     global_scale: torch.Tensor | None,
+    is_padding: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sigmoid + bias + top-k + log-sigmoid renorm; returns (weights, ids)."""
     assert logits.dtype == torch.float32
@@ -177,6 +184,7 @@ def inkling_gate_select(
         logits,
         bias if bias is not None else logits,
         global_scale if global_scale is not None else logits,
+        is_padding,
         topk_ids,
         topk_weights,
         route_scale,
@@ -214,6 +222,7 @@ class InklingGate(nn.Module):
         self.n_total_experts = n_routed_experts + n_shared_experts
         self.topk = experts_per_token
         self.route_scale = route_scale
+        self.force_mm = False
 
         padded_experts = self.n_total_experts + (-self.n_total_experts) % 8
         self.weight = Parameter(
@@ -241,6 +250,9 @@ class InklingGate(nn.Module):
 
     def compute_logits(self, x: torch.Tensor) -> torch.Tensor:
         """fp32 gate logits [T, n_total_experts + pad] (pad columns are junk)."""
+        if self.force_mm:
+            # TP peers must agree on the selected IDs even for short batches.
+            return torch.mm(x, self.weight.T, out_dtype=torch.float32)
         return _linear_with_fp32_out(x, self.weight)
 
     def select_experts(
@@ -257,6 +269,7 @@ class InklingGate(nn.Module):
             self.bias,
             self.route_scale,
             self.global_scale,
+            get_moe_padding_mask(gating_output.shape[0]) if self.force_mm else None,
         )
 
 

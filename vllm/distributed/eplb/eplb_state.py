@@ -644,6 +644,7 @@ class EplbState:
                 group.world_size,
                 group.rank_in_group,
                 model_config,
+                local_dispatch=self.parallel_config.tensor_parallel_size == 8,
             )
             inverse, counts = resident.maps(
                 resident.host_map, resident.active_slot_mask

@@ -361,6 +361,34 @@ requires eight 148-SM B200s, the 384+16 layout above, padding skipping and
 masked 8192-token launches with 240-row tiles. Other launches and builds
 without the split route API use the active replica map.
 
+#### Inkling FP8 prefill on TP8
+
+With tensor parallelism across eight GPUs, each rank sees the same tokens.
+Inkling checks the replicated gates at load time and computes the same FP32
+logits on each rank. Each rank can then split the current batch between
+active copies in 128-token tiles without a dispatch collective. DeepGEMM
+reuses the local counts. Periodic load aggregation and weight migration still
+communicate across ranks.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 VLLM_MOE_SKIP_PADDING=1 \
+  vllm serve /path/to/Inkling-FP8-block \
+  --tensor-parallel-size 8 --enable-expert-parallel --enable-eplb \
+  --all2all-backend allgather_reducescatter --language-model-only \
+  --dtype bfloat16 --max-num-batched-tokens 8192 --compilation-config '{"mode":0}' \
+  --eplb-config '{"policy":"resident","num_redundant_experts":8,"communicator":"symm_mem","step_interval":64,"window_size":256}'
+```
+
+Set `num_redundant_experts` to 0, 8 or 16 for 32, 33 or 34 slots per GPU.
+With zero spare slots, placement still balances the 256 primaries and
+dispatch reuses counts without splitting. Extra slots trade KV cache capacity
+for a second host for hot experts.
+
+Use a single NVLink domain with FP8 DeepGEMM E8M0, top-6 routing and hidden
+size 6144. Keep DP, PP, PCP and DCP at one, use linear placement and async
+rebalancing, and leave LoRA, speculative decoding, initial placement plans,
+elastic EP, fault tolerance, microbatching and migration batching disabled.
+
 ### Decode and prefill aware incremental policy
 
 `"policy": "lpt_2d"` balances, per MoE layer, the expert load of decode steps and that of steps that schedule prefill tokens as two objectives: the two kinds of steps route tokens to different experts, and each step waits for its busiest rank. A layer far from balance (as at startup) is placed from scratch; afterwards each rearrangement moves at most a few replicas per layer, and a new placement is kept only if the imbalance of the decode and the prefill load, counted apart, drops by at least 1%. Use it with redundant experts and a short `step_interval`, since every rearrangement moves little:
