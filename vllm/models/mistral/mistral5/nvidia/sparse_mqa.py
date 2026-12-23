@@ -486,12 +486,17 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             vllm_config = get_current_vllm_config()
             self.prefill_kernel = bf16_kernel
             workspace_rows = _prefill_workspace_rows(vllm_config)
-            self.workspace_spec = (
-                (workspace_rows, 1, 2 * _HEAD_SIZE),
-                torch.bfloat16,
-            )
-            # Reserve it now, so that the memory profile counts it.
-            current_workspace_manager().get_simultaneous(self.workspace_spec)
+            # DCP prefills read the paged cache directly and never use this
+            # BF16 workspace, so do not reserve its max-model-len buffer there.
+            if self.dcp_world_size > 1:
+                self.workspace_spec = None
+            else:
+                self.workspace_spec = (
+                    (workspace_rows, 1, 2 * _HEAD_SIZE),
+                    torch.bfloat16,
+                )
+                # Reserve it now, so that the memory profile counts it.
+                current_workspace_manager().get_simultaneous(self.workspace_spec)
             text_config = vllm_config.model_config.hf_text_config
             self.fp8_kv_cache_scale_floor = float(
                 getattr(text_config, "dsa_fp8_kv_cache_scale_floor", 0.0)
@@ -622,6 +627,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 valid_counts[fp8],
                 output[fp8],
             )
+        assert self.workspace_spec is not None, "prefill needs the BF16 workspace"
         (workspace,) = current_workspace_manager().get_simultaneous(self.workspace_spec)
         for chunk in prefill.chunks:
             if chunk.rows is None:

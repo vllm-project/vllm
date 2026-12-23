@@ -41,6 +41,7 @@ if current_platform.is_rocm():
         _ON_GFX950,
         _ON_GFX1250,
         _ON_RDNA,
+        _ON_RDNA4,
         get_cdna_version,
     )
 else:
@@ -48,6 +49,7 @@ else:
     _ON_GFX950 = False
     _ON_GFX1250 = False
     _ON_RDNA = False
+    _ON_RDNA4 = False
 
     def get_cdna_version() -> int:
         return 0
@@ -881,11 +883,13 @@ def rocm_fp8_paged_mqa_logits(
 
     # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
     # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
-    if (
-        (_ON_GFX950 or _ON_GFX942)
-        and block_size > 1
-        and (cache_layout == "NORMAL" or _indexer_k_is_c4a_block_flat(compress_ratio))
-    ):
+    # On RDNA4 the same rule applies: only NORMAL/C4A caches are block-flat, so
+    # a SHUFFLE cache falls through to the shuffled-aware fallback instead of
+    # being read as flat rows by the Triton kernel.
+    block_flat = cache_layout == "NORMAL" or _indexer_k_is_c4a_block_flat(
+        compress_ratio
+    )
+    if block_size > 1 and ((_ON_GFX950 or _ON_GFX942) or _ON_RDNA4) and block_flat:
         if block_size % 64 == 0:
             return rocm_fp8_paged_mqa_logits_triton(
                 q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
@@ -1019,6 +1023,23 @@ def fp8_mqa_logits_torch(
     k = k_fp8.to(torch.bfloat16)
     q = q.to(torch.bfloat16)
     device = q.device
+    num_rows, num_heads, _ = q.shape
+
+    # Accumulate one head at a time so the peak is a single [M, N] tile
+    # instead of [H, M, N] fp32 plus its temporaries (the 4-head peak was
+    # about 4x the logits buffer and OOM'd a 128K prefill on gfx1201).
+    logits = None
+    k_t = k.transpose(0, 1)
+    scale_flat = scale.reshape(-1)
+    for head in range(num_heads):
+        score = torch.mm(q[:, head, :], k_t).float()
+        score.mul_(scale_flat)
+        score.relu_()
+        score.mul_(weights[:, head].unsqueeze(-1))
+        if logits is None:
+            logits = score
+        else:
+            logits.add_(score)
 
     mask_lo = (
         torch.arange(0, seq_len_kv, device=device)[None, :] >= cu_seqlen_ks[:, None]
@@ -1026,18 +1047,8 @@ def fp8_mqa_logits_torch(
     mask_hi = (
         torch.arange(0, seq_len_kv, device=device)[None, :] < cu_seqlen_ke[:, None]
     )
-    mask = mask_lo & mask_hi
-
-    # ``score`` is [H, M, N]; ``scale`` is the per-KV-token scale, which
-    # vLLM callers hand us as ``[N, 1]`` (a ``[N, 4]`` uint8 buffer cast
-    # to fp32). PyTorch right-aligns dimensions for broadcasting, so a
-    # naked ``score * scale`` would align ``scale``'s leading dim with
-    # ``score``'s M dim and raise a shape mismatch. Flatten to ``[N]`` so
-    # broadcasting lines up with the last dim of ``score``.
-    score = torch.einsum("mhd,nd->hmn", q, k).float() * scale.reshape(-1)
-    logits = (score.relu() * weights.unsqueeze(-1).transpose(0, 1)).sum(dim=0)
-    logits = logits.masked_fill(~mask, float("-inf"))
-
+    assert logits is not None
+    logits = logits.masked_fill(~(mask_lo & mask_hi), float("-inf"))
     return logits
 
 
@@ -1056,6 +1067,126 @@ def mqa_logits_module():
         except ImportError:
             return None
     return None
+
+
+@triton.jit
+def _dense_fp8_mqa_logits_kernel(
+    q_ptr,  # fp8 [M, H, D]
+    k_ptr,  # fp8 [N, D]
+    scale_ptr,  # fp32 [N]
+    weights_ptr,  # fp32 [M, H]
+    ks_ptr,  # int32 [M]
+    ke_ptr,  # int32 [M]
+    logits_ptr,  # fp32 [M, N]
+    M,
+    N,
+    stride_q_m,
+    stride_q_h,
+    stride_w_m,
+    stride_k_n,
+    stride_logits_m,
+    NUM_HEADS: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    # One program computes BLOCK_M query rows over a BLOCK_N key tile. All
+    # rows' heads are packed into one [BLOCK_M*H, D] operand so the fp8 dot
+    # has a tensor-core-sized reduction output, instead of one tiny [BN, H]
+    # dot per row.
+    m_tile = tl.program_id(0)
+    n_tile = tl.program_id(1)
+    m0 = m_tile * BLOCK_M
+    n0 = n_tile * BLOCK_N
+    d = tl.arange(0, HEAD_SIZE)
+    qr = tl.arange(0, BLOCK_M * NUM_HEADS)
+    q0 = m0 + qr // NUM_HEADS
+    qh = qr % NUM_HEADS
+    q_row_ok = q0 < M
+    q = tl.load(
+        q_ptr + q0[:, None] * stride_q_m + qh[:, None] * stride_q_h + d[None, :],
+        mask=q_row_ok[:, None],
+        other=0.0,
+    )  # [BLOCK_M*H, D] fp8
+    pos = n0 + tl.arange(0, BLOCK_N)
+    pos_ok = pos < N
+    k = tl.load(
+        k_ptr + pos[:, None] * stride_k_n + d[None, :],
+        mask=pos_ok[:, None],
+        other=0.0,
+    )  # [BN, D] fp8
+    s = tl.dot(k, tl.trans(q))  # [BN, BM*H] f32
+    s = tl.reshape(s, (BLOCK_N, BLOCK_M, NUM_HEADS))
+    s = tl.maximum(s, 0.0)
+    w = tl.load(
+        weights_ptr
+        + (m0 + tl.arange(0, BLOCK_M))[:, None] * stride_w_m
+        + tl.arange(0, NUM_HEADS)[None, :],
+        mask=(m0 + tl.arange(0, BLOCK_M))[:, None] < M,
+        other=0.0,
+    ).to(tl.float32)  # [BM, H]
+    s = s * w[None, :, :]
+    s = tl.sum(s, axis=2)  # [BN, BM]
+    sc = tl.load(scale_ptr + pos, mask=pos_ok, other=0.0)
+    s = s * sc[:, None]
+    rows = m0 + tl.arange(0, BLOCK_M)
+    row_ok = rows < M
+    ks = tl.load(ks_ptr + rows, mask=row_ok, other=0)
+    ke = tl.load(ke_ptr + rows, mask=row_ok, other=0)
+    valid = (
+        pos_ok[None, :] & (pos[None, :] >= ks[:, None]) & (pos[None, :] < ke[:, None])
+    )
+    s = tl.where(valid, tl.trans(s), float("-inf"))
+    tl.store(
+        logits_ptr + rows[:, None] * stride_logits_m + pos[None, :],
+        s,
+        mask=row_ok[:, None] & pos_ok[None, :],
+    )
+
+
+def fp8_mqa_logits_triton(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+) -> torch.Tensor:
+    """Dense FP8 MQA logits in Triton, matching fp8_mqa_logits_torch.
+
+    Used on gfx1201 where no AITER fp8_mqa_logits module is available.
+    """
+    k_fp8, scale = kv
+    num_rows, num_heads, head_size = q.shape
+    seq_len_kv = k_fp8.shape[0]
+    logits = torch.empty((num_rows, seq_len_kv), dtype=torch.float32, device=q.device)
+    BLOCK_M = 16
+    BLOCK_N = 64
+    scale_flat = scale.reshape(-1).contiguous()
+    _dense_fp8_mqa_logits_kernel[
+        (triton.cdiv(num_rows, BLOCK_M), triton.cdiv(seq_len_kv, BLOCK_N))
+    ](
+        q,
+        k_fp8,
+        scale_flat,
+        weights,
+        cu_seqlen_ks,
+        cu_seqlen_ke,
+        logits,
+        num_rows,
+        seq_len_kv,
+        q.stride(0),
+        q.stride(1),
+        weights.stride(0),
+        k_fp8.stride(0),
+        logits.stride(0),
+        NUM_HEADS=num_heads,
+        HEAD_SIZE=head_size,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        num_warps=4,
+        num_stages=2,
+    )
+    return logits
 
 
 def rocm_fp8_mqa_logits(
@@ -1111,6 +1242,8 @@ def rocm_fp8_mqa_logits(
             q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=False
         )
     else:
+        if _ON_RDNA4 and q.dtype == current_platform.fp8_dtype():
+            return fp8_mqa_logits_triton(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
         return fp8_mqa_logits_torch(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
 
 
