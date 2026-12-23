@@ -730,7 +730,7 @@ class BlockPool:
         """Ask the owner of the prefix cache to free idle blocks."""
         assert self.reclaim is not None
         self.reclaim(self, num_blocks)
-        if num_blocks > self.free_block_queue.num_free_blocks:
+        if self.num_missing_blocks(num_blocks) > 0:
             raise RuntimeError(
                 "Eviction fell short: the idle blocks are out of sync with the "
                 "prefix cache's holds"
@@ -1007,6 +1007,11 @@ class BlockPool:
             self.free_block_queue.num_free_blocks
             + self.cached_idle_queue.num_free_blocks
         )
+
+    def num_missing_blocks(self, num_blocks: int) -> int:
+        """How many blocks the prefix cache must release before `num_blocks`
+        can be allocated. Not positive when the pool has enough."""
+        return num_blocks - self.free_block_queue.num_free_blocks
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that

@@ -127,7 +127,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         """Pass blocks from the cache to the pool until the pool has enough.
         Which snapshots to evict is up to the cache."""
         cache = self.snapshot_cache
-        while (short := num_blocks - pool.free_block_queue.num_free_blocks) > 0:
+        while (short := pool.num_missing_blocks(num_blocks)) > 0:
             released = cache.evict(short)
             if not released:
                 return
