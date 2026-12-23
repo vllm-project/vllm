@@ -106,6 +106,7 @@ class ErgoAttentionKernels:
         # Packed weights: the parameters themselves unless `dual`.
         self.wqkv_packed: torch.Tensor | None = None
         self.wo_packed: torch.Tensor | None = None
+        self.max_num_reqs = 1 if cfg is None else cfg.scheduler_config.max_num_seqs
         self._verify_warm: set[tuple[int, int]] = set()
 
     # Load time.
@@ -331,7 +332,8 @@ class ErgoAttentionKernels:
 
     def _warm_verify(self, impl, layer, q, kv_cache, ql: int) -> bool:
         """Compile the verify kernel and its combine variants (by request
-        count) and allocate its scratch, outside CUDA graph capture."""
+        count) and allocate its scratch, outside CUDA graph capture. The kernel
+        changes only where the request count passes a power of two."""
         key = (ql, kv_cache.shape[2])
         if key in self._verify_warm:
             return True
@@ -342,23 +344,25 @@ class ErgoAttentionKernels:
                 ql,
             )
             return False
-        from amd_kernels.attention import verify_fp8kv
+        from amd_kernels.attention import verify_fp8kv, verify_fp8kv_blocker
 
-        for n in (1, 5, 17):
+        # up to the first power of two that covers the largest batch
+        for n in (1 << i for i in range((self.max_num_reqs - 1).bit_length() + 1)):
             qw = q.new_zeros((n * ql, *q.shape[1:]))
-            seq_lens = torch.zeros(n, dtype=torch.int32, device=q.device)
-            table = torch.zeros((n, 1), dtype=torch.int32, device=q.device)
-            verify_fp8kv(
+            args = (
                 qw,
                 kv_cache,
-                table,
-                seq_lens,
+                torch.zeros((n, 1), dtype=torch.int32, device=q.device),
+                torch.zeros(n, dtype=torch.int32, device=q.device),
                 ql,
                 impl.scale,
                 layer._k_scale,
                 layer._v_scale,
                 torch.empty_like(qw),
             )
+            if verify_fp8kv_blocker(*args) is not None:
+                break  # more requests than the kernel takes
+            verify_fp8kv(*args)
         self._verify_warm.add(key)
         return True
 
