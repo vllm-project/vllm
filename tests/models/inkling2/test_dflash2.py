@@ -16,7 +16,9 @@ from vllm.model_executor.models.qwen3_dflash2 import (
 from vllm.models.inkling2.speculator_config import Inkling2DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode import speculator_config as sc
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     get_eagle3_aux_layers_from_config,
 )
@@ -183,3 +185,28 @@ def test_soft_cap_after_correction_caps_the_summed_scores(
         top_k,
     )
     torch.testing.assert_close(actual, 5.0 * torch.tanh(raw / 5.0))
+
+
+@pytest.mark.parametrize(
+    "target_vocab_size,expected",
+    [
+        (200058, 200058),  # Inkling 2: the draft's 201024 rows include padding
+        (210000, 201024),
+    ],
+)
+def test_draft_logits_fit_the_target_vocabulary(target_vocab_size, expected):
+    """Rejection sampling refuses draft logits wider than the target's."""
+
+    def init(self, vllm_config, device):
+        self.draft_model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(dflash_config={"selector_top_k": 2})
+        )
+        self.vocab_size = 201024
+        self.max_num_reqs, self.num_speculative_steps = 1, 7
+
+    model_config = SimpleNamespace(get_vocab_size=lambda: target_vocab_size)
+    with mock.patch.object(DFlashSpeculator, "__init__", init):
+        speculator = DFlash2Speculator(
+            SimpleNamespace(model_config=model_config), torch.device("cpu")
+        )
+    assert speculator.vocab_size == expected
