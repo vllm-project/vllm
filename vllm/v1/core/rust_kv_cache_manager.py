@@ -723,6 +723,9 @@ class _BlockPoolFacade:
             return None
         return [self.blocks[bid] for bid in block_ids]
 
+    def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
+        return self._manager._core.is_block_unmaterialized(block.block_id)
+
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
         block_ids = [block.block_id for block in blocks if not block.is_null]
         if block_ids:

@@ -293,11 +293,9 @@ def run_scenario(
     if manager_backend == "python":
         manager = KVCacheManager(**manager_kwargs)
     else:
-        from vllm.v1.core.rust_kv_cache_manager import (
-            create_rust_kv_cache_manager,
-        )
+        from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
-        manager = create_rust_kv_cache_manager(**manager_kwargs)
+        manager = RustKVCacheManager(**manager_kwargs)
 
     token_ids = [token_id % 32_000 for token_id in range(prompt_tokens)]
     if requested_cached_tokens:

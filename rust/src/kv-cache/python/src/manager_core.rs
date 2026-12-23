@@ -772,6 +772,10 @@ impl KVCacheManagerCore {
             .collect()
     }
 
+    fn is_block_unmaterialized(&self, block_id: u32) -> bool {
+        self.coordinator.pool.is_block_unmaterialized(block_id)
+    }
+
     fn num_uncached_free_blocks(&self, limit: usize) -> usize {
         self.coordinator.pool.num_uncached_free_blocks(limit)
     }

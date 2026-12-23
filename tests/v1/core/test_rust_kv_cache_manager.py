@@ -2330,6 +2330,87 @@ def test_rust_unmaterialized_partial_hit_and_mamba_parity():
 
     assert run_mamba_dup(RustKVCacheManager) == run_mamba_dup(KVCacheManager)
 
+    # Scenario C: block_pool.is_block_unmaterialized and OffloadingConnector's
+    # bind_kv_cache_manager cached_block_ids callback match Python parity.
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+
+    class _RecorderScheduler:
+        def __init__(self) -> None:
+            self.cached_block_ids = None
+
+        def bind_core_block_ids(self, fn) -> None:
+            self.core_block_ids = fn
+
+        def bind_cached_block_ids(self, fn) -> None:
+            self.cached_block_ids = fn
+
+    def run_offload_callback(mgr_cls):
+        mgr = make_mgr(mgr_cls, dcp_world_size=1, hash_bs=16, full_bs=16, mamba_bs=16)
+        connector = OffloadingConnector.__new__(OffloadingConnector)
+        recorder = _RecorderScheduler()
+        connector.connector_scheduler = recorder
+        connector.bind_kv_cache_manager(mgr)
+        assert recorder.cached_block_ids is not None
+
+        tokens = list(range(33))
+        req = make_request("r_offload", tokens, 16, sha256)
+        assert mgr.allocate_slots(req, len(tokens)) is not None
+        # Mamba caches the latest aligned prefill checkpoint (32 tokens -> index 1).
+        block_hash = req.block_hashes[1]
+
+        cached_same_step = mgr.block_pool.get_cached_block(block_hash, [0, 1])
+        assert cached_same_step is not None
+        unmat_same_step = [
+            mgr.block_pool.is_block_unmaterialized(b) for b in cached_same_step
+        ]
+        null_unmat = mgr.block_pool.is_block_unmaterialized(mgr.block_pool.null_block)
+        cb_same_step = recorder.cached_block_ids(block_hash, [0, 1])
+
+        mgr.new_step_starts()
+        unmat_next_step = [
+            mgr.block_pool.is_block_unmaterialized(b) for b in cached_same_step
+        ]
+        cb_next_step = recorder.cached_block_ids(block_hash, [0, 1])
+
+        # Verify reset_prefix_cache clears unmaterialized tracking as well.
+        req2 = make_request("r_reset", list(range(100, 133)), 16, sha256)
+        assert mgr.allocate_slots(req2, len(req2.all_token_ids)) is not None
+        cached_req2 = mgr.block_pool.get_cached_block(req2.block_hashes[1], [0, 1])
+        assert cached_req2 is not None
+        unmat_before_reset = [
+            mgr.block_pool.is_block_unmaterialized(b) for b in cached_req2
+        ]
+        _, ckpt_ret = mgr.take_mamba_prefill_checkpoints()
+        mgr.free_blocks(ckpt_ret)
+        mgr.free(req)
+        mgr.free(req2)
+        assert mgr.reset_prefix_cache() is True
+        unmat_after_reset = [
+            mgr.block_pool.is_block_unmaterialized(b) for b in cached_req2
+        ]
+        return (
+            unmat_same_step,
+            null_unmat,
+            cb_same_step,
+            unmat_next_step,
+            cb_next_step,
+            unmat_before_reset,
+            unmat_after_reset,
+        )
+
+    py_cb = run_offload_callback(KVCacheManager)
+    rs_cb = run_offload_callback(RustKVCacheManager)
+    assert rs_cb == py_cb
+    assert rs_cb[0] == [True, True]
+    assert rs_cb[1] is False
+    assert rs_cb[2] is None
+    assert rs_cb[3] == [False, False]
+    assert rs_cb[4] is not None and len(rs_cb[4]) == 2
+    assert rs_cb[5] == [True, True]
+    assert rs_cb[6] == [False, False]
+
 
 @pytest.mark.parametrize("chunks", [(100,), (13, 51, 36), (64, 36)])
 def test_rust_sparse_sliding_window_parity(chunks: tuple[int, ...]):
