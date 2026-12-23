@@ -2827,7 +2827,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if not self._offloading_enabled:
             return
         for hashes in hints:
-            plan = plan_prefetch(
+            planned = plan_prefetch(
                 hashes,
                 tokens_per_hash=self.config.tokens_per_hash,
                 hashes_per_chunk={
@@ -2836,10 +2836,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 },
                 load_window=self._prefetch_load_window,
             )
-            if plan is None:
+            if planned is None:
                 logger.debug("Prefetch declined: the hint names no whole chunk")
                 continue
-            self.manager.prefetch(*plan.commits())
+            keys, positions = planned
+            self.manager.prefetch(keys, positions)
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats: OffloadingConnectorStats | None = None

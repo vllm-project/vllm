@@ -18,19 +18,19 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 )
 from tests.v1.kv_connector.unit.utils import EOS_TOKEN_ID
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.prefetch import (
-    PREFETCH_ACTION_TYPE,
-    PREFETCH_ACTION_VERSION,
     plan_prefetch,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import get_offload_group_idx
+from vllm.v1.kv_offload.cpu.hints import PREFETCH_ACTION_TYPE
 
 BLOCK_SIZE = 4
 NUM_BLOCKS = 24
 HINT_HASHES = tuple(bytes([0xA0, i]) * 16 for i in range(8))
 CARRIER_TOKENS = [9] * BLOCK_SIZE
 """The request that carries a hint shares no prefix with the hinted blocks."""
+PREFETCH_ACTION_VERSION = "1.0"
 
 
 def make_runner(
@@ -72,9 +72,9 @@ def prefetch_envelope(hashes):
 
 
 def plan_for(runner, hashes):
-    """The plan the connector should build for these hashes."""
+    """The keys and positions the connector should build for these hashes."""
     cs = runner.connector_scheduler
-    return plan_prefetch(
+    plan = plan_prefetch(
         hashes,
         tokens_per_hash=cs.config.tokens_per_hash,
         hashes_per_chunk={
@@ -83,6 +83,8 @@ def plan_for(runner, hashes):
         },
         load_window=cs._prefetch_load_window,
     )
+    assert plan is not None
+    return plan
 
 
 def add_hint(runner, hashes, req_id="carrier"):
@@ -107,7 +109,7 @@ def handed_over(runner):
 
 def test_hint_hands_its_plan_to_the_manager(request_runner):
     runner = make_runner(request_runner, blocks_per_chunk=2)
-    keys, positions = plan_for(runner, HINT_HASHES[:4]).commits()
+    keys, positions = plan_for(runner, HINT_HASHES[:4])
 
     add_hint(runner, HINT_HASHES[:4])
     run_carrier(runner)
@@ -146,7 +148,7 @@ def test_hint_keys_a_sliding_window_group_only_where_it_loads(request_runner):
     add_hint(runner, HINT_HASHES)
     run_carrier(runner)
 
-    keys, positions = plan_for(runner, HINT_HASHES).commits()
+    keys, positions = plan_for(runner, HINT_HASHES)
     assert handed_over(runner) == [(keys, positions)]
     # The full-attention group keys every chunk; the sliding-window group is
     # keyed over the two chunks a load to the hint's end reads.
@@ -175,8 +177,8 @@ def test_each_hint_is_handed_over_once(request_runner):
     runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
 
     assert handed_over(runner) == [
-        plan_for(runner, HINT_HASHES[:2]).commits(),
-        plan_for(runner, HINT_HASHES[2:4]).commits(),
+        plan_for(runner, HINT_HASHES[:2]),
+        plan_for(runner, HINT_HASHES[2:4]),
     ]
 
 
@@ -186,20 +188,18 @@ def test_a_hint_leaves_no_state_for_the_connector_to_keep(request_runner):
     add_hint(runner, HINT_HASHES[:2])
     run_carrier(runner)
 
-    assert handed_over(runner) == [plan_for(runner, HINT_HASHES[:2]).commits()]
+    assert handed_over(runner) == [plan_for(runner, HINT_HASHES[:2])]
     assert runner.connector_scheduler._pending_prefetch_hints == []
     assert not runner.scheduler_connector.has_pending_push_work()
 
 
-def test_reset_leaves_no_hint_state_on_the_connector(request_runner):
+def test_reset_drops_a_queued_hint_before_the_carrier_runs(request_runner):
     runner = make_runner(request_runner)
 
     add_hint(runner, HINT_HASHES[:2])
-    run_carrier(runner)
-    assert handed_over(runner) == [plan_for(runner, HINT_HASHES[:2]).commits()]
-
     runner.scheduler_connector.reset_cache()
+    run_carrier(runner)
 
-    assert handed_over(runner) == [plan_for(runner, HINT_HASHES[:2]).commits()]
+    assert handed_over(runner) == []
     assert runner.connector_scheduler._pending_prefetch_hints == []
     assert not runner.scheduler_connector.has_pending_push_work()

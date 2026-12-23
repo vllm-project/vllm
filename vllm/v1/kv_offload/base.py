@@ -515,10 +515,10 @@ class OffloadingManager(ABC):
         positions are parallel, as for commit_hits(), and may name a longer
         prefix than the tiers can serve.
 
-        The manager converges lookups that answer RETRY, commits the longest
-        prefix every KV cache group can serve once they converge, promotes
-        it, and closes the job once that prefix is readable, once a key of it
-        is gone, once its promotion has settled, or on cache reset. A manager
+        The manager converges lookups that answer RETRY and then commits the
+        hint's whole key set or declines it; it never commits a subset. A
+        committed hint is promoted, and its job closes once its keys are
+        readable, once its promotion settles, or on cache reset. A manager
         with nothing to promote may do nothing.
 
         Args:

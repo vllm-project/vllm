@@ -13,6 +13,7 @@ SUPPORTED_ACTION_MAJOR_VERSION = "1"
 RETAIN_ACTION_TYPE = "cpu.retain"
 RELEASE_ACTION_TYPE = "cpu.release"
 INVALIDATE_ACTION_TYPE = "cpu.invalidate"
+PREFETCH_ACTION_TYPE = "cpu.prefetch"
 
 DEFAULT_RETENTION_TTL_S = 300.0
 MAX_RETENTION_TTL_S = 3600.0
@@ -28,7 +29,12 @@ OUTCOME_REJECTED = "rejected"
 UNKNOWN_ACTION_TYPE = "cpu.unknown"
 
 _KNOWN_ACTION_TYPES = frozenset(
-    {RETAIN_ACTION_TYPE, RELEASE_ACTION_TYPE, INVALIDATE_ACTION_TYPE}
+    {
+        RETAIN_ACTION_TYPE,
+        RELEASE_ACTION_TYPE,
+        INVALIDATE_ACTION_TYPE,
+        PREFETCH_ACTION_TYPE,
+    }
 )
 
 
@@ -46,12 +52,27 @@ class CPUActions:
     retains: dict[str, float] = field(default_factory=dict)
     # Whether the keys the request stored are dropped when it finishes.
     invalidate_request: bool = False
+    # Block hashes named by `cpu.prefetch` actions, in action order.
+    prefetches: list[tuple[bytes, ...]] = field(default_factory=list)
     # (action_type, outcome) -> count.
     outcomes: dict[tuple[str, str], int] = field(default_factory=dict)
 
     def record(self, action_type: str, outcome: str) -> None:
         key = (_outcome_action_type(action_type), outcome)
         self.outcomes[key] = self.outcomes.get(key, 0) + 1
+
+
+def _parse_prefetch_hashes(payload: dict[str, object]) -> tuple[bytes, ...] | None:
+    """Return the block hashes of a `cpu.prefetch` payload, or None if invalid."""
+    block_hashes = payload.get("block_hashes")
+    if not isinstance(block_hashes, list) or not block_hashes:
+        return None
+    if not all(isinstance(entry, str) for entry in block_hashes):
+        return None
+    try:
+        return tuple(bytes.fromhex(entry) for entry in block_hashes)
+    except ValueError:
+        return None
 
 
 def parse_cpu_actions(
@@ -64,7 +85,8 @@ def parse_cpu_actions(
     A `cpu.retain` or `cpu.release` without a `lease_id` in its payload falls
     back to `session_id`, and is skipped when neither names a lease. A
     `cpu.retain` without `ttl_s` gets `default_ttl_s`. An invalidate still
-    needs an explicit `lease_id` or `scope`. A release or invalidate drops
+    needs an explicit `lease_id` or `scope`. A `cpu.prefetch` needs a
+    non-empty `block_hashes` list of hex strings. A release or invalidate drops
     earlier retains of its lease.
     """
     actions = CPUActions()
@@ -92,6 +114,15 @@ def parse_cpu_actions(
             actions.record(action_type, OUTCOME_IGNORED)
             continue
         action_ids.add(action.action_id)
+        if action_type == PREFETCH_ACTION_TYPE:
+            block_hashes = _parse_prefetch_hashes(action.payload)
+            if block_hashes is None:
+                logger.debug("Rejecting %s without valid block_hashes", action_type)
+                actions.record(action_type, OUTCOME_REJECTED)
+                continue
+            actions.prefetches.append(block_hashes)
+            actions.record(action_type, OUTCOME_APPLIED)
+            continue
         if action_type == INVALIDATE_ACTION_TYPE and "scope" in action.payload:
             if action.payload["scope"] != "request" or "lease_id" in action.payload:
                 logger.debug("Rejecting %s with an invalid scope", action_type)

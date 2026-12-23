@@ -34,15 +34,16 @@ Native offload core
 | `Scheduler`, `KVCacheManager`, `BlockPool` | Admission, GPU block allocation, prefix cache, request lifecycle. | Connector implementation, offload capacity, offload keys, tiers. |
 | `KVConnectorBase_V1` | The two-role contract: scheduler-side planning and worker-side transfer hooks. | Any concrete policy or backend. |
 | `OffloadingConnector` | The v1 facade: builds an `OffloadingSpec` and owns the scheduler/worker halves. | Policy, transfer mechanics, tiering. |
-| `OffloadingConnectorScheduler` | Per-request `RequestOffloadState`, key lookup/commit, job creation, events and stats. | GPU bytes, blocking I/O, tier internals, group semantics beyond the normalized config. |
+| `OffloadingConnectorScheduler` | Per-request `RequestOffloadState`, key lookup/commit, prefetch-hint keys and positions, job creation, events and stats. | GPU bytes, blocking I/O, tier internals, group semantics beyond the normalized config. |
 | `OffloadingConnectorWorker` | Executes scheduler metadata: submits loads/stores, reports completions. Common code lives in `worker.py`; platform code sits behind an abstraction. | Eviction, hit policy, request scheduling. |
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
-| `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
+| `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle, prefetch entry point. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
-| `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
+| `parse_cpu_actions` | Decoding and validation of `cpu.*` hint actions (`retain`, `release`, `invalidate`, `prefetch`); bounded hint metric labels. | Prefetch keys or promotion, request scheduling. |
+| `TieringOffloadingManager` | Composition: lookup cascade, prefetch jobs, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across a process boundary, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
 | Store triggers (`on_compute`, `on_handoff`, `on_preemption`) | When finished/prompt/preempted chunks become store jobs. | Other triggers, transfer backends. |
@@ -127,6 +128,16 @@ search for `from vllm` under the package and fix the one you touch.
 6. Completions flow back through the worker metadata, the output aggregator, and
    `update_connector_output` → `manager.on_step_end`; events and stats are
    drained from the connector.
+
+## Prefetch hints
+
+`cpu.*` hint actions are decoded by the CPU tier's `parse_cpu_actions`
+(`cpu/hints.py`). The connector decodes `cpu.prefetch` through it, turns the
+block hashes into offload keys and positions (`offloading/prefetch.py`), and
+hands them to the manager. The tiering manager owns the hint's job (lookup,
+all-or-none commit, promotion, close) under a synthetic request id that no
+client request can mint; each tier sees the hint through the ordinary
+`on_new_request` / `on_request_finished` calls.
 
 ## Where does my change go?
 

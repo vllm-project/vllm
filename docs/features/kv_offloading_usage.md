@@ -80,10 +80,9 @@ sliding window (hybrid models) is keyed over that window alone, so its first
 chunks are not asked for. The manager's `prefetch()` owns the job from then on,
 so it starts promoting the chunks from secondary tiers into the CPU primary tier
 ahead of the request. A hint that leaves no whole chunk opens no job. The job
-closes once the promoted chunks are readable in the primary tier, once a key of
-it is gone, once a promotion settles without landing its key, or on cache
-reset. Nothing is loaded into GPU memory and no GPU block is reserved: the
-request later loads the chunks through the ordinary load path.
+closes once its promotions have settled, or on cache reset. Nothing is loaded
+into GPU memory and no GPU block is reserved: the request later loads the
+chunks through the ordinary load path.
 
 The manager probes the tiers and commits that whole key set, retrying a lookup
 that has not settled yet instead of dropping the hint; a key that is gone
@@ -337,13 +336,13 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 
 ## KV hint action metrics
 
-`vllm:kv_offload_hint_actions` counts the KV hint actions the CPU tier acted on, labeled by `action_type` and `outcome`. The `action_type` label is `cpu.retain`, `cpu.release`, `cpu.invalidate`, or `cpu.unknown` for a `cpu.*` type this tier does not know; caller-provided text never becomes a label value.
+`vllm:kv_offload_hint_actions` counts the KV hint actions the CPU tier acted on, labeled by `action_type` and `outcome`. The `action_type` label is `cpu.retain`, `cpu.release`, `cpu.invalidate`, `cpu.prefetch`, or `cpu.unknown` for a `cpu.*` type this tier does not know; caller-provided text never becomes a label value.
 
 | Outcome | Meaning |
 | --- | --- |
 | `applied` | The action parsed and was accepted; a later release can still cancel a pending retain. |
 | `ignored` | Unknown action type, unsupported action or protocol version, or a duplicate `action_id`. |
-| `rejected` | Malformed payload: invalid lease id, scope or TTL. |
+| `rejected` | Malformed payload: invalid lease id, scope, TTL, or `block_hashes`. |
 
 ## KV hint key metrics
 

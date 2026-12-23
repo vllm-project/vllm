@@ -114,6 +114,7 @@ def _act(
     lease_id: object = ...,
     ttl_s: object = ...,
     scope: object = ...,
+    block_hashes: object = ...,
     version: str = "1.0",
 ) -> KvHintAction:
     payload: dict[str, object] = {}
@@ -123,6 +124,8 @@ def _act(
         payload["ttl_s"] = ttl_s
     if scope is not ...:
         payload["scope"] = scope
+    if block_hashes is not ...:
+        payload["block_hashes"] = block_hashes
     return KvHintAction(action_id or f"a{next(_IDS)}", kind, version, payload)
 
 
@@ -367,6 +370,29 @@ def test_parse_counts_every_action_of_an_unsupported_protocol_version() -> None:
         "0.2",
     )
     assert parse_cpu_actions(envelope, None).outcomes == {("cpu.retain", "ignored"): 1}
+
+
+def test_parse_decodes_prefetch_and_validates_block_hashes() -> None:
+    envelope = _env(
+        [
+            _act("cpu.prefetch", action_id="p1", block_hashes=["aa", "bb"]),
+            _act("cpu.prefetch", action_id="p2", block_hashes=["cc"], version="1.1"),
+            _act("cpu.prefetch", action_id="p3"),
+            _act("cpu.prefetch", action_id="p4", block_hashes=[]),
+            _act("cpu.prefetch", action_id="p5", block_hashes=["not-hex"]),
+            _act("cpu.prefetch", action_id="p6", block_hashes=[1]),
+            _act("cpu.prefetch", action_id="p7", block_hashes="aa"),
+            _act("cpu.prefetch", action_id="p1", block_hashes=["dd"]),
+        ]
+    )
+    assert parse_cpu_actions(envelope, None) == CPUActions(
+        prefetches=[(b"\xaa", b"\xbb"), (b"\xcc",)],
+        outcomes={
+            ("cpu.prefetch", "applied"): 2,
+            ("cpu.prefetch", "rejected"): 5,
+            ("cpu.prefetch", "ignored"): 1,
+        },
+    )
 
 
 def test_action_outcomes_reach_the_manager_stats(clock: _FakeClock) -> None:

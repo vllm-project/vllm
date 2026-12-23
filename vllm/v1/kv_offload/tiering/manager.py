@@ -22,6 +22,7 @@ Key Design Principles:
 import functools
 import threading
 import time
+import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -132,7 +133,7 @@ class PrefetchJob:
     req_context: ReqContext
     keys: tuple[OffloadKey, ...]
     positions: tuple[int, ...]
-    committed_keys: tuple[OffloadKey, ...] | None = None
+    committed: bool = False
 
 
 PrimaryAllocFn = Callable[
@@ -597,7 +598,6 @@ class TieringOffloadingManager(OffloadingManager):
         self._promotion_failed_requests: set[str] = set()
         # Open prefetch hints, keyed by the synthetic request id owning each.
         self._prefetch_jobs: dict[str, PrefetchJob] = {}
-        self._prefetch_seq: int = 0
 
     @override
     def on_workers_ready(self) -> None:
@@ -1239,8 +1239,8 @@ class TieringOffloadingManager(OffloadingManager):
         if not keys or not self.secondary_tiers:
             return
         assert len(keys) == len(positions)
-        self._prefetch_seq += 1
-        req_context = ReqContext(req_id=f"kv-prefetch-{self._prefetch_seq}")
+        # The id is unguessable so no client request can collide with a hint.
+        req_context = ReqContext(req_id=f"kv-prefetch-{uuid.uuid4().hex}")
         self.on_new_request(req_context)
         self._prefetch_jobs[req_context.req_id] = PrefetchJob(
             req_context=req_context,
@@ -1251,9 +1251,9 @@ class TieringOffloadingManager(OffloadingManager):
     def _advance_prefetch_jobs(self) -> None:
         """Converge, commit, promote, and close every open hint's job."""
         for req_id, job in list(self._prefetch_jobs.items()):
-            if job.committed_keys is None:
+            if not job.committed:
                 self._resolve_prefetch_job(req_id, job)
-            elif self._prefetch_job_done(req_id, job):
+            elif self._prefetch_job_done(req_id):
                 self._close_prefetch_job(req_id)
 
     def _resolve_prefetch_job(self, req_id: str, job: PrefetchJob) -> None:
@@ -1275,26 +1275,18 @@ class TieringOffloadingManager(OffloadingManager):
         if committed is None or committed.readable:
             self._close_prefetch_job(req_id)
             return
-        job.committed_keys = tuple(job.keys)
+        job.committed = True
 
-    def _prefetch_job_done(self, req_id: str, job: PrefetchJob) -> bool:
-        """Whether the hint's keys are readable now, gone, or have settled.
+    def _prefetch_job_done(self, req_id: str) -> bool:
+        """Whether the hint's own work is over.
 
-        A key that missed is gone, and all keys readable means the promotion
-        landed. A promotion that finished without landing its key leaves
-        nothing pending behind, so the hint closes instead of promoting the
-        same keys forever.
+        A hint that landed its keys holds no pins after the step's release
+        pass, since its request is not scheduled. One that is still getting
+        keys promoted either holds pins or has its promotion jobs open. Keys
+        another request promotes are not this hint's work to wait for.
         """
-        assert job.committed_keys is not None
-        results = [
-            self.lookup(key, job.req_context, record_sync=False)
-            for key in job.committed_keys
-        ]
-        if any(result is LookupResult.MISS for result in results) or all(
-            result is LookupResult.HIT for result in results
-        ):
-            return True
-        return not self._plan_has_pending_key(self._req_state[req_id])
+        state = self._req_state[req_id]
+        return not state.promotion_job_ids and not state.commit_pins
 
     def _close_prefetch_job(self, req_id: str) -> None:
         job = self._prefetch_jobs.pop(req_id)
@@ -2428,13 +2420,15 @@ class TieringOffloadingManager(OffloadingManager):
         self._pending_load_submissions.clear()
         self._ready_lookups.clear()
         self._issued_lookups.clear()
+        # Close open hint jobs through the normal request-finished path so
+        # every tier releases the synthetic request's bookkeeping. Their
+        # promotions were drained above.
+        for req_id in list(self._prefetch_jobs):
+            self._close_prefetch_job(req_id)
+        self._promotion_failed_requests.clear()
         for state in self._req_state.values():
             state.plan_sources.clear()
             state.commit_pins.clear()
-        self._promotion_failed_requests.clear()
-        for req_id in self._prefetch_jobs:
-            self._req_state[req_id].is_finished = True
-        self._prefetch_jobs.clear()
         self._metrics.assert_idle()
 
         finished_req_ids = []
