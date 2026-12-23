@@ -220,6 +220,7 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/model_executor/layers/quantization
+      - vllm/model_executor/warmup/triton_moe_warmup.py
       - tests/models/quantization
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
