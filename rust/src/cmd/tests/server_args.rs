@@ -70,12 +70,27 @@ fn has_no_engine_core_flags() {
         "--disable-request-id-randomization=1",
         "--profiler-config={}",
         "--mm-processor-cache-type=shm",
-        "--server-dev-mode=1",
         "--allow-runtime-lora-updating=1",
     ] {
         let error = App::parse_args(&[flag]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{flag}: {error}");
     }
+}
+
+/// `--server-dev-mode` is the hidden flag bound to `VLLM_SERVER_DEV_MODE`.
+#[test]
+fn dev_mode_sets_the_defaults_of_server_flags() {
+    let options = |args: &[&str]| App::parse_args(args).unwrap().config().api_server_options;
+
+    let defaults = options(&["--server-dev-mode=1"]);
+    assert!(defaults.log_error_stack && defaults.enable_scale_out);
+
+    let explicit = options(&[
+        "--server-dev-mode=1",
+        "--log-error-stack=false",
+        "--enable-scale-out=false",
+    ]);
+    assert!(!explicit.log_error_stack && !explicit.enable_scale_out);
 }
 
 /// The server and the application's engine each read their part of the option.

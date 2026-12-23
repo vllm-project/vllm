@@ -3,7 +3,6 @@
 
 //! Arguments that only a frontend driving engine-core can honor.
 
-use std::fmt;
 use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::time::Duration;
@@ -11,7 +10,6 @@ use std::time::Duration;
 use clap::{ArgAction, Args};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use serde_with::{DefaultOnNull, serde_as};
 use vllm_engine_core_client::TransportMode;
 use vllm_managed_engine::cli::parse_human_readable_int;
 use vllm_server::{
@@ -19,16 +17,11 @@ use vllm_server::{
     DefaultMmLoras, EngineCoreConfig, LoraModulePath,
 };
 
-use super::args_json::argument_name;
 use super::{parse_int_flag, parse_json, parse_truthy_flag};
 
 /// Arguments that configure the engine-core connection, or that only it can
-/// serve.
-///
-/// [`Self::non_default_names`] compares the fields, so a value that means the
-/// same as leaving the argument out must parse into its default.
-#[serde_as]
-#[derive(Clone, Debug, Args, PartialEq, Deserialize, Serialize)]
+/// serve. Over `--remote-generation-url`, they have no effect.
+#[derive(Clone, Debug, Args, PartialEq, Deserialize)]
 pub struct EngineCoreArgs {
     /// Maximum time to wait for each engine startup stage, model loading
     /// included. No limit when not set.
@@ -97,10 +90,9 @@ pub struct EngineCoreArgs {
 
     /// Seconds between periodic engine statistics logs (default 10). Like
     /// Python, it is set only through `VLLM_LOG_STATS_INTERVAL`.
-    #[arg(long, hide = true, env = "VLLM_LOG_STATS_INTERVAL", default_value_t)]
-    #[serde_as(as = "DefaultOnNull")]
+    #[arg(long, hide = true, env = "VLLM_LOG_STATS_INTERVAL")]
     #[serde(default)]
-    pub log_stats_interval: LogStatsInterval,
+    pub log_stats_interval: Option<LogStatsInterval>,
 
     /// Keep external request IDs as engine-core request IDs instead of adding
     /// a random suffix. Like Python, it is set only through the deprecated
@@ -115,20 +107,6 @@ pub struct EngineCoreArgs {
     )]
     #[serde(default)]
     pub disable_request_id_randomization: bool,
-
-    /// Register the development routes and default `--log-error-stack`. Like
-    /// Python, it is set only through `VLLM_SERVER_DEV_MODE`, which must be an
-    /// integer.
-    #[arg(
-        long,
-        hide = true,
-        env = "VLLM_SERVER_DEV_MODE",
-        action = ArgAction::Set,
-        value_parser = parse_int_flag,
-        default_value = "0"
-    )]
-    #[serde(default)]
-    pub server_dev_mode: bool,
 
     /// Register the routes that load and unload LoRA adapters at runtime. Like
     /// Python, it is set only through `VLLM_ALLOW_RUNTIME_LORA_UPDATING`.
@@ -148,30 +126,12 @@ pub struct EngineCoreArgs {
     /// When set with a non-null `profiler` type, the Rust frontend registers
     /// the `/start_profile` and `/stop_profile` routes and forwards calls to
     /// the engine via the `"profile"` utility RPC.
-    #[arg(long, value_parser = parse_json::<ProfilerConfig>, value_name = "JSON", default_value = "{}")]
-    #[serde_as(as = "DefaultOnNull")]
+    #[arg(long, value_parser = parse_json::<ProfilerConfig>, value_name = "JSON")]
     #[serde(default)]
-    pub profiler_config: ProfilerConfig,
+    pub profiler_config: Option<ProfilerConfig>,
 }
 
 impl EngineCoreArgs {
-    /// The arguments set to other than their default, named as the user set
-    /// them. An explicit default counts as not set. A field that Rust only
-    /// forwards to the Python engine always counts as set, since its default is
-    /// known to Python alone.
-    pub fn non_default_names(&self) -> Vec<String> {
-        let to_map = |args: &Self| match serde_json::to_value(args) {
-            Ok(Value::Object(map)) => map,
-            other => unreachable!("arguments serialize to a JSON object, got {other:?}"),
-        };
-        let defaults = Self::deserialize(Value::Object(Map::new()));
-        let defaults = to_map(&defaults.expect("every argument has a default"));
-        (to_map(self).iter())
-            .filter(|&(key, value)| *value != defaults[key])
-            .map(|(key, _)| argument_name(key))
-            .collect()
-    }
-
     /// Maximum time to wait for each engine startup stage, if set.
     pub fn ready_timeout(&self) -> Option<Duration> {
         self.engine_ready_timeout_secs.map(Duration::from_secs)
@@ -181,23 +141,24 @@ impl EngineCoreArgs {
     /// log.
     pub fn log_stats_interval(&self) -> Option<Duration> {
         match self.log_stats_interval {
-            LogStatsInterval::Every(interval) => Some(interval),
-            LogStatsInterval::Never => None,
+            None => Some(DEFAULT_LOG_STATS_INTERVAL),
+            Some(LogStatsInterval::Every(interval)) => Some(interval),
+            Some(LogStatsInterval::Never) => None,
         }
     }
 
     /// Return the configured profiler mode, when profiling is enabled.
     pub fn profiler(&self) -> Option<String> {
-        self.profiler_config.profiler.clone()
+        self.profiler_config.as_ref().and_then(|c| c.profiler.clone())
     }
 
-    /// Return the profiler config JSON for managed Python engine forwarding, or
-    /// `None` when nothing is configured.
+    /// Return the profiler config JSON for managed Python engine forwarding.
     pub fn profiler_config_json(&self) -> Option<String> {
-        (self.profiler_config != ProfilerConfig::default()).then(|| {
-            serde_json::to_string(&self.profiler_config)
-                .expect("profiler config serialization should not fail")
-        })
+        self.profiler_config
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .expect("profiler config serialization should not fail")
     }
 
     /// Build the engine-core config reaching the engines over `transport_mode`.
@@ -260,7 +221,7 @@ pub struct ProfilerConfig {
 }
 
 /// Parsed `VLLM_LOG_STATS_INTERVAL`, deserialized from seconds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(from = "f64")]
 pub enum LogStatsInterval {
     Every(Duration),
@@ -268,28 +229,12 @@ pub enum LogStatsInterval {
     Never,
 }
 
-impl Default for LogStatsInterval {
-    fn default() -> Self {
-        Self::Every(DEFAULT_LOG_STATS_INTERVAL)
-    }
-}
-
-/// The seconds that parse back into the interval.
-impl fmt::Display for LogStatsInterval {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Every(interval) => interval.as_secs_f64().fmt(f),
-            Self::Never => f64::INFINITY.fmt(f),
-        }
-    }
-}
-
 /// Interpret seconds like Python: a non-positive value falls back to the
 /// default, and any positive one is slept on as is.
 impl From<f64> for LogStatsInterval {
     fn from(seconds: f64) -> Self {
         if seconds.is_nan() || seconds <= 0.0 {
-            return Self::default();
+            return Self::Every(DEFAULT_LOG_STATS_INTERVAL);
         }
         Duration::try_from_secs_f64(seconds).map_or(Self::Never, Self::Every)
     }

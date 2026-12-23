@@ -124,7 +124,7 @@ fn argument_path(path: &serde_path_to_error::Path) -> Option<String> {
 /// The [`SharedRuntimeArgs`] argument `key`, named as the user set it: a hidden
 /// argument by the environment variable bound to it, a `vllm serve` flag
 /// bound to one by both, and any other flag by itself.
-pub(super) fn argument_name(key: &str) -> String {
+fn argument_name(key: &str) -> String {
     let flag = format!("--{}", key.replace('_', "-"));
     let cmd = SharedRuntimeArgs::augment_args(clap::Command::new("vllm-rs"));
     let Some(arg) = cmd.get_arguments().find(|arg| arg.get_id() == key) else {
