@@ -38,6 +38,10 @@ from vllm.model_executor.model_loader.reload.direct import (
 from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.models.nemotron_shortcut.nvidia.moe import (
+    NemotronShortcutMoEConfig,
+    NemotronShortcutRoutedExperts,
+)
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
 
@@ -323,7 +327,32 @@ GPTQ = AutoGPTQConfig.from_config(
 GPT_OSS_SWIGLU = dict(
     activation="swigluoai", swiglu_limit=7.0, swiglu_alpha=1.702, swiglu_beta=1.0
 )
+# Mistral 5's non-gated experts
+CLAMPED_RELU2 = dict(
+    activation="clamped_relu2_no_mul",
+    activation_clamped_relu2_limit=16.0,
+    ckpt_names=("w1", "w2", None),
+)
+NEMOTRON_SHORTCUT = dict(
+    activation="relu2_no_mul",
+    ckpt_names=("up_proj", "down_proj", None),
+    moe_config_cls=NemotronShortcutMoEConfig,
+    routed_experts_cls=NemotronShortcutRoutedExperts,
+    routed_experts_args=dict(activation_clamp_value=16.0),
+)
 RELOAD_CASES = [
+    pytest.param(
+        lambda: _moe(Mxfp4Config(), **CLAMPED_RELU2),
+        "flashinfer_cutedsl",
+        id="mxfp4-cutedsl",
+    ),
+    pytest.param(
+        lambda: _moe(
+            ModelOptNvFp4Config(**NVFP4, exclude_modules=[]), **NEMOTRON_SHORTCUT
+        ),
+        "flashinfer_cutedsl",
+        id="nemotron-shortcut-nvfp4-cutedsl",
+    ),
     pytest.param(
         lambda: _moe(Mxfp4Config(), **GPT_OSS_SWIGLU),
         "flashinfer_trtllm",
