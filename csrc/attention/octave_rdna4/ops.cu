@@ -36,8 +36,8 @@ Activation activation(const Tensor& tensor, const Device& device,
 
 PagedCache paged_cache(const Tensor& tensor, const Device& device, int64_t fmt,
                        int dim = kHeadDim) {
-  const int slot_bytes = dim == 128 ? geometry::Dense<128>::slot_bytes(fmt)
-                                    : cache_slot_bytes(fmt);
+  const int slot_bytes =
+      dim == 128 ? geometry::slot_bytes_128(fmt) : cache_slot_bytes(fmt);
   STD_TORCH_CHECK(slot_bytes > 0, "Unsupported RDNA4 Octave format ", fmt);
   STD_TORCH_CHECK(
       tensor.device() == device && tensor.scalar_type() == ScalarType::Byte &&

@@ -107,6 +107,8 @@ int launch_prefill_expanded(float* out, void* keys, void* values,
 
 namespace geometry {
 
+int slot_bytes_128(int64_t format);
+
 template <int Waves, bool Bidirectional = false>
 struct GroupedDecode {
   static int launch(float* out, float* partials, Activation query,
@@ -129,7 +131,6 @@ struct TiledPrefill {
 
 template <int D>
 struct Dense {
-  static int slot_bytes(int64_t format);
   static decltype(octave_rdna4::launch_store) launch_store;
   static decltype(octave_rdna4::launch_decode) launch_decode;
   static decltype(octave_rdna4::launch_prefill) launch_prefill;

@@ -5,6 +5,20 @@
 template struct octave_rdna4::geometry::Dense<128>;
 
 namespace octave_rdna4::geometry {
+
+int slot_bytes_128(int64_t format) {
+  switch (format) {
+    case 3:
+      return Format<false, 3, 128>::Bytes;
+    case 4:
+      return Format<false, 4, 128>::Bytes;
+    case 19:
+      return Format<true, 3, 128>::Bytes;
+    default:
+      return 0;
+  }
+}
+
 namespace {
 namespace d128 {
 

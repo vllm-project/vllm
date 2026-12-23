@@ -960,10 +960,14 @@ int attention(float* out, float* partial, Activation q, Activation k,
       if constexpr (D == 128) {
         if (group == 16)
           launch_matrix.template operator()<16>();
-        else if (!P && group == 4 && cache.non_causal_lens)
-          launch_matrix.template operator()<4>();
-        else
+        else if constexpr (!P) {
+          if (group == 4 && cache.non_causal_lens)
+            launch_matrix.template operator()<4>();
+          else
+            launch_matrix.template operator()<0>();
+        } else {
           launch_matrix.template operator()<0>();
+        }
       } else {
         launch_matrix.template operator()<0>();
       }
@@ -978,20 +982,6 @@ int attention(float* out, float* partial, Activation q, Activation k,
   return hipGetLastError();
 }
 }  // namespace
-
-template <int D>
-int octave_rdna4::geometry::Dense<D>::slot_bytes(int64_t format) {
-  switch (format) {
-    case 3:
-      return Format<false, 3, D>::Bytes;
-    case 4:
-      return Format<false, 4, D>::Bytes;
-    case 19:
-      return Format<true, 3, D>::Bytes;
-    default:
-      return 0;
-  }
-}
 
 template <int D>
 int octave_rdna4::geometry::Dense<D>::launch_store(
