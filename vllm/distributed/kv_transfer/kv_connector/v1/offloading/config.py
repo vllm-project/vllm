@@ -254,7 +254,11 @@ def build_offloading_config(
                 or issubclass(group.manager_cls, SlidingWindowManager)
             ):
                 return False
-            if spec.num_head_slots is not None or spec.state_content_bytes is not None:
+            if (
+                spec.num_head_slots is not None
+                or spec.state_content_bytes is not None
+                or spec.head_size_v != spec.head_size
+            ):
                 return False
             return (
                 total_kv_heads % tp_size == 0 or tp_size % total_kv_heads == 0

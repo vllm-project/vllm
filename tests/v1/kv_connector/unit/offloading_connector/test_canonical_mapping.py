@@ -580,6 +580,17 @@ def test_fail_closed_cases():
         _try_mapping(custom_content_spec, _packed_hnd_cache(spec), _ctx(0, tp=4))
         is None
     )
+    # Asymmetric K/V head sizes (e.g. MiMo-V2-Flash with K=192, V=128) must
+    # also fail closed.
+    asym_kv_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=192,
+        head_size_v=128,
+        dtype=torch.int8,
+    )
+    asym_kv_cache = torch.zeros(NUM_BLOCKS, 2, 4, 192 + 128, dtype=torch.int8)
+    assert _try_mapping(asym_kv_spec, asym_kv_cache, _ctx(0, tp=4, total=8)) is None
 
 
 def test_opaque_fallback_places_page_whole():

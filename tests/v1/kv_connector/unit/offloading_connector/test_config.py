@@ -1292,6 +1292,19 @@ def test_parallelism_agnostic_excluded(kv_cache_groups: list[KVCacheGroup]):
             False,
             id="custom-state-content-bytes",
         ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=192,
+                    head_size_v=128,
+                    dtype=torch.float32,
+                )
+            ),
+            False,
+            id="asymmetric-kv-head-size",
+        ),
     ],
 )
 def test_canonical_layout_gate(kv_cache_groups, certified):

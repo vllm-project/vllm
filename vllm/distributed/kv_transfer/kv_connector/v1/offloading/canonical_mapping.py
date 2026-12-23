@@ -301,6 +301,7 @@ def _layer_mapping(
         spec.kv_quant_mode.is_per_token_head
         or spec.num_head_slots is not None
         or spec.state_content_bytes is not None
+        or spec.head_size_v != spec.head_size
         or not isinstance(kv_cache, torch.Tensor)
     ):
         return None
