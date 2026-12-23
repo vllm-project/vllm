@@ -163,7 +163,11 @@ class KVCacheBlocks:
 
 
 class BlockHashInfo(NamedTuple):
-    """Prefix-cache hash metadata for a physical KV cache block."""
+    """Prefix-cache hash metadata for a physical KV cache block.
+
+    Used by KV connectors to inspect block hashes without accessing
+    `BlockPool` internals.
+    """
 
     block_id: int
     block_hash: BlockHashWithGroupId | None
