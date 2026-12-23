@@ -649,13 +649,13 @@ pub struct ServerArgs {
     pub enable_request_id_headers: bool,
 
     /// If set to True, log the stack trace of error responses. Defaults to
-    /// `VLLM_SERVER_DEV_MODE` in `vllm-rs`.
+    /// `VLLM_SERVER_DEV_MODE`.
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub log_error_stack: Option<bool>,
 
     /// Register the scale-out `/inference/v1/generate` endpoint. Defaults to
-    /// `VLLM_SERVER_DEV_MODE` in `vllm-rs`.
+    /// `VLLM_SERVER_DEV_MODE`.
     #[arg(
         long,
         default_missing_value = "true",
@@ -744,6 +744,21 @@ pub struct ServerArgs {
     )]
     #[serde(default)]
     pub skip_model_name_validation: bool,
+
+    /// Default `--log-error-stack` and `--enable-scale-out`, and register the
+    /// development routes, which the server has only over engine-core. Like
+    /// Python, it is set only through `VLLM_SERVER_DEV_MODE`, which must be an
+    /// integer.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_SERVER_DEV_MODE",
+        action = ArgAction::Set,
+        value_parser = parse_int_flag,
+        default_value = "0"
+    )]
+    #[serde(default)]
+    pub server_dev_mode: bool,
 
     /// Expose the Cohere Chat v2 API at `/cohere/v2/chat`. Like Python, it is
     /// set only through `VLLM_ENABLE_COHERE_API`. The Rust frontend does not
@@ -856,13 +871,17 @@ pub struct ServerArgs {
     pub root_path: Option<String>,
 }
 
-/// Runtime arguments shared by both paths of the Rust frontend, each over
-/// engine-core:
+/// Runtime arguments shared by both paths of the Rust frontend:
 ///
 /// - External-engine mode: Python-supervised bootstrap, `vllm serve` -> `vllm-rs frontend`.
 ///   Arguments are deserialized from a single JSON object and defaults follow `serde` attrs.
 /// - Managed-engine mode: Rust-managed Python engine, `vllm-rs serve`.
 ///   Arguments are parsed from CLI flags and defaults follow `clap` attrs.
+///
+/// When adding an argument, ask whether a server using `LlmSource::Provided`
+/// can use it. If so, put it in [`ServerArgs`] and keep the full value even
+/// when the engine also reads it. Use [`EngineCoreArgs`] only for arguments
+/// that require the server to establish its own engine-core connection.
 #[derive(Clone, Debug, Args, PartialEq)]
 pub struct SharedRuntimeArgs {
     /// Arguments that the server reads over any engine.
@@ -1002,7 +1021,7 @@ impl ServerArgs {
             media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
-            api_server_options: self.api_server_options(false, false),
+            api_server_options: self.api_server_options(),
             fingerprint_mode: self.fingerprint_mode_config(),
             cors: self.cors_config(),
             access_log: self.access_log_config(),
@@ -1024,14 +1043,7 @@ impl ServerArgs {
         }
     }
 
-    /// `server_dev_mode` and `allow_runtime_lora_updating` need engine-core, so
-    /// they are not arguments of the server. Dev mode also turns on
-    /// `--log-error-stack` and `--enable-scale-out` unless they are set.
-    fn api_server_options(
-        &self,
-        server_dev_mode: bool,
-        allow_runtime_lora_updating: bool,
-    ) -> ApiServerOptions {
+    fn api_server_options(&self) -> ApiServerOptions {
         ApiServerOptions {
             enable_log_requests: self.enable_log_requests,
             log_outputs: OutputLogConfig {
@@ -1047,11 +1059,13 @@ impl ServerArgs {
             enable_per_request_metrics: self.enable_per_request_metrics,
             force_include_usage: self.enable_force_include_usage,
             enable_request_id_headers: self.enable_request_id_headers,
-            log_error_stack: self.log_error_stack.unwrap_or(server_dev_mode),
-            enable_scale_out: self.tokens_only || self.enable_scale_out.unwrap_or(server_dev_mode),
+            log_error_stack: self.log_error_stack.unwrap_or(self.server_dev_mode),
+            enable_scale_out: self.tokens_only
+                || self.enable_scale_out.unwrap_or(self.server_dev_mode),
             skip_model_name_validation: self.skip_model_name_validation,
-            server_dev_mode,
-            allow_runtime_lora_updating,
+            server_dev_mode: self.server_dev_mode,
+            // Not an argument of the server: the routes need engine-core.
+            allow_runtime_lora_updating: false,
             sse_keep_alive_interval: (self.sse_keep_alive_interval > 0)
                 .then(|| Duration::from_secs(self.sse_keep_alive_interval)),
             request_body_limit_bytes: match self.http_max_request_body_size {
@@ -1105,24 +1119,17 @@ impl ServerArgs {
 }
 
 impl SharedRuntimeArgs {
-    /// Build the OpenAI-server config serving over engine-core on the given
-    /// HTTP and gRPC listeners.
+    /// Build the OpenAI-server config serving on the given HTTP and gRPC
+    /// listeners.
     fn server_config(
         &self,
         listener_mode: HttpListenerMode,
         grpc_listener_mode: Option<HttpListenerMode>,
     ) -> ServerConfig {
-        ServerConfig {
-            api_server_options: self.api_server_options(),
-            ..self.server.server_config(listener_mode, grpc_listener_mode)
-        }
-    }
-
-    fn api_server_options(&self) -> ApiServerOptions {
-        self.server.api_server_options(
-            self.engine_core.server_dev_mode,
-            self.engine_core.allow_runtime_lora_updating,
-        )
+        let mut config = self.server.server_config(listener_mode, grpc_listener_mode);
+        config.api_server_options.allow_runtime_lora_updating =
+            self.engine_core.allow_runtime_lora_updating;
+        config
     }
 }
 
@@ -1182,13 +1189,6 @@ pub struct StructuredOutputsConfig {
     /// The other fields as given, unchecked.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
-}
-
-impl StructuredOutputsConfig {
-    /// The fields that configure the engine, as dotted flags.
-    fn engine_fields(&self) -> impl Iterator<Item = String> {
-        self.extra.keys().map(|key| format!("--structured-outputs-config.{key}"))
-    }
 }
 
 /// Keys are API effort names, so unknown efforts fail at startup. `auto` is a
@@ -1391,9 +1391,7 @@ pub struct ServeArgs {
     #[command(flatten)]
     pub listeners: ListenerArgs,
     /// Send token generation to a vllm.Inference gRPC endpoint. Set
-    /// `--max-model-len` to the worker's effective context limit. Arguments of
-    /// an engine that this frontend drives, such as `--lora-modules` and
-    /// `--stream-interval`, are rejected; set them on the worker.
+    /// `--max-model-len` to the worker's effective context limit.
     #[arg(long, requires = "max_model_len", conflicts_with = "headless")]
     pub remote_generation_url: Option<String>,
 
@@ -1447,21 +1445,6 @@ impl ServeArgs {
                     .to_string(),
             );
         }
-        Ok(())
-    }
-
-    /// Check that no argument needs engine-core, which only the worker of
-    /// `--remote-generation-url` drives.
-    pub(super) fn check_remote_generation_support(&self) -> anyhow::Result<()> {
-        let mut unsupported = self.runtime.engine_core.non_default_names();
-        if let Some(config) = &self.runtime.server.structured_outputs_config {
-            unsupported.extend(config.engine_fields());
-        }
-        anyhow::ensure!(
-            unsupported.is_empty(),
-            "not supported with `--remote-generation-url`, set on the worker instead: {}",
-            unsupported.join(", ")
-        );
         Ok(())
     }
 

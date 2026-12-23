@@ -11,7 +11,7 @@ use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBacke
 use vllm_engine_core_client::{CoordinatorMode as EngineCoreCoordinatorMode, TransportMode};
 use vllm_managed_engine::data_parallel::DataParallelTopology;
 use vllm_server::{
-    AdmissionLimits, DecisionsReadStrategy, EngineCoreConfig, FingerprintMode,
+    AdmissionLimits, ApiServerOptions, DecisionsReadStrategy, EngineCoreConfig, FingerprintMode,
     GenerationConfigMode, HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging,
     ParserSelection, ReasoningEffort, RendererSelection,
 };
@@ -47,6 +47,14 @@ impl Cli {
             panic!("expected frontend args");
         };
         args.into_config()
+    }
+}
+
+impl SharedRuntimeArgs {
+    /// The API options that every listener is served with.
+    fn api_server_options(&self) -> ApiServerOptions {
+        let listener = HttpListenerMode::InheritedFd { fd: -1 };
+        self.server_config(listener, None).api_server_options
     }
 }
 
@@ -500,6 +508,7 @@ fn serve_args_forward_python_flags_with_separator() {
                             keep_alive_on_engine_death: false,
                             http_max_request_body_size: None,
                             skip_model_name_validation: false,
+                            server_dev_mode: false,
                             enable_cohere_api: None,
                             enable_responses_api_store: None,
                             max_n_sequences: None,
@@ -543,16 +552,10 @@ fn serve_args_forward_python_flags_with_separator() {
                             custom_histogram_buckets: CustomHistogramBuckets(
                                 {},
                             ),
-                            log_stats_interval: Every(
-                                10s,
-                            ),
+                            log_stats_interval: None,
                             disable_request_id_randomization: false,
-                            server_dev_mode: false,
                             allow_runtime_lora_updating: false,
-                            profiler_config: ProfilerConfig {
-                                profiler: None,
-                                extra: {},
-                            },
+                            profiler_config: None,
                         },
                         mm_processor_cache: MmProcessorCacheArgs {
                             mm_processor_cache_type: None,
@@ -1720,41 +1723,6 @@ fn log_stats_interval_falls_back_to_default_like_python() {
         "inf" -> Ok(Never)
         "ten" -> Err("`ten` is not a number of seconds")"#]]
     .assert_eq(&parsed);
-}
-
-/// `--remote-generation-url` compares the parsed arguments with their defaults.
-#[test]
-fn explicit_engine_core_defaults_equal_absent_arguments() {
-    let flags = |args: &[&str]| parse_serve_flags(args).unwrap().runtime.engine_core;
-    let json = |fields: &str| {
-        read_args_json(&format!(r#"{{"model_tag":"Qwen/Qwen3-0.6B"{fields}}}"#))
-            .unwrap()
-            .engine_core
-    };
-    assert_eq!(json(""), flags(&[]));
-    for value in ["10", "0", "-1", "nan"] {
-        assert_eq!(
-            flags(&[&format!("--log-stats-interval={value}")]),
-            flags(&[]),
-            "{value}"
-        );
-    }
-    for value in ["{}", r#"{"profiler": null}"#] {
-        let args = parse_serve_flags(&[&format!("--profiler-config={value}")]).unwrap();
-        assert_eq!(args.runtime.engine_core, flags(&[]), "{value}");
-        assert_eq!(args.runtime.engine_core.profiler_config_json(), None);
-    }
-    for field in [
-        r#","log_stats_interval":10"#,
-        r#","log_stats_interval":0"#,
-        r#","log_stats_interval":-1.0"#,
-        r#","log_stats_interval":null"#,
-        r#","profiler_config":{}"#,
-        r#","profiler_config":{"profiler":null}"#,
-        r#","profiler_config":null"#,
-    ] {
-        assert_eq!(json(field), json(""), "{field}");
-    }
 }
 
 #[test]
@@ -4316,11 +4284,21 @@ fn serve_args_mm_shm_cache_accepts_external_data_parallel_lb() {
 }
 
 #[test]
-fn serve_args_mm_shm_cache_rejects_headless() {
-    let args = parse_serve_flags(&["--mm-processor-cache-type", "shm", "--headless"]).unwrap();
-
-    let error = args.check_mm_shm_cache_support().unwrap_err();
-    assert!(error.contains("--headless"), "{error}");
+fn serve_args_mm_shm_cache_rejects_headless_and_remote_generation() {
+    for (flag, args) in [
+        ("--headless", &["--headless"][..]),
+        (
+            "--remote-generation-url",
+            &[
+                "--remote-generation-url=http://worker:1",
+                "--max-model-len=64",
+            ],
+        ),
+    ] {
+        let args = parse_serve_flags(&[&["--mm-processor-cache-type=shm"], args].concat()).unwrap();
+        let error = args.check_mm_shm_cache_support().unwrap_err();
+        assert!(error.contains(flag), "{error}");
+    }
 }
 
 #[test]
@@ -4667,6 +4645,7 @@ fn serve_args_accept_handshake_aliases() {
                             keep_alive_on_engine_death: false,
                             http_max_request_body_size: None,
                             skip_model_name_validation: false,
+                            server_dev_mode: false,
                             enable_cohere_api: None,
                             enable_responses_api_store: None,
                             max_n_sequences: None,
@@ -4710,16 +4689,10 @@ fn serve_args_accept_handshake_aliases() {
                             custom_histogram_buckets: CustomHistogramBuckets(
                                 {},
                             ),
-                            log_stats_interval: Every(
-                                10s,
-                            ),
+                            log_stats_interval: None,
                             disable_request_id_randomization: false,
-                            server_dev_mode: false,
                             allow_runtime_lora_updating: false,
-                            profiler_config: ProfilerConfig {
-                                profiler: None,
-                                extra: {},
-                            },
+                            profiler_config: None,
                         },
                         mm_processor_cache: MmProcessorCacheArgs {
                             mm_processor_cache_type: None,
@@ -5889,100 +5862,4 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
         panic!("expected render args")
     };
     assert_eq!(args.into_config().mm_processor_kwargs, expected);
-}
-
-/// `--remote-generation-url` with `args`, checked as at startup.
-fn check_remote_generation(args: &[&str]) -> Result<(), String> {
-    let remote = [
-        "--remote-generation-url=http://worker:1",
-        "--max-model-len=32k",
-    ];
-    let args = parse_serve_flags(&[&remote, args].concat()).unwrap();
-    args.check_mm_shm_cache_support()?;
-    args.check_remote_generation_support().map_err(|error| error.to_string())
-}
-
-#[test]
-fn remote_generation_rejects_engine_core_arguments() {
-    let error = check_remote_generation(&[
-        "--engine-ready-timeout-secs=60",
-        "--stream-interval=2",
-        "--max-num-queued-reqs=1",
-        "--max-num-queued-tokens=1k",
-        "--lora-modules=a=b",
-        r#"--default-mm-loras={"audio": "org/speech-lora"}"#,
-        "--disable-log-stats",
-        "--log-stats-interval=1",
-        r#"--custom-histogram-buckets={"request_latency": [1.0]}"#,
-        "--disable-request-id-randomization=1",
-        r#"--profiler-config={"profiler": "torch"}"#,
-        "--server-dev-mode=1",
-        "--allow-runtime-lora-updating=1",
-        "--structured-outputs-config.backend=auto",
-        "--structured-outputs-config.disable_any_whitespace=true",
-    ])
-    .unwrap_err();
-    // Hidden flags are named by the environment variable that sets them.
-    expect![[r#"
-        not supported with `--remote-generation-url`
-        set on the worker instead: --engine-ready-timeout-secs / VLLM_ENGINE_READY_TIMEOUT_S
-        --stream-interval
-        --max-num-queued-reqs
-        --max-num-queued-tokens
-        --lora-modules
-        --default-mm-loras
-        --disable-log-stats
-        --custom-histogram-buckets
-        VLLM_LOG_STATS_INTERVAL
-        VLLM_DISABLE_REQUEST_ID_RANDOMIZATION
-        VLLM_SERVER_DEV_MODE
-        VLLM_ALLOW_RUNTIME_LORA_UPDATING
-        --profiler-config
-        --structured-outputs-config.disable_any_whitespace"#]]
-    .assert_eq(&error.replace(", ", "\n"));
-
-    for (arg, name) in [
-        ("--log-stats-interval=5", "VLLM_LOG_STATS_INTERVAL"),
-        ("--log-stats-interval=inf", "VLLM_LOG_STATS_INTERVAL"),
-        // Only Python knows that these are the engine's defaults.
-        (
-            r#"--profiler-config={"torch_profiler_use_gzip": true}"#,
-            "--profiler-config",
-        ),
-        (
-            "--structured-outputs-config.disable_any_whitespace=false",
-            "--structured-outputs-config.disable_any_whitespace",
-        ),
-    ] {
-        let error = check_remote_generation(&[arg]).unwrap_err();
-        assert!(error.ends_with(&format!("instead: {name}")), "{error}");
-    }
-
-    let error = check_remote_generation(&["--mm-processor-cache-type=shm"]).unwrap_err();
-    assert!(error.contains("--remote-generation-url"), "{error}");
-}
-
-#[test]
-fn remote_generation_accepts_server_arguments_and_defaults() {
-    for args in [
-        &[][..],
-        &["--enable-scale-out", "--api-key=secret", "--max-logprobs=5"],
-        &["--structured-outputs-config.backend=guidance"],
-        // Explicit defaults, which deployments set through the environment.
-        &["--stream-interval=1", "--server-dev-mode=0"],
-        &[
-            "--allow-runtime-lora-updating=false",
-            "--disable-request-id-randomization=0",
-        ],
-        &["--log-stats-interval=10", "--profiler-config={}"],
-        // Python falls back to the default interval.
-        &["--log-stats-interval=0"],
-        &["--log-stats-interval=-1"],
-        &["--log-stats-interval=nan"],
-        // No cache, as over a remote worker.
-        &["--mm-processor-cache-gb=0"],
-        &["--mm-processor-cache-type=shm", "--mm-processor-cache-gb=0"],
-    ] {
-        check_remote_generation(args).unwrap();
-    }
 }
