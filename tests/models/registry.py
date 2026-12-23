@@ -700,13 +700,6 @@ _EMBEDDING_EXAMPLE_MODELS = {
     "MistralContrastiveModel": _HfExamplesInfo(
         "mistralai/Mistral-Multimodal-Embed-1B", dtype="bfloat16"
     ),
-    "Phi3VForCausalLM": _HfExamplesInfo(
-        "TIGER-Lab/VLM2Vec-Full",
-        min_transformers_version="5.28.0",
-        transformers_version_reason={
-            "vllm": "Needs https://github.com/huggingface/transformers/pull/51214"
-        },
-    ),
     "Qwen2VLForConditionalGeneration": _HfExamplesInfo("vllm/dse-qwen2-2b-mrl-v1"),
     "SiglipModel": _HfExamplesInfo("google/siglip-base-patch16-224"),
     "Siglip2Model": _HfExamplesInfo("google/siglip2-base-patch16-naflex"),
