@@ -119,7 +119,7 @@ def _check_fp8_ag_gemm(
         OnlineQuantizationConfig,
     )
     from vllm.models.common.ops.sequence_parallel import sp_all_gather
-    from vllm.models.qwen3_5.xpu.ops.ag_gemm import Fp8BlockAgGemm, get_ag_gemm
+    from vllm.models.common.ops.xpu.ag_gemm import Fp8BlockAgGemm, get_ag_gemm
 
     os.environ["VLLM_STRICT_QUANT_SCHEME"] = str(int(strict_quant_scheme))
     device = torch.device(current_platform.device_type, rank)
@@ -241,7 +241,7 @@ def _check_mxfp8_ag_gemm(
         OnlineQuantizationConfig,
     )
     from vllm.models.common.ops.sequence_parallel import sp_all_gather
-    from vllm.models.qwen3_5.xpu.ops.ag_gemm import Mxfp8AgGemm, get_ag_gemm
+    from vllm.models.common.ops.xpu.ag_gemm import Mxfp8AgGemm, get_ag_gemm
 
     device = torch.device(current_platform.device_type, rank)
     torch.accelerator.set_device_index(device)

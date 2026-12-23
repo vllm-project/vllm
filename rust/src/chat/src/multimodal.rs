@@ -264,6 +264,8 @@ struct ResolvedMultimodalSpec {
     encoder_input_key: Option<String>,
     /// Metadata sent under another key than the processor's, on the CPU.
     renamed_metadata: HashMap<String, String>,
+    /// Whether each item is preprocessed on its own rather than in one batch.
+    separate_items: bool,
 }
 
 impl ResolvedMultimodalSpec {
@@ -275,6 +277,7 @@ impl ResolvedMultimodalSpec {
             keep_on_cpu_keys: raw.keep_on_cpu_keys_for(modality).into_iter().collect(),
             encoder_input_key: raw.encoder_input_key_for(modality),
             renamed_metadata: HashMap::new(),
+            separate_items: false,
         }
     }
 
@@ -816,7 +819,11 @@ impl MultimodalModelInfo {
             context
                 .resolve_vision_processor(raw_spec, &preprocessor_config, Modality::Image)?
                 .map(|processor| VisionModalitySupport {
-                    spec: ResolvedMultimodalSpec::new(raw_spec, Modality::Image),
+                    spec: ResolvedMultimodalSpec {
+                        separate_items: registry
+                            .preprocesses_images_separately(&context.metadata()),
+                        ..ResolvedMultimodalSpec::new(raw_spec, Modality::Image)
+                    },
                     placeholder,
                     processor,
                     config: preprocessor_config,
@@ -2256,6 +2263,73 @@ mod tests {
                 (true, 0, 258, vec![1024, 3 * 16 * 16]),
                 (false, 259, 302, vec![1200, 3 * 16 * 16]),
             ]
+        );
+    }
+
+    /// The Pixtral processor pads a batch to its largest image; each image
+    /// still reaches the model at the size its placeholders count.
+    #[tokio::test]
+    async fn mistral3_images_of_different_sizes_are_not_padded() {
+        use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
+
+        let tokenizer = TestTokenizer::new()
+            .with_regular_token("[IMG]", 1010)
+            .with_regular_token("[IMG_BREAK]", 1012)
+            .with_regular_token("[IMG_END]", 1013);
+        let config = serde_json::json!({
+            "model_type": "mistral3",
+            "image_token_index": 1010,
+            "spatial_merge_size": 2,
+            "vision_config": {"model_type": "pixtral", "patch_size": 14}
+        });
+        let context = MultimodalModelContext {
+            model_id: "mistral3-test".to_string(),
+            model_type: Some("mistral3".to_string()),
+            config,
+            tokenizer: TokenizerResolver(Arc::new(tokenizer)),
+        };
+        let info = from_context(
+            context,
+            PreProcessorConfig::from_json(r#"{"patch_size": 14}"#).unwrap(),
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .expect("Mistral 3 multimodal support");
+        let small = MediaContentPart::ImageUrl {
+            url: ONE_PIXEL_PNG.to_string().into(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: None,
+        };
+
+        let features = info
+            .prepare_multimodal(
+                vec![small, png_640x480()],
+                &mut vec![1010, 11, 1010],
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let summary = features
+            .iter()
+            .map(|feature| {
+                let Some(MmKwargValue::Tensor(pixel_values)) =
+                    feature.data.as_ref().unwrap()["pixel_values"].data.as_ref()
+                else {
+                    panic!("pixel_values should be a tensor");
+                };
+                (feature.mm_position.length, pixel_values.shape.clone())
+            })
+            .collect::<Vec<_>>();
+        // One merged patch, then 18 rows of 23, each row with its break token.
+        assert_eq!(
+            summary,
+            [(2, vec![3, 28, 28]), (18 * 24, vec![3, 504, 644])]
         );
     }
 
