@@ -102,8 +102,8 @@ async def resume_generation(raw_request: Request) -> JSONResponse:
 async def abort_requests(raw_request: Request) -> JSONResponse:
     """Abort in-flight requests without pausing the scheduler.
 
-    Empty or missing `request_ids` aborts all in-flight requests. A string
-    or a list of strings aborts those ids.
+    Empty or missing `request_ids` aborts all in-flight requests. A non-empty string
+    or a list of non-empty strings aborts those ids.
     """
     engine = engine_client(raw_request)
 
@@ -119,10 +119,12 @@ async def abort_requests(raw_request: Request) -> JSONResponse:
     request_ids = body.get("request_ids", [])
     if isinstance(request_ids, str) and request_ids:
         request_ids = [request_ids]
-    elif not is_list_of(request_ids, str, check="all"):
+    elif not (is_list_of(request_ids, str, check="all") and all(request_ids)):
         raise HTTPException(
             status_code=400,
-            detail="request_ids must be a non-empty string or a list of strings",
+            detail=(
+                "request_ids must be a non-empty string or a list of non-empty strings"
+            ),
         )
 
     try:

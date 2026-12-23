@@ -103,7 +103,7 @@ def test_valid_body_reaches_the_engine(client, path, body, engine_call):
 
 @pytest.mark.parametrize(
     "request_ids",
-    [None, 1, 0, False, "", {"a": 1}, [1], ["ok", 1]],
+    [None, 1, 0, False, "", {"a": 1}, [1], ["ok", 1], [""], ["ok", ""]],
 )
 def test_bad_request_ids_never_reach_the_engine(client, request_ids):
     response = post(client, "/abort_requests", {"request_ids": request_ids})
