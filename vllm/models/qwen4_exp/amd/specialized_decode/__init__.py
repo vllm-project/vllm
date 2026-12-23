@@ -9,4 +9,5 @@ Two implementations live here:
 - `mono` (TP1, Qwen4-35B-A3B): GDN decoder layers (and optional full mode /
   MTP drafter) as persistent FlyDSL launches, bound to vLLM by `runtime.mono`.
 
+At TP1 the model's shapes choose the implementation (`runtime.wide_decode`).
 See `README.md`."""

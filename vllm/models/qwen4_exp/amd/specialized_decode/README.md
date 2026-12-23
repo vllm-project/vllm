@@ -170,7 +170,9 @@ float64 reference with the stock rounding points.
 
 # Qwen4-35B-A3B specialized decode (MI355X, `--monokernel`)
 
-An opt-in decode path for Qwen4-35B-A3B (Qwen4Exp) at TP1 on MI355X (gfx950). A step that is a
+An opt-in decode path for Qwen4-35B-A3B (Qwen4Exp) at TP1 on MI355X (gfx950). At TP1 the
+model's shapes choose the path (`runtime.wide_decode`): Qwen3.8-Flash-Next's (`wide/layout.py`,
+`SHAPES`) take the wide decode above, every other model this one. A step that is a
 pure uniform MTP verify (R requests x num_speculative_tokens + 1 rows) or a pure decode step
 (R x 1) of at most 16 rows, eager or replayed from a FULL CUDA graph, runs its decoder layers as
 persistent FlyDSL launches. Each launch is 256 CTAs x 512 threads, one per CU.

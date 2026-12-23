@@ -1912,6 +1912,50 @@ def test_unsupported_tp_is_refused_with_every_reason():
 
 
 @pytest.mark.parametrize(
+    "tp, model, wide",
+    [(1, "qwen38", True), (1, "other", False), (2, "qwen38", True), (2, "other", True)],
+)
+def test_monokernel_routes_tp1_by_model_shapes(tp, model, wide):
+    """At TP1 `--monokernel` takes the wide decode for Qwen3.8-Flash-Next's
+    shapes and the Qwen4-35B-A3B monokernel (`runtime.mono`) for any other
+    model; at TP2 the wide decode owns it. The owner refuses the deployment
+    (expert parallelism here) and the other one stands aside."""
+    from types import SimpleNamespace
+
+    from vllm.config import VllmConfig
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
+        NAME,
+        build_specialized_decode,
+        specialized_decode_config,
+        wide_decode,
+    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+
+    shapes = dict(zip(L.SHAPE_NAMES, L.SHAPES))
+    if model == "other":
+        shapes["hidden_size"] = 2048
+    config = VllmConfig()
+    config.kernel_config.monokernel = True
+    config.parallel_config.tensor_parallel_size = tp
+    config.parallel_config.enable_expert_parallel = True
+    config.model_config = SimpleNamespace(
+        enable_sleep_mode=False,
+        dtype=torch.bfloat16,
+        hf_text_config=SimpleNamespace(**shapes),
+    )
+    assert wide_decode(config) == wide
+    if wide:
+        with pytest.raises(ValueError, match="expert parallelism") as refusal:
+            specialized_decode_config(config)
+        assert str(refusal.value).startswith(NAME)
+        assert build_specialized_decode(None, config) is None
+    else:
+        assert specialized_decode_config(config) is None
+        with pytest.raises(ValueError, match="Qwen4-35B.*expert parallelism"):
+            build_specialized_decode(None, config)
+
+
+@pytest.mark.parametrize(
     "tp, level, min_mb, min_kb, rows, codec",
     tp_cases(
         [

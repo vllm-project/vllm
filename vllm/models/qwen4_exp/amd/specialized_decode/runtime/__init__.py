@@ -30,6 +30,7 @@ __all__ = [
     "piecewise_graphs_only",
     "specialized_decode_config",
     "unsupported",
+    "wide_decode",
 ]
 
 logger = init_logger(__name__)
@@ -57,15 +58,25 @@ def decode_widths(vllm_config) -> tuple[int, ...]:
     return tuple(sorted(s for s in set(sizes) if L.MIN_TOKENS <= s <= cap))
 
 
+def wide_decode(vllm_config) -> bool:
+    """Whether `--monokernel` runs this wide decode rather than the
+    Qwen4-35B-A3B monokernel (`runtime.mono`): at TP1 for a model with
+    Qwen3.8-Flash-Next's shapes (`L.SHAPES`) only, at any other TP always
+    (`unsupported` refuses a TP the kernels are not built for)."""
+    if vllm_config.parallel_config.tensor_parallel_size != 1:
+        return True
+    return text_shapes(vllm_config.model_config.hf_text_config) == L.SHAPES
+
+
 def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     """The deployment's specialized decode settings, None for the stock decode.
     Raises when `--monokernel` is set for an unsupported deployment, listing
     every reason."""
     if not vllm_config.kernel_config.monokernel:
         return None
-    # TP1 is served by the Qwen4-35B monokernel (`runtime.mono`), validated in
-    # `Qwen4ExpModel.__init__` via `build_specialized_decode`.
-    if vllm_config.parallel_config.tensor_parallel_size == 1:
+    # the Qwen4-35B-A3B monokernel (`runtime.mono`), validated in
+    # `Qwen4ExpModel.__init__` via `build_specialized_decode`
+    if not wide_decode(vllm_config):
         return None
     reasons = unsupported(vllm_config)
     widths = decode_widths(vllm_config)
