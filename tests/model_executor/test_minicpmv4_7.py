@@ -173,23 +173,42 @@ def _canvas_positions(tokens, target_sizes):
     return positions.tolist(), canvas_rope_delta(positions, len(tokens))
 
 
-def test_canvas_mrope_trailing_newline_stays_inside_the_canvas():
-    """A newline right after `</image>` belongs to the canvas, not to the text.
-
-    The chat template joins content parts with `\\n`, so an image followed by
-    text always leaves one there. The transformers reference closes a frame over
-    every marker including newlines; leaving it out pushes every later position
-    one step forward and makes `rope_delta` differ by one.
-    """
+def test_canvas_mrope_trailing_newline_starts_text_span():
     tokens = [_TEXT, _IM_START, _IMAGE_PAD, _IM_END, _NEWLINE, _TEXT, _TEXT]
     positions, delta = _canvas_positions(tokens, [[4, 4]])
 
     assert positions == [
-        [0, 1, 1, 1, 1, 3, 4],
-        [0, 0, 1, 2, 1, 3, 4],
-        [0, 0, 1, 2, 1, 3, 4],
+        [0, 1, 1, 1, 3, 4, 5],
+        [0, 0, 1, 2, 3, 4, 5],
+        [0, 0, 1, 2, 3, 4, 5],
     ]
-    assert delta == -2
+    assert delta == -1
+
+
+def test_canvas_mrope_only_slice_row_newline_is_spatial():
+    thumb = [_IM_START, _IMAGE_PAD, _IM_END]
+    row = [_SLICE_START, _IMAGE_PAD, _SLICE_END]
+    tokens = [_TEXT, *thumb, *row, _NEWLINE, *row, _NEWLINE, _TEXT]
+    positions, delta = _canvas_positions(tokens, [[4, 4]] * 3)
+
+    # The row separator sits at the right edge of the first slice.
+    assert [axis[7] for axis in positions] == [1, 1, 2]
+    assert [axis[-2:] for axis in positions] == [[4, 5]] * 3
+    assert delta == -7
+
+
+def test_canvas_mrope_newline_between_video_frames():
+    frame = [_IM_START, _VIDEO_PAD, _IM_END]
+    tokens = [_TEXT, *frame, _NEWLINE, *frame, _NEWLINE, _TEXT]
+    positions, delta = _canvas_positions(tokens, [[4, 4]] * 2)
+
+    # The second frame's lower halo must clear the inter-frame newline.
+    assert positions == [
+        [0, 1, 1, 1, 3, 5, 5, 5, 7, 8],
+        [0, 0, 1, 2, 3, 4, 5, 6, 7, 8],
+        [0, 0, 1, 2, 3, 4, 5, 6, 7, 8],
+    ]
+    assert delta == -1
 
 
 def test_canvas_mrope_thumbnail_matches_reference():

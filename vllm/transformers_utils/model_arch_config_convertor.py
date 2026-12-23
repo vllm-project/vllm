@@ -644,6 +644,20 @@ class MimoV2ModelArchConfigConvertor(ModelArchConfigConvertorBase):
         _strip_mimo_v2_attention_chunk_size(hf_config, hf_text_config)
 
 
+class MiniCPMOModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def __init__(
+        self,
+        hf_config: PreTrainedConfig,
+        hf_text_config: PreTrainedConfig,
+        revision: str | None = None,
+    ):
+        super().__init__(hf_config, hf_text_config, revision)
+        # Resolve the hybrid backbone and processor before model inspection.
+        version = str(getattr(hf_config, "version", "")).split(".")[:2]
+        if self.get_architectures() == ["MiniCPMO"] and version == ["5", "0"]:
+            hf_config.architectures = ["MiniCPMO5_0"]
+
+
 def _select_joint_schema_head(
     hf_config: PreTrainedConfig, revision: str | None, architecture: str
 ) -> bool:
@@ -920,6 +934,7 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "mimo_v2_flash": MimoV2ModelArchConfigConvertor,
     "mimo_v2_mtp": MimoV2MTPModelArchConfigConvertor,
     "mimo_v2_omni_mtp": MimoV2MTPModelArchConfigConvertor,
+    "minicpmo": MiniCPMOModelArchConfigConvertor,
     "moss_audio": MossAudioModelArchConfigConvertor,
     "nemotron-nas": NemotronNasModelArchConfigConvertor,
     "bailing_hybrid_v3_mtp": BailingHybridV3MTPModelArchConfigConvertor,

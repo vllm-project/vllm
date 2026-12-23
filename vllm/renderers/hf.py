@@ -1260,6 +1260,14 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         return self.tokenizer is not None and self.tokenizer.is_fast
 
     def _resolve_content_format(self, params: ChatParams) -> ChatTemplateContentFormat:
+        # MiniCPM-o 5 series templates expect HF to expand structured media.
+        # vLLM has already extracted it, so render the model's placeholders.
+        if (
+            params.chat_template is None
+            and params.chat_template_content_format == "auto"
+            and self.model_config.architecture == "MiniCPMO5_0"
+        ):
+            return "interleaved"
         return resolve_chat_template_content_format(
             chat_template=params.chat_template,
             tools=params.chat_template_kwargs.get("tools"),
