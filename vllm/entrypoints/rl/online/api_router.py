@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
-import uuid
 from http import HTTPStatus
 from typing import Annotated, Any, Literal
 
@@ -230,29 +229,21 @@ async def finish_weight_update(
     client = engine_client(raw_request)
     with weight_operation_metrics().record("finish"):
         if baseline is None:
-            await client.finish_weight_update(weight_version)
-            return JSONResponse(content={"message": "Weight update finished"})
-        verification_id = uuid.uuid4().hex
-        await client.collective_rpc(
-            "finish_weight_update", kwargs={"verification_id": verification_id}
-        )
-    comparison = _compare(await _weight_checksums(client), baseline)
-    if comparison["match"]:
-        ready = await client.collective_rpc(
-            "can_confirm_weight_update", args=(verification_id,)
-        )
-        if not ready or not all(ready):
-            raise HTTPException(
-                status_code=HTTPStatus.CONFLICT.value,
-                detail=(
-                    "Cannot confirm weight update: verification attempt is "
-                    "stale or superseded by another weight change."
-                ),
+            await client.finish_weight_update()
+        else:
+            await client.collective_rpc(
+                "finish_weight_update", kwargs={"keep_incomplete": True}
             )
-        await client.collective_rpc("confirm_weight_update", args=(verification_id,))
-        if weight_version is not None:
-            await client.update_weight_version(weight_version)
-    return JSONResponse(content={"message": "Weight update finished"} | comparison)
+    content: dict[str, Any] = {"message": "Weight update finished"}
+    matched = True
+    if baseline is not None:
+        content |= _compare(await _weight_checksums(client), baseline)
+        matched = content["match"]
+        if matched:
+            await client.collective_rpc("confirm_weight_update")
+    if matched and weight_version is not None:
+        await client.update_weight_version(weight_version)
+    return JSONResponse(content=content)
 
 
 @router.post("/update_weight_version")

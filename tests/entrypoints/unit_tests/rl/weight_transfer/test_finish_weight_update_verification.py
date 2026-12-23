@@ -20,16 +20,10 @@ class _RecordingEngine:
         self,
         worker_checksums: list[dict[str, str]],
         *,
-        can_confirm_results: list[bool] | None = None,
         finish_error: Exception | None = None,
-        confirm_error: Exception | None = None,
     ) -> None:
         self.worker_checksums = worker_checksums
-        self.can_confirm_results = (
-            [True] if can_confirm_results is None else can_confirm_results
-        )
         self.finish_error = finish_error
-        self.confirm_error = confirm_error
         self.calls: list[tuple[Any, ...]] = []
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
@@ -45,10 +39,6 @@ class _RecordingEngine:
         self.calls.append(("collective_rpc", method, args, kwargs))
         if method == "finish_weight_update" and self.finish_error is not None:
             raise self.finish_error
-        if method == "can_confirm_weight_update":
-            return list(self.can_confirm_results)
-        if method == "confirm_weight_update" and self.confirm_error is not None:
-            raise self.confirm_error
         return [None]
 
     async def compute_weight_checksums(
@@ -79,11 +69,14 @@ def test_finish_without_baseline_commits_directly():
     response = client.post("/finish_weight_update", json={"weight_version": "v2"})
     assert response.status_code == 200
     assert response.json() == {"message": "Weight update finished"}
-    assert engine.calls == [("finish_weight_update", "v2")]
+    assert engine.calls == [
+        ("finish_weight_update", None),
+        ("update_weight_version", "v2"),
+    ]
 
 
 def test_finish_with_matching_baseline_confirms_and_advances_version():
-    client, engine = _make_client([{"dp0:w": "1"}], can_confirm_results=[True, True])
+    client, engine = _make_client([{"dp0:w": "1"}])
     response = client.post(
         "/finish_weight_update",
         json={"weight_version": "v2", "baseline": {"dp0:w": "1"}},
@@ -94,18 +87,10 @@ def test_finish_with_matching_baseline_confirms_and_advances_version():
         "match": True,
         "mismatches": [],
     }
-    verification_id = engine.calls[0][3]["verification_id"]
-    assert isinstance(verification_id, str) and verification_id
     assert engine.calls == [
-        (
-            "collective_rpc",
-            "finish_weight_update",
-            (),
-            {"verification_id": verification_id},
-        ),
+        ("collective_rpc", "finish_weight_update", (), {"keep_incomplete": True}),
         ("compute_weight_checksums", "target"),
-        ("collective_rpc", "can_confirm_weight_update", (verification_id,), None),
-        ("collective_rpc", "confirm_weight_update", (verification_id,), None),
+        ("collective_rpc", "confirm_weight_update", (), None),
         ("update_weight_version", "v2"),
     ]
 
@@ -122,14 +107,8 @@ def test_finish_with_mismatched_baseline_withholds_confirm_and_version():
         "match": False,
         "mismatches": ["dp0:w"],
     }
-    verification_id = engine.calls[0][3]["verification_id"]
     assert engine.calls == [
-        (
-            "collective_rpc",
-            "finish_weight_update",
-            (),
-            {"verification_id": verification_id},
-        ),
+        ("collective_rpc", "finish_weight_update", (), {"keep_incomplete": True}),
         ("compute_weight_checksums", "target"),
     ]
 
@@ -141,59 +120,9 @@ def test_finish_with_duplicate_checksum_keys_withholds_confirm_and_version():
         json={"weight_version": "v2", "baseline": {"dp0:w": "1"}},
     )
     assert response.status_code == 500
-    verification_id = engine.calls[0][3]["verification_id"]
     assert engine.calls == [
-        (
-            "collective_rpc",
-            "finish_weight_update",
-            (),
-            {"verification_id": verification_id},
-        ),
+        ("collective_rpc", "finish_weight_update", (), {"keep_incomplete": True}),
         ("compute_weight_checksums", "target"),
-    ]
-
-
-def test_finish_rejects_commit_when_any_worker_cannot_confirm():
-    client, engine = _make_client([{"dp0:w": "1"}], can_confirm_results=[True, False])
-    response = client.post(
-        "/finish_weight_update",
-        json={"weight_version": "v2", "baseline": {"dp0:w": "1"}},
-    )
-    assert response.status_code == 409
-    verification_id = engine.calls[0][3]["verification_id"]
-    assert engine.calls == [
-        (
-            "collective_rpc",
-            "finish_weight_update",
-            (),
-            {"verification_id": verification_id},
-        ),
-        ("compute_weight_checksums", "target"),
-        ("collective_rpc", "can_confirm_weight_update", (verification_id,), None),
-    ]
-
-
-def test_finish_withholds_version_when_confirm_raises():
-    client, engine = _make_client(
-        [{"dp0:w": "1"}],
-        confirm_error=RuntimeError("stale or superseded"),
-    )
-    response = client.post(
-        "/finish_weight_update",
-        json={"weight_version": "v2", "baseline": {"dp0:w": "1"}},
-    )
-    assert response.status_code == 500
-    verification_id = engine.calls[0][3]["verification_id"]
-    assert engine.calls == [
-        (
-            "collective_rpc",
-            "finish_weight_update",
-            (),
-            {"verification_id": verification_id},
-        ),
-        ("compute_weight_checksums", "target"),
-        ("collective_rpc", "can_confirm_weight_update", (verification_id,), None),
-        ("collective_rpc", "confirm_weight_update", (verification_id,), None),
     ]
 
 
@@ -207,12 +136,6 @@ def test_finish_rejects_draft_update_with_baseline():
         json={"weight_version": "v2", "baseline": {"dp0:w": "1"}},
     )
     assert response.status_code == 500
-    verification_id = engine.calls[0][3]["verification_id"]
     assert engine.calls == [
-        (
-            "collective_rpc",
-            "finish_weight_update",
-            (),
-            {"verification_id": verification_id},
-        ),
+        ("collective_rpc", "finish_weight_update", (), {"keep_incomplete": True}),
     ]

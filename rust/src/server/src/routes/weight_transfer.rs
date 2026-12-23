@@ -173,68 +173,43 @@ pub async fn finish_weight_update(
 
     let client = state.engine_core_client();
     let _recorder = METRICS.api_server.record_weight_operation("finish");
-    let Some(baseline) = request.baseline else {
+    if request.baseline.is_some() {
+        client
+            .collective_rpc(
+                "finish_weight_update",
+                None,
+                Vec::<JsonValue>::new(),
+                BTreeMap::from([("keep_incomplete".to_string(), JsonValue::Bool(true))]),
+            )
+            .await
+            .map_err(|error| utility_call_error("finish_weight_update", error))?;
+    } else {
         client
             .finish_weight_update()
             .await
             .map_err(|error| utility_call_error("finish_weight_update", error))?;
-        if let Some(version) = request.weight_version {
-            client
-                .set_weight_version(&version)
-                .await
-                .map_err(|error| utility_call_error("set_weight_version", error))?;
-        }
-        return Ok(Json(FinishWeightUpdateResponse {
-            message: "Weight update finished",
-            matched: None,
-            mismatches: None,
-        }));
-    };
+    }
 
-    let verification_id = uuid::Uuid::new_v4().simple().to_string();
-    client
-        .collective_rpc(
-            "finish_weight_update",
-            None,
-            Vec::<JsonValue>::new(),
-            BTreeMap::from([(
-                "verification_id".to_string(),
-                JsonValue::String(verification_id.clone()),
-            )]),
-        )
-        .await
-        .map_err(|error| utility_call_error("finish_weight_update", error))?;
-    let mismatches = mismatches(
-        &weight_checksums(client, WeightCheckerModel::Target).await?,
-        &baseline,
-    );
-    let matched = mismatches.is_empty();
-    if matched {
-        let ready = client
-            .collective_rpc(
-                "can_confirm_weight_update",
-                None,
-                (verification_id.as_str(),),
-                BTreeMap::<String, JsonValue>::new(),
-            )
-            .await
-            .map_err(|error| utility_call_error("can_confirm_weight_update", error))?;
-        if ready.is_empty() || !ready.iter().all(|v| v.as_bool() == Some(true)) {
-            return Err(ApiError::Conflict {
-                message: "Cannot confirm weight update: verification attempt is stale \
-                          or superseded by another weight change."
-                    .to_string(),
-            });
+    let mismatches = match request.baseline {
+        Some(baseline) => Some(mismatches(
+            &weight_checksums(client, WeightCheckerModel::Target).await?,
+            &baseline,
+        )),
+        None => None,
+    };
+    let matched = mismatches.as_ref().map(Vec::is_empty);
+    if matched != Some(false) {
+        if matched == Some(true) {
+            client
+                .collective_rpc(
+                    "confirm_weight_update",
+                    None,
+                    Vec::<JsonValue>::new(),
+                    BTreeMap::<String, JsonValue>::new(),
+                )
+                .await
+                .map_err(|error| utility_call_error("confirm_weight_update", error))?;
         }
-        client
-            .collective_rpc(
-                "confirm_weight_update",
-                None,
-                (verification_id.as_str(),),
-                BTreeMap::<String, JsonValue>::new(),
-            )
-            .await
-            .map_err(|error| utility_call_error("confirm_weight_update", error))?;
         if let Some(version) = request.weight_version {
             client
                 .set_weight_version(&version)
@@ -245,8 +220,8 @@ pub async fn finish_weight_update(
 
     Ok(Json(FinishWeightUpdateResponse {
         message: "Weight update finished",
-        matched: Some(matched),
-        mismatches: Some(mismatches),
+        matched,
+        mismatches,
     }))
 }
 
