@@ -9,6 +9,7 @@ uses a compact header for complete 2D embeddings, not that PR's tensor format.
 from __future__ import annotations
 
 import ctypes
+import struct
 import threading
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, nullcontext
@@ -29,8 +30,6 @@ from vllm.distributed.mooncake_store import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_ip
-
-from .data import _MOONCAKE_TENSOR_HEADER as _MOONCAKE_TENSOR_HEADER
 
 logger = init_logger(__name__)
 
@@ -90,8 +89,7 @@ _SAFE_PUT_REJECTIONS = _SAFE_IO_REJECTIONS | {_MooncakeErrorCode.TENANT_QUOTA_EX
 
 _MOONCAKE_TENSOR_OBJECT_MAGIC = 0x4D4F4F4E
 # Magic, dtype, token count, hidden dimension. Format versioning is in the key.
-
-
+_MOONCAKE_TENSOR_HEADER = struct.Struct("<IIQQ")
 _MOONCAKE_DTYPE_TO_TORCH_DTYPE = {
     0: "torch.float32",
     11: "torch.float16",
