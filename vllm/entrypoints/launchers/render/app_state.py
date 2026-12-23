@@ -5,7 +5,10 @@ from argparse import Namespace
 from starlette.datastructures import State
 
 from vllm.config import VllmConfig
-from vllm.entrypoints.common.cli_args import resolve_default_chat_template_kwargs
+from vllm.entrypoints.common.cli_args import (
+    resolve_default_chat_template_kwargs,
+    resolve_skip_model_name_validation,
+)
 from vllm.entrypoints.mcp.tool_server import init_tool_server
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIModelRegistry
@@ -43,6 +46,9 @@ async def init_render_app_state(
             BaseModelPath(name=name, model_path=args.model)
             for name in served_model_names
         ],
+        skip_model_name_validation=resolve_skip_model_name_validation(
+            args.skip_model_name_validation
+        ),
     )
 
     if args.enable_log_requests:
@@ -99,16 +105,8 @@ async def init_render_app_state(
     state.online_renderer.warmup()
 
     state.online_derenderer = OnlineDerenderer(
-        model_config=vllm_config.model_config,
-        renderer=renderer,
-        request_logger=request_logger,
+        online_renderer=state.online_renderer,
         response_role=args.response_role,
-        enable_auto_tools=args.enable_auto_tool_choice,
-        exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
-        tool_parser=args.tool_call_parser,
-        tool_strict_level=args.tool_strict_level,
-        reasoning_parser=reasoning_parser,
-        log_error_stack=args.log_error_stack,
         return_tokens_as_token_ids=args.return_tokens_as_token_ids,
     )
 
