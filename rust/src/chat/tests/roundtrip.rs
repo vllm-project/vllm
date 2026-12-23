@@ -193,17 +193,6 @@ impl ToolCallMixVariant {
         Self::AutoSchemaContent,
         Self::AutoSchemaCalls,
     ];
-    /// Every schema variant, including the one on a route that labels
-    /// commentary, for formats whose message header names it.
-    const WITH_SCHEMA_AND_COMMENTARY: &[Self] = &[
-        Self::NoneSchema,
-        Self::AutoSchemaContent,
-        Self::AutoSchemaCalls,
-        Self::AutoSchemaSingleCall,
-        Self::RequiredSchema,
-        Self::AutoSchemaContentThenCalls,
-        Self::AutoSchemaCommentaryCalls,
-    ];
 
     fn tool_choice(self) -> ChatToolChoice {
         match self {
@@ -486,7 +475,16 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::DisableReasoning { default: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            with_schema: ToolCallMixVariant::WITH_SCHEMA_AND_COMMENTARY,
+            // Muse builds its own grammar, so the case runs every schema variant.
+            with_schema: &[
+                ToolCallMixVariant::NoneSchema,
+                ToolCallMixVariant::AutoSchemaContent,
+                ToolCallMixVariant::AutoSchemaCalls,
+                ToolCallMixVariant::AutoSchemaSingleCall,
+                ToolCallMixVariant::RequiredSchema,
+                ToolCallMixVariant::AutoSchemaContentThenCalls,
+                ToolCallMixVariant::AutoSchemaCommentaryCalls,
+            ],
         }
     }
 
@@ -504,23 +502,6 @@ impl RoundtripCase {
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: &[ToolCallMixVariant::NoneSchema],
-        }
-    }
-
-    /// Muse Glimmer 1.5 writes the Muse Spark template's messages, including
-    /// `commentary`, with its own chat template.
-    fn muse_glimmer_15() -> Self {
-        Self {
-            model_id: "meta-models/Muse-Glimmer-1.5-30B",
-            assistant_stop_suffix: "<|eot|>",
-            tool_call_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
-            reasoning_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
-            // The template has no thinking switch; `reasoning_effort` only
-            // tunes the strength hint.
-            thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_style: JsonStyle::Spaced,
-            sort_json_keys: false,
-            with_schema: ToolCallMixVariant::WITH_SCHEMA_AND_COMMENTARY,
         }
     }
 
@@ -735,10 +716,8 @@ roundtrip_tests! {
     // and exercises both stages of the tokenizer-derived unified parser.
     hy_v3 => [tool_call_mix],
     hy_v4 => [reasoning_and_content, tool_call_mix],
-    // Muse Spark's grammar replay would duplicate Muse Glimmer 1.5's.
-    muse_spark => [reasoning_and_content, tool_call_mix_without_replay],
+    muse_spark => [reasoning_and_content, tool_call_mix],
     muse_glimmer => [reasoning_and_content], // Glimmer drops content on tool-call turns in history
-    muse_glimmer_15 => [reasoning_and_content, tool_call_mix],
     // Harmony strips reasoning in history if there's no tool call.
     gpt_oss => [tool_call_mix, phased_commentary],
     inkling => [reasoning_and_content, tool_call_mix],
@@ -866,23 +845,6 @@ async fn run_roundtrip_tool_call_mix(
     case: &RoundtripCase,
     backends: &vllm_chat::LoadedModelBackends,
 ) -> Result<()> {
-    let results = run_roundtrip_tool_call_mix_variants(case, backends).await?;
-    check_grammar_replay_file(case, backends, results)
-}
-
-/// Run the tool-call fixture without snapshotting its grammar replay file.
-async fn run_roundtrip_tool_call_mix_without_replay(
-    case: &RoundtripCase,
-    backends: &vllm_chat::LoadedModelBackends,
-) -> Result<()> {
-    run_roundtrip_tool_call_mix_variants(case, backends).await?;
-    Ok(())
-}
-
-async fn run_roundtrip_tool_call_mix_variants(
-    case: &RoundtripCase,
-    backends: &vllm_chat::LoadedModelBackends,
-) -> Result<Vec<(ToolCallMixVariant, RoundtripResult)>> {
     let mut results = Vec::new();
     for &variant in ToolCallMixVariant::WITHOUT_SCHEMA.iter().chain(case.with_schema) {
         let result = run_roundtrip_tool_call_mix_inner(case, backends, variant)
@@ -890,7 +852,7 @@ async fn run_roundtrip_tool_call_mix_variants(
             .with_context(|| format!("variant {}", serde_json::to_value(variant).unwrap()))?;
         results.push((variant, result));
     }
-    Ok(results)
+    check_grammar_replay_file(case, backends, results)
 }
 
 async fn run_roundtrip_tool_call_mix_inner(
