@@ -3,13 +3,23 @@
 """Softcapped SwiGLU of the Inkling2 experts, fused with the down-projection
 input quantization."""
 
+from collections.abc import Iterator
+from typing import Any
+
 import torch
 
+from vllm.config import VllmConfig
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.triton_utils import tl, tldevice, triton
 
+from . import eager_token_counts
 from .mxfp8 import _mxfp8_block, _store_mxfp8_block
 from .nvfp4 import FP32_MAX, _quantize_block, _store_block
-from .trtllm_bmm import operand
+from .trtllm_bmm import expert_plan, operand
 
 # Up to this many rows, the kernel lets the next one launch (and wait) as soon
 # as it starts, which hides its launch; with more, the waiting programs would
@@ -119,7 +129,9 @@ def _row_inputs(
     return row, gamma, w_amax
 
 
-@triton.jit
+# `NumRows` views `tiles` past `2 * max_ctas + 2` entries, 16-byte aligned for
+# an odd `max_ctas` only; the kernel reads it once.
+@triton.jit(do_not_specialize_on_alignment=["NumRows"])
 def _situ_quantize_kernel(
     X,
     Gammas,
@@ -207,6 +219,99 @@ def _situ_quantize_kernel(
         )
 
 
+def _situ_quantize_warmup_inputs(
+    *,
+    vllm_config: VllmConfig,
+    num_local: int,
+    topk: int,
+    nvfp4: bool,
+    shapes: tuple[tuple[int, int], tuple[int, int]],
+    gate_cap: float,
+    up_cap: float,
+) -> Iterator[dict[str, Any]]:
+    """The launches of the batches the experts run at their exact size (the
+    expert tile and the routed rows vary with it)."""
+    n = shapes[1][1]
+    f32 = TritonWarmupTensor(torch.float32)
+    int32 = TritonWarmupTensor(torch.int32)
+    for tokens in eager_token_counts(vllm_config):
+        plan = expert_plan(tokens, topk, num_local, nvfp4, shapes)
+        yield dict(
+            x=TritonWarmupTensor(torch.bfloat16, shape=(plan.rows, 2 * n)),
+            gammas=f32,
+            values=TritonWarmupTensor(torch.uint8 if nvfp4 else torch.float8_e4m3fn),
+            scales=TritonWarmupTensor(torch.float8_e4m3fn if nvfp4 else torch.uint8),
+            row_scales=f32 if nvfp4 else None,
+            routed=TritonWarmupTensor(torch.int32, shape=(tokens * topk,)),
+            num_routed=int32,
+            cta_expert=int32,
+            weight_amax=f32 if nvfp4 else None,
+            weight_denominator=f32 if nvfp4 else None,
+            gate_cap=gate_cap,
+            up_cap=up_cap,
+            tile=plan.tile,
+        )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_situ_quantize_kernel, warmup_inputs=_situ_quantize_warmup_inputs
+)
+def situ_quantize(
+    x: torch.Tensor,
+    gammas: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    row_scales: torch.Tensor | None,
+    routed: torch.Tensor,
+    num_routed: torch.Tensor,
+    cta_expert: torch.Tensor,
+    weight_amax: torch.Tensor | None,
+    weight_denominator: torch.Tensor | None,
+    gate_cap: float,
+    up_cap: float,
+    tile: int,
+) -> DispatchSpec:
+    n = x.shape[1] // 2
+    nvfp4 = weight_amax is not None
+    max_rows = routed.shape[0]
+    num_warps, maxnreg = (4, None) if max_rows <= 16384 else (2, 72)
+    if not nvfp4 and max_rows <= 512:
+        # Few rows: a program per 256 (or 128) columns.
+        head, tail, num_warps = 256 if n % 256 == 0 else 128, 0, 2
+        assert n % head == 0
+    else:
+        # Whole rows, as a power-of-two head and tail.
+        head = 1 << (n.bit_length() - 1)
+        tail = n - head
+        assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
+        if not nvfp4:
+            num_warps, maxnreg = 2, None
+    return (min(max_rows, 16384), n // (head + tail)), dict(
+        X=x,
+        Gammas=gammas,
+        Values=values,
+        Scales=scales,
+        RowScales=row_scales,
+        Rows=routed,
+        NumRows=num_routed,
+        CtaExpert=cta_expert,
+        WAmax=weight_amax,
+        WDenominator=weight_denominator,
+        N=n,
+        GATE_CAP=gate_cap,
+        UP_CAP=up_cap,
+        HEAD=head,
+        TAIL=tail,
+        TILE=tile,
+        NVFP4=nvfp4,
+        LAUNCH_DEPENDENTS=max_rows <= LAUNCH_DEPENDENTS_MAX_ROWS,
+        num_warps=num_warps,
+        maxnreg=maxnreg,
+        enable_fp_fusion=False,
+        launch_pdl=True,
+    )
+
+
 def swiglu_quantize(
     x: torch.Tensor,
     gammas: torch.Tensor,
@@ -227,23 +332,8 @@ def swiglu_quantize(
     scale.
     """
     num_rows, n = x.shape[0], x.shape[1] // 2
-    routed, num_routed, cta_expert = rows
-    nvfp4 = weight_amax is not None
-    max_rows = routed.numel()
-    num_warps, maxnreg = (4, None) if max_rows <= 16384 else (2, 72)
-    if not nvfp4 and max_rows <= 512:
-        # Few rows: a program per 256 (or 128) columns.
-        head, tail, num_warps = 256 if n % 256 == 0 else 128, 0, 2
-        assert n % head == 0
-    else:
-        # Whole rows, as a power-of-two head and tail.
-        head = 1 << (n.bit_length() - 1)
-        tail = n - head
-        assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
-        if not nvfp4:
-            num_warps, maxnreg = 2, None
     # The down projection's GEMM operands.
-    if nvfp4:
+    if weight_amax is not None:
         values = operand(num_rows, n // 2, dtype=torch.uint8, device=x.device)
         scales = operand(num_rows, n // 16, dtype=torch.float8_e4m3fn, device=x.device)
         row_scales = operand(num_rows, dtype=torch.float32, device=x.device)
@@ -251,28 +341,17 @@ def swiglu_quantize(
         values = operand(num_rows, n, dtype=torch.float8_e4m3fn, device=x.device)
         scales = operand(num_rows, n // 32, dtype=torch.uint8, device=x.device)
         row_scales = None
-    _situ_quantize_kernel[(min(max_rows, 16384), n // (head + tail))](
+    situ_quantize(
         x,
         gammas,
         values,
         scales,
         row_scales,
-        routed,
-        num_routed,
-        cta_expert,
+        *rows,
         weight_amax,
         weight_denominator,
-        N=n,
-        GATE_CAP=gate_cap,
-        UP_CAP=up_cap,
-        HEAD=head,
-        TAIL=tail,
-        TILE=tile,
-        NVFP4=nvfp4,
-        LAUNCH_DEPENDENTS=max_rows <= LAUNCH_DEPENDENTS_MAX_ROWS,
-        num_warps=num_warps,
-        maxnreg=maxnreg,
-        enable_fp_fusion=False,
-        launch_pdl=True,
+        gate_cap,
+        up_cap,
+        tile,
     )
     return values, scales, row_scales
