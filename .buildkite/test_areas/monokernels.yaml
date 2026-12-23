@@ -161,6 +161,7 @@ steps:
   - tests/kernels/models/amd/test_dsv41_gfx942_topk.py
   - tests/kernels/models/amd/test_dsv41_gfx942_cand_logits.py
   - tests/kernels/models/amd/test_dsv41_gfx942_sparse_indexer.py
+  - tests/kernels/models/amd/test_dsv41_gfx942_paged_mqa_scores.py
   - tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py
   - tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py
   - tests/kernels/models/amd/test_dsv41_gfx942_draft_lm_head.py
@@ -181,6 +182,7 @@ steps:
     tests/kernels/models/amd/test_dsv41_gfx942_topk.py
     tests/kernels/models/amd/test_dsv41_gfx942_cand_logits.py
     tests/kernels/models/amd/test_dsv41_gfx942_sparse_indexer.py
+    tests/kernels/models/amd/test_dsv41_gfx942_paged_mqa_scores.py
     tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py
     tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py
     tests/kernels/models/amd/test_dsv41_gfx942_draft_lm_head.py

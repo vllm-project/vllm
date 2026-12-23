@@ -7,6 +7,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.util import find_spec
+from types import ModuleType
 
 import torch
 import torch.nn.functional as F
@@ -1536,6 +1537,75 @@ def rocm_aiter_sparse_attn_indexer_fake(
     return topk_indices_buffer
 
 
+@functools.cache
+def _paged_mqa_scores_op(
+    rows: int, heads: int, page: int, max_len: int, candidate_write: bool
+) -> ModuleType | None:
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not (_ON_GFX942 and rocm_aiter_ops.is_mla_enabled()):
+        return None
+    try:
+        from aiter.ops.asm import paged_mqa_scores as op
+    except ImportError:
+        return None
+    if not op.paged_mqa_scores_supports(rows, heads, page, max_len, candidate_write):
+        return None
+    logger.info_once("Using AITER for decode scores with candidate blocks on gfx942")
+    return op
+
+
+def _paged_mqa_scores_workspace(
+    op: ModuleType, max_rows: int, max_len: int, device: torch.device
+) -> torch.Tensor:
+    # Persistent: a launch leaves it ready for the next one.
+    return current_workspace_manager().get_persistent_resource(
+        ("aiter_paged_mqa_scores", max_len),
+        lambda: op.paged_mqa_scores_workspace(max_rows, max_len, device),
+    )
+
+
+def _paged_mqa_scores(
+    q_fp8: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_model_len: int,
+    candidate_blocks: torch.Tensor,
+    candidate_block_size: int,
+    candidate_write: bool,
+) -> torch.Tensor | None:
+    """Scores and candidate step in one AITER launch, None if it has no kernel."""
+    rows, next_n, heads, _ = q_fp8.shape
+    page = kv_cache.shape[1]
+    # `max_model_len` as in the profiling run, so that the workspace exists.
+    op = _paged_mqa_scores_op(rows, heads, page, max_model_len, candidate_write)
+    if (
+        op is None
+        or next_n != 1
+        or (candidate_block_size, candidate_blocks.shape[1]) != (8, 2048)
+    ):
+        return None
+    workspace = None
+    if candidate_write:
+        workspace = _paged_mqa_scores_workspace(op, 256, max_model_len, q_fp8.device)
+        if rows > workspace.shape[0]:
+            return None
+    return op.paged_mqa_scores(
+        q_fp8,
+        kv_cache,
+        weights[:rows],
+        _decode_logits_workspace(rows, max_model_len),
+        context_lens.reshape(-1),
+        block_tables,
+        min(max_model_len, block_tables.shape[1] * page),
+        candidate_blocks[:rows],
+        candidate_write,
+        workspace,
+    )
+
+
 @eager_break_during_capture
 def rocm_aiter_sparse_attn_indexer(
     hidden_states: torch.Tensor,
@@ -1606,6 +1676,18 @@ def rocm_aiter_sparse_attn_indexer(
         decode_rows = _max_decode_logits_rows(hidden_states.shape[0])
         if _USE_FUSED_PAGED_MQA_LOGITS:
             _decode_logits_workspace(decode_rows, decode_max_model_len)
+            rows = min(decode_rows, 256)
+            op = (
+                _paged_mqa_scores_op(
+                    rows, q_fp8.shape[1], 64, decode_max_model_len, True
+                )
+                if candidate_write
+                else None
+            )
+            if op is not None:
+                _paged_mqa_scores_workspace(
+                    op, rows, decode_max_model_len, q_fp8.device
+                )
         else:
             workspace_manager.get_simultaneous(
                 (
@@ -1906,20 +1988,40 @@ def rocm_aiter_sparse_attn_indexer(
         assert batch_size == decode_metadata.seq_lens.shape[0]
         num_padded_tokens = batch_size * next_n
 
-        logits = rocm_fp8_paged_mqa_logits(
-            padded_q_fp8_decode_tokens,
-            kv_cache,
-            weights[:num_padded_tokens],
-            decode_metadata.seq_lens,
-            decode_metadata.block_table,
-            decode_metadata.schedule_metadata,
-            max_model_len=decode_max_model_len,
-            compress_ratio=compress_ratio,
-            cache_layout=cache_layout,
-            dcp_world_size=dcp_world_size,
-        )
+        joined = None
+        if (
+            candidate_blocks is not None
+            and compress_ratio == 1
+            and cache_layout is None
+        ):
+            joined = _paged_mqa_scores(
+                padded_q_fp8_decode_tokens,
+                kv_cache,
+                weights,
+                decode_metadata.seq_lens,
+                decode_metadata.block_table,
+                decode_max_model_len,
+                candidate_blocks,
+                candidate_block_size,
+                candidate_write,
+            )
+        if joined is not None:
+            logits = joined
+        else:
+            logits = rocm_fp8_paged_mqa_logits(
+                padded_q_fp8_decode_tokens,
+                kv_cache,
+                weights[:num_padded_tokens],
+                decode_metadata.seq_lens,
+                decode_metadata.block_table,
+                decode_metadata.schedule_metadata,
+                max_model_len=decode_max_model_len,
+                compress_ratio=compress_ratio,
+                cache_layout=cache_layout,
+                dcp_world_size=dcp_world_size,
+            )
 
-        if candidate_blocks is not None:
+        if candidate_blocks is not None and joined is None:
             from vllm.model_executor.layers.sparse_attn_indexer import (
                 _select_candidate_blocks,
             )
