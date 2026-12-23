@@ -78,7 +78,6 @@ class ServingStructuredDecisions(BaseServingDecisions):
             error := renderer.validate_chat_template(
                 request_chat_template=None,
                 chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=renderer.trust_request_chat_template,
             )
         ) is not None:
             return error

@@ -180,7 +180,8 @@ class SpecializedDecode:
         md = get_forward_context().attn_metadata
         if step_reason(md, self.gdn_prefix, width) is not None:
             return None
-        assert isinstance(md, dict)
+        if not isinstance(md, dict):
+            raise RuntimeError(f"Expected attn_metadata dict, got {type(md).__name__}")
         if self._kv_key() != self._kv:
             raise RuntimeError(
                 f"{NAME}: the KV cache was re-bound without bind_caches "

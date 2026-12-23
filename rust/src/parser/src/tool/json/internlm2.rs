@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer};
+use vllm_tokenizer::DecodedText;
 
 use super::{JsonToolCallConfig, JsonToolCallParser, JsonToolCallWhitespace};
-use crate::tool::{Result, Tool, ToolParser, ToolParserOutput};
+use crate::tool::{Result, Tool, ToolParser, ToolParserContext, ToolParserOutput};
 
 const INTERNLM2_CONFIG: JsonToolCallConfig = JsonToolCallConfig {
     parser_name: "InternLM2",
@@ -89,17 +89,14 @@ impl Internlm2ToolParser {
             inner: JsonToolCallParser::new(INTERNLM2_CONFIG),
         }
     }
+
+    /// Create an InternLM2 tool parser.
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools)))
+    }
 }
 
 impl ToolParser for Internlm2ToolParser {
-    /// Create a boxed InternLM2 tool parser.
-    fn create(tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools)))
-    }
-
     /// Preserve special-token markers while decoding, since
     /// `<|action_start|>`, `<|plugin|>`, and `<|action_end|>` are tokenizer
     /// special tokens in InternLM2 models.

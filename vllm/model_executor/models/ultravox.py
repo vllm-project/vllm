@@ -500,7 +500,6 @@ class UltravoxTransformerProjector(nn.Module):
                 for idx in range(config.num_projector_layers)
             ]
         )
-        self._d_model = audio_config.d_model
 
         self.ln_post = RMSNorm(audio_config.d_model)
         self.linear_out = ReplicatedLinear(

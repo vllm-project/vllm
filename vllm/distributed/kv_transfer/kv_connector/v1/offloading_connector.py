@@ -65,7 +65,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return tuple(
             group_id
             for group_id, group in enumerate(self._kv_cache_config.kv_cache_groups)
-            if group.kv_cache_spec.prefix_cacheable and group_id not in offloaded
+            if group.prefix_cacheable and group_id not in offloaded
         )
 
     @property
@@ -77,6 +77,15 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def requires_kv_delivery(self) -> bool:
         # Runs as kv_both, but is a best-effort cache: a dropped save is just a
         # future cache miss, so opt out of the producer-role default.
+        return False
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return True
+
+    @property
+    def has_unordered_loads(self) -> bool:
+        # Loads wait for the compute stream before writing to the device.
         return False
 
     def __init__(
@@ -142,7 +151,6 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         assert self.connector_worker is not None
-        assert isinstance(self._connector_metadata, OffloadingConnectorMetadata)
         return self.connector_worker.get_finished(finished_req_ids)
 
     def get_transfer_results(

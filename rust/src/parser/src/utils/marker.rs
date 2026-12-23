@@ -3,18 +3,18 @@
 
 //! Token-aware marker matching for streaming parsers.
 //!
-//! Model protocols delimit channels with dedicated special tokens such as
+//! Model protocols delimit channels with dedicated tokens such as
 //! `<|close|>` and `<|sep|>`. Ordinary BPE tokens can decode to the very same
 //! spelling, so matching a marker by text alone mistakes model-written content
 //! for structure. The helpers here keep text as the parse axis and consult the
 //! generated-token attribution carried by [`DecodedText`] only where a marker's
-//! bytes must have come from a special token.
+//! bytes must have come from one specific token.
 //!
 //! - [`Attributed`] is a winnow input over one `DecodedText` buffer: the text
 //!   plus its buffer-local token anchors, composed from winnow's own stream
 //!   wrappers so every existing combinator keeps working.
-//! - [`Marker`] is a fixed marker string whose special-token segments are
-//!   *guarded*: they match only when the expected special token produced them.
+//! - [`Marker`] is a fixed marker string whose token segments are
+//!   *guarded*: they match only when the expected token produced them.
 //!   A marker without guards matches by spelling alone, which is exactly what a
 //!   plain `&str` marker is; [`MarkerRef`] is the borrowed view shared by both.
 //!   One marker definition is both the parser that consumes the marker and the
@@ -105,7 +105,7 @@ pub trait MarkerStream<'i>:
 
     /// Earliest offset at or after `from` where one of `markers` may begin.
     ///
-    /// A guarded marker can only begin at a visible anchor of its first special
+    /// A guarded marker can only begin at a visible anchor of its first marker
     /// token, so text-only input never yields one. Any other marker begins at a
     /// complete occurrence of its spelling, or at a proper prefix of it that
     /// ends the input.
@@ -194,8 +194,8 @@ fn visible_in(
 /// `token_id`: one visible anchor at `range.start` with that ID and no other
 /// visible anchor inside. Zero-width records are ignored.
 ///
-/// Special tokens never merge with neighbouring text, so this is the identity
-/// test for a special token's spelling. Anchors beyond the available input do
+/// Marker tokens never merge with neighbouring text, so this is the identity
+/// test for a marker token's spelling. Anchors beyond the available input do
 /// not exist yet, so a partially arrived genuine spelling passes and is left to
 /// `literal` to report as incomplete.
 fn is_single_token(anchors: &[TokenAttribution], range: Range<usize>, token_id: u32) -> bool {
@@ -248,23 +248,24 @@ fn find_earliest<'m>(text: &str, mut spellings: impl Iterator<Item = &'m str>) -
     range.map(|range| range.start)
 }
 
-/// A special token's spelling and its ID in the active tokenizer, resolved
-/// together so a marker cannot pair one token's spelling with another's ID.
+/// A single token matched by its ID within a [`Marker`]: its spelling and its
+/// ID in the active tokenizer, resolved together so a marker cannot pair one
+/// token's spelling with another's ID. Whether the tokenizer flags the token as
+/// special is irrelevant here.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpecialToken {
+pub struct MarkerToken {
     pub text: String,
     pub id: u32,
 }
 
-/// A fixed marker string whose special-token segments are guarded by token
-/// identity.
+/// A fixed marker string whose token segments are guarded by token identity.
 ///
 /// Build it once from tokenizer IDs, then use it both as the parser that
 /// consumes the marker (it implements [`Parser`] by reference) and as the
 /// definition the safe-text scanner stops in front of.
 ///
 /// ```ignore
-/// let think_close = Marker::special(&close).then_text("think").then_special(&sep);
+/// let think_close = Marker::token(&close).then_text("think").then_token(&sep);
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Marker {
@@ -272,7 +273,7 @@ pub struct Marker {
     guards: Vec<Guard>,
 }
 
-/// One special-token segment of a marker.
+/// One token segment of a marker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Guard {
     /// Byte range of the spelling within the marker text.
@@ -289,9 +290,9 @@ impl Marker {
         }
     }
 
-    /// A marker beginning with the special token `token`.
-    pub fn special(token: &SpecialToken) -> Self {
-        Self::text(String::new()).then_special(token)
+    /// A marker beginning with the marker token `token`.
+    pub fn token(token: &MarkerToken) -> Self {
+        Self::text(String::new()).then_token(token)
     }
 
     /// Append ordinary text, matched by spelling.
@@ -301,9 +302,9 @@ impl Marker {
         self
     }
 
-    /// Append the special token `token`.
+    /// Append the marker token `token`.
     #[must_use]
-    pub fn then_special(mut self, token: &SpecialToken) -> Self {
+    pub fn then_token(mut self, token: &MarkerToken) -> Self {
         let start = self.text.len();
         self.text.push_str(&token.text);
         self.guards.push(Guard {
@@ -377,7 +378,7 @@ impl<'m> MarkerRef<'m> {
         self.text
     }
 
-    /// The special token the marker begins with, if it begins with one.
+    /// The marker token the marker begins with, if it begins with one.
     pub fn first_token_id(self) -> Option<u32> {
         self.guards
             .first()
@@ -388,9 +389,9 @@ impl<'m> MarkerRef<'m> {
     /// Parse the marker at the cursor, returning its spelling.
     ///
     /// Every guard whose first byte is available is checked before the spelling:
-    /// when those bytes do not come from the expected special token the parser
+    /// when those bytes do not come from the expected token the parser
     /// backtracks at once instead of asking for more input, so an ordinary
-    /// partial lookalike streams as content immediately. A genuine special token
+    /// partial lookalike streams as content immediately. A genuine marker token
     /// split by output holdback still reports incomplete, because its anchor
     /// arrived with its first byte. Nothing is consumed on failure.
     pub fn parse_next<'i, I: MarkerStream<'i>>(self, input: &mut I) -> ModalResult<&'i str> {
@@ -421,7 +422,7 @@ mod tests {
     use winnow::stream::{Partial, Stream};
 
     use super::{
-        Attributed, Marker, MarkerLike, MarkerStream, SpecialToken, attributed_with_markers,
+        Attributed, Marker, MarkerLike, MarkerStream, MarkerToken, attributed_with_markers,
     };
     use crate::utils::safe_text_len_mul;
 
@@ -444,8 +445,8 @@ mod tests {
         decoded
     }
 
-    fn token(text: &str, id: u32) -> SpecialToken {
-        SpecialToken {
+    fn token(text: &str, id: u32) -> MarkerToken {
+        MarkerToken {
             text: text.to_string(),
             id,
         }
@@ -457,11 +458,11 @@ mod tests {
     }
 
     fn close() -> Marker {
-        Marker::special(&token("<|close|>", CLOSE_ID))
+        Marker::token(&token("<|close|>", CLOSE_ID))
     }
 
     fn think_close() -> Marker {
-        close().then_text("think").then_special(&token("<|sep|>", SEP_ID))
+        close().then_text("think").then_token(&token("<|sep|>", SEP_ID))
     }
 
     /// `<|close|>` spelled by ordinary tokens.
@@ -470,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn special_marker_accepts_single_token_with_expected_id() {
+    fn token_marker_accepts_single_token_with_expected_id() {
         let buffer = pieces(&[("<|close|>", CLOSE_ID), ("x", 1)]);
         let mut input = attributed(&buffer);
 
@@ -481,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn special_marker_rejects_ordinary_tokens_with_same_spelling() {
+    fn token_marker_rejects_ordinary_tokens_with_same_spelling() {
         let mut fixture = ordinary_close();
         fixture.push(("x", 1));
         let buffer = pieces(&fixture);
@@ -494,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn special_marker_rejects_single_ordinary_token_with_wrong_id() {
+    fn token_marker_rejects_single_ordinary_token_with_wrong_id() {
         let buffer = pieces(&[("<|close|>", 900)]);
         let mut input = attributed(&buffer);
 
@@ -504,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn special_marker_reports_incomplete_for_split_genuine_spelling() {
+    fn token_marker_reports_incomplete_for_split_genuine_spelling() {
         // Output holdback delivered only the first bytes; the anchor came with them.
         let buffer = pieces(&[("<|clo", CLOSE_ID)]);
         let mut input = attributed(&buffer);
@@ -515,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn special_marker_rejects_partial_lookalike_without_waiting() {
+    fn token_marker_rejects_partial_lookalike_without_waiting() {
         let buffer = pieces(&[("<", 60), ("|", 124), ("clo", 901)]);
         let mut input = attributed(&buffer);
 
@@ -525,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn special_marker_ignores_zero_width_records_inside_span() {
+    fn token_marker_ignores_zero_width_records_inside_span() {
         let mut buffer = pieces(&[("<|close|>", CLOSE_ID)]);
         buffer.attributions.push(TokenAttribution {
             token_id: 7,
@@ -553,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn marker_requires_every_special_segment() {
+    fn marker_requires_every_token_segment() {
         let marker = think_close();
         let genuine = pieces(&[("<|close|>", CLOSE_ID), ("think", 5), ("<|sep|>", SEP_ID)]);
         assert_eq!(
@@ -576,12 +577,12 @@ mod tests {
     }
 
     #[test]
-    fn marker_first_token_id_requires_leading_special() {
+    fn marker_first_token_id_requires_leading_token() {
         assert_eq!(think_close().as_marker().first_token_id(), Some(CLOSE_ID));
         assert_eq!(Marker::text("</think>").as_marker().first_token_id(), None);
         assert_eq!(
             Marker::text("x")
-                .then_special(&token("<|sep|>", SEP_ID))
+                .then_token(&token("<|sep|>", SEP_ID))
                 .as_marker()
                 .first_token_id(),
             None
@@ -637,7 +638,7 @@ mod tests {
     fn scan_skips_rejected_text_candidate_starting_with_multibyte_char() {
         // A marker whose leading text is found by spelling but whose guard then
         // fails: the scan must move past the whole char, not retry inside it.
-        let marker = Marker::text("é").then_special(&token("<|sep|>", SEP_ID));
+        let marker = Marker::text("é").then_token(&token("<|sep|>", SEP_ID));
         let buffer = pieces(&[("aé", 1), ("<", 60), ("|sep|>", 904), ("b", 2)]);
         let mut input = attributed(&buffer);
 

@@ -7,7 +7,9 @@ use super::detect_hy_token_suffix;
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext};
 use crate::reasoning::HyReasoningParser;
 use crate::tool::{HyDialect, HyToolMarkers, HyToolParser, Tool};
-use crate::unified::{CombinedParser, Result, UnifiedParser, UnifiedParserOutput, token_id};
+use crate::unified::{
+    CombinedParser, Result, UnifiedParser, UnifiedParserContext, UnifiedParserOutput, token_id,
+};
 
 /// Unified reasoning and tool parser for HY4 output.
 pub struct HyV4UnifiedParser {
@@ -29,16 +31,13 @@ impl HyV4UnifiedParser {
             inner: CombinedParser::new(Some(Box::new(reasoning)), Some(Box::new(tool))),
         })
     }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
+    }
 }
 
 impl UnifiedParser for HyV4UnifiedParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Self::new(tools, tokenizer).map(|parser| Box::new(parser) as Box<dyn UnifiedParser>)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
     }

@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The copy-engine PP transport carries every step's tensors intact through a
-PP chain, with varying sizes and stages that take turns lagging behind, and
-every rank makes the same transport choice when one rank cannot set it up.
+"""The copy-engine PP transport (CUDA copy engines, or SDMA engines on ROCm
+gfx950) carries every step's tensors intact through a PP chain (one per TP
+rank), with varying sizes and stages that take turns lagging behind, the last
+stage's broadcast reaches every other stage intact (CUDA), and every rank makes
+the same transport choice when one rank cannot set it up. A receiving stage that
+pads the batch differently re-splits each TP rank's sequence-parallel rows, and
+both transports carry sequence-parallel and whole tensors side by side.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
@@ -25,8 +29,14 @@ from vllm.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
     get_pp_group,
+    get_tp_group,
 )
-from vllm.distributed.pp_transport import create_pp_transport
+from vllm.distributed.pp_transport import (
+    NcclTransport,
+    PPTransport,
+    create_pp_transport,
+    intermediate_tensor_specs,
+)
 from vllm.distributed.pp_transport.copy_engine import (
     CopyEngineTransport,
     CopyEngineUnavailable,
@@ -44,16 +54,26 @@ from ..utils import (
 
 MAX_ROWS, WIDTH, STEPS = 4096, 1024, 40
 KEYS = ("hidden_states", "residual")
+BROADCASTS = {"tokens": {"tokens": (torch.int64, MAX_ROWS)}}
+# (tokens, the previous stage's padded batch, this stage's, received in place)
+COPY_RECEIVED_CASES = [
+    (5, 8, 8, False),
+    (5, 8, 8, True),
+    (5, 6, 8, False),
+    (5, 16, 8, True),
+    (1, 2, 4, True),
+    (7, 8, 16, True),
+]
 
 
 def _rows(step: int) -> int:
     return [MAX_ROWS, 1, 1337, 512][step % 4]
 
 
-def _config() -> SimpleNamespace:
+def _config(tp_size: int = 1) -> SimpleNamespace:
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=1, prefill_context_parallel_size=1
+            tensor_parallel_size=tp_size, prefill_context_parallel_size=1
         ),
     )
 
@@ -69,8 +89,8 @@ class PPTransportWorker:
     def ping(self) -> None:
         """Lets the driver wait for construction."""
 
-    def _init(self, pp_size: int, port: int):
-        init_test_distributed_environment(1, pp_size, self.rank, str(port))
+    def _init(self, pp_size: int, port: int, tp_size: int):
+        init_test_distributed_environment(tp_size, pp_size, self.rank, str(port))
         return get_pp_group()
 
     @staticmethod
@@ -78,23 +98,62 @@ class PPTransportWorker:
         destroy_model_parallel()
         destroy_distributed_environment()
 
-    def run_chain(self, pp_size: int, port: int) -> None:
+    def run_chain(
+        self,
+        pp_size: int,
+        port: int,
+        tp_size: int = 1,
+        fabric: bool = False,
+        transport: str = "copy_engine",
+    ) -> None:
         """Every step's tensors flow through the chain with varying row
         counts and stages that take turns lagging; the last stage checks
-        every step's values."""
-        if self.rank >= pp_size:
+        every step's values, and the others the last stage's broadcast. The
+        hidden states are sequence parallel: each TP rank sends its own rows and
+        values, so crossed chains would show. The residual is whole and the same
+        on every TP rank (NCCL splits it across them when its size allows).
+        `fabric` makes the chain look multi-node, so it shares buffers through
+        FABRIC handles."""
+        if self.rank >= pp_size * tp_size:
             return
-        pp_group = self._init(pp_size, port)
+        pp_group = self._init(pp_size, port, tp_size)
+        # Imported here: Ray cannot pickle the module as a global of this actor.
+        import vllm.distributed.parallel_state as parallel_state
+        from vllm.model_executor.models.utils import (
+            make_empty_intermediate_tensors_factory,
+        )
+        from vllm.utils.math_utils import cdiv
+
+        in_the_same_node_as = parallel_state.in_the_same_node_as
+        if fabric:
+            parallel_state.in_the_same_node_as = lambda *args, **kwargs: [
+                rank == 0 for rank in range(pp_size)
+            ]
         try:
+            # Small integers, exact in bf16.
+            base = 120 * get_tp_group().rank_in_group
             first, last = pp_group.is_first_rank, pp_group.is_last_rank
 
             persistent = None
             if not first:
-                persistent = {
-                    k: torch.zeros(MAX_ROWS, WIDTH, dtype=torch.bfloat16, device="cuda")
-                    for k in KEYS
-                }
-            transport = CopyEngineTransport(_config(), pp_group, persistent)
+                persistent = make_empty_intermediate_tensors_factory(
+                    ["hidden_states"],
+                    WIDTH,
+                    {"residual": torch.empty(0, WIDTH, dtype=torch.bfloat16)},
+                    sequence_parallel=True,
+                )(MAX_ROWS, torch.bfloat16, "cuda")
+            specs = intermediate_tensor_specs(persistent, frozenset({"hidden_states"}))
+            # NCCL carries no broadcasts here, nor does ROCm's SDMA transport.
+            broadcast = None
+            chain: PPTransport
+            if transport == "nccl":
+                chain = NcclTransport(pp_group, specs)
+            else:
+                engines = CopyEngineTransport(
+                    _config(tp_size), pp_group, persistent, specs, BROADCASTS
+                )
+                broadcast = engines.broadcasts.get("tokens")
+                chain = engines
 
             lag = torch.randn(4096, 4096, device="cuda")
             for step in range(STEPS):
@@ -104,42 +163,62 @@ class PPTransportWorker:
                 if (step % 2 == 0) if not last else (step % 7 == 3):
                     for _ in range(20):
                         lag @ lag
+                rows, sent = _rows(step), step % 100
+                if broadcast is not None:
+                    tokens = torch.full(
+                        (rows,), base + step, dtype=torch.int64, device="cuda"
+                    )
+                    if last:
+                        broadcast.send({"tokens": tokens})
+                    else:
+                        got = broadcast.recv({"tokens": (rows,)})["tokens"]
+                        assert torch.equal(got, tokens), step
                 if first:
                     h = torch.full(
-                        (_rows(step), WIDTH),
-                        step % 100,
+                        (cdiv(rows, tp_size), WIDTH),
+                        base + sent,
                         dtype=torch.bfloat16,
                         device="cuda",
                     )
-                    transport.send({"hidden_states": h, "residual": -h}, pp_group)
+                    r = torch.full(
+                        (rows, WIDTH), -sent, dtype=torch.bfloat16, device="cuda"
+                    )
+                    chain.wait_sends()
+                    chain.send({"hidden_states": h, "residual": r}, pp_group)
                     continue
-                received = transport.recv(pp_group).tensors
+                received = chain.recv(pp_group).tensors
                 if not last:
-                    transport.send({k: v + 1 for k, v in received.items()}, pp_group)
+                    chain.wait_sends()
+                    chain.send({k: v + 1 for k, v in received.items()}, pp_group)
                     continue
-                want = step % 100 + pp_size - 2
-                assert received["hidden_states"].shape == (_rows(step), WIDTH)
-                assert (received["hidden_states"] == want).all(), step
-                assert (received["residual"] == want - 2 * (step % 100)).all(), step
+                hops = pp_size - 2
+                h, r = received["hidden_states"], received["residual"]
+                assert h.shape == (cdiv(rows, tp_size), WIDTH), step
+                assert r.shape == (rows, WIDTH), step
+                assert (h == base + sent + hops).all(), step
+                assert (r == hops - sent).all(), step
             torch.accelerator.synchronize()
             # A stage's last metadata send completes only once the next stage
             # receives it, so no stage may exit before the chain is done.
             torch.distributed.barrier(group=pp_group.cpu_group)
         finally:
+            parallel_state.in_the_same_node_as = in_the_same_node_as
             self._teardown()
 
-    def run_one_rank_failing(self, pp_size: int, port: int) -> None:
-        """Rank 1 (a middle stage) cannot map its peers' buffers: under
-        `copy_engine` every rank raises, under `auto` every rank falls back to
-        NCCL, and nothing stays allocated."""
-        pp_group = self._init(pp_size, port)
+    def run_one_rank_failing(
+        self, pp_size: int, port: int, tp_size: int = 1, fail_rank: int = 1
+    ) -> None:
+        """Rank `fail_rank` cannot map its peers' buffers: under `copy_engine`
+        every rank raises, under `auto` every rank falls back to NCCL, and
+        nothing stays allocated."""
+        pp_group = self._init(pp_size, port, tp_size)
         # Imported here: Ray cannot pickle the module as a global of this actor.
         from vllm import _custom_ops as ops
 
         open_mem_handle = ops.open_mem_handle
         transport_env = os.environ.get("VLLM_PP_TRANSPORT")
         try:
-            if pp_group.rank_in_group == 1:
+            if self.rank == fail_rank:
 
                 def fail(handle):
                     raise RuntimeError("injected open failure")
@@ -160,9 +239,11 @@ class PPTransportWorker:
 
             os.environ["VLLM_PP_TRANSPORT"] = "copy_engine"
             with pytest.raises(CopyEngineUnavailable, match="injected open failure"):
-                create_pp_transport(_config(), persistent)
+                create_pp_transport(_config(tp_size), persistent)
+            # Under "auto", NCCL: on ROCm always, elsewhere by the failure.
             os.environ["VLLM_PP_TRANSPORT"] = "auto"
-            assert create_pp_transport(_config(), persistent) is None
+            transport = create_pp_transport(_config(tp_size), persistent)
+            assert isinstance(transport, NcclTransport)
 
             # Every rank's buffers and peer mappings were released.
             torch.distributed.barrier(group=pp_group.cpu_group)
@@ -175,6 +256,75 @@ class PPTransportWorker:
                 os.environ.pop("VLLM_PP_TRANSPORT", None)
             else:
                 os.environ["VLLM_PP_TRANSPORT"] = transport_env
+            self._teardown()
+
+    def run_copy_received(self, pp_size: int, port: int, tp_size: int) -> None:
+        """Each TP rank ends up with its rows of this stage's padded batch in
+        the persistent sequence-parallel tensor, whatever size the previous
+        stage padded to and also when the transport received in place; a
+        whole tensor keeps its first rows. The model's input views take those
+        rows. The PP handler tells the sequence-parallel tensor from the rows
+        the model allocates."""
+        if self.rank >= pp_size * tp_size:
+            return
+        self._init(pp_size, port, tp_size)
+        # Imported here, as the actor's other vLLM modules.
+        from vllm.model_executor.models.utils import (
+            make_empty_intermediate_tensors_factory,
+        )
+        from vllm.utils.math_utils import cdiv
+        from vllm.v1.worker.gpu.pp_utils import PPHandler
+
+        try:
+            tp_rank = get_tp_group().rank_in_group
+            handler = PPHandler(4, 0, torch.device("cuda"))
+            model = SimpleNamespace(
+                make_empty_intermediate_tensors=make_empty_intermediate_tensors_factory(
+                    ["hidden_states"],
+                    8,
+                    {"positions": torch.empty(0, 8)},
+                    sequence_parallel=True,
+                )
+            )
+            persistent = handler.allocate_intermediate_tensors(
+                model, torch.float32, 64, 1
+            )
+            assert handler.sequence_parallel == {"hidden_states"}
+            for case in COPY_RECEIVED_CASES:
+                num_tokens, sent_padded, padded, in_place = case
+                # Row i of the previous stage's batch holds i, padding holds -1.
+                sent_rows = cdiv(sent_padded, tp_size)
+                batch = torch.arange(sent_rows * tp_size, device="cuda").float()
+                batch[num_tokens:] = -1
+                batch = batch[:, None].repeat(1, 8)
+                # It sends its TP rank's rows, cut to the tokens.
+                received = {
+                    "hidden_states": batch[tp_rank * sent_rows :][:sent_rows][
+                        :num_tokens
+                    ],
+                    "positions": batch[:num_tokens],
+                }
+                for dst in persistent.tensors.values():
+                    dst.fill_(-2)
+                if in_place:
+                    received = {
+                        k: persistent[k][: v.shape[0]].copy_(v)
+                        for k, v in received.items()
+                    }
+                handler.copy_received(
+                    persistent, IntermediateTensors(received), num_tokens, padded
+                )
+                rows = cdiv(padded, tp_size)
+                end = min((tp_rank + 1) * rows, num_tokens)
+                want = torch.arange(min(tp_rank * rows, end), end, device="cuda")
+                got = persistent["hidden_states"][: want.numel(), 0]
+                assert torch.equal(got, want.float()), case
+                got = persistent["positions"][:num_tokens, 0]
+                assert torch.equal(got, batch[:num_tokens, 0]), case
+                inputs = handler.intermediate_tensor_inputs(persistent, padded)
+                assert inputs["hidden_states"].shape[0] == rows, case
+                assert inputs["positions"].shape[0] == padded, case
+        finally:
             self._teardown()
 
 
@@ -243,15 +393,25 @@ def _multi_gpu(*, num_gpus: int):
     return wrap
 
 
-def _run_scenario(method: str, pp_size: int) -> None:
-    # NVML, not CUDA: the test process must not initialize CUDA.
-    if not (
-        current_platform.is_cuda()
-        and current_platform.is_fully_connected(list(range(pp_size)))
-    ):
-        pytest.skip("copy engines need NVLink-connected CUDA GPUs")
+def _run_scenario(
+    method: str, pp_size: int, tp_size: int = 1, copy_engines: bool = True, **kwargs
+) -> None:
+    # NVML / amdsmi, not CUDA: the test process must not initialize CUDA.
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx950
+
+        supported = on_gfx950()
+    else:
+        supported = current_platform.is_cuda()
+    gpus = list(range(pp_size * tp_size))
+    if copy_engines and not (supported and current_platform.is_fully_connected(gpus)):
+        pytest.skip(
+            "copy engines need NVLink-connected CUDA GPUs or xGMI-connected gfx950"
+        )
     port = get_open_port()
-    refs = [getattr(w, method).remote(pp_size, port) for w in _POOL.get()]
+    refs = [
+        getattr(w, method).remote(pp_size, port, tp_size, **kwargs) for w in _POOL.get()
+    ]
     try:
         ray.get(refs)
     except BaseException:
@@ -278,3 +438,37 @@ def test_one_rank_failing_setup_gives_the_same_choice_everywhere():
     `copy_engine` every rank raises, under `auto` every rank falls back to
     NCCL, and nothing stays allocated."""
     _run_scenario("run_one_rank_failing", 4)
+
+
+@_multi_gpu(num_gpus=4)
+def test_copy_engine_tp2_pp2():
+    _run_scenario("run_chain", 2, tp_size=2)
+
+
+@_multi_gpu(num_gpus=4)
+def test_nccl_tp2_pp2():
+    _run_scenario("run_chain", 2, tp_size=2, copy_engines=False, transport="nccl")
+
+
+@_multi_gpu(num_gpus=4)
+def test_one_tp_chain_failing_setup_gives_the_same_choice_everywhere():
+    """Only TP rank 1's chain fails (at its last stage, global rank 3), so TP
+    rank 0's chain must fall back with it."""
+    _run_scenario("run_one_rank_failing", 2, tp_size=2, fail_rank=3)
+
+
+@_multi_gpu(num_gpus=4)
+def test_copy_engine_fabric_pp4():
+    """The multi-node NVLink path (FABRIC handles), on one node."""
+    from vllm.utils.vmm_driver import imex_channel_available
+
+    if not current_platform.is_cuda():
+        pytest.skip("multi-node chains need CUDA")
+    if not imex_channel_available():
+        pytest.skip("FABRIC handles need an IMEX channel")
+    _run_scenario("run_chain", 4, fabric=True)
+
+
+@_multi_gpu(num_gpus=2)
+def test_copy_received_resplits_sequence_parallel_rows():
+    _run_scenario("run_copy_received", 1, tp_size=2, copy_engines=False)

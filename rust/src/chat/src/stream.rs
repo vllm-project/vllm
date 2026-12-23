@@ -113,6 +113,7 @@ impl ChatEventStream {
                 ChatEvent::Start {
                     prompt_logprobs: start_prompt_logprobs,
                     prompt_token_ids: start_prompt_token_ids,
+                    ..
                 } => {
                     prompt_logprobs = start_prompt_logprobs;
                     prompt_token_ids = start_prompt_token_ids;
@@ -131,6 +132,7 @@ impl ChatEventStream {
                     message: done,
                     usage,
                     timestamps,
+                    first_content_token_ts: _,
                     spec_decode_metrics,
                     finish_reason,
                     kv_transfer_params,
@@ -149,7 +151,7 @@ impl ChatEventStream {
                         token_ids,
                         usage,
                         timestamps,
-                        spec_decode_metrics,
+                        spec_decode_metrics: spec_decode_metrics.map(|value| *value),
                         finish_reason,
                         kv_transfer_params: kv_transfer_params.map(|value| *value),
                         ec_transfer_params: ec_transfer_params.map(|value| *value),
@@ -218,6 +220,7 @@ mod tests {
             test_sampling(),
             stream::iter([Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             })]),
         );
@@ -238,6 +241,7 @@ mod tests {
             stream::iter(vec![
                 Ok(ChatEvent::Start {
                     prompt_token_ids: vec![10, 11].into(),
+                    prompt_cache_usage: Default::default(),
                     prompt_logprobs: Some(DecodedPromptLogprobs {
                         first_token_id: 0,
                         first_token: "o".to_string(),
@@ -272,12 +276,13 @@ mod tests {
                         prompt_cache_usage: Default::default(),
                     }),
                     timestamps: Default::default(),
-                    spec_decode_metrics: Some(RequestSpecDecodeMetrics {
+                    first_content_token_ts: None,
+                    spec_decode_metrics: Some(Box::new(RequestSpecDecodeMetrics {
                         num_spec_tokens: 2,
                         histogram: vec![0, 1, 0],
                         num_draft_tokens: 2,
                         ..Default::default()
-                    }),
+                    })),
                     finish_reason: FinishReason::stop_eos(),
                     kv_transfer_params: None,
                     ec_transfer_params: None,

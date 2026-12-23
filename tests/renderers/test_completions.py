@@ -10,25 +10,27 @@ from typing import Any
 import pybase64
 import pytest
 import torch
+from transformers import GPT2Config
 
-from vllm.config import ModelConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
-from vllm.inputs import SingletonPrompt
+from vllm.inputs import SingletonPrompt, TokensPrompt
 from vllm.renderers import TokenizeParams
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.inputs.preprocess import parse_model_prompt, prompt_to_seq
+from vllm.renderers.registry import RENDERER_REGISTRY
 
 MODEL_NAME = "openai-community/gpt2"
 
 
-@dataclass
+@dataclass(slots=True)
 class MockHFConfig:
     model_type: str = "any"
 
 
-@dataclass
+@dataclass(slots=True)
 class MockModelConfig:
     runner_type = "generate"
     model: str = MODEL_NAME
@@ -53,12 +55,12 @@ class MockModelConfig:
         return self.hidden_size
 
 
-@dataclass
+@dataclass(slots=True)
 class MockParallelConfig:
     _api_process_rank: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class MockVllmConfig:
     model_config: MockModelConfig
     parallel_config: MockParallelConfig
@@ -132,6 +134,100 @@ def _preprocess_prompt(
     ]
 
 
+@pytest.fixture
+def hf_renderer_config(tmp_path):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import OPTConfig, TokenizersBackend
+
+    from vllm.renderers.inkling_encoding import SPECIAL_TOKEN_SPELLINGS
+    from vllm.tokenizers.hf import get_cached_tokenizer
+
+    tokens = ["<unk>", "<bos>", "Hello", "world", "<pad>"]
+    tokens.extend(s[0] for s in SPECIAL_TOKEN_SPELLINGS.values())
+    vocab = {token: i for i, token in enumerate(tokens)}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = get_cached_tokenizer(
+        TokenizersBackend(
+            tokenizer_object=backend,
+            unk_token="<unk>",
+            bos_token="<bos>",
+            pad_token="<pad>",
+            add_bos_token=True,
+        )
+    )
+    OPTConfig(vocab_size=len(vocab)).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), dtype="float32", max_model_len=32)
+    )
+    return config, tokenizer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "renderer_mode",
+    ["hf", "deepseek_v32", "deepseek_v4", "deepseek_v41", "kimi_k3", "inkling"],
+)
+@pytest.mark.parametrize(
+    ("truncation_side", "limit", "expected"),
+    [
+        ("left", 3, "<bos> Hello world"),
+        ("right", 3, "<bos> Hello"),
+        (None, 3, "<bos> Hello"),
+        # Fits exactly: not truncated, so the double space is not decoded away.
+        (None, 4, "<bos>  Hello world"),
+    ],
+)
+async def test_native_hf_renderer_truncated_echo(
+    hf_renderer_config, renderer_mode, truncation_side, limit, expected
+):
+    config, tokenizer = hf_renderer_config
+    renderer = RENDERER_REGISTRY.load_renderer(renderer_mode, config, tokenizer)
+    prompt = "<bos>  Hello world"
+    params = TokenizeParams(
+        max_total_tokens=32,
+        truncate_prompt_tokens=limit,
+        truncation_side=truncation_side,
+        needs_detokenization=True,
+    )
+    try:
+        (sync,) = renderer.render_cmpl([{"prompt": prompt}], params)
+        (asynchronous,) = await renderer.render_cmpl_async([{"prompt": prompt}], params)
+        section = slice(-limit, None) if truncation_side == "left" else slice(0, limit)
+        for result in (sync, asynchronous):
+            assert result["prompt"] == expected
+            assert result["prompt_token_ids"] == tokenizer.encode(prompt)[section]
+    finally:
+        renderer.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("truncate_limit", [None, 8])
+async def test_hf_renderer_padding_keeps_cached_text(
+    hf_renderer_config, truncate_limit
+):
+    config, tokenizer = hf_renderer_config
+    renderer = HfRenderer(config, tokenizer)
+    prompt = "<bos>  Hello world"
+    params = TokenizeParams(
+        max_total_tokens=32,
+        pad_prompt_tokens=8,
+        truncate_prompt_tokens=truncate_limit,
+        truncation_side="right",
+        needs_detokenization=True,
+    )
+    token_ids = tokenizer.encode(prompt)
+    expected_ids = token_ids + [tokenizer.pad_token_id] * (8 - len(token_ids))
+    try:
+        (sync,) = renderer.render_cmpl([{"prompt": prompt}], params)
+        (asynchronous,) = await renderer.render_cmpl_async([{"prompt": prompt}], params)
+        for result in (sync, asynchronous):
+            assert result["prompt_token_ids"] == expected_ids
+            assert result["prompt"] == prompt
+    finally:
+        renderer.shutdown()
+
+
 class TestValidatePrompt:
     def test_empty_input(self):
         renderer = _build_renderer(MockModelConfig())
@@ -181,7 +277,8 @@ class TestRenderPrompt:
         assert results[1]["prompt_token_ids"] == [102, 1234, 5678, 9012]
         assert results[2]["prompt_token_ids"] == [103, 4567]
 
-    def test_text_input(self):
+    @pytest.mark.parametrize("needs_detokenization", [False, True])
+    def test_text_input(self, needs_detokenization):
         renderer = _build_renderer(MockModelConfig())
 
         text_input = "x" * 10
@@ -190,11 +287,14 @@ class TestRenderPrompt:
         )
         results = renderer.tokenize_prompts(
             prompts,
-            TokenizeParams(max_total_tokens=100),
+            TokenizeParams(
+                max_total_tokens=100, needs_detokenization=needs_detokenization
+            ),
         )
 
         assert len(results) == 1
         assert len(results[0]["prompt_token_ids"]) == 10
+        assert results[0]["prompt"] == text_input
 
     def test_text_list_input(self):
         renderer = _build_renderer(MockModelConfig())
@@ -382,9 +482,12 @@ class TestRenderPrompt:
 
     @pytest.mark.parametrize(
         ("truncation_side", "expected"),
-        [("left", [106, 107, 108, 109]), ("right", [100, 101, 102, 103])],
+        [("left", [6, 7, 8, 9]), ("right", [0, 1, 2, 3])],
     )
-    def test_detokenization_matches_truncated_tokens(self, truncation_side, expected):
+    @pytest.mark.parametrize("prompt", ["abcdefghij", list(range(10))])
+    def test_detokenization_matches_truncated_tokens(
+        self, prompt, truncation_side, expected
+    ):
         """Echoed prompt text must match the truncated tokens sent to the engine."""
         renderer = _build_renderer(MockModelConfig())
         params = TokenizeParams(
@@ -396,7 +499,7 @@ class TestRenderPrompt:
 
         def render():
             return renderer.render_prompts(
-                _preprocess_prompt(renderer.model_config, list(range(100, 110)))
+                _preprocess_prompt(renderer.model_config, prompt)
             )
 
         results = renderer.tokenize_prompts(render(), params)
@@ -821,3 +924,31 @@ class TestRenderEmbedPrompt:
         assert len(results[0]["prompt_token_ids"]) == len(text_input)
         # Second should be embed prompt
         assert torch.equal(results[1]["prompt_embeds"], tensor_input)
+
+
+@pytest.mark.asyncio
+async def test_async_truncation_preserves_caller_prompt(tmp_path):
+    GPT2Config(n_embd=4, n_head=1, n_layer=1, n_positions=16).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            skip_tokenizer_init=True,
+            max_model_len=16,
+            dtype="float32",
+        )
+    )
+    renderer = HfRenderer(config, tokenizer=None)
+    prompt: TokensPrompt = {"prompt_token_ids": [1, 2, 3, 4]}
+    try:
+        result = await renderer.tokenize_prompt_async(
+            prompt,
+            TokenizeParams(
+                max_total_tokens=16,
+                truncate_prompt_tokens=2,
+                truncation_side="left",
+            ),
+        )
+        assert result == {"prompt_token_ids": [3, 4]}
+        assert prompt == {"prompt_token_ids": [1, 2, 3, 4]}
+    finally:
+        renderer.shutdown()

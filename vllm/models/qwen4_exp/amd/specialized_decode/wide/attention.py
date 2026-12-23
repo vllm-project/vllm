@@ -114,7 +114,8 @@ _STREAM = fx.Stream(None)
 def build(key: AttnBuild):
     if key in _BUILDS:
         return _BUILDS[key]
-    assert key.group <= COLS
+    if key.group > COLS:
+        raise ValueError(f"group ({key.group}) must be <= {COLS}")
     rounds = _table_rounds(key)
     tbl_words = 2 * rounds * THREADS
     splits, group = key.splits, key.group
@@ -572,13 +573,42 @@ def sparse_attention(
 
     rows, group, hd = q.shape
     blocks, kv_heads, page, rec = kv_cache.shape
-    assert hd == HEAD_DIM and kv_heads == 1 and rec == 2 * HEAD_DIM
-    assert q.dtype == kv_cache.dtype == out.dtype == torch.bfloat16
-    assert q.is_contiguous() and out.is_contiguous() and out.shape == q.shape
-    assert kv_cache.stride(3) == 1 and kv_cache.stride(2) == rec
-    assert selected.dtype == block_table.dtype == token_to_req.dtype == torch.int32
-    assert seq_lens.dtype == torch.int32 and selected.stride(1) == 1
-    assert block_table.stride(1) == 1
+    if hd != HEAD_DIM or kv_heads != 1 or rec != 2 * HEAD_DIM:
+        raise ValueError(
+            f"unexpected QSA shape: hd={hd} (expected {HEAD_DIM}), "
+            f"kv_heads={kv_heads} (expected 1), rec={rec} (expected {2 * HEAD_DIM})"
+        )
+    if (
+        q.dtype != torch.bfloat16
+        or kv_cache.dtype != torch.bfloat16
+        or out.dtype != torch.bfloat16
+    ):
+        raise ValueError(
+            f"q, kv_cache, out must be bfloat16 (got {q.dtype}, "
+            f"{kv_cache.dtype}, {out.dtype})"
+        )
+    if not (q.is_contiguous() and out.is_contiguous() and out.shape == q.shape):
+        raise ValueError(
+            f"q and out must be contiguous with matching shapes "
+            f"(got q={q.shape}, out={out.shape})"
+        )
+    if kv_cache.stride(3) != 1 or kv_cache.stride(2) != rec:
+        raise ValueError(
+            f"unexpected kv_cache strides {kv_cache.stride()} (expected "
+            f"stride(2)=={rec}, stride(3)==1)"
+        )
+    if not (
+        selected.dtype == torch.int32
+        and block_table.dtype == torch.int32
+        and token_to_req.dtype == torch.int32
+        and seq_lens.dtype == torch.int32
+    ):
+        raise ValueError("selected, block_table, token_to_req, seq_lens must be int32")
+    if selected.stride(1) != 1 or block_table.stride(1) != 1:
+        raise ValueError(
+            f"selected and block_table must be unit-stride on dim 1 "
+            f"(got {selected.stride(1)}, {block_table.stride(1)})"
+        )
     splits = splits or splits_for(rows)
     key = AttnBuild(
         rows,

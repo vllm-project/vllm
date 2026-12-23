@@ -16,7 +16,7 @@ import msgspec
 
 # Bump when the wire format or tensor/block layout changes in a
 # backward-incompatible way. Peers reject mismatched versions.
-EC_CONNECTOR_VERSION: int = 2
+EC_CONNECTOR_VERSION: int = 3
 
 
 class XferStatus(enum.IntEnum):

@@ -16,8 +16,7 @@ steps:
     - vllm/model_executor/layers/quantization
     - tests/evals/gpt_oss/
   commands:
-    - cd tests
-    - pytest -s -v evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-xpu.txt
+    - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-xpu.txt
 
 - label: ":intel: (BMG) LM Eval Large Models(2 GPUs)"
   key: lm-eval-large-models-2-gpus

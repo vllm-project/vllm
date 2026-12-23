@@ -4,8 +4,9 @@
 
 #include <torch/library.h>
 
-// Note: overwrite the external definition for sharing same name between
-// libraries use different ISAs.
+// ISA-specific libs (_C_AVX512, _C_AVX2) must register under the same _C
+// namespace so torch.ops._C.* dispatch works uniformly from Python.
+#undef TORCH_EXTENSION_NAME
 #define TORCH_EXTENSION_NAME _C
 
 void release_dnnl_matmul_handler(int64_t handler);
@@ -250,7 +251,9 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
     const at::Tensor& g, const at::Tensor& beta,
     const at::Tensor& initial_state, bool output_final_state,
     const at::Tensor& cu_seqlens, bool head_first, bool use_qk_l2norm_in_kernel,
-    const at::Tensor& initial_state_indices, double eps = 1e-5);
+    const at::Tensor& initial_state_indices, double eps,
+    const std::optional<at::Tensor>& checkpoint_offsets,
+    const std::optional<at::Tensor>& checkpoint_slots);
 
 at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
     const at::Tensor& A_log, const at::Tensor& dt_bias, const at::Tensor& q,
@@ -424,6 +427,13 @@ void apply_logit_bias_cpu(
     const torch::Tensor& stop_token_ids, bool check_all_masked_rows);
 
 void init_cpu_memory_env(std::vector<int64_t> node_ids);
+
+#if !defined(__x86_64__) && !defined(_M_X64)
+void cpu_topp_sampling(torch::Tensor& logits, const torch::Tensor& p);
+void cpu_topk_sampling(torch::Tensor& logits, const torch::Tensor& k);
+void cpu_topk_topp_sampling(torch::Tensor& logits, const torch::Tensor& k,
+                            const torch::Tensor& p);
+#endif
 
 namespace cpu_utils {
 // Kernels used only by standalone CPU MRV2.
@@ -926,7 +936,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor initial_state, bool output_final_state, Tensor cu_seqlens, bool "
       "head_first, "
       "bool use_qk_l2norm_in_kernel, Tensor initial_state_indices, float "
-      "eps=1e-5) -> (Tensor, Tensor)");
+      "eps=1e-5, Tensor? checkpoint_offsets=None, Tensor? "
+      "checkpoint_slots=None) "
+      "-> (Tensor, Tensor)");
   ops.impl("chunk_gated_delta_rule_cpu", torch::kCPU,
            &chunk_gated_delta_rule_cpu);
   ops.def(
@@ -1145,6 +1157,17 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor restore_when_all_masked, Tensor stop_token_ids, "
       "bool check_all_masked_rows) -> ()",
       &apply_logit_bias_cpu);
+// x86 uses the Triton or PyTorch sampling path.
+#if !defined(__x86_64__) && !defined(_M_X64)
+  ops.def("cpu_topp_sampling(Tensor! logits, Tensor p) -> ()");
+  ops.impl("cpu_topp_sampling", torch::kCPU, &cpu_topp_sampling);
+
+  ops.def("cpu_topk_sampling(Tensor! logits, Tensor k) -> ()");
+  ops.impl("cpu_topk_sampling", torch::kCPU, &cpu_topk_sampling);
+
+  ops.def("cpu_topk_topp_sampling(Tensor! logits, Tensor k, Tensor p) -> ()");
+  ops.impl("cpu_topk_topp_sampling", torch::kCPU, &cpu_topk_topp_sampling);
+#endif
 
   // Speculative decoding kernels
   ops.def(

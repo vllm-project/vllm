@@ -11,12 +11,14 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.distributed.aux_output_connector import connector as connector_module
 from vllm.distributed.aux_output_connector import store as store_module
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
-    AuxOutputSchedulerConnector,
     AuxRequestOutput,
+    InlineAuxOutputSchedulerConnector,
     PackedBlockHashes,
+    retained_objects,
 )
 from vllm.distributed.aux_output_connector.routed_experts import (
     RoutedExpertsBuffer,
@@ -31,7 +33,7 @@ from vllm.distributed.aux_output_connector.store import (
     BlockObjectStoreError,
 )
 from vllm.distributed.aux_output_connector.worker import (
-    AuxOutputWorkerConnector,
+    InlineAuxOutputWorkerConnector,
 )
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
@@ -85,10 +87,10 @@ def _kv_cache_manager(
 
 
 def _make_connector():
-    return AuxOutputSchedulerConnector(_kv_cache_manager({}))
+    return InlineAuxOutputSchedulerConnector(_kv_cache_manager({}), 0)
 
 
-@dataclass
+@dataclass(slots=True)
 class _Execution:
     request_id: str
     token_start: int
@@ -97,13 +99,13 @@ class _Execution:
     block_hashes: list[bytes] | PackedBlockHashes
 
 
-@dataclass
+@dataclass(slots=True)
 class _WorkerStep:
     metadata: AuxOutputConnectorMetadata
     executions: list[_Execution]
 
 
-@dataclass
+@dataclass(slots=True)
 class _SchedulerRequest:
     request_id: str
     block_hashes: list[bytes]
@@ -176,7 +178,7 @@ def _execution_ranges(metadata, request_ids):
     return token_starts, num_tokens
 
 
-def _begin_step(worker: AuxOutputWorkerConnector, step: _WorkerStep) -> None:
+def _begin_step(worker: InlineAuxOutputWorkerConnector, step: _WorkerStep) -> None:
     worker.begin_step(step.metadata)
 
 
@@ -185,7 +187,7 @@ def _make_worker(
     max_num_batched_tokens: int | None = None,
     max_concurrent_batches: int = 2,
     max_store_blocks: int | None = None,
-) -> AuxOutputWorkerConnector:
+) -> InlineAuxOutputWorkerConnector:
     object_nbytes = _BLOCK_SIZE * int(np.prod(_SHAPE))
     store = _make_store(
         max_bytes=(
@@ -193,7 +195,7 @@ def _make_worker(
         ),
         object_nbytes=object_nbytes,
     )
-    worker = object.__new__(AuxOutputWorkerConnector)
+    worker = object.__new__(InlineAuxOutputWorkerConnector)
     worker._store = store
     worker._buffer = RoutedExpertsBuffer(
         _DTYPE,
@@ -246,7 +248,7 @@ def _input_batch(request_ids, token_starts, query_start_loc):
 
 
 def test_non_output_rank_skips_capture_snapshot():
-    worker = object.__new__(AuxOutputWorkerConnector)
+    worker = object.__new__(InlineAuxOutputWorkerConnector)
     worker._store = None
     worker._buffer = None
     worker._capturer = Mock()
@@ -269,7 +271,7 @@ def test_worker_skips_aux_outputs_for_internal_warmup_step():
 def test_next_step_does_not_consume_pending_output(monkeypatch):
     """begin_step must not wait for or consume an unconsumed step output."""
     event = Mock()
-    monkeypatch.setattr(torch.cuda, "Event", lambda **kwargs: event)
+    monkeypatch.setattr(torch, "Event", lambda **kwargs: event)
     monkeypatch.setattr(async_utils, "stream", lambda *args: nullcontext())
     worker = _make_worker(1)
     worker.begin_step(
@@ -305,6 +307,7 @@ def test_next_step_does_not_consume_pending_output(monkeypatch):
     result = output.get_output()
 
     assert result.sampled_token_ids == [[7]]
+    assert result.aux_output_connector_output is not None
     np.testing.assert_array_equal(
         result.aux_output_connector_output["request"].rows, rows.numpy()
     )
@@ -340,9 +343,11 @@ def test_finished_request_teardown_waits_for_pending_output(num_pending):
         np.testing.assert_array_equal(output["request"].rows, rows)
         if i + 1 < num_pending:
             assert "request" in worker._requests
+            assert isinstance(worker._store, BlockObjectStore)
             assert worker._store._references
     assert "request" not in worker._requests
     # The finished request's store keys must be released after commit.
+    assert isinstance(worker._store, BlockObjectStore)
     assert not worker._store._references
     worker.close()
 
@@ -1008,7 +1013,7 @@ def test_worker_releases_unscheduled_request_blocks_before_capture():
         prompt,
         logical[:8],
         ["first", "second"],
-        np.zeros(2),
+        np.zeros(2, dtype=np.int32),
         np.zeros(2, dtype=np.int32),
     )
 
@@ -1022,7 +1027,7 @@ def test_worker_releases_unscheduled_request_blocks_before_capture():
         first_decode,
         logical[8:28],
         ["first"],
-        np.zeros(1),
+        np.zeros(1, dtype=np.int32),
         np.zeros(1, dtype=np.int32),
     )
     assert len(worker._requests["first"].pending_blocks) == 5
@@ -1039,7 +1044,7 @@ def test_worker_releases_unscheduled_request_blocks_before_capture():
         second_decode,
         logical[28:48],
         ["second"],
-        np.zeros(1),
+        np.zeros(1, dtype=np.int32),
         np.zeros(1, dtype=np.int32),
     )
 
@@ -1048,7 +1053,7 @@ def test_worker_releases_unscheduled_request_blocks_before_capture():
     worker.close()
 
 
-def test_worker_does_not_rematerialize_emitted_rows():
+def test_worker_does_not_rematerialize_emitted_rows(monkeypatch):
     worker = _make_worker(1)
     hashes = [b"a" * 32, b"b" * 32]
     logical = np.arange(8 * 3 * 2, dtype=np.uint8).reshape(8, 3, 2)
@@ -1062,7 +1067,8 @@ def test_worker_does_not_rematerialize_emitted_rows():
     assert output is not None
 
     assert worker._store is not None
-    worker._store.get_concatenated = Mock(wraps=worker._store.get_concatenated)
+    get_concatenated = Mock(wraps=worker._store.get_concatenated)
+    monkeypatch.setattr(worker._store, "get_concatenated", get_concatenated)
     second = _metadata(
         0,
         # Async scheduling may build this before the scheduler consumes first.
@@ -1073,7 +1079,7 @@ def test_worker_does_not_rematerialize_emitted_rows():
 
     assert output is not None
     np.testing.assert_array_equal(output["request"].rows, logical[4:])
-    worker._store.get_concatenated.assert_not_called()
+    get_concatenated.assert_not_called()
     worker.close()
 
 
@@ -1929,6 +1935,22 @@ def test_prompt_end_offset_through_worker_and_scheduler(chunk_size, max_tokens):
         worker.close()
 
 
+def test_worker_skips_initial_partial_block():
+    worker = _make_worker(1)
+    rows = np.arange(9 * 6, dtype=_DTYPE).reshape(9, *_SHAPE)
+    try:
+        for start in range(5, 9):
+            emit = max(6, start)
+            step = _metadata(0, [_request_metadata("decode", start, 1, emit, [])], {})
+            output = _process_output(
+                worker, step, rows[start : start + 1], ["decode"], np.array([0])
+            )["decode"]
+            assert output.token_start == emit
+            np.testing.assert_array_equal(output.rows, rows[emit : start + 1])
+    finally:
+        worker.close()
+
+
 def test_scheduler_connector_sends_each_block_hash_once():
     connector = _make_connector()
     request = _scheduler_request("request", [b"a" * 32, b"b" * 32], num_tokens=12)
@@ -2002,7 +2024,7 @@ def test_scheduler_connector_reset_derives_emit_start_from_request():
 _HASHES = [bytes([index]) * 32 for index in range(4)]
 
 
-def _kv_cache_metadata(connector: AuxOutputSchedulerConnector):
+def _kv_cache_metadata(connector: InlineAuxOutputSchedulerConnector):
     metadata = connector.build_connector_meta(_step_output([], [], []), {})
     retained, released = metadata.retained_block_hashes, metadata.released_block_hashes
     return list(retained or ()), list(released or ())
@@ -2010,16 +2032,125 @@ def _kv_cache_metadata(connector: AuxOutputSchedulerConnector):
 
 def _finished_request_with_cached_blocks(num_blocks: int = 1):
     cached = {_HASHES[1]: [Mock()], _HASHES[3]: [Mock()]}
-    connector = AuxOutputSchedulerConnector(_kv_cache_manager(cached, 2, num_blocks))
-    request = _SchedulerRequest("request", list(_HASHES), 17, num_computed_tokens=16)
+    connector = InlineAuxOutputSchedulerConnector(
+        _kv_cache_manager(cached, 2, num_blocks), 2 * num_blocks
+    )
+    request = _SchedulerRequest(
+        "request", list(_HASHES), 17, num_output_tokens=0, num_computed_tokens=16
+    )
     connector.request_finished(request)
     assert _kv_cache_metadata(connector) == (_HASHES, [])
     return cached, connector, request
 
 
-def _finish_empty_request(connector: AuxOutputSchedulerConnector):
+def _finish_empty_request(connector: InlineAuxOutputSchedulerConnector):
     connector.request_finished(_SchedulerRequest("empty", [], 1))
     return _kv_cache_metadata(connector)
+
+
+@pytest.mark.parametrize(
+    "max_bytes,kv_transfer_config,expected",
+    [(None, None, 6), (None, object(), 12), (400, object(), 5), (1, None, 1)],
+    ids=["kv-cache", "kv-connector", "max-bytes", "max-bytes-floor"],
+)
+def test_retained_objects_follow_max_bytes(
+    monkeypatch, max_bytes, kv_transfer_config, expected
+):
+    monkeypatch.setattr(
+        connector_module, "resolve_kv_cache_block_sizes", lambda *_: (16, 8)
+    )
+    monkeypatch.setattr(
+        connector_module, "get_routed_experts_bytes_per_token", lambda _: 10
+    )
+    vllm_config = SimpleNamespace(
+        aux_output_config=SimpleNamespace(max_bytes=max_bytes),
+        kv_transfer_config=kv_transfer_config,
+    )
+    kv_cache_config = SimpleNamespace(num_blocks=3)
+    assert retained_objects(vllm_config, kv_cache_config) == (expected, 8)
+
+
+@pytest.mark.parametrize(
+    "num_output_tokens,prompt_start",
+    [(0, 17), (1, 0)],
+    ids=["prompt-start", "resumed"],
+)
+def test_connector_hit_needs_rows_from_emit_start(num_output_tokens, prompt_start):
+    connector = _make_connector()
+    request = _SchedulerRequest("request", [], 17, num_output_tokens=num_output_tokens)
+    request.sampling_params.routed_experts_prompt_start = prompt_start
+
+    assert connector.max_cache_hit(request) == 16
+
+
+def test_connector_forgets_loaded_blocks_once_evicted():
+    cached: dict = {}
+    connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager(cached, 2, 1), 2)
+    decode = _SchedulerRequest("decode", list(_HASHES), 17, num_output_tokens=0)
+    decode.sampling_params.routed_experts_prompt_start = 16
+    request = _SchedulerRequest("request", list(_HASHES), 17, num_output_tokens=0)
+    blocks = {_HASHES[1]: [Mock()], _HASHES[3]: [Mock()]}
+
+    assert connector.cap_external_hit(decode, 0, 16) == 16
+    connector.request_loading(decode, 16)
+    _finish_empty_request(connector)
+    cached.update(blocks)
+    assert connector.max_cache_hit(request) == 0
+
+    cached.clear()
+    connector.request_finished(decode)
+    cached.update(blocks)
+    assert connector.max_cache_hit(request) == 16
+
+
+@pytest.mark.parametrize(
+    "prompt_start,num_external,refused",
+    [(0, 16, True), (0, 14, True), (16, 16, False), (0, 0, False)],
+    ids=["missing-rows", "mid-block", "within-prompt-start", "no-external-hit"],
+)
+def test_connector_warns_when_refusing_external_hit(
+    prompt_start, num_external, refused
+):
+    connector = _make_connector()
+    request = _SchedulerRequest("request", list(_HASHES), 17, num_output_tokens=0)
+    request.sampling_params.routed_experts_prompt_start = prompt_start
+
+    with patch.object(connector_module, "logger") as logger:
+        num_loaded = connector.cap_external_hit(request, 0, num_external)
+
+    assert num_loaded == (0 if refused else num_external)
+    assert logger.warning_once.called == refused
+
+
+def test_connector_keeps_mark_of_partly_loaded_block():
+    cached = {_HASHES[0]: [Mock()], _HASHES[1]: [Mock()]}
+    connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager(cached), 0)
+    decode = _SchedulerRequest("decode", list(_HASHES[:3]), 13, num_output_tokens=0)
+    decode.sampling_params.routed_experts_prompt_start = 9
+    request = _SchedulerRequest("request", list(_HASHES[:3]), 13, num_output_tokens=0)
+
+    assert connector.cap_external_hit(decode, 8, 1) == 1
+    connector.request_loading(decode, 9)
+    _finish_empty_request(connector)
+    cached[_HASHES[2]] = [Mock()]
+    assert connector.max_cache_hit(request) == 8
+
+
+def test_connector_marks_partly_computed_block_once_its_hash_exists():
+    cached = {_HASHES[0]: [Mock()], _HASHES[1]: [Mock()]}
+    connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager(cached), 0)
+    decode = _SchedulerRequest("decode", [_HASHES[0]], 7, num_computed_tokens=5)
+    request = _SchedulerRequest("request", list(_HASHES[:2]), 9, num_output_tokens=0)
+    connector.build_connector_meta(
+        _step_output(["decode"], [5], [1]),
+        {"decode": decode},  # type: ignore[dict-item]
+    )
+    decode.block_hashes.append(_HASHES[1])
+    decode.num_tokens = 8
+    rows = np.zeros((2, *_SHAPE), dtype=_DTYPE)
+    connector.take_output(decode, {"decode": AuxRequestOutput(5, rows)})
+
+    assert connector.max_cache_hit(request) == 4
 
 
 def test_connector_releases_oldest_uncached_blocks_past_capacity():
@@ -2057,6 +2188,7 @@ def test_connector_keeps_pending_load_blocks_retained():
 def test_worker_retains_kv_cache_blocks_in_the_sending_generation():
     worker = _make_worker(1)
     store = worker._store
+    assert isinstance(store, BlockObjectStore)
     keys = routed_experts_keys(_HASHES[:2], "0")
     step = _metadata(0, [], {})
     step.metadata.retained_block_hashes = PackedBlockHashes(b"".join(_HASHES[:2]), 32)

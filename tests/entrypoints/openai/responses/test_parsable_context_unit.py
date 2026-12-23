@@ -206,8 +206,6 @@ def _make_context(parser_cls, **overrides):
         response_messages=[],
         request=request,
         available_tools=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     defaults.update(overrides)
     return ParsableContext(**defaults)

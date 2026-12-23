@@ -11,13 +11,10 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
-from vllm.logger import init_logger
 from vllm.lora.layers import LoRAMapping, LoRAMappingType
 from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 from vllm.model_executor.models import supports_lora
-
-logger = init_logger(__name__)
 
 
 # Defined as a mixin for GPUModelRunner
@@ -166,12 +163,14 @@ class LoRAModelRunnerMixin:
             # convert_mapping() will convert these to 0-indexed slot indices.
             if effective_num_loras > 0:
                 if include_no_lora:
-                    # Include -1 (no-LoRA) entries by cycling through
-                    # -1, 1, 2, ..., effective_num_loras
+                    # Include no-LoRA entries by cycling through
+                    # 1, 2, ..., effective_num_loras, 0 (0 maps to -1)
                     # This ensures prepare_tensors sees both LoRA and no-LoRA
-                    # tokens, computing num_active_loras = effective_num_loras+1
+                    # tokens, computing num_active_loras = effective_num_loras+1.
+                    # No-LoRA comes last so a single-request capture still
+                    # includes an adapter and launches the LoRA kernels.
                     cycle_values = np.array(
-                        list(range(1, effective_num_loras + 1)),
+                        [*range(1, effective_num_loras + 1), 0],
                         dtype=np.int32,
                     )
                     prompt_lora_mapping = cycle_values[

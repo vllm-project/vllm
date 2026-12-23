@@ -322,8 +322,6 @@ class KimiAudioMultiModalProjector(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-        self.whisper_dim = whisper_dim
-        self.llm_dim = llm_dim
 
         # VQ-Adaptor layers (exact checkpoint structure)
         # layers.0: Linear[5120 → 3584]
@@ -424,9 +422,9 @@ class KimiAudioForConditionalGeneration(
 
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(
-                vllm_config=vllm_config.with_hf_config(
-                    self.config, architectures=["Qwen2ForCausalLM"]
-                ),
+                vllm_config=vllm_config,
+                hf_config=self.config,
+                architectures=["Qwen2ForCausalLM"],
                 prefix=maybe_prefix(prefix, "language_model"),
             )
 

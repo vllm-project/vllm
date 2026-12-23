@@ -20,6 +20,10 @@ GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
 
 SHARED_MOUNT="${SHARED_MOUNT:-/data}"
 LOG_ROOT="${LOG_ROOT:-/data/${USER:-$(id -un)}/disagg_logs}"
+# Host dir mounted as the containers' HOME (/workspace). Docker creates a missing
+# bind-mount source as root, and the containers run as this user, so make it first.
+WORKSPACE_DIR="${WORKSPACE_DIR:-${SHARED_MOUNT}/$(id -un)}"
+mkdir -p "$WORKSPACE_DIR"
 RUN_AFTER_HEALTH="${RUN_AFTER_HEALTH:-accuracy}"   # bench | accuracy
 DRY_RUN="${DRY_RUN:-0}"
 MORIIO_READ_MODE="${MORIIO_READ_MODE:-0}"   # 0 -> prefill writes (default); 1 -> decode reads KV (read_mode)
@@ -36,9 +40,14 @@ PROXY_PING_PORT="${PROXY_PING_PORT:-36367}"   # must equal vllm-router --vllm-di
 PROXY_PORT="${PROXY_PORT:-10001}"
 # Intra-node data-parallel size the router uses to route the MoRIIO KV-notify to
 # the right DP rank. Required for wideEP DP (else decode hangs: "remote blocks
-# never arrived"). EP -> GPUS_PER_NODE (matches --data-parallel-size-local); TP -> 1.
+# never arrived"). EP -> DP_SIZE (matches --data-parallel-size-local); TP -> 1.
+# The EP sizes are resolved here as vllm_disagg.sh does and passed into the
+# containers, so the router and the servers see the same value.
 if [[ "${WIDE_EP_MODE}" == "1" ]]; then
-    ROUTER_DP_LOCAL="${ROUTER_DP_LOCAL:-${GPUS_PER_NODE}}"
+    TP_SIZE="${TP_SIZE:-1}"
+    DP_SIZE="${DP_SIZE:-$(( ${EP_SIZE:-${GPUS_PER_NODE}} / TP_SIZE ))}"
+    export TP_SIZE DP_SIZE
+    ROUTER_DP_LOCAL="${ROUTER_DP_LOCAL:-${DP_SIZE}}"
 else
     ROUTER_DP_LOCAL="${ROUTER_DP_LOCAL:-1}"
 fi
@@ -60,8 +69,9 @@ echo "$DISAGG_SCRIPTS_DIR"
 
 # In-container path the scripts are mounted to (and sourced from).
 CONTAINER_SCRIPTS="${CONTAINER_SCRIPTS:-/vllm-workspace/.buildkite/amd-disagg}"
-CLUSTER_ENV_IN="${CLUSTER_ENV_IN:-${CONTAINER_SCRIPTS}/cluster.sh}"
-
+# Cluster env file, as a path inside the container. CLUSTER_ENV works too, with
+# the same precedence as vllm_disagg.sh: CLUSTER_ENV_IN wins if both are set.
+CLUSTER_ENV_IN="${CLUSTER_ENV_IN:-${CLUSTER_ENV:-${CONTAINER_SCRIPTS}/cluster.sh}}"
 
 # Health endpoints (TP-mode ports from cluster.sh defaults).
 PREFILL_PORT="${PREFILL_PORT:-8100}"
@@ -234,7 +244,7 @@ echo "[disagg-pd] LOG_PATH=$LOG_PATH"
 export IPADDRS
 
 export WIDE_EP_MODE xP yD GPUS_PER_NODE RUN_AFTER_HEALTH HEALTH_TIMEOUT_S DRY_RUN MORIIO_READ_MODE KV_CONNECTOR
-export IMAGE SHARED_MOUNT CONTAINER_SCRIPTS DISAGG_SCRIPTS_DIR
+export IMAGE SHARED_MOUNT WORKSPACE_DIR CONTAINER_SCRIPTS DISAGG_SCRIPTS_DIR
 export CLUSTER_ENV="${CLUSTER_ENV_IN}"
 export DOCKER_CONT_NAME="vllm_disagg_${MODEL_NAME:-model}_${SLURM_JOB_ID}"
 
@@ -490,7 +500,7 @@ run_node_container() {
                 --user "$(id -u):$(id -g)" \
                 -v "$LOG_PATH":/run_logs \
                 -v "$SHARED_MOUNT":"$SHARED_MOUNT" \
-                -v "/data/$(id -un):/workspace" \
+                -v "$WORKSPACE_DIR":/workspace \
                 -e HOME=/workspace \
                 -e USER="$(id -un)" \
                 -e LOGNAME="$(id -un)" \
@@ -517,7 +527,7 @@ run_node_container() {
         --ulimit nofile=1048576:1048576 \
         -v "$SHARED_MOUNT":"$SHARED_MOUNT" \
         -v "$DISAGG_SCRIPTS_DIR":"$CONTAINER_SCRIPTS" \
-        -v "/data/$(id -un):/workspace" \
+        -v "$WORKSPACE_DIR":/workspace \
         "${IONIC_MOUNTS[@]}" \
         --ulimit memlock=-1:-1 \
         -e HF_TOKEN \
@@ -536,6 +546,8 @@ run_node_container() {
         -e WIDE_EP_MODE="$WIDE_EP_MODE" \
         -e xP="$xP" -e yD="$yD" \
         -e GPUS_PER_NODE="$GPUS_PER_NODE" \
+        -e ACCURACY_NUM_CONCURRENT -e TP_SIZE -e DP_SIZE -e EP_SIZE \
+        -e CLUSTER_SERVE_FLAGS \
         -e CLUSTER_ENV="$CLUSTER_ENV" \
         -e MODEL_NAME="${MODEL_NAME:-}" \
         -e MODEL_DIR="${MODEL_DIR:-}" \

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from weakref import WeakValueDictionary
 
@@ -189,7 +189,7 @@ class All2AllManagerBase:
         pass
 
     @contextmanager
-    def mask_remote_ranks(self) -> Iterator[None]:
+    def mask_remote_ranks(self) -> Generator[None]:
         yield
 
 
@@ -249,6 +249,11 @@ class DeviceCommunicatorBase:
         self.use_all2all = self.is_ep_communicator and use_all2all
         self.all2all_backend = all2all_backend
         self.all2all_manager: All2AllManagerBase | None = None
+
+    @property
+    def supports_sharded_sequential_sampling(self) -> bool:
+        """Whether TP can exchange vocab shards and gather sequential drafts."""
+        return False
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         dist.all_reduce(input_, group=self.device_group)

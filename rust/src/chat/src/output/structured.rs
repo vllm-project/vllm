@@ -262,10 +262,12 @@ pub(crate) async fn structured_chat_event_stream(
         match event {
             AssistantEvent::Start {
                 prompt_token_ids,
+                prompt_cache_usage,
                 prompt_logprobs,
             } => {
                 y.yield_ok(ChatEvent::Start {
                     prompt_token_ids,
+                    prompt_cache_usage,
                     prompt_logprobs,
                 })
                 .await;
@@ -300,6 +302,7 @@ pub(crate) async fn structured_chat_event_stream(
             AssistantEvent::Done {
                 usage,
                 timestamps,
+                first_content_token_ts,
                 spec_decode_metrics,
                 finish_reason,
                 kv_transfer_params,
@@ -314,6 +317,7 @@ pub(crate) async fn structured_chat_event_stream(
                     message: state.message.clone(),
                     usage,
                     timestamps,
+                    first_content_token_ts,
                     spec_decode_metrics,
                     finish_reason,
                     kv_transfer_params,
@@ -355,6 +359,7 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -414,6 +419,7 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -471,6 +477,7 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -528,6 +535,7 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -600,6 +608,7 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -638,6 +647,7 @@ mod tests {
         let events = stream::iter(vec![
             Ok(AssistantEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(AssistantEvent::TextDelta {
@@ -655,6 +665,7 @@ mod tests {
                     reasoning_tokens: 3,
                 },
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,

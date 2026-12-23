@@ -4,13 +4,14 @@
 use std::sync::Arc;
 
 use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks, decode_ids};
-use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAnchor, TokenAttribution, Tokenizer as _};
+use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution, Tokenizer as _};
 
 use super::{
     CohereCmdReasoningParser, DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser,
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, Glm45ReasoningParser,
     KimiReasoningParser, MiniMaxM3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta,
-    ReasoningParser, Result, SeedOssReasoningParser, Step3p5ReasoningParser,
+    ReasoningParser, ReasoningParserContext, Result, SeedOssReasoningParser,
+    Step3p5ReasoningParser,
 };
 
 pub(crate) const THINK_START_ID: u32 = 256;
@@ -24,6 +25,8 @@ pub(crate) const MM_THINK_START_ID: u32 = 263;
 pub(crate) const MM_THINK_END_ID: u32 = 264;
 pub(crate) const SEED_THINK_START_ID: u32 = 265;
 pub(crate) const SEED_THINK_END_ID: u32 = 266;
+pub(crate) const MISTRAL_THINK_START_ID: u32 = 267;
+pub(crate) const MISTRAL_THINK_END_ID: u32 = 268;
 
 pub(crate) fn fake_tokenizer() -> TestTokenizer {
     TestTokenizer::new()
@@ -38,6 +41,8 @@ pub(crate) fn fake_tokenizer() -> TestTokenizer {
         .with_regular_token("</mm:think>", MM_THINK_END_ID)
         .with_regular_token("<seed:think>", SEED_THINK_START_ID)
         .with_regular_token("</seed:think>", SEED_THINK_END_ID)
+        .with_regular_token("[THINK]", MISTRAL_THINK_START_ID)
+        .with_regular_token("[/THINK]", MISTRAL_THINK_END_ID)
 }
 
 /// Decode `chunks` with [`fake_tokenizer`] as the frontend streams them:
@@ -181,7 +186,7 @@ fn delimited_marker_tokens_are_dropped_from_attributions() {
 /// delimiter in [`fake_tokenizer`].
 type FamilyCase = (
     &'static str,
-    fn(DynTokenizer) -> Result<Box<dyn ReasoningParser>>,
+    fn(ReasoningParserContext) -> Result<Box<dyn ReasoningParser>>,
     u32,
     &'static str,
 );
@@ -248,9 +253,28 @@ fn delimited_families() -> Vec<FamilyCase> {
 }
 
 #[test]
+fn deepseek_v3_preserves_special_tokens_only_for_special_delimiters() {
+    let create = |tokenizer: TestTokenizer| {
+        DeepSeekV3ReasoningParser::create(ReasoningParserContext {
+            tokenizer: Arc::new(tokenizer),
+        })
+        .unwrap()
+    };
+    let special = TestTokenizer::new()
+        .with_regular_token("<think>", 300)
+        .with_special_token("</think>", 301);
+
+    assert!(!create(fake_tokenizer()).preserve_special_tokens());
+    assert!(create(special).preserve_special_tokens());
+}
+
+#[test]
 fn reasoning_parsers_conserve_token_attributions() {
     for (name, create, think_start_id, end_marker) in delimited_families() {
-        let mut parser = create(Arc::new(fake_tokenizer())).unwrap();
+        let mut parser = create(ReasoningParserContext {
+            tokenizer: Arc::new(fake_tokenizer()),
+        })
+        .unwrap();
         // Prompt prefills the start marker, opening reasoning before the stream.
         parser.initialize(&[think_start_id]).unwrap();
 
@@ -274,7 +298,10 @@ fn delimited_families_end_reasoning_only_at_the_dedicated_end_token() {
     let tokenizer = fake_tokenizer();
     let dedicated = |text: &str| tokenizer.encode(text, false).unwrap();
     for (name, create, think_start_id, end_marker) in delimited_families() {
-        let mut parser = create(Arc::new(fake_tokenizer())).unwrap();
+        let mut parser = create(ReasoningParserContext {
+            tokenizer: Arc::new(fake_tokenizer()),
+        })
+        .unwrap();
         parser.initialize(&[think_start_id]).unwrap();
 
         // The model quotes the end delimiter with ordinary tokens, then ends
