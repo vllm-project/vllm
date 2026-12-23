@@ -138,6 +138,7 @@ def test_dcp_replicated_queries_match_gather(
             enforce_eager=True,
             max_model_len=1024,
             max_num_seqs=2,
+            gpu_memory_utilization=0.1,
             kv_cache_memory_bytes=1 << 30,
             attention_config={"backend": "FLASHMLA_SPARSE"},
         ) as runner:

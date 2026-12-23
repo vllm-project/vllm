@@ -201,9 +201,7 @@ class DeepseekV32Attention(MLAAttention):
             )
 
         parallel_config = vllm_config.parallel_config
-        q_proj_cls = get_mla_q_proj_cls(parallel_config, cuda_only=True)
         super().__init__(
-            dcp_q_replicate=q_proj_cls is DCPGroupColumnParallelLinear,
             num_heads=num_local_heads,
             scale=scaling,
             qk_nope_head_dim=qk_nope_head_dim,
@@ -242,9 +240,6 @@ class DeepseekV32Attention(MLAAttention):
             and parallel_config.decode_context_parallel_size == 1
             and vllm_config.attention_config.hisparse_config is None
         )
-        self.num_query_heads = num_heads if self.use_sp_shardq else num_local_heads
-        if self.dcp_q_replicate:
-            self.num_query_heads *= parallel_config.decode_context_parallel_size
         if indexer is not None:
             indexer.k_cache.use_sp_shardq = self.use_sp_shardq
         self.qk_head_dim = qk_head_dim
@@ -279,6 +274,7 @@ class DeepseekV32Attention(MLAAttention):
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
         self.q_a_layernorm = RMSNorm(q_lora_rank, eps=config.rms_norm_eps)
+        q_proj_cls = get_mla_q_proj_cls(parallel_config, cuda_only=True)
         self.q_b_proj = q_proj_cls(
             q_lora_rank,
             num_heads * qk_head_dim,
@@ -287,6 +283,8 @@ class DeepseekV32Attention(MLAAttention):
             prefix=f"{prefix}.q_b_proj",
             disable_tp=self.use_sp_shardq,
         )
+        self.dcp_q_replicate = getattr(self.q_b_proj, "qrep_active", False)
+        self.num_query_heads = self.q_b_proj.output_size_per_partition // qk_head_dim
         self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=config.rms_norm_eps)
 
         self.o_proj = RowParallelLinear(
