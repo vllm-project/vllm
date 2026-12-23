@@ -14,6 +14,7 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
+from vllm.parser.engine.events import EventType
 from vllm.parser.engine.parser_engine_config import ParserState
 from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
 from vllm.tool_parsers.abstract_tool_parser import ToolParser
@@ -49,6 +50,7 @@ class ParserEngineReasoningAdapter(ReasoningParser):
         self._parser_engine = self._parser_engine_cls(tokenizer, **kwargs)  # type: ignore[call-arg]
         self._parser_engine_kwargs = kwargs
         self._counting_parser_engine: ParserEngine | None = None
+        self._counting_reasoning_reachable: bool | None = None
         # TODO: Remove once Responses finalization reuses accumulated streaming
         # parser results instead of reparsing the complete output.
         self._streaming_count_valid = False
@@ -152,6 +154,26 @@ class ParserEngineReasoningAdapter(ReasoningParser):
     ) -> str | None:
         return self._parser_engine.get_streaming_fallback_content(text, request)
 
+    @staticmethod
+    def _is_reasoning_reachable(engine: ParserEngine) -> bool:
+        """Whether the streaming engine config can reach any state emitting
+        ``REASONING_CHUNK``."""
+        config = engine.parser_engine_config
+        emitting = {
+            state
+            for state, event in config.content_events.items()
+            if event == EventType.REASONING_CHUNK
+        }
+        seen = {config.initial_state, ParserState.CONTENT}
+        todo = list(seen)
+        while todo:
+            state = todo.pop()
+            for (src, _terminal), transition in config.transitions.items():
+                if src == state and transition.next_state not in seen:
+                    seen.add(transition.next_state)
+                    todo.append(transition.next_state)
+        return not emitting.isdisjoint(seen)
+
     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
         if self._streaming_count_valid:
             return self._parser_engine.count_reasoning_tokens(token_ids)
@@ -164,10 +186,25 @@ class ParserEngineReasoningAdapter(ReasoningParser):
             self._counting_parser_engine._prompt_closes_reasoning = (
                 self._parser_engine._prompt_closes_reasoning
             )
-        self._counting_parser_engine._single_pass_parse(
-            self.model_tokenizer.decode(token_ids), token_ids
-        )
-        return self._counting_parser_engine.count_reasoning_tokens(token_ids)
+            self._counting_reasoning_reachable = None
+        engine = self._counting_parser_engine
+        from vllm.parser.engine.parser_engine import ParserEngine
+
+        if type(engine)._single_pass_parse is not ParserEngine._single_pass_parse:
+            engine._single_pass_parse(self.model_tokenizer.decode(token_ids), token_ids)
+            return engine.count_reasoning_tokens(token_ids)
+        if self._counting_reasoning_reachable is None:
+            self._counting_reasoning_reachable = self._is_reasoning_reachable(engine)
+        if not self._counting_reasoning_reachable:
+            return 0
+        text = self.model_tokenizer.decode(token_ids)
+        validator = engine._complete_tool_call_validator
+        if validator is None or validator(text) is not False:
+            # Run only reset/feed/finish; discard unused deltas and tool calls.
+            engine._reset()
+            engine._feed(text, token_ids)
+            engine._engine.finish()
+        return engine.count_reasoning_tokens(token_ids)
 
 
 class ParserEngineToolAdapter(ToolParser):

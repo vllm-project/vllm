@@ -1234,6 +1234,42 @@ def test_reasoning_adapter_counts_after_final_non_streaming_parse():
     assert parser.count_reasoning_tokens(token_ids) == 2
 
 
+def test_reasoning_adapter_count_skips_delta_rebuild(monkeypatch):
+    parser = _CombinedReasoningAdapter(make_mock_tokenizer(_VOCAB))
+    request = _make_delegating_request()
+    token_ids = [ord("a"), ord("b"), 201, ord("c")]
+
+    parser.extract_reasoning("ab</think>c", request)
+
+    def _forbid_single_pass(*args, **kwargs):
+        raise AssertionError("_single_pass_parse should not run when counting")
+
+    monkeypatch.setattr(ParserEngine, "_single_pass_parse", _forbid_single_pass)
+    assert parser.count_reasoning_tokens(token_ids) == 2
+    # Counting again resets the counting engine cleanly.
+    assert parser.count_reasoning_tokens(token_ids) == 2
+
+
+def test_reasoning_adapter_count_short_circuits_unreachable_reasoning():
+    cfg = dataclasses.replace(
+        _combined_config(),
+        initial_state=ParserState.CONTENT,
+        transitions={},
+    )
+
+    class _NoReasoningEngine(ParserEngine):
+        def __init__(self, tokenizer, tools=None, **kwargs):
+            super().__init__(tokenizer, tools, parser_engine_config=cfg, **kwargs)
+
+    reasoning_adapter_cls, _ = make_adapters(_NoReasoningEngine)
+    tokenizer = make_mock_tokenizer(_VOCAB)
+    parser = reasoning_adapter_cls(tokenizer)
+    tokenizer.decode.reset_mock()
+
+    assert parser.count_reasoning_tokens([ord("a"), ord("b")]) == 0
+    tokenizer.decode.assert_not_called()
+
+
 def _make_delegating_request():
     req = MagicMock(spec=ChatCompletionRequest)
     req.tools = []
