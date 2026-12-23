@@ -580,3 +580,83 @@ def test_read_aux_tensors_generic_field_preallocated_out_and_fp16():
     assert torch.equal(got, fp16)
     verify_aux_rows(tids, np.arange(8), got_tids, got_pos)
     writer.close()
+
+
+def test_prepare_lm_head_hidden_states_applied_once_for_hidden_states_and_topk():
+    """Models with deferred final norm inside `compute_logits` (e.g. Step3p5,
+    MiMo) expose `prepare_lm_head_hidden_states`; `AuxFieldCapturer` must apply
+    it once to only `[:num_rows]` so both `hidden_states` and `topk_logprobs`
+    match `compute_logits`."""
+    model, lp, lm_head = _make_lm_model(hidden_dim=8, vocab_size=32, tp_size=1)
+    norm_calls: list[int] = []
+
+    def _prep(x: torch.Tensor) -> torch.Tensor:
+        norm_calls.append(x.shape[0])
+        return x * 2.0 + 0.5
+
+    model.prepare_lm_head_hidden_states = _prep  # type: ignore[attr-defined]
+    cfg = _make_vllm_config(
+        AuxOutputConfig(
+            enable_return_hidden_states=True,
+            return_topk_logprobs=4,
+            object_key_prefix="deferred-norm",
+        )
+    )
+    capturer = AuxFieldCapturer(model, cfg)  # type: ignore[arg-type]
+    raw_hs = torch.randn((10, 8), dtype=torch.bfloat16)
+    tensors, meta = capturer.snapshot(6, FieldCaptureContext(hidden_states=raw_hs))
+    assert norm_calls == [6]
+    assert lp.call_row_counts == [6]
+    expected_normed = raw_hs[:6] * 2.0 + 0.5
+    assert meta == {f"{HIDDEN_STATES}_dtype": "bfloat16"}
+    assert torch.equal(tensors[HIDDEN_STATES].view(torch.bfloat16), expected_normed)
+    expected_logits = expected_normed.float() @ lm_head.weight.T
+    exp_vals, exp_ids = torch.log_softmax(expected_logits, dim=-1).topk(4, dim=-1)
+    assert torch.equal(tensors[TOPK_TOKEN_IDS], exp_ids.to(torch.int32))
+    torch.testing.assert_close(tensors[TOPK_LOGPROBS], exp_vals)
+
+    # Zero-row step skips calling the norm hook.
+    empty_tensors, _ = capturer.snapshot(0, FieldCaptureContext(hidden_states=raw_hs))
+    assert norm_calls == [6]
+    assert empty_tensors[HIDDEN_STATES].shape == (0, 8)
+    assert empty_tensors[TOPK_TOKEN_IDS].shape == (0, 4)
+
+
+def test_prepare_lm_head_hidden_states_unwraps_wrapper_and_noop_without_hook():
+    inner, _, _ = _make_lm_model(hidden_dim=8, vocab_size=16, tp_size=1)
+    calls: list[int] = []
+
+    def _prep_wrapper(x: torch.Tensor) -> torch.Tensor:
+        calls.append(x.shape[0])
+        return x + 1.0
+
+    inner.prepare_lm_head_hidden_states = _prep_wrapper  # type: ignore[attr-defined]
+
+    class _FallbackWrapper(torch.nn.Module):
+        def __init__(self, lm: torch.nn.Module) -> None:
+            super().__init__()
+            self.logits_processor = None
+            self.language_model = lm
+
+        def get_language_model(self) -> torch.nn.Module:
+            raise NotImplementedError
+
+    cfg = _make_vllm_config(
+        AuxOutputConfig(
+            enable_return_hidden_states=True,
+            object_key_prefix="wrapper-norm",
+        )
+    )
+    capturer = AuxFieldCapturer(_FallbackWrapper(inner), cfg)  # type: ignore[arg-type]
+    raw_hs = torch.randn((4, 8), dtype=torch.bfloat16)
+    tensors, _ = capturer.snapshot(3, FieldCaptureContext(hidden_states=raw_hs))
+    assert calls == [3]
+    assert torch.equal(tensors[HIDDEN_STATES].view(torch.bfloat16), raw_hs[:3] + 1.0)
+
+    plain, _, _ = _make_lm_model(hidden_dim=8, vocab_size=16, tp_size=1)
+    plain_capturer = AuxFieldCapturer(plain, cfg)  # type: ignore[arg-type]
+    assert plain_capturer._prepare_hidden_states is None
+    plain_tensors, _ = plain_capturer.snapshot(
+        3, FieldCaptureContext(hidden_states=raw_hs)
+    )
+    assert torch.equal(plain_tensors[HIDDEN_STATES].view(torch.bfloat16), raw_hs[:3])

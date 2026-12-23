@@ -125,13 +125,21 @@ class MiMoForCausalLM(Qwen3ForCausalLM, nn.Module):
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
+    def prepare_lm_head_hidden_states(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.model.norm(hidden_states)
+
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
-        hidden_states = self.model.norm(hidden_states)
+        hidden_states = self.prepare_lm_head_hidden_states(hidden_states)
         logits = self.logits_processor(self.lm_head, hidden_states)
         return logits
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return super().compute_logits_local(self.model.norm(hidden_states))
+        return super().compute_logits_local(
+            self.prepare_lm_head_hidden_states(hidden_states)
+        )

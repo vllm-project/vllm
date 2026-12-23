@@ -81,15 +81,24 @@ def _snapshot_hidden_states(
     return {HIDDEN_STATES: tensor}, meta
 
 
+def _resolve_lm_target(model: torch.nn.Module) -> Any:
+    """Unwrap multimodal/wrapper models to the underlying causal LM module."""
+    target: Any = model
+    if getattr(target, "logits_processor", None) is None:
+        get_lm = getattr(target, "get_language_model", None)
+        if callable(get_lm):
+            try:
+                target = get_lm()
+            except NotImplementedError:
+                target = getattr(target, "language_model", target)
+        else:
+            target = getattr(target, "language_model", target)
+    return target
+
+
 def _resolve_topk_head(model: torch.nn.Module, k: int) -> tuple[Any, Any]:
     """Locate and validate `(logits_processor, lm_head)` for vocab-parallel top-k."""
-    target: Any = model
-    if not hasattr(target, "logits_processor"):
-        target = (
-            target.get_language_model()
-            if hasattr(target, "get_language_model")
-            else getattr(target, "language_model", target)
-        )
+    target = _resolve_lm_target(model)
     logits_processor = getattr(target, "logits_processor", None)
     lm_head = getattr(target, "lm_head", None)
     if (
@@ -200,6 +209,10 @@ class AuxFieldCapturer:
         is_output_rank: bool = True,
     ) -> None:
         self._snapshots: dict[str, FieldSnapshot] = {}
+        prep = getattr(_resolve_lm_target(model), "prepare_lm_head_hidden_states", None)
+        self._prepare_hidden_states: Callable[[torch.Tensor], torch.Tensor] | None = (
+            prep if callable(prep) else None
+        )
         for name in sorted(vllm_config.aux_output_config.aux_fields):
             binder = FIELD_BINDERS[name]
             if is_output_rank or getattr(binder, "tp_collective", False):
@@ -216,6 +229,14 @@ class AuxFieldCapturer:
     ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
         """Capture stable GPU snapshots and metadata for all bound fields."""
         capture_ctx = ctx if ctx is not None else FieldCaptureContext()
+        if (
+            self._prepare_hidden_states is not None
+            and capture_ctx.hidden_states is not None
+            and num_rows > 0
+            and (self._snapshots.keys() & {HIDDEN_STATES, TOPK_LOGPROBS})
+        ):
+            prepared = self._prepare_hidden_states(capture_ctx.hidden_states[:num_rows])
+            capture_ctx = FieldCaptureContext(hidden_states=prepared)
         tensors: dict[str, torch.Tensor] = {}
         metadata: dict[str, str] = {}
         for take in self._snapshots.values():

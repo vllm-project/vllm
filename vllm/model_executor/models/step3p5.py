@@ -911,8 +911,13 @@ class Step3p5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
         )
         return hidden_states
 
+    def prepare_lm_head_hidden_states(
+        self, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        return self.model.norm(hidden_states)
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.model.norm(hidden_states)
+        hidden_states = self.prepare_lm_head_hidden_states(hidden_states)
         logits = self.logits_processor(self.lm_head, hidden_states)
         return logits
 
