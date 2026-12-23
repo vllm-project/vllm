@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
@@ -26,6 +27,7 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.model_states.gdn_delta import GDNDeltaState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 from vllm.v1.worker.mamba_utils import (
@@ -92,6 +94,7 @@ class MambaHybridModelState(DefaultModelState):
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self.cache_config = vllm_config.cache_config
+        self.gdn_delta: GDNDeltaState | None = None
         self.num_accepted_tokens_gpu = torch.ones(
             self.max_num_reqs, dtype=torch.int32, device=self.device
         )
@@ -172,6 +175,15 @@ class MambaHybridModelState(DefaultModelState):
             forward_context=self.vllm_config.compilation_config.static_forward_context,
             device=self.device,
         )
+        if envs.VLLM_GDN_DECODE_KERNEL.lower() == "cuda_delta":
+            self.gdn_delta = GDNDeltaState.create(
+                self.model,
+                self.vllm_config,
+                self.max_num_reqs,
+                self.num_speculative_tokens,
+                self._mamba_ctx.block_size,
+                self.device,
+            )
         mamba_group_ids = self._mamba_ctx.mamba_group_ids
         # Under PP a step's postprocess runs after later steps re-gathered the
         # batch-ordered input tables, so state copies read the per-request-slot
@@ -204,6 +216,8 @@ class MambaHybridModelState(DefaultModelState):
         ctx = self._mamba_ctx
         assert ctx is not None
 
+        if self.gdn_delta is not None:
+            self.gdn_delta.begin(input_batch.seq_lens[:num_reqs])
         replayssm = ctx.replayssm
         # This decision kernel fast-exits per request when no block boundary is
         # crossed. Avoiding the launch would require a CPU sync under async
@@ -413,6 +427,9 @@ class MambaHybridModelState(DefaultModelState):
                     self.num_accepted_tokens_gpu,
                     max(num_sampled, 1),
                 )
+
+        if self.gdn_delta is not None:
+            self.gdn_delta.commit(num_sampled, num_reqs)
 
         if self.recoverssm is not None:
             self.recoverssm.commit_step(

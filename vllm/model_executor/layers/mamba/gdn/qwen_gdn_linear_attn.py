@@ -1156,6 +1156,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # returns the out_proj input: `out`, or a pre-quantized activation.
         self._fused_gdn_gated_rms_norm = fused_gdn_gated_rms_norm
         self.gdn_decode_kernel = envs.VLLM_GDN_DECODE_KERNEL.strip().lower()
+        self.gdn_delta: tuple[torch.Tensor, int] | None = None
+        if self.gdn_decode_kernel == "cuda_delta":
+            self.gdn_decode_kernel = "cuda"
         if self.gdn_decode_kernel == "cuda" and current_platform.is_cuda_alike():
             reason = self._fused_gdn_decode_unsupported_reason(vllm_config)
             if reason is not None:
@@ -3518,9 +3521,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert num_accepted_tokens is not None
 
         num_requests = attn_metadata.num_spec_decodes
-        pdl_kwargs = (
-            {"enable_pdl": True} if current_platform.is_arch_support_pdl() else {}
-        )
+        kwargs: dict[str, object] = {}
+        if current_platform.is_arch_support_pdl():
+            kwargs["enable_pdl"] = True
+        if self.gdn_delta is not None and attn_metadata.num_prefills == 0:
+            rows, block_size = self.gdn_delta
+            if num_requests >= 4 and rows.size(1) == state_indices.size(1) + 1:
+                kwargs.update(delta_rows=rows[:num_requests], block_size=block_size)
         fused_mtp_decode_impl()(
             mixed_qkv=mixed_qkv,
             a=a,
@@ -3537,7 +3544,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             scale=self.head_k_dim**-0.5,
             norm_eps=self.layer_norm_epsilon,
             output_gate_activation=self.norm.activation,
-            **pdl_kwargs,
+            **kwargs,
         )
 
     def _forward_core_fused_norm_packed(

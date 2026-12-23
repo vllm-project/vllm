@@ -142,7 +142,7 @@ if TYPE_CHECKING:
     VLLM_DISABLED_KERNELS: list[str] = []
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
-    VLLM_GDN_DECODE_KERNEL: Literal["cuda", "triton"] = "cuda"
+    VLLM_GDN_DECODE_KERNEL: Literal["cuda", "cuda_delta", "triton"] = "cuda"
     VLLM_DISABLE_PYNCCL: bool = False
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
@@ -1341,10 +1341,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Select the GDN MTP decode implementation. "cuda" uses the fused decode
     # kernel where supported and falls back to "triton" otherwise; setting it
     # explicitly to "cuda" raises when unsupported.
+    # "cuda_delta" requests endpoint stores on eligible V2 prefix-cached
+    # speculative steps. Other steps retain the CUDA write policy.
     "VLLM_GDN_DECODE_KERNEL": env_with_choices(
         "VLLM_GDN_DECODE_KERNEL",
         "cuda",
-        ["cuda", "triton"],
+        ["cuda", "cuda_delta", "triton"],
         case_sensitive=False,
     ),
     # Disable pynccl (using torch.distributed instead)

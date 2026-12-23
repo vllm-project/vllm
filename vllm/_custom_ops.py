@@ -3065,9 +3065,13 @@ def fused_gdn_decode_post_conv_mtp(
     norm_eps: float = 1e-5,
     output_gate_activation: str = "silu",
     enable_pdl: bool = False,
+    delta_rows: torch.Tensor | None = None,
+    block_size: int = 0,
 ) -> torch.Tensor:
     """When enable_pdl=True (SM90+), state and metadata may load before waiting
-    on the predecessor writing mixed_qkv."""
+    on the predecessor writing mixed_qkv. For endpoint stores, pass zeroed
+    [requests, width + 1] int32 rows with sequence ends in column 0 and
+    commit the selected states after sampling with commit_gdn_delta."""
     if out is None:
         out = torch.empty_like(output_gate)
     torch.ops._C.fused_gdn_decode_post_conv_mtp(
@@ -3087,6 +3091,8 @@ def fused_gdn_decode_post_conv_mtp(
         norm_eps,
         output_gate_activation,
         enable_pdl,
+        delta_rows,
+        block_size,
     )
     return out
 
