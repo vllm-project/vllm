@@ -74,7 +74,7 @@ from vllm.multimodal.tensor_transport import (
     MMTensorTransportError,
     MultiStoreMMReader,
     ReleasingStream,
-    run_in_executor_holding,
+    run_in_read_slot,
     run_in_read_slots,
     validate_mm_tensor_request_size,
 )
@@ -785,7 +785,8 @@ class ServingTokens(GenerateBaseServing):
                         id(ref): item
                         for (_, ref), item in zip(modality_refs, items, strict=True)
                     }
-                    mm_kwargs = await run_in_executor_holding(
+                    mm_kwargs = await run_in_read_slot(
+                        tensor_refs.read_slots,
                         partial(
                             mm_kwargs_from_features,
                             features,

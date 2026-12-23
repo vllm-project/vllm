@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
+import threading
 from dataclasses import dataclass
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,13 +10,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from vllm.config import ECTransferConfig, VllmConfig
+from vllm.config.mm_tensor_refs import MMTensorRefsConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     GenerateRequest,
     MultiModalFeatures,
     PlaceholderRangeInfo,
 )
-from vllm.entrypoints.scale_out.token_in_token_out.serving import ServingTokens
+from vllm.entrypoints.scale_out.token_in_token_out.serving import (
+    ServingTokens,
+    _MMTensorRefs,
+)
 from vllm.inputs.engine import MultiModalInput
 from vllm.multimodal.cache import (
     LruKeyReplicatedReceiverCache,
@@ -216,7 +222,7 @@ class TestBuildEngineInputSkipMmCache:
                 new=AsyncMock(return_value=[referenced_elem]),
             ),
             patch(
-                f"{SERVING_MOD}.run_in_executor_holding",
+                f"{SERVING_MOD}.run_in_read_slot",
                 new=AsyncMock(return_value=fake_mm_kwargs),
             ),
             patch(
@@ -236,6 +242,70 @@ class TestBuildEngineInputSkipMmCache:
         referenced_item = engine_input["mm_kwargs"]["image"][0]
         assert referenced_item is not None
         assert referenced_item["pixel_values"].skip_mm_cache
+
+    @pytest.mark.asyncio
+    async def test_cancelled_request_doesnt_read_after_another_assembles(
+        self, monkeypatch
+    ):
+        # Keeps boto3 from asking EC2 instance metadata for credentials.
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+        serving, _, _, _ = _make_serving_for_build_input()
+        tensor_refs = serving._mm_tensor_refs = _MMTensorRefs(
+            MMTensorRefsConfig(s3_allowed_uri_prefix="s3://mm/", max_concurrent_reads=1)
+        )
+        assembling, assembled = threading.Event(), threading.Event()
+
+        def assemble(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            assembling.set()
+            assembled.wait(10)
+            return {"image": [{"pixel_values": _FakeElem(data=None)}]}
+
+        def request(uri: str) -> GenerateRequest:
+            ref = {
+                "uri": uri,
+                "format": "safetensors-v1",
+                "nbytes": 64,
+                "digest": "a" * 64,
+            }
+            return _make_request(
+                features=_make_features(
+                    mm_hashes={"image": [uri]},
+                    placeholders={"image": [(2, 8)]},
+                    kwargs_refs={"image": [ref]},
+                )
+            )
+
+        read: list[str] = []
+        with (
+            patch(f"{SERVING_MOD}.rebuild_mm_placeholders", side_effect=lambda p: p),
+            patch(f"{SERVING_MOD}.mm_kwargs_from_features", side_effect=assemble),
+            patch(f"{SERVING_MOD}.MultiModalKwargsItems", side_effect=lambda x: x),
+            patch(f"{SERVING_MOD}.mm_input", side_effect=lambda **kwargs: kwargs),
+            patch.object(
+                serving,
+                "_load_external_mm_item",
+                side_effect=lambda _, ref: read.append(ref.uri),
+            ),
+        ):
+            first = asyncio.create_task(
+                serving.build_engine_input(request("s3://mm/a"))
+            )
+            assert await asyncio.to_thread(assembling.wait, 10)
+            second = asyncio.create_task(
+                serving.build_engine_input(request("s3://mm/b"))
+            )
+            async with asyncio.timeout(10):
+                while tensor_refs.memory.used_nbytes < 4 * 64:
+                    await asyncio.sleep(0)
+            second.cancel()
+            assembled.set()
+            await first
+            with pytest.raises(asyncio.CancelledError):
+                await second
+            tensor_refs.read_executor.shutdown(wait=True)
+
+        assert read == ["s3://mm/a"]
 
     @pytest.mark.asyncio
     async def test_completion_returns_single_engine_input(self):

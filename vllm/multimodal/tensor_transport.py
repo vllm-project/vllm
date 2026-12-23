@@ -336,33 +336,22 @@ async def run_in_read_slot(
     return await asyncio.shield(_start(fn, reservation, executor, semaphore))
 
 
-async def run_in_executor_holding(
-    fn: Callable[[], _T],
-    reservation: MMTensorReservation | None,
-    executor: Executor | None = None,
-) -> _T:
-    """Run `fn` in `executor`, holding `reservation` until `fn` returns."""
-    return await asyncio.shield(_start(fn, reservation, executor))
-
-
 def _start(
     fn: Callable[[], _T],
     reservation: MMTensorReservation | None,
     executor: Executor | None,
-    taken_slot: asyncio.Semaphore | None = None,
+    taken_slot: asyncio.Semaphore,
 ) -> asyncio.Future[_T]:
     try:
         future = asyncio.get_running_loop().run_in_executor(executor, fn)
     except BaseException:
-        if taken_slot is not None:
-            taken_slot.release()
+        taken_slot.release()
         raise
     if reservation is not None:
         reservation.hold()
 
     def release(done: asyncio.Future[_T]) -> None:
-        if taken_slot is not None:
-            taken_slot.release()
+        taken_slot.release()
         if reservation is not None:
             reservation.release()
         if not done.cancelled():
