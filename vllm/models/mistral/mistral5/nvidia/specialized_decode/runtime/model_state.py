@@ -45,7 +45,7 @@ class SpecializedDecodeModelState(MambaHybridModelState):
                 rows[name] |= executor.rows
 
         start = time.perf_counter()
-        with torch.inference_mode():
+        with torch.no_grad():
             stages.prepare(rows)
         logger.info(
             "Specialized decode (%s, TP%d, up to %d requests, policy %s) prepared in "
