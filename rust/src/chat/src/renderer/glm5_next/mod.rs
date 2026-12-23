@@ -67,7 +67,7 @@ impl ChatRenderer for Glm5NextChatRenderer {
             kwargs.insert("reasoning_effort".into(), serde_json::json!(effort));
         }
         let messages = encoding::messages(&request.messages);
-        let tools = encoding::tools(request.tools());
+        let tools = encoding::tools(request.listed_tools(), request.loaded_tools());
         let mut out = PromptWriter::new(self.tokenizer.as_deref());
         let media_order = encoding::render_into(
             &mut out,
@@ -82,6 +82,11 @@ impl ChatRenderer for Glm5NextChatRenderer {
             media_order: Some(media_order),
             effective_template_kwargs: kwargs,
         })
+    }
+
+    /// `none` renders as `Max`; `low` is the lowest effort.
+    fn none_effort_fallback(&self) -> Option<&'static str> {
+        Some("low")
     }
 }
 

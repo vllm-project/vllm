@@ -787,6 +787,7 @@ def _sm107_nvfp4_init_warmup_forward(
     vllm_config = VllmConfig()
     vllm_config.parallel_config.data_parallel_size = world_size
     vllm_config.parallel_config.enable_expert_parallel = True
+    vllm_config.parallel_config.enable_eplb = True
     vllm_config.kernel_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
 
     with set_current_vllm_config(vllm_config):
@@ -923,6 +924,7 @@ def _sm107_mxfp4_init_warmup_forward(
     vllm_config = VllmConfig()
     vllm_config.parallel_config.data_parallel_size = world_size
     vllm_config.parallel_config.enable_expert_parallel = True
+    vllm_config.parallel_config.enable_eplb = True
     vllm_config.kernel_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
 
     with set_current_vllm_config(vllm_config):
