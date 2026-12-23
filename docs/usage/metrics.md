@@ -37,6 +37,34 @@ The following metrics are exposed:
 
 --8<-- "gen:metrics-general"
 
+### Asynchronous KV loads
+
+On KV consumers, `vllm:num_requests_kv_fetch_by_stage` counts requests currently
+in each stage. vLLM also records one observation in
+`vllm:kv_fetch_stage_duration_seconds` when a request completes a stage.
+Both metrics use the labels `model_name`, `engine`, and `stage`.
+
+| Stage | Interval measured by the scheduler |
+| --- | --- |
+| `waiting_to_start` | From a remote prefill request arriving or an asynchronous cache hit being identified until the scheduler starts the load. |
+| `in_progress` | From starting the load until the scheduler receives the completion notification, including time queued at the worker. |
+| `completed_waiting` | From the notification until the request enters the running batch. |
+
+With `kv_load_failure_policy="recompute"`, a failed load still records
+`in_progress` when the scheduler receives the completion notification.
+If the request retains a valid KV prefix, it also records `completed_waiting`
+when it starts running. If the entire prefix is discarded, the request returns
+to the regular queue and the unfinished `completed_waiting` interval is dropped.
+
+Cancelling a request discards its unfinished stage. A retry can produce another
+observation for the same stage. To see the p99 in seconds for each stage:
+
+```promql
+histogram_quantile(0.99, sum by (stage, le) (
+  rate(vllm:kv_fetch_stage_duration_seconds_bucket[5m])
+))
+```
+
 ## Speculative Decoding Metrics
 
 --8<-- "gen:metrics-spec-decode"
@@ -107,7 +135,7 @@ Each family key overrides a group of related histograms:
 | Family key | Histograms |
 | --- | --- |
 | `request_latency` | `vllm:e2e_request_latency_seconds`, `vllm:request_queue_time_seconds`, `vllm:request_inference_time_seconds`, `vllm:request_prefill_time_seconds`, `vllm:request_decode_time_seconds` |
-| `time_to_first_token` | `vllm:time_to_first_token_seconds` |
+| `time_to_first_token` | `vllm:time_to_first_token_seconds`, `vllm:kv_fetch_stage_duration_seconds` |
 | `inter_token_latency` | `vllm:inter_token_latency_seconds`, `vllm:request_time_per_output_token_seconds` |
 | `iteration_tokens` | `vllm:iteration_tokens_total`, `vllm:cudagraph_step_tokens` |
 | `request_params_n` | `vllm:request_params_n` |

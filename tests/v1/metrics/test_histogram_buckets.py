@@ -9,7 +9,8 @@ any change to a default bucket boundary must show up as a failing test here.
 import prometheus_client
 import pytest
 
-from vllm.config import ModelConfig, VllmConfig
+from tests.config_utils import create_test_vllm_config
+from vllm.config import KVTransferConfig, ModelConfig, VllmConfig
 from vllm.config.observability import ObservabilityConfig
 from vllm.config.watermarking import WatermarkConfig
 from vllm.v1.metrics.buckets import (
@@ -19,6 +20,7 @@ from vllm.v1.metrics.buckets import (
 )
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.stats import SchedulerStats
 
 pytestmark = pytest.mark.cpu_test
 
@@ -317,6 +319,32 @@ def test_prometheus_logger_applies_overrides():
         assert set(found) == set(METRIC_FAMILIES)
         for metric_name, family in METRIC_FAMILIES.items():
             assert found[metric_name] == overridden[family], metric_name
+    finally:
+        unregister_vllm_metrics()
+
+
+@pytest.mark.parametrize(
+    "kv_role,expected_count",
+    [("kv_consumer", 1), ("kv_both", 1), ("kv_producer", None)],
+)
+def test_kv_fetch_stage_duration_by_role(kv_role, expected_count):
+    config = create_test_vllm_config(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="ExampleConnector", kv_role=kv_role
+        )
+    )
+    stats = SchedulerStats(kv_fetch_stage_durations={"in_progress": [0.25]})
+    try:
+        PrometheusStatLogger(config).record(stats, None)
+        labels = {
+            "model_name": config.model_config.served_model_name,
+            "engine": "0",
+            "stage": "in_progress",
+        }
+        name = "vllm:kv_fetch_stage_duration_seconds_count"
+        assert (
+            prometheus_client.REGISTRY.get_sample_value(name, labels) == expected_count
+        )
     finally:
         unregister_vllm_metrics()
 

@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import time
 from dataclasses import replace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+from prometheus_client import REGISTRY
 
 from tests.v1.core.utils import uniform_spec
 from vllm.v1.kv_cache_interface import KVCacheGroup
+from vllm.v1.metrics.loggers import PrometheusStatLogger
+from vllm.v1.metrics.prometheus import unregister_vllm_metrics
 from vllm.v1.metrics.stats import KV_FETCH_STAGES
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
@@ -88,6 +92,63 @@ def _remote_scheduler(max_num_seqs: int, max_num_inflight_kv_loads: int):
     vllm_config = create_vllm_config(max_num_seqs=max_num_seqs)
     vllm_config.scheduler_config.max_num_inflight_kv_loads = max_num_inflight_kv_loads
     return create_scheduler(vllm_config), vllm_config.cache_config.block_size
+
+
+@pytest.mark.parametrize(
+    "first_invalid_block", [None, 1, 0], ids=["success", "partial", "full-recompute"]
+)
+def test_kv_fetch_stage_durations(monkeypatch, first_invalid_block):
+    """Report each completed stage once, including time waiting for a run slot."""
+    config = create_vllm_config(kv_load_failure_policy="recompute")
+    scheduler = create_scheduler(config)
+    request = create_request(
+        block_size=config.cache_config.block_size,
+        num_tokens=3 * config.cache_config.block_size,
+        do_remote_prefill=True,
+    )
+    now = 1.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    scheduler.add_request(request)
+    now += 0.25
+    output = scheduler.schedule()
+    invalid_block_ids = set()
+    if first_invalid_block is not None:
+        (block_ids,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+        invalid_block_ids.add(block_ids[first_invalid_block])
+    now += 0.5
+    results = scheduler.update_from_output(
+        output,
+        create_model_runner_output(
+            [],
+            finished_recving={request.request_id},
+            invalid_block_ids=invalid_block_ids,
+        ),
+    )
+    if first_invalid_block is not None:
+        assert request.num_computed_tokens == first_invalid_block * scheduler.block_size
+    now += 1.0
+    scheduler.schedule()
+    assert scheduler.running == [request]
+
+    logger = PrometheusStatLogger(config)
+    try:
+        logger.record(results[0].scheduler_stats, None)
+        logger.record(scheduler.make_stats(), None)
+        logger.record(scheduler.make_stats(), None)
+        name = "vllm:kv_fetch_stage_duration_seconds"
+        for stage, seconds in zip(KV_FETCH_STAGES, (0.25, 0.5, 1.0)):
+            labels = {
+                "model_name": config.model_config.served_model_name,
+                "engine": "0",
+                "stage": stage,
+            }
+            if first_invalid_block == 0 and stage == "completed_waiting":
+                assert REGISTRY.get_sample_value(name + "_count", labels) == 0
+                continue
+            assert REGISTRY.get_sample_value(name + "_count", labels) == 1
+            assert REGISTRY.get_sample_value(name + "_sum", labels) == seconds
+    finally:
+        unregister_vllm_metrics()
 
 
 def test_inflight_kv_loads_start_while_batch_full():
@@ -874,6 +935,9 @@ def test_kv_fetch_stages_cleared_on_abort():
 
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert _kv_fetch_stages(scheduler) == (0, 0, 0)
+    stats = scheduler.make_stats()
+    assert stats is not None
+    assert "in_progress" not in stats.kv_fetch_stage_durations
 
 
 @patch(

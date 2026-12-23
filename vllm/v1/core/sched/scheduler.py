@@ -538,13 +538,14 @@ class Scheduler(SchedulerInterface):
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
         # None when not tracked (no KV connector, or no stats or load cap).
-        self._kv_fetch_stages: dict[Request, str] | None = (
+        self._kv_fetch_stages: dict[Request, tuple[str, float]] | None = (
             {}
             if self.connector is not None
             and (self.collect_stats or self.scheduler_config.max_num_inflight_kv_loads)
             else None
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
+        self._kv_fetch_durations: dict[str, list[float]] = {}
         self._aborted_kv_loads: set[str] = set()
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
@@ -3926,6 +3927,7 @@ class Scheduler(SchedulerInterface):
         )
         num_running, num_waiting = self.get_request_counts()
         num_deferred = len(self.deferred_waiting)
+        kv_fetch_durations, self._kv_fetch_durations = self._kv_fetch_durations, {}
         num_preempted_reqs, self._num_preempted_reqs = self._num_preempted_reqs, 0
         queued_workload = None
         if self.queued_workload_tally is not None:
@@ -3936,6 +3938,7 @@ class Scheduler(SchedulerInterface):
             num_skipped_waiting_reqs=num_deferred,
             num_preempted_reqs=num_preempted_reqs,
             num_kv_fetch_reqs_by_stage=self._kv_fetch_counts.copy(),
+            kv_fetch_stage_durations=kv_fetch_durations,
             kv_cache_usage=self.kv_cache_manager.usage,
             prefix_cache_stats=prefix_cache_stats,
             connector_prefix_cache_stats=connector_prefix_cache_stats,
@@ -4072,12 +4075,23 @@ class Scheduler(SchedulerInterface):
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
         kv_fetch_stages = self._kv_fetch_stages
         if kv_fetch_stages is not None:
-            prev_stage = kv_fetch_stages.pop(request, None)
+            prev_stage, started = kv_fetch_stages.get(request, (None, 0.0))
+            if prev_stage == stage:
+                return
+            now = time.monotonic() if self.collect_stats else 0.0
             if prev_stage is not None:
                 self._kv_fetch_counts[prev_stage] -= 1
+                # Do not time a stage cut short by cancellation or a dropped load.
+                if self.collect_stats and (
+                    stage is not None or request.status == RequestStatus.RUNNING
+                ):
+                    durations = self._kv_fetch_durations.setdefault(prev_stage, [])
+                    durations.append(now - started)
             if stage is not None:
-                kv_fetch_stages[request] = stage
+                kv_fetch_stages[request] = stage, now
                 self._kv_fetch_counts[stage] += 1
+            else:
+                del kv_fetch_stages[request]
 
     def _inflight_prefill_reserved_blocks(self) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""
