@@ -231,7 +231,7 @@ steps:
     VLLM_ROCM_USE_AITER=1 pytest -v -s
     tests/models/qwen4_exp/amd_specialized_decode/test_primitives.py
     tests/models/qwen4_exp/amd_specialized_decode/test_stages.py
-  # the TP1 layer replay; the TP2 one runs on the 2-GPU step below
+  # the TP1 layer replay; the 2-GPU step below runs the file's other tests
   - >-
     VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1
     VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1 pytest -v -s
@@ -255,4 +255,6 @@ steps:
   - >-
     VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1
     VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1 pytest -v -s
-    tests/models/qwen4_exp/amd_specialized_decode/test_layers.py::test_tp2_specialized_decode_layers
+    tests/models/qwen4_exp/amd_specialized_decode/test_layers.py
+    --deselect
+    tests/models/qwen4_exp/amd_specialized_decode/test_layers.py::test_tp1_specialized_decode_layers
