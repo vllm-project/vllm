@@ -1486,6 +1486,40 @@ def test_parked_send_release_survives_sibling_rewrite_without_owners():
 
 
 @pytest.mark.cpu_test
+def test_timeout_release_does_not_bypass_other_connector_deferral():
+    options = [
+        {"release_sends": ["shared-req"]},
+        {
+            "rewrite_sends": True,
+            "own_sends": ["shared-req"],
+            "hold_sends": ["shared-req"],
+        },
+    ]
+    config = _range_config(options, policy=None)
+    scheduler = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
+    metadata = MultiKVConnectorWorkerMetadata(
+        metadata=(None, None), finished_sending_owners={"shared-req": (0, 1)}
+    )
+    # A second connector defers the free for this request in an earlier round.
+    output = KVConnectorOutput(
+        finished_sending={"shared-req"}, kv_connector_worker_meta=metadata
+    )
+    scheduler.update_connector_output(output)
+    assert output.finished_sending is None
+
+    # No worker ACK in incoming: MoRIIO's READ timeout releases the request.
+    output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=metadata)
+    scheduler.update_connector_output(output)
+    assert output.finished_sending is None
+
+    # Once the deferred save is released, the request may be freed.
+    scheduler.sub_connectors[1].options["hold_sends"] = []
+    output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=metadata)
+    scheduler.update_connector_output(output)
+    assert output.finished_sending == {"shared-req"}
+
+
+@pytest.mark.cpu_test
 def test_worker_metadata_aggregate_unions_send_owners():
     first = MultiKVConnectorWorkerMetadata(
         metadata=(None, None), finished_sending_owners={"a": (0,)}

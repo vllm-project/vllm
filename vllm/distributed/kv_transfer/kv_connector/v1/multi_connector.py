@@ -290,6 +290,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # the save barrier drained (and the owners reported this step).
         self._pending_finished_sending_owners: dict[str, set[int]] = {}
         self._finished_sending_owners: dict[str, tuple[int, ...]] = {}
+        # Scheduler-side: ids a child has deferred freeing. A sibling's read
+        # timeout must not release them before their save has finished.
+        self._deferred_finished_sending: set[str] = set()
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -1023,7 +1026,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             else None
         )
         incoming = set(connector_output.finished_sending or ())
-        held: set[str] = set()
+        previously_deferred = self._deferred_finished_sending
+        deferred: set[str] = set()
         released: set[str] = set()
         try:
             for i, c in enumerate(self._connectors):
@@ -1036,7 +1040,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     )
                 child_in = {
                     req_id
-                    for req_id in incoming
+                    for req_id in incoming | previously_deferred
                     if owners is None
                     or (req_owners := owners.get(req_id)) is None
                     or i in req_owners
@@ -1044,12 +1048,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 child_output.finished_sending = child_in or None
                 c.update_connector_output(child_output)
                 child_out = set(child_output.finished_sending or ())
-                held |= child_in - child_out
-                released |= child_out - child_in
+                deferred |= child_in - child_out
+                released |= child_out
         finally:
             connector_output.kv_connector_worker_meta = multi_connector_worker_meta
-        combined_sending = (incoming - held) | released
-        connector_output.finished_sending = combined_sending or None
+        self._deferred_finished_sending = deferred
+        connector_output.finished_sending = (released - deferred) or None
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """Collect every sub-connector's handshake metadata, so that the
