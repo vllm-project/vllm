@@ -286,6 +286,8 @@ class TestAsyncLookupManager:
         mgr = PausedLookup(existing)
         try:
             assert mgr.lookup(key, _ctx("req_a")) is None
+            # Same batch as the paused probe, so reset must skip it.
+            assert mgr.lookup(_key(3), _ctx("req_c")) is None
             mgr.flush()
             assert probe_started.wait(timeout=5)
             assert mgr._lookup_state[key].phase is LookupPhase.IN_FLIGHT
@@ -311,7 +313,7 @@ class TestAsyncLookupManager:
             release_probe.set()
             mgr.shutdown()
 
-        assert mgr.batch_lookup_calls == (2 if reset else 1)
+        assert mgr.batch_lookup_calls == 2
 
     @pytest.mark.parametrize(
         "reclaim_at_shutdown", [False, True], ids=["flush", "shutdown"]

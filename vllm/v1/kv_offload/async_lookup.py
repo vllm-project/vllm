@@ -100,6 +100,8 @@ class AsyncLookupManager(ABC):
         # Results from an older state must not be applied after cleanup removes
         # and recreates a key.
         self._next_generation = 0
+        # Probes with an older generation were queued before the last reset().
+        self._reset_generation = 0
 
         # Accumulates (key, req_context, generation) triples during lookup().
         # Flushed as one queue item per step by flush().
@@ -259,8 +261,8 @@ class AsyncLookupManager(ABC):
             if not state.request_ids:
                 del self._lookup_state[key]
                 continue
-            # Generations are opaque identity tokens compared for equality
-            # only, so bumping one key cannot affect another key's results.
+            # Results match on the exact generation, so bumping one key
+            # cannot affect another key's results.
             state.generation = self._next_generation
             self._next_generation += 1
             state.result = True
@@ -284,6 +286,7 @@ class AsyncLookupManager(ABC):
         self._lookup_state.clear()
         self._req_keys.clear()
         self._lookup_batch.clear()
+        self._reset_generation = self._next_generation
         while True:
             try:
                 self._lookup_queue.get_nowait()
@@ -318,6 +321,8 @@ class AsyncLookupManager(ABC):
                 continue
 
             for req_context, entries in batches.values():
+                if entries[0][1] < self._reset_generation:
+                    continue
                 keys = [key for key, _ in entries]
                 try:
                     hits = list(self.batch_lookup(keys, req_context))
