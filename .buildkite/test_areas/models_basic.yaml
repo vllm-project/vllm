@@ -903,6 +903,8 @@ steps:
   - tests/models/deepseek_v41/nvidia/specialized_decode/test_sparse_mla_cute.py
   - tests/models/deepseek_v41/nvidia/specialized_decode/test_all_gather.py
   - tests/distributed/test_custom_all_reduce.py
+  - vllm/distributed/device_communicators/custom_all_reduce.py
+  - csrc/custom_all_reduce.cuh
   - tests/kernels/test_engram.py
   - tests/kernels/core/test_fused_q_kv_rmsnorm.py
   - tests/single_rank_group.py
@@ -919,7 +921,7 @@ steps:
   - pytest -v -s tests/models/deepseek_v41/nvidia/specialized_decode/test_decode_topk.py
   - pytest -v -s tests/models/deepseek_v41/nvidia/specialized_decode/test_sparse_mla_cute.py
   - pytest -v -s tests/models/deepseek_v41/nvidia/specialized_decode/test_all_gather.py
-  - pytest -v -s tests/distributed/test_custom_all_reduce.py -k all_reduce_mhc
+  - pytest -v -s tests/distributed/test_custom_all_reduce.py -k "all_reduce_mhc or chunked or bitwise or symm_mem"
   - pytest -v -s tests/kernels/test_engram.py
   - pytest -v -s tests/kernels/core/test_fused_q_kv_rmsnorm.py
 

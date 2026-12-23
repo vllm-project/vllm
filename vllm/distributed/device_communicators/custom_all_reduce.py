@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import contextmanager
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import torch
 import torch.distributed as dist
@@ -11,6 +11,7 @@ from torch.distributed import ProcessGroup
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.distributed.device_communicators.all_reduce_utils import (
+    CUSTOM_ALL_REDUCE_BATCH_INVARIANT_CONFIGS,
     CUSTOM_ALL_REDUCE_MAX_SIZES,
     gpu_p2p_access_check,
 )
@@ -20,6 +21,7 @@ from vllm.distributed.device_communicators.nvlink_fabric import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
 
 try:
     ops.meta_size()
@@ -120,6 +122,11 @@ from vllm.distributed.utils import is_weak_contiguous  # noqa: E402
 class CustomAllreduce:
     _SUPPORTED_WORLD_SIZES = [2, 4, 6, 8, 16]
     batch_invariant = False
+    symm_mem_buffers = False
+    _SYMM_MEM_DATA_ALIGNMENT = 4096
+    # All-reduce kernel launch config; -1 keeps the kernel's default.
+    block_limit = -1
+    one_stage_max_bytes = -1
     _DEFAULT_ALL_GATHER_MAX_SIZE = 2 * 1024 * 1024
     _DEFAULT_MNNVL_ALL_GATHER_MAX_SIZES = {
         2: 8 * 1024 * 1024,
@@ -162,7 +169,8 @@ class CustomAllreduce:
         It is the caller's responsibility to make sure each communicator
         is bound to a unique device. CUDA IPC collectives require all ranks
         to be on the same node; cross-node groups only support MNNVL
-        all-gather and reduce-scatter.
+        all-gather and reduce-scatter, plus the all-reduce on symmetric
+        memory buffers under batch invariance.
 
         """
         self._IS_CAPTURING = False
@@ -189,6 +197,10 @@ class CustomAllreduce:
         self.mnnvl_multimem_rs_multicast_ptr = 0
         self.mnnvl_only = False
         self.batch_invariant = envs.VLLM_BATCH_INVARIANT
+        self.symm_mem_buffers = False
+        self.symm_mem_buffer: torch.Tensor | None = None
+        self.symm_mem_handle = None
+        self.symm_mem_peer_buffers: list[torch.Tensor] | None = None
 
         if not custom_ar:
             # disable because of missing custom allreduce library
@@ -303,27 +315,53 @@ class CustomAllreduce:
                 "warning, specify disable_custom_all_reduce=True explicitly."
             )
             return
+        if same_node and current_platform.is_cuda():
+            max_size = self._init_launch_config(device.index, world_size, max_size)
 
         self.disabled = False
         # Buffers memory are owned by this Python class and passed to C++.
         # Metadata composes of two parts: metadata for synchronization and a
-        # temporary buffer for storing intermediate allreduce results.
-        if same_node:
-            self.meta_ptrs = self.create_shared_buffer(
-                ops.meta_size() + max_size, group=group, uncached=True
-            )
-        else:
-            meta_ptr, _ = ops.allocate_shared_buffer_and_handle(ops.meta_size())
-            self.meta_ptrs = [meta_ptr] * world_size
+        # temporary buffer for storing intermediate allreduce results. The
+        # 2-stage kernel stores this rank's part of an input of at most
+        # max_size bytes there; the last rank's part has up to world_size - 1
+        # more 16-byte packs.
+        meta_size = ops.meta_size() + max_size // world_size + 16 * world_size
         # This is a pre-registered IPC buffer. In eager mode, input tensors
         # are first copied into this buffer before the operation is performed
         legacy_buffer_size = max(max_size, max_all_gather_size, max_reduce_scatter_size)
-        if same_node:
+        # CUDA IPC handles cannot map peers on other nodes, but symmetric
+        # memory can within one NVLink fabric. Batch invariance needs this
+        # fixed-order all-reduce there; otherwise faster backends handle it.
+        symm_mem_ptrs = None
+        if (
+            self.batch_invariant
+            and topology is SymmetricMemoryTopology.CROSS_NODE_NVLINK
+            and world_size <= 8
+            and torch_symm_mem is not None
+        ):
+            # Under batch invariance, cross-node all-gathers use the MNNVL
+            # buffer and reduce-scatters use NCCL, so only the all-reduce
+            # uses the data buffer.
+            symm_mem_ptrs = self._create_symm_mem_buffers(meta_size, max_size)
+        if symm_mem_ptrs is not None:
+            self.meta_ptrs, self.buffer_ptrs = symm_mem_ptrs
+            self.symm_mem_buffers = True
+            # Every rank's buffers are mapped, as on fully connected GPUs.
+            fully_connected = True
+            # Graph buffers cannot be IPC-registered across nodes, so graph
+            # capture copies inputs into the registered buffer too.
+            self._capture_registered = False
+        elif same_node:
+            self.meta_ptrs = self.create_shared_buffer(
+                meta_size, group=group, uncached=True
+            )
             self.buffer_ptrs = self.create_shared_buffer(
                 legacy_buffer_size,
                 group=group,
             )
         else:
+            meta_ptr, _ = ops.allocate_shared_buffer_and_handle(ops.meta_size())
+            self.meta_ptrs = [meta_ptr] * world_size
             buffer_ptr, _ = ops.allocate_shared_buffer_and_handle(legacy_buffer_size)
             self.buffer_ptrs = [buffer_ptr] * world_size
         # This stores tuples of pointers to IPC buffers from all ranks.
@@ -370,6 +408,127 @@ class CustomAllreduce:
             )
             self.close()
             self.disabled = True
+        elif self.symm_mem_buffers:
+            logger.info_once(
+                "Custom all-reduce runs on symmetric memory buffers across "
+                "the nodes of an NVLink fabric.",
+                scope="global",
+            )
+
+    def _create_symm_mem_buffers(
+        self, meta_bytes: int, buffer_bytes: int
+    ) -> tuple[list[int], list[int]] | None:
+        """Allocate the signal area and scratch, then the data buffer, in one
+        symmetric memory allocation and return every rank's pointers to the
+        signal area and to the data buffer, in group rank order."""
+        meta_bytes = round_up(meta_bytes, self._SYMM_MEM_DATA_ALIGNMENT)
+        allocation = self._alloc_symm_mem_all_ranks(
+            meta_bytes + buffer_bytes, "Custom all-reduce", map_peers=True
+        )
+        if allocation is None:
+            return None
+        self.symm_mem_buffer, self.symm_mem_handle, self.symm_mem_peer_buffers = (
+            allocation
+        )
+        meta_ptrs = [buffer.data_ptr() for buffer in self.symm_mem_peer_buffers]
+        return meta_ptrs, [ptr + meta_bytes for ptr in meta_ptrs]
+
+    def _alloc_symm_mem_all_ranks(
+        self, nbytes: int, name: str, *, map_peers: bool = False
+    ) -> tuple[torch.Tensor, Any, list[torch.Tensor]] | None:
+        """Allocate a multicast-capable symmetric memory buffer, rendezvous,
+        and zero its signal area (the first ops.meta_size() bytes). With
+        map_peers, also return every rank's buffer in group rank order.
+
+        Returns None on every rank if any rank fails: the rendezvous and the
+        kernels wait for all ranks, so the ranks must agree.
+        """
+        assert torch_symm_mem is not None
+        buffer = None
+        try:
+            buffer = torch_symm_mem.empty(nbytes, dtype=torch.uint8, device=self.device)
+        except RuntimeError as error:
+            logger.debug("%s symmetric-memory allocation failed: %s", name, error)
+        if not _all_ranks_true(self.group, buffer is not None):
+            logger.warning_once(
+                f"{name} symmetric-memory allocation failed on at least one "
+                "rank; falling back to NCCL.",
+                scope="global",
+            )
+            return None
+        assert buffer is not None
+
+        handle = None
+        peer_buffers: list[torch.Tensor] = []
+        try:
+            handle = torch_symm_mem.rendezvous(buffer, self.symm_mem_group.group_name)
+            if handle is not None:
+                if map_peers:
+                    peer_buffers = [
+                        handle.get_buffer(
+                            peer, (nbytes,), torch.uint8, storage_offset=0
+                        )
+                        for peer in range(dist.get_world_size(group=self.group))
+                    ]
+                buffer[: ops.meta_size()].zero_()
+                torch.accelerator.synchronize()
+        except RuntimeError as error:
+            logger.debug("%s symmetric-memory rendezvous failed: %s", name, error)
+            handle = None
+        if not _all_ranks_true(
+            self.group,
+            handle is not None and bool(handle.multicast_ptr),
+        ):
+            logger.warning_once(
+                f"{name} symmetric-memory rendezvous failed on at least one "
+                "rank; falling back to NCCL.",
+                scope="global",
+            )
+            return None
+        assert handle is not None
+        return buffer, handle, peer_buffers
+
+    def _init_launch_config(
+        self, device_index: int, world_size: int, max_size: int
+    ) -> int:
+        """Set the all-reduce kernel's block limit and 1-stage cutoff (-1 keeps
+        the kernel's default) and return max_size, the chunk and buffer size,
+        from CUSTOM_ALL_REDUCE_BATCH_INVARIANT_CONFIGS.
+
+        None of them changes the results: each element is still summed by one
+        thread, over the ranks in rank order, by either kernel. The kernel
+        hangs unless every rank launches the same kernel with the same number
+        of blocks on the same chunks, so the ranks take the smallest of their
+        values.
+        """
+        local = [-1, max_size, -1]
+        capability = current_platform.get_device_capability(device_index)
+        if self.batch_invariant and capability is not None:
+            entry = CUSTOM_ALL_REDUCE_BATCH_INVARIANT_CONFIGS.get(
+                capability.as_version_str(), {}
+            ).get(world_size)
+            if entry is not None:
+                block_limit, bi_max_size, one_stage_max_bytes = entry
+                num_sms = current_platform.num_compute_units(device_index)
+                local = [
+                    min(block_limit, num_sms),
+                    max(max_size, bi_max_size),
+                    one_stage_max_bytes,
+                ]
+
+        config = torch.tensor(local, dtype=torch.int64)
+        dist.all_reduce(config, op=dist.ReduceOp.MIN, group=self.group)
+        agreed = config.tolist()
+        if agreed != local:
+            logger.warning(
+                "Ranks disagree on the custom all-reduce block limit, max size "
+                "or 1-stage cutoff (this rank: %s); using %s, with -1 for the "
+                "default.",
+                local,
+                agreed,
+            )
+        self.block_limit, max_size, self.one_stage_max_bytes = agreed
+        return max_size
 
     def _init_mnnvl_buffer(self, stage_size: int) -> None:
         if torch_symm_mem is None or not current_platform.is_cuda():
@@ -431,45 +590,14 @@ class CustomAllreduce:
         if not self.mnnvl_multimem_rs_supported:
             return
 
-        assert torch_symm_mem is not None
-        buffer = None
         signal_size = ops.meta_size()
-        try:
-            buffer = torch_symm_mem.empty(
-                signal_size + self.max_mnnvl_multimem_reduce_scatter_size,
-                dtype=torch.uint8,
-                device=self.device,
-            )
-        except RuntimeError as error:
-            logger.debug("MNNVL multimem RS allocation failed: %s", error)
-        if not _all_ranks_true(self.group, buffer is not None):
-            logger.warning_once(
-                "MNNVL multimem reduce-scatter symmetric-memory allocation "
-                "failed on at least one rank; falling back to NCCL.",
-                scope="global",
-            )
+        allocation = self._alloc_symm_mem_all_ranks(
+            signal_size + self.max_mnnvl_multimem_reduce_scatter_size,
+            "MNNVL multimem reduce-scatter",
+        )
+        if allocation is None:
             return
-        assert buffer is not None
-
-        handle = None
-        try:
-            handle = torch_symm_mem.rendezvous(buffer, self.symm_mem_group.group_name)
-            if handle is not None:
-                buffer[:signal_size].zero_()
-                torch.accelerator.synchronize()
-        except RuntimeError as error:
-            logger.debug("MNNVL multimem RS rendezvous failed: %s", error)
-        if not _all_ranks_true(
-            self.group,
-            handle is not None and bool(handle.multicast_ptr),
-        ):
-            logger.warning_once(
-                "MNNVL multimem reduce-scatter symmetric-memory rendezvous "
-                "failed on at least one rank; falling back to NCCL.",
-                scope="global",
-            )
-            return
-        assert handle is not None
+        buffer, handle, _ = allocation
 
         self.mnnvl_multimem_rs_buffer = buffer
         self.mnnvl_multimem_rs_handle = handle
@@ -514,7 +642,9 @@ class CustomAllreduce:
         ops.register_graph_buffers(self._ptr, handles, offsets)
 
     def should_custom_ar(self, inp: torch.Tensor):
-        if self.disabled or self.mnnvl_only or self.world_size > 8:
+        if self.disabled or self.world_size > 8:
+            return False
+        if self.mnnvl_only and not self.symm_mem_buffers:
             return False
         if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             return False
@@ -557,11 +687,18 @@ class CustomAllreduce:
         self, inp: torch.Tensor, out: torch.Tensor, registered: bool
     ) -> None:
         if registered:
-            ops.all_reduce(self._ptr, inp, out, 0, 0)
+            reg_buffer, reg_buffer_size = 0, 0
         else:
-            ops.all_reduce(
-                self._ptr, inp, out, self.buffer_ptrs[self.rank], self.max_size
-            )
+            reg_buffer, reg_buffer_size = self.buffer_ptrs[self.rank], self.max_size
+        ops.all_reduce(
+            self._ptr,
+            inp,
+            out,
+            reg_buffer,
+            reg_buffer_size,
+            self.block_limit,
+            self.one_stage_max_bytes,
+        )
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor | None:
         """The main allreduce API that provides support for cuda graph."""
@@ -736,8 +873,14 @@ class CustomAllreduce:
             if ops is not None:
                 ops.dispose(self._ptr)
             self._ptr = 0
-            self.free_shared_buffer(self.meta_ptrs, rank=self.rank)
-            self.free_shared_buffer(self.buffer_ptrs, rank=self.rank)
+            if self.symm_mem_buffers:
+                self.symm_mem_buffers = False
+                self.symm_mem_peer_buffers = None
+                self.symm_mem_handle = None
+                self.symm_mem_buffer = None
+            else:
+                self.free_shared_buffer(self.meta_ptrs, rank=self.rank)
+                self.free_shared_buffer(self.buffer_ptrs, rank=self.rank)
             self.mnnvl_peer_buffers = None
             self.mnnvl_handle = None
             self.mnnvl_buffer = None

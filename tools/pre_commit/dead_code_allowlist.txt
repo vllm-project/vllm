@@ -54,6 +54,8 @@ vllm/distributed/device_communicators/cuda_communicator.py:unused-attribute:Cuda
 vllm/distributed/device_communicators/custom_all_reduce.py:unused-attribute:CustomAllreduce.mnnvl_handle
 vllm/distributed/device_communicators/custom_all_reduce.py:unused-attribute:CustomAllreduce.mnnvl_multimem_rs_handle
 vllm/distributed/device_communicators/custom_all_reduce.py:unused-attribute:CustomAllreduce.mnnvl_peer_buffers
+vllm/distributed/device_communicators/custom_all_reduce.py:unused-attribute:CustomAllreduce.symm_mem_buffer
+vllm/distributed/device_communicators/custom_all_reduce.py:unused-attribute:CustomAllreduce.symm_mem_handle
 vllm/distributed/device_communicators/mnnvl_compat.py:unused-method:CustomCommunicator.Get_rank
 vllm/distributed/device_communicators/mnnvl_compat.py:unused-method:CustomCommunicator.allgather
 vllm/distributed/device_communicators/mnnvl_compat.py:unused-method:CustomCommunicator.bcast

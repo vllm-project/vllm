@@ -3479,8 +3479,18 @@ def all_reduce(
     out: torch.Tensor,
     reg_buffer: int,
     reg_buffer_sz_bytes: int,
+    block_limit: int = -1,
+    one_stage_max_bytes: int = -1,
 ) -> None:
-    torch.ops._C_custom_ar.all_reduce(fa, inp, out, reg_buffer, reg_buffer_sz_bytes)
+    torch.ops._C_custom_ar.all_reduce(
+        fa,
+        inp,
+        out,
+        reg_buffer,
+        reg_buffer_sz_bytes,
+        block_limit,
+        one_stage_max_bytes,
+    )
 
 
 def custom_all_gather(
