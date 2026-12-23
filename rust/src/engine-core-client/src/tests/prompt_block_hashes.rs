@@ -5,8 +5,9 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::prompt_block_hasher::tests::{SHA256_CBOR_NONE_HASH, SHA256_NONE_HASH};
-use crate::prompt_block_hasher::{PrefixHashConfig, PromptBlockHasher};
+use crate::protocol::handshake::PrefixHashConfig;
 use crate::protocol::lora::LoraRequest;
 use crate::protocol::request::{BlockHash, EngineCoreRequest};
 
