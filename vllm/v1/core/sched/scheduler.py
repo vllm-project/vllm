@@ -1205,6 +1205,10 @@ class Scheduler(SchedulerInterface):
             max_async_kv_loads = (
                 self.scheduler_config.max_async_kv_loads_per_step or float("inf")
             )
+            # Connectors need the lookup even for a prefill that is deferred.
+            skip_deferred_lookups = (
+                defer_prefills and self.connector is None and self.ec_connector is None
+            )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
             while True:
@@ -1290,15 +1294,11 @@ class Scheduler(SchedulerInterface):
                         )
                         max_cache_hit_length = max(0, max_cache_hit_length - 1)
                     if (
-                        defer_prefills
-                        and self.connector is None
-                        and self.ec_connector is None
-                        and not self.kv_cache_manager.may_hit_all_but_last_token(
-                            request, max_cache_hit_length
-                        )
+                        skip_deferred_lookups
+                        and (request.num_tokens - 1) % self.hash_block_size
                     ):
-                        # Deferred below whatever the hit: skip the lookup, which
-                        # would repeat on every throttled step.
+                        # Hits end on hash block boundaries, so none leaves a
+                        # single token: the prefill is deferred below anyway.
                         break
                     (
                         new_computed_blocks,

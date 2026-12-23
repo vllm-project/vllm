@@ -1619,8 +1619,8 @@ def test_throttled_step_admits_only_one_token_left(num_tokens: int, admitted: bo
 
 def test_throttled_step_does_not_walk_deferred_prefix(monkeypatch):
     """The head of the queue is deferred again on every throttled step, so that must
-    not cost one probe per cached block of its prompt."""
-    scheduler = _setup_waiting_behind_decode(16 * 64 + 1, cached_tokens=16 * 63)
+    not cost a walk over the cached blocks of its prompt."""
+    scheduler = _setup_waiting_behind_decode(16 * 64 + 8, cached_tokens=16 * 63)
     probes = []
     get_cached_block = BlockPool.get_cached_block
 
@@ -1632,7 +1632,7 @@ def test_throttled_step_does_not_walk_deferred_prefix(monkeypatch):
     output = scheduler.schedule(throttle_prefills=True)
 
     assert output.num_scheduled_tokens == {"decoding": 1}
-    assert len(probes) <= 1
+    assert not probes
 
 
 def _setup_cache_aware(num_tokens: int = 48, **kwargs):
