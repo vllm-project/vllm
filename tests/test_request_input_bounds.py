@@ -170,7 +170,6 @@ def test_rejected_mm_request_invalidates_sender_cache(monkeypatch):
 def test_routed_experts_offset_validated_before_engine_submission(offset):
     """Reject invalid offsets even when routed-expert output is disabled."""
     processor = Mock(spec=InputProcessor)
-    processor.diffusion_config = None
     processor.tokenizer = None
     processor.generation_config_fields = {}
     processor.renderer = Mock()
@@ -200,7 +199,6 @@ def _process_inputs_with_max_model_len(
     params: SamplingParams, max_model_len: int = 2048
 ):
     processor = Mock(spec=InputProcessor)
-    processor.diffusion_config = None
     processor.tokenizer = None
     processor.generation_config_fields = {}
     processor.renderer = Mock()

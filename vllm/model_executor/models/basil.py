@@ -515,6 +515,10 @@ class BasilDecodeStates:
         self.sigma_table = (-alpha.log()).to(torch.bfloat16).float()
         self.sigma_table[cl] = 0.0
         self.block = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
+        # Where a request's output ends: its last block may not be a whole one.
+        self.end_np = np.full(max_num_reqs, max_model_len, dtype=np.int64)
+        self.end = torch.zeros_like(self.block)
+        self.pad_token_id = config.pad_token_id
         # A block freezes one position in its first pass, then at most k + 1 in
         # each, and ends with a clean pass.
         min_passes = 2 + -(-(cl - 1) // (k + 1))
@@ -525,6 +529,12 @@ class BasilDecodeStates:
         chain = torch.arange(k + 1, device=device)[:, None]
         swap = chain[: max(k - 1, 0)]
         self.fills = torch.cat([guess < chain, (guess < swap) | (guess == swap + 1)])
+
+    def start_tokens(self, slots: torch.Tensor, block: torch.Tensor) -> torch.Tensor:
+        """The blocks' first canvases: noise, then pads past the output's end."""
+        pos = block[:, None] * self.canvas_length + self.noise.block_pos
+        tokens = self.noise.start_tokens(slots, block)
+        return tokens.masked_fill(pos >= self.end[slots, None], self.pad_token_id)
 
     def canvases(self, slots: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The slots' canvases and the positions their guesses fill."""
@@ -573,13 +583,16 @@ class BasilDecodeStates:
 
     def reset(self, slots_np: np.ndarray) -> torch.Tensor:
         """Start the slots' first blocks with no position frozen."""
-        slots, block = async_tensor_h2d(
-            np.stack([slots_np, self.noise.first_block[slots_np]]),
+        slots, block, end = async_tensor_h2d(
+            np.stack(
+                [slots_np, self.noise.first_block[slots_np], self.end_np[slots_np]]
+            ),
             device=self.canvas.device,
             dtype=torch.int64,
         )
         self.block[slots] = block
-        self.canvas[slots] = self.noise.start_tokens(slots, block)
+        self.end[slots] = end
+        self.canvas[slots] = self.start_tokens(slots, block)
         self.frozen[slots] = False
         self.is_commit[slots] = False
         self.num_guessed[slots] = 0
@@ -639,11 +652,13 @@ class BasilModelState(ModelState):
             )
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
-        prompt = new_req_data.prompt_token_ids
-        assert prompt is not None and new_req_data.sampling_params is not None
+        prompt, params = new_req_data.prompt_token_ids, new_req_data.sampling_params
+        assert prompt is not None and params is not None
+        assert params.max_tokens is not None
+        self.states.end_np[req_index] = len(prompt) + params.max_tokens
         self.states.noise.add_request(
             req_index,
-            new_req_data.sampling_params.seed,
+            params.seed,
             prompt,
             len(new_req_data.prefill_token_ids) - len(prompt),
         )
@@ -913,7 +928,8 @@ class BasilSampler:
         cl, k = states.canvas_length, states.num_guesses
         width = states.num_canvases * cl
         device = latents.device
-        valid_len = num_logits.clamp_max(cl)
+        output_left = states.end[slots] - states.block[slots] * cl
+        valid_len = torch.minimum(num_logits, output_left).clamp(0, cl)
         pos = torch.arange(cl, device=device)
         valid = pos < valid_len[:, None]
         is_commit = states.is_commit[slots]
@@ -965,7 +981,7 @@ class BasilSampler:
 
         commit = is_commit[:, None]
         block = states.block[slots] + is_commit
-        fresh = states.noise.start_tokens(slots, block)
+        fresh = states.start_tokens(slots, block)
         states.canvas[slots] = torch.where(commit, fresh, canvas)
         states.block[slots] = block
         states.frozen[slots] = frozen & ~commit

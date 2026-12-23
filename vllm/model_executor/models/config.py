@@ -1081,25 +1081,12 @@ class BasilDiffusionOptions(DiffusionModelOptions):
                 parameter=names[0],
             )
 
-    def pad_prompt(
-        self, prompt_token_ids: list[int], hf_config: "PreTrainedConfig"
-    ) -> list[int]:
+    def prompt_pads(self, prompt_len: int, hf_config: "PreTrainedConfig") -> list[int]:
         """Left-pad to whole blocks, as in the reference; the pads are attended."""
-        pad = -len(prompt_token_ids) % hf_config.block_size
-        return [hf_config.pad_token_id] * pad + prompt_token_ids
+        return [hf_config.pad_token_id] * (-prompt_len % hf_config.block_size)
 
 
 class BasilForBlockDiffusionConfig(VerifyAndUpdateConfig):
-    @staticmethod
-    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        # The checkpoints keep their tokenizer in a subfolder.
-        if model_config.tokenizer == model_config.model:
-            from vllm.transformers_utils.repo_utils import get_subfolder_path
-
-            model_config.tokenizer = get_subfolder_path(
-                model_config.model, "tokenizer", revision=model_config.revision
-            )
-
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.config.scheduler import SchedulerConfig

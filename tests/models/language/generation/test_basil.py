@@ -82,16 +82,24 @@ def canvas_noise(states, slots, width, dim):
     return noise
 
 
-@pytest.mark.parametrize("valid", [4, 3], ids=["full", "cut_by_max_model_len"])
-def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
+@pytest.mark.parametrize(
+    "num_logits,max_tokens",
+    [(4, 60), (3, 60), (4, 3)],
+    ids=["full", "cut_by_max_model_len", "cut_by_max_tokens"],
+)
+def test_stepwise_sampler_freezes_one_token_per_pass(
+    eager_sampler, num_logits, max_tokens
+):
     """Each denoising pass freezes the open position whose top token is most
     likely, keeping noise elsewhere and handing its latent to the next pass;
     the clean pass, drawing the loop noise a prefill of the block would after
-    preemption, then emits the block and the next block starts as noise."""
-    cl, dim = 4, 8
+    preemption, then emits the block and the next block starts as noise. As in
+    the reference, the request's last block holds pads past max_tokens."""
+    cl, dim, valid = 4, 8, min(num_logits, max_tokens)
     config = BasilConfig(vocab_size=16, dim=dim, block_size=cl)
     states = BasilDecodeStates(2, config, 1, 64, torch.float32, torch.device("cpu"))
     states.noise.add_request(1, 0, [1, 1, 1, 5], 0)
+    states.end_np[1] = 4 + max_tokens
     draft_tokens = torch.zeros(2, cl, dtype=torch.int64)
     sigmas = []
 
@@ -111,23 +119,25 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
     sampler.step(torch.empty(0, dim), np.array([1]), np.array([0]))
     noise = states.canvas[1].clone()
     assert torch.equal(draft_tokens[1], noise)
-    latents = torch.randn(valid, dim)
+    assert noise[max_tokens:].eq(config.pad_token_id).all()
+    latents = torch.randn(num_logits, dim)
     expected = noise.clone()
     for k in range(valid):
-        slots, num_logits = np.array([1, 0]), np.array([valid, 0])
+        slots = np.array([1, 0])
         states.noise.add_seeds(slots)
-        sampled, num_sampled = sampler.step(latents, slots, num_logits)
+        sampled, num_sampled = sampler.step(latents, slots, np.array([num_logits, 0]))
         assert num_sampled.tolist() == [0, 0]
         expected[valid - 1 - k] = 10 + valid - 1 - k
         assert torch.equal(states.canvas[1], expected)
         assert torch.equal(draft_tokens[1], expected)
         latent_kept = k < valid - 1
-        assert torch.allclose(states.loophole[1, :valid], norm(latents) * latent_kept)
+        kept = states.loophole[1, :num_logits]
+        assert torch.allclose(kept, norm(latents) * latent_kept)
     clean = states.noise.clean_noise(
         torch.tensor([1] * valid), cl + torch.arange(valid)
     )
     assert torch.equal(canvas_noise(states, [1], valid, dim), clean)
-    sampled, num_sampled = sampler.step(latents, np.array([1]), np.array([valid]))
+    sampled, num_sampled = sampler.step(latents, np.array([1]), np.array([num_logits]))
     assert num_sampled.tolist() == [valid]
     assert sampled[0, :valid].tolist() == list(range(10, 10 + valid))
     assert sigmas == [*states.sigma_table[:valid].tolist(), 0.0]
@@ -170,7 +180,7 @@ def test_seeds_draw_the_reference_noise(eager_sampler):
     which a CUDA `torch.Generator` runs."""
     config = BasilConfig()
     noise = BasilNoise(1, config, 33, 128, torch.float32, torch.device("cpu"))
-    prompt = BasilDiffusionOptions().pad_prompt(list(range(100, 170)), config)
+    prompt = BasilDiffusionOptions().prompt_pads(70, config) + list(range(100, 170))
     noise.add_request(0, 42, prompt, 0)
     noise.add_seeds(np.array([0]))
     start = noise.start_tokens(torch.tensor([0]), torch.tensor([3]))[0, :6]
@@ -242,9 +252,11 @@ def test_seeds_are_ready_for_the_fastest_decode(eager_sampler, num_canvases):
 
 
 @pytest.mark.parametrize(
-    "num_logits", [64, 8, 5], ids=["full", "one_canvas", "cut_canvas"]
+    "num_logits,max_tokens",
+    [(64, 60), (64, 5), (8, 60), (5, 60)],
+    ids=["full", "cut_by_max_tokens", "one_canvas", "cut_canvas"],
 )
-def test_lossless_sampler_matches_stepwise(eager_sampler, num_logits):
+def test_lossless_sampler_matches_stepwise(eager_sampler, num_logits, max_tokens):
     """Lossless decoding keeps a guess only when the canvas holding the
     guesses before it picks it, and draws each canvas the loop noise of the
     stepwise pass that fixed as many positions, so with a model that reads
@@ -275,6 +287,7 @@ def test_lossless_sampler_matches_stepwise(eager_sampler, num_logits):
         sampler = BasilSampler(compute_logits, norm, states, draft_tokens)
         for slot in range(num_reqs):
             states.noise.add_request(slot, slot, [slot], 0)
+            states.end_np[slot] = max_tokens
         states.noise.add_seeds(np.arange(num_reqs))
         sampler.step(torch.empty(0, vocab), np.arange(num_reqs), np.zeros(num_reqs))
         blocks: dict[int, list[int]] = {}
@@ -300,7 +313,8 @@ def test_lossless_sampler_matches_stepwise(eager_sampler, num_logits):
     stepwise, stepwise_passes = decode(1, min(num_logits, cl))
     lossless, lossless_passes = decode(8, num_logits)
     assert lossless == stepwise
-    assert all(len(block) == min(num_logits, cl) for block in stepwise.values())
+    block_len = min(num_logits, cl, max_tokens)
+    assert all(len(block) == block_len for block in stepwise.values())
     if num_logits == 8 * cl:
         assert lossless_passes < stepwise_passes
     else:
@@ -355,32 +369,54 @@ def test_lossless_mode_config(mode, backend, max_num_seqs):
     assert compile_sizes == ([32] if mode == "stepwise" else [])
 
 
+def _preprocess(prompt_token_ids, **params):
+    """A request as the engine prepares it, whichever frontend sent it."""
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.v1.engine import EngineCoreRequest
+    from vllm.v1.engine.core import EngineCore
+
+    core = object.__new__(EngineCore)
+    core.vllm_config = VllmConfig(model_config=ModelConfig(MODEL, max_model_len=1000))
+    core.mm_receiver_cache = None
+    core.request_block_hasher = None
+    core.prefix_hash_config = None
+    request = EngineCoreRequest(
+        request_id="0",
+        prompt_token_ids=prompt_token_ids,
+        mm_features=None,
+        sampling_params=SamplingParams(max_tokens=8, **params),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    return core.preprocess_add_request(request)[0]
+
+
+@pytest.mark.parametrize("from_wire", [False, True])
 @pytest.mark.parametrize(
     "prompt_len,padded_len", [(1, 32), (32, 32), (70, 96), (995, None)]
 )
-def test_prompts_are_padded_to_whole_blocks(prompt_len, padded_len):
+def test_prompts_are_padded_to_whole_blocks(prompt_len, padded_len, from_wire):
     """Prompts are served left-padded to whole blocks, as Basil was trained,
     without changing the caller's; one that then leaves no room is rejected."""
-    from vllm.config import ModelConfig, VllmConfig
-    from vllm.inputs.engine import tokens_input
-    from vllm.v1.engine.input_processor import InputProcessor
-
-    config = VllmConfig(model_config=ModelConfig(MODEL, max_model_len=1000))
-    prompt = tokens_input(list(range(100, 100 + prompt_len)))
-
-    def process():
-        return InputProcessor(config).process_inputs(
-            "0", prompt, SamplingParams(max_tokens=8), ("generate",)
-        )
-
+    token_ids = list(range(100, 100 + prompt_len))
+    prompt = np.array(token_ids, dtype=np.int32) if from_wire else token_ids.copy()
     if padded_len is None:
-        with pytest.raises(VLLMValidationError, match="length 1024"):
-            process()
+        with pytest.raises(VLLMValidationError, match="1024 tokens"):
+            _preprocess(prompt)
         return
-    token_ids = process().prompt_token_ids
-    pad = padded_len - prompt_len
-    assert token_ids == [1] * pad + prompt["prompt_token_ids"]
-    assert len(prompt["prompt_token_ids"]) == prompt_len
+    request = _preprocess(prompt)
+    assert request.prompt_token_ids == [1] * (padded_len - prompt_len) + token_ids
+    assert request.num_prompt_tokens == padded_len
+    assert list(prompt) == token_ids
+
+
+def test_engine_rejects_unsupported_options():
+    """The Rust frontend does not run the Python frontend's checks."""
+    with pytest.raises(VLLMValidationError, match="does not support logprobs"):
+        _preprocess([5], logprobs=1)
 
 
 @pytest.mark.parametrize(

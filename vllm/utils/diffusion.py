@@ -7,11 +7,12 @@ from typing import TYPE_CHECKING
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import _SAMPLING_EPS
+from vllm.utils.collection_utils import as_list
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig
-    from vllm.inputs.engine import SingletonInput
+    from vllm.config import VllmConfig
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.engine import EngineCoreRequest
 
 
 def _model_options(diffusion_config: DiffusionConfig | None) -> DiffusionModelOptions:
@@ -22,18 +23,29 @@ def _model_options(diffusion_config: DiffusionConfig | None) -> DiffusionModelOp
     return DiffusionModelOptions()
 
 
-def pad_diffusion_prompt(
-    prompt: "SingletonInput",
-    diffusion_config: DiffusionConfig,
-    model_config: "ModelConfig",
-) -> "SingletonInput":
-    """Pad a token prompt as the diffusion model's options ask."""
-    if prompt["type"] != "token":
-        return prompt
-    token_ids = _model_options(diffusion_config).pad_prompt(
-        prompt["prompt_token_ids"], model_config.hf_config
-    )
-    return {**prompt, "prompt_token_ids": token_ids}
+def prepare_diffusion_request(
+    vllm_config: "VllmConfig", request: "EngineCoreRequest"
+) -> None:
+    """Validate a request in the engine, as the Rust frontend does not, and pad
+    its prompt as the model's options ask."""
+    config, model_config = vllm_config.diffusion_config, vllm_config.model_config
+    params, prompt = request.sampling_params, request.prompt_token_ids
+    if params is None or prompt is None:
+        return
+    vocab_size = model_config.get_vocab_size()
+    validate_diffusion_sampling_params(params, config, vocab_size=vocab_size)
+    pads = _model_options(config).prompt_pads(len(prompt), model_config.hf_config)
+    if not pads:
+        return
+    request.prompt_token_ids = pads + as_list(prompt)
+    request.block_hashes = None
+    padded_len = len(request.prompt_token_ids)
+    if padded_len >= model_config.max_model_len:
+        raise VLLMValidationError(
+            f"The prompt takes {padded_len} tokens once padded, which leaves no room "
+            f"for output in the context length of {model_config.max_model_len} tokens.",
+            parameter="prompt",
+        )
 
 
 def validate_diffusion_sampling_params(
