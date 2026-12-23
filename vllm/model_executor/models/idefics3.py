@@ -779,6 +779,7 @@ class Idefics3ForConditionalGeneration(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         image_features = self.model.image_pixels_to_features(
             values["pixel_values"],

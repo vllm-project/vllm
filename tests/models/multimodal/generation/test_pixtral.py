@@ -91,15 +91,15 @@ def test_packed_sequence_metadata(backend: AttentionBackendEnum) -> None:
     )
 
     assert cu_seqlens.dtype == torch.int32
-    assert max_seqlen.dtype == torch.int32
+    assert isinstance(max_seqlen, int)
     if backend == AttentionBackendEnum.FLASHINFER:
-        assert max_seqlen.item() >= 6
+        assert max_seqlen >= 6
         assert sequence_lengths is not None
         assert sequence_lengths.dtype == torch.int32
         assert len(cu_seqlens) % 2 == 0
     else:
         expected_max_seqlen = 6 if backend == AttentionBackendEnum.FLASH_ATTN else 0
-        assert max_seqlen.item() == expected_max_seqlen
+        assert max_seqlen == expected_max_seqlen
         assert cu_seqlens.tolist() == [0, 4, 10]
         assert sequence_lengths is None
 
@@ -135,7 +135,7 @@ def test_packed_sequence_metadata_zero_length_padding(
         assert replay[2].shape == capture[2].shape
     else:
         assert replay[0].tolist() == [0, 4, 10, 10, 10]
-        assert replay[1].item() == 6
+        assert replay[1] == 6
 
 
 def test_packed_sequence_metadata_fp8_layout() -> None:

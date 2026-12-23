@@ -69,7 +69,7 @@ def _build_cu_seqlens_and_meta(
     num_heads: int,
     head_dim: int,
     fp8_padded_hidden_size: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, int, torch.Tensor]:
     """Build cu_seqlens, max_seqlen, sequence_lengths for a single sequence."""
     import numpy as np
 
@@ -85,11 +85,8 @@ def _build_cu_seqlens_and_meta(
         torch.device("cuda"),
     )
 
-    max_seqlen = torch.tensor(
-        MMEncoderAttention.compute_max_seqlen(
-            AttentionBackendEnum.FLASHINFER, cu_seqlens_np
-        ),
-        dtype=torch.int32,
+    max_seqlen = MMEncoderAttention.compute_max_seqlen(
+        AttentionBackendEnum.FLASHINFER, cu_seqlens_np
     )
 
     cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(

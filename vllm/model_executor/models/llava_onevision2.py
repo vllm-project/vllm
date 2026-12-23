@@ -958,7 +958,7 @@ class LlavaOnevision2VisionAttn(nn.Module):
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
         rotary_pos_emb: torch.Tensor,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x, _ = self.qkv(x)
@@ -1033,7 +1033,7 @@ class LlavaOnevision2VisionTowerBlock(nn.Module):
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
         rotary_pos_emb: torch.Tensor,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         attn_out = self.self_attn(
@@ -1251,9 +1251,8 @@ class LlavaOnevision2VisionTower(nn.Module):
         sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             self.attn_backend, cu_seqlens_np, self.device
         )
-        max_seqlen = torch.tensor(
-            MMEncoderAttention.compute_max_seqlen(self.attn_backend, cu_seqlens_np),
-            dtype=torch.int32,
+        max_seqlen = MMEncoderAttention.compute_max_seqlen(
+            self.attn_backend, cu_seqlens_np
         )
         cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
             self.attn_backend,

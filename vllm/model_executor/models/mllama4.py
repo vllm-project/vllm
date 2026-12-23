@@ -1036,6 +1036,7 @@ class Llama4ForConditionalGeneration(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         return self.encode_image_chunks(
             values["pixel_values"],

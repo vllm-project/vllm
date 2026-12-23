@@ -501,7 +501,6 @@ class KimiK25ForConditionalGeneration(
                 "pos_embeds",
                 "rope_freqs_cis",
                 "cu_seqlens",
-                "max_seqlen",
                 "merge_gather_idx",
             ],
             out_hidden_size=self.config.text_config.hidden_size,
@@ -613,17 +612,18 @@ class KimiK25ForConditionalGeneration(
         # budget, i.e. token_budget * kh * kw patches.
         # max_batch_size + 1 leaves a spare cu_seqlens slot so replay can
         # pad the tail with zero-length sequences.
-        metadata = self.vision_tower.prepare_encoder_cudagraph_metadata(
+        metadata, scalar_values = self.vision_tower.prepare_encoder_cudagraph_metadata(
             grid_thw_list,
             max_batch_size=max_batch_size + 1,
             max_seqlen_override=token_budget * kh * kw,
             device=device,
         )
 
-        values: dict[str, torch.Tensor] = {"pixel_values": dummy_pixel_values}
-        values.update({k: v for k, v in metadata.items() if v is not None})
+        values: dict[str, torch.Tensor] = metadata | {
+            "pixel_values": dummy_pixel_values
+        }
 
-        return EncoderCudaGraphCaptureInputs(values=values)
+        return EncoderCudaGraphCaptureInputs(values=values, scalar_values=scalar_values)
 
     def prepare_encoder_cudagraph_replay_buffers(
         self,
@@ -639,29 +639,34 @@ class KimiK25ForConditionalGeneration(
 
         # Unpadded: the manager pads the cu_seqlens tail with zero-length
         # sequences whose entries repeat the real total.
-        metadata = self.vision_tower.prepare_encoder_cudagraph_metadata(
+        metadata, _ = self.vision_tower.prepare_encoder_cudagraph_metadata(
             grid_thw_list,
             max_batch_size=None,
             device=pixel_values.device,
         )
 
-        values: dict[str, torch.Tensor | None] = {"pixel_values": pixel_values}
-        values.update(metadata)
+        values: dict[str, torch.Tensor | None] = metadata | {
+            "pixel_values": pixel_values
+        }
         return EncoderCudaGraphReplayBuffers(values=values)
 
     def encoder_cudagraph_forward(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         pixel_values = values.pop("pixel_values")
-        # Remaining keys (pos_embeds, rope_freqs_cis, cu_seqlens, max_seqlen,
+        # Remaining keys (pos_embeds, rope_freqs_cis, cu_seqlens,
         # merge_gather_idx, sequence_lengths) are consumed as encoder_metadata.
         encoder_metadata = values
 
         # Fast path: uses precomputed pos_embeds + merge_gather_idx.
         vt_output = self.vision_tower(
-            pixel_values, grid_thws=None, encoder_metadata=encoder_metadata
+            pixel_values,
+            grid_thws=None,
+            encoder_metadata=encoder_metadata,
+            encoder_scalar_metadata=scalar_values,
         )
         # vt_output: (total_output_tokens, kh*kw, vit_hidden_dim)
 

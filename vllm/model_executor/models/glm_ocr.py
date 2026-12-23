@@ -167,7 +167,7 @@ class GlmOcrVisionAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
-        max_seqlen: torch.Tensor | None = None,  # Only used for Flash Attention
+        max_seqlen: int | None = None,  # Only used for Flash Attention
         sequence_lengths: torch.Tensor | None = None,  # Only used for FlashInfer
     ) -> torch.Tensor:
         # [s, b, c] --> [s, b, head * 3 * head_dim]
@@ -340,9 +340,11 @@ class GlmOcrVisionTransformer(Glm4vVisionTransformer):
         self,
         x: torch.Tensor,
         grid_thw: torch.Tensor | list[list[int]],
+        *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
-        del encoder_metadata
+        del encoder_metadata, encoder_scalar_metadata
         if isinstance(grid_thw, list):
             grid_thw = torch.tensor(grid_thw, dtype=torch.int32)
 
@@ -364,14 +366,14 @@ class GlmOcrVisionTransformer(Glm4vVisionTransformer):
             out=cu_seqlens.new_empty(cu_seqlens.numel() + 1, pin_memory=PIN_MEMORY),
         )
         sequence_lengths = None
+        max_seqlen: int | None
         if self.attn_backend == AttentionBackendEnum.FLASHINFER:
             cu_seqlens_np = cu_seqlens.numpy()
             sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
                 self.attn_backend, cu_seqlens_np, self.device
             )
-            max_seqlen = torch.tensor(
-                MMEncoderAttention.compute_max_seqlen(self.attn_backend, cu_seqlens_np),
-                dtype=torch.int32,
+            max_seqlen = MMEncoderAttention.compute_max_seqlen(
+                self.attn_backend, cu_seqlens_np
             )
             cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
                 self.attn_backend,
@@ -381,9 +383,9 @@ class GlmOcrVisionTransformer(Glm4vVisionTransformer):
                 self.device,
             )
         else:
-            cu_seqlens = cu_seqlens.to(self.device, non_blocking=True)
-            # pre-compute max_seqlen for attn mask to reduce cuMemcpy operations
+            # Compute on CPU before H2D to avoid GPU->CPU sync.
             max_seqlen = self.compute_attn_mask_seqlen(cu_seqlens)
+            cu_seqlens = cu_seqlens.to(self.device, non_blocking=True)
 
         # transformers
         x = x.unsqueeze(1)

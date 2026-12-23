@@ -335,7 +335,7 @@ def _build_chunk_attn_metadata(
     seq_len: int,
     hidden_size: int,
     device: torch.device,
-) -> dict[str, torch.Tensor | None]:
+) -> tuple[torch.Tensor, int, torch.Tensor | None]:
     """Segmented varlen attention metadata for a padded batch of audio chunks.
 
     Each padded row contributes up to two sequences to `cu_seqlens`: its valid
@@ -359,10 +359,7 @@ def _build_chunk_attn_metadata(
     sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
         attn_backend, cu_seqlens_np, device
     )
-    max_seqlen = torch.tensor(
-        MMEncoderAttention.compute_max_seqlen(attn_backend, cu_seqlens_np),
-        dtype=torch.int32,
-    )
+    max_seqlen = MMEncoderAttention.compute_max_seqlen(attn_backend, cu_seqlens_np)
     cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
         attn_backend,
         cu_seqlens_np,
@@ -370,11 +367,7 @@ def _build_chunk_attn_metadata(
         get_tensor_model_parallel_world_size(),
         device,
     )
-    return {
-        "cu_seqlens": cu_seqlens,
-        "max_seqlen": max_seqlen,
-        "sequence_lengths": sequence_lengths,
-    }
+    return cu_seqlens, max_seqlen, sequence_lengths
 
 
 # Maps HF whisper encoder layer names to vLLM's fused qkv_proj and nested
@@ -524,7 +517,7 @@ class UltravoxTransformerProjector(nn.Module):
         hidden_states = hidden_states + positions
 
         batch_size, seq_len, d_model = hidden_states.shape
-        attn_metadata = _build_chunk_attn_metadata(
+        cu_seqlens, max_seqlen, sequence_lengths = _build_chunk_attn_metadata(
             self.layers[0].self_attn.attn,
             audio_token_len,
             seq_len,
@@ -533,7 +526,12 @@ class UltravoxTransformerProjector(nn.Module):
         )
         hidden_states = hidden_states.reshape(batch_size * seq_len, d_model)
         for layer in self.layers:
-            hidden_states = layer(hidden_states, **attn_metadata)
+            hidden_states = layer(
+                hidden_states,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                sequence_lengths=sequence_lengths,
+            )
         hidden_states = hidden_states.reshape(batch_size, seq_len, d_model)
 
         hidden_states = self.ln_post(hidden_states)
@@ -593,7 +591,7 @@ class UltravoxWhisperEncoder(WhisperEncoder):
         hidden_states = (inputs_embeds + embed_pos).to(inputs_embeds.dtype)
 
         batch_size, seq_len, d_model = hidden_states.shape
-        attn_metadata = _build_chunk_attn_metadata(
+        cu_seqlens, max_seqlen, sequence_lengths = _build_chunk_attn_metadata(
             self.layers[0].self_attn.attn,
             self._get_feat_extract_output_lengths(audio_lens),
             seq_len,
@@ -602,7 +600,12 @@ class UltravoxWhisperEncoder(WhisperEncoder):
         )
         hidden_states = hidden_states.reshape(batch_size * seq_len, d_model)
         for encoder_layer in self.layers:
-            hidden_states = encoder_layer(hidden_states, **attn_metadata)
+            hidden_states = encoder_layer(
+                hidden_states,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                sequence_lengths=sequence_lengths,
+            )
         hidden_states = hidden_states.reshape(batch_size, seq_len, d_model)
 
         hidden_states = self.layer_norm(hidden_states)

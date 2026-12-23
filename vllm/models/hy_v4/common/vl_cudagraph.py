@@ -144,7 +144,7 @@ class HYV4VLEncoderCudaGraphMixin:
         buffer_keys = ["patches", "pos_embeds"]
         if self.visual.rotary_pos_emb is not None:
             buffer_keys += ["rope_cos", "rope_sin"]
-        buffer_keys += ["cu_seqlens", "max_seqlen"]
+        buffer_keys.append("cu_seqlens")
 
         # Varlen flash attention pays a fixed per-sequence scheduling cost even
         # for zero-length padding sequences (~0.14us/seq/layer measured with
@@ -313,7 +313,7 @@ class HYV4VLEncoderCudaGraphMixin:
         # replay case (one item's frame filling the whole budget) as well as
         # the dummy frame length.
         max_seqlen_override = max(token_budget, cells * patches_per_cell)
-        metadata = visual.prepare_encoder_cudagraph_metadata(
+        metadata, scalar_values = visual.prepare_encoder_cudagraph_metadata(
             grids,
             device=device,
             max_seqlen_override=max_seqlen_override,
@@ -329,9 +329,8 @@ class HYV4VLEncoderCudaGraphMixin:
             dtype=dtype,
         )
 
-        values: dict[str, torch.Tensor] = {"patches": patches}
-        values.update({k: v for k, v in metadata.items() if v is not None})
-        return EncoderCudaGraphCaptureInputs(values=values)
+        values: dict[str, torch.Tensor] = {"patches": patches, **metadata}
+        return EncoderCudaGraphCaptureInputs(values=values, scalar_values=scalar_values)
 
     def prepare_encoder_cudagraph_replay_buffers(
         self,
@@ -353,28 +352,28 @@ class HYV4VLEncoderCudaGraphMixin:
         ).squeeze(0)
         # Repeating the final cumulative offset leaves padding rows outside
         # every sequence, as in the other packed vision encoders.
-        metadata = self.visual.prepare_encoder_cudagraph_metadata(
+        metadata, _ = self.visual.prepare_encoder_cudagraph_metadata(
             grids,
             device=pixel_values.device,
         )
-        metadata.pop("max_seqlen")
-        values: dict[str, torch.Tensor | None] = {"patches": patches}
-        values.update(metadata)
+        values: dict[str, torch.Tensor | None] = {"patches": patches, **metadata}
         return EncoderCudaGraphReplayBuffers(values=values)
 
     def encoder_cudagraph_forward(
         self,
         inputs: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         assert self.visual is not None
+        assert scalar_values is not None
         return self.visual.forward_packed(
             inputs["patches"],
             inputs["pos_embeds"],
             inputs.get("rope_cos"),
             inputs.get("rope_sin"),
             inputs["cu_seqlens"],
-            inputs["max_seqlen"],
+            scalar_values["max_seqlen"],
         ).squeeze(0)
 
     def encoder_eager_forward(

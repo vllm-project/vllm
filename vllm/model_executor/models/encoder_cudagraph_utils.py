@@ -134,7 +134,7 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         )
         # max_seqlen is baked into the graph at capture, so it must cover one
         # item consuming the full budget.
-        metadata = self.visual.prepare_encoder_metadata(
+        metadata, scalar_values = self.visual.prepare_encoder_metadata(
             grid_config,
             max_batch_size=max_batch_size,
             max_frames_per_batch=max_frames_per_batch,
@@ -144,7 +144,8 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         # Image and video pixel_values share the [num_patches, C*T*P*P] layout,
         # so one capture buffer serves both modalities.
         return EncoderCudaGraphCaptureInputs(
-            values=metadata | {"pixel_values": dummy_pixel_values}
+            values=metadata | {"pixel_values": dummy_pixel_values},
+            scalar_values=scalar_values,
         )
 
     def prepare_encoder_cudagraph_replay_buffers(
@@ -156,12 +157,12 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
     ) -> EncoderCudaGraphReplayBuffers:
         grid_thw_list = self._get_grid_thw_by_modality(mm_kwargs)
         if self.get_input_modality(mm_kwargs) == "image":
-            metadata = self.visual.prepare_encoder_metadata(
+            metadata, _ = self.visual.prepare_encoder_metadata(
                 grid_thw_list,
                 max_batch_size=max_batch_size,
             )
         else:
-            metadata = self.visual.prepare_encoder_metadata(
+            metadata, _ = self.visual.prepare_encoder_metadata(
                 grid_thw_list,
                 max_frames_per_batch=max_frames_per_batch,
             )
@@ -172,11 +173,17 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
 
     def encoder_cudagraph_forward(
         self,
-        inputs: dict[str, torch.Tensor],
+        values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
-        pixel_values = inputs.pop("pixel_values")
-        return self.visual(pixel_values, None, encoder_metadata=inputs)
+        pixel_values = values.pop("pixel_values")
+        return self.visual(
+            pixel_values,
+            None,
+            encoder_metadata=values,
+            encoder_scalar_metadata=scalar_values,
+        )
 
     def encoder_eager_forward(
         self,

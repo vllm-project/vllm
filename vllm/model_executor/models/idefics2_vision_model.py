@@ -57,7 +57,7 @@ class Idefics2VarlenMetadata:
     batch_size: int
     seq_len: int
     cu_seqlens: torch.Tensor
-    max_seqlen: torch.Tensor
+    max_seqlen: int
     sequence_lengths: torch.Tensor | None
 
     def pack(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -594,7 +594,6 @@ class Idefics2VisionTransformer(nn.Module):
             self.attn_backend,
             cu_seqlens,
         )
-        max_seqlen = torch.tensor(max_seqlen, dtype=torch.int32)
         sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             self.attn_backend,
             cu_seqlens,

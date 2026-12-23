@@ -892,6 +892,7 @@ class NemotronParseForConditionalGeneration(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         out = self._encode_pixel_values(values["pixel_values"])
         return out.reshape(-1, out.shape[-1])

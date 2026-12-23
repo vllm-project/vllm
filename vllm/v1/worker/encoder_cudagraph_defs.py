@@ -125,6 +125,12 @@ class EncoderCudaGraphCaptureInputs:
     tensor objects and copies new data into them before each
     `graph.replay()` call (buffer identity invariant)."""
 
+    scalar_values: dict[str, int] = field(default_factory=dict)
+    """Capture-only host scalar metadata (e.g. `max_seqlen`,
+    `max_seqlen_full`, `max_seqlen_window`) passed to
+    `encoder_cudagraph_forward()` at capture time and not recorded as
+    replay buffers."""
+
 
 @dataclass(slots=True)
 class EncoderCudaGraphReplayBuffers:

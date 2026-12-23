@@ -85,7 +85,6 @@ class MiniMaxM3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
                 "rotary_cos",
                 "rotary_sin",
                 "cu_seqlens",
-                "max_seqlen",
             ],
             out_hidden_size=self.vision_tower.out_hidden_size,
             padding_logics={
@@ -194,16 +193,20 @@ class MiniMaxM3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
             dtype=self.vision_tower.dtype,
         )
 
-        metadata = self.vision_tower.vision_model.prepare_encoder_metadata(
-            grid_thw_list,
-            device=device,
-            max_batch_size=max_batch_size,
-            max_seqlen_override=total_patches,
+        metadata, scalar_values = (
+            self.vision_tower.vision_model.prepare_encoder_metadata(
+                grid_thw_list,
+                device=device,
+                max_batch_size=max_batch_size,
+                max_seqlen_override=total_patches,
+            )
         )
 
-        values: dict[str, torch.Tensor] = {"pixel_values": dummy_pixel_values}
-        values.update({k: v for k, v in metadata.items() if v is not None})
-        return EncoderCudaGraphCaptureInputs(values=values)
+        values: dict[str, torch.Tensor] = {
+            "pixel_values": dummy_pixel_values,
+            **metadata,
+        }
+        return EncoderCudaGraphCaptureInputs(values=values, scalar_values=scalar_values)
 
     def prepare_encoder_cudagraph_replay_buffers(
         self,
@@ -219,26 +222,31 @@ class MiniMaxM3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         pixel_values = self._get_pixel_values(mm_kwargs)
         # Unpadded: the manager zero-pads the row buffers and pads the
         # cu_seqlens tail so padding rows lie outside every sequence.
-        metadata = self.vision_tower.vision_model.prepare_encoder_metadata(
+        metadata, _ = self.vision_tower.vision_model.prepare_encoder_metadata(
             self._get_grid_thw_list(mm_kwargs),
             device=pixel_values.device,
         )
-        # FlashAttention reads this CPU scalar during capture, so the captured
-        # launch must retain the bound for the padded buffer.
-        metadata.pop("max_seqlen")
 
-        values: dict[str, torch.Tensor | None] = {"pixel_values": pixel_values}
-        values.update(metadata)
+        values: dict[str, torch.Tensor | None] = {
+            "pixel_values": pixel_values,
+            **metadata,
+        }
         return EncoderCudaGraphReplayBuffers(values=values)
 
     def encoder_cudagraph_forward(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         pixel_values = values.pop("pixel_values")
         # Remaining keys are consumed as encoder_metadata.
-        return self.vision_tower(pixel_values, grid_thw=None, encoder_metadata=values)
+        return self.vision_tower(
+            pixel_values,
+            grid_thw=None,
+            encoder_metadata=values,
+            encoder_scalar_metadata=scalar_values,
+        )
 
     def encoder_eager_forward(
         self,

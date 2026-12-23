@@ -612,6 +612,7 @@ class Eagle2_5_VLForConditionalGeneration(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         del path
         out = self.extract_feature(values["pixel_values_flat"])

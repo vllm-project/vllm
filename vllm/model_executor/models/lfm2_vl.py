@@ -712,14 +712,7 @@ class Lfm2VLForConditionalGeneration(
         spatial_shapes_list: list[list[int]] = spatial_shapes.tolist()
         lengths_list = [h * w for h, w in spatial_shapes_list]
         total_tokens = int(sum(lengths_list))
-        lengths_cpu = (spatial_shapes[:, 0] * spatial_shapes[:, 1]).to(
-            dtype=torch.int32
-        )
-        max_seqlen = (
-            lengths_cpu.max().reshape(1)
-            if lengths_cpu.numel()
-            else torch.tensor([0], dtype=torch.int32)
-        )
+        max_seqlen = max(lengths_list, default=0)
 
         if total_tokens == 0:
             return []
@@ -820,7 +813,6 @@ class Lfm2VLForConditionalGeneration(
                 "pixel_values_packed",
                 "pos_embeds",
                 "cu_seqlens",
-                "max_seqlen",
                 "gather_idx",
             ],
             out_hidden_size=self.config.text_config.hidden_size,
@@ -1002,14 +994,6 @@ class Lfm2VLForConditionalGeneration(
             cu_seqlens[1:] = torch.cumsum(lengths, dim=0)
         return cu_seqlens
 
-    def _get_lfm2vl_max_seqlen(
-        self,
-        spatial_shapes_list: list[list[int]],
-    ) -> torch.Tensor:
-        input_lengths = self._get_lfm2vl_tile_input_lengths(spatial_shapes_list)
-        max_seqlen = max(input_lengths) if input_lengths else 0
-        return torch.tensor(max_seqlen, dtype=torch.int32)
-
     def _get_lfm2vl_projector_gather_idx(
         self,
         spatial_shapes_list: list[list[int]],
@@ -1053,7 +1037,7 @@ class Lfm2VLForConditionalGeneration(
         self,
         pixel_values: torch.Tensor,
         spatial_shapes: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
+    ) -> dict[str, torch.Tensor | None]:
         spatial_shapes_list = self._get_spatial_shapes_list(spatial_shapes)
         pixel_values_packed = self._pack_lfm2vl_pixel_values(
             pixel_values,
@@ -1066,7 +1050,6 @@ class Lfm2VLForConditionalGeneration(
             "pixel_values_packed": pixel_values_packed,
             "pos_embeds": pos_embeds,
             "cu_seqlens": self._get_lfm2vl_cu_seqlens(spatial_shapes_list, device),
-            "max_seqlen": self._get_lfm2vl_max_seqlen(spatial_shapes_list),
             "gather_idx": self._get_lfm2vl_projector_gather_idx(
                 spatial_shapes_list,
                 device,
@@ -1121,21 +1104,22 @@ class Lfm2VLForConditionalGeneration(
             spatial_shapes_list,
         ).to(device=device, dtype=dtype)
 
-        # max_seqlen.item() is baked into the captured ViT attention graph, so
+        # max_seqlen is baked into the captured ViT attention graph, so
         # capture with a budget-level upper bound that covers any replay item.
         max_tile_input_tokens = token_budget * self.multi_modal_projector.factor**2
-        values = {
+        values: dict[str, torch.Tensor] = {
             "pixel_values_packed": dummy_pixel_values,
             "pos_embeds": pos_embeds,
             "cu_seqlens": self._get_lfm2vl_cu_seqlens(spatial_shapes_list, device),
-            "max_seqlen": torch.tensor(max_tile_input_tokens, dtype=torch.int32),
             "gather_idx": self._get_lfm2vl_projector_gather_idx(
                 spatial_shapes_list,
                 device,
             ),
         }
 
-        return EncoderCudaGraphCaptureInputs(values=values)
+        return EncoderCudaGraphCaptureInputs(
+            values=values, scalar_values={"max_seqlen": max_tile_input_tokens}
+        )
 
     def prepare_encoder_cudagraph_replay_buffers(
         self,
@@ -1158,16 +1142,20 @@ class Lfm2VLForConditionalGeneration(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         hidden_states = self.vision_tower.vision_model.embeddings(
             values["pixel_values_packed"], pos_embeds=values["pos_embeds"]
+        )
+        max_seqlen = (
+            scalar_values.get("max_seqlen") if scalar_values is not None else None
         )
 
         with set_forward_context(None, self.vllm_config):
             encoder_outputs = self.vision_tower.vision_model.encoder(
                 inputs_embeds=hidden_states,
                 cu_seqlens=values["cu_seqlens"],
-                max_seqlen=values["max_seqlen"],
+                max_seqlen=max_seqlen,
             )
 
         post_layernorm = self.vision_tower.vision_model.post_layernorm

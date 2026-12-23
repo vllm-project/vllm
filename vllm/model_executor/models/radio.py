@@ -393,7 +393,7 @@ class ViTPatchLinear(nn.Linear):
 @dataclass(frozen=True, kw_only=True, slots=True)
 class MaskMetadata:
     cu_seqlens: torch.Tensor
-    max_seqlen: torch.Tensor
+    max_seqlen: int
 
 
 class RadioAttention(nn.Module):
@@ -464,7 +464,7 @@ class RadioAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv(hidden_states)
         q, k, v = qkv.chunk(3, dim=-1)
@@ -523,7 +523,7 @@ class RadioLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         residual: torch.Tensor | None = None,
         residual_scale: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -798,7 +798,7 @@ class RadioModel(nn.Module):
         )
         mask_meta = MaskMetadata(
             cu_seqlens=cu_seqlens,
-            max_seqlen=torch.tensor(seq_len, dtype=torch.int32),
+            max_seqlen=seq_len,
         )
         return hidden_states, mask_meta, batch_size, seq_len
 
@@ -823,7 +823,4 @@ class RadioModel(nn.Module):
         cu_seqlens = async_tensor_h2d(
             list(accumulate(seq_lens, initial=0)), device=device, dtype=torch.int32
         )
-        # Keep max_seqlen on CPU to avoid .item() sync.
-        # See: https://github.com/vllm-project/vllm/blob/20b6b01/vllm/v1/attention/ops/vit_attn_wrappers.py#L48
-        max_seqlen = torch.tensor(max(seq_lens), dtype=torch.int32)
-        return MaskMetadata(cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
+        return MaskMetadata(cu_seqlens=cu_seqlens, max_seqlen=max(seq_lens))

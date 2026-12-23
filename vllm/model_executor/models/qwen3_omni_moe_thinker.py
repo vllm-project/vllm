@@ -274,7 +274,7 @@ class Qwen3OmniMoeAudioAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor | None,
+        max_seqlen: int | None,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         seq_length, _ = hidden_states.size()
@@ -335,7 +335,7 @@ class Qwen3OmniMoeAudioEncoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor | None,
+        max_seqlen: int | None,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Args:
@@ -501,10 +501,12 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
 
         """
         hidden_states = self.embed_audio_features(input_features, feature_lens)
-        encoder_metadata = self.prepare_encoder_metadata(
+        encoder_metadata, encoder_scalar_metadata = self.prepare_encoder_metadata(
             aftercnn_lens.tolist(), device=input_features.device
         )
-        return self.forward_transformer(hidden_states, encoder_metadata)
+        return self.forward_transformer(
+            hidden_states, encoder_metadata, encoder_scalar_metadata
+        )
 
     def embed_audio_features(
         self,
@@ -610,7 +612,7 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         max_num_windows: int | None = None,
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Compute the windowed-attention metadata from encoder output lengths.
 
         Shared by the eager forward path, CUDA graph capture, and CUDA graph
@@ -645,54 +647,55 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
             # element offsets instead of token offsets. It is not captured in
             # encoder CUDA graphs, so the overrides above do not apply.
             cu_seqlens_np = np.cumsum(cu_chunk_lens, dtype=np.int32)
-            return {
+            metadata: dict[str, torch.Tensor] = {
                 "cu_seqlens": MMEncoderAttention.maybe_recompute_cu_seqlens(
                     self.attn_backend,
                     cu_seqlens_np,
                     self.embed_dim,
                     self.tp_size,
                     device,
-                ),
-                "max_seqlen": torch.tensor(
-                    MMEncoderAttention.compute_max_seqlen(
-                        self.attn_backend, cu_seqlens_np
-                    ),
-                    dtype=torch.int32,
-                    device="cpu",
-                ),
-                "sequence_lengths": MMEncoderAttention.maybe_compute_seq_lens(
-                    self.attn_backend, cu_seqlens_np, device
-                ),
+                )
+            }
+            sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
+                self.attn_backend, cu_seqlens_np, device
+            )
+            if sequence_lengths is not None:
+                metadata["sequence_lengths"] = sequence_lengths
+            return metadata, {
+                "max_seqlen": MMEncoderAttention.compute_max_seqlen(
+                    self.attn_backend, cu_seqlens_np
+                )
             }
 
         cu_seqlens = async_tensor_h2d(
             cu_chunk_lens, dtype=torch.int32, device=device
         ).cumsum(-1, dtype=torch.int32)
 
-        max_seqlen = None
+        scalar_metadata: dict[str, int] = {}
         if self.attn_backend in _MAX_SEQLEN_BACKENDS:
-            # Kept on the host: the attention wrappers read it with `.item()`.
-            max_seqlen = torch.tensor(
+            scalar_metadata["max_seqlen"] = (
                 max_seqlen_override
                 if max_seqlen_override is not None
-                else max(cu_chunk_lens),
-                dtype=torch.int32,
-                device="cpu",
+                else max(cu_chunk_lens)
             )
-        return {"cu_seqlens": cu_seqlens, "max_seqlen": max_seqlen}
+        return {"cu_seqlens": cu_seqlens}, scalar_metadata
 
     def forward_transformer(
         self,
         hidden_states: torch.Tensor,
-        encoder_metadata: Mapping[str, torch.Tensor | None],
+        encoder_metadata: Mapping[str, torch.Tensor],
+        encoder_scalar_metadata: Mapping[str, int] | None = None,
     ) -> torch.Tensor:
         """Run the transformer layers and output projection on packed tokens.
 
         Takes only fixed-shape tensors, so it can be captured in a CUDA graph.
         """
         cu_seqlens = encoder_metadata["cu_seqlens"]
-        assert cu_seqlens is not None
-        max_seqlen = encoder_metadata.get("max_seqlen")
+        max_seqlen = (
+            encoder_scalar_metadata.get("max_seqlen")
+            if encoder_scalar_metadata is not None
+            else None
+        )
         # FlashInfer builds its padded segment lengths with the metadata.
         sequence_lengths = encoder_metadata.get("sequence_lengths")
         if (
@@ -826,7 +829,7 @@ class Qwen3_VisionBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
-        max_seqlen: torch.Tensor | None,  # Only used for Flash Attention
+        max_seqlen: int | None,  # Only used for Flash Attention
         sequence_lengths: torch.Tensor | None,  # Only used for FlashInfer CuDNN backend
     ) -> torch.Tensor:
         x = x + self.attn(
@@ -1161,11 +1164,11 @@ class Qwen3Omni_VisionTransformer(nn.Module):
             grid_thw_np[:, 1] * grid_thw_np[:, 2], grid_thw_np[:, 0]
         ).cumsum(axis=0, dtype=np.int32)
         cu_seqlens_np = np.concatenate([np.zeros(1, dtype=np.int32), cu_seqlens_np])
-        max_seqlen_val = 0
-        if self.attn_backend in _MAX_SEQLEN_BACKENDS:
-            max_seqlen_val = int(np.diff(cu_seqlens_np).max())
-        # Kept on the host: the attention wrappers read it with `.item()`.
-        max_seqlen = torch.tensor(max_seqlen_val, dtype=torch.int32, device="cpu")
+        max_seqlen = (
+            int(np.diff(cu_seqlens_np).max())
+            if self.attn_backend in _MAX_SEQLEN_BACKENDS
+            else 0
+        )
         sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             self.attn_backend,
             cu_seqlens_np,
@@ -1755,7 +1758,7 @@ class Qwen3OmniMoeAudioEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         )
         return EncoderCudaGraphConfig(
             modalities=["audio"] if supported else [],
-            buffer_keys=["hidden_states", "cu_seqlens", "max_seqlen"],
+            buffer_keys=["hidden_states", "cu_seqlens"],
             out_hidden_size=self.config.audio_config.output_dim,
             eager_fallback_fast_path=True,
         )
@@ -1855,7 +1858,7 @@ class Qwen3OmniMoeAudioEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         window = audio_tower.window_aftercnn
         # Each item adds at most one partial window, so this covers any
         # replay of up to max_batch_size items within token_budget.
-        metadata = audio_tower.prepare_encoder_metadata(
+        metadata, scalar_values = audio_tower.prepare_encoder_metadata(
             [token_budget],
             max_num_windows=cdiv(token_budget, window) + max_batch_size,
             max_seqlen_override=window,
@@ -1868,7 +1871,8 @@ class Qwen3OmniMoeAudioEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
             dtype=audio_tower.dtype,
         )
         return EncoderCudaGraphCaptureInputs(
-            values={"hidden_states": hidden_states, **metadata}
+            values={"hidden_states": hidden_states, **metadata},
+            scalar_values=scalar_values,
         )
 
     def prepare_encoder_cudagraph_replay_buffers(
@@ -1879,7 +1883,7 @@ class Qwen3OmniMoeAudioEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         path: str = "default",
     ) -> EncoderCudaGraphReplayBuffers:
         hidden_states, aftercnn_lens = self._embed_audio_for_cudagraph(mm_kwargs)
-        metadata = self.audio_tower.prepare_encoder_metadata(
+        metadata, _ = self.audio_tower.prepare_encoder_metadata(
             aftercnn_lens,
             max_seqlen_override=self.audio_tower.window_aftercnn,
             device=hidden_states.device,
@@ -1892,8 +1896,11 @@ class Qwen3OmniMoeAudioEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
-        return self.audio_tower.forward_transformer(values["hidden_states"], values)
+        return self.audio_tower.forward_transformer(
+            values["hidden_states"], values, scalar_values
+        )
 
     def encoder_eager_forward(
         self,
@@ -1901,10 +1908,12 @@ class Qwen3OmniMoeAudioEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         path: str = "default",
     ) -> torch.Tensor:
         hidden_states, aftercnn_lens = self._embed_audio_for_cudagraph(mm_kwargs)
-        metadata = self.audio_tower.prepare_encoder_metadata(
+        metadata, scalar_metadata = self.audio_tower.prepare_encoder_metadata(
             aftercnn_lens, device=hidden_states.device
         )
-        return self.audio_tower.forward_transformer(hidden_states, metadata)
+        return self.audio_tower.forward_transformer(
+            hidden_states, metadata, scalar_metadata
+        )
 
 
 class Qwen3OmniMoeConditionalGenerationMixin(Qwen2_5OmniConditionalGenerationMixin):

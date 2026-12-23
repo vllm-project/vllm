@@ -139,7 +139,7 @@ class DeepseekV4VisionAttention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ) -> torch.Tensor:
         n = x.size(0)
         qkv, _ = self.wqkv(x)
@@ -200,7 +200,7 @@ class DeepseekV4VisionBlock(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ) -> torch.Tensor:
         x = x + self.attn(self.norm1(x), cos, sin, cu_seqlens, max_seqlen)
         return x + self.mlp(self.norm2(x))
@@ -246,7 +246,7 @@ class DeepseekV4ViT(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
     ) -> torch.Tensor:
         """Varlen path for encoder CUDA graphs: multiple images packed along
         rows, per-image attention via `cu_seqlens`, RoPE tables precomputed
@@ -263,7 +263,7 @@ class DeepseekV4ViT(nn.Module):
         device: torch.device,
         max_seqlen_override: int | None = None,
         cached: bool = True,
-    ) -> dict[str, torch.Tensor]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Precompute packed-batch ViT metadata for `forward_packed`.
 
         Args:
@@ -305,13 +305,14 @@ class DeepseekV4ViT(nn.Module):
             vision_attn.tp_size,
             device,
         )
-        return {
-            "vit_cos": cos,
-            "vit_sin": sin,
-            "cu_seqlens": cu_seqlens_tensor,
-            # Read on the host by the attention wrapper; keep on CPU.
-            "max_seqlen": torch.tensor(max_seqlen, dtype=torch.int32),
-        }
+        return (
+            {
+                "vit_cos": cos,
+                "vit_sin": sin,
+                "cu_seqlens": cu_seqlens_tensor,
+            },
+            {"max_seqlen": max_seqlen},
+        )
 
 
 def build_packed_merge_metadata(
@@ -438,7 +439,7 @@ def encode_images(
         ]
 
     r = aligner.downsample_ratio
-    vit_metadata = vision_model.build_packed_vit_metadata(
+    vit_metadata, vit_scalars = vision_model.build_packed_vit_metadata(
         vit_grid, device=patches.device
     )
     merge_metadata = build_packed_merge_metadata(
@@ -449,7 +450,7 @@ def encode_images(
         vit_metadata["vit_cos"],
         vit_metadata["vit_sin"],
         vit_metadata["cu_seqlens"],
-        vit_metadata["max_seqlen"],
+        vit_scalars["max_seqlen"],
     )
     rows = aligner.forward_packed(
         hidden_states, merge_metadata["merge_idx"], merge_metadata["merge_mask"]

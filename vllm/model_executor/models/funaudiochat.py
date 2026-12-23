@@ -53,6 +53,7 @@ from vllm.multimodal.processing import (
 )
 from vllm.multimodal.processing.context import is_profiling_media
 from vllm.sequence import IntermediateTensors
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.import_utils import _has_module
 
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsPP
@@ -152,6 +153,7 @@ class FunAudioChatAudioAttention(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         **kwargs: object,
     ) -> torch.Tensor:
         del kwargs
@@ -163,9 +165,9 @@ class FunAudioChatAudioAttention(nn.Module):
             [self.q_size, self.kv_size, self.kv_size], dim=-1
         )
 
-        max_seqlen: torch.Tensor | None = None
-        if cu_seqlens is not None:
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+        if max_seqlen is None and cu_seqlens is not None:
+            with gpu_sync_allowed():
+                max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
 
         attn_output = self.attn(
             query_states.reshape(1, seq_length, self.q_size),
@@ -197,6 +199,7 @@ class FunAudioChatAudioEncoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         **kwargs: object,
     ) -> tuple[torch.Tensor]:
         residual = hidden_states
@@ -205,6 +208,7 @@ class FunAudioChatAudioEncoderLayer(nn.Module):
             hidden_states=hidden_states,
             cu_seqlens=cu_seqlens,
             attention_mask=attention_mask,
+            max_seqlen=max_seqlen,
             **kwargs,
         )
         hidden_states = residual + hidden_states
@@ -351,10 +355,12 @@ class FunAudioChatAudioEncoder(nn.Module):
             )
         ).to(torch.int32)
 
+        max_seqlen = padded_mask_after_cnn.shape[1]
         for encoder_layer in self.layers:
             (hidden_states,) = encoder_layer(
                 hidden_states,
                 cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
                 **kwargs,
             )
 

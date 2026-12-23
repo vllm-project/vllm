@@ -127,7 +127,7 @@ class OmniEVIEVisionEncoder(Qwen3_VisionTransformer):
         max_frames_per_batch: int | None = None,
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         if any(
             value is not None
             for value in (
@@ -140,27 +140,30 @@ class OmniEVIEVisionEncoder(Qwen3_VisionTransformer):
             raise ValueError("OmniEVIE does not support encoder CUDA graph metadata.")
         lengths = [h * w for t, h, w in grid_thw_list for _ in range(t)]
         cos, sin = self.rot_pos_emb(grid_thw_list)
-        return {
-            "pos_embeds": self.fast_pos_embed_interpolate(grid_thw_list),
-            "rotary_pos_emb_cos": cos,
-            "rotary_pos_emb_sin": sin,
-            # SDPA reads segment lengths on CPU, without synchronizing the GPU.
-            "cu_seqlens": torch.tensor(
-                [0, *accumulate(lengths)], dtype=torch.int32, device="cpu"
-            ),
-            "max_seqlen": None,
-            "sequence_lengths": None,
-        }
+        return (
+            {
+                "pos_embeds": self.fast_pos_embed_interpolate(grid_thw_list),
+                "rotary_pos_emb_cos": cos,
+                "rotary_pos_emb_sin": sin,
+                # SDPA reads segment lengths on CPU, without synchronizing the GPU.
+                "cu_seqlens": torch.tensor(
+                    [0, *accumulate(lengths)], dtype=torch.int32, device="cpu"
+                ),
+            },
+            {},
+        )
 
     def forward(
         self,
         x: torch.Tensor,
-        grid_thw: torch.Tensor | list[list[int]],
+        grid_thw: torch.Tensor | list[list[int]] | None,
         *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
-        if encoder_metadata is not None:
+        if encoder_metadata is not None or encoder_scalar_metadata is not None:
             raise ValueError("OmniEVIE expects per-item grid metadata.")
+        assert grid_thw is not None
         if isinstance(grid_thw, torch.Tensor):
             assert grid_thw.device.type == "cpu"
             grid_thw = grid_thw.tolist()

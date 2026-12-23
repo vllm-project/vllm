@@ -53,6 +53,7 @@ from vllm.transformers_utils.processors.mimo_v2_omni import (
     VideoAudioInput,
     _format_timestamp,
 )
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -239,7 +240,7 @@ class MiMoVisionAttention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
     ) -> torch.Tensor:
         """Window attention with the per-head sink as a null softmax logit.
 
@@ -282,7 +283,7 @@ class MiMoVisionAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         full_attn: bool = True,
     ) -> torch.Tensor:
         """Args:
@@ -402,7 +403,7 @@ class MiMoVisionBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         full_attn: bool = True,
     ) -> torch.Tensor:
         # x: [seq_len, batch=1, dim]
@@ -620,7 +621,8 @@ class MiMoVisionTransformer(nn.Module):
                 seqlens.cumsum(dim=0).to(device=x.device, dtype=torch.int32),
             ]
         )
-        max_seqlen = seqlens.max()
+        with gpu_sync_allowed():
+            max_seqlen = int(seqlens.max().item())
 
         # Precompute col-based window index for type=1 (col SWA) layers
         window_index_1d_col = self.get_window_index_1d(grid_thw, col=True).to(

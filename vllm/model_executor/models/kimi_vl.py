@@ -372,7 +372,6 @@ class KimiVLForConditionalGeneration(
                 "pos_embeds",
                 "rope_freqs_cis",
                 "cu_seqlens",
-                "max_seqlen",
                 "merge_gather_idx",
             ],
             out_hidden_size=self.hidden_size,
@@ -481,15 +480,15 @@ class KimiVLForConditionalGeneration(
             dtype=dtype,
         )
 
-        buffers = self.vision_tower.prepare_encoder_metadata(
+        buffers, scalar_values = self.vision_tower.prepare_encoder_metadata(
             grid_hws_list,
             max_batch_size=max_batch_size,
             max_seqlen_override=token_budget * kh * kw,
             device=device,
         )
-        values = buffers | {"pixel_values": dummy_pixel_values}
+        values: dict[str, torch.Tensor] = buffers | {"pixel_values": dummy_pixel_values}
 
-        return EncoderCudaGraphCaptureInputs(values=values)
+        return EncoderCudaGraphCaptureInputs(values=values, scalar_values=scalar_values)
 
     def prepare_encoder_cudagraph_replay_buffers(
         self,
@@ -499,23 +498,29 @@ class KimiVLForConditionalGeneration(
         path: str = "default",
     ):
         grid_hws_list = self._get_grid_hws(mm_kwargs)
-        buffers = self.vision_tower.prepare_encoder_metadata(
+        buffers, _ = self.vision_tower.prepare_encoder_metadata(
             grid_hws_list,
             max_batch_size=max_batch_size,
             device=mm_kwargs["pixel_values"].device,
         )
-        values = buffers | {"pixel_values": mm_kwargs["pixel_values"]}
+        values: dict[str, torch.Tensor | None] = buffers | {
+            "pixel_values": mm_kwargs["pixel_values"]
+        }
         return EncoderCudaGraphReplayBuffers(values=values)
 
     def encoder_cudagraph_forward(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         pixel_values = values.pop("pixel_values")
         metadata = values
         image_features = self.vision_tower(
-            pixel_values, grid_hw=None, encoder_metadata=metadata
+            pixel_values,
+            grid_hw=None,
+            encoder_metadata=metadata,
+            encoder_scalar_metadata=scalar_values,
         )
         return self.multi_modal_projector(image_features)
 

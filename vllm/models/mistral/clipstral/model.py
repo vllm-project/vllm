@@ -133,7 +133,7 @@ def _make_packed_mm_metadata(
     device: torch.device,
     *,
     num_sequences: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, int, torch.Tensor | None]:
     """Build varlen attention metadata for sequences packed into `(1, sum(L), D)`."""
     return _make_packed_sequence_metadata(
         sequence_lengths=sequence_lengths,
@@ -498,7 +498,7 @@ class MistralContrastiveVisionAttention(nn.Module):
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         batch, patches, _ = x.shape
@@ -566,7 +566,7 @@ class MistralContrastiveVisionBlock(nn.Module):
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         attn_out = self.self_attn(
@@ -716,7 +716,7 @@ class MistralContrastiveVisionModel(nn.Module):
         device: torch.device,
         *,
         num_sequences: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, int, torch.Tensor | None]:
         first_attn = self.layers[0].self_attn
         return _make_packed_mm_metadata(
             seq_lens,
@@ -746,7 +746,7 @@ class MistralContrastiveVisionModel(nn.Module):
         patches: torch.Tensor,
         freqs_cis: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         packed = F.linear(
@@ -773,7 +773,7 @@ class MistralContrastiveVisionModel(nn.Module):
         patches: torch.Tensor,
         positions: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
         merge_indices: torch.Tensor,
         pool_item_ids: torch.Tensor,
@@ -821,7 +821,7 @@ class MistralContrastiveVisionModel(nn.Module):
             cu_seqlens = torch.zeros(
                 len(seq_lens) + 1, dtype=torch.int32, device=device
             )
-            max_seqlen = torch.tensor(max(seq_lens, default=0), dtype=torch.int32)
+            max_seqlen = max(seq_lens, default=0)
             sequence_lengths = None
         hidden = self._run_transformer_packed(
             patches, freqs_cis, cu_seqlens, max_seqlen, sequence_lengths
@@ -983,7 +983,7 @@ class MistralContrastiveTemporalBlock(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         batch, seq_len, _ = x.shape
@@ -1535,7 +1535,6 @@ class MistralContrastiveEmbeddingModel(
                 "patches",
                 "positions",
                 "cu_seqlens",
-                "max_seqlen",
                 "sequence_lengths",
                 "merge_indices",
                 "pool_item_ids",
@@ -1613,7 +1612,7 @@ class MistralContrastiveEmbeddingModel(
         cu_seqlens, max_seqlen, sequence_lengths = tower.packed_attention_metadata(
             [num_patches], device, num_sequences=max_batch_size
         )
-        values: dict[str, torch.Tensor | None] = {
+        values: dict[str, torch.Tensor] = {
             "patches": torch.zeros(
                 num_patches,
                 tower.patch_conv.weight[0].numel(),
@@ -1622,16 +1621,17 @@ class MistralContrastiveEmbeddingModel(
             ),
             "positions": torch.zeros(num_patches, 2, dtype=torch.long, device=device),
             "cu_seqlens": cu_seqlens,
-            "max_seqlen": max_seqlen,
-            "sequence_lengths": sequence_lengths,
             "merge_indices": torch.arange(
                 num_patches, dtype=torch.long, device=device
             ).view(token_budget, m * m),
             # 0 is the padding sentinel; real images use 1..max_batch_size.
             "pool_item_ids": torch.zeros(token_budget, dtype=torch.long, device=device),
         }
+        if sequence_lengths is not None:
+            values["sequence_lengths"] = sequence_lengths
         return EncoderCudaGraphCaptureInputs(
-            values={k: v for k, v in values.items() if v is not None}
+            values=values,
+            scalar_values={"max_seqlen": max_seqlen},
         )
 
     def prepare_encoder_cudagraph_replay_buffers(
@@ -1684,12 +1684,14 @@ class MistralContrastiveEmbeddingModel(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
+        assert scalar_values is not None
         projected = self.vision_model.forward_packed(
             patches=values["patches"],
             positions=values["positions"],
             cu_seqlens=values["cu_seqlens"],
-            max_seqlen=values["max_seqlen"],
+            max_seqlen=scalar_values["max_seqlen"],
             sequence_lengths=values.get("sequence_lengths"),
             merge_indices=values["merge_indices"],
             pool_item_ids=values["pool_item_ids"],

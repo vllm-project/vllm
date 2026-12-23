@@ -91,6 +91,7 @@ from vllm.multimodal.processing import (
 )
 from vllm.multimodal.video_prune.evs import compute_retained_tokens_count
 from vllm.sequence import IntermediateTensors
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -656,7 +657,8 @@ class Qwen2VisionTransformer(nn.Module):
             AttentionBackendEnum.ROCM_AITER_FA,
             AttentionBackendEnum.TRITON_ATTN,
         }:
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+            with gpu_sync_allowed():
+                max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
         return max_seqlen
 
     def prepare_encoder_metadata(
@@ -667,7 +669,7 @@ class Qwen2VisionTransformer(nn.Module):
         max_frames_per_batch: int | None = None,
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, torch.Tensor]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         if device is None:
             device = self.device
 
@@ -705,14 +707,20 @@ class Qwen2VisionTransformer(nn.Module):
         if max_seqlen_override is None:
             max_seqlen = self.compute_attn_mask_seqlen(cu_seqlens)
         else:
-            max_seqlen = torch.tensor(max_seqlen_override, dtype=torch.int32)
+            max_seqlen = max_seqlen_override
 
-        return {
-            "rotary_pos_emb_cos": rotary_pos_emb_cos,
-            "rotary_pos_emb_sin": rotary_pos_emb_sin,
-            "cu_seqlens": async_tensor_h2d(cu_seqlens, device),
-            "max_seqlen": max_seqlen,
-        }
+        scalar_metadata: dict[str, int] = {}
+        if max_seqlen is not None:
+            scalar_metadata["max_seqlen"] = max_seqlen
+
+        return (
+            {
+                "rotary_pos_emb_cos": rotary_pos_emb_cos,
+                "rotary_pos_emb_sin": rotary_pos_emb_sin,
+                "cu_seqlens": async_tensor_h2d(cu_seqlens, device),
+            },
+            scalar_metadata,
+        )
 
     def forward(
         self,
@@ -720,6 +728,7 @@ class Qwen2VisionTransformer(nn.Module):
         grid_thw: torch.Tensor | list[list[int]] | None,
         *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
         # patchify
         x = self.input_norm(x.to(device=self.device), self.dtype)
@@ -730,12 +739,18 @@ class Qwen2VisionTransformer(nn.Module):
             grid_thw_list = (
                 grid_thw if isinstance(grid_thw, list) else grid_thw.tolist()
             )
-            encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
+            encoder_metadata, encoder_scalar_metadata = self.prepare_encoder_metadata(
+                grid_thw_list
+            )
 
         rotary_pos_emb_cos = encoder_metadata["rotary_pos_emb_cos"]
         rotary_pos_emb_sin = encoder_metadata["rotary_pos_emb_sin"]
         cu_seqlens = encoder_metadata["cu_seqlens"]
-        max_seqlen = encoder_metadata["max_seqlen"]
+        max_seqlen = (
+            encoder_scalar_metadata.get("max_seqlen")
+            if encoder_scalar_metadata is not None
+            else None
+        )
 
         # transformers
         x = x.unsqueeze(1)
@@ -1973,7 +1988,6 @@ class Qwen2VLForConditionalGeneration(
                 "rotary_pos_emb_cos",
                 "rotary_pos_emb_sin",
                 "cu_seqlens",
-                "max_seqlen",
             ],
             out_hidden_size=self.visual.out_hidden_size,
             max_frames_per_video=max_frames,

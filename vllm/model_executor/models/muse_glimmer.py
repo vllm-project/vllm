@@ -832,7 +832,7 @@ class MuseGlimmerVisionAttention(nn.Module):
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
@@ -930,7 +930,7 @@ class MuseGlimmerVisionBlock(nn.Module):
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         batch_size, seq_len, hidden_size = hidden_states.shape
@@ -1151,7 +1151,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
         self,
         seq_lens: Sequence[int],
         device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, int, torch.Tensor | None]:
         cu_seqlens_np = np.concatenate(
             [
                 np.zeros(1, dtype=np.int32),
@@ -1163,12 +1163,9 @@ class MuseGlimmerVisionEncoder(nn.Module):
             cu_seqlens_np,
             device,
         )
-        max_seqlen = torch.tensor(
-            MMEncoderAttention.compute_max_seqlen(
-                self.attn_backend,
-                cu_seqlens_np,
-            ),
-            dtype=torch.int32,
+        max_seqlen = MMEncoderAttention.compute_max_seqlen(
+            self.attn_backend,
+            cu_seqlens_np,
         )
         cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
             self.attn_backend,

@@ -367,7 +367,7 @@ class Qwen2_5_VisionAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
-        max_seqlen: torch.Tensor,  # Only used for Flash Attention
+        max_seqlen: int | None,  # Only used for Flash Attention
         # Only used for FlashInfer CuDNN backend.
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
@@ -460,7 +460,7 @@ class Qwen2_5_VisionBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
-        max_seqlen: torch.Tensor,  # Only used for Flash Attention
+        max_seqlen: int,  # Only used for Flash Attention
         # Only used for FlashInfer CuDNN backend.
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -816,7 +816,7 @@ class Qwen2_5_VisionTransformer(nn.Module):
         max_seqlen_override: int | None = None,
         max_seqlen_window_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, torch.Tensor]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Compute encoder metadata from grid_thw.
 
         Shared by the eager forward path, CUDA graph capture, and
@@ -946,21 +946,19 @@ class Qwen2_5_VisionTransformer(nn.Module):
 
         # Pre-compute max sequence lengths for window/full attention. FlashInfer
         # buckets this value for cuDNN graph reuse; other backends keep the exact
-        # maximum. Keep the scalar on CPU because attention wrappers call .item().
+        # maximum.
         if max_seqlen_override is None:
-            max_seqlen_full_val = MMEncoderAttention.compute_max_seqlen(
+            max_seqlen_full = MMEncoderAttention.compute_max_seqlen(
                 self.attn_backend, cu_seqlens_np
             )
         else:
-            max_seqlen_full_val = max_seqlen_override
-        max_seqlen_full = torch.tensor(max_seqlen_full_val, dtype=torch.int32)
+            max_seqlen_full = max_seqlen_override
         if max_seqlen_window_override is None:
-            max_seqlen_window_val = MMEncoderAttention.compute_max_seqlen(
+            max_seqlen_window = MMEncoderAttention.compute_max_seqlen(
                 self.attn_backend, cu_window_seqlens_np
             )
         else:
-            max_seqlen_window_val = max_seqlen_window_override
-        max_seqlen_window = torch.tensor(max_seqlen_window_val, dtype=torch.int32)
+            max_seqlen_window = max_seqlen_window_override
 
         # FlashInfer uses backend-specific cu_seqlens offsets into the flattened
         # Q/K/O and V buffers. Other backends receive the original cumulative
@@ -992,12 +990,16 @@ class Qwen2_5_VisionTransformer(nn.Module):
         metadata["reverse_indices"] = reverse_indices
         metadata["cu_seqlens"] = cu_seqlens
         metadata["cu_window_seqlens"] = cu_window_seqlens
-        metadata["max_seqlen_full"] = max_seqlen_full
-        metadata["max_seqlen_window"] = max_seqlen_window
-        metadata["sequence_lengths_full"] = sequence_lengths_full
-        metadata["sequence_lengths_window"] = sequence_lengths_window
+        if sequence_lengths_full is not None:
+            metadata["sequence_lengths_full"] = sequence_lengths_full
+        if sequence_lengths_window is not None:
+            metadata["sequence_lengths_window"] = sequence_lengths_window
+        scalar_metadata: dict[str, int] = {
+            "max_seqlen_full": max_seqlen_full,
+            "max_seqlen_window": max_seqlen_window,
+        }
 
-        return metadata
+        return metadata, scalar_metadata
 
     def forward(
         self,
@@ -1005,6 +1007,7 @@ class Qwen2_5_VisionTransformer(nn.Module):
         grid_thw: list[list[int]] | None,
         *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
         hidden_states = self.input_norm(x.to(device=self.device), self.dtype)
         hidden_states = self.patch_embed(hidden_states)
@@ -1012,16 +1015,19 @@ class Qwen2_5_VisionTransformer(nn.Module):
         seq_len = hidden_states.shape[0]
         if encoder_metadata is None:
             assert grid_thw is not None
-            encoder_metadata = self.prepare_encoder_metadata(grid_thw)
+            encoder_metadata, encoder_scalar_metadata = self.prepare_encoder_metadata(
+                grid_thw
+            )
 
+        assert encoder_scalar_metadata is not None
         rotary_pos_emb_cos = encoder_metadata["rotary_pos_emb_cos"]
         rotary_pos_emb_sin = encoder_metadata["rotary_pos_emb_sin"]
         window_index = encoder_metadata["window_index"]
         reverse_indices = encoder_metadata["reverse_indices"]
         cu_seqlens = encoder_metadata["cu_seqlens"]
         cu_window_seqlens = encoder_metadata["cu_window_seqlens"]
-        max_seqlen_full = encoder_metadata["max_seqlen_full"]
-        max_seqlen_window = encoder_metadata["max_seqlen_window"]
+        max_seqlen_full = encoder_scalar_metadata["max_seqlen_full"]
+        max_seqlen_window = encoder_scalar_metadata["max_seqlen_window"]
         sequence_lengths_full = encoder_metadata.get("sequence_lengths_full")
         sequence_lengths_window = encoder_metadata.get("sequence_lengths_window")
 
@@ -1718,8 +1724,6 @@ class Qwen2_5_VLForConditionalGeneration(
                 "reverse_indices",
                 "cu_seqlens",
                 "cu_window_seqlens",
-                "max_seqlen_full",
-                "max_seqlen_window",
                 "sequence_lengths_full",
                 "sequence_lengths_window",
             ],
@@ -1808,7 +1812,7 @@ class Qwen2_5_VLForConditionalGeneration(
         )
 
         # Override max_seqlen with a safe upper bound for capture.
-        # max_seqlen.item() gets baked into the CUDA graph (not replayed),
+        # max_seqlen gets baked into the CUDA graph (not replayed),
         # so the capture value must cover any replay scenario.
         # Worst case: 1 item consuming the full budget ->
         # seq_len = token_budget * spatial_merge_size^2.
@@ -1822,7 +1826,7 @@ class Qwen2_5_VLForConditionalGeneration(
             // self.visual.patch_size
         )
         max_seqlen_window_override = vit_merger_window_size**2 * (spatial_merge_size**2)
-        metadata = self.visual.prepare_encoder_metadata(
+        metadata, scalar_values = self.visual.prepare_encoder_metadata(
             grid_config,
             max_batch_size=max_batch_size,
             max_frames_per_batch=max_frames_per_batch,
@@ -1840,6 +1844,7 @@ class Qwen2_5_VLForConditionalGeneration(
 
         return EncoderCudaGraphCaptureInputs(
             values=values,
+            scalar_values=scalar_values,
         )
 
     def forward(

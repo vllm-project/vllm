@@ -177,7 +177,7 @@ class Ernie4_5_VisionAttention(nn.Module):
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
         rotary_pos_emb: torch.Tensor,
-        max_seqlen: torch.Tensor | None = None,  # Only used for Flash Attention
+        max_seqlen: int | None = None,  # Only used for Flash Attention
     ) -> torch.Tensor:
         # [s, b, c] --> [s, b, head * 3 * head_dim]
         x, _ = self.qkv(x)
@@ -279,7 +279,7 @@ class Ernie4_5_VisionBlock(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
         rotary_pos_emb: torch.Tensor,
-        max_seqlen: torch.Tensor | None = None,  # Only used for Flash Attention
+        max_seqlen: int | None = None,  # Only used for Flash Attention
     ) -> torch.Tensor:
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
@@ -435,14 +435,15 @@ class Ernie4_5_VisionTransformer(nn.Module):
         rotary_pos_emb = rotary_pos_emb_full[pos_ids].flatten(1)
         return rotary_pos_emb
 
-    def compute_attn_mask_seqlen(self, cu_seqlens: torch.Tensor) -> torch.Tensor | None:
+    def compute_attn_mask_seqlen(self, cu_seqlens: torch.Tensor) -> int | None:
         max_seqlen = None
         if self.attn_backend in {
             AttentionBackendEnum.FLASH_ATTN,
             AttentionBackendEnum.ROCM_AITER_FA,
             AttentionBackendEnum.TRITON_ATTN,
         }:
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+            with gpu_sync_allowed():
+                max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
         return max_seqlen
 
     def prepare_encoder_metadata(
@@ -453,7 +454,7 @@ class Ernie4_5_VisionTransformer(nn.Module):
         max_batch_size: int | None = None,
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, torch.Tensor]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Compute encoder metadata outside the CUDA graph.
 
         Splits the rotary embeddings, `cu_seqlens` and `max_seqlen` out of
@@ -474,7 +475,8 @@ class Ernie4_5_VisionTransformer(nn.Module):
             device: Device for the returned tensors. Defaults to `self.device`.
 
         Returns:
-            Dict with `rotary_pos_emb`, `cu_seqlens` and `max_seqlen`.
+            Tuple of tensor metadata (`rotary_pos_emb`, `cu_seqlens`) and
+            host scalar metadata (`max_seqlen`).
 
         """
         if device is None:
@@ -510,20 +512,21 @@ class Ernie4_5_VisionTransformer(nn.Module):
                 )
 
         # max_seqlen is baked into the graph at capture time, so capture passes
-        # a worst-case override. compute_attn_mask_seqlen keeps it on CPU
-        # (consumed via .item()), avoiding a captured D2H copy.
-        if max_seqlen_override is not None:
-            max_seqlen = torch.tensor(max_seqlen_override, dtype=torch.int32)
-        else:
+        # a worst-case override.
+        if max_seqlen_override is None:
             max_seqlen = self.compute_attn_mask_seqlen(cu_seqlens)
+        else:
+            max_seqlen = max_seqlen_override
 
         cu_seqlens = async_tensor_h2d(cu_seqlens, device)
+        scalar_metadata: dict[str, int] = {}
+        if max_seqlen is not None:
+            scalar_metadata["max_seqlen"] = max_seqlen
 
         return {
             "rotary_pos_emb": rotary_pos_emb,
             "cu_seqlens": cu_seqlens,
-            "max_seqlen": max_seqlen,
-        }
+        }, scalar_metadata
 
     def forward(
         self,
@@ -532,6 +535,7 @@ class Ernie4_5_VisionTransformer(nn.Module):
         num_pad: int = 0,
         *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
         hidden_states = self.input_norm(
             hidden_states.to(device=self.device), self.dtype
@@ -540,12 +544,17 @@ class Ernie4_5_VisionTransformer(nn.Module):
 
         if encoder_metadata is None:
             # Eager path: compute metadata inline
-            encoder_metadata = self.prepare_encoder_metadata(
+            assert grid_thw is not None
+            encoder_metadata, encoder_scalar_metadata = self.prepare_encoder_metadata(
                 grid_thw, num_pad=num_pad, device=hidden_states.device
             )
         rotary_pos_emb = encoder_metadata["rotary_pos_emb"]
         cu_seqlens = encoder_metadata["cu_seqlens"]
-        max_seqlen = encoder_metadata["max_seqlen"]
+        max_seqlen = (
+            encoder_scalar_metadata.get("max_seqlen")
+            if encoder_scalar_metadata is not None
+            else None
+        )
 
         # add batch size
         if hidden_states.ndim == 2:
@@ -1647,7 +1656,6 @@ class Ernie4_5_VLMoeForConditionalGeneration(
                 "pixel_values",
                 "rotary_pos_emb",
                 "cu_seqlens",
-                "max_seqlen",
             ],
             # Post-merge embeddings, produced in postprocess_encoder_output,
             # are at the LM hidden dim, used only for DP gather sizing.
@@ -1722,14 +1730,14 @@ class Ernie4_5_VLMoeForConditionalGeneration(
 
         # max_seqlen is baked at capture: worst case is one item consuming the
         # full budget - seq_len = token_budget * spatial_merge_size**2.
-        metadata = self.vision_model.prepare_encoder_metadata(
+        metadata, scalar_values = self.vision_model.prepare_encoder_metadata(
             grid_config,
             max_batch_size=max_batch_size,
             max_seqlen_override=token_budget * (m**2),
             device=device,
         )
         values = metadata | {"pixel_values": dummy_pixel_values}
-        return EncoderCudaGraphCaptureInputs(values=values)
+        return EncoderCudaGraphCaptureInputs(values=values, scalar_values=scalar_values)
 
     def prepare_encoder_cudagraph_replay_buffers(
         self, mm_kwargs, max_batch_size, max_frames_per_batch, path: str = "default"
@@ -1741,21 +1749,28 @@ class Ernie4_5_VLMoeForConditionalGeneration(
         # The per-image grids are needed as Python ints to size the buffers.
         with gpu_sync_allowed():
             grid_thw_list = mm_kwargs["image_grid_thw"].tolist()
-        metadata = self.vision_model.prepare_encoder_metadata(
+        metadata, _ = self.vision_model.prepare_encoder_metadata(
             grid_thw_list, max_batch_size=max_batch_size
         )
-        values = metadata | {
+        values: dict[str, torch.Tensor | None] = metadata | {
             "pixel_values": mm_kwargs["pixel_values"],
         }
         return EncoderCudaGraphReplayBuffers(values=values)
 
     def encoder_cudagraph_forward(
-        self, values: dict[str, torch.Tensor], path: str = "default"
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         # Graph captures the ViT only, and the resampler runs in
         # postprocess_encoder_output.
         pixel_values = values.pop("pixel_values")
-        return self.vision_model(pixel_values, encoder_metadata=values)
+        return self.vision_model(
+            pixel_values,
+            encoder_metadata=values,
+            encoder_scalar_metadata=scalar_values,
+        )
 
     def encoder_eager_forward(
         self, mm_kwargs: dict[str, Any], path: str = "default"

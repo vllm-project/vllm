@@ -457,7 +457,7 @@ class Phi4ForCausalLMV(
         *,
         device: torch.device,
         pad_to_num_seqs: int | None = None,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Prepare backend-specific attention metadata for packed sequences."""
         cu_seqlens_np = np.cumsum([0, *seq_lens], dtype=np.int32)
         if pad_to_num_seqs is not None and len(seq_lens) < pad_to_num_seqs:
@@ -476,10 +476,7 @@ class Phi4ForCausalLMV(
         sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             attn_backend, cu_seqlens_np, device
         )
-        max_seqlen = torch.tensor(
-            MMEncoderAttention.compute_max_seqlen(attn_backend, cu_seqlens_np),
-            dtype=torch.int32,
-        )
+        max_seqlen = MMEncoderAttention.compute_max_seqlen(attn_backend, cu_seqlens_np)
 
         if attn_backend == AttentionBackendEnum.TORCH_SDPA:
             # `torch_sdpa_wrapper` calls `.tolist()` on `cu_seqlens`; keeping it
@@ -495,11 +492,10 @@ class Phi4ForCausalLMV(
                 fp8_padded_hidden_size=self._vision_fp8_padded_hidden_size,
             )
 
-        return {
-            "cu_seqlens": cu_seqlens,
-            "max_seqlen": max_seqlen,
-            "sequence_lengths": sequence_lengths,
-        }
+        metadata: dict[str, torch.Tensor] = {"cu_seqlens": cu_seqlens}
+        if sequence_lengths is not None:
+            metadata["sequence_lengths"] = sequence_lengths
+        return metadata, {"max_seqlen": max_seqlen}
 
     def _encode_images(
         self,
@@ -522,17 +518,16 @@ class Phi4ForCausalLMV(
             )
             return empty_out, lengths_list
 
-        attn_metadata = self._prepare_vision_attn_metadata(lengths_list, device=device)
-        cu_seqlens = attn_metadata["cu_seqlens"]
-        max_seqlen = attn_metadata["max_seqlen"]
-        assert cu_seqlens is not None and max_seqlen is not None
+        attn_metadata, scalar_metadata = self._prepare_vision_attn_metadata(
+            lengths_list, device=device
+        )
         vision_features = self.vision_tower(
             pixel_values_packed=pixel_values_packed,
             spatial_shapes=spatial_shapes_cpu,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
+            cu_seqlens=attn_metadata["cu_seqlens"],
+            max_seqlen=scalar_metadata["max_seqlen"],
             select_layers=[-2],
-            sequence_lengths=attn_metadata["sequence_lengths"],
+            sequence_lengths=attn_metadata.get("sequence_lengths"),
         )
 
         if vision_features.dim() == 3:
@@ -597,7 +592,6 @@ class Phi4ForCausalLMV(
             "pixel_values_packed",
             "pos_embeds",
             "cu_seqlens",
-            "max_seqlen",
         ]
         if attn_backend == AttentionBackendEnum.FLASHINFER:
             buffer_keys.append("sequence_lengths")
@@ -714,7 +708,7 @@ class Phi4ForCausalLMV(
         embed_dim = embeddings.embed_dim
         pos_dtype = embeddings.position_embedding.weight.dtype
 
-        attn_metadata = self._prepare_vision_attn_metadata(
+        attn_metadata, scalar_values = self._prepare_vision_attn_metadata(
             [token_budget],
             device=device,
             pad_to_num_seqs=max_batch_size,
@@ -728,11 +722,9 @@ class Phi4ForCausalLMV(
             "pos_embeds": torch.zeros(
                 (token_budget, embed_dim), device=device, dtype=pos_dtype
             ),
+            **attn_metadata,
         }
-        for key, val in attn_metadata.items():
-            if val is not None:
-                values[key] = val
-        return EncoderCudaGraphCaptureInputs(values=values)
+        return EncoderCudaGraphCaptureInputs(values=values, scalar_values=scalar_values)
 
     def prepare_encoder_cudagraph_replay_buffers(
         self,
@@ -759,30 +751,30 @@ class Phi4ForCausalLMV(
             spatial_shapes_cpu, lengths_list=lengths_list, device=device
         )
 
-        attn_metadata = self._prepare_vision_attn_metadata(lengths_list, device=device)
-        # Keep the captured max_seqlen upper bound intact across replays.
-        attn_metadata.pop("max_seqlen", None)
+        attn_metadata, _ = self._prepare_vision_attn_metadata(
+            lengths_list, device=device
+        )
 
         values: dict[str, torch.Tensor | None] = {
             "pixel_values_packed": pixel_values_packed,
             "pos_embeds": pos_embeds,
+            **attn_metadata,
         }
-        for key, val in attn_metadata.items():
-            if val is not None:
-                values[key] = val
         return EncoderCudaGraphReplayBuffers(values=values)
 
     def encoder_cudagraph_forward(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         del path
+        assert scalar_values is not None
         vision_features = self.vision_tower(
             pixel_values_packed=values["pixel_values_packed"],
             spatial_shapes=None,
             cu_seqlens=values["cu_seqlens"],
-            max_seqlen=values["max_seqlen"],
+            max_seqlen=scalar_values["max_seqlen"],
             select_layers=[-2],
             pos_embeds=values["pos_embeds"],
             sequence_lengths=values.get("sequence_lengths"),

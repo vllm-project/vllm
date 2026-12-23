@@ -237,6 +237,7 @@ class LlamaNemotronVLChatModel(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         out = self.extract_feature(values["pixel_values_flat"])
         return out.view(-1, self.config.get_text_config().hidden_size)

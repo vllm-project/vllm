@@ -18,6 +18,7 @@ Test organization:
 """
 
 from collections.abc import Hashable
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -156,7 +157,10 @@ class _MockModel(SupportsEncoderCudaGraph):
         return EncoderCudaGraphReplayBuffers(values={})
 
     def encoder_cudagraph_forward(
-        self, values: dict[str, torch.Tensor], path: str = "default"
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         return torch.zeros(0)
 
@@ -290,16 +294,129 @@ class TestReplayExceedsCapture:
     def test_ignores_missing_and_scalar_buffers(self):
         input_buffers = {
             "cu_seqlens": torch.zeros(33, dtype=torch.int32),
-            "max_seqlen": torch.tensor(16),
+            "scalar": torch.tensor(16),
         }
         replay_values = {
             "cu_seqlens": None,
-            "max_seqlen": torch.tensor(8),
+            "scalar": torch.tensor(8),
             "other": torch.arange(100, dtype=torch.int32),
         }
         assert not EncoderCudaGraphManager._replay_exceeds_capture(
             input_buffers, replay_values
         )
+
+
+class TestHostScalarValues:
+    """Capture-only host scalars (e.g. max_seqlen) flow through scalar_values
+    without entering tensor replay/shared buffers."""
+
+    @staticmethod
+    def _patch_fake_cuda_graph(monkeypatch) -> None:
+        class _FakeGraph:
+            pass
+
+        monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
+        monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
+        monkeypatch.setattr(
+            "vllm.v1.worker.encoder_cudagraph.current_stream", lambda: None
+        )
+
+    @staticmethod
+    def _make_cpu_mgr(model, budgets: list[int]) -> EncoderCudaGraphManager:
+        mgr = _make_manager_with_budgets(budgets)
+        mgr.model = model
+        mgr.device = torch.device("cpu")
+        mgr.dtype = torch.float32
+        mgr.max_frames_per_batch = 8
+        return mgr
+
+    def test_capture_passes_scalar_values_and_excludes_from_buffers(self, monkeypatch):
+        self._patch_fake_cuda_graph(monkeypatch)
+        seen_max_seqlens: list[int] = []
+
+        class _ScalarCaptureModel(_MockModel):
+            def prepare_encoder_cudagraph_capture_inputs(
+                self,
+                token_budget: int,
+                max_batch_size: int,
+                max_frames_per_batch: int,
+                device: torch.device,
+                dtype: torch.dtype,
+                path: str = "default",
+                axis_keys: tuple[Hashable, ...] | None = None,
+            ) -> EncoderCudaGraphCaptureInputs:
+                return EncoderCudaGraphCaptureInputs(
+                    values={
+                        "pixel_values": torch.ones(
+                            token_budget, 4, device=device, dtype=dtype
+                        )
+                    },
+                    scalar_values={"max_seqlen": token_budget},
+                )
+
+            def encoder_cudagraph_forward(
+                self,
+                values: dict[str, torch.Tensor],
+                path: str = "default",
+                scalar_values: dict[str, int] | None = None,
+            ) -> torch.Tensor:
+                assert scalar_values is not None
+                assert "max_seqlen" not in values
+                max_seqlen = scalar_values.pop("max_seqlen")
+                assert type(max_seqlen) is int
+                seen_max_seqlens.append(max_seqlen)
+                return values["pixel_values"]
+
+        mgr = self._make_cpu_mgr(_ScalarCaptureModel(), [16, 32])
+        mgr._capture_budget_graph(32)
+        mgr._capture_budget_graph(16)
+
+        assert seen_max_seqlens == [32, 32, 16, 16]
+        for budget in (16, 32):
+            bufs = mgr.budget_graphs["default"][budget].input_buffers
+            assert set(bufs) == {"pixel_values"}
+            assert all(isinstance(v, torch.Tensor) for v in bufs.values())
+        shared = mgr._shared_input_buffers[("default", ())]
+        assert set(shared) == {"pixel_values"}
+        assert all(isinstance(v, torch.Tensor) for v in shared.values())
+
+    def test_capture_without_scalar_values_keeps_two_arg_forward_compat(
+        self, monkeypatch
+    ):
+        self._patch_fake_cuda_graph(monkeypatch)
+        calls = 0
+
+        class _LegacyForwardModel:
+            def prepare_encoder_cudagraph_capture_inputs(
+                self,
+                token_budget: int,
+                max_batch_size: int,
+                max_frames_per_batch: int,
+                device: torch.device,
+                dtype: torch.dtype,
+                path: str = "default",
+                axis_keys: tuple[Hashable, ...] | None = None,
+            ) -> EncoderCudaGraphCaptureInputs:
+                return EncoderCudaGraphCaptureInputs(
+                    values={
+                        "pixel_values": torch.ones(
+                            token_budget, 4, device=device, dtype=dtype
+                        )
+                    }
+                )
+
+            def encoder_cudagraph_forward(
+                self, values: dict[str, torch.Tensor], path: str = "default"
+            ) -> torch.Tensor:
+                nonlocal calls
+                calls += 1
+                return values["pixel_values"]
+
+        mgr = self._make_cpu_mgr(_LegacyForwardModel(), [16])
+        mgr._capture_budget_graph(16)
+
+        assert calls == 2
+        assert set(mgr.budget_graphs["default"][16].input_buffers) == {"pixel_values"}
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +770,7 @@ class SimpleMockViTModel(torch.nn.Module, SupportsEncoderCudaGraph):
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         return self._forward(values["pixel_values"])
 
@@ -1101,6 +1219,7 @@ class SimpleMockViTVideoModel(SimpleMockViTModel):
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         return self._forward(values["pixel_values"])
 
@@ -1194,7 +1313,10 @@ class _StubQwen2VLVisual:
 
     def prepare_encoder_metadata(self, grid_thw, **kwargs):
         self.metadata_calls.append((grid_thw, kwargs))
-        return {"cu_seqlens": torch.zeros(len(grid_thw) + 1, dtype=torch.int32)}
+        metadata = {"cu_seqlens": torch.zeros(len(grid_thw) + 1, dtype=torch.int32)}
+        max_seqlen = kwargs.get("max_seqlen_override")
+        scalar_metadata = {"max_seqlen": max_seqlen} if max_seqlen is not None else {}
+        return metadata, scalar_metadata
 
 
 class _Qwen2VLHost(Qwen2VLEncoderCudaGraphMixin):
@@ -1263,13 +1385,14 @@ class TestQwen2VLEncoderCudaGraphMixin:
         self, token_budget, max_batch_size, max_frames_per_batch, grid_row
     ):
         host = _Qwen2VLHost()
-        values = host.prepare_encoder_cudagraph_capture_inputs(
+        capture_inputs = host.prepare_encoder_cudagraph_capture_inputs(
             token_budget=token_budget,
             max_batch_size=max_batch_size,
             max_frames_per_batch=max_frames_per_batch,
             device=torch.device("cpu"),
             dtype=torch.float32,
-        ).values
+        )
+        values = capture_inputs.values
 
         ((grid, kwargs),) = host.visual.metadata_calls
         assert grid == [grid_row] * max_batch_size
@@ -1279,6 +1402,7 @@ class TestQwen2VLEncoderCudaGraphMixin:
         assert kwargs["max_seqlen_override"] == token_budget * 4
         assert values["pixel_values"].shape == (max_batch_size * t * h * w, 12)
         assert list(values) == ["cu_seqlens", "pixel_values"]
+        assert capture_inputs.scalar_values == {"max_seqlen": token_budget * 4}
 
 
 # ---------------------------------------------------------------------------
@@ -1425,7 +1549,10 @@ class MockDeepseekVL2Model(torch.nn.Module, SupportsEncoderCudaGraph):
         return self.proj(flat).view(n, hw, _DSV2_DIM)
 
     def encoder_cudagraph_forward(
-        self, values: dict[str, torch.Tensor], path: str = "default"
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         return self._tile_forward(values["pixel_values"])
 
@@ -2093,11 +2220,17 @@ class TestSharedCaptureBuffers:
 
 
 class VarShapeMockViTModel(SimpleMockViTModel):
-    """Adds capture buffers that exercise the sharing fallback.
+    """Adds capture values that exercise the sharing fallback.
 
-    `scalar` is 0-dim and holds its budget, and `odd_buf` changes its
-    trailing dimension per budget; both must keep their own allocation.
+    `scalar` is 0-dim and holds its budget, `odd_buf` changes its
+    trailing dimension per budget (both keep their own allocation), and
+    `max_seqlen` is a host `int` passed at capture and excluded from
+    replay buffers.
     """
+
+    def __init__(self):
+        super().__init__()
+        self.captured_max_seqlens: list[int] = []
 
     def prepare_encoder_cudagraph_capture_inputs(
         self,
@@ -2125,7 +2258,21 @@ class VarShapeMockViTModel(SimpleMockViTModel):
         inputs.values["odd_buf"] = torch.zeros(
             n_rows, token_budget, device=device, dtype=dtype
         )
+        inputs.scalar_values["max_seqlen"] = token_budget
         return inputs
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+        scalar_values: dict[str, int] | None = None,
+    ) -> torch.Tensor:
+        assert scalar_values is not None
+        assert "max_seqlen" not in values
+        max_seqlen = scalar_values["max_seqlen"]
+        assert type(max_seqlen) is int
+        self.captured_max_seqlens.append(max_seqlen)
+        return super().encoder_cudagraph_forward(values, path=path)
 
 
 @pytest.mark.skipif(not HAS_DEVICE_GRAPH, reason="Requires CUDA, ROCm or XPU graph")
@@ -2147,6 +2294,21 @@ class TestSharedBufferFallback:
         assert [float(m.input_buffers["scalar"]) for m in metas] == [
             float(m.token_budget) for m in metas
         ]
+
+    def test_host_scalar_int_excluded_from_replay_buffers(self):
+        metas = list(self.mgr.budget_graphs["default"].values())
+        assert all("max_seqlen" not in m.input_buffers for m in metas)
+        assert all(
+            isinstance(buf, torch.Tensor)
+            for m in metas
+            for buf in m.input_buffers.values()
+        )
+        assert all(
+            "max_seqlen" not in bufs
+            and all(isinstance(v, torch.Tensor) for v in bufs.values())
+            for bufs in self.mgr._shared_input_buffers.values()
+        )
+        assert set(self.model.captured_max_seqlens) == set(_BUDGETS)
 
     def test_incompatible_trailing_dim_keeps_own_allocation(self):
         metas = list(self.mgr.budget_graphs["default"].values())
@@ -2204,7 +2366,7 @@ class TestKimiVLCaptureMaxSeqlen:
         )
 
         def prepare_encoder_metadata(grid_hws_list, *, max_seqlen_override, **_):
-            return {"max_seqlen": torch.tensor(max_seqlen_override)}
+            return {}, {"max_seqlen": max_seqlen_override}
 
         fake = SimpleNamespace(
             config=SimpleNamespace(
@@ -2225,7 +2387,9 @@ class TestKimiVLCaptureMaxSeqlen:
             torch.device("cpu"),
             torch.float32,
         )
-        return int(inputs.values["max_seqlen"])
+        assert "max_seqlen" not in inputs.values
+        assert isinstance(inputs.scalar_values["max_seqlen"], int)
+        return inputs.scalar_values["max_seqlen"]
 
     @pytest.mark.parametrize("token_budget", [64, 256, 1024])
     def test_covers_one_image_using_the_whole_budget(self, token_budget):
@@ -2307,14 +2471,16 @@ class TestQwen3OmniAudioEncoderCudaGraphMixin:
         assert self.tower.window_aftercnn == 13 * 8
 
     def test_metadata_splits_items_into_windows(self):
-        metadata = self.tower.prepare_encoder_metadata([250, 13, 104])
+        metadata, _ = self.tower.prepare_encoder_metadata([250, 13, 104])
         assert metadata["cu_seqlens"].tolist() == [0, 104, 208, 250, 263, 367]
 
     def test_metadata_pads_with_empty_windows(self):
-        metadata = self.tower.prepare_encoder_metadata(
+        metadata, scalar_metadata = self.tower.prepare_encoder_metadata(
             [250], max_num_windows=6, max_seqlen_override=104
         )
         assert metadata["cu_seqlens"].tolist() == [0, 104, 208, 250, 250, 250, 250]
+        assert isinstance(scalar_metadata["max_seqlen"], int)
+        assert scalar_metadata["max_seqlen"] == 104
 
     def test_item_specs_match_encoder_output_lengths(self):
         from vllm.model_executor.models.qwen3_omni_moe_thinker import (
@@ -2356,7 +2522,7 @@ class TestQwen3OmniAudioEncoderCudaGraphMixin:
         assert capture.values["hidden_states"].shape == (token_budget, 128)
         # Worst case: every item has one partial window.
         lens = [1] * (max_batch_size - 1) + [token_budget - max_batch_size + 1]
-        replay = self.tower.prepare_encoder_metadata(lens)
+        replay, _ = self.tower.prepare_encoder_metadata(lens)
         assert replay["cu_seqlens"].numel() <= capture_windows
 
 
@@ -2506,11 +2672,13 @@ class TestQwen2AudioEncoderCudaGraph:
         self.tower = self.host.audio_tower
 
     def test_metadata_pads_with_empty_sequences(self):
-        metadata = self.tower.prepare_encoder_metadata(
+        metadata, scalar_metadata = self.tower.prepare_encoder_metadata(
             [250, 100], max_num_seqs=5, max_seqlen_override=1500
         )
         assert metadata["cu_seqlens"].tolist() == [0, 250, 350, 350, 350, 350]
-        assert metadata["max_seqlen"].item() == 1500
+        assert "max_seqlen" not in metadata
+        assert isinstance(scalar_metadata["max_seqlen"], int)
+        assert scalar_metadata["max_seqlen"] == 1500
 
     def test_item_specs_match_encoder_output_lengths(self):
         from vllm.model_executor.models.qwen2_audio import (
@@ -2555,7 +2723,7 @@ class TestQwen2AudioEncoderCudaGraph:
         out_lens = [1] * (max_items - 1) + [token_budget - max_items + 1]
         token_lens = [2 * o + 1 for o in out_lens]
         assert sum(token_lens) <= capture.values["hidden_states"].shape[0]
-        replay = self.tower.prepare_encoder_metadata(token_lens)
+        replay, _ = self.tower.prepare_encoder_metadata(token_lens)
         assert replay["cu_seqlens"].numel() <= capture.values["cu_seqlens"].numel()
 
 

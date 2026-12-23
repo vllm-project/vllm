@@ -202,7 +202,7 @@ class Glm5NextVisionAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb_cos_sin: torch.Tensor,
         rotary_positions: torch.Tensor,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         sequence_lengths: torch.Tensor | None = None,  # Only used for FlashInfer
     ) -> torch.Tensor:
         x, _ = self.qkv(x)
@@ -515,12 +515,12 @@ class Glm5NextVisionTransformer(nn.Module):
         max_frames_per_batch: int | None = None,
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Compute encoder metadata for eager and CUDA graph execution."""
         if device is None:
             device = self.device
 
-        metadata: dict[str, torch.Tensor | None] = {}
+        metadata: dict[str, torch.Tensor] = {}
 
         rotary_cos, rotary_sin, _ = self.rot_pos_emb(grid_thw_list)
         metadata["rotary_pos_emb_cos"] = rotary_cos
@@ -550,9 +550,11 @@ class Glm5NextVisionTransformer(nn.Module):
                     ]
                 )
 
-        metadata["sequence_lengths"] = MMEncoderAttention.maybe_compute_seq_lens(
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             self.attn_backend, cu_seqlens, device
         )
+        if sequence_lengths is not None:
+            metadata["sequence_lengths"] = sequence_lengths
 
         if max_seqlen_override is not None:
             max_seqlen_val = max_seqlen_override
@@ -560,7 +562,7 @@ class Glm5NextVisionTransformer(nn.Module):
             max_seqlen_val = MMEncoderAttention.compute_max_seqlen(
                 self.attn_backend, cu_seqlens
             )
-        metadata["max_seqlen"] = torch.tensor(max_seqlen_val, dtype=torch.int32)
+        scalar_metadata: dict[str, int] = {"max_seqlen": max_seqlen_val}
 
         metadata["cu_seqlens"] = MMEncoderAttention.maybe_recompute_cu_seqlens(
             self.attn_backend,
@@ -570,23 +572,27 @@ class Glm5NextVisionTransformer(nn.Module):
             device,
         )
 
-        return metadata
+        return metadata, scalar_metadata
 
     def forward(
         self,
         x: torch.Tensor,
-        grid_thw: torch.Tensor | list[list[int]],
+        grid_thw: torch.Tensor | list[list[int]] | None,
         *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
         # patchify
         x = self.input_norm(x.to(device=self.device), self.dtype)
         x = self.patch_embed(x)
 
         if encoder_metadata is None:
+            assert grid_thw is not None
             if not isinstance(grid_thw, list):
                 grid_thw = grid_thw.tolist()
-            encoder_metadata = self.prepare_encoder_metadata(grid_thw)
+            encoder_metadata, encoder_scalar_metadata = self.prepare_encoder_metadata(
+                grid_thw
+            )
         rotary_pos_emb_cos_sin = torch.cat(
             [
                 encoder_metadata["rotary_pos_emb_cos"],
@@ -595,6 +601,11 @@ class Glm5NextVisionTransformer(nn.Module):
             dim=-1,
         )
         rotary_positions = torch.arange(x.shape[0], device=x.device)
+        max_seqlen = (
+            encoder_scalar_metadata.get("max_seqlen")
+            if encoder_scalar_metadata is not None
+            else None
+        )
 
         # transformers
         x = x.unsqueeze(1)
@@ -606,8 +617,8 @@ class Glm5NextVisionTransformer(nn.Module):
                 cu_seqlens=encoder_metadata["cu_seqlens"],
                 rotary_pos_emb_cos_sin=rotary_pos_emb_cos_sin,
                 rotary_positions=rotary_positions,
-                max_seqlen=encoder_metadata["max_seqlen"],
-                sequence_lengths=encoder_metadata["sequence_lengths"],
+                max_seqlen=max_seqlen,
+                sequence_lengths=encoder_metadata.get("sequence_lengths"),
             )
 
         # adapter

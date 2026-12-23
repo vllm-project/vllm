@@ -284,7 +284,7 @@ class PackedFrames:
     rows: torch.Tensor
     positions: torch.Tensor
     cu_seqlens: torch.Tensor
-    max_seqlen: torch.Tensor
+    max_seqlen: int
     sequence_lengths: torch.Tensor | None
 
 
@@ -488,10 +488,7 @@ class TransformerEncoder(nn.Module):
             cu_seqlens=MMEncoderAttention.maybe_recompute_cu_seqlens(
                 backend, cu_seqlens, self.d_model, 1, device
             ),
-            max_seqlen=torch.tensor(
-                MMEncoderAttention.compute_max_seqlen(backend, cu_seqlens),
-                dtype=torch.int32,
-            ),
+            max_seqlen=MMEncoderAttention.compute_max_seqlen(backend, cu_seqlens),
             sequence_lengths=MMEncoderAttention.maybe_compute_seq_lens(
                 backend, cu_seqlens, device
             ),

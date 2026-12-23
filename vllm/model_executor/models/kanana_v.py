@@ -315,18 +315,17 @@ class CustomQwen2VLVE(Qwen2VisionTransformer):
         rotary_pos_emb_cos, rotary_pos_emb_sin = self.rot_pos_emb(grid_thw_list)
 
         # Compute cu_seqlens in numpy then move to device, same as base model.
-        cu_seqlens = np.repeat(
+        cu_seqlens_np = np.repeat(
             grid_thw_np[:, 1] * grid_thw_np[:, 2],
             grid_thw_np[:, 0],
         ).cumsum(axis=0, dtype=np.int32)
-        cu_seqlens = np.concatenate([np.zeros(1, dtype=np.int32), cu_seqlens])
-        cu_seqlens = async_tensor_h2d(cu_seqlens, device=self.device)
+        cu_seqlens_np = np.concatenate([np.zeros(1, dtype=np.int32), cu_seqlens_np])
+        # Compute on CPU before H2D to avoid GPU->CPU sync.
+        max_seqlen = self.compute_attn_mask_seqlen(torch.from_numpy(cu_seqlens_np))
+        cu_seqlens = async_tensor_h2d(cu_seqlens_np, device=self.device)
 
         # Shape to (S, B, D) with batch dimension 1 as expected by the blocks.
         x = x.unsqueeze(1)
-
-        # Pre-compute seqlens for attention backend.
-        max_seqlen = self.compute_attn_mask_seqlen(cu_seqlens)
 
         encoder_states: tuple[torch.Tensor, ...] = ()
 

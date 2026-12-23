@@ -139,7 +139,7 @@ class MiniMaxVLAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_cos: torch.Tensor,
         rotary_sin: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # x: (N, 1, embed_dim)  [seq=N, batch=1, chan=embed_dim]
@@ -229,7 +229,7 @@ class MiniMaxVLEncoderLayer(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_cos: torch.Tensor,
         rotary_sin: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # x: (N, 1, hidden_size)
@@ -279,7 +279,7 @@ class MiniMaxVLEncoder(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_cos: torch.Tensor,
         rotary_sin: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         for layer in self.layers:
@@ -406,7 +406,7 @@ class MiniMaxVLVisionTransformer(nn.Module):
         device: torch.device,
         max_batch_size: int | None = None,
         max_seqlen_override: int | None = None,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Build all grid-dependent forward inputs as standalone tensors.
 
         The eager path calls this per forward; encoder CUDA graphs call it at
@@ -442,13 +442,10 @@ class MiniMaxVLVisionTransformer(nn.Module):
         sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             self.attn_backend, cu_seqlens_np, device
         )
-        max_seqlen = torch.tensor(
+        max_seqlen = (
             max_seqlen_override
             if max_seqlen_override is not None
-            else MMEncoderAttention.compute_max_seqlen(
-                self.attn_backend, cu_seqlens_np
-            ),
-            dtype=torch.int32,
+            else MMEncoderAttention.compute_max_seqlen(self.attn_backend, cu_seqlens_np)
         )
         cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
             self.attn_backend,
@@ -469,13 +466,15 @@ class MiniMaxVLVisionTransformer(nn.Module):
             self.spatial_merge_size,
         )
 
-        return {
+        metadata: dict[str, torch.Tensor] = {
             "rotary_cos": rotary_cos,
             "rotary_sin": rotary_sin,
             "cu_seqlens": cu_seqlens,
-            "max_seqlen": max_seqlen,
-            "sequence_lengths": sequence_lengths,
         }
+        if sequence_lengths is not None:
+            metadata["sequence_lengths"] = sequence_lengths
+
+        return metadata, {"max_seqlen": max_seqlen}
 
     # ── Forward ──────────────────────────────────────────────────────────
 
@@ -484,7 +483,8 @@ class MiniMaxVLVisionTransformer(nn.Module):
         pixel_values: torch.Tensor,
         grid_thw: list[list[int]] | None = None,
         *,
-        encoder_metadata: dict[str, torch.Tensor | None] | None = None,
+        encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
         # pixel_values: (total_N, C * temporal_patch_size * patch_size²)
         # Output:       (total_N, hidden_size)
@@ -494,19 +494,16 @@ class MiniMaxVLVisionTransformer(nn.Module):
 
         if encoder_metadata is None:
             assert grid_thw is not None
-            encoder_metadata = self.prepare_encoder_metadata(
+            encoder_metadata, encoder_scalar_metadata = self.prepare_encoder_metadata(
                 grid_thw, device=hidden.device
             )
 
+        assert encoder_scalar_metadata is not None
         cu_seqlens = encoder_metadata["cu_seqlens"]
         rotary_cos = encoder_metadata["rotary_cos"]
         rotary_sin = encoder_metadata["rotary_sin"]
-        max_seqlen = encoder_metadata["max_seqlen"]
+        max_seqlen = encoder_scalar_metadata["max_seqlen"]
         sequence_lengths = encoder_metadata.get("sequence_lengths")
-        assert cu_seqlens is not None
-        assert rotary_cos is not None
-        assert rotary_sin is not None
-        assert max_seqlen is not None
 
         # Encoder expects (N, 1, hidden_size) — add batch dim
         hidden = hidden.unsqueeze(1)
@@ -677,12 +674,14 @@ class MiniMaxVLVisionModel(nn.Module):
         pixel_values: torch.Tensor,
         grid_thw: list[list[int]] | None = None,
         *,
-        encoder_metadata: dict[str, torch.Tensor | None] | None = None,
+        encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
         hidden = self.vision_model(
             pixel_values=pixel_values,
             grid_thw=grid_thw,
             encoder_metadata=encoder_metadata,
+            encoder_scalar_metadata=encoder_scalar_metadata,
         )
         if hidden.dim() == 3:
             hidden = hidden.squeeze(0)

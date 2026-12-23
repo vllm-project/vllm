@@ -169,12 +169,11 @@ def _get_sparse_attention_perm(
 def _seqlens_to_cu_seqlens(
     seqlens: list[int],
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return (cu_seqlens, max_seqlen); max_seqlen stays on CPU to avoid a sync."""
+) -> tuple[torch.Tensor, int]:
+    """Return (cu_seqlens, max_seqlen)."""
     cu_seqlens = np.zeros(len(seqlens) + 1, dtype=np.int32)
     np.cumsum(seqlens, dtype=np.int32, out=cu_seqlens[1:])
-    max_seqlen_cpu = torch.tensor(max(seqlens), dtype=torch.int32, device="cpu")
-    return async_tensor_h2d(cu_seqlens, device=device), max_seqlen_cpu
+    return async_tensor_h2d(cu_seqlens, device=device), int(max(seqlens))
 
 
 class NaViTAttention(nn.Module):
@@ -245,7 +244,7 @@ class NaViTAttention(nn.Module):
         x: torch.Tensor,
         freq_cis: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ) -> torch.Tensor:
         seq_len = x.shape[0]
 
@@ -356,7 +355,7 @@ class NaViTBlock(nn.Module):
         x: torch.Tensor,
         freq_cis: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ) -> torch.Tensor:
         h = self.ln_1(x)
         h = self.attn(
@@ -406,9 +405,9 @@ class NaViTEncoder(nn.Module):
         x: torch.Tensor,
         freq_cis: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         sparse_cu_seqlens: torch.Tensor | None = None,
-        sparse_max_seqlen: torch.Tensor | None = None,
+        sparse_max_seqlen: int | None = None,
     ) -> torch.Tensor:
         for i, layer in enumerate(self.layers):
             if self.layer_types[i] == "full_attention":
@@ -685,17 +684,17 @@ class NaViT(nn.Module):
         batch_freq_cis = torch.cat(freq_cis_list, dim=0)
         batch_ds_perm = torch.cat(ds_perm_list, dim=0)
 
-        cu_seqlens, max_seqlen_cpu = _seqlens_to_cu_seqlens(img_slen_list, device)
+        cu_seqlens, max_seqlen = _seqlens_to_cu_seqlens(img_slen_list, device)
 
         batch_sp_perm = None
         sparse_cu_seqlens = None
-        sparse_max_seqlen_cpu = None
+        sparse_max_seqlen = None
         if self.sparse_attention_factor > 1:
             batch_sp_perm = async_tensor_h2d(
                 np.concatenate(sp_perm_list), device=device
             )
             sp_slen_cat = np.concatenate(sp_slen_list).tolist()
-            sparse_cu_seqlens, sparse_max_seqlen_cpu = _seqlens_to_cu_seqlens(
+            sparse_cu_seqlens, sparse_max_seqlen = _seqlens_to_cu_seqlens(
                 sp_slen_cat, device
             )
 
@@ -725,9 +724,9 @@ class NaViT(nn.Module):
             x,
             freq_cis=batch_freq_cis,
             cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen_cpu,
+            max_seqlen=max_seqlen,
             sparse_cu_seqlens=sparse_cu_seqlens,
-            sparse_max_seqlen=sparse_max_seqlen_cpu,
+            sparse_max_seqlen=sparse_max_seqlen,
         )
 
         if self.sparse_attention_factor > 1 and batch_sp_perm is not None:

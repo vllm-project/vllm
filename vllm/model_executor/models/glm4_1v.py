@@ -106,6 +106,7 @@ from vllm.multimodal.processing import (
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processor import get_processor_cls_name_from_config
 from vllm.transformers_utils.utils import convert_model_repo_to_path
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -327,7 +328,7 @@ class Glm4vVisionAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
-        max_seqlen: torch.Tensor | None = None,  # Only used for Flash Attention
+        max_seqlen: int | None = None,  # Only used for Flash Attention
         sequence_lengths: torch.Tensor | None = None,  # Only used for FlashInfer
     ) -> torch.Tensor:
         # [s, b, c] --> [s, b, head * 3 * head_dim]
@@ -737,14 +738,15 @@ class Glm4vVisionTransformer(nn.Module):
     def compute_attn_mask_seqlen(
         self,
         cu_seqlens: torch.Tensor,
-    ) -> torch.Tensor | None:
+    ) -> int | None:
         max_seqlen = None
         if self.attn_backend in {
             AttentionBackendEnum.FLASH_ATTN,
             AttentionBackendEnum.ROCM_AITER_FA,
             AttentionBackendEnum.TRITON_ATTN,
         }:
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+            with gpu_sync_allowed():
+                max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
         return max_seqlen
 
     def pos_embeds_interpolate(self, grid_thw: list[list[int]]) -> torch.Tensor:
@@ -819,7 +821,7 @@ class Glm4vVisionTransformer(nn.Module):
         max_frames_per_batch: int | None = None,
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Compute encoder metadata from grid_thw_list.
 
         Shared by the eager forward path, CUDA graph capture, and
@@ -842,7 +844,7 @@ class Glm4vVisionTransformer(nn.Module):
         if device is None:
             device = self.device
 
-        metadata: dict[str, torch.Tensor | None] = {}
+        metadata: dict[str, torch.Tensor] = {}
 
         # Positional embeddings
         metadata["pos_embeds"] = self.pos_embeds_interpolate(grid_thw_list)
@@ -880,9 +882,11 @@ class Glm4vVisionTransformer(nn.Module):
                 )
 
         # sequence_lengths (backend-specific)
-        metadata["sequence_lengths"] = MMEncoderAttention.maybe_compute_seq_lens(
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             self.attn_backend, cu_seqlens, device
         )
+        if sequence_lengths is not None:
+            metadata["sequence_lengths"] = sequence_lengths
 
         # max_seqlen
         if max_seqlen_override is not None:
@@ -891,10 +895,7 @@ class Glm4vVisionTransformer(nn.Module):
             max_seqlen_val = MMEncoderAttention.compute_max_seqlen(
                 self.attn_backend, cu_seqlens
             )
-        # Keep max_seqlen on CPU: attention wrappers call .item() on it,
-        # and having it on GPU would capture a wasteful D2H copy in CUDA
-        # graphs without changing behavior (the scalar is baked at capture).
-        metadata["max_seqlen"] = torch.tensor(max_seqlen_val, dtype=torch.int32)
+        scalar_metadata: dict[str, int] = {"max_seqlen": max_seqlen_val}
 
         # Recompute cu_seqlens (backend-specific transformation)
         metadata["cu_seqlens"] = MMEncoderAttention.maybe_recompute_cu_seqlens(
@@ -905,7 +906,7 @@ class Glm4vVisionTransformer(nn.Module):
             device,
         )
 
-        return metadata
+        return metadata, scalar_metadata
 
     def forward(
         self,
@@ -913,11 +914,14 @@ class Glm4vVisionTransformer(nn.Module):
         grid_thw: torch.Tensor | list[list[int]],
         *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
         if encoder_metadata is None:
             if not isinstance(grid_thw, list):
                 grid_thw = grid_thw.tolist()
-            encoder_metadata = self.prepare_encoder_metadata(grid_thw)
+            encoder_metadata, encoder_scalar_metadata = self.prepare_encoder_metadata(
+                grid_thw
+            )
 
         # patchify
         x = self.input_norm(x.to(device=self.device), self.dtype)
@@ -927,6 +931,13 @@ class Glm4vVisionTransformer(nn.Module):
         pos_embeds = encoder_metadata["pos_embeds"]
         x = x + pos_embeds
 
+        max_seqlen = (
+            encoder_scalar_metadata.get("max_seqlen")
+            if encoder_scalar_metadata is not None
+            else None
+        )
+        sequence_lengths = encoder_metadata.get("sequence_lengths")
+
         # transformers
         x = x.unsqueeze(1)
         for blk in self.blocks:
@@ -935,8 +946,8 @@ class Glm4vVisionTransformer(nn.Module):
                 cu_seqlens=encoder_metadata["cu_seqlens"],
                 rotary_pos_emb_cos=encoder_metadata["rotary_pos_emb_cos"],
                 rotary_pos_emb_sin=encoder_metadata["rotary_pos_emb_sin"],
-                max_seqlen=encoder_metadata["max_seqlen"],
-                sequence_lengths=encoder_metadata["sequence_lengths"],
+                max_seqlen=max_seqlen,
+                sequence_lengths=sequence_lengths,
             )
 
         # adapter
@@ -2164,7 +2175,6 @@ class Glm4vForConditionalGeneration(
                 "rotary_pos_emb_cos",
                 "rotary_pos_emb_sin",
                 "cu_seqlens",
-                "max_seqlen",
                 "sequence_lengths",
             ],
             padding_logics=padding_logics,

@@ -261,7 +261,7 @@ class Qwen2AudioAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens = hidden_states.size(0)
@@ -322,7 +322,7 @@ class Qwen2AudioEncoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
@@ -472,7 +472,7 @@ class Qwen2AudioEncoder(nn.Module):
         max_num_seqs: int | None = None,
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Compute packed varlen attention metadata from per-clip token lengths.
 
         Shared by the eager forward path, CUDA graph capture, and CUDA graph
@@ -490,18 +490,18 @@ class Qwen2AudioEncoder(nn.Module):
             np.cumsum(non_empty_lens, out=cu_seqlens_np[1:])
 
         if max_seqlen_override is not None:
-            max_seqlen_val = max_seqlen_override
+            max_seqlen = max_seqlen_override
         else:
-            max_seqlen_val = MMEncoderAttention.compute_max_seqlen(
+            max_seqlen = MMEncoderAttention.compute_max_seqlen(
                 self.attn_backend, cu_seqlens_np
             )
-        max_seqlen = torch.tensor(max_seqlen_val, dtype=torch.int32, device="cpu")
+        scalar_metadata: dict[str, int] = {"max_seqlen": max_seqlen}
 
         if self.attn_backend in _AUDIO_CUDAGRAPH_BACKENDS:
             cu_seqlens = async_tensor_h2d(
                 cu_seqlens_np, dtype=torch.int32, device=device
             )
-            return {"cu_seqlens": cu_seqlens, "max_seqlen": max_seqlen}
+            return {"cu_seqlens": cu_seqlens}, scalar_metadata
 
         cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
             self.attn_backend,
@@ -514,21 +514,24 @@ class Qwen2AudioEncoder(nn.Module):
         sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             self.attn_backend, cu_seqlens_np, device
         )
-        return {
-            "cu_seqlens": cu_seqlens,
-            "max_seqlen": max_seqlen,
-            "sequence_lengths": sequence_lengths,
-        }
+        metadata: dict[str, torch.Tensor] = {"cu_seqlens": cu_seqlens}
+        if sequence_lengths is not None:
+            metadata["sequence_lengths"] = sequence_lengths
+        return metadata, scalar_metadata
 
     def forward_transformer(
         self,
         hidden_states: torch.Tensor,
-        encoder_metadata: Mapping[str, torch.Tensor | None],
+        encoder_metadata: Mapping[str, torch.Tensor],
+        encoder_scalar_metadata: Mapping[str, int] | None = None,
     ) -> torch.Tensor:
         """Run the transformer layers on packed tokens (CUDA-graph-capturable)."""
         cu_seqlens = encoder_metadata["cu_seqlens"]
-        assert cu_seqlens is not None
-        max_seqlen = encoder_metadata.get("max_seqlen")
+        max_seqlen = (
+            encoder_scalar_metadata.get("max_seqlen")
+            if encoder_scalar_metadata is not None
+            else None
+        )
         sequence_lengths = encoder_metadata.get("sequence_lengths")
         if (
             sequence_lengths is None
@@ -550,8 +553,10 @@ class Qwen2AudioEncoder(nn.Module):
         packed, token_lengths = self.embed_audio_features(input_features, lengths)
         if not token_lengths:
             return packed
-        metadata = self.prepare_encoder_metadata(token_lengths, device=packed.device)
-        packed = self.forward_transformer(packed, metadata)
+        metadata, scalar_metadata = self.prepare_encoder_metadata(
+            token_lengths, device=packed.device
+        )
+        packed = self.forward_transformer(packed, metadata, scalar_metadata)
         return self.layer_norm(pool_packed_hidden_states(packed, token_lengths))
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -1072,7 +1077,7 @@ class Qwen2AudioForConditionalGeneration(
         )
         return EncoderCudaGraphConfig(
             modalities=["audio"] if supported else [],
-            buffer_keys=["hidden_states", "cu_seqlens", "max_seqlen"],
+            buffer_keys=["hidden_states", "cu_seqlens"],
             out_hidden_size=self.config.text_config.hidden_size,
             eager_fallback_fast_path=True,
         )
@@ -1179,7 +1184,7 @@ class Qwen2AudioForConditionalGeneration(
             dummy_lens.append(rem)
         max_num_seqs = max(max_items, len(dummy_lens))
 
-        metadata = audio_tower.prepare_encoder_metadata(
+        metadata, scalar_values = audio_tower.prepare_encoder_metadata(
             dummy_lens,
             max_num_seqs=max_num_seqs,
             max_seqlen_override=max_clip_tokens,
@@ -1191,11 +1196,10 @@ class Qwen2AudioForConditionalGeneration(
             device=device,
             dtype=audio_tower.dtype,
         )
-        values: dict[str, torch.Tensor] = {"hidden_states": hidden_states}
-        for key, tensor in metadata.items():
-            if tensor is not None:
-                values[key] = tensor
-        return EncoderCudaGraphCaptureInputs(values=values)
+        return EncoderCudaGraphCaptureInputs(
+            values={"hidden_states": hidden_states, **metadata},
+            scalar_values=scalar_values,
+        )
 
     def prepare_encoder_cudagraph_replay_buffers(
         self,
@@ -1205,7 +1209,7 @@ class Qwen2AudioForConditionalGeneration(
         path: str = "default",
     ) -> EncoderCudaGraphReplayBuffers:
         hidden_states, token_lengths = self._embed_audio_for_cudagraph(mm_kwargs)
-        metadata = self.audio_tower.prepare_encoder_metadata(
+        metadata, _ = self.audio_tower.prepare_encoder_metadata(
             token_lengths,
             max_seqlen_override=self.audio_tower.max_source_positions,
             device=hidden_states.device,
@@ -1218,8 +1222,11 @@ class Qwen2AudioForConditionalGeneration(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
-        return self.audio_tower.forward_transformer(values["hidden_states"], values)
+        return self.audio_tower.forward_transformer(
+            values["hidden_states"], values, scalar_values
+        )
 
     def encoder_eager_forward(
         self,
@@ -1229,10 +1236,12 @@ class Qwen2AudioForConditionalGeneration(
         hidden_states, token_lengths = self._embed_audio_for_cudagraph(mm_kwargs)
         if not token_lengths:
             return hidden_states
-        metadata = self.audio_tower.prepare_encoder_metadata(
+        metadata, scalar_metadata = self.audio_tower.prepare_encoder_metadata(
             token_lengths, device=hidden_states.device
         )
-        return self.audio_tower.forward_transformer(hidden_states, metadata)
+        return self.audio_tower.forward_transformer(
+            hidden_states, metadata, scalar_metadata
+        )
 
     def postprocess_encoder_output(
         self,

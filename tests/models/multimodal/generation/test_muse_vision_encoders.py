@@ -185,7 +185,7 @@ def test_navit_cu_seqlens() -> None:
 
     assert cu_seqlens.dtype == torch.int32
     assert cu_seqlens.tolist() == [0, 3, 4, 8]
-    assert max_seqlen.device.type == "cpu" and max_seqlen.item() == 4
+    assert isinstance(max_seqlen, int) and max_seqlen == 4
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")

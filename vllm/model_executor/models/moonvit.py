@@ -45,7 +45,6 @@
 from collections.abc import Sequence
 from copy import deepcopy
 from functools import cached_property
-from typing import Any
 
 import numpy as np
 import torch
@@ -415,13 +414,13 @@ class MoonVitEncoderLayer(nn.Module):
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
         rope_freqs_cis: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ):
         """Args:
         x (torch.Tensor): (seqlen, hidden_dim)
         cu_seqlens (torch.Tensor):
-        max_seqlen: Optional precomputed scalar tensor. When omitted it
-            is derived from `cu_seqlens`, which produces a GPU scalar
+        max_seqlen: Optional precomputed max sequence length. When omitted it
+            is derived from `cu_seqlens`, which requires a GPU-to-CPU sync
             that breaks CUDA graph capture.
 
         """
@@ -440,7 +439,8 @@ class MoonVitEncoderLayer(nn.Module):
         xq, xk = apply_rope(xq, xk, rope_freqs_cis)
 
         if max_seqlen is None:
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+            with gpu_sync_allowed():
+                max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
         attn_out = self.attn(
             xq.unsqueeze(0),
             xk.unsqueeze(0),
@@ -461,7 +461,7 @@ class MoonVitEncoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
         rope_freqs_cis: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ) -> torch.Tensor:
         """Args:
             hidden_states: non-packed (B, N, D) or packed (L, D). if non-packed, seqlens should be None, if packed, seqlens should be set
@@ -524,7 +524,7 @@ class MoonVitEncoder(nn.Module):
         *,
         cu_seqlens: torch.Tensor | None = None,
         rope_freqs_cis: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ) -> torch.Tensor:
         if rope_freqs_cis is None:
             assert grid_hw is not None
@@ -539,6 +539,10 @@ class MoonVitEncoder(nn.Module):
                 )
             )
             cu_seqlens = lengths.cumsum(dim=0, dtype=torch.int32)
+
+        if max_seqlen is None:
+            with gpu_sync_allowed():
+                max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
 
         for _, block in enumerate(self.blocks):
             hidden_states = block(
@@ -677,7 +681,7 @@ class MoonVitPretrainedModel(PreTrainedModel):
         max_batch_size: int | None = None,
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Precompute every grid-dependent input the encoder needs.
 
         Used by the CUDA graph capture and replay paths to precompute
@@ -709,7 +713,7 @@ class MoonVitPretrainedModel(PreTrainedModel):
         # below never need ``.tolist()`` on a tensor.
         grid_pairs: list[tuple[int, int]] = [(int(h), int(w)) for h, w in grid_hws_list]
 
-        metadata: dict[str, Any] = {}
+        metadata: dict[str, torch.Tensor] = {}
 
         pos_embeds = self.patch_embed.pos_emb.get_pos_embeds(grid_pairs)
         metadata["pos_embeds"] = pos_embeds.to(device=device)
@@ -745,26 +749,24 @@ class MoonVitPretrainedModel(PreTrainedModel):
             max_seqlen_val = int(max_seqlen_override)
         else:
             max_seqlen_val = int(seq_lens.max()) if len(seq_lens) > 0 else 0
-        # Keep on CPU: attention wrappers may call .item() on this scalar
-        # and we want that materialization to happen outside the captured
-        # graph (the value is constant per capture anyway).
-        metadata["max_seqlen"] = torch.tensor(max_seqlen_val, dtype=torch.int32)
+        scalar_metadata: dict[str, int] = {"max_seqlen": max_seqlen_val}
 
         gather_idx_np = _build_merge_gather_idx(grid_pairs, self.merge_kernel_size)
         metadata["merge_gather_idx"] = async_tensor_h2d(gather_idx_np, device=device)
 
-        return metadata
+        return metadata, scalar_metadata
 
     def forward(
         self,
         pixel_values: torch.Tensor,
-        grid_hw: torch.Tensor,
+        grid_hw: torch.Tensor | None,
         *,
-        encoder_metadata: dict[str, Any] | None = None,
+        encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor | list[torch.Tensor]:
         """Args:
         pixel_values (torch.Tensor): The input pixel values.
-        grid_hw (torch.Tensor): The grid height and width.
+        grid_hw (torch.Tensor | None): The grid height and width.
         encoder_metadata: Optional precomputed metadata produced by
             `prepare_encoder_metadata`. When provided every
             `.tolist()` call in the forward path is skipped, the
@@ -773,23 +775,32 @@ class MoonVitPretrainedModel(PreTrainedModel):
             for CUDA graph capture/replay), and `grid_hw` is unused.
             When `None` the legacy path runs and returns a list of
             per-image tensors.
+        encoder_scalar_metadata: Optional capture-only host scalars
+            (e.g. `max_seqlen`) paired with `encoder_metadata`.
 
         """
         if encoder_metadata is not None:
             hidden_states = self.patch_embed(
                 pixel_values, pos_embeds=encoder_metadata["pos_embeds"]
             )
+            max_seqlen = (
+                encoder_scalar_metadata.get("max_seqlen")
+                if encoder_scalar_metadata is not None
+                else None
+            )
             hidden_states = self.encoder(
                 hidden_states,
                 cu_seqlens=encoder_metadata["cu_seqlens"],
                 rope_freqs_cis=encoder_metadata["rope_freqs_cis"],
-                max_seqlen=encoder_metadata["max_seqlen"],
+                max_seqlen=max_seqlen,
             )
             return patch_merger_packed(
                 hidden_states,
                 encoder_metadata["merge_gather_idx"],
                 merge_kernel_size=self.merge_kernel_size,
             )
+
+        assert grid_hw is not None
 
         # Legacy path: patch_embed, encoder and patch_merger each iterate the
         # per-image grids in Python, so all three read `grid_hw` back to the

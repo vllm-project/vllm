@@ -227,9 +227,7 @@ def test_mha_attn_varlen_forward(
     attn = MMEncoderAttention(
         num_heads, head_size, scale=scale, num_kv_heads=num_kv_heads
     )
-    output = attn(
-        q, k, v, cu_seqlens=cu_seqlens, max_seqlen=torch.tensor(max(var_seq_len))
-    )
+    output = attn(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max(var_seq_len))
 
     assert num_heads % num_kv_heads == 0
     num_queries_per_kv = num_heads // num_kv_heads
@@ -313,10 +311,9 @@ def test_mha_attn_varlen_forward_flashinfer(
             device,
         )
 
-        max_seqlen_val = MMEncoderAttention.compute_max_seqlen(
+        max_seqlen = MMEncoderAttention.compute_max_seqlen(
             AttentionBackendEnum.FLASHINFER, cu_seqlens_np
         )
-        max_seqlen = torch.tensor(max_seqlen_val, device=device, dtype=torch.int32)
 
         cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
             AttentionBackendEnum.FLASHINFER,
@@ -402,7 +399,7 @@ def test_mha_attn_varlen_forward_aiter_fp8(
         cu_seqlens = torch.tensor(
             [0] + list(itertools.accumulate(var_seq_len)), dtype=torch.int32
         )
-        max_seqlen = torch.tensor(max(var_seq_len), dtype=torch.int32)
+        max_seqlen = max(var_seq_len)
         scale = 1.0 / head_size**0.5
 
         attn = MMEncoderAttention(num_heads, head_size, scale=scale)
@@ -520,7 +517,7 @@ def test_mha_attn_aiter_fp8_pad_head_dim(
                 k,
                 v,
                 cu_seqlens=cu_seqlens,
-                max_seqlen=torch.tensor(max_seqlen, dtype=torch.int32, device="cpu"),
+                max_seqlen=max_seqlen,
             )
 
         output = run(pad_head_dim)

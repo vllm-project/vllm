@@ -254,7 +254,7 @@ class Siglip2Attention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: int | torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(
@@ -349,7 +349,7 @@ class Siglip2EncoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: int | torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Args:
@@ -413,7 +413,7 @@ class Siglip2Encoder(nn.Module):
         self,
         inputs_embeds: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: int | torch.Tensor,
+        max_seqlen: int,
         return_all_hidden_states: bool = False,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor | list[torch.Tensor]:
@@ -477,7 +477,7 @@ class Siglip2VisionTransformer(nn.Module):
         pixel_values_packed: torch.FloatTensor,
         spatial_shapes: torch.LongTensor | None,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         select_layers: list[int] | None = None,
         *,
         pos_embeds: torch.Tensor | None = None,
@@ -553,7 +553,7 @@ class Siglip2Model(torch.nn.Module):
         pixel_values_packed: torch.FloatTensor,
         spatial_shapes: torch.LongTensor | None,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         select_layers: list[int] | None = None,
         *,
         pos_embeds: torch.Tensor | None = None,

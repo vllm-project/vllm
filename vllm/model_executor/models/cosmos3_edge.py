@@ -107,7 +107,7 @@ class Cosmos3EdgeVisionEncoder(Siglip2VisionTransformer):
         )
         cu_seqlens[1:] = lengths.cumsum(dim=0)
 
-        max_seqlen = lengths_cpu.max().reshape(1)
+        max_seqlen = int(lengths_cpu.max().item())
 
         return super().forward(
             pixel_values_packed=pixel_values,

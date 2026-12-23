@@ -41,6 +41,7 @@ from vllm.model_executor.models.vision import (
 )
 from vllm.transformers_utils.configs.kimi_k3 import KimiK3VisionConfig
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 
 
@@ -422,7 +423,7 @@ class MoonViTEncoderLayer(nn.Module):
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
         rope_freqs_cis: torch.Tensor,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         sequence_lengths: torch.Tensor | None = None,
     ):
         """Compute self-attention with packed QKV.
@@ -431,7 +432,7 @@ class MoonViTEncoderLayer(nn.Module):
             x (torch.Tensor): (seqlen, hidden_dim)
             cu_seqlens (torch.Tensor): cumulative sequence lengths
             rope_freqs_cis (torch.Tensor): rotary embedding frequencies
-            max_seqlen (torch.Tensor | None): longest sequence in the batch
+            max_seqlen (int | None): longest sequence in the batch
             sequence_lengths (torch.Tensor | None): per-sequence lengths
 
         """
@@ -460,7 +461,8 @@ class MoonViTEncoderLayer(nn.Module):
             xk = self.apply_rotary_emb(xk, rope_cos, rope_sin)
 
         if max_seqlen is None:
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+            with gpu_sync_allowed():
+                max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
         attn_out = self.attn(
             xq.unsqueeze(0),
             xk.unsqueeze(0),
@@ -482,7 +484,7 @@ class MoonViTEncoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
         rope_freqs_cis: torch.Tensor,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         sequence_lengths: torch.Tensor | None = None,
     ):
         residual = hidden_states
@@ -548,8 +550,8 @@ class MoonViT3dEncoder(nn.Module):
         device: torch.device,
         max_batch_size: int | None = None,
         max_seqlen_override: int | None = None,
-    ) -> dict[str, torch.Tensor | None]:
-        metadata: dict[str, torch.Tensor | None] = {}
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
+        metadata: dict[str, torch.Tensor] = {}
         metadata["rope_freqs_cis"] = self.rope_2d.get_freqs_cis(
             grid_thw_list, device=device
         )
@@ -574,15 +576,17 @@ class MoonViT3dEncoder(nn.Module):
                 )
 
         attn_backend = self.blocks[0].attn.attn_backend
-        metadata["sequence_lengths"] = MMEncoderAttention.maybe_compute_seq_lens(
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             attn_backend, cu_seqlens, device
         )
+        if sequence_lengths is not None:
+            metadata["sequence_lengths"] = sequence_lengths
         max_seqlen = (
             max_seqlen_override
             if max_seqlen_override is not None
             else MMEncoderAttention.compute_max_seqlen(attn_backend, cu_seqlens)
         )
-        metadata["max_seqlen"] = torch.tensor(max_seqlen, dtype=torch.int32)
+        scalar_metadata: dict[str, int] = {"max_seqlen": max_seqlen}
         metadata["cu_seqlens"] = MMEncoderAttention.maybe_recompute_cu_seqlens(
             attn_backend,
             cu_seqlens,
@@ -590,31 +594,33 @@ class MoonViT3dEncoder(nn.Module):
             self.blocks[0].tp_size,
             device,
         )
-        return metadata
+        return metadata, scalar_metadata
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         grid_thws: torch.Tensor | list[list[int]] | None,
         *,
-        encoder_metadata: dict[str, torch.Tensor | None] | None = None,
+        encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
         if encoder_metadata is None:
             assert grid_thws is not None
             grid_thw_list = (
                 grid_thws if isinstance(grid_thws, list) else grid_thws.tolist()
             )
-            encoder_metadata = self.prepare_encoder_metadata(
+            encoder_metadata, encoder_scalar_metadata = self.prepare_encoder_metadata(
                 grid_thw_list, device=hidden_states.device
             )
 
         rope_freqs_cis = encoder_metadata["rope_freqs_cis"]
         cu_seqlens = encoder_metadata["cu_seqlens"]
-        max_seqlen = encoder_metadata["max_seqlen"]
+        max_seqlen = (
+            encoder_scalar_metadata.get("max_seqlen")
+            if encoder_scalar_metadata is not None
+            else None
+        )
         sequence_lengths = encoder_metadata.get("sequence_lengths")
-        assert rope_freqs_cis is not None
-        assert cu_seqlens is not None
-        assert max_seqlen is not None
 
         for block in self.blocks:
             hidden_states = block(
@@ -741,7 +747,8 @@ class MoonViT3dPretrainedModel(nn.Module):
         pixel_values: torch.Tensor,
         grid_thws: torch.Tensor | list[list[int]] | None,
         *,
-        encoder_metadata: dict[str, torch.Tensor | None] | None = None,
+        encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
         """Args:
             pixel_values (torch.Tensor): The input pixel values.
@@ -761,16 +768,18 @@ class MoonViT3dPretrainedModel(nn.Module):
                 hidden_states,
                 None,
                 encoder_metadata=encoder_metadata,
+                encoder_scalar_metadata=encoder_scalar_metadata,
             )
             merge_gather_idx = encoder_metadata["merge_gather_idx"]
-            assert merge_gather_idx is not None
             return tpool_patch_merger_packed(hidden_states, merge_gather_idx)
 
         assert grid_thws is not None
         grid_thw_list = grid_thws if isinstance(grid_thws, list) else grid_thws.tolist()
         if encoder_metadata is None:
-            encoder_metadata = self.encoder.prepare_encoder_metadata(
-                grid_thw_list, device=pixel_values.device
+            encoder_metadata, encoder_scalar_metadata = (
+                self.encoder.prepare_encoder_metadata(
+                    grid_thw_list, device=pixel_values.device
+                )
             )
 
         hidden_states = self.patch_embed(pixel_values, grid_thw_list)
@@ -778,6 +787,7 @@ class MoonViT3dPretrainedModel(nn.Module):
             hidden_states,
             grid_thw_list,
             encoder_metadata=encoder_metadata,
+            encoder_scalar_metadata=encoder_scalar_metadata,
         )
         if (
             self.merge_type == "sd2_tpool"
@@ -797,10 +807,10 @@ class MoonViT3dPretrainedModel(nn.Module):
         max_batch_size: int | None,
         max_seqlen_override: int | None = None,
         device: torch.device,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Precompute fixed-buffer metadata for image encoder CUDA graphs."""
         grid_thw_list = [list(map(int, grid)) for grid in grid_thw_list]
-        metadata = self.encoder.prepare_encoder_metadata(
+        metadata, scalar_metadata = self.encoder.prepare_encoder_metadata(
             grid_thw_list,
             device=device,
             max_batch_size=max_batch_size,
@@ -813,7 +823,7 @@ class MoonViT3dPretrainedModel(nn.Module):
             grid_thw_list, self.merge_kernel_size
         )
         metadata["merge_gather_idx"] = async_tensor_h2d(merge_gather_idx, device=device)
-        return metadata
+        return metadata, scalar_metadata
 
 
 @torch.inference_mode()
@@ -853,13 +863,16 @@ def vision_tower_forward(
         )
     else:
         grid_thw_list = grid_thw.tolist()
-        encoder_metadata = vision_tower.encoder.prepare_encoder_metadata(
-            grid_thw_list, device=pixel_values.device
+        encoder_metadata, encoder_scalar_metadata = (
+            vision_tower.encoder.prepare_encoder_metadata(
+                grid_thw_list, device=pixel_values.device
+            )
         )
         vt_outputs = vision_tower(
             pixel_values,
             grid_thw_list,
             encoder_metadata=encoder_metadata,
+            encoder_scalar_metadata=encoder_scalar_metadata,
         )
     tensors = mm_projector_forward(mm_projector, list(vt_outputs))
     return list(tensors)

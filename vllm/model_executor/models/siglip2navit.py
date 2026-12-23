@@ -27,6 +27,7 @@ from vllm.model_executor.layers.rotary_embedding.common import (
     ApplyRotaryEmb,
 )
 from vllm.platforms import current_platform
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 from .vision import is_vit_use_data_parallel
@@ -234,6 +235,7 @@ class Siglip2Attention(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        max_seqlen: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Input shape: Batch x Time x Channel."""
         seq_length, embed_dim = hidden_states.shape
@@ -259,7 +261,9 @@ class Siglip2Attention(nn.Module):
             queries = queries.squeeze(0)
             keys = keys.squeeze(0)
 
-        max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+        if max_seqlen is None:
+            with gpu_sync_allowed():
+                max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
         attn_output = self.attn(
             query=queries.unsqueeze(0),
             key=keys.unsqueeze(0),
@@ -335,11 +339,13 @@ class Siglip2EncoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
         position_embeddings: torch.Tensor,
+        max_seqlen: int | None = None,
     ) -> tuple[torch.FloatTensor]:
         """Args:
         hidden_states: Input tensor of shape (batch, seq_len, embed_dim).
         cu_seqlens: Cumulative sequence lengths tensor.
         position_embeddings: Position embeddings tensor.
+        max_seqlen: Optional maximum sequence length.
 
         """
         residual = hidden_states
@@ -349,6 +355,7 @@ class Siglip2EncoderLayer(nn.Module):
             hidden_states=hidden_states,
             cu_seqlens=cu_seqlens,
             position_embeddings=position_embeddings,
+            max_seqlen=max_seqlen,
         )
         hidden_states = residual + hidden_states
 
@@ -496,6 +503,10 @@ class Siglip2Encoder(nn.Module):
         """
         rotary_pos_emb = self.rot_pos_emb(grid_thws)
         window_index, cu_window_seqlens = self.get_window_index(grid_thws)
+        max_window_seqlen = max(
+            (b - a for a, b in zip(cu_window_seqlens, cu_window_seqlens[1:])),
+            default=0,
+        )
         cu_window_seqlens = torch.tensor(
             cu_window_seqlens,
             device=inputs_embeds.device,
@@ -530,6 +541,8 @@ class Siglip2Encoder(nn.Module):
             dtype=grid_thws.dtype if torch.jit.is_tracing() else torch.int32,
         )
         cu_seqlens = torch.cat([cu_seqlens.new_zeros(1), cu_seqlens])
+        with gpu_sync_allowed():
+            max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
 
         reverse_indices = torch.argsort(window_index)
 
@@ -537,9 +550,16 @@ class Siglip2Encoder(nn.Module):
         for index, block in enumerate(self.layers):
             if not self.fullatt_block_indexes or index in self.fullatt_block_indexes:
                 cu_seqlens_tmp = cu_seqlens
+                max_seqlen_tmp = max_seqlen
             else:
                 cu_seqlens_tmp = cu_window_seqlens
-            hidden_states = block(hidden_states, cu_seqlens_tmp, position_embeddings)
+                max_seqlen_tmp = max_window_seqlen
+            hidden_states = block(
+                hidden_states,
+                cu_seqlens_tmp,
+                position_embeddings,
+                max_seqlen=max_seqlen_tmp,
+            )
 
         hidden_states = hidden_states.reshape(
             seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1

@@ -284,7 +284,7 @@ class DotsVisionAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb: torch.Tensor | None = None,
         *,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ) -> torch.Tensor:
         # [S, C] -> [S, B=1, C]
         x = hidden_states.unsqueeze(1)
@@ -449,7 +449,7 @@ class DotsVisionBlock(nn.Module):
         *,
         cu_seqlens: torch.Tensor,
         rotary_pos_emb: torch.Tensor,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ) -> torch.Tensor:
         attn_out = self.attn(
             self.norm1(hidden_states),
@@ -561,14 +561,14 @@ class DotsVisionTransformer(nn.Module):
         rotary_pos_emb = rotary_pos_emb_full[pos_ids].flatten(1)
         return rotary_pos_emb
 
-    def compute_attn_mask_seqlen(self, cu_seqlens: torch.Tensor) -> torch.Tensor | None:
+    def compute_attn_mask_seqlen(self, cu_seqlens: torch.Tensor) -> int | None:
         max_seqlen = None
         if self.attn_backend in {
             AttentionBackendEnum.FLASH_ATTN,
             AttentionBackendEnum.ROCM_AITER_FA,
             AttentionBackendEnum.TRITON_ATTN,
         }:
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+            max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
         return max_seqlen
 
     def prepare_encoder_metadata(
@@ -578,7 +578,7 @@ class DotsVisionTransformer(nn.Module):
         max_batch_size: int | None = None,
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, torch.Tensor]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Compute the grid_thw-dependent metadata outside of forward(),
         so that it is not baked into the encoder CUDA graph."""
         if device is None:
@@ -613,19 +613,21 @@ class DotsVisionTransformer(nn.Module):
                     )
                 )
 
-        # Keep max_seqlen on CPU: on GPU, the extra D2H copy would be captured
-        # into the CUDA graph. For capture, the override is the max number of
-        # patches of the token budget.
+        # For capture, the override is the max number of patches of the token
+        # budget.
         if max_seqlen_override is None:
             max_seqlen = self.compute_attn_mask_seqlen(cu_seqlens)
         else:
-            max_seqlen = torch.tensor(max_seqlen_override, dtype=torch.int32)
+            max_seqlen = max_seqlen_override
+
+        scalar_metadata: dict[str, int] = {}
+        if max_seqlen is not None:
+            scalar_metadata["max_seqlen"] = max_seqlen
 
         return {
             "rotary_pos_emb": rotary_pos_emb,
             "cu_seqlens": async_tensor_h2d(cu_seqlens, device),
-            "max_seqlen": max_seqlen,
-        }
+        }, scalar_metadata
 
     def forward(
         self,
@@ -633,17 +635,24 @@ class DotsVisionTransformer(nn.Module):
         grid_thw: torch.Tensor | list[list[int]] | None,
         *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
         if encoder_metadata is None:
             assert grid_thw is not None
             grid_thw_list = (
                 grid_thw if isinstance(grid_thw, list) else grid_thw.tolist()
             )
-            encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
+            encoder_metadata, encoder_scalar_metadata = self.prepare_encoder_metadata(
+                grid_thw_list
+            )
 
         rotary_pos_emb = encoder_metadata["rotary_pos_emb"]
         cu_seqlens = encoder_metadata["cu_seqlens"]
-        max_seqlen = encoder_metadata["max_seqlen"]
+        max_seqlen = (
+            encoder_scalar_metadata.get("max_seqlen")
+            if encoder_scalar_metadata is not None
+            else None
+        )
         hidden_states = self.input_norm(hidden_states, self.dtype)
         hidden_states = self.patch_embed(hidden_states)
 
@@ -833,7 +842,7 @@ class DotsOCRForCausalLM(
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         return EncoderCudaGraphConfig(
             modalities=["image"],
-            buffer_keys=["pixel_values", "rotary_pos_emb", "cu_seqlens", "max_seqlen"],
+            buffer_keys=["pixel_values", "rotary_pos_emb", "cu_seqlens"],
             out_hidden_size=self.vision_tower.out_hidden_size,
         )
 
@@ -866,14 +875,15 @@ class DotsOCRForCausalLM(
         )
         # max_seqlen is baked into the graph at capture, so it must cover one
         # item consuming the full budget.
-        metadata = self.vision_tower.prepare_encoder_metadata(
+        metadata, scalar_values = self.vision_tower.prepare_encoder_metadata(
             grid_config,
             max_batch_size=max_batch_size,
             max_seqlen_override=token_budget * m**2,
             device=device,
         )
         return EncoderCudaGraphCaptureInputs(
-            values=metadata | {"pixel_values": dummy_pixel_values}
+            values=metadata | {"pixel_values": dummy_pixel_values},
+            scalar_values=scalar_values,
         )
 
     def forward(

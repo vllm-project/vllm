@@ -77,7 +77,7 @@ class KananaVDecideVisionAttention(Qwen2_5_VisionAttention):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int | None,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         x, _ = self.qkv(x)

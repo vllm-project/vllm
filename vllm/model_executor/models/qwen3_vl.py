@@ -291,8 +291,8 @@ class Qwen3_VisionBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
-        max_seqlen: torch.Tensor,  # Only used for Flash Attention
-        sequence_lengths: torch.Tensor,  # Only used for FlashInfer CuDNN backend
+        max_seqlen: int | None,  # Only used for Flash Attention
+        sequence_lengths: torch.Tensor | None,  # Only used for FlashInfer CuDNN backend
         residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
@@ -576,7 +576,7 @@ class Qwen3_VisionTransformer(nn.Module):
         max_frames_per_batch: int | None = None,
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Compute encoder metadata from grid_thw_list.
 
         Shared by the eager forward path, CUDA graph capture, and
@@ -599,7 +599,7 @@ class Qwen3_VisionTransformer(nn.Module):
         if device is None:
             device = self.device
 
-        metadata: dict[str, torch.Tensor | None] = {}
+        metadata: dict[str, torch.Tensor] = {}
 
         # Positional embeddings
         metadata["pos_embeds"] = self.fast_pos_embed_interpolate(grid_thw_list)
@@ -637,9 +637,11 @@ class Qwen3_VisionTransformer(nn.Module):
                 )
 
         # sequence_lengths (backend-specific)
-        metadata["sequence_lengths"] = MMEncoderAttention.maybe_compute_seq_lens(
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             self.attn_backend, cu_seqlens, device
         )
+        if sequence_lengths is not None:
+            metadata["sequence_lengths"] = sequence_lengths
 
         # max_seqlen
         if max_seqlen_override is not None:
@@ -648,10 +650,7 @@ class Qwen3_VisionTransformer(nn.Module):
             max_seqlen_val = MMEncoderAttention.compute_max_seqlen(
                 self.attn_backend, cu_seqlens
             )
-        # Keep max_seqlen on CPU: attention wrappers call .item() on it,
-        # and having it on GPU would capture a wasteful D2H copy in CUDA
-        # graphs without changing behavior (the scalar is baked at capture).
-        metadata["max_seqlen"] = torch.tensor(max_seqlen_val, dtype=torch.int32)
+        scalar_metadata: dict[str, int] = {"max_seqlen": max_seqlen_val}
 
         # Recompute cu_seqlens (backend-specific transformation)
         metadata["cu_seqlens"] = MMEncoderAttention.maybe_recompute_cu_seqlens(
@@ -663,14 +662,15 @@ class Qwen3_VisionTransformer(nn.Module):
             fp8_padded_hidden_size=self.fp8_padded_hidden_size,
         )
 
-        return metadata
+        return metadata, scalar_metadata
 
     def forward(
         self,
         x: torch.Tensor,
-        grid_thw: torch.Tensor | list[list[int]],
+        grid_thw: torch.Tensor | list[list[int]] | None,
         *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: dict[str, int] | None = None,
     ) -> torch.Tensor:
         hidden_states = self.input_norm(
             x.to(device=self.device, non_blocking=True), self.dtype
@@ -678,14 +678,21 @@ class Qwen3_VisionTransformer(nn.Module):
         hidden_states = self.patch_embed(hidden_states)
 
         if encoder_metadata is None:
+            assert grid_thw is not None
             if isinstance(grid_thw, list):
                 grid_thw_list = grid_thw
             else:
                 grid_thw_list = grid_thw.tolist()
-            encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
+            encoder_metadata, encoder_scalar_metadata = self.prepare_encoder_metadata(
+                grid_thw_list
+            )
 
         pos_embeds = encoder_metadata["pos_embeds"]
-        assert pos_embeds is not None
+        max_seqlen = (
+            encoder_scalar_metadata.get("max_seqlen")
+            if encoder_scalar_metadata is not None
+            else None
+        )
         hidden_states = hidden_states.unsqueeze(1)
         residual: torch.Tensor | None = pos_embeds.unsqueeze(1)
 
@@ -696,7 +703,7 @@ class Qwen3_VisionTransformer(nn.Module):
                 cu_seqlens=encoder_metadata["cu_seqlens"],
                 rotary_pos_emb_cos=encoder_metadata["rotary_pos_emb_cos"],
                 rotary_pos_emb_sin=encoder_metadata["rotary_pos_emb_sin"],
-                max_seqlen=encoder_metadata["max_seqlen"],
+                max_seqlen=max_seqlen,
                 sequence_lengths=encoder_metadata.get("sequence_lengths"),
                 residual=residual,
             )
@@ -1988,7 +1995,6 @@ class Qwen3VLForConditionalGeneration(
                 "rotary_pos_emb_cos",
                 "rotary_pos_emb_sin",
                 "cu_seqlens",
-                "max_seqlen",
                 "sequence_lengths",
             ],
             padding_logics=padding_logics,

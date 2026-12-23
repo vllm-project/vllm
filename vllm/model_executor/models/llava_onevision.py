@@ -828,6 +828,7 @@ class LlavaOnevisionForConditionalGeneration(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         assert path == "default"
         image_features = self._image_pixels_to_features(

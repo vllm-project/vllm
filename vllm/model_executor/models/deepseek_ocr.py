@@ -795,6 +795,7 @@ class DeepseekOCRForCausalLM(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         assert path in ("global", "local")
 

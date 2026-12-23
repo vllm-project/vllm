@@ -577,7 +577,7 @@ class SiglipAttention(nn.Module):
         *,
         cu_seqlens: torch.Tensor,
         rotary_pos_emb: torch.Tensor | None,
-        max_seqlen: torch.Tensor | None,
+        max_seqlen: int | None,
         rope_positions: torch.Tensor | None = None,
         rope_cos_sin: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -681,7 +681,7 @@ class SiglipEncoderLayer(nn.Module):
         *,
         cu_seqlens: torch.Tensor,
         rotary_pos_emb: torch.Tensor | None,
-        max_seqlen: torch.Tensor | None,
+        max_seqlen: int | None,
         rope_positions: torch.Tensor | None = None,
         rope_cos_sin: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -804,15 +804,14 @@ class SiglipEncoder(nn.Module):
         if not isinstance(cu_seqlens, torch.Tensor):
             cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32)
 
-        # Computed before the H2D copy: the attention wrappers call `.item()`
-        # on it, which would sync on every layer for a device tensor.
-        max_seqlen = None
+        # Compute on CPU before H2D to avoid GPU->CPU sync.
+        max_seqlen: int | None = None
         if self.attn_backend in {
             AttentionBackendEnum.FLASH_ATTN,
             AttentionBackendEnum.ROCM_AITER_FA,
             AttentionBackendEnum.TRITON_ATTN,
         }:
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+            max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
 
         if cu_seqlens.is_cpu:
             cu_seqlens = async_tensor_h2d(cu_seqlens, dtype=torch.int32, device=device)

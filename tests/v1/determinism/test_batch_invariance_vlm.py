@@ -111,8 +111,6 @@ def _assert_vision_packing_invariant(is_rocm_aiter: bool, fa_version: int | None
         )
         for _ in range(3)
     ]
-    max_seqlen = torch.tensor(target_len, dtype=torch.int32, device="cpu")
-
     outputs = []
     for offsets in ([0, target_len], [0, target_len, packed_len]):
         q, k, v = (tensor[:, : offsets[-1]] for tensor in qkv)
@@ -125,7 +123,7 @@ def _assert_vision_packing_invariant(is_rocm_aiter: bool, fa_version: int | None
                 is_rocm_aiter=is_rocm_aiter,
                 fa_version=fa_version,
                 cu_seqlens=torch.tensor(offsets, dtype=torch.int32, device="cuda"),
-                max_seqlen=max_seqlen,
+                max_seqlen=target_len,
             )
         )
     solo, packed = outputs

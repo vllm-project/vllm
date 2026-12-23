@@ -128,7 +128,6 @@ class DeepseekV4VLEncoderCudaGraphMixin:
                 "vit_cos",
                 "vit_sin",
                 "cu_seqlens",
-                "max_seqlen",
                 "merge_idx",
                 "merge_mask",
             ],
@@ -219,7 +218,7 @@ class DeepseekV4VLEncoderCudaGraphMixin:
         patch_dtype = self.vision.patch_embed.input_norm.input_dtype or dtype
         patches = torch.zeros(total_patches, 3, p, p, device=device, dtype=patch_dtype)
 
-        metadata = self.vision.build_packed_vit_metadata(
+        metadata, scalar_values = self.vision.build_packed_vit_metadata(
             grids,
             device=device,
             max_seqlen_override=total_patches,
@@ -239,16 +238,13 @@ class DeepseekV4VLEncoderCudaGraphMixin:
                 **metadata,
                 "cu_seqlens": cu_seqlens,
                 **merge,
-            }
+            },
+            scalar_values=scalar_values,
         )
 
-    def prepare_encoder_cudagraph_replay_buffers(
-        self,
-        mm_kwargs: dict[str, Any],
-        max_batch_size: int,
-        max_frames_per_batch: int,
-        path: str = "default",
-    ) -> EncoderCudaGraphReplayBuffers:
+    def _build_packed_replay_inputs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         vit_grid = self._get_grid_list(mm_kwargs, "vit_grid")
         patches = mm_kwargs["patches"]
         dtype = self.aligner.w1.weight.dtype
@@ -258,7 +254,7 @@ class DeepseekV4VLEncoderCudaGraphMixin:
 
         # Unpadded: the manager zero-pads patches/cos/sin/merge buffers and
         # pads the cu_seqlens tail with zero-length sequences.
-        metadata = self.vision.build_packed_vit_metadata(
+        metadata, scalar_values = self.vision.build_packed_vit_metadata(
             vit_grid, device=patches.device
         )
         merge = build_packed_merge_metadata(
@@ -267,21 +263,31 @@ class DeepseekV4VLEncoderCudaGraphMixin:
             device=patches.device,
             dtype=dtype,
         )
-        return EncoderCudaGraphReplayBuffers(
-            values={"patches": patches, **metadata, **merge}
-        )
+        return {"patches": patches, **metadata, **merge}, scalar_values
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        values, _ = self._build_packed_replay_inputs(mm_kwargs)
+        return EncoderCudaGraphReplayBuffers(values=dict(values))
 
     def encoder_cudagraph_forward(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
+        assert scalar_values is not None
         vit_out = self.vision.forward_packed(
             values["patches"],
             values["vit_cos"],
             values["vit_sin"],
             values["cu_seqlens"],
-            values["max_seqlen"],
+            scalar_values["max_seqlen"],
         )
         return self.aligner.forward_packed(
             vit_out, values["merge_idx"], values["merge_mask"]
@@ -298,13 +304,10 @@ class DeepseekV4VLEncoderCudaGraphMixin:
             return mm_kwargs["patches"].new_zeros(
                 (0, self.config.hidden_size), dtype=self.aligner.w1.weight.dtype
             )
-        inputs = self.prepare_encoder_cudagraph_replay_buffers(
-            mm_kwargs,
-            max_batch_size=len(vit_grid),
-            max_frames_per_batch=0,
-            path=path,
+        values, scalar_values = self._build_packed_replay_inputs(mm_kwargs)
+        return self.encoder_cudagraph_forward(
+            values, path=path, scalar_values=scalar_values
         )
-        return self.encoder_cudagraph_forward(inputs.values, path=path)
 
     def postprocess_encoder_output(
         self,

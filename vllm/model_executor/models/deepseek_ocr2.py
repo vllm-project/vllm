@@ -611,7 +611,10 @@ class DeepseekOCR2ForCausalLM(
         return features.reshape(-1, features.shape[-1])
 
     def encoder_cudagraph_forward(
-        self, values: dict[str, torch.Tensor], path: str = "default"
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         if path == "global":
             return self._batched_encoder_forward(values["pixel_values"])

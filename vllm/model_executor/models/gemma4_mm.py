@@ -2782,6 +2782,7 @@ class Gemma4ForConditionalGeneration(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
         pixel_values = values["pixel_values"]

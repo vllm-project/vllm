@@ -81,7 +81,6 @@ class KimiK3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
                 "pos_embeds",
                 "rope_freqs_cis",
                 "cu_seqlens",
-                "max_seqlen",
                 "sequence_lengths",
                 "merge_gather_idx",
             ],
@@ -209,7 +208,7 @@ class KimiK3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
             device=device,
             dtype=self.vision_tower.patch_embed.input_norm.input_dtype or dtype,
         )
-        metadata = self.vision_tower.prepare_encoder_cudagraph_metadata(
+        metadata, scalar_values = self.vision_tower.prepare_encoder_cudagraph_metadata(
             grid_thws,
             max_batch_size=max_batch_size,
             max_seqlen_override=max(
@@ -219,7 +218,8 @@ class KimiK3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
             device=device,
         )
         return EncoderCudaGraphCaptureInputs(
-            values=metadata | {"pixel_values": pixel_values}
+            values=metadata | {"pixel_values": pixel_values},
+            scalar_values=scalar_values,
         )
 
     def prepare_encoder_cudagraph_replay_buffers(
@@ -234,7 +234,7 @@ class KimiK3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         )
 
         pixel_values = self._get_pixel_values(mm_kwargs)
-        metadata = self.vision_tower.prepare_encoder_cudagraph_metadata(
+        metadata, _ = self.vision_tower.prepare_encoder_cudagraph_metadata(
             self._get_grid_thws(mm_kwargs),
             max_batch_size=max_batch_size,
             device=pixel_values.device,
@@ -247,10 +247,14 @@ class KimiK3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         metadata = {k: v for k, v in values.items() if k != "pixel_values"}
         hidden_states = self.vision_tower(
-            values["pixel_values"], None, encoder_metadata=metadata
+            values["pixel_values"],
+            None,
+            encoder_metadata=metadata,
+            encoder_scalar_metadata=scalar_values,
         )
         dtype = next(self.mm_projector.parameters()).dtype
         output = self.mm_projector(hidden_states.to(dtype))
@@ -262,9 +266,12 @@ class KimiK3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         path: str = "default",
     ) -> torch.Tensor:
         pixel_values = self._get_pixel_values(mm_kwargs)
-        values = self.vision_tower.prepare_encoder_cudagraph_metadata(
+        values, scalar_values = self.vision_tower.prepare_encoder_cudagraph_metadata(
             self._get_grid_thws(mm_kwargs),
             max_batch_size=None,
             device=pixel_values.device,
         )
-        return self.encoder_cudagraph_forward(values | {"pixel_values": pixel_values})
+        return self.encoder_cudagraph_forward(
+            values | {"pixel_values": pixel_values},
+            scalar_values=scalar_values,
+        )

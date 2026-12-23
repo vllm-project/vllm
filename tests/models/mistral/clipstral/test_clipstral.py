@@ -367,13 +367,12 @@ def test_clipstral_patch_merger_and_packed_max_pool_parity() -> None:
     )
     pool_buf[: pool_src.shape[0]] = pool_src
     cu_seqlens = torch.tensor([0, 16, 28, 28, 28], dtype=torch.int32)
-    max_seqlen = torch.tensor(num_patches, dtype=torch.int32)
 
     packed_out = vision.forward_packed(
         patches=patches_buf,
         positions=pos_buf,
         cu_seqlens=cu_seqlens,
-        max_seqlen=max_seqlen,
+        max_seqlen=num_patches,
         sequence_lengths=None,
         merge_indices=merge_buf,
         pool_item_ids=pool_buf,

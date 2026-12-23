@@ -362,10 +362,7 @@ class HYV4VisionTransformer(nn.Module):
             self.input_norm(pixel_values.to(device=self.device), self.dtype), grid_thw
         )
         cu = np.cumsum([0, *lengths], dtype=np.int32)
-        max_seq = torch.tensor(
-            MMEncoderAttention.compute_max_seqlen(self.attn_backend, cu),
-            dtype=torch.int32,
-        )
+        max_seq = MMEncoderAttention.compute_max_seqlen(self.attn_backend, cu)
         seq_lens = MMEncoderAttention.maybe_compute_seq_lens(
             self.attn_backend, cu, self.device
         )
@@ -414,10 +411,10 @@ class HYV4VisionTransformer(nn.Module):
         *,
         device: torch.device,
         max_seqlen_override: int | None = None,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Precompute the packed-forward inputs that depend only on grids."""
         grid_thw = [[int(v) for v in grid] for grid in grid_thw]
-        metadata: dict[str, torch.Tensor | None] = {}
+        metadata: dict[str, torch.Tensor] = {}
         metadata["pos_embeds"] = self.embeddings.compute_pos_embeds(
             grid_thw, self.dtype
         ).to(device)
@@ -425,8 +422,6 @@ class HYV4VisionTransformer(nn.Module):
             cos, sin = self._rope_cos_sin(grid_thw)
             metadata["rope_cos"] = cos.to(device)
             metadata["rope_sin"] = sin.to(device)
-        else:
-            metadata["rope_cos"] = metadata["rope_sin"] = None
         lengths = [h * w for t, h, w in grid_thw for _ in range(t)]
         cu = np.cumsum([0, *lengths], dtype=np.int32)
         max_seqlen = (
@@ -434,11 +429,10 @@ class HYV4VisionTransformer(nn.Module):
             if max_seqlen_override is not None
             else MMEncoderAttention.compute_max_seqlen(self.attn_backend, cu)
         )
-        metadata["max_seqlen"] = torch.tensor(max_seqlen, dtype=torch.int32)
         metadata["cu_seqlens"] = MMEncoderAttention.maybe_recompute_cu_seqlens(
             self.attn_backend, cu, self.config.hidden_size, self.tp_size, device
         )
-        return metadata
+        return metadata, {"max_seqlen": max_seqlen}
 
     def forward_packed(
         self,
@@ -447,7 +441,7 @@ class HYV4VisionTransformer(nn.Module):
         rope_cos: torch.Tensor | None,
         rope_sin: torch.Tensor | None,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
     ) -> torch.Tensor:
         """Static-shape packed ViT forward for encoder CUDA graph capture/replay.
 

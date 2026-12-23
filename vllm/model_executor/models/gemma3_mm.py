@@ -816,6 +816,7 @@ class Gemma3ForConditionalGeneration(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         pixel_values = values["pixel_values"]
         image_features = self.vision_tower(pixel_values)

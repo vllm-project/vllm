@@ -127,7 +127,7 @@ def _patch_grid_positions(
 
 class PackedAttentionMetadata(TypedDict):
     cu_seqlens: torch.Tensor
-    max_seqlen: torch.Tensor
+    max_seqlen: int
     sequence_lengths: torch.Tensor | None
 
 
@@ -140,7 +140,7 @@ def _make_packed_sequence_metadata(
     *,
     num_sequences: int | None = None,
     fp8_padded_hidden_size: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, int, torch.Tensor | None]:
     """Build varlen attention metadata for images packed in one sequence.
 
     `num_sequences` pads the batch with zero-length sequences, which keeps the
@@ -157,12 +157,7 @@ def _make_packed_sequence_metadata(
     sequence_lengths_tensor = MMEncoderAttention.maybe_compute_seq_lens(
         attn_backend, cu_seqlens, device
     )
-    # Attention wrappers call .item() on max_seqlen; keeping it on the CPU
-    # avoids a device sync (and a D2H copy recorded in encoder CUDA graphs).
-    max_seqlen = torch.tensor(
-        MMEncoderAttention.compute_max_seqlen(attn_backend, cu_seqlens),
-        dtype=torch.int32,
-    )
+    max_seqlen = MMEncoderAttention.compute_max_seqlen(attn_backend, cu_seqlens)
     cu_seqlens_tensor = MMEncoderAttention.maybe_recompute_cu_seqlens(
         attn_backend,
         cu_seqlens,
@@ -449,7 +444,6 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
                 "patches",
                 "positions",
                 "cu_seqlens",
-                "max_seqlen",
                 "sequence_lengths",
                 "merge_indices",
             ],
@@ -519,7 +513,7 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         metadata = tower.packed_attention_metadata(
             [num_patches], device, num_sequences=max_batch_size
         )
-        values: dict[str, torch.Tensor | None] = {
+        values: dict[str, torch.Tensor] = {
             "patches": torch.zeros(
                 num_patches,
                 tower.patch_conv.weight[0].numel(),
@@ -529,15 +523,16 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
             # Replays zero-pad positions; (0, 0) is a valid rotary index.
             "positions": torch.zeros(num_patches, 2, dtype=torch.long, device=device),
             "cu_seqlens": metadata["cu_seqlens"],
-            "max_seqlen": metadata["max_seqlen"],
-            "sequence_lengths": metadata["sequence_lengths"],
         }
+        if metadata["sequence_lengths"] is not None:
+            values["sequence_lengths"] = metadata["sequence_lengths"]
         if m > 1:
             values["merge_indices"] = torch.arange(num_patches, device=device).view(
                 token_budget, m * m
             )
         return EncoderCudaGraphCaptureInputs(
-            values={key: value for key, value in values.items() if value is not None}
+            values=values,
+            scalar_values={"max_seqlen": metadata["max_seqlen"]},
         )
 
     def prepare_encoder_cudagraph_replay_buffers(
@@ -576,12 +571,14 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
+        assert scalar_values is not None
         features = self.encoder_cudagraph_vision_tower.forward_packed(
             values["patches"],
             values["positions"],
             values["cu_seqlens"],
-            values["max_seqlen"],
+            scalar_values["max_seqlen"],
             values.get("sequence_lengths"),
         )
         return self.project_packed_image_features(features, values.get("merge_indices"))
@@ -1120,7 +1117,7 @@ class Attention(nn.Module):
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         batch, patches, _ = x.shape
@@ -1176,7 +1173,7 @@ class TransformerBlock(nn.Module):
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
         residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1222,7 +1219,7 @@ class Transformer(nn.Module):
         x: torch.Tensor,
         freqs_cis: torch.Tensor | None,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         residual: torch.Tensor | None = None
@@ -1347,7 +1344,7 @@ class VisionTransformer(nn.Module):
         patches: torch.Tensor,
         positions: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         """Encode images packed by `pack_image_patches`.
@@ -1672,7 +1669,7 @@ class PixtralHFAttention(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch, patches, _ = hidden_states.size()
@@ -1730,7 +1727,7 @@ class PixtralHFTransformerBlock(nn.Module):
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         r, _ = self.attention.forward(
@@ -1778,7 +1775,7 @@ class PixtralHFTransformer(nn.Module):
         x: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
         return_all_hidden_states: bool,
     ) -> torch.Tensor:
@@ -1959,7 +1956,7 @@ class PixtralHFVisionModel(nn.Module):
         patches: torch.Tensor,
         positions: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
         sequence_lengths: torch.Tensor | None,
         *,
         select_layers: list[int] | None = None,

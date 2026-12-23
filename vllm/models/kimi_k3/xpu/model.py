@@ -168,7 +168,6 @@ class KimiK3ForConditionalGeneration(
                 "pos_embeds",
                 "rope_freqs_cis",
                 "cu_seqlens",
-                "max_seqlen",
                 "sequence_lengths",
                 "merge_gather_idx",
             ],
@@ -281,7 +280,7 @@ class KimiK3ForConditionalGeneration(
             device=device,
             dtype=self.vision_tower.patch_embed.input_norm.input_dtype or dtype,
         )
-        metadata = self.vision_tower.prepare_encoder_cudagraph_metadata(
+        metadata, scalar_values = self.vision_tower.prepare_encoder_cudagraph_metadata(
             grid_thws,
             max_batch_size=max_batch_size,
             max_seqlen_override=max(
@@ -291,7 +290,8 @@ class KimiK3ForConditionalGeneration(
             device=device,
         )
         return EncoderCudaGraphCaptureInputs(
-            values=metadata | {"pixel_values": pixel_values}
+            values=metadata | {"pixel_values": pixel_values},
+            scalar_values=scalar_values,
         )
 
     def prepare_encoder_cudagraph_replay_buffers(
@@ -306,7 +306,7 @@ class KimiK3ForConditionalGeneration(
         )
 
         pixel_values = self._get_pixel_values(mm_kwargs)
-        metadata = self.vision_tower.prepare_encoder_cudagraph_metadata(
+        metadata, _ = self.vision_tower.prepare_encoder_cudagraph_metadata(
             self._get_grid_thws(mm_kwargs),
             max_batch_size=max_batch_size,
             device=pixel_values.device,
@@ -326,9 +326,15 @@ class KimiK3ForConditionalGeneration(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         pixel_values = values.pop("pixel_values")
-        image_features = self.vision_tower(pixel_values, None, encoder_metadata=values)
+        image_features = self.vision_tower(
+            pixel_values,
+            None,
+            encoder_metadata=values,
+            encoder_scalar_metadata=scalar_values,
+        )
         return self._project_encoder_features(image_features)
 
     def encoder_eager_forward(

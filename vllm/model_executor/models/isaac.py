@@ -70,6 +70,7 @@ from vllm.transformers_utils.processors.isaac import (
     IsaacProcessor,
     get_image_size_for_max_num_patches,
 )
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -91,15 +92,15 @@ if TYPE_CHECKING:
 
 def create_cumulative_seq_lengths(
     seq_sizes: torch.Tensor, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, int]:
     """Create cumulative sequence lengths for variable-length attention."""
     cu_seqlens = torch.zeros(len(seq_sizes) + 1, dtype=torch.int32, device=device)
     cu_seqlens[1:] = seq_sizes.cumsum(0)
-    max_seqlen = (
-        seq_sizes.max()
-        if len(seq_sizes) > 0
-        else torch.tensor(0, dtype=torch.int32, device=device)
-    )
+    if len(seq_sizes) > 0:
+        with gpu_sync_allowed():
+            max_seqlen = int(seq_sizes.max().item())
+    else:
+        max_seqlen = 0
     return cu_seqlens, max_seqlen
 
 
@@ -632,7 +633,7 @@ class Siglip2VisionAttention(nn.Module):
         hidden_states: torch.Tensor,
         *,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor | None,
+        max_seqlen: int | None,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch_size, _, _ = hidden_states.shape
@@ -686,7 +687,7 @@ class Siglip2EncoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         *,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor | None,
+        max_seqlen: int | None,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
@@ -734,7 +735,7 @@ class Siglip2Encoder(nn.Module):
         inputs_embeds: torch.Tensor,
         *,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hidden_states = inputs_embeds
@@ -783,7 +784,7 @@ class Siglip2VisionTransformer(nn.Module):
         *,
         pos_embeds: torch.Tensor | None = None,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         sequence_lengths: torch.Tensor | None = None,
         gather_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -890,7 +891,7 @@ class IsaacVisionEmbedding(nn.Module):
         *,
         pos_embeds: torch.Tensor | None = None,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
         sequence_lengths: torch.Tensor | None = None,
         gather_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -1158,7 +1159,7 @@ class IsaacForConditionalGeneration(
         *,
         device: torch.device,
         pad_to_num_seqs: int | None = None,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], int]:
         """Prepare backend-specific attention metadata for packed sequences."""
         cu_seqlens_np = np.cumsum([0, *seq_lens], dtype=np.int32)
         if pad_to_num_seqs is not None and len(seq_lens) < pad_to_num_seqs:
@@ -1177,10 +1178,7 @@ class IsaacForConditionalGeneration(
         sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             attn_backend, cu_seqlens_np, device
         )
-        max_seqlen = torch.tensor(
-            MMEncoderAttention.compute_max_seqlen(attn_backend, cu_seqlens_np),
-            dtype=torch.int32,
-        )
+        max_seqlen = MMEncoderAttention.compute_max_seqlen(attn_backend, cu_seqlens_np)
 
         if attn_backend == AttentionBackendEnum.TORCH_SDPA:
             # `torch_sdpa_wrapper` calls `.tolist()` on `cu_seqlens`; keeping it
@@ -1196,11 +1194,10 @@ class IsaacForConditionalGeneration(
                 fp8_padded_hidden_size=self._vision_fp8_padded_hidden_size,
             )
 
-        return {
-            "cu_seqlens": cu_seqlens,
-            "max_seqlen": max_seqlen,
-            "sequence_lengths": sequence_lengths,
-        }
+        metadata: dict[str, torch.Tensor] = {"cu_seqlens": cu_seqlens}
+        if sequence_lengths is not None:
+            metadata["sequence_lengths"] = sequence_lengths
+        return metadata, max_seqlen
 
     def _encode_images(
         self,
@@ -1228,7 +1225,9 @@ class IsaacForConditionalGeneration(
             )
 
         pos_embeds = embeddings.get_packed_pos_embeds(spatial_shapes, device=device)
-        attn_metadata = self._prepare_vision_attn_metadata(input_lengths, device=device)
+        attn_metadata, max_seqlen = self._prepare_vision_attn_metadata(
+            input_lengths, device=device
+        )
         r = self.config.vision_config.pixel_shuffle_scale_factor
         gather_idx = (
             build_pixel_shuffle_gather_idx(spatial_shapes, r, device=device)
@@ -1240,8 +1239,8 @@ class IsaacForConditionalGeneration(
             (pixel_values, None),
             pos_embeds=pos_embeds,
             cu_seqlens=attn_metadata["cu_seqlens"],
-            max_seqlen=attn_metadata["max_seqlen"],
-            sequence_lengths=attn_metadata["sequence_lengths"],
+            max_seqlen=max_seqlen,
+            sequence_lengths=attn_metadata.get("sequence_lengths"),
             gather_idx=gather_idx,
         )
         return vision_embeddings, output_lengths
@@ -1300,7 +1299,6 @@ class IsaacForConditionalGeneration(
             "pixel_values_packed",
             "pos_embeds",
             "cu_seqlens",
-            "max_seqlen",
         ]
         if self.config.vision_config.pixel_shuffle_scale_factor > 1:
             buffer_keys.append("gather_idx")
@@ -1426,7 +1424,7 @@ class IsaacForConditionalGeneration(
         embed_dim = embeddings.embed_dim
         pos_dtype = embeddings.position_embedding.weight.dtype
 
-        attn_metadata = self._prepare_vision_attn_metadata(
+        attn_metadata, max_seqlen = self._prepare_vision_attn_metadata(
             [total_input_tokens],
             device=device,
             pad_to_num_seqs=max_batch_size,
@@ -1438,15 +1436,15 @@ class IsaacForConditionalGeneration(
             "pos_embeds": torch.zeros(
                 (total_input_tokens, embed_dim), device=device, dtype=pos_dtype
             ),
+            **attn_metadata,
         }
         if r > 1:
             values["gather_idx"] = torch.arange(
                 total_input_tokens, device=device, dtype=torch.int64
             )
-        for key, val in attn_metadata.items():
-            if val is not None:
-                values[key] = val
-        return EncoderCudaGraphCaptureInputs(values=values)
+        return EncoderCudaGraphCaptureInputs(
+            values=values, scalar_values={"max_seqlen": max_seqlen}
+        )
 
     def prepare_encoder_cudagraph_replay_buffers(
         self,
@@ -1476,35 +1474,37 @@ class IsaacForConditionalGeneration(
             pixel_values_packed = pixel_values
 
         pos_embeds = embeddings.get_packed_pos_embeds(spatial_shapes, device=device)
-        attn_metadata = self._prepare_vision_attn_metadata(input_lengths, device=device)
-        # Keep the captured max_seqlen upper bound intact across replays.
-        attn_metadata.pop("max_seqlen", None)
+        attn_metadata, _ = self._prepare_vision_attn_metadata(
+            input_lengths, device=device
+        )
 
         values: dict[str, torch.Tensor | None] = {
             "pixel_values_packed": pixel_values_packed,
             "pos_embeds": pos_embeds,
+            **attn_metadata,
         }
         r = self.config.vision_config.pixel_shuffle_scale_factor
         if r > 1:
             values["gather_idx"] = build_pixel_shuffle_gather_idx(
                 spatial_shapes, r, device=device
             )
-        for key, val in attn_metadata.items():
-            if val is not None:
-                values[key] = val
         return EncoderCudaGraphReplayBuffers(values=values)
 
     def encoder_cudagraph_forward(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         del path
+        max_seqlen = (
+            scalar_values.get("max_seqlen") if scalar_values is not None else None
+        )
         return self.vision_embedding(
             (values["pixel_values_packed"], None),
             pos_embeds=values["pos_embeds"],
             cu_seqlens=values["cu_seqlens"],
-            max_seqlen=values["max_seqlen"],
+            max_seqlen=max_seqlen,
             sequence_lengths=values.get("sequence_lengths"),
             gather_idx=values.get("gather_idx"),
         )

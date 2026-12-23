@@ -751,7 +751,10 @@ class DeepseekVLV2ForCausalLM(
         )
 
     def encoder_cudagraph_forward(
-        self, values: dict[str, torch.Tensor], path: str = "default"
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         pixel_values = self.input_norm(values["pixel_values"], self.model_config.dtype)
         features = self.vision.forward_features(pixel_values)

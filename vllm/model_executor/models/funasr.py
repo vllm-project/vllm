@@ -503,7 +503,7 @@ class FunASRAudioAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor | None,
+        max_seqlen: int | None,
     ) -> torch.Tensor:
         bs, seq_length, _ = hidden_states.size()
         qkv, _ = self.qkv(hidden_states)

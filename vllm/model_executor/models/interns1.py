@@ -1023,6 +1023,7 @@ class InternS1ForConditionalGeneration(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         out = self.extract_feature(values["pixel_values"])  # [N, num_image_token, H]
         return out.view(-1, self.config.text_config.hidden_size)

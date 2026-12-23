@@ -701,7 +701,10 @@ class Inkling2ForConditionalGeneration(
         )
 
     def encoder_cudagraph_forward(
-        self, values: dict[str, torch.Tensor], path: str = "default"
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         assert self.visual is not None
         meta = values["meta"]

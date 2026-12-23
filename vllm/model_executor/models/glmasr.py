@@ -205,14 +205,14 @@ class GlmAsrEncoderAttention(nn.Module):
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
     ) -> torch.Tensor:
         """Args:
             hidden_states: [num_tokens, hidden_size]
             rotary_pos_emb_cos: [num_tokens, rotary_dim/2] - cosine of rotary embeddings
             rotary_pos_emb_sin: [num_tokens, rotary_dim/2] - sine of rotary embeddings
             cu_seqlens: cumulative sequence lengths per audio chunk
-            max_seqlen: maximum chunk sequence length (CPU int32 scalar)
+            max_seqlen: maximum chunk sequence length
 
         Returns:
             [num_tokens, hidden_size]
@@ -340,14 +340,14 @@ class GlmAsrEncoderLayer(nn.Module):
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int,
     ) -> torch.Tensor:
         """Args:
             hidden_states: [num_tokens, hidden_size]
             rotary_pos_emb_cos: [num_tokens, rotary_dim/2] - cosine of rotary embeddings
             rotary_pos_emb_sin: [num_tokens, rotary_dim/2] - sine of rotary embeddings
             cu_seqlens: cumulative sequence lengths per audio chunk
-            max_seqlen: maximum chunk sequence length (CPU int32 scalar)
+            max_seqlen: maximum chunk sequence length
 
         Returns:
             [num_tokens, hidden_size]
@@ -519,7 +519,7 @@ class GlmAsrEncoder(nn.Module):
             ),
             device=device,
         )
-        max_seqlen = torch.tensor(max(non_empty), dtype=torch.int32, device="cpu")
+        max_seqlen = max(non_empty)
 
         for encoder_layer in self.layers:
             packed = encoder_layer(

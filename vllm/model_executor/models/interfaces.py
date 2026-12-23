@@ -2134,6 +2134,7 @@ class SupportsEncoderCudaGraph(Protocol):
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         """Run the encoder forward pass with precomputed buffers.
 

@@ -254,7 +254,7 @@ class Lfm3VlVisionAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
         sequence_lengths: torch.Tensor | None,
@@ -426,7 +426,7 @@ class Lfm3VlVisionLayer(nn.Module):
         hidden_states: torch.Tensor,
         *,
         cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor,
+        max_seqlen: int | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
         sequence_lengths: torch.Tensor | None,
@@ -633,7 +633,7 @@ class Lfm3VlVisionModel(nn.Module):
         pad_to_num_frames: int | None = None,
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         if device is None:
             device = self.device
 
@@ -658,15 +658,14 @@ class Lfm3VlVisionModel(nn.Module):
             self.attn_backend, cu_seqlens_np, device
         )
         if max_seqlen_override is not None:
-            max_seqlen_val = MMEncoderAttention.compute_max_seqlen(
+            max_seqlen = MMEncoderAttention.compute_max_seqlen(
                 self.attn_backend,
                 np.array([0, max_seqlen_override], dtype=np.int32),
             )
         else:
-            max_seqlen_val = MMEncoderAttention.compute_max_seqlen(
+            max_seqlen = MMEncoderAttention.compute_max_seqlen(
                 self.attn_backend, cu_seqlens_np
             )
-        max_seqlen = torch.tensor(max_seqlen_val, dtype=torch.int32)
         cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
             self.attn_backend,
             cu_seqlens_np,
@@ -675,11 +674,10 @@ class Lfm3VlVisionModel(nn.Module):
             device=device,
             fp8_padded_hidden_size=self.flashinfer_hidden_size,
         )
-        return {
-            "cu_seqlens": cu_seqlens,
-            "max_seqlen": max_seqlen,
-            "sequence_lengths": sequence_lengths,
-        }
+        metadata: dict[str, torch.Tensor] = {"cu_seqlens": cu_seqlens}
+        if sequence_lengths is not None:
+            metadata["sequence_lengths"] = sequence_lengths
+        return metadata, {"max_seqlen": max_seqlen}
 
     def prepare_capture_metadata(
         self,
@@ -687,13 +685,13 @@ class Lfm3VlVisionModel(nn.Module):
         num_patches: int,
         pad_to_num_frames: int,
         device: torch.device,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Build dummy capture-time buffers without indexing `rotary_pos_emb`."""
         m = self.spatial_merge_size
         k2 = self.conv_kernel_size * self.conv_kernel_size
         rotary_dim = self.rotary_pos_emb.rotary_dim
         rotary_dtype = self.rotary_pos_emb.cos_sin_cache.dtype
-        metadata = self._prepare_attention_metadata(
+        metadata, scalar_metadata = self._prepare_attention_metadata(
             [[1, m, num_patches // m]],
             pad_to_num_frames=pad_to_num_frames,
             max_seqlen_override=num_patches,
@@ -708,7 +706,7 @@ class Lfm3VlVisionModel(nn.Module):
         metadata["conv_indices"] = torch.zeros(
             (num_patches, k2), device=device, dtype=torch.int64
         )
-        return metadata
+        return metadata, scalar_metadata
 
     def prepare_encoder_metadata(
         self,
@@ -717,11 +715,11 @@ class Lfm3VlVisionModel(nn.Module):
         pad_to_num_frames: int | None = None,
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
         """Precompute RoPE, `conv_indices`, and attention metadata on `device`."""
         if device is None:
             device = self.device
-        metadata = self._prepare_attention_metadata(
+        metadata, scalar_metadata = self._prepare_attention_metadata(
             grid_thw_list,
             pad_to_num_frames=pad_to_num_frames,
             max_seqlen_override=max_seqlen_override,
@@ -733,14 +731,15 @@ class Lfm3VlVisionModel(nn.Module):
         metadata["conv_indices"] = self._build_conv_indices(
             grid_thw_list, device=device
         )
-        return metadata
+        return metadata, scalar_metadata
 
     def forward(
         self,
         pixel_values: torch.Tensor,
         grid_thw: list[list[int]] | None = None,
         *,
-        encoder_metadata: Mapping[str, torch.Tensor | None] | None = None,
+        encoder_metadata: Mapping[str, torch.Tensor] | None = None,
+        encoder_scalar_metadata: Mapping[str, int] | None = None,
     ) -> torch.Tensor:
         hidden_states, _ = self.patchifier(
             self.input_norm(pixel_values.to(self.device), self.dtype)
@@ -750,25 +749,24 @@ class Lfm3VlVisionModel(nn.Module):
             cos = encoder_metadata["rotary_pos_emb_cos"]
             sin = encoder_metadata["rotary_pos_emb_sin"]
             cu_seqlens = encoder_metadata["cu_seqlens"]
-            max_seqlen = encoder_metadata["max_seqlen"]
+            max_seqlen = (
+                encoder_scalar_metadata.get("max_seqlen")
+                if encoder_scalar_metadata is not None
+                else None
+            )
             sequence_lengths = encoder_metadata.get("sequence_lengths")
             conv_indices = encoder_metadata["conv_indices"]
-            assert cos is not None
-            assert sin is not None
-            assert cu_seqlens is not None
-            assert max_seqlen is not None
-            assert conv_indices is not None
             frame_shapes = None
         else:
             assert grid_thw is not None
             cos, sin = self.position_embeddings(grid_thw)
             frame_shapes = [(h, w) for t, h, w in grid_thw for _ in range(t)]
-            attn_metadata = self._prepare_attention_metadata(grid_thw)
+            attn_metadata, attn_scalar_metadata = self._prepare_attention_metadata(
+                grid_thw
+            )
             cu_seqlens = attn_metadata["cu_seqlens"]
-            max_seqlen = attn_metadata["max_seqlen"]
-            sequence_lengths = attn_metadata["sequence_lengths"]
-            assert cu_seqlens is not None
-            assert max_seqlen is not None
+            max_seqlen = attn_scalar_metadata["max_seqlen"]
+            sequence_lengths = attn_metadata.get("sequence_lengths")
             conv_indices = None
 
         for layer in self.layers:
@@ -975,7 +973,6 @@ class Lfm3VlForConditionalGeneration(
                 "rotary_pos_emb_cos",
                 "rotary_pos_emb_sin",
                 "cu_seqlens",
-                "max_seqlen",
                 "sequence_lengths",
             ],
             padding_logics=padding_logics,
@@ -1121,17 +1118,15 @@ class Lfm3VlForConditionalGeneration(
             device=device,
             dtype=self.vision_tower.input_norm.input_dtype or dtype,
         )
-        metadata = self.vision_tower.prepare_capture_metadata(
+        metadata, scalar_values = self.vision_tower.prepare_capture_metadata(
             num_patches=num_patches,
             pad_to_num_frames=max(max_batch_size, max_frames_per_batch),
             device=device,
         )
-        values = {
-            k: v
-            for k, v in (metadata | {"pixel_values": dummy_pixel_values}).items()
-            if v is not None
+        values: dict[str, torch.Tensor] = metadata | {
+            "pixel_values": dummy_pixel_values
         }
-        return EncoderCudaGraphCaptureInputs(values=values)
+        return EncoderCudaGraphCaptureInputs(values=values, scalar_values=scalar_values)
 
     def prepare_encoder_cudagraph_replay_buffers(
         self,
@@ -1145,11 +1140,10 @@ class Lfm3VlForConditionalGeneration(
         )
 
         grid_thw_list = self._get_grid_thw_by_modality(mm_kwargs)
-        metadata = self.vision_tower.prepare_encoder_metadata(
+        metadata, _ = self.vision_tower.prepare_encoder_metadata(
             grid_thw_list,
             device=self.vision_tower.device,
         )
-        metadata.pop("max_seqlen", None)
         pixel_values = self._get_pixel_values_by_modality(mm_kwargs)
         if pixel_values.device != self.vision_tower.device:
             pixel_values = pixel_values.to(self.vision_tower.device, non_blocking=True)
@@ -1162,9 +1156,14 @@ class Lfm3VlForConditionalGeneration(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
+        scalar_values: dict[str, int] | None = None,
     ) -> torch.Tensor:
         pixel_values = values["pixel_values"]
-        vision_out = self.vision_tower(pixel_values, encoder_metadata=values)
+        vision_out = self.vision_tower(
+            pixel_values,
+            encoder_metadata=values,
+            encoder_scalar_metadata=scalar_values,
+        )
         return self.multi_modal_projector(vision_out)
 
     def encoder_eager_forward(

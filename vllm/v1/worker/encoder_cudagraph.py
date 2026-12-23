@@ -457,9 +457,19 @@ class EncoderCudaGraphManager:
                 for key, buf in values.items()
                 if buf is not capture_inputs.values[key]
             )
+        scalar_values = capture_inputs.scalar_values
+
+        def _forward() -> torch.Tensor:
+            if scalar_values:
+                return self.model.encoder_cudagraph_forward(
+                    {**values},
+                    path=path,
+                    scalar_values={**scalar_values},
+                )
+            return self.model.encoder_cudagraph_forward({**values}, path=path)
 
         with torch.inference_mode():
-            output = self.model.encoder_cudagraph_forward({**values}, path=path)
+            output = _forward()
             shared_out = self._shared_output_buffers.get(share_key)
             if shared_out is None or output.shape[0] > shared_out.shape[0]:
                 shared_out = torch.empty_like(output)
@@ -471,7 +481,7 @@ class EncoderCudaGraphManager:
             torch.inference_mode(),
             torch.cuda.graph(graph, pool=self.graph_pool, stream=current_stream()),
         ):
-            output = self.model.encoder_cudagraph_forward({**values}, path=path)
+            output = _forward()
             output_buffer.copy_(output)
 
         graph_map_key: BudgetGraphMapKey = (

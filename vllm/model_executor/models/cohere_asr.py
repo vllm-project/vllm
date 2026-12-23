@@ -1955,7 +1955,7 @@ class PackedFrames:
         self.cu_seqlens = async_tensor_h2d(
             F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)), device=device
         )
-        self.max_seqlen = lengths.max().to(torch.int32)
+        self.max_seqlen = int(lengths.max().item())
         # Built once per encoder call and shared by every layer.
         self._rope: dict[tuple, torch.Tensor] = {}
         self._padded_index: dict[tuple[int, int], torch.Tensor] = {}
