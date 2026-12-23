@@ -69,7 +69,7 @@ pub enum Error {
     UnsupportedMultimodalRenderer,
     #[error("unsupported multimodal content: {0}")]
     UnsupportedMultimodalContent(&'static str),
-    #[error("video.num_frames ({requested}) exceeds the model's frame limit ({max})")]
+    #[error("video.num_frames ({requested}) exceeds the effective frame limit ({max})")]
     VideoFrameBudgetExceeded { requested: usize, max: usize },
     #[error("`{0}` content parts are not supported by this chat renderer")]
     UnsupportedContentPart(&'static str),

@@ -4361,8 +4361,12 @@ async fn video_sampling_defaults_and_overrides_reach_the_engine() {
         files,
         "test-model".into(),
         LoadModelBackendsOptions {
+            limit_mm_per_prompt: serde_json::from_value(
+                serde_json::json!({"video":{"num_frames":4}}),
+            )
+            .unwrap(),
             media_io_kwargs: serde_json::from_value(
-                serde_json::json!({"video":{"fps":2,"num_frames":8}}),
+                serde_json::json!({"video":{"fps":2,"num_frames":4}}),
             )
             .unwrap(),
             ..Default::default()
@@ -4401,6 +4405,11 @@ async fn video_sampling_defaults_and_overrides_reach_the_engine() {
             vec![0, 11],
         ),
         (Some(serde_json::json!({"video":{"fps":1}})), vec![0, 11]),
+        // Replacing the startup budget must still retain the profiled frame limit.
+        (
+            Some(serde_json::json!({"video":{"fps":5}})),
+            vec![0, 3, 7, 11],
+        ),
     ]
     .into_iter()
     .enumerate()

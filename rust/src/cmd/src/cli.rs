@@ -264,8 +264,8 @@ pub struct RenderArgs {
     /// default to the model's default, else 999 items.
     ///
     /// Also accepts the engine's configurable form
-    /// (e.g. `{"video": {"count": 1, "num_frames": 32}}`); only `count`
-    /// applies to rendering.
+    /// (e.g. `{"video": {"count": 1, "num_frames": 32}}`). Match the
+    /// inference engine's frame limit when rendering fixed-budget video.
     #[arg(long, value_parser = parse_json::<MmLimitPerPrompt>, value_name = "JSON", default_value = "{}")]
     limit_mm_per_prompt: MmLimitPerPrompt,
     /// Multimodal processor options as JSON, merged into each modality's
@@ -567,8 +567,9 @@ pub struct SharedRuntimeArgs {
     /// modality, as a JSON object (e.g. `{"image": 16, "video": 2}`).
     ///
     /// Also accepts the engine's configurable form
-    /// (e.g. `{"video": {"count": 1, "num_frames": 32}}`); the extra
-    /// profiling options are forwarded to the engine untouched.
+    /// (e.g. `{"video": {"count": 1, "num_frames": 32}}`). The engine
+    /// receives the profiling options; `video.num_frames` also limits
+    /// fixed-budget video loaders in the frontend.
     /// Unspecified modalities default to the model's default, else 999 items.
     #[arg(long, value_parser = parse_json::<MmLimitPerPrompt>, value_name = "JSON", default_value = "{}")]
     #[serde(default)]

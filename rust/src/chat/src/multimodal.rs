@@ -152,6 +152,7 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
+    video_profiling_frame_limit: Option<usize>,
     video_io_kwargs: VideoIoKwargs,
 }
 
@@ -180,9 +181,8 @@ pub enum MmLimitSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         count: Option<usize>,
 
-        /// Preserve Python-owned options for forwarding. Never interpreted
-        /// here: they size the engine's dummy-profiling encoder cache, which
-        /// has no Rust counterpart.
+        /// Preserve Python-owned options for forwarding. The Rust frontend
+        /// also honors the video profiling frame limit for fixed-budget loaders.
         #[serde(flatten)]
         extra: BTreeMap<String, serde_json::Value>,
     },
@@ -195,6 +195,27 @@ impl MmLimitSpec {
             Self::Count(count) => Some(*count),
             Self::Options { count, .. } => *count,
         }
+    }
+
+    fn video_profiling_frame_limit(&self) -> Result<Option<usize>> {
+        let Self::Options { extra, .. } = self else {
+            return Ok(None);
+        };
+        extra
+            .get("num_frames")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| {
+                        multimodal!(
+                            "--limit-mm-per-prompt video.num_frames must be a positive integer"
+                        )
+                    })
+            })
+            .transpose()
     }
 }
 
@@ -758,6 +779,11 @@ impl MultimodalModelInfo {
                 (modality, limit)
             })
             .collect();
+        let video_profiling_frame_limit = limit_mm_per_prompt
+            .get(&MmModality::Video)
+            .map(MmLimitSpec::video_profiling_frame_limit)
+            .transpose()?
+            .flatten();
 
         Ok(Some(Self {
             context,
@@ -768,6 +794,7 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
+            video_profiling_frame_limit,
             video_io_kwargs: VideoIoKwargs::default(),
         }))
     }
@@ -777,7 +804,7 @@ impl MultimodalModelInfo {
             let (sampling, _) = self.video_sampling_policy().ok_or_else(|| {
                 multimodal!("media_io_kwargs.video requires a supported video model")
             })?;
-            options.sampling(sampling)?;
+            options.sampling(sampling, self.video_profiling_frame_limit)?;
         }
         self.video_io_kwargs = options;
         Ok(())
@@ -1474,7 +1501,7 @@ impl MultimodalModelInfo {
             VideoIoKwargs::default()
         };
         if let Some((model_sampling, model_fps)) = self.video_sampling_policy() {
-            let sampling = options.sampling(model_sampling)?;
+            let sampling = options.sampling(model_sampling, self.video_profiling_frame_limit)?;
             tracker = tracker
                 .with_model_video_policy(model_sampling, model_fps)
                 .with_video_frame_sampling(sampling)

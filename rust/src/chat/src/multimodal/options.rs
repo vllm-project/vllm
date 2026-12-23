@@ -94,21 +94,25 @@ impl VideoIoKwargs {
         if request.is_empty() { self } else { request }
     }
 
-    pub(super) fn sampling(self, sampling: FrameSampling) -> Result<FrameSampling> {
-        let Some(requested) = self.num_frames.map(|n| n as usize) else {
-            return Ok(sampling);
-        };
+    pub(super) fn sampling(
+        self,
+        sampling: FrameSampling,
+        profiling_frame_limit: Option<usize>,
+    ) -> Result<FrameSampling> {
         let max = match sampling {
             FrameSampling::UpTo { max_frames } | FrameSampling::UpToThenRate { max_frames, .. } => {
-                max_frames
+                profiling_frame_limit.map_or(max_frames, |limit| max_frames.min(limit))
             }
+            _ if self.num_frames.is_none() => return Ok(sampling),
             _ => {
                 return Err(Error::UnsupportedMultimodalContent(
                     "video.num_frames for this model's sampler",
                 ));
             }
         };
-        // The engine budgets one full video using the model's frame cap.
+        // Omitting num_frames (including an FPS-only override) must not
+        // restore a larger budget than the engine profiled for.
+        let requested = self.num_frames.map_or(max, |n| n as usize);
         if requested > max {
             return Err(Error::VideoFrameBudgetExceeded { requested, max });
         }
@@ -151,7 +155,7 @@ mod tests {
             );
         }
         let error = options(r#"{"video":{"num_frames":8}}"#)
-            .sampling(FrameSampling::EvenRounded)
+            .sampling(FrameSampling::EvenRounded, None)
             .unwrap_err();
         assert!(matches!(
             error.kind(),
@@ -168,20 +172,48 @@ mod tests {
                 rate_max_frames: 16,
             },
         ] {
-            assert_eq!(VideoIoKwargs::default().sampling(model).unwrap(), model);
             assert_eq!(
-                options(r#"{"video":{"num_frames":32}}"#).sampling(model).unwrap(),
+                VideoIoKwargs::default().sampling(model, None).unwrap(),
                 model
             );
             assert_eq!(
-                options(r#"{"video":{"num_frames":8}}"#).sampling(model).unwrap(),
+                options(r#"{"video":{"num_frames":32}}"#).sampling(model, None).unwrap(),
+                model
+            );
+            assert_eq!(
+                options(r#"{"video":{"num_frames":8}}"#).sampling(model, None).unwrap(),
                 model.with_frame_budget(Some(8))
             );
-            let error = options(r#"{"video":{"num_frames":33}}"#).sampling(model).unwrap_err();
+            let error =
+                options(r#"{"video":{"num_frames":33}}"#).sampling(model, Some(48)).unwrap_err();
             assert_eq!(
                 error.kind(),
                 vllm_text::ErrorKind::invalid_param("media_io_kwargs.video.num_frames")
             );
         }
+    }
+
+    #[test]
+    fn profiled_frame_limit_survives_fps_only_override() {
+        let model = FrameSampling::UpTo { max_frames: 32 };
+        let startup = options(r#"{"video":{"num_frames":2}}"#);
+        let request = options(r#"{"video":{"fps":2}}"#);
+        let expected = FrameSampling::UpTo { max_frames: 4 };
+        assert_eq!(
+            VideoIoKwargs::default().sampling(model, Some(4)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            startup.merge(request).sampling(model, Some(4)).unwrap(),
+            expected
+        );
+        let error = options(r#"{"video":{"num_frames":5}}"#).sampling(model, Some(4)).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::VideoFrameBudgetExceeded {
+                requested: 5,
+                max: 4
+            }
+        ));
     }
 }

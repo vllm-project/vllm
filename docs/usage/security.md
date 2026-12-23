@@ -396,10 +396,13 @@ this option, because the [gRPC interface](#grpc-interface) serves only trusted
 callers. For raw video, it accepts `video.fps` from 0.2 to 5 and integer
 `video.num_frames` from 1 to 256. Only fixed-budget loaders, including those
 with a subsequent FPS pass, accept `num_frames`. That option can lower the
-model's default frame cap, but cannot raise it, even if the value is within the
-request range. Supplying either field replaces both startup video sampling
-options; an absent or empty override leaves them in place. These options cannot
-change preprocessed media features.
+effective frame cap, but cannot raise it, even if the value is within the
+request range. For those loaders, the cap is the lower of the model default
+and `video.num_frames` in the frontend's `--limit-mm-per-prompt`, if set.
+Match the inference engine's setting when configuring the frontend separately.
+Supplying either field replaces both startup video sampling options; an absent
+or empty override leaves them in place. Neither case changes the cap. These
+options cannot change preprocessed media features.
 
 ### P2P KV-Offload Peer Session Limits
 
