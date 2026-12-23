@@ -20,6 +20,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.nccl import pin_nccl_env
 from vllm.utils.platform_utils import num_compute_units
+from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 
 def _matmul_launch_metadata(
@@ -1351,12 +1352,33 @@ def native_layer_norm_batch_invariant(input, normalized_shape, weight, bias, eps
     return out.reshape(input.shape), mean.reshape(stat_shape), rstd.reshape(stat_shape)
 
 
+def _linear_2d_batch_invariant(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+) -> torch.Tensor:
+    return mm_batch_invariant(x, weight.t(), bias=bias)
+
+
+def _linear_2d_batch_invariant_fake(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0]))
+
+
+# An opaque op, so the tile lookup sees the runtime M under torch.compile (#54243).
+direct_register_custom_op(
+    op_name="linear_batch_invariant",
+    op_func=_linear_2d_batch_invariant,
+    fake_impl=_linear_2d_batch_invariant_fake,
+)
+_linear_2d_op = eager_bypass_custom_op(
+    "linear_batch_invariant", _linear_2d_batch_invariant
+)
+
+
 def linear_batch_invariant(input, weight, bias=None):
     if bias is not None:
         bias = bias.expand(weight.shape[0])
-    output = mm_batch_invariant(
-        input.reshape(-1, input.shape[-1]), weight.t(), bias=bias
-    )
+    output = _linear_2d_op(input.reshape(-1, input.shape[-1]), weight, bias)
     return output.view(*input.shape[:-1], output.shape[-1])
 
 
