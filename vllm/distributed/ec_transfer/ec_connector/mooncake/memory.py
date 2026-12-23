@@ -10,6 +10,7 @@ resident reuse, CUDA-safe retirement, and pressure-driven reclamation.
 from __future__ import annotations
 
 import bisect
+import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
@@ -371,7 +372,13 @@ class ProducerMemoryPool:
         with self._lock:
             if not self._poisoned:
                 _RETAINED_PRODUCER_POOLS.append(self)
-            self._poisoned = True
+                self._poisoned = True
+                logger.error(
+                    "Producer pool has unconfirmed I/O; retaining its buffers. "
+                    "Subsequent staging will fall back to original tensors.",
+                    exc_info=sys.exc_info()[0] is not None,
+                    stack_info=True,
+                )
             self._retained.append(staged)
 
     def release(self, staged: StagedSources) -> None:
