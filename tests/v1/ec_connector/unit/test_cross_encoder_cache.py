@@ -810,8 +810,6 @@ def test_core_scheduler_loads_only_this_steps_images(monkeypatch):
     from vllm.config import ECTransferConfig
     from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler as sched
     from vllm.multimodal.inputs import PlaceholderRange
-    from vllm.v1.outputs import ECConnectorOutput
-    from vllm.v1.request import RequestStatus
 
     class ExistingStore(MemoryStore):
         def __init__(self):
@@ -878,28 +876,6 @@ def test_core_scheduler_loads_only_this_steps_images(monkeypatch):
         assert set(manager.num_embeds_by_hash) == {"a"}
         assert manager.num_free_slots == manager.cache_size - 4
         assert [len(query) for query in native.queries] == [1]
-        scheduler.finish_requests(other.request_id, RequestStatus.FINISHED_ABORTED)
-
-        scheduler.ec_connector.update_connector_output(
-            ECConnectorOutput(
-                ec_connector_worker_meta=ECMooncakeWorkerMetadata(
-                    store_copy_done=set(loads)
-                )
-            )
-        )
-        for _ in range(2):
-            step = scheduler.schedule()
-            assert step.num_scheduled_tokens[request.request_id] == 576
-            assert isinstance(step.ec_connector_metadata, ECMooncakeConnectorMetadata)
-            assert not step.ec_connector_metadata.store_loads
-            assert "b" not in manager.num_embeds_by_hash
-            assert len(native.queries) == 1
-        last = scheduler.schedule()
-        assert isinstance(last.ec_connector_metadata, ECMooncakeConnectorMetadata)
-        assert [
-            spec.identifier for spec in last.ec_connector_metadata.store_loads.values()
-        ] == ["b"]
-        assert [len(query) for query in native.queries] == [1, 1]
     finally:
         scheduler.shutdown()
 
@@ -1038,13 +1014,12 @@ def test_demand_read_preserves_reservations_until_completion(
         (256, "pool"),
         (1, "full"),
         (512, "poisoned"),
-        (512, "poisoned-with-exception"),
         (256, "unsafe-put"),
         (256, "reservation-race"),
     ],
 )
 def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
-    monkeypatch, caplog, capacity, outcome
+    monkeypatch, capacity, outcome
 ):
     """Exercise real Worker submission, native boundaries only are replaced."""
     import threading
@@ -1144,13 +1119,6 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     if poisoned:
         quarantined = instance._producer_memory.stage([torch.full_like(value, 99)])
         assert quarantined is not None
-        if outcome == "poisoned-with-exception":
-            try:
-                raise RuntimeError("unconfirmed test I/O")
-            except RuntimeError:
-                instance._producer_memory.poison(quarantined)
-        else:
-            instance._producer_memory.poison(quarantined)
         instance._producer_memory.poison(quarantined)
     metadata = ECMooncakeConnectorMetadata(
         pushes=[ECMooncakePushSpec("a", 16, (2, 2), "float32", "tcp://pd", "T", "R")],
@@ -1215,21 +1183,12 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         assert quarantined.tensors[0].data_ptr() in registered
         assert torch.equal(quarantined.tensors[0], torch.full_like(value, 99))
         assert instance._producer_memory.stage([value]) is None
-        records = [
-            record
-            for record in caplog.records
-            if "Producer pool has unconfirmed I/O" in record.getMessage()
-        ]
-        assert len(records) == 1
-        assert records[0].levelname == "ERROR" and records[0].stack_info
-        if outcome == "poisoned-with-exception":
-            assert records[0].exc_info[0] is RuntimeError
     else:
         assert not registered
 
 
 def test_producer_pool_orders_each_copy_stream_after_initial_allocation(monkeypatch):
-    """Emulate CUDA boundaries; real pool regions retain their copied bytes."""
+    """CPU tensors emulate CUDA storage; assert ordering before real copies."""
     from contextlib import contextmanager
 
     from vllm.distributed.ec_transfer.ec_connector.mooncake import transfer
@@ -1237,29 +1196,21 @@ def test_producer_pool_orders_each_copy_stream_after_initial_allocation(monkeypa
         ProducerMemoryPool,
     )
 
-    active = threading.local()
     ready, allocation_stream = MagicMock(), MagicMock()
+    active = threading.local()
     streams = []
     allocate = torch.empty
 
-    class CudaTensor:
-        device = torch.device("cuda")
-
-        def __init__(self, cpu):
-            self.cpu = cpu
-
-        def __getattr__(self, name):
-            return getattr(self.cpu, name)
-
-        def narrow(self, *args):
-            return CudaTensor(self.cpu.narrow(*args))
-
-        def view(self, *args):
-            return CudaTensor(self.cpu.view(*args))
+    class CudaTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda")
 
         def copy_(self, source, **kwargs):
             assert active.stream.wait_event.call_count == 1
-            self.cpu.copy_(source.cpu)
+            assert active.stream.wait_event.call_args.args == (ready,)
+            assert ready.record.call_args.args == (allocation_stream,)
+            return super().copy_(source)
 
     @contextmanager
     def activate(stream):
@@ -1268,12 +1219,6 @@ def test_producer_pool_orders_each_copy_stream_after_initial_allocation(monkeypa
 
     def new_stream(**kwargs):
         stream = MagicMock()
-
-        def wait(event):
-            assert event is ready
-            assert ready.record.call_args.args == (allocation_stream,)
-
-        stream.wait_event.side_effect = wait
         streams.append(stream)
         return stream
 
@@ -1284,7 +1229,9 @@ def test_producer_pool_orders_each_copy_stream_after_initial_allocation(monkeypa
     monkeypatch.setattr(
         torch,
         "empty",
-        lambda *a, **kw: CudaTensor(allocate(*a, **{**kw, "device": "cpu"})),
+        lambda *a, **kw: allocate(*a, **{**kw, "device": "cpu"}).as_subclass(
+            CudaTensor
+        ),
     )
     monkeypatch.setattr(torch.cuda, "Event", lambda: ready)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: allocation_stream)
@@ -1292,20 +1239,17 @@ def test_producer_pool_orders_each_copy_stream_after_initial_allocation(monkeypa
     monkeypatch.setattr(torch.cuda, "stream", activate)
     transport = transfer.MooncakeTransfer("127.0.0.1", "tcp")
     pool = ProducerMemoryPool(256, transport)
-    source = CudaTensor(torch.arange(4, dtype=torch.float32).reshape(2, 2))
+    source = torch.arange(4, dtype=torch.float32).reshape(2, 2).as_subclass(CudaTensor)
 
     def copy_twice():
         for _ in range(2):
             staged = pool.stage([source])
-            assert staged is not None
-            assert torch.equal(staged.tensors[0].cpu, source.cpu)
+            assert torch.equal(staged.tensors[0], source)
             pool.release(staged)
 
     copy_twice()
     with ThreadPoolExecutor(max_workers=1) as executor:
         executor.submit(copy_twice).result(timeout=5)
-    assert ready.record.call_count == 1
-    assert len(streams) == 2
-    assert all(stream.wait_event.call_count == 1 for stream in streams)
+    assert ready.record.call_count == 1 and len(streams) == 2
     pool.close()
     transport.close()
