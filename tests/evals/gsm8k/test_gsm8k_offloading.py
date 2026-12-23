@@ -236,8 +236,9 @@ MODELS = [
         id="offloading-lazy-deepseek-v2-lite",
         model="deepseek-ai/DeepSeek-V2-Lite",
         connector="OffloadingConnector",
-        # Lazy with rotated shots: 0.355-0.380 over four runs on 2x H100. The
-        # eager tiering config scores 0.360/0.345 on 2x A100.
+        # Lazy with rotated shots: 0.350-0.380 over six runs on 2x H100 (four
+        # at 85d519bce0, two at the rebased head). The eager tiering config
+        # scores 0.360/0.345 on 2x A100.
         accuracy_threshold=0.35,
         # TP=2, like the eager config, so the lazy store runs on more than one
         # rank.
@@ -264,8 +265,9 @@ MODELS = [
         model="nvidia/Nemotron-H-8B-Base-8K",
         connector="OffloadingConnector",
         # The Mamba `align` layout zeroes a new block. 12 shots fill a 1088
-        # block. Lazy with rotated shots: 0.715-0.755 over four runs on 1x H100,
-        # as the eager config scores on H200.
+        # block. Lazy with rotated shots: 0.715-0.795 over six runs on 1x
+        # H100 (four at 85d519bce0, two at the rebased head), as the eager
+        # config scores on H200.
         num_shots=12,
         accuracy_threshold=0.68,
         # A lazy store needs a full chunk that belongs to one question only. A
