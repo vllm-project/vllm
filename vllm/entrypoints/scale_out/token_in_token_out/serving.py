@@ -55,7 +55,7 @@ from vllm.exceptions import (
     VLLMClientError,
     VLLMValidationError,
 )
-from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, mm_input
+from vllm.inputs import EngineInput, MultiModalInput, mm_input
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.multimodal.azure_transport import AzureBlobMMReader
@@ -77,7 +77,7 @@ from vllm.multimodal.tensor_transport import (
     validate_mm_tensor_request_size,
 )
 from vllm.outputs import RequestOutput
-from vllm.renderers.chat_utils import AsyncMultiModalItemTracker
+from vllm.renderers.content_parts import render_content_parts
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import (
@@ -680,53 +680,15 @@ class ServingTokens(GenerateBaseServing):
             start = max(
                 (p.offset + p.length for rs in feature_ranges for p in rs), default=0
             )
-            mm_config = self.model_config.multimodal_config
-            media_io_kwargs = merge_media_io_kwargs(
-                mm_config.media_io_kwargs if mm_config else None,
-                request.media_io_kwargs,
-            )
-            tracker = AsyncMultiModalItemTracker(
-                self.model_config, media_io_kwargs=media_io_kwargs
-            )
-            mm_parser = tracker.create_parser(
-                mm_processor_kwargs=request.mm_processor_kwargs
-            )
-            for part in request.content_parts:
-                ptype = part.get("type", "")
-                url = part.get("url")
-                uuid = part.get("uuid")
-                if ptype == "image_url":
-                    mm_parser.parse_image(url, uuid)
-                elif ptype == "audio_url":
-                    mm_parser.parse_audio(url, uuid)
-                elif ptype == "input_audio":
-                    audio = part.get("input_audio")
-                    if not isinstance(audio, dict) or not all(
-                        isinstance(audio.get(key), str) for key in ("data", "format")
-                    ):
-                        raise VLLMValidationError(
-                            "input_audio requires data and format strings."
-                        )
-                    mm_parser.parse_input_audio(audio, uuid)
-                elif ptype == "video_url":
-                    mm_parser.parse_video(url, uuid)
-                else:
-                    raise VLLMValidationError("Unsupported content_parts type.")
-            mm_data, mm_uuids = await tracker.resolve_items()
-            prompt = TokensPrompt(prompt_token_ids=request.token_ids[start:])
-            if request.cache_salt is not None:
-                prompt["cache_salt"] = request.cache_salt
-            if mm_data:
-                prompt["multi_modal_data"] = mm_data
-            if mm_uuids:
-                prompt["multi_modal_uuids"] = mm_uuids
-            if request.mm_processor_kwargs is not None:
-                prompt["mm_processor_kwargs"] = request.mm_processor_kwargs
-            if media_io_kwargs is not None:
-                prompt["media_io_kwargs"] = media_io_kwargs
             try:
-                (engine_input,) = await self.online_renderer.renderer.render_cmpl_async(
-                    [prompt], skip_mm_cache=request.return_prompt_features
+                engine_input = await render_content_parts(
+                    self.online_renderer.renderer,
+                    request.token_ids[start:],
+                    request.content_parts,
+                    mm_processor_kwargs=request.mm_processor_kwargs,
+                    media_io_kwargs=request.media_io_kwargs,
+                    cache_salt=request.cache_salt,
+                    skip_mm_cache=request.return_prompt_features,
                 )
             except PromptUpdateMismatchError as e:
                 if not features:
