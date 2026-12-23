@@ -419,7 +419,10 @@ def _compute_cumulative_log_p_kernel(
                     HAS_DRAFT_LOGITS,
                 )
             )
-            log_p = tl.minimum(log_p + (target_logprob - draft_logprob), 0.0)
+            next_log_p = log_p + (target_logprob - draft_logprob)
+            log_p = tl.where(
+                next_log_p == next_log_p, tl.minimum(next_log_p, 0.0), float("-inf")
+            )
         tl.store(cumulative_log_p_ptr + logit_idx, log_p)
 
 
@@ -522,7 +525,8 @@ def _compute_local_residual_mass_kernel(
     p = tl.exp(tl.load(cumulative_log_p_ptr + logit_idx - 1).to(tl.float32))
     m_b = tl.exp(target_log_probs)
     m_s = tl.exp(draft_log_probs)
-    partial = tl.sum(tl.maximum(p * m_b - m_s, 0.0), axis=0)
+    residual = tl.maximum(p * m_b - m_s, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    partial = tl.sum(tl.where(mask, residual, 0.0), axis=0)
     tl.store(
         local_residual_mass_ptr + logit_idx * local_residual_mass_stride + block_idx,
         partial,
@@ -686,7 +690,11 @@ def _rejection_kernel(
                         HAS_DRAFT_LOGITS,
                     )
                     denom = residual_mass + 1.0 - prefix_joint_ratio
-                    h = tl.where(denom > 0.0, residual_mass / denom, 1.0)
+                    h = tl.where(
+                        denom > 0.0,
+                        residual_mass / denom,
+                        tl.where(denom == denom, 1.0, 0.0),
+                    )
                 else:
                     h = prefix_joint_ratio
                 accepted_length = tl.where(u <= h, i + 1, accepted_length)
@@ -1080,6 +1088,23 @@ def _resample_kernel(
 
 
 @triton.jit
+def _finite_target_argmax(row_ptr, vocab_size, BLOCK_SIZE: tl.constexpr):
+    best_value = float("-inf")
+    best_token = 0
+    for start in range(0, vocab_size, BLOCK_SIZE):
+        tokens = start + tl.arange(0, BLOCK_SIZE)
+        logits = tl.load(
+            row_ptr + tokens, mask=tokens < vocab_size, other=-float("inf")
+        ).to(tl.float32)
+        logits = tl.where(tl.abs(logits) < float("inf"), logits, -float("inf"))
+        value, index = tl.max(logits, axis=0, return_indices=True)
+        if value > best_value:
+            best_value = value
+            best_token = start + index
+    return best_token
+
+
+@triton.jit
 def _insert_resampled_kernel(
     # [num_reqs, num_speculative_steps + 1]
     sampled_ptr,
@@ -1092,6 +1117,9 @@ def _insert_resampled_kernel(
     # [num_reqs, num_blocks]
     resampled_local_max_ptr,
     resampled_local_max_stride,
+    target_logits_ptr,
+    target_logits_stride,
+    vocab_size,
     resample_num_blocks,
     # [num_reqs + 1]
     cu_num_logits_ptr,
@@ -1103,7 +1131,7 @@ def _insert_resampled_kernel(
 ):
     req_idx = tl.program_id(0)
     num_sampled = tl.load(num_sampled_ptr + req_idx)
-    start_idx = tl.load(cu_num_logits_ptr + req_idx)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
     resample_token_idx = start_idx + num_sampled
     req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx)
@@ -1134,12 +1162,19 @@ def _insert_resampled_kernel(
         float("-inf"),
         resampled_local_max,
     )
-    resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
-    resampled = tl.load(
-        resampled_local_argmax_ptr
-        + req_idx * resampled_local_argmax_stride
-        + resampled_max_block_idx,
-    )
+    max_value, max_block_idx = tl.max(resampled_local_max, axis=0, return_indices=True)
+    if max_value == float("-inf"):
+        resampled = _finite_target_argmax(
+            target_logits_ptr + resample_token_idx * target_logits_stride,
+            vocab_size,
+            BLOCK_SIZE=1024,
+        ).to(tl.int64)
+    else:
+        resampled = tl.load(
+            resampled_local_argmax_ptr
+            + req_idx * resampled_local_argmax_stride
+            + max_block_idx,
+        )
     tl.store(
         sampled_ptr + req_idx * sampled_stride + num_sampled,
         resampled,
@@ -1491,6 +1526,9 @@ def rejection_sample(
         resampled_local_argmax.stride(0),
         resampled_local_max,
         resampled_local_max.stride(0),
+        target_logits,
+        target_logits.stride(0),
+        vocab_size,
         resample_num_blocks,
         cu_num_logits,
         expanded_idx_mapping,
