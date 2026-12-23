@@ -134,8 +134,10 @@ pub struct OutputGrammarContext<'a> {
     /// Whether the request permits more than one tool call.
     pub parallel_tool_calls: bool,
     /// The user's constraint on the answer text, such as a `response_format`
-    /// JSON schema, normalized to a format. A builder that composes it inserts
-    /// it where the model writes its answer; `None` leaves the answer free.
+    /// JSON schema, normalized to a format. A builder that composes it keeps
+    /// the visible-text contract of
+    /// [`UnifiedParser::build_output_grammar`](crate::unified::UnifiedParser::build_output_grammar);
+    /// `None` leaves the answer free.
     pub answer: Option<&'a Format>,
 }
 

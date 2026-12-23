@@ -935,7 +935,7 @@ mod tests {
         let expected = Format::or(vec![required_calls, answer.clone()]);
         assert_eq!(actual.unwrap().unwrap().format, reasoning(expected));
 
-        // A required call ignores the answer constraint.
+        // A choice that obliges a call admits only the calls.
         for tool_choice in [ToolChoice::required(), ToolChoice::function("get_weather")] {
             let with_answer = grammar_ctx(&tools, &tool_choice, Some(&answer));
             let without = grammar_ctx(&tools, &tool_choice, None);
