@@ -947,11 +947,11 @@ def test_shared_put_pool_keeps_bytes_until_both_readers_finish(result, partial):
 
 @pytest.mark.parametrize(
     "capacity,poisoned",
-    [(512, False), (1, False), (512, True)],
-    ids=["pool", "full", "poisoned"],
+    [(512, False), (1, False), (512, True), (512, "exception")],
+    ids=["pool", "full", "poisoned", "poisoned-with-exception"],
 )
 def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
-    monkeypatch, capacity, poisoned
+    monkeypatch, caplog, capacity, poisoned
 ):
     """Exercise real Worker submission, native boundaries only are replaced."""
     import threading
@@ -1043,6 +1043,13 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     if poisoned:
         quarantined = instance._producer_memory.stage([torch.full_like(value, 99)])
         assert quarantined is not None
+        if poisoned == "exception":
+            try:
+                raise RuntimeError("unconfirmed test I/O")
+            except RuntimeError:
+                instance._producer_memory.poison(quarantined)
+        else:
+            instance._producer_memory.poison(quarantined)
         instance._producer_memory.poison(quarantined)
     metadata = ECMooncakeConnectorMetadata(
         pushes=[ECMooncakePushSpec("a", 16, (2, 2), "float32", "tcp://pd", "T", "R")],
@@ -1076,6 +1083,15 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         assert quarantined.tensors[0].data_ptr() in registered
         assert torch.equal(quarantined.tensors[0], torch.full_like(value, 99))
         assert instance._producer_memory.stage([value]) is None
+        records = [
+            record
+            for record in caplog.records
+            if "Producer pool has unconfirmed I/O" in record.getMessage()
+        ]
+        assert len(records) == 1
+        assert records[0].levelname == "ERROR" and records[0].stack_info
+        if poisoned == "exception":
+            assert records[0].exc_info[0] is RuntimeError
     else:
         assert not registered
 
