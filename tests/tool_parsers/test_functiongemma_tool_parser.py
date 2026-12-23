@@ -162,25 +162,42 @@ def _stream(parser, request, text: str, size: int) -> list[tuple[str, dict]]:
     return _stream_deltas(parser, request, _chunks(text, size))
 
 
-def _stream_deltas(parser, request, deltas: list[str]) -> list[tuple[str, dict]]:
-    """Reassemble streamed tool calls as a client would: by index."""
+def _stream_content_and_calls(
+    parser, request, deltas: list[str]
+) -> tuple[str, list[tuple[str, dict]], list]:
+    """Reassemble streamed content and tool calls as a client would."""
     previous = ""
+    content = ""
     calls: dict[int, dict] = {}
+    raw_deltas = []
     for i, chunk in enumerate(deltas, start=1):
         current = previous + chunk
         delta = parser.extract_tool_calls_streaming(
             previous, current, chunk, [], [i], [i], request
         )
         previous = current
-        for call in (delta.tool_calls if delta else None) or []:
+        raw_deltas.append(delta)
+        if delta is None:
+            continue
+        if delta.content is not None:
+            content += delta.content
+        for call in delta.tool_calls or []:
             entry = calls.setdefault(call.index, {"name": None, "arguments": ""})
             if call.function.name:
                 entry["name"] = call.function.name
             entry["arguments"] += call.function.arguments or ""
-    return [
-        (entry["name"], json.loads(entry["arguments"]))
-        for _, entry in sorted(calls.items())
-    ]
+    return (
+        content,
+        [
+            (entry["name"], json.loads(entry["arguments"]))
+            for _, entry in sorted(calls.items())
+        ],
+        raw_deltas,
+    )
+
+
+def _stream_deltas(parser, request, deltas: list[str]) -> list[tuple[str, dict]]:
+    return _stream_content_and_calls(parser, request, deltas)[1]
 
 
 class TestTemplateArgumentTypes:
@@ -316,6 +333,163 @@ class TestBufferDeltaText:
         parser.buffered_delta_text = "<start_function_"
         result = parser._buffer_delta_text("call>")
         assert "<start_function_call>" in result
+
+
+class TestStreamingLeadingText:
+    """Regression tests for #77272: text sharing a delta with the start tag."""
+
+    @pytest.mark.parametrize(
+        "deltas",
+        [
+            [
+                "Let",
+                f" me check the weather.{_START}",
+                "call:get_weather{city:<escape>Paris<escape>}",
+                _END,
+            ],
+            [
+                f"Let me check the weather.{_START}call:get_weather{{",
+                "city:<escape>Paris<escape>}",
+                _END,
+            ],
+        ],
+        ids=["text_and_start_tag", "text_start_tag_and_name"],
+    )
+    def test_preserves_text_before_first_start_tag(self, parser, mock_request, deltas):
+        content, calls, _ = _stream_content_and_calls(parser, mock_request, deltas)
+        assert content == "Let me check the weather."
+        assert calls == [("get_weather", {"city": "Paris"})]
+
+    @pytest.mark.parametrize(
+        "deltas",
+        [
+            [
+                f"Let me check.{_START}call:get_weather{{city:<escape>Paris<escape>}}",
+                _END,
+            ],
+            [
+                f"Let me check.{_START}"
+                f"call:get_weather{{city:<escape>Paris<escape>}}{_END}"
+            ],
+        ],
+        ids=["call_body_in_start_delta", "complete_call_in_single_delta"],
+    )
+    def test_preserves_text_before_unsplit_call_in_single_delta(
+        self, parser, mock_request, deltas
+    ):
+        content, _, _ = _stream_content_and_calls(parser, mock_request, deltas)
+        assert content == "Let me check."
+
+    @pytest.mark.parametrize(
+        ("deltas", "expected_content"),
+        [
+            (
+                [
+                    _START,
+                    "call:get_weather{city:<escape>Paris<escape>}",
+                    _END,
+                    f" and {_START}",
+                    "call:get_time{tz:<escape>UTC<escape>}",
+                    _END,
+                ],
+                " and ",
+            ),
+            (
+                [
+                    _START,
+                    "call:get_weather{city:<escape>Paris<escape>",
+                    f"}}{_END}{_START}",
+                    "call:get_time{tz:<escape>UTC<escape>}",
+                    _END,
+                ],
+                "",
+            ),
+            (
+                [
+                    _START,
+                    "call:get_weather{city:<escape>Paris<escape>",
+                    f"}}{_END} and {_START}",
+                    "call:get_time{tz:<escape>UTC<escape>}",
+                    _END,
+                ],
+                " and ",
+            ),
+        ],
+        ids=[
+            "after_closed_call",
+            "close_and_next_start_no_gap",
+            "close_and_next_start_with_text",
+        ],
+    )
+    def test_text_between_calls_with_next_start(
+        self, parser, mock_request, deltas, expected_content
+    ):
+        content, calls, raw_deltas = _stream_content_and_calls(
+            parser, mock_request, deltas
+        )
+        assert content == expected_content
+        assert calls == [
+            ("get_weather", {"city": "Paris"}),
+            ("get_time", {"tz": "UTC"}),
+        ]
+        assert all(d.content != "" for d in raw_deltas if d is not None)
+
+    @pytest.mark.parametrize(
+        ("deltas", "expected_content"),
+        [
+            (
+                [
+                    "Let me check <start_",
+                    "function_call>",
+                    "call:get_weather{city:<escape>Paris<escape>}",
+                    _END,
+                ],
+                "Let me check ",
+            ),
+            (
+                [
+                    "Let me check <",
+                    f"ok {_START}",
+                    "call:get_weather{city:<escape>Paris<escape>}",
+                    _END,
+                ],
+                "Let me check <ok ",
+            ),
+        ],
+        ids=["split_start_tag", "false_start_prefix_before_real_tag"],
+    )
+    def test_partial_prefix_buffering_does_not_duplicate_or_drop_text(
+        self, parser, mock_request, deltas, expected_content
+    ):
+        content, calls, _ = _stream_content_and_calls(parser, mock_request, deltas)
+        assert content == expected_content
+        assert calls == [("get_weather", {"city": "Paris"})]
+
+    def test_trailing_partial_tag_after_start_stays_buffered(
+        self, parser, mock_request
+    ):
+        content, _, _ = _stream_content_and_calls(
+            parser, mock_request, [f"Hi {_START}<end_"]
+        )
+        assert content == "Hi "
+        assert parser.buffered_delta_text == "<end_"
+
+    def test_does_not_leak_unclosed_call_text_before_extra_start(
+        self, parser, mock_request
+    ):
+        previous = f"{_START}call:get_weather{{city:"
+        chunk = f"<escape>Paris<escape>{_START}"
+        delta = parser.extract_tool_calls_streaming(
+            previous, previous + chunk, chunk, [], [1], [1], mock_request
+        )
+        assert delta is None
+
+    @pytest.mark.parametrize("chunk", ["", _START])
+    def test_empty_leading_text_returns_none(self, parser, mock_request, chunk):
+        delta = parser.extract_tool_calls_streaming(
+            "", chunk, chunk, [], [1], [1], mock_request
+        )
+        assert delta is None
 
 
 if __name__ == "__main__":

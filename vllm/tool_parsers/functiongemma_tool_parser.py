@@ -332,11 +332,40 @@ class FunctionGemmaToolParser(ToolParser):
                 return DeltaMessage(content=delta_text)
             return None
 
+        prev_start_count = previous_text.count(self.tool_call_start_token)
+        prev_end_count = previous_text.count(self.tool_call_end_token)
+        leading_text = ""
+        if self.tool_call_start_token in delta_text:
+            before_start = delta_text.partition(self.tool_call_start_token)[0]
+            if prev_start_count == prev_end_count:
+                leading_text = before_start
+            elif (
+                prev_start_count > prev_end_count
+                and self.tool_call_end_token in before_start
+            ):
+                leading_text = before_start.rsplit(self.tool_call_end_token, 1)[1]
+
+        delta = self._extract_tool_calls_streaming(
+            previous_text, current_text, delta_text, prev_start_count, prev_end_count
+        )
+        if not leading_text:
+            return delta
+        if delta is None:
+            return DeltaMessage(content=leading_text)
+        delta.content = leading_text + (delta.content or "")
+        return delta
+
+    def _extract_tool_calls_streaming(
+        self,
+        previous_text: str,
+        current_text: str,
+        delta_text: str,
+        prev_start_count: int,
+        prev_end_count: int,
+    ) -> DeltaMessage | None:
         try:
             start_count = current_text.count(self.tool_call_start_token)
             end_count = current_text.count(self.tool_call_end_token)
-            prev_start_count = previous_text.count(self.tool_call_start_token)
-            prev_end_count = previous_text.count(self.tool_call_end_token)
 
             if self.tool_call_start_token not in current_text:
                 return DeltaMessage(content=delta_text)
