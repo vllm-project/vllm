@@ -353,6 +353,7 @@ def test_processor_only_cache_pin_survives_concurrent_eviction():
                 cached[0]["pixel_values"].data, item_a["pixel_values"].data
             )
             merged, _ = cache.get_and_update_item(None, "k1")
+            assert merged is not None
             assert torch.equal(merged["pixel_values"].data, item_a["pixel_values"].data)
         except BaseException as exc:
             errors.append(exc)
