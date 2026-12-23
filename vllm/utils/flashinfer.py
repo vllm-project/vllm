@@ -1203,35 +1203,24 @@ if has_flashinfer():
     )
 
     def _flashinfer_nvfp4_quantize_per_token(
-        a: torch.Tensor,
-        base_scale: torch.Tensor | None = None,
-        out_scale: torch.Tensor | None = None,
+        a: torch.Tensor, base_scale: torch.Tensor, out_scale: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Quantize each row of `a` with its own global scale. Returns the packed
-        values, the 128x4-swizzled block scales and the row dequantization scales.
-
-        With `out_scale` (SM10x only) the row scales are multiplied by it, and
-        `base_scale` must hold `NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE` on the device:
-        FlashInfer's cute-dsl backend would copy a float from the host."""
+        values, the 128x4-swizzled block scales and the row dequantization scales,
+        multiplied by `out_scale` if given."""
         from flashinfer import SfLayout, nvfp4_quantize
-
-        from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
-            NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE,
-        )
 
         return nvfp4_quantize(
             a,
-            NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE if base_scale is None else base_scale,
+            base_scale,
             sfLayout=SfLayout.layout_128x4,
             per_token_activation=True,
-            backend="auto" if out_scale is None else "cute-dsl",
+            backend="cute-dsl",
             out_scale=out_scale,
         )
 
-    def _flashinfer_nvfp4_quantize_per_token_fake(
-        a: torch.Tensor,
-        base_scale: torch.Tensor | None = None,
-        out_scale: torch.Tensor | None = None,
+    def flashinfer_nvfp4_quantize_per_token_fake(
+        a: torch.Tensor, base_scale: torch.Tensor, out_scale: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         m, k = a.shape
         return (
@@ -1248,7 +1237,7 @@ if has_flashinfer():
     direct_register_custom_op(
         op_name="flashinfer_nvfp4_quantize_per_token",
         op_func=_flashinfer_nvfp4_quantize_per_token,
-        fake_impl=_flashinfer_nvfp4_quantize_per_token_fake,
+        fake_impl=flashinfer_nvfp4_quantize_per_token_fake,
     )
     flashinfer_nvfp4_quantize_per_token = eager_bypass_custom_op(
         "flashinfer_nvfp4_quantize_per_token", _flashinfer_nvfp4_quantize_per_token

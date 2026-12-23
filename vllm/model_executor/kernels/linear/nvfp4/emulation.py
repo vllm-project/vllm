@@ -9,6 +9,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kNvfp4Dynamic,
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
@@ -36,10 +37,11 @@ class EmulationNvFp4LinearKernel(NvFp4LinearKernel):
     def _supports_quant_scheme(
         cls, weight_key: QuantKey | None, activation_key: QuantKey | None
     ) -> bool:
-        return (weight_key, activation_key) == (
-            kNvfp4Static,
+        return weight_key == kNvfp4Static and activation_key in (
+            None,
+            kNvfp4Dynamic,
             kNvfp4DynamicToken,
-        ) or super()._supports_quant_scheme(weight_key, activation_key)
+        )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # Move the E2M1 lookup table to the device now, because

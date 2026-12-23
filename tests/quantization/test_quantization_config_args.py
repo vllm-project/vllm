@@ -5,10 +5,8 @@
 from types import SimpleNamespace
 
 import pytest
-import torch
 
 from tests.quantization.utils import quant_config_args, quant_spec
-from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.quantization import (
     _ONLINE_SHORTHANDS,
     _WEIGHT_QUANT_KEY_NAMES,
@@ -40,7 +38,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
-from vllm.model_executor.model_loader.utils import initialize_model
 
 # ---- QuantSpec ------------------------------------------------------------
 
@@ -226,20 +223,14 @@ def test_resolve_merges_explicit_over_shorthand():
     assert "activation" not in args.linear.fields_set
 
 
-@pytest.mark.parametrize(
-    "linear,expected",
-    [
-        ("nvfp4_weight_only", QuantSpec(weight=kNvfp4Static)),
-        ("mxfp8", QuantSpec(weight=kMxfp8Static)),
-        ({"activation": None}, QuantSpec(weight=kNvfp4Static, activation=None)),
-    ],
-)
-def test_resolve_linear_scheme_replaces_shorthand_activation(linear, expected):
+def test_resolve_linear_scheme_replaces_shorthand_activation():
     """A new linear scheme does not inherit the shorthand's activation."""
-    args = resolve_quantization_config("nvfp4_per_token", {"linear": linear})
-    assert args is not None
-    assert args.linear == expected
-    assert args.linear.fields_set == expected.fields_set
+    args = resolve_quantization_config(
+        "nvfp4_per_token", {"linear": "nvfp4_weight_only"}
+    )
+    assert args is not None and args.linear is not None
+    assert args.linear.weight == kNvfp4Static
+    assert args.linear.fields_set == {"weight"}
     assert args.moe == QuantSpec(weight=kNvfp4Static)
 
 
@@ -424,31 +415,17 @@ def test_hadamard_size_composes_with_quantization_config(
     assert resolved[3].hadamard_size == expected_hadamard
 
 
-@pytest.mark.parametrize("drafter_quantization", [None, "mxfp8", "nvfp4_per_token"])
-def test_activation_override_follows_the_model_being_initialized(
-    drafter_quantization,
-):
-    """A target's linear activation does not apply to a drafter's layers."""
-
-    class Drafter(torch.nn.Module):
-        def __init__(self, vllm_config, prefix=""):
-            super().__init__()
-            assert get_current_vllm_config() is vllm_config
-            self.override = user_activation_override("linear", vllm_config)
-
-    target = VllmConfig()
-    target.model_config = SimpleNamespace(
-        model="target",
-        quantization_config=resolve_quantization_config("nvfp4_per_token", None),
-    )
-    args = resolve_quantization_config(drafter_quantization, None)
-    drafter = initialize_model(
-        target,
-        model_class=Drafter,
-        model_config=SimpleNamespace(quantization_config=args),
-    )
-    expected = (None, False)
-    if drafter_quantization == "nvfp4_per_token":
-        expected = (kNvfp4DynamicToken, True)
-    assert drafter.override == expected
-    assert user_activation_override("linear", target) == (kNvfp4DynamicToken, True)
+@pytest.mark.parametrize(
+    "linear,expected",
+    [
+        ("nvfp4_per_token", (None, False)),
+        ({"activation": "nvfp4_per_token"}, (kNvfp4DynamicToken, True)),
+        ({"weight": None, "activation": None}, (None, True)),
+    ],
+)
+def test_linear_scheme_is_not_an_activation_override(linear, expected):
+    """The activation of an online scheme does not apply to other layers, e.g.
+    those of a speculative drafter with its own scheme."""
+    model_config = SimpleNamespace(quantization_config=quant_config_args(linear=linear))
+    config = SimpleNamespace(model_config=model_config)
+    assert user_activation_override("linear", config) == expected

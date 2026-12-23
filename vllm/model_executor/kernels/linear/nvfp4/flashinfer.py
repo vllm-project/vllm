@@ -13,6 +13,8 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE,
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+    nvfp4_weight_padding_bytes,
+    pad_nvfp4_activation_for_cutlass,
     pad_nvfp4_weight_for_cutlass,
     slice_nvfp4_output,
     swizzle_blockscale,
@@ -127,11 +129,7 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
 class _FlashInferNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via the FlashInfer `mm_fp4` backends that take CUTLASS-padded
-    weights and 128x4-swizzled block scales.
-
-    Runs activations quantized with the checkpoint's static global scale, or
-    with a dynamic global scale per token.
-    """
+    weights and 128x4-swizzled block scales."""
 
     mm_backend: ClassVar[str]
     # Whether the GEMM takes one `alpha` per row, instead of a scalar.
@@ -150,10 +148,11 @@ class _FlashInferNvFp4LinearKernel(NvFp4LinearKernel):
     def _supports_quant_scheme(
         cls, weight_key: QuantKey | None, activation_key: QuantKey | None
     ) -> bool:
-        return (weight_key, activation_key) == (
-            kNvfp4Static,
+        return weight_key == kNvfp4Static and activation_key in (
+            None,
+            kNvfp4Dynamic,
             kNvfp4DynamicToken,
-        ) or super()._supports_quant_scheme(weight_key, activation_key)
+        )
 
     @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
@@ -165,12 +164,10 @@ class _FlashInferNvFp4LinearKernel(NvFp4LinearKernel):
         )
         padded_weight, _ = pad_nvfp4_weight_for_cutlass(layer.weight.data)
         replace_parameter(layer, "weight", padded_weight)
-        if self.per_token_activation and self.per_row_alpha:
-            base_scale = torch.full(
-                (1,),
-                NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE,
-                dtype=torch.float32,
-                device=padded_weight.device,
+        if self.per_token_activation:
+            # On the device: FlashInfer would copy a float from the host per call.
+            base_scale = padded_weight.new_full(
+                (1,), NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE, dtype=torch.float32
             )
             replace_parameter(layer, "input_base_scale", base_scale)
 
@@ -217,16 +214,15 @@ class _FlashInferNvFp4LinearKernel(NvFp4LinearKernel):
         """The GEMM with every row of `x` quantized with its own global scale."""
         from vllm.utils.flashinfer import flashinfer_nvfp4_quantize_per_token
 
-        x_2d = x.reshape(-1, x.shape[-1])
-        if padding := layer.weight.shape[1] * 2 - x.shape[-1]:
-            x_2d = torch.nn.functional.pad(x_2d, (0, padding))
         weight_global_scale = layer.weight_global_scale.view(1)
+        data, scale, row_scale = flashinfer_nvfp4_quantize_per_token(
+            x.reshape(-1, x.shape[-1]),
+            layer.input_base_scale,
+            weight_global_scale if self.per_row_alpha else None,
+        )
+        data = pad_nvfp4_activation_for_cutlass(data, nvfp4_weight_padding_bytes(layer))
         if self.per_row_alpha:
-            data, scale, alpha = flashinfer_nvfp4_quantize_per_token(
-                x_2d, layer.input_base_scale, weight_global_scale
-            )
-            return self._mm(layer, data, scale, alpha, x.dtype)
-        data, scale, row_scale = flashinfer_nvfp4_quantize_per_token(x_2d)
+            return self._mm(layer, data, scale, row_scale, x.dtype)
         # Before the rescale the output can exceed the FP16 range.
         out = self._mm(layer, data, scale, weight_global_scale, torch.bfloat16)
         return (out * row_scale.unsqueeze(-1)).to(x.dtype)

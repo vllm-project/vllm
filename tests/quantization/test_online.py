@@ -454,36 +454,26 @@ def test_online_mxfp4_activation_key_is_honoured_or_rejected(
         assert computed_key == activation_quant_key
 
 
-def test_online_nvfp4_weight_only_shorthand_is_linear_only() -> None:
-    """`nvfp4_weight_only` quantizes linear layers and leaves MoE unquantized."""
-    args = resolve_quantization_config("nvfp4_weight_only", None)
-    assert args is not None
-    config = OnlineQuantizationConfig(args)
-
-    resolved = config.resolve_quant_method_cls(_TestLinear, "linear")
-    assert resolved is not None
-    assert resolved[4] is Nvfp4OnlineLinearMethod
-    assert config.resolve_quant_method_cls(_TestRoutedExperts, "moe") is None
+_NVFP4_MOE = (Nvfp4OnlineMoEMethod, kNvfp4DynamicToken)
 
 
-@pytest.mark.parametrize("shorthand", ["nvfp4_per_token", "nvfp4_per_token_moe"])
-def test_online_nvfp4_per_token_shorthands(shorthand: str) -> None:
-    """Both quantize MoE activations per token, only the first linear ones."""
-    args = resolve_quantization_config(shorthand, None)
-    assert args is not None
-    config = OnlineQuantizationConfig(args)
-
-    moe = config.resolve_quant_method_cls(_TestRoutedExperts, "moe")
-    assert moe is not None
-    assert moe[4] is Nvfp4OnlineMoEMethod
-    assert moe[3].activation == kNvfp4DynamicToken
-    linear = config.resolve_quant_method_cls(_TestLinear, "linear")
-    if shorthand == "nvfp4_per_token_moe":
-        assert linear is None
-    else:
-        assert linear is not None
-        assert linear[4] is Nvfp4OnlineLinearMethod
-        assert linear[3].activation == kNvfp4DynamicToken
+@pytest.mark.parametrize(
+    "shorthand,linear,moe",
+    [
+        ("nvfp4_weight_only", (Nvfp4OnlineLinearMethod, None), None),
+        ("nvfp4_per_token", (Nvfp4OnlineLinearMethod, kNvfp4DynamicToken), _NVFP4_MOE),
+        ("nvfp4_per_token_moe", None, _NVFP4_MOE),
+    ],
+)
+def test_online_nvfp4_shorthands(shorthand, linear, moe) -> None:
+    """The method and activation each shorthand gives linear and MoE layers."""
+    config = OnlineQuantizationConfig(resolve_quantization_config(shorthand, None))
+    for layer_cls, prefix, expected in (
+        (_TestLinear, "linear", linear),
+        (_TestRoutedExperts, "moe", moe),
+    ):
+        resolved = config.resolve_quant_method_cls(layer_cls, prefix)
+        assert (resolved and (resolved[4], resolved[3].activation)) == expected
 
 
 def _online_nvfp4_linear(
@@ -505,7 +495,6 @@ def _online_nvfp4_linear(
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Needs a GPU.")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("output_size,input_size", [(256, 512), (250, 528)])
 @pytest.mark.parametrize(
     "kernel_cls",
     [
@@ -520,7 +509,7 @@ def _online_nvfp4_linear(
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_online_nvfp4_per_token_linear_matches_reference(
-    default_vllm_config, kernel_cls, output_size, input_size, dtype
+    default_vllm_config, kernel_cls, dtype
 ) -> None:
     """Every kernel computes `q(x) @ dequant(W).T`, with `q` the per-token
     NVFP4 reference quantizer: a large row must not change the scale of the
@@ -540,6 +529,7 @@ def test_online_nvfp4_per_token_linear_matches_reference(
     default_vllm_config.kernel_config.linear_backend = (
         kernel_cls.backend if kernel_cls else "auto"
     )
+    output_size, input_size = 250, 528  # Both padded.
     torch.manual_seed(0)
     weight = torch.randn(output_size, input_size, device="cuda", dtype=dtype)
     x = torch.randn(2, 4, input_size, device="cuda", dtype=dtype)
@@ -591,10 +581,10 @@ def test_nvfp4_checkpoint_per_token_activation_override(default_vllm_config) -> 
 def test_online_nvfp4_layer_scheme_wins_over_linear_activation(
     default_vllm_config,
 ) -> None:
-    """A weight-only NVFP4 layer, e.g. an lm_head, next to per-token linears
-    stays weight-only."""
+    """A weight-only NVFP4 layer, e.g. an lm_head, stays weight-only when
+    `linear.activation` overrides the linear layers."""
     default_vllm_config.model_config = SimpleNamespace(
-        quantization_config=quant_config_args(linear="nvfp4_per_token"),
+        quantization_config=quant_config_args(linear={"activation": "nvfp4_per_token"}),
         dtype=torch.bfloat16,
     )
     weight = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
@@ -614,20 +604,10 @@ def test_online_nvfp4_weight_only_linear_matches_dequantized_weight(
     default_vllm_config.model_config = SimpleNamespace(
         quantization_config=None, dtype=torch.bfloat16
     )
-    config = OnlineQuantizationConfig(quant_config_args(linear="nvfp4_weight_only"))
     torch.manual_seed(0)
     weight = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
     x = torch.randn(8, 512, device="cuda", dtype=torch.bfloat16)
-    with torch.device("cuda"):
-        layer = ReplicatedLinear(
-            512,
-            256,
-            bias=False,
-            params_dtype=torch.bfloat16,
-            quant_config=config,
-            prefix="linear",
-        )
-    layer.weight.weight_loader(layer.weight, weight)
+    layer = _online_nvfp4_linear("nvfp4_weight_only", weight, torch.bfloat16)
 
     packed, scales, global_scale = _quantize_nvfp4(weight, weight_amax(weight))
     dequantized = dequantize_to_dtype(

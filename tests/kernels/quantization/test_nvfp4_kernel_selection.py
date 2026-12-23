@@ -131,8 +131,8 @@ def test_null_activation_override_selects_weight_only_kernel():
 @pytest.mark.parametrize("batch_invariant", [False, True])
 @pytest.mark.parametrize("override", [kMxfp8Dynamic, kNvfp4DynamicToken])
 def test_unsupported_activation_override_is_rejected(override, batch_invariant):
-    """No NVFP4 linear kernel runs MXFP8 activations, and CUTLASS none with
-    per-token scales, also when VLLM_BATCH_INVARIANT forces the kernel."""
+    """No NVFP4 linear kernel runs MXFP8 activations and CUTLASS does not run
+    per-token FP4 ones, also when VLLM_BATCH_INVARIANT forces the kernel."""
     with (
         _linear_activation_override(override),
         _cuda_selection(),

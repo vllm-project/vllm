@@ -159,8 +159,7 @@ class Nvfp4OnlineLinearMethod(OnlineLinearBase):
 
         # The key is already resolved for this layer (e.g. an lm_head), so
         # `quantization_config.linear.activation` must not override it.
-        spec = QuantSpec(activation=self.activation_quant_key)
-        with layer_target_spec_scope(spec):
+        with layer_target_spec_scope(QuantSpec(activation=self.activation_quant_key)):
             self.kernel = init_nvfp4_linear_kernel(
                 self.activation_quant_key, act_dtype=params_dtype
             )
