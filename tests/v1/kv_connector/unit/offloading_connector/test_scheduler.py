@@ -5553,19 +5553,89 @@ def test_swa_retry_keeps_internal_null_block_in_store_spec(request_runner):
     assert job.src_spec.block_ids.tolist() == state.block_ids[:9]
     assert job.src_spec.group_sizes == [9]
     assert job.src_spec.block_indices == [0]
-    # The event leaves the null page out: consumers must not count block 6.
-    [stored] = runner.connector_scheduler._events_tracker.take_events(
-        [
-            OffloadingEvent(
-                keys=[state.offload_keys[2]], medium=Medium.CPU, removed=False
+
+
+@pytest.mark.parametrize("copy_completes_in_step", [True, False])
+def test_windowed_chunk_events_match_across_restore(
+    request_runner, copy_completes_in_step: bool
+):
+    """One step evicts a windowed chunk and stores it again from a request that
+    holds fewer of its blocks. Each removal names the hashes that its own store
+    announced, whether or not the new store is published with the old removal."""
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=64,
+        async_scheduling=False,
+        blocks_per_chunk=4,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["swa"],
+                sliding_window_layer(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=2 * block_size,
+                ),
             )
-        ]
+        ],
     )
-    assert isinstance(stored, BlockStored)
-    assert stored.block_hashes == [
-        maybe_convert_block_hash(h) for h in req_status.req.block_hashes[7:9]
+    runner.connector_scheduler.manager = CPUOffloadingManager(
+        num_chunks=2, enable_events=True
+    )
+    publisher = MagicMock()
+    runner.scheduler.kv_event_publisher = publisher
+    running_copies: set[int] = set()
+
+    def step(prompts: Iterable[int] = (), copies_complete: bool = True) -> None:
+        """Run a step with a new request per prompt; each stores one chunk."""
+        for prompt in prompts:
+            runner.new_request(token_ids=[prompt] * (4 * block_size + 1))
+        output = runner.scheduler.schedule()
+        metadata = output.kv_connector_metadata
+        assert isinstance(metadata, OffloadingConnectorMetadata)
+        running_copies.update(metadata.store_jobs)
+        completed_jobs = dict.fromkeys(running_copies, 1) if copies_complete else {}
+        running_copies.difference_update(completed_jobs)
+        runner.scheduler.update_from_output(
+            output,
+            create_model_runner_output(
+                runner.scheduler.running,
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs=completed_jobs
+                ),
+            ),
+        )
+
+    step([1])
+    step([2])
+    # Prompt 3 evicts the chunk of prompt 1. The GPU prefix hit of the second
+    # request with prompt 1 holds only the window, blocks 2 and 3.
+    step([3, 1], copies_complete=copy_completes_in_step)
+    step()
+    step([4])
+    step([5])
+
+    hashes = [
+        maybe_convert_block_hash(block_hash)
+        for block_hash in runner.scheduler.requests["0"].block_hashes[:4]
     ]
-    assert stored.block_size == block_size
+    events = [
+        event
+        for publish_call in publisher.publish.call_args_list
+        for event in publish_call.args[0].events
+        if event.medium == MEDIUM_CPU and hashes[3] in event.block_hashes
+    ]
+    assert [(type(event), event.block_hashes) for event in events] == [
+        (BlockStored, hashes),
+        (BlockRemoved, hashes),
+        (BlockStored, hashes[2:]),
+        (BlockRemoved, hashes[2:]),
+    ]
+    restored = events[2]
+    assert restored.parent_block_hash == hashes[1]
+    assert (restored.block_size, restored.token_ids) == (block_size, [])
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])

@@ -3,6 +3,7 @@
 import gc
 import weakref
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -38,6 +39,7 @@ from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -119,6 +121,12 @@ def _group_config(
         manager_config = MambaManager.config(enable_prefix_caching=True)
         sliding_window_size_in_chunks = 1
         event_spec = _MAMBA_EVENT_SPEC
+    elif sliding_window_size_in_chunks is not None:
+        window = sliding_window_size_in_chunks * tokens_per_chunk
+        manager_config = SlidingWindowManager.config(sliding_window=window)
+        event_spec = OffloadingEventGroupSpec(
+            KVCacheSpecKind.SLIDING_WINDOW.value, window
+        )
     else:
         manager_config = FullAttentionManager.config()
         event_spec = _FULL_ATTENTION_EVENT_SPEC
@@ -972,33 +980,6 @@ def test_mamba_partial_tail_event_is_state_checkpoint(record_method):
     assert event.kv_cache_spec_kind == KVCacheSpecKind.MAMBA.value
 
 
-@pytest.mark.parametrize("first_live_block", [0, 2])
-def test_windowed_chunk_event_lists_live_blocks(first_live_block: int):
-    """The blocks behind the window are null pages of the chunk. The event
-    lists the others at the per-block size, chained to the hash before them,
-    and the removal names the same hashes."""
-    tracker = _tracker()
-    group_config = _group_config(
-        group_idx=1, blocks_per_chunk=4, sliding_window_size_in_chunks=1
-    )
-    req = _request(block_hashes=[_hash(i) for i in range(8)], token_count=32)
-    key = make_offload_key(_hash(7), 1)
-    tracker.record_store(req, group_config, 1, key, first_live_block)
-
-    [stored] = tracker.take_events([_stored_event([key])])
-    [removed] = tracker.take_events([_removed_event([key])])
-
-    live = [_wire_hash(_hash(i)) for i in range(4 + first_live_block, 8)]
-    assert isinstance(stored, BlockStored)
-    assert stored.block_hashes == live
-    assert stored.parent_block_hash == _wire_hash(_hash(3 + first_live_block))
-    assert (stored.block_size, stored.token_ids) == (4, [])
-    assert stored.group_idx == 1
-    assert isinstance(removed, BlockRemoved)
-    assert removed.block_hashes == live
-    assert not tracker._pending_event_metadata
-
-
 @pytest.mark.parametrize(
     "sliding_window_size_in_chunks",
     [1, 2],
@@ -1573,6 +1554,56 @@ def test_reoffload_preserves_secondary_residency(record_method, position):
     assert stored.token_ids == [1, 2, 3, 4]
     assert stored.ownership == removed.ownership == "custom"
     assert key not in tracker._pending_event_metadata
+
+
+def _windowed_chunk():
+    """A windowed chunk of four blocks: its tracker, a function that captures
+    a store of it, the raw event of a CPU store, its key and its hashes."""
+    block_hashes = [_hash(i) for i in range(4)]
+    req = _real_request("req", list(range(16)), block_hashes)
+    group_config = _group_config(blocks_per_chunk=4, sliding_window_size_in_chunks=1)
+    key = make_offload_key(block_hashes[3], group_config.group_idx)
+    tracker = _tracker()
+    tracker.on_new_request(req, (group_config,))
+    record_store = partial(tracker.record_store, req, group_config, 0, key)
+    stored = _stored_event([key], removal_expected=True, req_id="req", positions=[16])
+    return tracker, record_store, stored, key, [_wire_hash(h) for h in block_hashes]
+
+
+def test_windowed_restore_keeps_hashes_another_tier_announces():
+    """A key has one payload. While a secondary tier still announces the first
+    store, a second CPU store that holds fewer blocks announces the same hashes,
+    so the removals of both tiers match."""
+    tracker, record_store, stored, key, hashes = _windowed_chunk()
+
+    record_store()
+    tier_stored = _stored_event([key], ownership="kvcr", removal_expected=True)
+    events = list(tracker.take_events([stored, tier_stored, _removed_event([key])]))
+    record_store(2)
+    removals = [_removed_event([key], ownership="kvcr"), _removed_event([key])]
+    events += tracker.take_events([stored, *removals])
+
+    assert [event.block_hashes for event in events] == [hashes] * 6
+    assert not tracker._pending_event_metadata
+
+
+def test_windowed_restore_keeps_placeholder_removal_of_promoted_copy():
+    """A promoted copy is announced as a placeholder. Storing the chunk again
+    before the copy's removal is drained does not change what that removal
+    names."""
+    tracker, record_store, stored, key, hashes = _windowed_chunk()
+
+    events = list(tracker.take_events([stored]))
+    record_store(2)
+    events += tracker.take_events([_removed_event([key])])
+    events += tracker.take_events([stored, _removed_event([key])])
+
+    assert [event.block_hashes for event in events] == [
+        hashes[3:],
+        hashes[3:],
+        hashes[2:],
+        hashes[2:],
+    ]
 
 
 def test_take_events_groups_removed_hashes_by_kv_group():
