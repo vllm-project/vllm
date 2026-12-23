@@ -555,3 +555,33 @@ class TestStreamingExtraction:
         results = self._simulate_streaming(parser, mock_request, chunks)
 
         assert self._collect_content(results) == " hi <b"
+
+    def test_streaming_partial_suffix_inside_unclosed_json(self, parser, mock_request):
+        # A partial suffix arrives while the JSON is still unclosed. The
+        # held-back fragment must not leak into the streamed arguments.
+        chunks = ['<|tools_prefix|>[{"f": {"a": "1<|tools_suf', "fix|>"]
+
+        results = self._simulate_streaming(parser, mock_request, chunks)
+
+        tcs = self._collect_tool_calls(results)
+        assert len(tcs) == 1
+        assert tcs[0]["name"] == "f"
+        assert tcs[0]["arguments"] == '{"a": "1"}'
+        assert "<|tools_suf" not in tcs[0]["arguments"]
+
+    def test_streaming_false_alarm_partial_tag_inside_unclosed_json(
+        self, parser, mock_request
+    ):
+        # A partial tag inside a string value turns out not to be a tag.
+        # Once released, it must be part of the streamed arguments.
+        chunks = [
+            '<|tools_prefix|>[{"f": {"a": "1<|tools_suf',
+            'x"}}]<|tools_suffix|>',
+        ]
+
+        results = self._simulate_streaming(parser, mock_request, chunks)
+
+        tcs = self._collect_tool_calls(results)
+        assert len(tcs) == 1
+        assert tcs[0]["name"] == "f"
+        assert json.loads(tcs[0]["arguments"]) == {"a": "1<|tools_sufx"}

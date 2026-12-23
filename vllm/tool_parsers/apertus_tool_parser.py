@@ -308,6 +308,10 @@ class ApertusToolParser(ToolParser):
         if not delta_text:
             return None
 
+        # Keep `current_text` aligned with the released `delta_text` by
+        # dropping any partial tag still held back by `_buffer_delta_text`.
+        current_text = current_text.removesuffix(self.buffered_delta_text)
+
         # Fast path: normal text generation before any tools are invoked
         if TOOL_CALLS_PREFIX not in current_text:
             return DeltaMessage(content=delta_text)
@@ -375,21 +379,10 @@ class ApertusToolParser(ToolParser):
                 # The tool block finished in this chunk via implicit JSON completion
                 # Ensure we strictly isolate
                 # and extract only trailing text that is part of `delta_text`
-                # The released `delta_text` ends right before any text
-                # still held back in `self.buffered_delta_text`.
-                delta_start_idx = (
-                    len(current_text) - len(self.buffered_delta_text) - len(delta_text)
-                )
+                delta_start_idx = len(current_text) - len(delta_text)
                 content_start = max(json_end_idx, delta_start_idx)
-                # `current_text` still contains any partial tag that
-                # `_buffer_delta_text` is holding back (e.g. a
-                # `<|tools_suffix|>` split across chunks), while the
-                # released `delta_text` does not. Only emit text that has
-                # actually been released so partial suffix fragments never
-                # leak into the content.
-                visible_end = len(current_text) - len(self.buffered_delta_text)
-                if content_start < visible_end:
-                    content_str += current_text[content_start:visible_end].replace(
+                if content_start < len(current_text):
+                    content_str += current_text[content_start:].replace(
                         TOOL_CALLS_SUFFIX, ""
                     )
             else:
