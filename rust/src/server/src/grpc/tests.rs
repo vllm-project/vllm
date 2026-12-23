@@ -1516,7 +1516,7 @@ fn tiny_png_bytes() -> Vec<u8> {
 
 /// `mm_hash` of the test PNG on the Qwen2-VL test model (policy
 /// `composite_over_white`), computed from the recipe documented on
-/// `MediaItem.mm_hash` without the worker's hasher.
+/// `ExpandedMedia.mm_hash` without the worker's hasher.
 const TINY_PNG_MM_HASH: &str =
     "content:9c686c296de044f0ff67ecc0a8d0fee99e01c5e42dce03213cde6e2743bb80f8";
 
@@ -1528,15 +1528,16 @@ fn png_media_at_placeholder(
     is_embed: Vec<bool>,
     mm_hash: Option<String>,
 ) -> pb::MediaItem {
-    pb::MediaItem {
-        placeholder: Some(pb::MediaPlaceholder {
+    image_media(
+        pb::media_item::Source::Expanded(pb::ExpandedMedia {
+            source: Some(pb::expanded_media::Source::RawBytes(tiny_png_bytes())),
             offset: offset as u64,
             length: length as u64,
             is_embed,
+            mm_hash,
         }),
-        mm_hash,
-        ..image_media(pb::media_item::Source::RawBytes(tiny_png_bytes()), "")
-    }
+        "",
+    )
 }
 
 /// A token-ID prompt with `media` that asks for its prompt token IDs and media
@@ -1598,35 +1599,6 @@ async fn generate_on_multimodal_engine(
     engine_task.await.expect("engine task");
     server_task.abort();
     (prompt_info, token_ids, features)
-}
-
-/// A multimodal model advertises media placeholders on `ModelInfo`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn multimodal_model_advertises_media_placeholder() {
-    let (inference_service, control_service, engine_health, _engine_task) =
-        setup_grpc_service_with_backend(
-            b"engine-grpc-media-placeholder-capability",
-            default_stream_output_specs(),
-            multimodal_backend(),
-            |_| {},
-        )
-        .await;
-    let (channel, server_task) = start_grpc_test_server(
-        inference_service,
-        control_service,
-        engine_health,
-        tokio_util::sync::CancellationToken::new(),
-    )
-    .await;
-    let model = ControlClient::new(channel)
-        .get_model_info(pb::GetModelInfoRequest {})
-        .await
-        .expect("get model info")
-        .into_inner();
-    assert!(model.supports_multimodal);
-    assert!(model.supports_media_placeholder);
-    server_task.abort();
 }
 
 /// Raw images at caller-expanded placeholders keep `token_ids` untouched,
@@ -1713,32 +1685,47 @@ async fn raw_image_at_placeholder_can_mix_with_metadata_only_features() {
     prompt_tokens.extend(std::iter::repeat_n(QWEN_IMAGE_TOKEN_ID, span_len));
     prompt_tokens.push(13);
 
-    let cached_feature = probe_info.media[0].clone();
-    let missed_raw = png_media_at_placeholder(
-        second_offset,
-        span_len,
-        Vec::new(),
-        Some(expected_hash.clone()),
-    );
+    for (cached_offset, raw_offset) in [(1, second_offset), (second_offset, 1)] {
+        let mut cached = probe_info.media[0].clone();
+        let Some(pb::media_item::Source::Features(feature)) = &mut cached.source else {
+            panic!("prompt_media must return preprocessed features");
+        };
+        feature.offset = cached_offset as u64;
+        let missed_raw = png_media_at_placeholder(
+            raw_offset,
+            span_len,
+            Vec::new(),
+            Some(expected_hash.clone()),
+        );
 
-    let mut ready = default_ready_response();
-    ready.allow_missing_mm_embeddings = true;
-    let (_, got_tokens, got_features) = generate_on_multimodal_engine(
-        b"engine-grpc-partial-ec-consumer",
-        ready,
-        media_generate_request(prompt_tokens.clone(), vec![missed_raw, cached_feature]),
-        true,
-    )
-    .await;
+        let mut ready = default_ready_response();
+        ready.allow_missing_mm_embeddings = true;
+        let (_, got_tokens, got_features) = generate_on_multimodal_engine(
+            b"engine-grpc-partial-ec-consumer",
+            ready,
+            media_generate_request(prompt_tokens.clone(), vec![missed_raw, cached]),
+            true,
+        )
+        .await;
 
-    assert_eq!(got_tokens, prompt_tokens);
-    assert_eq!(got_features.len(), 2);
-    assert_eq!(got_features[0].mm_position.offset, 1);
-    assert_eq!(got_features[0].identifier, "uuid:cached-img");
-    assert!(got_features[0].is_metadata_only);
-    assert_eq!(got_features[1].mm_position.offset, second_offset);
-    assert_eq!(got_features[1].identifier, expected_hash);
-    assert!(!got_features[1].is_metadata_only);
+        assert_eq!(got_tokens, prompt_tokens);
+        let got = got_features
+            .iter()
+            .map(|feature| {
+                (
+                    feature.mm_position.offset,
+                    feature.identifier.as_str(),
+                    feature.is_metadata_only,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut expected = vec![
+            (cached_offset, "uuid:cached-img", true),
+            (raw_offset, expected_hash.as_str(), false),
+        ];
+        expected.sort_unstable();
+        assert_eq!(got, expected);
+    }
 }
 
 /// Every check on an item at a placeholder answers `INVALID_ARGUMENT`, each for its
@@ -1748,7 +1735,7 @@ async fn raw_image_at_placeholder_can_mix_with_metadata_only_features() {
 async fn raw_image_at_placeholder_rejects_mismatched_hash_span_mask_and_tokens() {
     // The worker's own expansion of the test PNG, which each case departs
     // from in one way.
-    let (_, valid_tokens, baseline) = generate_on_multimodal_engine(
+    let (probe_info, valid_tokens, baseline) = generate_on_multimodal_engine(
         b"engine-grpc-media-placeholder-errors-probe",
         default_ready_response(),
         media_generate_request(
@@ -1786,11 +1773,23 @@ async fn raw_image_at_placeholder_rejects_mismatched_hash_span_mask_and_tokens()
         span_len - 1
     );
 
+    let valid_item = valid(span_len, Vec::new(), expected_hash.clone());
+    // The same image as a cache hit, at the raw image's own span.
+    let overlapping = probe_info.media[0].clone();
+    // `pixel_values` is flat in the worker's features, batched here.
+    let other_batching = preprocessed_grpc_media(pb::Modality::Image, "image-b", 0, 1);
+
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
     let (inference_service, control_service, engine_health, _engine_task) =
-        setup_grpc_service_with_backend(
+        setup_grpc_service_with_ready(
             b"engine-grpc-media-placeholder-errors",
+            ready,
             default_stream_output_specs(),
-            multimodal_backend(),
+            multimodal_backend_with_limits(MmLimitPerPrompt::from([(
+                MmModality::Image,
+                MmLimitSpec::Count(2),
+            )])),
             |_| {},
         )
         .await;
@@ -1802,41 +1801,60 @@ async fn raw_image_at_placeholder_rejects_mismatched_hash_span_mask_and_tokens()
     )
     .await;
     let mut client = InferenceClient::new(channel);
-    for (expected_message, tokens, item) in [
+    for (expected_message, tokens, media) in [
         (
             "mm_hash mismatch",
             valid_tokens.clone(),
-            valid(
+            vec![valid(
                 span_len,
                 Vec::new(),
                 Some("content:0000000000000000".to_owned()),
-            ),
+            )],
         ),
-        ("both mm_hash and uuid", valid_tokens.clone(), with_uuid),
+        (
+            "both mm_hash and uuid",
+            valid_tokens.clone(),
+            vec![with_uuid],
+        ),
         (
             short_length.as_str(),
             valid_tokens.clone(),
-            valid(span_len - 1, Vec::new(), expected_hash.clone()),
+            vec![valid(span_len - 1, Vec::new(), expected_hash.clone())],
         ),
         (
             "positive length",
             valid_tokens.clone(),
-            valid(0, Vec::new(), expected_hash.clone()),
+            vec![valid(0, Vec::new(), expected_hash.clone())],
         ),
-        (
-            "prompt token_ids",
-            wrong_tokens,
-            valid(span_len, Vec::new(), expected_hash.clone()),
-        ),
+        ("prompt token_ids", wrong_tokens, vec![valid_item.clone()]),
         (
             "is_embed mask",
             valid_tokens.clone(),
-            valid(span_len, wrong_mask, expected_hash.clone()),
+            vec![valid(span_len, wrong_mask, expected_hash.clone())],
         ),
-        ("only supported for image media", valid_tokens, video),
+        (
+            "only supported for image media",
+            valid_tokens.clone(),
+            vec![video],
+        ),
+        (
+            "ranges overlap",
+            valid_tokens.clone(),
+            vec![overlapping.clone(), valid_item.clone()],
+        ),
+        (
+            "At most 2 image(s)",
+            valid_tokens.clone(),
+            vec![overlapping, valid_item.clone(), valid_item.clone()],
+        ),
+        (
+            "incompatible batching",
+            valid_tokens,
+            vec![other_batching, valid_item],
+        ),
     ] {
         let err = client
-            .generate(media_generate_request(tokens, vec![item]))
+            .generate(media_generate_request(tokens, media))
             .await
             .expect_err(&format!("{expected_message} must be rejected"));
         assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
@@ -3434,7 +3452,6 @@ async fn control_reports_server_and_model_info() {
     assert!(model.supports_text_input);
     assert!(model.supports_token_ids_input);
     assert!(!model.supports_multimodal);
-    assert!(!model.supports_media_placeholder);
     assert!(model.reasoning_parser.is_empty());
     assert!(model.tool_call_parser.is_empty());
 

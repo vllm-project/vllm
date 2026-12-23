@@ -387,7 +387,8 @@ enum Modality {
   MODALITY_AUDIO = 3;
 }
 
-// Span of already-expanded prompt tokens occupied by one raw media item.
+// Raw media whose prompt tokens the caller has already expanded: token_ids
+// [offset, offset + length) are this item's span. Image media only.
 // The worker preprocesses the media itself and rejects the request with
 // INVALID_ARGUMENT unless the span, the mask, and the prompt tokens in the
 // span match what it would have expanded the item to.
@@ -397,34 +398,24 @@ enum Modality {
 // the images it receives raw. If the caller's expansion shrank the images,
 // send all of them raw: beside images sent as `features`, their spans may not
 // match.
-message MediaPlaceholder {
-  uint64 offset = 1;
-  uint64 length = 2;
+message ExpandedMedia {
+  oneof source {
+    string url = 1;       // http:// or https://
+    string data_uri = 2;  // data:
+    bytes raw_bytes = 3;
+  }
+  uint64 offset = 4;
+  uint64 length = 5;
   // Optional per-token mask over [offset, offset + length). Empty means every
   // token in the span receives a multimodal embedding, which only holds for
   // models whose image replacement is all embedding tokens; models with
   // structural tokens in the span (such as Llama 4's tile separators) need
   // the mask set false at those tokens.
-  repeated bool is_embed = 3;
-}
-
-message MediaItem {
-  Modality modality = 1;
-  oneof source {
-    string url = 2;       // http:// or https://
-    string data_uri = 3;  // data:
-    bytes raw_bytes = 4;
-    PreprocessedMediaFeatures features = 7;
-  }
-  string mime_type = 5;
-  string uuid = 6;
-  // Present when prompt token_ids are already expanded at [offset, offset + length).
-  // Image media only. Rejected on `features`, which carry their own span.
-  MediaPlaceholder placeholder = 8;
+  repeated bool is_embed = 6;
   // Optional content hash the caller routed the request by. The worker derives
   // its own key from the item's bytes and rejects the request with
-  // INVALID_ARGUMENT when the two differ. Only valid alongside `placeholder`,
-  // and not with `uuid`, which keys the item instead of its bytes.
+  // INVALID_ARGUMENT when the two differ. Not valid with `MediaItem.uuid`,
+  // which keys the item instead of its bytes.
   //
   // For the item's encoded image bytes B (`raw_bytes`, the decoded `data_uri`
   // payload, or the body fetched from `url`), with hex() the lowercase hex
@@ -437,7 +428,20 @@ message MediaItem {
   // (Kimi-K3), whose policy "keep_alpha" leaves mm_hash = "content:" + base.
   // `llm_multimodal::hasher::hash_image_with_transparency(B, None, policy)`
   // computes the digest after "content:".
-  optional string mm_hash = 9;
+  optional string mm_hash = 7;
+}
+
+message MediaItem {
+  Modality modality = 1;
+  oneof source {
+    string url = 2;       // http:// or https://
+    string data_uri = 3;  // data:
+    bytes raw_bytes = 4;
+    PreprocessedMediaFeatures features = 7;
+    ExpandedMedia expanded = 8;
+  }
+  string mime_type = 5;
+  string uuid = 6;
 }
 
 // Engine-ready multimodal features produced by a version-compatible frontend.
