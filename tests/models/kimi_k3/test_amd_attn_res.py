@@ -294,7 +294,10 @@ def test_mla_input_quant_requires_all_consumers(matching, requires_unquantized):
     attention.q_lora_rank = 1536
     attention.fused_qkv_a_proj = nn.Identity()
     attention.g_proj = nn.Identity()
-    kernel = SimpleNamespace(input_quant_key=lambda: kFp8DynamicTokenSym)
+    kernel = SimpleNamespace(
+        input_quant_key=lambda: kFp8DynamicTokenSym,
+        input_scale_layout=lambda: None,
+    )
     expose_input_quant_key(attention.fused_qkv_a_proj, kernel)
     if matching:
         expose_input_quant_key(attention.g_proj, kernel)

@@ -33,35 +33,6 @@ async fn call_messages(app: &axum::Router, body: serde_json::Value) -> Response 
         .unwrap()
 }
 
-async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
-    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
-    fs::write(
-        dir.path().join("tokenizer_config.json"),
-        json!({
-            "chat_template": chat_template
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
-        .await
-        .unwrap();
-    Arc::new(
-        vllm_chat::HfChatBackend::from_resolved_model_files(
-            files,
-            "test-model".into(),
-            vllm_chat::LoadModelBackendsOptions {
-                language_model_only: true,
-                ..Default::default()
-            },
-            Arc::new(fake_chat_tokenizer()),
-        )
-        .unwrap(),
-    )
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn invalid_requests_use_the_messages_error_envelope() {
@@ -73,6 +44,34 @@ async fn invalid_requests_use_the_messages_error_envelope() {
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "max_tokens",
+        ),
+        (
+            // Only a prefill leg (`do_remote_decode: true`) skips the thinking budget check.
+            "/v1/messages",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "kv_transfer_params": {"do_remote_decode": false},
+            })
+            .to_string(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "budget_tokens",
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "top_k": -2,
+            })
+            .to_string(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "top_k must be -1, 0, or a positive integer",
         ),
         (
             "/v1/messages",
@@ -301,6 +300,89 @@ async fn messages_forwards_watermarking_and_custom_args_to_engine() {
     engine_task.await.unwrap();
 }
 
+/// A P/D prefill leg as proxies send it: `max_tokens` 1 under the thinking
+/// budget, transfer params forwarded to the engine, and the engine's KV
+/// params returned for the decode leg.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_forward_transfer_params_for_disaggregated_prefill() {
+    let kv_params = json!({"do_remote_prefill": true, "remote_block_ids": [1, 2]});
+    let returned_kv_params = kv_params.clone();
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-openai",
+        move |request_id| {
+            RequestBatchOutputs {
+                outputs: vec![request_output_with_logprobs_and_kv(
+                    request_id,
+                    vec![b'h' as u32],
+                    Some(EngineCoreFinishReason::Length),
+                    None,
+                    None,
+                    None,
+                    Some(returned_kv_params),
+                    None,
+                )],
+                ..Default::default()
+            }
+            .into()
+        },
+        |request| {
+            let sampling_params = request.sampling_params.as_ref().unwrap();
+            assert_eq!(
+                json!(sampling_params.extra_args),
+                json!({
+                    "kv_transfer_params": {"do_remote_decode": true},
+                    "ec_transfer_params": {"do_remote_encode": true},
+                })
+            );
+        },
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let mut app = build_router(Arc::new(AppState::new(
+        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+        chat,
+    )));
+    let mut body = messages_request();
+    body["max_tokens"] = json!(1);
+    body["stream"] = json!(false);
+    body["thinking"] = json!({"type": "enabled", "budget_tokens": 1024});
+    body["kv_transfer_params"] = json!({"do_remote_decode": true});
+    body["ec_transfer_params"] = json!({"do_remote_encode": true});
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.await.unwrap();
+    assert_eq!(response["kv_transfer_params"], kv_params);
+}
+
+/// Like chat, `top_k` of `-1` or `0` disables top-k sampling even when the
+/// generation config sets a default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_top_k_disable_overrides_the_model_default() {
+    for (top_k, expected) in [(None, 20), (Some(-1), 0), (Some(0), 0)] {
+        let mut body = messages_request();
+        if let Some(top_k) = top_k {
+            body["top_k"] = json!(top_k);
+        }
+        let backend = FakeChatBackend {
+            sampling_hints: vllm_text::SamplingHints {
+                default_top_k: Some(20),
+                ..Default::default()
+            },
+            ..FakeChatBackend::new()
+        };
+        let (mut app, engine_task) =
+            test_app_with_backend_and_engine_request_check(Arc::new(backend), move |request| {
+                assert_eq!(request.sampling_params.as_ref().unwrap().top_k, expected);
+            })
+            .await;
+        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+        assert_eq!(status, StatusCode::OK, "{top_k:?}: {response}");
+        engine_task.await.unwrap();
+    }
+}
+
 /// Like Python, every endpoint takes only strings, numbers, or booleans, or
 /// lists of those, as `vllm_xargs` values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -360,15 +442,6 @@ async fn assistant_prefix_is_counted_without_echoing_it_in_the_response() {
     );
 }
 
-const REASONING_TEMPLATE: &str = concat!(
-    "{{ prompt_prefix | default('') }}",
-    "{{ reasoning_effort | default('unset') }}|",
-    "{% if enable_thinking is defined %}{{ enable_thinking | tojson }}{% else %}unset{% endif %}|",
-    "{% for message in messages %}{{ message.role }}:{{ message.reasoning or '' }}:{{ message.content }};",
-    "{% for call in message.tool_calls %}{{ call.function.name }}({{ call.id }});{% endfor %}",
-    "{% if message.tool_call_id %}{{ message.tool_call_id }};{% endif %}{% endfor %}",
-);
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn count_and_generation_render_the_same_reasoning_and_tool_history() {
@@ -401,6 +474,139 @@ async fn count_and_generation_render_the_same_reasoning_and_tool_history() {
     let (status, response) = post_json(&mut app, "/v1/messages", body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     engine_task.finish().await;
+}
+
+/// `/v1/messages/render` returns the tokens `/v1/messages` prefills for the same
+/// body: system text with a billing header, thinking and effort, tools, tool
+/// history and template kwargs all go through the route's own conversion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_render_matches_the_prompt_messages_prefills() {
+    let backend = hf_chat_backend(REASONING_TEMPLATE).await;
+    let body = json!({"max_tokens": 2048, "stream": true,
+        "system": "x-anthropic-billing-header: cc_version=1\nBe precise.",
+        "thinking": {"type": "enabled", "budget_tokens": 1024}, "output_config": {"effort": "high"},
+        "chat_template_kwargs": {"prompt_prefix": "history:"},
+        "tools": [weather_tool()], "tool_choice": {"type": "none"},
+        "messages": [{"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "reason", "signature": "opaque-signature"},
+                {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "sunny"}]}]});
+
+    let mut render_app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_string(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend.clone(), None, None),
+        lora_modules: Vec::new(),
+    }));
+    let mut render_body = body.clone();
+    render_body["model"] = json!("render-model");
+    let (status, rendered) = post_json(&mut render_app, "/v1/messages/render", render_body).await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["model"], "render-model");
+    assert_eq!(rendered["stream"], true);
+    assert_eq!(
+        rendered["stream_options"],
+        json!({"include_usage": true, "continuous_usage_stats": true})
+    );
+    assert_eq!(rendered["sampling_params"]["max_tokens"], 2048);
+    let rendered_ids: Vec<u32> = serde_json::from_value(rendered["token_ids"].clone()).unwrap();
+    assert_eq!(
+        rendered_ids,
+        token_ids(
+            "history:high|true|system::Be precise.;user::Hi;assistant:reason:;get_weather(call_1);tool::sunny;call_1;"
+        )
+    );
+
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), rendered_ids),
+    )
+    .await;
+    let mut served_body = body;
+    served_body["model"] = json!("Qwen/Qwen1.5-0.5B-Chat");
+    let (status, response) = post_json(&mut app, "/v1/messages", served_body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
+}
+
+/// A final assistant turn that calls a tool is closed history, so its calls stay
+/// in the prompt; only a turn with text alone is continued as a prefill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_render_keeps_tool_calls_of_a_final_assistant_turn() {
+    let backend = hf_chat_backend(REASONING_TEMPLATE).await;
+    let mut render_app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_string(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend, None, None),
+        lora_modules: Vec::new(),
+    }));
+    for (assistant, expected) in [
+        (
+            json!([{"type": "text", "text": "Checking."},
+                {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}}]),
+            "unset|unset|user::Weather?;assistant::Checking.;get_weather(call_1);",
+        ),
+        (
+            json!([{"type": "text", "text": "Checking."}]),
+            "unset|unset|user::Weather?;assistant::Checking.",
+        ),
+    ] {
+        let body = json!({"model": "render-model", "max_tokens": 64,
+            "tools": [weather_tool()], "tool_choice": {"type": "none"},
+            "messages": [{"role": "user", "content": "Weather?"},
+                {"role": "assistant", "content": assistant}]});
+        let (status, rendered) = post_json(&mut render_app, "/v1/messages/render", body).await;
+        assert_eq!(status, StatusCode::OK, "{rendered}");
+        let rendered_ids: Vec<u32> = serde_json::from_value(rendered["token_ids"].clone()).unwrap();
+        assert_eq!(rendered_ids, token_ids(expected), "{expected}");
+    }
+}
+
+#[tokio::test]
+async fn messages_render_forwards_stop_sequences() {
+    let mut render_app = test_render_app();
+
+    let (status, rendered) = post_json(
+        &mut render_app,
+        "/v1/messages/render",
+        json!({
+            "model": "render-model",
+            "max_tokens": 64,
+            "stop_sequences": ["END", "STOP"],
+            "messages": [{"role": "user", "content": "Hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["sampling_params"]["stop"], json!(["END", "STOP"]));
+
+    let (status, empty_rendered) = post_json(
+        &mut render_app,
+        "/v1/messages/render",
+        json!({
+            "model": "render-model",
+            "max_tokens": 64,
+            "stop_sequences": [],
+            "messages": [{"role": "user", "content": "Hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty_rendered}");
+    assert!(
+        empty_rendered["sampling_params"]
+            .as_object()
+            .expect("sampling_params object")
+            .get("stop")
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -453,6 +659,51 @@ async fn thinking_controls_reach_renderer_and_engine() {
         engine_task.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{response}");
     }
+}
+
+/// Disabled thinking lowers to `none` effort, which a template that rejects it
+/// renders with the fallback effort on every Messages route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn disabled_thinking_falls_back_when_the_template_rejects_none() {
+    let backend = hf_chat_backend(concat!(
+        "{% if reasoning_effort == 'none' %}",
+        "{{ raise_exception('reasoning_effort=none is not supported') }}{% endif %}",
+        "{{ reasoning_effort }}|{% for message in messages %}{{ message.role }}:{{ message.content }};{% endfor %}",
+    ))
+    .await;
+    let expected = token_ids("low|user:Hi;");
+    let body = json!({"max_tokens": 64, "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": "Hi"}]});
+
+    let mut render_app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_string(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend.clone(), None, None),
+        lora_modules: Vec::new(),
+    }));
+    let mut render_body = body.clone();
+    render_body["model"] = json!("render-model");
+    let (status, rendered) = post_json(&mut render_app, "/v1/messages/render", render_body).await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["token_ids"], json!(expected));
+
+    let expected_count = expected.len();
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
+    )
+    .await;
+    let mut body = body;
+    body["model"] = json!("Qwen/Qwen1.5-0.5B-Chat");
+    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert_eq!(count["input_tokens"], expected_count);
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -709,6 +960,70 @@ async fn truncated_tool_calls_preserve_ids_and_stop_reason() {
     }
 }
 
+const KIMI_OUTPUT_WITH_TWO_TOOL_CALLS: &str = concat!(
+    "<|tool_calls_section_begin|>",
+    "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
+    r#"{"city":"Paris"}"#,
+    "<|tool_call_end|>",
+    "<|tool_call_begin|>functions.get_weather:1<|tool_call_argument_begin|>",
+    r#"{"city":"Rome"}"#,
+    "<|tool_call_end|>",
+    "<|tool_calls_section_end|>",
+);
+
+/// Like Python, which declares `disable_parallel_tool_use` as `bool | None`,
+/// an explicit `null` means the same as omitting it: parallel tool calls stay
+/// allowed. Only `true` limits the response to one tool call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_treat_null_disable_parallel_tool_use_as_omitted() {
+    for (disable_parallel_tool_use, expected_tool_calls) in [
+        (None, 2),
+        (Some(json!(null)), 2),
+        (Some(json!(false)), 2),
+        (Some(json!(true)), 1),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5")),
+            vec![(
+                token_ids(KIMI_OUTPUT_WITH_TWO_TOOL_CALLS),
+                Some(EngineCoreFinishReason::Stop),
+            )],
+        )
+        .await;
+        let mut body = messages_request();
+        body["tools"] = json!([weather_tool()]);
+        body["tool_choice"] = json!({"type": "auto"});
+        if let Some(value) = disable_parallel_tool_use.clone() {
+            body["tool_choice"]["disable_parallel_tool_use"] = value;
+        }
+        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{disable_parallel_tool_use:?}: {response}"
+        );
+        engine_task.await.unwrap();
+        let tool_calls = response["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|block| block["type"] == "tool_use")
+            .count();
+        assert_eq!(
+            tool_calls, expected_tool_calls,
+            "{disable_parallel_tool_use:?}: {response}"
+        );
+    }
+
+    let (mut app, _engine_task) = test_app().await;
+    let mut body = messages_request();
+    body["tools"] = json!([weather_tool()]);
+    body["tool_choice"] = json!({"type": "auto", "disable_parallel_tool_use": null});
+    let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body).await;
+    assert_eq!(status, StatusCode::OK, "count_tokens null: {response}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn streams_thinking_and_tools_in_order_with_named_events() {
@@ -896,4 +1211,117 @@ async fn log_outputs_logs_messages_tool_calls_and_stream_deltas() {
         DEBUG message=generated response details stream="delta" token_ids=[34, 97, 114, 103, 117, 109, 101, 110, 116, 115, 34, 58, 123, 34, 99, 105, 116, 121, 34, 58, 34, 80, 97, 114, 105, 115, 34, 125, 125, 10, 60, 47, 116, 111, 111, 108, 95, 99, 97, 108, 108, 62]
         INFO message=generated response stream="delta" output="[tool_calls: {\"city\":\"Paris\"}]" finish_reason="tool_use"
         INFO message=generated response stream="complete" output="[tool_calls: get_weather({\"city\":\"Paris\"})]" finish_reason="tool_use""#]].assert_eq(&logs.join("\n---\n"));
+}
+
+/// The template prints the up-front list, which holds every tool, then each
+/// message with the tools it carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_attach_added_tools_to_their_system_message() {
+    let backend = hf_chat_backend(concat!(
+        "{% macro names(tools) %}{% for t in tools or [] %}{{ t.function.name }}",
+        "{% if t.function.description %}({{ t.function.description }}){% endif %}",
+        "{% if t.function.defer_loading %}?{% endif %},{% endfor %}{% endmacro %}",
+        "{{ names(tools) }}|{% for m in messages %}",
+        "{{ 'system' if m.role == 'developer' else m.role }}:{{ m.content }}[{{ names(m.tools) }}];",
+        "{% endfor %}",
+    ))
+    .await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_owned(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_owned()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend, None, None),
+        lora_modules: Vec::new(),
+    }));
+
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let reference = |name: &str| {
+        json!({"type": "tool_addition", "cache_control": {"type": "ephemeral"},
+            "tool": {"type": "tool_reference", "name": name}})
+    };
+    let definition = |name: &str, description: &str| {
+        json!({"type": "tool_addition", "tool": {"type": "tool_definition", "definition":
+            {"name": name, "description": description, "input_schema": {}}}})
+    };
+    for (first, second, expected) in [
+        // A deferred tool named by reference is loaded at the message.
+        (
+            json!([text("New."), reference("search")]),
+            json!("Go."),
+            "get_weather,search,|user:Hi[];system:New.[search,];system:Go.[];",
+        ),
+        // A tool given by value, next to one by reference, without text.
+        (
+            json!([definition("lookup", "v1"), reference("search")]),
+            json!("Go."),
+            "get_weather,lookup(v1),search,|user:Hi[];system:[lookup(v1),search,];system:Go.[];",
+        ),
+        // Naming a loaded tool changes nothing.
+        (
+            json!([reference("get_weather")]),
+            json!([text("Go."), reference("get_weather")]),
+            "get_weather,search?,|user:Hi[];system:Go.[];",
+        ),
+        // The latest definition of a name wins, wherever the earlier one was.
+        (
+            json!([definition("lookup", "v1")]),
+            json!([definition("lookup", "v2"), definition("get_weather", "v2")]),
+            "search?,lookup(v2),get_weather(v2),|user:Hi[];system:[lookup(v2),get_weather(v2),];",
+        ),
+    ] {
+        let body = json!({"model": "render-model", "max_tokens": 1,
+            "tools": [weather_tool(), {"name": "search", "input_schema": {}, "defer_loading": true}],
+            "tool_choice": {"type": "none"},
+            "messages": [{"role": "user", "content": "Hi"},
+                {"role": "system", "content": first}, {"role": "system", "content": second}]});
+        let (status, rendered) = post_json(&mut app, "/v1/messages/render", body).await;
+        assert_eq!(status, StatusCode::OK, "{rendered}");
+        let rendered: Vec<u32> = serde_json::from_value(rendered["token_ids"].clone()).unwrap();
+        assert_eq!(
+            fake_chat_tokenizer().decode(&rendered, false).unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_reject_invalid_tool_changes() {
+    let (mut app, _engine_task) = test_app().await;
+    let reference = json!({"type": "tool_reference", "name": "unknown"});
+    let definition = json!({"type": "tool_definition", "definition": weather_tool()});
+    for (role, block, expected_error) in [
+        (
+            "system",
+            json!({"type": "tool_addition", "tool": {"type": "tool_reference"}}),
+            "missing field `name`",
+        ),
+        (
+            "system",
+            json!({"type": "tool_addition", "tool": reference}),
+            "'unknown', which is not declared",
+        ),
+        (
+            "system",
+            json!({"type": "tool_removal", "tool": reference}),
+            "unknown variant `tool_removal`",
+        ),
+        (
+            "user",
+            json!({"type": "tool_addition", "tool": definition}),
+            "unknown variant `tool_addition`",
+        ),
+    ] {
+        let mut body = messages_request();
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": role, "content": [block]}));
+        let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains(expected_error), "{message}");
+    }
 }

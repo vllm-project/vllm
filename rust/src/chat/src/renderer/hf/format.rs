@@ -22,9 +22,12 @@ use super::error::TemplateError;
 use super::template::TemplateContext;
 use super::{
     TemplateContent, TemplateContentPart, TemplateMessage, TemplateTool, TemplateToolCall,
-    TemplateToolDefinition, TemplateToolFunction,
+    TemplateToolDefinition, TemplateToolFunction, effective_template_kwargs,
 };
-use crate::request::{ChatContent, ChatContentPart, ChatMessage};
+use crate::EffortValue;
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatOptions, OperatorRole, OperatorText,
+};
 
 /// Chat template content format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -107,6 +110,7 @@ pub(super) struct ContentCapabilities {
     /// Text parts in a message of each role.
     typed_user: bool,
     typed_system: bool,
+    typed_developer: bool,
     typed_assistant: bool,
     typed_tool: bool,
     /// Media parts per modality, rendered as something: the prompt differs
@@ -122,6 +126,7 @@ const PROBE_STRING: &str = "PROBE_STRING";
 const PROBE_USER: &str = "PROBE_USER";
 const PROBE_USER_2: &str = "PROBE_USER_2";
 const PROBE_SYSTEM: &str = "PROBE_SYSTEM";
+const PROBE_DEVELOPER: &str = "PROBE_DEVELOPER";
 const PROBE_ASSISTANT: &str = "PROBE_ASSISTANT";
 const PROBE_TOOL: &str = "PROBE_TOOL";
 
@@ -173,28 +178,11 @@ impl ContentCapabilities {
             render(messages, tools).is_some_and(|prompt| renders_texts(&prompt, expected))
         };
 
-        let probe_tool = probe_tool();
-        let tool_round_trip = [
-            probe_message("user", text_parts(&[PROBE_USER])),
-            TemplateMessage {
-                tool_calls: Some(vec![TemplateToolCall {
-                    // 9 alphanumeric characters: Mistral templates reject other IDs.
-                    id: "call00000".to_string(),
-                    r#type: "function",
-                    function: TemplateToolFunction {
-                        name: probe_tool.function.name.clone(),
-                        arguments: JsonValue::Object(Default::default()),
-                    },
-                }]),
-                ..probe_message("assistant", text_parts(&[""]))
-            },
-            TemplateMessage {
-                tool_call_id: Some("call00000".to_string()),
-                ..probe_message("tool", text_parts(&[PROBE_TOOL]))
-            },
-        ];
-        let typed_tool = render(&tool_round_trip, Some(std::slice::from_ref(&probe_tool)))
-            .is_some_and(|prompt| renders_texts(&prompt, &[PROBE_USER, PROBE_TOOL]));
+        let typed_tool = render(
+            &tool_round_trip(text_parts(&[PROBE_TOOL])),
+            Some(&[probe_tool()]),
+        )
+        .is_some_and(|prompt| renders_texts(&prompt, &[PROBE_USER, PROBE_TOOL]));
 
         let text_only = [probe_message(
             "user",
@@ -247,6 +235,13 @@ impl ContentCapabilities {
                 ],
                 &[PROBE_SYSTEM, PROBE_USER],
             ),
+            typed_developer: passes(
+                &[
+                    probe_message("developer", text_parts(&[PROBE_DEVELOPER])),
+                    probe_message("user", text_parts(&[PROBE_USER])),
+                ],
+                &[PROBE_DEVELOPER, PROBE_USER],
+            ),
             typed_assistant: passes(
                 &[
                     probe_message("user", text_parts(&[PROBE_USER])),
@@ -289,15 +284,34 @@ impl ContentCapabilities {
                 Some(renders_media) => renders_media,
                 None => self.typed_user,
             },
-            ChatMessage::System { content } => {
-                self.typed_system && self.renders_media(content) != Some(false)
-            }
+            ChatMessage::System { content }
+            | ChatMessage::ToolDeclaration {
+                text:
+                    Some(OperatorText {
+                        role: OperatorRole::System,
+                        content,
+                    }),
+                ..
+            } => self.typed_system && self.renders_media(content) != Some(false),
             ChatMessage::Assistant { .. } => self.typed_assistant,
             ChatMessage::ToolResponse { content, .. } => {
                 self.typed_tool && self.renders_media(content) != Some(false)
             }
-            // Not probed: how the template handles these roles is unknown.
-            ChatMessage::Developer { .. } | ChatMessage::Custom { .. } => false,
+            // Lowered to another role before this, unless the template names
+            // it.
+            ChatMessage::Developer { content }
+            | ChatMessage::ToolDeclaration {
+                text:
+                    Some(OperatorText {
+                        role: OperatorRole::Developer,
+                        content,
+                    }),
+                ..
+            } => self.typed_developer && self.renders_media(content) != Some(false),
+            // A developer message with empty content.
+            ChatMessage::ToolDeclaration { text: None, .. } => self.typed_developer,
+            // Not probed: how the template handles this role is unknown.
+            ChatMessage::Custom { .. } => false,
         }
     }
 
@@ -320,6 +334,106 @@ impl ContentCapabilities {
             .peekable();
         media.peek().is_some().then(|| media.all(|renders| renders))
     }
+}
+
+/// Whether the template renders `tool_reference` parts, as GLM-5.3's prints
+/// each referenced tool's definition from `tools`: a tool result referencing a
+/// deferred tool must print that tool's description more often than the same
+/// result as text. Python only checks the source for "tool_reference", which
+/// a template may mention without expanding the part.
+pub(super) fn renders_tool_references(
+    render: &impl Fn(TemplateContext<'_>) -> Result<String, TemplateError>,
+    ctx: &ProbeContext<'_>,
+) -> bool {
+    let mut tool = probe_tool();
+    tool.function.defer_loading = Some(true);
+    let name = tool.function.name.clone();
+    let description = tool.function.description.clone().expect("probe tool has a description");
+    let tools = [tool];
+    let descriptions = |tool_result| {
+        render(TemplateContext {
+            messages: &tool_round_trip(tool_result),
+            add_generation_prompt: true,
+            continue_final_message: false,
+            tools: Some(&tools),
+            documents: None,
+            template_kwargs: ctx.template_kwargs,
+            special_tokens: ctx.special_tokens,
+        })
+        .ok()
+        .map(|prompt| prompt.matches(description.as_str()).count())
+    };
+    let referenced = descriptions(TemplateContent::OpenAi(vec![
+        TemplateContentPart::ToolReference { name },
+    ]));
+    let unreferenced = descriptions(text_parts(&[PROBE_TOOL]));
+    matches!((referenced, unreferenced), (Some(referenced), Some(unreferenced)) if referenced > unreferenced)
+}
+
+/// The effort to use for `none` if the template cannot turn reasoning off with
+/// it, as Python resolves Anthropic disabled thinking: `low` if a user turn in
+/// `content_format` fails to render with `none` or renders as with a thinking
+/// effort (GLM-5.3 renders unknown efforts as `max`).
+pub(super) fn none_effort_fallback(
+    render: &impl Fn(TemplateContext<'_>) -> Result<String, TemplateError>,
+    ctx: &ProbeContext<'_>,
+    content_format: ChatTemplateContentFormat,
+) -> Option<&'static str> {
+    let content = match content_format {
+        ChatTemplateContentFormat::String => TemplateContent::String(PROBE_USER.to_string()),
+        ChatTemplateContentFormat::OpenAi => text_parts(&[PROBE_USER]),
+    };
+    let messages = [probe_message("user", content)];
+    let defaults = ctx.template_kwargs.cloned().unwrap_or_default();
+    let render_with = |effort: &str| {
+        let chat_options = ChatOptions {
+            reasoning_effort: Some(EffortValue::from(effort)),
+            ..Default::default()
+        };
+        let template_kwargs = effective_template_kwargs(&defaults, &chat_options);
+        render(TemplateContext {
+            messages: &messages,
+            add_generation_prompt: true,
+            continue_final_message: false,
+            tools: None,
+            documents: None,
+            template_kwargs: Some(&template_kwargs),
+            special_tokens: ctx.special_tokens,
+        })
+        .ok()
+    };
+    let none = render_with("none");
+    let keeps_reasoning = none.is_none()
+        || ["low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .any(|effort| render_with(effort) == none);
+    keeps_reasoning.then(|| {
+        debug!("chat template does not turn reasoning off with reasoning_effort=none");
+        "low"
+    })
+}
+
+/// A user turn, an assistant call of the probe tool, and the call's result.
+fn tool_round_trip(tool_result: TemplateContent) -> [TemplateMessage<'static>; 3] {
+    [
+        probe_message("user", text_parts(&[PROBE_USER])),
+        TemplateMessage {
+            tool_calls: Some(vec![TemplateToolCall {
+                // 9 alphanumeric characters: Mistral templates reject other IDs.
+                id: "call00000".to_string(),
+                r#type: "function",
+                function: TemplateToolFunction {
+                    name: probe_tool().function.name,
+                    arguments: JsonValue::Object(Default::default()),
+                },
+            }]),
+            ..probe_message("assistant", text_parts(&[""]))
+        },
+        TemplateMessage {
+            tool_call_id: Some("call00000".to_string()),
+            ..probe_message("tool", tool_result)
+        },
+    ]
 }
 
 pub(super) fn probe_message(
@@ -389,7 +503,8 @@ mod tests {
         ProbeContext,
     };
     use crate::renderer::hf::template::CompiledChatTemplate;
-    use crate::request::{ChatContentPart, ChatMessage};
+    use crate::renderer::test_utils::tool;
+    use crate::request::{ChatContentPart, ChatMessage, OperatorRole};
 
     /// Probe `template` with generic special tokens, as a model's tokenizer
     /// config provides them.
@@ -420,6 +535,7 @@ mod tests {
             string,
             typed_user,
             typed_system,
+            typed_developer,
             typed_assistant,
             typed_tool,
             typed_image,
@@ -440,6 +556,7 @@ mod tests {
             names(&[
                 (typed_user, "user"),
                 (typed_system, "system"),
+                (typed_developer, "developer"),
                 (typed_assistant, "assistant"),
                 (typed_tool, "tool"),
             ]),
@@ -476,6 +593,7 @@ mod tests {
             string: false,
             typed_user: false,
             typed_system: false,
+            typed_developer: false,
             typed_assistant: false,
             typed_tool: false,
             typed_image: false,
@@ -489,6 +607,7 @@ mod tests {
                     string: true,
                     typed_user: true,
                     typed_system: true,
+                    typed_developer: true,
                     typed_assistant: true,
                     typed_tool: true,
                     typed_image: true,
@@ -509,6 +628,7 @@ mod tests {
                     string: true,
                     typed_user: true,
                     typed_system: true,
+                    typed_developer: true,
                     typed_assistant: true,
                     typed_tool: true,
                     ..none
@@ -577,10 +697,27 @@ mod tests {
                     ChatMessage::tool_response(vec![image()], "call00000"),
                 ],
             ),
+            ("developer_user", vec![ChatMessage::developer("d"), user()]),
             (
-                "developer_user",
-                vec![ChatMessage::developer("d", None), user()],
+                "developer_image",
+                vec![
+                    ChatMessage::developer("d"),
+                    ChatMessage::user(vec![image()]),
+                ],
             ),
+            (
+                "declaration_user",
+                vec![
+                    ChatMessage::tool_declaration(vec![tool(
+                        "lookup",
+                        "Look up",
+                        serde_json::json!({"type": "object"}),
+                        false,
+                    )]),
+                    user(),
+                ],
+            ),
+            ("custom_user", vec![ChatMessage::custom("c", "c"), user()]),
         ];
 
         let header = capabilities.iter().map(|(name, _)| format!(" {name:11}"));
@@ -610,7 +747,10 @@ mod tests {
             assistant          openai      string      openai      string      openai      string      string
             tool               openai      string      openai      string      openai      string      string
             tool_image         openai      string      string      string      openai      string      string
-            developer_user     string      string      string      string      openai      string      string"#]].assert_eq(&table);
+            developer_user     openai      string      openai      string      openai      string      string
+            developer_image    openai      string      string      string      openai      string      string
+            declaration_user   openai      string      openai      string      openai      string      string
+            custom_user        string      string      string      string      openai      string      string"#]].assert_eq(&table);
     }
 
     /// Chat template constructs that decide the content format, each distilled
@@ -623,6 +763,16 @@ mod tests {
         const PARTS_IN_USER: &str = "{%- for m in messages %}<{{ m.role }}>{%- if m.role == 'user' and m.content is not string %}{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- elif p.type == 'text' %}{{ p.text }}{%- endif %}{%- endfor %}{%- else %}{{ m.content }}{%- endif %}{%- endfor %}";
         // Parts are looped over without a string branch.
         const PARTS_ONLY: &str = "{%- for m in messages %}<{{ m.role }}>{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- else %}{{ p.text }}{%- endif %}{%- endfor %}{%- endfor %}";
+        // Developer content is printed; other roles may be parts.
+        const DEVELOPER_PRINTED: &str = "{%- for m in messages %}<{{ m.role }}>{%- if m.role == 'developer' or m.content is string %}{{ m.content }}{%- else %}{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- elif p.type == 'text' %}{{ p.text }}{%- endif %}{%- endfor %}{%- endif %}{%- endfor %}";
+        let lookup = || {
+            vec![tool(
+                "lookup",
+                "Look up",
+                serde_json::json!({"type": "object"}),
+                false,
+            )]
+        };
         let cases: Vec<(&str, &str, Vec<ChatMessage>)> = vec![
             // Qwen3: content is printed.
             (
@@ -677,7 +827,32 @@ mod tests {
             (
                 "parts_only_unprobed_role",
                 PARTS_ONLY,
-                vec![ChatMessage::developer("d", None), ChatMessage::user("u")],
+                vec![ChatMessage::custom("c", "c"), ChatMessage::user("u")],
+            ),
+            (
+                "developer_content_printed",
+                DEVELOPER_PRINTED,
+                vec![
+                    ChatMessage::developer("d"),
+                    ChatMessage::user(vec![image()]),
+                ],
+            ),
+            // A tool declaration is a message of its text's role.
+            (
+                "declaration_developer",
+                DEVELOPER_PRINTED,
+                vec![
+                    ChatMessage::tool_declaration_with_text(lookup(), OperatorRole::Developer, "d"),
+                    ChatMessage::user(vec![image()]),
+                ],
+            ),
+            (
+                "declaration_system",
+                DEVELOPER_PRINTED,
+                vec![
+                    ChatMessage::tool_declaration_with_text(lookup(), OperatorRole::System, "s"),
+                    ChatMessage::user(vec![image()]),
+                ],
             ),
             // Qwen3-ASR: text is dropped, audio becomes audio tokens.
             (
@@ -731,19 +906,65 @@ mod tests {
             .join("\n");
         expect![[r#"
             strings                    string string=true  parts=[] media=[]
-            parts_every_role           openai string=true  parts=[user,system,assistant,tool] media=[image,video]
-            tool_content_printed       string string=true  parts=[user,system,assistant] media=[]
+            parts_every_role           openai string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
+            tool_content_printed       string string=true  parts=[user,system,developer,assistant] media=[]
             system_content_printed     string string=true  parts=[user] media=[image]
             assistant_content_printed  string string=true  parts=[user] media=[image]
-            audio_skipped_image        openai string=true  parts=[user,system,assistant,tool] media=[image,video]
-            audio_skipped_audio        string string=true  parts=[user,system,assistant,tool] media=[image,video]
-            parts_only                 openai string=false parts=[user,system,assistant,tool] media=[image]
-            parts_only_unprobed_role   openai string=false parts=[user,system,assistant,tool] media=[image]
+            audio_skipped_image        openai string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
+            audio_skipped_audio        string string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
+            parts_only                 openai string=false parts=[user,system,developer,assistant,tool] media=[image]
+            parts_only_unprobed_role   openai string=false parts=[user,system,developer,assistant,tool] media=[image]
+            developer_content_printed  string string=true  parts=[user,system,assistant,tool] media=[image]
+            declaration_developer      string string=true  parts=[user,system,assistant,tool] media=[image]
+            declaration_system         openai string=true  parts=[user,system,assistant,tool] media=[image]
             audio_only                 openai string=false parts=[] media=[audio]
             tools_required             string string=true  parts=[] media=[]
             bos_token_concatenated     string string=true  parts=[] media=[]
             unused_part_macro          string string=true  parts=[] media=[]
-            macro_bound_to_content     openai string=true  parts=[user,system,assistant,tool] media=[image]
+            macro_bound_to_content     openai string=true  parts=[user,system,developer,assistant,tool] media=[image]
             custom_input_format        string string=false parts=[] media=[]"#]].assert_eq(&snapshot);
+    }
+
+    /// A template renders tool references when it expands the referenced
+    /// tool's definition, not when it only names the part.
+    #[test]
+    fn probes_whether_templates_render_tool_references() {
+        let cases = [
+            (
+                "glm_5_3",
+                include_str!("../glm5_next/fixtures/glm_5_3.jinja"),
+            ),
+            (
+                "qwen3",
+                include_str!("../../../tests/templates/qwen3.jinja"),
+            ),
+            // Python takes this template's mention of the part for support.
+            (
+                "names_reference",
+                "{%- for m in messages %}{%- if m.content is not string and m.content[0].type == 'tool_reference' %}<ref>{{ m.content[0].name }}</ref>{%- else %}{{ m.content }}{%- endif %}{%- endfor %}{%- for t in tools %}{{ t.function.description }}{%- endfor %}",
+            ),
+        ];
+        let summary = cases
+            .iter()
+            .map(|(name, template)| {
+                let template = CompiledChatTemplate::new(
+                    template.to_string(),
+                    ChatTemplateContentFormatOption::Auto,
+                    None,
+                    &ProbeContext::default(),
+                )
+                .expect("template should compile");
+                format!(
+                    "{name}: {}",
+                    template.renders_tool_references(ChatTemplateContentFormat::OpenAi)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        expect![[r#"
+            glm_5_3: true
+            qwen3: false
+            names_reference: false"#]]
+        .assert_eq(&summary);
     }
 }
