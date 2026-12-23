@@ -362,6 +362,9 @@ struct ResolvedPlaceholder {
     token: String,
     /// The token IDs emitted for `token` in the rendered prompt.
     marker_token_ids: Vec<u32>,
+    /// `marker_token_ids` with the template's tokens around them that the
+    /// replacement takes the place of too, where the prompt has them.
+    wrapped_marker_token_ids: Option<Vec<u32>>,
     /// The model-declared embed token ID marked in `is_embed` masks.
     embed_token_id: u32,
 }
@@ -389,6 +392,7 @@ impl ResolvedPlaceholder {
         Ok(Self {
             token,
             marker_token_ids,
+            wrapped_marker_token_ids: None,
             embed_token_id,
         })
     }
@@ -821,7 +825,11 @@ impl MultimodalModelInfo {
             None
         };
 
-        let video = if let Some(placeholder) = resolve_placeholder(Modality::Video) {
+        let video = if let Some(mut placeholder) = resolve_placeholder(Modality::Video) {
+            placeholder.wrapped_marker_token_ids =
+                registry.video_wrapper(&context.metadata()).map(|(start, end)| {
+                    [&[start], placeholder.marker_token_ids.as_slice(), &[end]].concat()
+                });
             // Placeholder expansion attributes marker sequences to modalities,
             // so a marker shared with the image modality is ambiguous.
             let image_marker = image.as_ref().map(|image| &image.placeholder.marker_token_ids);
