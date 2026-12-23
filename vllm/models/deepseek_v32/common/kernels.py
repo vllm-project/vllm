@@ -7,6 +7,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
+from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
@@ -973,7 +974,7 @@ def _fused_q_kernel(
         )
 
 
-def fused_q(
+def _fused_q_impl(
     positions: torch.Tensor,
     q_pe: torch.Tensor,
     q_pe_cos_sin_cache: torch.Tensor,
@@ -1133,3 +1134,44 @@ def fused_q(
         num_warps=1,
     )
     return index_q_fp8, index_weights_out, mqa_q
+
+
+def _fused_q_fake(
+    positions: torch.Tensor,
+    q_pe: torch.Tensor,
+    q_pe_cos_sin_cache: torch.Tensor,
+    index_q: torch.Tensor | None,
+    index_q_cos_sin_cache: torch.Tensor | None,
+    ql_nope: torch.Tensor,
+    q_scale: torch.Tensor,
+    index_weights: torch.Tensor | None,
+    index_weights_softmax_scale: float,
+    index_weights_head_scale: float,
+    has_indexer: bool = True,
+    index_rope_interleave: bool = False,
+    quantize_mqa: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if has_indexer:
+        assert index_q is not None and index_weights is not None
+        index_q_fp8 = torch.empty_like(index_q, dtype=_FP8_DTYPE)
+        index_weights_out = torch.empty_like(index_weights, dtype=torch.float32)
+    else:
+        index_q_fp8 = torch.empty((1, 1, 1), dtype=_FP8_DTYPE, device=q_pe.device)
+        index_weights_out = torch.empty((1, 1), dtype=torch.float32, device=q_pe.device)
+    if quantize_mqa:
+        mqa_q = torch.empty(
+            (q_pe.shape[0], q_pe.shape[1], ql_nope.shape[2] + q_pe.shape[2]),
+            dtype=_FP8_DTYPE,
+            device=q_pe.device,
+        )
+    else:
+        mqa_q = torch.empty_like(q_pe)
+    return index_q_fp8, index_weights_out, mqa_q
+
+
+direct_register_custom_op(
+    op_name="deepseek_v32_fused_q",
+    op_func=_fused_q_impl,
+    fake_impl=_fused_q_fake,
+)
+fused_q = eager_bypass_custom_op("deepseek_v32_fused_q", _fused_q_impl)

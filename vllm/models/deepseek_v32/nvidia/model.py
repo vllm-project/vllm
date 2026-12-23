@@ -7,7 +7,8 @@ from itertools import islice
 import torch
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.compilation.decorators import support_torch_compile
+from vllm.config import CompilationMode, VllmConfig
 from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_embed_norm import (
@@ -20,6 +21,7 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import DCPGroupColumnParallelLinear
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -28,6 +30,7 @@ from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2ForCausalLM,
     DeepseekV2MLP,
     DeepseekV2MoE,
+    get_mla_q_proj_cls,
     get_spec_layer_idx_from_weight_name,
 )
 from vllm.model_executor.models.utils import (
@@ -126,8 +129,9 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         attn_in: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         full_num_tokens = positions.shape[0]
-        use_sequence_parallel = (
-            self.use_sequence_parallel or hidden_states.shape[0] < full_num_tokens
+        use_sequence_parallel = self.use_sequence_parallel or (
+            not torch.compiler.is_compiling()
+            and hidden_states.shape[0] < full_num_tokens
         )
 
         if residual is None:
@@ -170,6 +174,22 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         return hidden_states, residual
 
 
+def _enable_deepseek_v32_compile(vllm_config: VllmConfig) -> bool:
+    # sp_shard / sp_reduce_scatter / sp_padding_mask branch on dynamic
+    # `(-num_tokens) % tp_size > 0` and mutate forward_context.is_padding,
+    # which is unsafe under guardless VLLM_COMPILE.
+    # DCP query replication branches on per-step shardq.gathered_context
+    # between replicated and local head slices/weights outside custom ops.
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.use_sequence_parallel_moe:
+        return False
+    return (
+        get_mla_q_proj_cls(parallel_config, cuda_only=True)
+        is not DCPGroupColumnParallelLinear
+    )
+
+
+@support_torch_compile(enable_if=_enable_deepseek_v32_compile)
 class DeepseekV32Model(torch.nn.Module):
     fall_back_to_pt_during_load = False
 
@@ -241,6 +261,7 @@ class DeepseekV32Model(torch.nn.Module):
                 or not speculative_config.uses_aux_hidden_states
             )
             and not envs.VLLM_BATCH_INVARIANT
+            and vllm_config.compilation_config.mode == CompilationMode.NONE
         )
 
         if get_pp_group().is_last_rank:
@@ -273,6 +294,7 @@ class DeepseekV32Model(torch.nn.Module):
         full_num_tokens = positions.shape[0]
         use_sequence_parallel = self.use_sequence_parallel or (
             self.use_residual_sequence_parallel
+            and not torch.compiler.is_compiling()
             and is_sequence_parallel_active(
                 True, full_num_tokens, self.residual_sp_min_tokens
             )
@@ -281,7 +303,7 @@ class DeepseekV32Model(torch.nn.Module):
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
-            elif self.replicated_embed:
+            elif self.replicated_embed and not torch.compiler.is_compiling():
                 assert input_ids is not None
                 # Full table on-rank: gather the embedding and the first layer's
                 # input_layernorm in one launch. ``attn_in`` is the pre-normed
