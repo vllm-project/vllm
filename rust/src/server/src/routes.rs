@@ -29,11 +29,11 @@ mod world_size;
 
 use std::sync::Arc;
 
+use axum::Router;
 use axum::extract::{MatchedPath, Request};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{MethodRouter, get, post};
-use axum::{Json, Router};
 use tower::ServiceExt as _;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
@@ -41,6 +41,7 @@ use tracing::{info, warn};
 use crate::middleware;
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
 use crate::state::AppState;
+use crate::utils::Json;
 
 const SCALE_OUT_DISABLED_MESSAGE: &str =
     "Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.";
@@ -126,6 +127,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     gates.dev_mode &= has_engine_core;
     gates.runtime_lora_updating &= has_engine_core;
 
+    let orca_layer = from_fn_with_state(state.clone(), middleware::report_orca_load);
     let mut router = Router::new()
         // Health & monitoring
         .route("/health", get(health::health))
@@ -135,8 +137,14 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/version", get(version::version))
         // OpenAI-compatible endpoints
         .route("/v1/models", get(openai::list_models))
-        .route("/v1/completions", post(openai::completions))
-        .route("/v1/chat/completions", post(openai::chat_completions))
+        .route(
+            "/v1/completions",
+            post(openai::completions).layer(orca_layer.clone()),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(openai::chat_completions).layer(orca_layer),
+        )
         // TODO: implement batched chat completions.
         .route("/v1/chat/completions/batch", post(not_supported))
         // TODO: implement elastic EP scaling.
@@ -386,7 +394,7 @@ fn strip_root_path(mut request: Request, root_path: &str) -> Request {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod http_client_tests;

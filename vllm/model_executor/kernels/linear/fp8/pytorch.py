@@ -10,6 +10,7 @@ from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
+    kFp8DynamicTokenSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
 )
@@ -88,6 +89,8 @@ class TorchFp8LinearKernel(Fp8LinearKernel):
 
 
 class PerTensorTorchFp8LinearKernel(TorchFp8LinearKernel):
+    backend = "torch"
+
     @classmethod
     def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         per_tensor_activation_scales = (
@@ -134,12 +137,14 @@ class PerTensorTorchFp8LinearKernel(TorchFp8LinearKernel):
 
 
 class RowWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
+    backend = "torch"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        if not current_platform.is_rocm():
-            return False, "requires ROCm."
+        if not (current_platform.is_rocm() or current_platform.is_xpu()):
+            return False, "requires ROCm or XPU."
 
         if not _supports_torch_fp8_scaled_mm():
             return False, "requires platform with torch FP8 scaled-MM support."
@@ -153,14 +158,19 @@ class RowWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
         )
         per_tensor_weight_scales = c.weight_quant_key.scale.group_shape.is_per_tensor()
 
-        if c.out_dtype == torch.float16:
+        if c.out_dtype == torch.float16 and current_platform.is_rocm():
             # hipblaslt rowwise _scaled_mm only supports BFloat16
-            return False, "supports BFloat16 output data type only."
+            return False, "supports BFloat16 output data type only on ROCm."
 
         if per_tensor_activation_scales or per_tensor_weight_scales:
             return False, "cannot be used with per tensor activation and weight scales."
 
         return True, None
+
+    def input_quant_key(self) -> QuantKey | None:
+        if self.config.activation_quant_key == kFp8DynamicTokenSym:
+            return kFp8DynamicTokenSym
+        return None
 
     def apply_scaled_mm(
         self,
@@ -174,7 +184,7 @@ class RowWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
         output_shape: list,
     ) -> torch.Tensor:
         #  Note:
-        #  For now it has only been validated on ROCm platform.
+        #  Validated on ROCm (hipBLASLt) and XPU (oneDNN).
         #  fp8 rowwise scaling in torch._scaled_mm is introduced in
         #  https://github.com/pytorch/pytorch/pull/144432 using
         #  hipBLASLt and ROCm 6.3, which only exists in torch 2.7 and above.
@@ -205,6 +215,8 @@ class RowWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
 
 
 class ChannelWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
+    backend = "torch"
+
     @classmethod
     def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         per_tensor_activation_scales = (
@@ -282,6 +294,8 @@ class TorchW8A16Fp8LinearKernel(Fp8LinearKernel):
     loading and runs a plain GEMM in the activation dtype. It keeps the
     accuracy of the checkpoint, but the weight takes 16-bit memory."""
 
+    backend = "torch"
+
     @classmethod
     def executed_activation_key(
         cls, activation_quant_key: QuantKey | None
@@ -350,6 +364,8 @@ class BlockWiseTorchFp8LinearKernel(Fp8BlockLinearKernel):
       * 128x128 weight:   `scale_b = [ceil(K / 128), ceil(N / 128)]`
     """
 
+    backend = "torch"
+
     def __init__(self, config: Fp8LinearLayerConfig) -> None:
         super().__init__(config)
         act_scale_descriptor = config.activation_quant_key.scale
@@ -357,7 +373,7 @@ class BlockWiseTorchFp8LinearKernel(Fp8BlockLinearKernel):
             static=act_scale_descriptor.static,
             group_shape=act_scale_descriptor.group_shape,
             num_token_padding=self.get_output_padding(),
-            use_ue8m0=False,
+            use_ue8m0=config.activation_scale_ue8m0,
             column_major_scales=current_platform.is_cuda_alike(),
         )
 
