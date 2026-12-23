@@ -162,6 +162,44 @@ def test_audio_in_video_partial_cache_hit(
 
 
 @pytest.mark.parametrize("model_id", MODELS)
+def test_audio_in_video_pair_cache_keys(model_id: str) -> None:
+    """A cache key must cover both halves of an audio-video pair.
+
+    The prompt updates of the pair are derived from both halves, so the same
+    video with a different audio track must not share a video cache entry.
+    """
+    ctx = build_model_context(
+        model_id,
+        limit_mm_per_prompt={"audio": 1, "image": 0, "video": 1},
+        mm_processor_cache_gb=1,
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    video_token_id = processor.info.get_hf_config().video_token_id
+
+    mm_data = create_mm_data(1)
+    audio, sr = mm_data["audio"][0]
+    other_mm_data = {
+        "video": mm_data["video"],
+        "audio": [(np.roll(audio, 1), sr)],
+    }
+    hf_processor_mm_kwargs = {"use_audio_in_video": True}
+
+    def get_hashes(data):
+        return processor(
+            [video_token_id],
+            mm_items=processor.info.parse_mm_data(data),
+            hf_processor_mm_kwargs=hf_processor_mm_kwargs,
+            cache=None,
+        )["mm_hashes"]
+
+    hashes = get_hashes(mm_data)
+    other_hashes = get_hashes(other_mm_data)
+
+    assert hashes["video"] != other_hashes["video"]
+    assert hashes["audio"] != other_hashes["audio"]
+
+
+@pytest.mark.parametrize("model_id", MODELS)
 def test_use_audio_in_video_without_audio_track(model_id: str) -> None:
     """A video with no audio track, combined with `use_audio_in_video=True`,
     must raise a clear `ValueError` naming the mismatch, rather than an

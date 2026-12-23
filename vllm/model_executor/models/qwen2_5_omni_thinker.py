@@ -72,7 +72,7 @@ from vllm.model_executor.models.qwen2_vl import (
     Qwen2VLMultiModalDataParser,
     Qwen2VLProcessingInfo,
 )
-from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalHasher
 from vllm.multimodal.cache import BaseMultiModalProcessorCache
 from vllm.multimodal.inputs import (
     ImageItem,
@@ -709,6 +709,46 @@ _PASS_AUDIO_FROM_VIDEO_INDICES = Version(transformers.__version__) >= Version(
 class Qwen2_5OmniThinkerMultiModalProcessor(BaseMultiModalProcessor[_I]):
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
+
+    def _get_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:
+        mm_hashes = dict(super()._get_mm_hashes(inputs))
+        if not inputs.hf_processor_mm_kwargs.get("use_audio_in_video"):
+            return mm_hashes
+
+        video_hashes = mm_hashes.get("video", [])
+        audio_hashes = mm_hashes.get("audio", [])
+        if not video_hashes or len(audio_hashes) < len(video_hashes):
+            return mm_hashes
+
+        # Each video is processed together with its paired audio track, and
+        # the prompt updates of both items are derived from the pair, so a
+        # cache key must cover both halves.
+        algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
+        paired_video_hashes: list[str] = []
+        paired_audio_hashes: list[str] = []
+        for video_hash, audio_hash in zip(video_hashes, audio_hashes):
+            pair_hash = MultiModalHasher.hash_kwargs(
+                algorithm,
+                video_hash=video_hash,
+                paired_audio_hash=audio_hash,
+            )
+            # Keep one cache entry per modality, so salt the shared pair hash
+            # with the modality to keep the two entries distinct.
+            paired_video_hashes.append(
+                MultiModalHasher.hash_kwargs(
+                    algorithm, modality="video", pair_hash=pair_hash
+                )
+            )
+            paired_audio_hashes.append(
+                MultiModalHasher.hash_kwargs(
+                    algorithm, modality="audio", pair_hash=pair_hash
+                )
+            )
+
+        mm_hashes["video"] = paired_video_hashes
+        mm_hashes["audio"] = paired_audio_hashes + audio_hashes[len(video_hashes) :]
+
+        return mm_hashes
 
     def _get_mm_is_cached(
         self,
