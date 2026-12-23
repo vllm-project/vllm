@@ -140,6 +140,7 @@ async def test_metrics_counts(
             model=model_name,
             prompt=prompt_ids,
             max_tokens=max_tokens,
+            extra_body={"ignore_eos": True},
         )
 
     response = requests.get(server.url_for("metrics"))
