@@ -106,9 +106,7 @@ guide: |
   - At least 2× B200 or B300, 4× H200 or 8× H100. The default command uses
     TP4 on Blackwell; on two B300s, TP2 also holds the full 1M-token context.
   - **Frontend:** use the Python frontend. The Rust frontend has no `mistral`
-    chat renderer, so `VLLM_USE_RUST_FRONTEND=1` with `--tokenizer-mode mistral`
-    fails at startup with `unknown renderer 'mistral'`. The default `auto`
-    selection chooses Python.
+    chat renderer.
 
   ## Tested configurations
 
