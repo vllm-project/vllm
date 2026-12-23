@@ -10,6 +10,9 @@
 - Weight-reload refusal (`model.load_weights([])` raises `RuntimeError`).
 - Padded `FULL_DECODE_ONLY` CUDA-graph capture & replay (`5 -> 8`, `45 -> 48`)
   with `NULL_BLOCK_ID` / `-1` state-slot padding.
+- The same with `--enable-hc-sp-replicated-moe` in each decode layout (`copy`,
+  `shares`), at widths up to `MAX_TOKENS` (192), and proof that a fallback
+  step runs the whole experts.
 """
 
 import os
@@ -53,7 +56,9 @@ def _row_rel_l2(a: torch.Tensor, b: torch.Tensor, floor: float = 1e-12) -> float
     return ((a2 - b2).norm(dim=1) / b2.norm(dim=1).clamp(min=floor)).max().item()
 
 
-def _make_vllm_config(capture_sizes: list[int]):
+def _make_vllm_config(capture_sizes: list[int], layout: str | None = None):
+    """`layout`: with `--enable-hc-sp-replicated-moe` (and the `--enable-hc-sp`
+    it needs), the decode layout `copy` or `shares`; None for neither."""
     from types import SimpleNamespace
 
     from vllm.config import (
@@ -113,14 +118,25 @@ def _make_vllm_config(capture_sizes: list[int]):
         QuantizationConfigArgs(
             targets={
                 "*mlp.experts*": "mxfp4",
+                # `copy`'s whole experts (`mlp.replicated.experts`)
+                "*mlp.replicated.experts*": "mxfp4",
                 "*mlp.shared_expert*": "mxfp4",
                 "*in_proj_qkvz*": "mxfp4",
                 "*linear_attn.out_proj*": "mxfp4",
             },
         )
     )
+    replicated = (
+        dict(
+            enable_hc_sp=True,
+            enable_hc_sp_replicated_moe=True,
+            hc_sp_replicated_moe_decode_layout=layout,
+        )
+        if layout
+        else {}
+    )
     cfg = VllmConfig(
-        parallel_config=ParallelConfig(tensor_parallel_size=L.TP),
+        parallel_config=ParallelConfig(tensor_parallel_size=L.TP, **replicated),
         cache_config=CacheConfig(
             enable_prefix_caching=False,
             mamba_ssm_cache_dtype="float32",
@@ -222,6 +238,43 @@ def _init_weights(model: torch.nn.Module, seed: int = 42, rank: int = 0) -> None
             elif param.element_size() == 1:
                 raw = torch.randint(0, 256, param.shape, generator=g, dtype=torch.uint8)
                 param.view(torch.uint8).copy_(raw.to(device=param.device))
+
+
+def _whole_experts(mlp):
+    """The replicated MoE's whole experts: `copy` keeps them beside the TP2
+    shards, `shares` in place of them."""
+    return mlp.replicated["experts"] if mlp.replicated is not None else mlp.experts
+
+
+def _init_whole_experts(model, rank: int, seed: int = 4242) -> None:
+    """Replicated MoE: one set of whole experts, the same on both ranks (as
+    every rank loads them from the checkpoint), and with `copy` each rank's
+    TP2 shard of them beside it, padded as vLLM pads a shard (as the model's
+    loader tees the checkpoint into both). Stock steps, kernels and the f64
+    reference then read the same experts. bf16, before the online MXFP4
+    quantization; `RI` (320) is a whole number of its 32-wide blocks, so a
+    shard's codes and scales are the whole experts' rows and columns."""
+    with torch.no_grad():
+        for i, layer in enumerate(model.model.layers):
+            mlp = layer.mlp
+            shards = mlp.experts.routed_experts if mlp.replicated is not None else None
+            ex = _whole_experts(mlp).routed_experts
+            g = torch.Generator(device="cuda").manual_seed(seed + i)
+            w13 = torch.randn(ex.w13_weight.shape, generator=g, device="cuda") * 0.02
+            w2 = torch.randn(ex.w2_weight.shape, generator=g, device="cuda") * 0.02
+            ex.w13_weight.copy_(w13)
+            ex.w2_weight.copy_(w2)
+            if shards is None:
+                continue
+            rip = shards.w13_weight.shape[1] // 2
+            shards.w13_weight.zero_()
+            shards.w2_weight.zero_()
+            for h in range(2):  # gate, up
+                src = slice(
+                    h * L.MOE_INTER + rank * L.RI, h * L.MOE_INTER + (rank + 1) * L.RI
+                )
+                shards.w13_weight[:, h * rip : h * rip + L.RI] = w13[:, src]
+            shards.w2_weight[..., : L.RI] = w2[..., rank * L.RI : (rank + 1) * L.RI]
 
 
 def _bind_test_caches(
@@ -672,11 +725,14 @@ def _ref_model_f64(
         w_gate = router_gate(layer.mlp).cpu()
         w13d, w2d = _dequant_moe_weights(layer.mlp.experts.routed_experts)
         moe_fn = ref.exact_moe if exact_activations else ref.moe
+        # `shares`: each rank holds the whole experts, the sum of both shares
+        whole = layer.mlp.experts.moe_config.tp_size == 1
         y_mlp_loc, _, _ = moe_fn(
-            mixed_m, w_gate, w13d, w2d, L.EXPERTS, L.TOPK, L.RI, rip
+            mixed_m, w_gate, w13d, w2d, L.EXPERTS, L.TOPK, rip if whole else L.RI, rip
         )
         ym_d = y_mlp_loc.to(dev)
-        dist.all_reduce(ym_d, group=tp_group)
+        if not whole:
+            dist.all_reduce(ym_d, group=tp_group)
         y_mlp = ym_d.cpu()
         state = state.view(rows, L.HC, L.HIDDEN) + y_mlp[:, None, :] * inj_m[..., None]
         state = state.view(rows, L.HC_HIDDEN)
@@ -693,7 +749,7 @@ def _ref_model_f64(
     return ref.bf((torch.sigmoid(gate) * xn).view(rows, L.HC, L.HIDDEN).sum(1) / L.HC)
 
 
-def _tp2_worker(rank: int, port: int) -> None:
+def _tp2_worker(rank: int, port: int, layout: str | None = None) -> None:
     import torch.distributed as dist
 
     from vllm.config import set_current_vllm_config
@@ -718,7 +774,8 @@ def _tp2_worker(rank: int, port: int) -> None:
     os.environ["VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS"] = "1"
     os.environ["AITER_BYPASS_TUNE_CONFIG"] = "1"
     torch.accelerator.set_device_index(rank)
-    cfg = _make_vllm_config(CAPTURE_WIDTHS)
+    widths = (1, 5, 16, 48) + ((L.MAX_TOKENS,) if layout else ())
+    cfg = _make_vllm_config(sorted(set(CAPTURE_WIDTHS) | set(widths)), layout)
     try:
         with set_current_vllm_config(cfg):
             init_distributed_environment(
@@ -751,6 +808,8 @@ def _tp2_worker(rank: int, port: int) -> None:
                 torch.set_default_dtype(prev_default_dtype)
             with torch.device("cuda"):
                 _init_weights(model, seed=42, rank=rank)
+                if layout:
+                    _init_whole_experts(model, rank)
                 process_weights_after_loading(
                     model, cfg.model_config, torch.device("cuda")
                 )
@@ -773,7 +832,7 @@ def _tp2_worker(rank: int, port: int) -> None:
         SpecializedDecode.run = _tracked_run  # type: ignore[method-assign]
 
         # (a) T2 two-sided accuracy & execution proof across widths
-        for width in (1, 5, 16, 48):
+        for width in widths:
             ids, pos, md = _make_step_inputs(model, width, seed=100 + width)
             snap = _snapshot_caches(model)
 
@@ -818,11 +877,23 @@ def _tp2_worker(rank: int, port: int) -> None:
                 f"stock vs exact_f64 ({stock_exact_err:.4e})"
             )
 
-        # (b) M = 193 (MAX_TOKENS + 1) and uncaptured width (M = 7) clean fallback
+        # (b) M = 193 (MAX_TOKENS + 1) and uncaptured width (M = 7) clean fallback;
+        # with the replicated MoE every layer's stock step runs the whole experts
+        # (`copy`: `mlp.replicated.experts`, not the shards the kernels read)
+        stock_moe = {"whole": 0, "shards": 0}
+
+        def count(name):
+            return lambda *_: stock_moe.__setitem__(name, stock_moe[name] + 1)
+
+        for layer in model.model.layers if layout else ():
+            _whole_experts(layer.mlp).register_forward_hook(count("whole"))
+            if layer.mlp.replicated is not None:
+                layer.mlp.experts.register_forward_hook(count("shards"))
         for fb_rows in (7, L.MAX_TOKENS + 1):
             ids, pos, md = _make_step_inputs(model, fb_rows, seed=500 + fb_rows)
             prev_epoch = decode.launch.epoch[0].item()
             prev_calls = run_calls
+            stock_moe.update(whole=0, shards=0)
             with set_forward_context(md, cfg):
                 assert model.plan_specialized_decode(ids, pos, None) is None
                 fb_out = model(ids, pos)
@@ -830,6 +901,8 @@ def _tp2_worker(rank: int, port: int) -> None:
             assert fb_out.shape == (fb_rows, L.HIDDEN)
             assert decode.launch.epoch[0].item() == prev_epoch
             assert run_calls == prev_calls
+            if layout:
+                assert stock_moe == {"whole": len(model.model.layers), "shards": 0}
 
         # (c) Weight-reload refusal
         with pytest.raises(RuntimeError, match="does not support reloading"):
@@ -887,3 +960,16 @@ def test_tp2_specialized_decode_layers():
 
     port = get_open_port()
     mp.spawn(_tp2_worker, args=(port,), nprocs=2, join=True)
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("layout", ["copy", "shares"])
+def test_tp2_replicated_moe_specialized_decode_layers(layout: str):
+    """The 3-layer TP2 verification with `--enable-hc-sp-replicated-moe`: the
+    kernels read the TP2 shards (`copy`) or each rank's share of the whole
+    experts (`shares`) at widths up to 192, and stock steps run the whole
+    experts."""
+    from vllm.utils.network_utils import get_open_port
+
+    port = get_open_port()
+    mp.spawn(_tp2_worker, args=(port, layout), nprocs=2, join=True)
