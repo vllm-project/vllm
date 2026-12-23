@@ -973,6 +973,26 @@ def test_non_stream_response_omits_null_prompt_tokens_details():
     assert "prompt_tokens_details" not in response.model_dump()["usage"]
 
 
+def test_non_stream_response_reports_cached_tokens_details():
+    serving = _serving()
+    serving.enable_prompt_tokens_details = True
+    output = _output("abc", [0], finished=True)
+    output.num_cached_tokens = 3
+    output.cached_tokens_by_source = {"device": 1, "host": 2}
+    response = serving.request_output_to_completion_response(
+        [output],
+        _request(stream=False),
+        "r",
+        0,
+        "m",
+        None,
+        RequestResponseMetadata(request_id="r"),
+    )
+
+    details = response.model_dump()["usage"]["prompt_tokens_details"]
+    assert details["cached_tokens_details"] == {"device": 1, "host": 2}
+
+
 PROMPT_IDS = [9, 1, 2, 3]
 
 

@@ -26,7 +26,9 @@ use vllm_engine_core_client::protocol::output::{
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 use vllm_engine_core_client::protocol::sampling_mask::{MaybeWireSamplingMask, SamplingMask};
-use vllm_engine_core_client::protocol::stats::{PrefillStats, SchedulerStats};
+use vllm_engine_core_client::protocol::stats::{
+    CachedTokensBySource, PrefillStats, SchedulerStats,
+};
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_engine_core_client::test_utils::{
     IpcNamespace, spawn_mock_engine_task, spawn_mock_engine_task_with_ready,
@@ -685,7 +687,11 @@ async fn remote_prefill_cache_usage_preserves_decoder_metrics() {
                                         num_prompt_tokens: 8,
                                         num_cached_tokens: 7,
                                         num_local_cached_tokens: 0,
-                                        num_external_cached_tokens: 7,
+                                        external_tokens_by_source: CachedTokensBySource {
+                                            host: 3,
+                                            p2p: 4,
+                                            ..Default::default()
+                                        },
                                         num_computed_tokens: 1,
                                         ..Default::default()
                                     })),

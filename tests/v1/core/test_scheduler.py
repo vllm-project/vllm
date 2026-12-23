@@ -4579,6 +4579,11 @@ def test_kv_connector_records_external_cache_hit_sources(monkeypatch, is_async):
     # Attribution runs once, after the connector has built its load plan.
     get_sources.assert_called_once_with(request, num_matched_tokens)
     assert [c[0] for c in calls.mock_calls] == ["allocated", "sources"]
+    assert request.prefill_stats is not None
+    assert request.prefill_stats.cached_tokens_by_source == {
+        "p2p": block_size,
+        "host": block_size,
+    }
     connector_stats = scheduler.connector_prefix_cache_stats
     assert connector_stats is not None
     assert connector_stats.hits == num_matched_tokens

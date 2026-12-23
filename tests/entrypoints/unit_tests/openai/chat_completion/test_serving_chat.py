@@ -1137,6 +1137,7 @@ async def test_streaming_first_chunk_reports_prompt_tokens_details():
     output = _make_metrics_request_output(None)
     output.num_cached_tokens = 2
     output.num_cache_creation_tokens = 1
+    output.cached_tokens_by_source = {"device": 1, "host": 1}
     request = ChatCompletionRequest(
         model="test-model",
         messages=[{"role": "user", "content": "Test prompt"}],
@@ -1163,6 +1164,33 @@ async def test_streaming_first_chunk_reports_prompt_tokens_details():
     )
     assert (first["cached_tokens"], first["created_cache_tokens"]) == (2, 1)
     assert (last["cached_tokens"], last["created_cache_tokens"]) == (2, 1)
+    assert first["cached_tokens_details"] == {"device": 1, "host": 1}
+    assert last["cached_tokens_details"] == {"device": 1, "host": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sources", [{"device": 1, "host": 1}, {}, None])
+async def test_chat_reports_cached_tokens_details(sources):
+    """Reported next to `cached_tokens`, and absent without a split."""
+    serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
+    serving.enable_prompt_tokens_details = True
+    output = _make_metrics_request_output(None)
+    output.num_cached_tokens = sum((sources or {}).values())
+    output.cached_tokens_by_source = sources
+    response = await serving.chat_completion_full_generator(
+        ChatCompletionRequest(
+            model="test-model", messages=[{"role": "user", "content": "Test prompt"}]
+        ),
+        _single_request_output(output),
+        "chatcmpl-details",
+        "test-model",
+        conversation=[{"role": "user", "content": "Test"}],
+        tokenizer=MagicMock(),
+        request_metadata=RequestResponseMetadata(request_id="chatcmpl-details"),
+    )
+    details = response.model_dump()["usage"]["prompt_tokens_details"]
+    assert details.get("cached_tokens_details", {}) == (sources or {})
+    assert ("cached_tokens_details" in details) == bool(sources)
 
 
 def test_completion_tokens_details():

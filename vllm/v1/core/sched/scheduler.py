@@ -1733,25 +1733,10 @@ class Scheduler(SchedulerInterface):
                             self.kv_cache_manager.get_blocks(request_id),
                             num_external_computed_tokens,
                         )
-                    if (
-                        self.connector_prefix_cache_stats is not None
-                        and connector_prefix_cache_queries != 0
-                        and not defer_load
-                    ):
-                        preempted = request.num_preemptions > 0
-                        self.connector_prefix_cache_stats.record(
-                            num_tokens=connector_prefix_cache_queries,
-                            num_hits=connector_prefix_cache_hits,
-                            preempted=preempted,
-                            # The connector knows the tier only after the load
-                            # plan above exists.
-                            hits_by_source=(
-                                self.connector.get_external_cache_hit_sources(
-                                    request, connector_prefix_cache_hits
-                                )
-                                if connector_prefix_cache_hits and not preempted
-                                else None
-                            ),
+                        self._record_connector_hits(
+                            request,
+                            connector_prefix_cache_queries,
+                            connector_prefix_cache_hits,
                         )
 
                 # Record at admission so unscheduled lookups are not counted.
@@ -3815,18 +3800,26 @@ class Scheduler(SchedulerInterface):
             self.connector.update_state_after_alloc(
                 request, self.kv_cache_manager.get_blocks(request_id), num_tokens
             )
-            if self.connector_prefix_cache_stats is not None and queries != 0:
-                preempted = request.num_preemptions > 0
-                self.connector_prefix_cache_stats.record(
-                    num_tokens=queries,
-                    num_hits=hits,
-                    preempted=preempted,
-                    hits_by_source=(
-                        self.connector.get_external_cache_hit_sources(request, hits)
-                        if hits and not preempted
-                        else None
-                    ),
-                )
+            self._record_connector_hits(request, queries, hits)
+
+    def _record_connector_hits(self, request: Request, queries: int, hits: int) -> None:
+        """Record a connector lookup, once the load plan names the tiers."""
+        assert self.connector is not None
+        preempted = request.num_preemptions > 0
+        hits_by_source = None
+        if hits and not preempted:
+            hits_by_source = self.connector.get_external_cache_hit_sources(
+                request, hits
+            )
+            if request.prefill_stats is not None:
+                request.prefill_stats.set_external_sources(hits_by_source)
+        if self.connector_prefix_cache_stats is not None and queries != 0:
+            self.connector_prefix_cache_stats.record(
+                num_tokens=queries,
+                num_hits=hits,
+                preempted=preempted,
+                hits_by_source=hits_by_source,
+            )
 
     def get_num_unfinished_requests(self) -> int:
         if self._pause_state == PauseState.PAUSED_ALL:

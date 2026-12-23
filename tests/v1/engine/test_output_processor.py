@@ -305,8 +305,11 @@ def test_remote_prefill_cached_tokens_override(do_remote_prefill: bool):
     request_output = processed.request_outputs[0]
     if do_remote_prefill:
         assert request_output.num_cached_tokens == 5
+        # The local tiers do not add up to the P worker's count.
+        assert request_output.cached_tokens_by_source is None
     else:
         assert request_output.num_cached_tokens == len(prompt_tokens) - 1
+        assert request_output.cached_tokens_by_source == {"external_unspecified": 7}
 
 
 def test_request_stream_interval_raises_but_not_below_engine_default(

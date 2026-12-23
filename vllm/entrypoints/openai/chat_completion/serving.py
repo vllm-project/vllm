@@ -96,6 +96,7 @@ def _make_prompt_tokens_details(
     num_cached_tokens: int | None,
     num_cache_creation_tokens: int | None,
     mm_token_counts: dict[str, int] | None,
+    cached_tokens_by_source: dict[str, int] | None = None,
 ) -> PromptTokenUsageInfo | None:
     """Build `prompt_tokens_details` from cached + multimodal token counts."""
     if not enable_prompt_tokens_details:
@@ -108,6 +109,7 @@ def _make_prompt_tokens_details(
         return None
     return PromptTokenUsageInfo(
         cached_tokens=num_cached_tokens,
+        cached_tokens_details=cached_tokens_by_source,
         created_cache_tokens=num_cache_creation_tokens,
         multimodal_tokens=mm_token_counts or None,
     )
@@ -495,6 +497,7 @@ class OpenAIServingChat(GenerateBaseServing):
         num_prompt_tokens = 0
         num_cached_tokens = None
         num_cache_creation_tokens = None
+        cached_tokens_by_source = None
 
         previous_texts = [""] * num_choices
         first_content_token_ts: float | None = None
@@ -543,6 +546,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 if first_iteration:
                     num_cached_tokens = res.num_cached_tokens
                     num_cache_creation_tokens = res.num_cache_creation_tokens
+                    cached_tokens_by_source = res.cached_tokens_by_source
                     # Send first response for each request.n (index) with
                     # the role
                     role = self.online_renderer.get_chat_response_role(
@@ -598,6 +602,7 @@ class OpenAIServingChat(GenerateBaseServing):
                                     num_cached_tokens,
                                     num_cache_creation_tokens,
                                     mm_token_counts,
+                                    cached_tokens_by_source,
                                 ),
                             )
 
@@ -850,6 +855,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     num_cached_tokens,
                     num_cache_creation_tokens,
                     mm_token_counts,
+                    cached_tokens_by_source,
                 )
 
                 # In streaming, metrics ride on this final usage chunk, which is
@@ -1083,6 +1089,7 @@ class OpenAIServingChat(GenerateBaseServing):
             final_res.num_cached_tokens,
             final_res.num_cache_creation_tokens,
             mm_token_counts,
+            final_res.cached_tokens_by_source,
         )
 
         request_metadata.final_usage_info = usage
