@@ -109,6 +109,7 @@ class NemotronShortcutMoE(nn.Module):
         quant_config: QuantizationConfig | None = None,
         parallel_config: ParallelConfig | None = None,
         prefix: str = "",
+        overlaps_mixer: bool = False,
     ) -> None:
         super().__init__()
         self.routed_scaling_factor = config.routed_scaling_factor
@@ -192,6 +193,7 @@ class NemotronShortcutMoE(nn.Module):
                 "activation_clamp_value": config.activation_clamp_value
             },
             runner_cls=NemotronShortcutMoERunner,
+            runner_args={"overlaps_mixer": overlaps_mixer},
         )
         assert isinstance(runner, NemotronShortcutMoERunner)
         self.experts = runner
