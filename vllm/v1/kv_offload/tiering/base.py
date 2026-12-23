@@ -170,7 +170,7 @@ class JobResult:
     # keys that were successfully loaded. None means all keys share the fate
     # indicated by `success`. Must be a subset of the job's original keys.
     successful_keys: Collection[OffloadKey] | None = None
-    # Seconds from the job's first I/O start to `finished_at`.
+    # Seconds from the job's first task start to `finished_at`.
     transfer_time: float | None = None
     transfer_bytes: int | None = None
     # `time.monotonic()` when the job finished; None means when it was polled.

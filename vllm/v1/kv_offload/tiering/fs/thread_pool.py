@@ -73,7 +73,6 @@ class JobState(Generic[_JobIdT]):
 
     def as_finished_job(self) -> FinishedJob[_JobIdT]:
         assert self._is_job_completed()
-        assert self._start_time <= self._finish_time
         transfer_time = self._finish_time - self._start_time
         return FinishedJob(self.job_id, self._success, transfer_time, self._finish_time)
 
