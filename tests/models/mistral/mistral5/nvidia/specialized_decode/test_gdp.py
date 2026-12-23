@@ -293,6 +293,9 @@ def test_stage_matches_the_stock_mixer(geometry: str, rows: int):
     mixer.kv_cache = expected_pools
     pool = torch.randperm(2 * rows, device="cuda")[:rows].view(requests, TOKENS).int()
     for step in range(STEPS):
+        if step == STEPS - 1:  # new weights, written in place as by a reload
+            for linear in (mixer.wqkv_gate, mixer.w_decay_beta, mixer.o_proj):
+                linear.weight.data.copy_(linear.weight.data.flip(1))
         step_slots, step_accepted = windows(requests, step, pool + 1)
         slots.copy_(step_slots)
         accepted.copy_(step_accepted)
