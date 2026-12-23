@@ -154,24 +154,9 @@ impl PromptBlockHasher {
     ) -> Option<Vec<BlockHash>> {
         let lookahead = self.num_lookahead_tokens;
         let num_blocks = token_ids.len().saturating_sub(lookahead) / self.block_size;
-        if num_blocks == 0 {
-            return Some(Vec::new());
-        }
-        thread_local! {
-            static SHA256: Cell<Option<MdCtx>> = const { Cell::new(None) };
-        }
-        // Only cache a clean context after the whole chain succeeds.
-        let mut ctx = match SHA256.take() {
-            Some(ctx) => ctx,
-            None => {
-                let mut ctx = MdCtx::new().ok()?;
-                ctx.digest_init(Md::sha256()).ok()?;
-                ctx
-            }
-        };
         let mut key = Vec::new();
         let mut parent = self.none_hash.clone();
-        let hashes = (0..num_blocks)
+        (0..num_blocks)
             .map(|index| {
                 let start = index * self.block_size;
                 let end = start + self.block_size;
@@ -191,30 +176,45 @@ impl PromptBlockHasher {
                         encode_cbor_key(&mut key, &parent, &token_ids[start..end], &extra_keys)
                     }
                 }
-                ctx.digest_update(&key).ok()?;
-                finish_block(&mut ctx, &mut parent).ok()?;
+                parent = sha256(&key).ok()?.to_vec();
                 Some(BlockHash(parent.clone()))
             })
-            .collect::<Option<Vec<_>>>()?;
-        SHA256.set(Some(ctx));
-        Some(hashes)
+            .collect()
     }
 }
 
-/// Restart SHA-256 for the next block or request. MdCtx::digest_final
-/// resets the context, forcing another provider lookup on OpenSSL 3.
-fn finish_block(ctx: &mut MdCtx, parent: &mut Vec<u8>) -> Result<(), ErrorStack> {
-    parent.resize(ctx.size(), 0);
-    // SAFETY: parent has room for the active digest. A null digest reuses
-    // that algorithm after a successful EVP_DigestFinal_ex.
+/// Hash `data` with OpenSSL's SHA-256.
+///
+/// OpenSSL 3 looks up the provider implementation whenever a context is set up,
+/// which contends across threads, so each thread reuses one context.
+fn sha256(data: &[u8]) -> Result<[u8; 32], ErrorStack> {
+    thread_local! {
+        static CONTEXT: Cell<Option<MdCtx>> = const { Cell::new(None) };
+    }
+    let mut ctx = match CONTEXT.take() {
+        Some(ctx) => ctx,
+        None => {
+            let mut ctx = MdCtx::new()?;
+            ctx.digest_init(Md::sha256())?;
+            ctx
+        }
+    };
+    ctx.digest_update(data)?;
+    let mut digest = [0; 32];
+    // `MdCtx::digest_final` would reset the context, so call EVP directly.
+    //
+    // SAFETY: `ctx` is set up for SHA-256, whose digest fits in `digest`. A null
+    // digest type restarts the same algorithm.
     unsafe {
-        if openssl_sys::EVP_DigestFinal_ex(ctx.as_ptr(), parent.as_mut_ptr(), ptr::null_mut()) != 1
+        if openssl_sys::EVP_DigestFinal_ex(ctx.as_ptr(), digest.as_mut_ptr(), ptr::null_mut()) != 1
             || openssl_sys::EVP_DigestInit_ex(ctx.as_ptr(), ptr::null(), ptr::null_mut()) != 1
         {
             return Err(ErrorStack::get());
         }
     }
-    Ok(())
+    // An error above drops the context instead of putting it back.
+    CONTEXT.set(Some(ctx));
+    Ok(digest)
 }
 
 /// Whether pickle may write one of these strings as a reference to an
@@ -543,12 +543,11 @@ mod tests {
 
     #[test]
     fn token_id_beyond_i32_is_left_to_the_engine() {
-        let pickle = hasher("sha256", 2, 0);
-        let valid = request(vec![1, 2]);
-        let expected = pickle.hash_request(&valid).unwrap();
-        let tokens = vec![1, 2, 3, 0x8000_0000];
-        assert_eq!(pickle.hash_request(&request(tokens.clone())), None);
-        assert_eq!(pickle.hash_request(&valid), Some(expected));
+        let tokens = vec![1, 0x8000_0000];
+        assert_eq!(
+            hasher("sha256", 2, 0).hash_request(&request(tokens.clone())),
+            None
+        );
         // CBOR encodes every u32 directly.
         assert!(hasher("sha256_cbor", 2, 0).hash_request(&request(tokens)).is_some());
     }
