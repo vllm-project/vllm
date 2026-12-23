@@ -14,6 +14,8 @@ from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 class EmulationNvFp4LinearKernel(NvFp4LinearKernel):
     """Software emulation fallback for NVFP4 (dequant → BF16 matmul)."""
 
+    backend = "emulation"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None

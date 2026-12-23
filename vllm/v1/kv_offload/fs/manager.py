@@ -3,11 +3,12 @@
 """Scheduler-side manager for direct device <-> filesystem offloading."""
 
 from collections import OrderedDict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Sequence
 
 from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     LoadStoreSpec,
     Locality,
     LookupResult,
@@ -95,25 +96,35 @@ class FSOffloadingManager(OffloadingManager):
 
     @override
     def commit_hits(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
-    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> CommittedHits | None:
         # Nothing to pin, and the bounded index may already have dropped a key
         # the lookup just found: trust the lookup, as a missing file fails the
         # load like any other read error.
         if not keys:
             return None
-        return dict.fromkeys(keys, CacheHitSource.DISK)
+        return CommittedHits(
+            dict.fromkeys(keys, CacheHitSource.DISK),
+            readable=not any(key in self._storing for key in keys),
+        )
 
     @override
     def prepare_load(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
     ) -> LoadStoreSpec:
         return FSLoadStoreSpec(list(keys))
 
     @override
     def prepare_store(
         self,
-        keys: Collection[OffloadKey],
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
@@ -158,16 +169,12 @@ class FSOffloadingManager(OffloadingManager):
                 )
                 if self._enable_events and transfer.success:
                     events.append(
-                        OffloadingEvent(
-                            keys=list(transfer.keys),
-                            medium=self.medium,
-                            removed=False,
+                        OffloadingEvent.stored(
+                            transfer.keys,
+                            transfer.positions,
+                            transfer.req_context,
+                            self.medium,
                             locality=self.locality,
-                            req_id=transfer.req_context.req_id,
-                            positions=[
-                                transfer.req_context.get_offload_key_position(key)
-                                for key in transfer.keys
-                            ],
                         )
                     )
             elif not transfer.success:
