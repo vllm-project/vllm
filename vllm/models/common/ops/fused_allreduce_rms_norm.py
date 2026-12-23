@@ -59,44 +59,45 @@ def fused_allreduce_rms_norm(
             return norm(hidden_states), hidden_states
         return norm(hidden_states, residual)
 
-    if flashinfer_trtllm_fused_allreduce_norm is not None:
-        ok, max_token_num = _can_use_flashinfer(hidden_states, tp_size)
-        if ok:
-            if residual is None:
-                residual = _zero_residual(hidden_states, max_token_num)
-            norm_out = torch.empty_like(hidden_states)
-            # With norm_out provided, the kernel writes the new residual
-            # (all_reduce(hidden_states) + residual) into the hidden_states
-            # buffer and the normalized result into norm_out.
-            flashinfer_trtllm_fused_allreduce_norm(
-                allreduce_in=hidden_states,
-                residual=residual,
-                rms_gamma=norm.weight,
-                rms_eps=norm.variance_epsilon,
-                world_size=tp_size,
-                weight_bias=0.0,  # standard RMSNorm (Gemma would use 1.0)
-                launch_with_pdl=True,
-                fp32_acc=True,
-                max_token_num=max_token_num,
-                pattern_code=_AR_RESIDUAL_RMS_NORM,
-                norm_out=norm_out,
-            )
-            return norm_out, hidden_states
+    if not torch.compiler.is_compiling():
+        if flashinfer_trtllm_fused_allreduce_norm is not None:
+            ok, max_token_num = _can_use_flashinfer(hidden_states, tp_size)
+            if ok:
+                if residual is None:
+                    residual = _zero_residual(hidden_states, max_token_num)
+                norm_out = torch.empty_like(hidden_states)
+                # With norm_out provided, the kernel writes the new residual
+                # (all_reduce(hidden_states) + residual) into the hidden_states
+                # buffer and the normalized result into norm_out.
+                flashinfer_trtllm_fused_allreduce_norm(
+                    allreduce_in=hidden_states,
+                    residual=residual,
+                    rms_gamma=norm.weight,
+                    rms_eps=norm.variance_epsilon,
+                    world_size=tp_size,
+                    weight_bias=0.0,  # standard RMSNorm (Gemma would use 1.0)
+                    launch_with_pdl=True,
+                    fp32_acc=True,
+                    max_token_num=max_token_num,
+                    pattern_code=_AR_RESIDUAL_RMS_NORM,
+                    norm_out=norm_out,
+                )
+                return norm_out, hidden_states
 
-    if current_platform.is_rocm():
-        from vllm._aiter_ops import rocm_aiter_ops
+        if current_platform.is_rocm():
+            from vllm._aiter_ops import rocm_aiter_ops
 
-        # decode-size inputs only: beyond the one-stage kernel's limits the
-        # fused op's two-stage variant is slower than all-reduce + norm
-        aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
-        if (
-            residual is not None
-            and aiter_ar is not None
-            and aiter_ar.use_1stage_fused_ar_rms(hidden_states)
-        ):
-            return rocm_aiter_ops.get_fused_allreduce_rmsnorm_op()(
-                hidden_states, residual, norm.weight, norm.variance_epsilon
-            )
+            # decode-size inputs only: beyond the one-stage kernel's limits the
+            # fused op's two-stage variant is slower than all-reduce + norm
+            aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
+            if (
+                residual is not None
+                and aiter_ar is not None
+                and aiter_ar.use_1stage_fused_ar_rms(hidden_states)
+            ):
+                return rocm_aiter_ops.get_fused_allreduce_rmsnorm_op()(
+                    hidden_states, residual, norm.weight, norm.variance_epsilon
+                )
 
     reduced = tensor_model_parallel_all_reduce(hidden_states)
     if residual is None:

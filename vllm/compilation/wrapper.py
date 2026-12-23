@@ -317,8 +317,9 @@ def reset_compile_wrapper(model: torch.nn.Module) -> None:
         model = model.model
     if not isinstance(model, TorchCompileWithNoGuardsWrapper):
         return
-    # model.do_not_compile is set by the @support_torch_compile decorator
-    if hasattr(model, "do_not_compile") and model.do_not_compile:
+    # model.do_not_compile is set by the @support_torch_compile decorator;
+    # subclasses that bypass the decorated __init__ also never set vllm_config.
+    if getattr(model, "do_not_compile", False) or not hasattr(model, "vllm_config"):
         return
     from vllm.compilation.counter import compilation_counter
 

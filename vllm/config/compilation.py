@@ -970,6 +970,7 @@ class CompilationConfig:
         "vllm::sparse_attn_indexer",
         "vllm::rocm_aiter_sparse_attn_indexer",
         "vllm::deepseek_v4_attention",
+        "vllm::deepseek_v32_sparse_indexer_and_attn",
         "vllm::hpc_rope_norm_forward",
         "vllm::step5_csa_attention",
     ]
@@ -1377,6 +1378,7 @@ class CompilationConfig:
                         self.pass_config.fuse_qk_norm_rope_kvcache = False
                     self.splitting_ops.append("vllm::unified_kv_cache_update")
                     self.splitting_ops.append("vllm::unified_mla_kv_cache_update")
+                    self.splitting_ops.append("vllm::deepseek_v32_fused_norm_rope")
 
             elif len(self.splitting_ops) == 0:
                 if (
