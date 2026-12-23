@@ -138,10 +138,12 @@ a failed load (`"fail"`, the default) or retry with local computation
 (`"recompute"`).
 
 A connector can override the policy for an admitted load by implementing
-`get_kv_load_failure_policy(request, *, end_token)`. For example, it can return
+`get_kv_load_failure_policy(request, end_token)`. For example, it can return
 `"fail"` for a required prefill handoff and `"recompute"` for an optional cache
 hit in the same batch. Returning `None` keeps the engine policy. The scheduler
-skips this hook on a cache miss.
+skips this hook when no external tokens are loaded (such as a lookup miss or
+full local prefix hit). Built-in connectors currently inherit the engine policy
+until they implement this hook.
 
 `MultiConnector` consults only the sources assigned to the request. For a
 range-aware load, any `"fail"` applies to the whole request. If all assigned

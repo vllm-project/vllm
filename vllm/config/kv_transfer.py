@@ -11,6 +11,7 @@ from vllm.config.utils import CompileFactors, config
 KVProducer = Literal["kv_producer", "kv_both"]
 KVConsumer = Literal["kv_consumer", "kv_both"]
 KVRole = Literal[KVProducer, KVConsumer]
+KVLoadFailurePolicy = Literal["recompute", "fail"]
 
 
 def hisparse_host_pool_gib(
@@ -114,7 +115,7 @@ class KVTransferConfig:
     enable_permute_local_kv: bool = False
     """Experiment feature flag to enable HND to NHD KV Transfer"""
 
-    kv_load_failure_policy: Literal["recompute", "fail"] = "fail"
+    kv_load_failure_policy: KVLoadFailurePolicy = "fail"
     """Policy for handling KV cache load failures.
     'recompute': reschedule the request to recompute failed blocks
     'fail': immediately fail the request with an error finish reason (default)"""

@@ -5,12 +5,16 @@ from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from math import lcm
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import torch
 
 from vllm.config import VllmConfig
-from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
+from vllm.config.kv_transfer import (
+    KVCacheAccess,
+    KVLoadFailurePolicy,
+    KVTransferConfig,
+)
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -23,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorWorkerMetadata,
     KVLoadRange,
     SupportsHMA,
+    resolve_kv_load_failure_policy,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -647,28 +652,27 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return self._resolve_plan_for_prefix(request, end_token).loaded_group_ids
 
     def get_kv_load_failure_policy(
-        self, request: "Request", *, end_token: int
-    ) -> Literal["fail", "recompute"] | None:
+        self, request: "Request", end_token: int
+    ) -> KVLoadFailurePolicy | None:
         if not self._range_load:
             chosen = self._requests_to_connector.get(request.request_id)
             if chosen is None:
                 return None
-            return self._connectors[chosen].get_kv_load_failure_policy(
-                request, end_token=end_token
-            )
+            child = self._connectors[chosen]
+            return resolve_kv_load_failure_policy(child, request, end_token)
 
-        # Commit the adopted plan now so even a deferred load uses the same
-        # sources, including children that supply only a sliding window.
-        if request.request_id not in self._load_plans:
+        plan = self._load_plans.get(request.request_id)
+        if plan is None or end_token <= plan.assignments[0].load_range.start_token:
             return None
         plan = self._resolve_plan_for_prefix(request, end_token)
-        self._load_plans[request.request_id] = plan
         can_recompute = bool(plan.assignments)
         for assignment in plan.assignments:
             child = self._connectors[assignment.connector_index]
-            policy = child.get_kv_load_failure_policy(
-                request, end_token=assignment.load_range.end_token
+            child_end = (
+                assignment.load_range.window_end_token
+                or assignment.load_range.end_token
             )
+            policy = resolve_kv_load_failure_policy(child, request, child_end)
             if policy == "fail":
                 return "fail"
             if policy != "recompute":
