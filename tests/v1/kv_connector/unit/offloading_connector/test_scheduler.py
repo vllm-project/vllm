@@ -79,7 +79,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_sliding_window_size_in_chunks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
-    _RequestEventContext,
+    RequestEventContext,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
@@ -6801,14 +6801,14 @@ def test_lazy_offers_loaded_chunks_at_overwrite(request_runner, async_scheduling
     assert set(loaded_keys) <= set(_offered_keys(offers, StoreTrigger.ON_OVERWRITE))
 
 
-def _first_request_event_context(runner) -> _RequestEventContext:
+def _first_request_event_context(runner) -> RequestEventContext:
     """The event snapshot that the first request's recorded chunks retain."""
     overwrite_map = _on_overwrite(runner.connector_scheduler)._overwrite_map
     chunk = next(
         chunk for chunks in overwrite_map.by_block.values() for chunk in chunks
     )
-    assert chunk.req_context is not None
-    return chunk.req_context
+    assert chunk.event_context is not None
+    return chunk.event_context
 
 
 def _run_first_request_then_take_its_blocks(
