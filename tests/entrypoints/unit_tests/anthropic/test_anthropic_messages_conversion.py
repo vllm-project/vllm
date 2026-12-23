@@ -1507,6 +1507,7 @@ class TestDetectMergeInlineSystem:
 
         assert isinstance(result, tuple)
         _, (prompt,) = result
+        assert prompt["type"] == "token"
         assert prompt["prompt_token_ids"] == tokenizer.encode(
             "system user user done", add_special_tokens=False
         )
