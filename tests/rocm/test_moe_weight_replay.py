@@ -55,7 +55,7 @@ INTERMEDIATE_SIZE = 256
 
 def _moe_topk_softmax_available() -> bool:
     try:
-        importlib.import_module("vllm._moe_C_stable_libtorch")
+        importlib.import_module("vllm._C")
     except ImportError:
         return False
     return hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "topk_softmax")
