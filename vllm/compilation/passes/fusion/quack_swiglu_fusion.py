@@ -29,7 +29,6 @@ from torch._higher_order_ops.auto_functionalize import auto_functionalized
 
 from vllm.config import VllmConfig
 from vllm.config.utils import Range
-from vllm.logger import init_logger
 
 from ..fx_utils import is_func
 from ..vllm_inductor_pass import (
@@ -39,8 +38,6 @@ from ..vllm_inductor_pass import (
     VllmPatternReplacement,
 )
 from .matcher_utils import MatcherSiluAndMul
-
-logger = init_logger(__name__)
 
 
 def _linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
