@@ -17,6 +17,7 @@
 # limitations under the License.
 from collections.abc import Iterable
 from itertools import islice
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -46,6 +47,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
 
+from .adapters import as_seq_cls_model
 from .interfaces import SupportsLoRA, SupportsPP
 from .utils import (
     AutoWeightsLoader,
@@ -440,3 +442,14 @@ class Gemma3ForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+
+if TYPE_CHECKING:
+    _Gemma3TextForSequenceClassificationBase = Gemma3ForCausalLM
+else:
+    _Gemma3TextForSequenceClassificationBase = as_seq_cls_model(Gemma3ForCausalLM)
+
+
+class Gemma3TextForSequenceClassification(_Gemma3TextForSequenceClassificationBase):
+    # This class sets the correct attention type through Gemma3TextModelConfig.
+    pass
