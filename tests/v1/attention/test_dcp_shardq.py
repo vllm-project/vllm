@@ -639,7 +639,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 layer.bind_kv_cache(
                     torch.empty(1, 1, MLA_BLOCK, mla_bytes, dtype=torch.uint8).cuda()
                 )
-            assert builder.plan_context is not None
+            assert builder.dcp_shardq is not None
             # The push kernel's key holds the whole indexer entry.
             push_key = dict(
                 world=world, mla_token_bytes=mla_bytes, index_token_bytes=INDEX_ENTRY
@@ -765,7 +765,6 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 # rank's prefill tokens after the decode tokens, which it
                 # scores on the DCP path in place.
                 score(inputs, metadata, index_metadata)
-                assert shardq.local_token_ids is not None
                 local = num_decode_tokens + shardq.local_token_ids
                 num_scored = num_decode_tokens + len(shardq.local_token_ids)
                 decode_topk = topk_buffer[:num_decode_tokens].clone()

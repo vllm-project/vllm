@@ -409,11 +409,7 @@ def test_prefill_shardq_rows_match_replicated(monkeypatch):
     outputs = []
     for use_shardq in (False, True):
         config.compilation_config.static_forward_context = {
-            "indexer": SimpleNamespace(
-                token_sharded_groups=shardq.ATTENTION_ONLY
-                if use_shardq
-                else frozenset(),
-            )
+            "indexer": SimpleNamespace(use_shardq=use_shardq)
         }
         metadata = DeepseekV32IndexerMetadataBuilder(
             kv_cache_spec=MLAAttentionSpec(
@@ -425,7 +421,7 @@ def test_prefill_shardq_rows_match_replicated(monkeypatch):
             block_table_width=length // 64,
         ).build(0, common)
         assert metadata.prefill is not None
-        indices = metadata.query_rows
+        indices = metadata.prefill.shardq_gather_indices
         metadata.prefill = prepare_prefill_metadata(metadata.prefill, 1, 0, 1)
         out = torch.empty((length, topk), device="cuda", dtype=torch.int32)
         with set_forward_context({"indexer": metadata}, config):

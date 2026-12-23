@@ -279,11 +279,13 @@ class KimiK3DSAIndexer(nn.Module):
         )
         return index_q, index_k
 
-    def _query_rows(self) -> torch.Tensor | None:
-        """The step's tokens an attention PCP step scores on this rank (see
-        DeepseekV32IndexerMetadata.query_rows), or None outside such steps and
-        in cudagraph capture or replay: a graph would bake in the capture
-        batch's row count and the address of its rows tensor."""
+    def _shardq_indexer_rows(self) -> torch.Tensor | None:
+        """The rows a ShardQ step scores on this rank (decode rows, then this
+        rank's prefill tokens; see shardq_gather_indices), or None outside
+        ShardQ steps and in cudagraph capture or replay: a graph would bake in
+        the capture batch's row count and the address of its rows tensor."""
+        if not getattr(self.k_cache, "use_shardq", False):
+            return None
         forward_context = get_forward_context()
         if (
             forward_context.cudagraph_runtime_mode != CUDAGraphMode.NONE
@@ -293,9 +295,14 @@ class KimiK3DSAIndexer(nn.Module):
         attn_metadata = forward_context.attn_metadata
         if not isinstance(attn_metadata, dict):
             return None
-        if dcp_shardq := dcp_shardq_context(forward_context, self.k_cache.prefix):
-            return dcp_shardq[1].gather_indices
-        return getattr(attn_metadata.get(self.k_cache.prefix), "query_rows", None)
+        prefill = getattr(attn_metadata.get(self.k_cache.prefix), "prefill", None)
+        if prefill is None:
+            return None
+        if prefill.shardq_gather_indices is not None:
+            return prefill.shardq_gather_indices
+        # Under DCP the MLA layer's gathered context plans the tokens.
+        dcp_shardq = dcp_shardq_context(forward_context, self.k_cache.prefix)
+        return None if dcp_shardq is None else dcp_shardq[1].gather_indices
 
     def _fused_k_insert(self, index_k: torch.Tensor, num_tokens: int) -> None:
         attn_metadata = get_forward_context().attn_metadata
@@ -333,9 +340,9 @@ class KimiK3DSAIndexer(nn.Module):
             # q_lora_rank is None: MultiHeadLatentAttention.forward_native
             # passes q_c=None, so the indexer query reads hidden_states.
             index_q_input = hidden_states
-        # An attention PCP step scores this rank's rows only: project and
-        # quantize the query of just those (the op detects the compact query).
-        rows = self._query_rows() if self.use_fused_k_insert else None
+        # A ShardQ step scores this rank's rows only: project and quantize the
+        # query of just those (the op detects the compact query).
+        rows = self._shardq_indexer_rows() if self.use_fused_k_insert else None
         if rows is not None:
             index_q_input = index_q_input[rows]
         index_q = self.wq_index(index_q_input)[0].view(
@@ -677,6 +684,13 @@ class KimiK3DSAAttention(nn.Module):
         indexer = self.dsa_indexer
         if not indexer.use_pcp:
             indexer.dense_mha_metadata_layer_name = self.mla_attn.mla_attn.layer_name
+        # ShardQ (sparse_mla_shard_q): the indexer is not an indexer_op, so
+        # its cache follows the MLA layer's split here.
+        if self.mla_attn.mla_attn.use_shardq:
+            indexer.k_cache.use_shardq = True
+            # Under DCP the indexer gathers the MLA layer's context too.
+            indexer.k_cache.shardq_layer_name = self.mla_attn.mla_attn.layer_name
+            self.mla_attn.mla_attn.shardq_index_entry_bytes = indexer.k_cache.head_dim
 
         offload = vllm_config.offload_config
         self.weights_offloaded = (

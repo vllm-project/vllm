@@ -655,21 +655,13 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
         rows = torch.arange(int(qsl[-1]), dtype=torch.int64)
         return first_ctx[req_of_row] + rows - qsl.to(torch.int64)[req_of_row]
 
-    def _build_batch(
+    def build(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
-        separate_prefill_start: int | None = None,
-        prefill_topk_start: int | None = None,
     ) -> FlashInferMLASparseSM90Metadata:
-        metadata = super()._build_batch(
-            common_prefix_len,
-            common_attn_metadata,
-            fast_build,
-            separate_prefill_start,
-            prefill_topk_start,
-        )
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
         assert isinstance(metadata, FlashInferMLASparseSM90Metadata)
         # Plan outside any CUDA graph capture; captured runs read the
         # refreshed buffers.
@@ -682,16 +674,21 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
         ):
             num_rows = metadata.num_decode_tokens
             kv_lens = kv_lens[:num_rows]
-        if prefill_topk_start is not None:
+        if (prefill_batch := metadata.prefill_batch) is not None:
             assert self.shardq_state is not None
-            metadata.state = metadata.prefill_state = self.shardq_state
+            num_rows = prefill_batch.num_decode_tokens
+            batch = prefill_batch.exchange
+            local = prefill_batch.attn_metadata
+            local.state = local.prefill_state = self.shardq_state
             self._plan(
-                self.shardq_state, kv_lens, None, exact, common_attn_metadata, metadata
+                self.shardq_state,
+                kv_lens[num_rows:][torch.from_numpy(batch.local_token_ids_cpu)],
+                batch.local_token_ids + num_rows,
+                exact,
+                common_attn_metadata,
+                metadata,
             )
-            return metadata
-        if separate_prefill_start is not None:
             # Only the decode prefix uses the main plan.
-            num_rows = separate_prefill_start
             kv_lens = kv_lens[:num_rows]
             if num_rows == 0:
                 return metadata
@@ -874,12 +871,7 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
         # return_valid_counts=True keeps the compacted-prefix layout: valid
         # entries at [0, valid_count), -1 past it — exactly the prefix the
         # planned per-row lengths address.
-        if (
-            self.use_index_group_remap is not None
-            and self.use_index_group_remap()
-            # Prefill rows attending as their own batch convert per layer.
-            and not attn_metadata.topk_start
-        ):
+        if self.use_index_group_remap is not None and self.use_index_group_remap():
             topk_slots, _ = self._convert_logical_to_physical_topk(
                 topk_indices,
                 attn_metadata,

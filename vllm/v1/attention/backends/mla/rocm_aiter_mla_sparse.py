@@ -990,7 +990,7 @@ class ROCMAiterMLASparseMetadataBuilder(
         self.paged_kv_indptr = torch.zeros(
             [max_num_batched_tokens + 1], dtype=torch.int32, device=device
         )
-        if self.token_sharded_groups:
+        if self.use_shardq:
             self._shardq_kv_indptr = torch.zeros_like(self.paged_kv_indptr)
 
         # ----- Persistent MLA metadata buffers -----
@@ -1080,23 +1080,15 @@ class ROCMAiterMLASparseMetadataBuilder(
         )
         return min(ideal_splits, self._num_compute_units)
 
-    def _build_batch(
+    def build(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
-        separate_prefill_start: int | None = None,
-        prefill_topk_start: int | None = None,
     ) -> ROCMAiterMLASparseMetadata:
-        metadata = super()._build_batch(
-            common_prefix_len,
-            common_attn_metadata,
-            fast_build,
-            separate_prefill_start,
-            prefill_topk_start,
+        metadata = super().build(
+            common_prefix_len, common_attn_metadata, fast_build=fast_build
         )
-        if prefill_topk_start is not None:
-            return self._build_rank_local_metadata(common_attn_metadata, metadata)
         use_dense_prefill = (
             metadata.prefill is not None
             and metadata.prefill.route is SparseMLAPrefillRoute.DENSE_MHA
@@ -1263,6 +1255,8 @@ class ROCMAiterMLASparseMetadataBuilder(
             metadata.pcp_dcp_prefill_chunks = self._build_pcp_dcp_prefill_chunks(
                 common_attn_metadata, num_decodes
             )
+        if metadata.prefill_batch is not None and not dcp:
+            self._build_prefill_batch_metadata(metadata)
         return metadata
 
     def _build_pcp_dcp_prefill_chunks(
@@ -1311,33 +1305,28 @@ class ROCMAiterMLASparseMetadataBuilder(
             )
         return chunks
 
-    def _build_rank_local_metadata(
-        self,
-        common_attn_metadata: CommonAttentionMetadata,
-        metadata: ROCMAiterMLASparseMetadata,
-    ) -> ROCMAiterMLASparseMetadata:
-        """Build paged KV metadata for this rank's prefill tokens after the
-        decode prefix, whose indices are remapped by the decode call."""
-        cam = common_attn_metadata
-        num_rows = int(cam.query_start_loc_cpu[cam.num_reqs])
+    def _build_prefill_batch_metadata(
+        self, metadata: ROCMAiterMLASparseMetadata
+    ) -> None:
+        """Narrows the paged KV fields to this rank's attention PCP tokens."""
+        assert metadata.prefill_batch is not None
+        assert metadata.paged_kv_indptr is not None
+        num_decode_tokens = metadata.prefill_batch.num_decode_tokens
+        local = metadata.prefill_batch.attn_metadata
+        rows = metadata.prefill_batch.exchange.local_token_ids + num_decode_tokens
+        num_rows = rows.shape[0]
         indptr = self._shardq_kv_indptr[: num_rows + 1]
-        sparse_seqlen = generate_sparse_seqlen_triton(
-            cam.seq_lens[: cam.num_reqs],
-            cam.query_start_loc[: cam.num_reqs + 1],
-            self.topk_tokens,
-            num_rows,
-            cam.max_query_len,
-        )
-        torch.cumsum(sparse_seqlen, dim=0, out=indptr[1:])
-        start = metadata.topk_start * self.topk_tokens
-        metadata.paged_kv_indices = self.paged_kv_indices[
+        torch.cumsum(metadata.paged_kv_indptr.diff()[rows], dim=0, out=indptr[1:])
+        # Past the decode tokens' entries, which the decode call remaps.
+        start = num_decode_tokens * self.topk_tokens
+        local.paged_kv_indices = self.paged_kv_indices[
             start : start + num_rows * self.topk_tokens
         ]
-        metadata.paged_kv_indptr = indptr
-        metadata.qo_indptr = self.qo_indptr[: num_rows + 1]
-        metadata.paged_kv_last_page_len = self.paged_kv_last_page_len[:num_rows]
-        metadata.attn_out_dtype = self.model_dtype
-        return metadata
+        local.paged_kv_indptr = indptr
+        local.qo_indptr = self.qo_indptr[: num_rows + 1]
+        local.paged_kv_last_page_len = self.paged_kv_last_page_len[:num_rows]
+        local.num_actual_tokens = num_rows
+        local.attn_out_dtype = self.model_dtype
 
 
 class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):

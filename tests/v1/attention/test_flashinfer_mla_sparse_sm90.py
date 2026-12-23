@@ -200,7 +200,7 @@ def test_builder_plans_only_rows_dispatched_to_mqa(monkeypatch, route, num_decod
     metadata.num_decode_tokens = num_decodes
     monkeypatch.setattr(
         sm90_mod.FlashInferMLASparseMetadataBuilder,
-        "_build_batch",
+        "build",
         lambda *_args, **_kwargs: metadata,
     )
     cam = SimpleNamespace(
@@ -214,7 +214,7 @@ def test_builder_plans_only_rows_dispatched_to_mqa(monkeypatch, route, num_decod
         positions=None,
     )
 
-    result = builder._build_batch(0, cam)
+    result = builder.build(0, cam)
 
     assert result.state is builder.state
     expected_lens = [1402] if num_decodes else []
@@ -336,7 +336,7 @@ def test_builder_plans_hisparse_prefill_rows_separately(
     metadata.num_decode_tokens = num_decodes
     monkeypatch.setattr(
         sm90_mod.FlashInferMLASparseMetadataBuilder,
-        "_build_batch",
+        "build",
         lambda *_args, **_kwargs: metadata,
     )
     lens = list(range(10, 10 + num_tokens))
@@ -347,7 +347,7 @@ def test_builder_plans_hisparse_prefill_rows_separately(
         lambda _: (num_tokens, torch.tensor(lens, dtype=torch.int32), False),
     )
 
-    result = builder._build_batch(0, cam)
+    result = builder.build(0, cam)
 
     split = 0 < num_decodes < num_tokens
     first = lens[:num_decodes] if split else lens
@@ -831,45 +831,43 @@ def test_shardq_reads_rank_local_topk_after_decodes(monkeypatch):
 
 @pytest.mark.parametrize("num_decode", [0, 1])
 def test_attention_pcp_plans_prefill_separately(monkeypatch, num_decode):
-    """Only the rank-local prefill batch uses the all-heads PCP plan."""
+    """The all-heads plan bounds this rank's tokens at their batch positions;
+    the main plan keeps only the decode prefix."""
     builder = object.__new__(FlashInferMLASparseSM90Builder)
     builder.state = state = FakeState(TOPK)
     builder.prefill_state = None
     builder._adaptive_verification = False
     builder.shardq_state = shardq_state = FakeState(TOPK)
     meta_cls = sm90_mod.FlashInferMLASparseSM90Metadata
-
-    def build_batch(self, common_prefix_len, cam, *args):
-        meta = object.__new__(meta_cls)
-        meta.prefill = None
-        meta.num_decode_tokens = 0
-        meta.req_id_per_token = torch.zeros(int(cam.query_start_loc_cpu[-1]))
-        return meta
-
+    meta, local = object.__new__(meta_cls), object.__new__(meta_cls)
+    meta.prefill = None
+    meta.num_decode_tokens = num_decode
+    meta.req_id_per_token = torch.zeros(6 + num_decode)
+    rows = torch.tensor([0, 2, 5])
+    meta.prefill_batch = SimpleNamespace(
+        num_decode_tokens=num_decode,
+        attn_metadata=local,
+        exchange=SimpleNamespace(
+            local_token_ids=rows, local_token_ids_cpu=rows.numpy()
+        ),
+    )
     monkeypatch.setattr(
-        sm90_mod.FlashInferMLASparseMetadataBuilder, "_build_batch", build_batch
+        sm90_mod.FlashInferMLASparseMetadataBuilder, "build", lambda *_: meta
     )
     step = SimpleNamespace(
         num_reqs=2 + num_decode,
         query_start_loc_cpu=torch.tensor([0, 1, 4, 7] if num_decode else [0, 3, 6]),
         seq_lens_cpu_upper_bound=torch.tensor(([1] if num_decode else []) + [10, 20]),
     )
-    meta = builder._build_batch(0, step, separate_prefill_start=num_decode)
+    assert builder.build(0, step) is meta
+    assert local.state is shardq_state
+    ((n, lens),) = shardq_state.plan_calls
+    assert n == 3 and lens.tolist() == [8, 10, 20]
+    assert torch.equal(shardq_state.row_ids, rows + num_decode)
     assert len(state.plan_calls) == num_decode
     if num_decode:
         assert meta.state is state
         assert state.plan_calls[0][1].tolist() == [1]
-    # The rank owns runs of one and two prefill tokens.
-    prefill = SimpleNamespace(
-        num_reqs=2,
-        query_start_loc_cpu=torch.tensor([0, 1, 3]),
-        seq_lens_cpu_upper_bound=torch.tensor([8, 20]),
-    )
-    meta = builder._build_batch(0, prefill, prefill_topk_start=num_decode)
-    assert meta.state is shardq_state
-    ((n, lens),) = shardq_state.plan_calls
-    assert n == 3 and lens.tolist() == [8, 19, 20]
-    assert shardq_state.row_ids is None
 
 
 @pytest.mark.skipif(

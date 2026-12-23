@@ -594,8 +594,7 @@ def dcp_shardq_context(
         return None
     mla_metadata = forward_context.attn_metadata[mla_layer_name]
     assert isinstance(mla_metadata, MLACommonMetadata)
-    batch = mla_metadata.prefill_batch
-    gathered_context = None if batch is None else batch.context
+    gathered_context = mla_metadata.dcp_gathered_context
     if gathered_context is None:
         return None
     return mla_layer_name, gathered_context
@@ -865,7 +864,7 @@ def sparse_attn_indexer(
         prefill_chunks = prefill_metadata.chunks
         prefill_kv_cache = kv_cache
         prefill_dcp_world_size = dcp_world_size
-        indices = attn_metadata_narrowed.query_rows
+        indices = prefill_metadata.shardq_gather_indices
         if dcp_world_size > 1 and (
             dcp_shardq := dcp_shardq_context(forward_context, k_cache_prefix)
         ):
@@ -919,8 +918,8 @@ def sparse_attn_indexer(
             scales_spec,
             *gather_specs,
         )
-        if pcp_chunks:
-            prefill_dcp_world_size = 1
+        # Under ShardQ the chunks index the shardq_gather_indices tokens. The
+        # caller may have computed the query and weights of just those.
         prefill_q, prefill_q_scale, prefill_weights = q_quant, q_scale, weights
         assert indices is None or candidate_blocks is None
         if indices is not None and q_quant.shape[0] != indices.shape[0]:
@@ -1146,18 +1145,21 @@ def sparse_attn_indexer(
                             topk_tokens,
                         )
 
-            _merge_dcp_topk_global(
-                logits,
-                topk_indices,
-                topk_tokens,
-                dcp_rank,
-                prefill_dcp_world_size,
-                cp_kv_cache_interleave_size,
-                row_starts=row_starts,
-                logits_dtype=logits_dtype,
-                num_positions=max_model_len,
-                direct_max_rows=dcp_direct_topk_max_rows,
-            )
+            if deinterleave_idx is None:
+                # Under the PCP path the top-k already ran over the whole
+                # context.
+                _merge_dcp_topk_global(
+                    logits,
+                    topk_indices,
+                    topk_tokens,
+                    dcp_rank,
+                    prefill_dcp_world_size,
+                    cp_kv_cache_interleave_size,
+                    row_starts=row_starts,
+                    logits_dtype=logits_dtype,
+                    num_positions=max_model_len,
+                    direct_max_rows=dcp_direct_topk_max_rows,
+                )
             # Free this chunk's logits before the next chunk allocates its own.
             del logits
 

@@ -19,15 +19,6 @@ class RankSegments(NamedTuple):
     offsets: np.ndarray
     lengths: np.ndarray
 
-    def prepend_requests(self, lengths: np.ndarray) -> "RankSegments":
-        """Keep leading requests whole on this rank."""
-        n = len(lengths)
-        return RankSegments(
-            np.concatenate((np.arange(n), self.request_indices + n)),
-            np.concatenate((np.zeros_like(lengths), self.offsets)),
-            np.concatenate((lengths, self.lengths)),
-        )
-
     def fill_query_start_loc(self, out: np.ndarray) -> None:
         """Write cumulative token counts, repeating the last for padded requests."""
         n = len(self.lengths)
@@ -51,14 +42,8 @@ class QueryPartition:
     def token_counts(self) -> np.ndarray:
         return self.lengths.sum(axis=(1, 2))
 
-    def rank_segments(self, rank: int, *, merge_adjacent: bool = False) -> RankSegments:
+    def rank_segments(self, rank: int) -> RankSegments:
         offsets, lengths = self.offsets[rank], self.lengths[rank]
-        if merge_adjacent and lengths.shape[1] == 2:
-            # Attention can process contiguous chunks as a single query.
-            adjacent = offsets[:, 0] + lengths[:, 0] == offsets[:, 1]
-            lengths = lengths.copy()
-            lengths[adjacent, 0] += lengths[adjacent, 1]
-            lengths[adjacent, 1] = 0
         req, chunk = np.nonzero(lengths)
         return RankSegments(
             self.request_order[req], offsets[req, chunk], lengths[req, chunk]

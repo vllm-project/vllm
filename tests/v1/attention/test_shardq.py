@@ -35,7 +35,7 @@ from vllm.v1.attention.ops.pcp import contiguous_partition, zigzag_partition
 from vllm.v1.attention.ops.shardq import (
     allocate_shardq_buffers,
     build_attention_pcp_batch,
-    can_use_sequence_parallel,
+    can_use_sequence_parallel_shardq,
     remap_parallelism,
 )
 
@@ -80,7 +80,8 @@ def test_sp_shardq_requires_matching_projection_layout(
         max_prefill_cudagraph_capture_tokens=prefill_limit,
         max_cudagraph_capture_size=capture_limit,
     )
-    assert can_use_sequence_parallel(metadata, compilation, 2) == expected
+    assert can_use_sequence_parallel_shardq(True, metadata, compilation, 2) == expected
+    assert not can_use_sequence_parallel_shardq(False, metadata, compilation, 2)
 
 
 def _single_request(tokens: int, input_tokens: int, device: torch.device):
@@ -150,10 +151,10 @@ def _sp_projection_round_trip(rank, world, rendezvous, model_path):
                 batch = build_attention_pcp_batch(
                     _single_request(tokens, tokens, device),
                     config,
-                    token_sharded_groups=frozenset({q_proj, attention}),
+                    sequence_parallel=True,
                 )
                 assert batch is not None
-                assert batch.query_rows is None
+                assert batch.sequence_parallel
                 local_q = full_proj(local)[0].view(-1, 8, 4)
                 local_q = local_q[: batch.num_tokens_per_rank[rank]]
                 assert remap_parallelism(local_q, q_proj, attention, batch) is local_q
@@ -179,7 +180,7 @@ def _sp_projection_round_trip(rank, world, rendezvous, model_path):
                 batch = build_attention_pcp_batch(
                     _single_request(tokens, padded_tokens, device),
                     config,
-                    token_sharded_groups=frozenset({q_proj, attention}),
+                    sequence_parallel=True,
                 )
                 assert batch is not None
                 # Unique, exactly representable rows expose lost or mislabeled Q.
@@ -187,7 +188,7 @@ def _sp_projection_round_trip(rank, world, rendezvous, model_path):
                 hidden[tokens:] = -1
                 hidden = hidden[:, None].expand(-1, 8).contiguous()
                 local = sp_shard(hidden)
-                if q_proj in batch.token_sharded_groups:
+                if batch.sequence_parallel:
                     q = full_proj(local)[0].view(-1, 8, 4)
                     q = q[: batch.num_tokens_per_rank[rank]]
                 else:
@@ -205,7 +206,7 @@ def _sp_projection_round_trip(rank, world, rendezvous, model_path):
                     rtol=0,
                     atol=0,
                 )
-                assert (q_proj in batch.token_sharded_groups) == (tokens != 2000)
+                assert batch.sequence_parallel == (tokens != 2000)
         finally:
             destroy_model_parallel()
             destroy_distributed_environment()
@@ -341,18 +342,12 @@ def test_build_attention_pcp_batch_uses_hisparse_builder_boundary(
 
 
 def test_build_attention_pcp_batch_uses_drafting_extra_slots(monkeypatch):
-    """Keep device-side draft boundaries when an extra slot allows five tokens."""
+    """A five-token request is still a decode when drafting has one extra slot."""
     vllm_config = _pcp_config(monkeypatch, 4, 1, 1024, 2048, 3)
     vllm_config.speculative_config.max_num_new_slots_for_drafting = 1
-    step = _cpu_step([5, 3, 4096])
-    step.query_start_loc = step.query_start_loc_cpu.clone()
-    step.query_start_loc[1] = 4
-    split = build_attention_pcp_batch(step, vllm_config)
+    split = build_attention_pcp_batch(_cpu_step([5, 3, 4096]), vllm_config)
     assert split is not None
     assert split.num_decode_tokens == 8
-    local = split.common_attn_metadata
-    assert local.query_start_loc_cpu[:3].tolist() == [0, 5, 8]
-    assert local.query_start_loc[:3].tolist() == [0, 4, 8]
 
 
 # Two decodes, then requests of 8 tokens after 100 and 4 after 16.
@@ -360,74 +355,31 @@ _STEP = BatchSpec(seq_lens=[50, 60, 108, 20], query_lens=[1, 1, 8, 4])
 
 
 @pytest.mark.parametrize(
-    "rank,sequence_parallel,rows,query_start_loc,seq_lens,query_rows",
+    "rank,sequence_parallel,tokens",
     [
         # Zigzag over 2 ranks: rank 0 owns the first and last quarter of each
-        # request, a row per contiguous run.
-        (
-            0,
-            False,
-            [0, 1, 2, 2, 3, 3],
-            [0, 1, 2, 4, 6, 7, 8],
-            [50, 60, 102, 108, 17, 20],
-            [0, 1, 2, 3, 8, 9, 10, 13],
-        ),
-        # Rank 1's two middle quarters form one row per request.
-        (
-            1,
-            False,
-            [0, 1, 2, 3],
-            [0, 1, 2, 6, 8],
-            [50, 60, 106, 19],
-            [0, 1, 4, 5, 6, 7, 11, 12],
-        ),
-        # Sequence parallel: rank 0 owns the step's first half, decodes
-        # included, and the query arrives split.
-        (0, True, [0, 1, 2], [0, 1, 2, 7], [50, 60, 105], None),
-        (1, True, [2, 3], [0, 3, 7], [108, 20], None),
+        # request, counted from the first prefill token.
+        (0, False, [0, 1, 6, 7, 8, 11]),
+        (1, False, [2, 3, 4, 5, 9, 10]),
+        # Sequence parallel: halves of the whole step, decodes included.
+        (0, True, [0, 1, 2, 3, 4, 5, 6]),
+        (1, True, [7, 8, 9, 10, 11, 12, 13]),
     ],
 )
-def test_attention_pcp_batch_rank_local_rows(
-    monkeypatch, rank, sequence_parallel, rows, query_start_loc, seq_lens, query_rows
-):
-    """The rank-local batch keeps the decode rows, then a row per run of this
-    rank's tokens of a request, each attending its request's context up to its
-    last token, while the KV writes keep the step's slot mapping."""
+def test_attention_pcp_batch_token_ids(monkeypatch, rank, sequence_parallel, tokens):
+    """Each rank owns whole zigzag chunks after the head-sharded decodes, or
+    its contiguous share of the step when the query projection splits it."""
     vllm_config = _pcp_config(monkeypatch, 2, rank, 1, 64)
     step = create_common_attn_metadata(_STEP, 16, torch.device("cpu"))
-    groups = shardq.ATTENTION_ONLY
-    if sequence_parallel:
-        groups = groups | {ParallelGroup.Q_PROJ}
-    batch = build_attention_pcp_batch(step, vllm_config, groups)
+    batch = build_attention_pcp_batch(step, vllm_config, sequence_parallel)
     assert batch is not None
-    assert (ParallelGroup.Q_PROJ in batch.token_sharded_groups) == sequence_parallel
-    index = build_attention_pcp_batch(step, vllm_config, groups, exchange_tokens=False)
-    assert index is not None and index.token_ids is None
-    torch.testing.assert_close(index.query_rows, batch.query_rows)
-    np.testing.assert_array_equal(index.row_requests, batch.row_requests)
+    assert batch.sequence_parallel == sequence_parallel
     num_decodes = 0 if sequence_parallel else 2
     assert (batch.num_decodes, batch.num_decode_tokens) == (num_decodes,) * 2
-    assert batch.num_tokens_per_rank == ([7, 7] if sequence_parallel else [6, 6])
-    local = batch.common_attn_metadata
-    np.testing.assert_array_equal(batch.row_requests, rows)
-    np.testing.assert_array_equal(local.req_idx, rows)
-    assert local.num_reqs == len(rows)
-    assert local.num_actual_tokens == query_start_loc[-1]
-    assert local.max_query_len == max(np.diff(query_start_loc))
-    for qsl in (local.query_start_loc, local.query_start_loc_cpu):
-        assert qsl.tolist() == query_start_loc
-    for lens in (local.seq_lens, local.seq_lens_cpu_upper_bound):
-        assert lens is not None and lens.tolist() == seq_lens
-    assert torch.equal(local.block_table_tensor, step.block_table_tensor[rows])
-    assert local.slot_mapping is step.slot_mapping
-    if query_rows is None:
-        assert batch.query_rows is None
-    else:
-        assert batch.query_rows is not None
-        assert batch.query_rows.tolist() == query_rows
-        # The decode tokens stay in place, then this rank's.
-        assert batch.local_token_ids is not None
-        assert (batch.local_token_ids + num_decodes).tolist() == query_rows[2:]
+    assert batch.num_tokens_per_rank == [len(tokens)] * 2
+    assert batch.local_token_ids.tolist() == tokens
+    assert batch.local_token_ids_cpu.tolist() == tokens
+    assert sorted(batch.token_ids.tolist()) == list(range(2 * len(tokens)))
 
 
 def _round_trip(
@@ -468,9 +420,8 @@ def _round_trip(
                 local_heads[num_decode_tokens:], q_proj, attention, batch
             )
             # Bitwise, as the exchanges only move bytes (and fp8 lacks
-            # torch.equal). The rank-local batch queries the same tokens.
-            assert batch.query_rows is not None
-            expected = full[batch.query_rows[num_decode_tokens:]]
+            # torch.equal).
+            expected = full[batch.local_token_ids + num_decode_tokens]
             assert torch.equal(sharded.view(torch.uint8), expected.view(torch.uint8))
             # Attention outputs are a head-padded slice; unshard reads its
             # strides.
@@ -495,21 +446,18 @@ def test_shard_q_round_trip(tmp_path, use_sm, q_dtype, num_decode_tokens):
     _run_round_trip(tmp_path, _round_trip, use_sm, q_dtype, num_decode_tokens)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_indexer_build_survives_next_build(monkeypatch):
-    """Building the next step must not change a step's still-queued uploads."""
+def _indexer_builder(monkeypatch, sequence_parallel=False, rank=0):
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerMetadataBuilder,
     )
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    device = torch.device("cuda")
     config = create_vllm_config(max_model_len=8192)
     config.model_config.hf_text_config.index_topk = 2048
     config.attention_config.sparse_mla_shard_q_min_tokens = 1024
     config.attention_config.sparse_mla_shard_q_min_avg_context = None
     config.compilation_config.static_forward_context = {
-        "indexer": SimpleNamespace(token_sharded_groups=shardq.ATTENTION_ONLY),
+        "indexer": SimpleNamespace(use_shardq=True, use_sp_shardq=sequence_parallel),
     }
     config.parallel_config.prefill_context_parallel_group_sizes = {
         ParallelGroup.ATTENTION: 2
@@ -517,17 +465,60 @@ def test_indexer_build_survives_next_build(monkeypatch):
     monkeypatch.setattr(
         shardq,
         "get_pcp_group",
-        lambda _: SimpleNamespace(world_size=2, rank_in_group=0),
+        lambda _: SimpleNamespace(world_size=2, rank_in_group=rank),
     )
-    builder = DeepseekV32IndexerMetadataBuilder(
+    return DeepseekV32IndexerMetadataBuilder(
         kv_cache_spec=MLAAttentionSpec(
             block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
         ),
         layer_names=["indexer"],
         vllm_config=config,
-        device=device,
+        device=torch.device("cuda"),
         block_table_width=128,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_indexer_scores_rank_tokens_over_their_contexts(
+    monkeypatch, rank, sequence_parallel
+):
+    """A rank's compact rows see the same keys as their tokens do unsplit."""
+    step = create_common_attn_metadata(
+        BatchSpec(seq_lens=[50, 8192, 4096], query_lens=[1, 3000, 1201]),
+        64,
+        torch.device("cuda"),
+    )
+    lens = step.seq_lens.repeat_interleave(torch.tensor([1, 3000, 1201]).cuda())
+    ends = step.query_start_loc[1:].repeat_interleave(
+        torch.tensor([1, 3000, 1201]).cuda()
+    )
+    context = lens - ends + torch.arange(4202, device="cuda") + 1
+    metadata = _indexer_builder(monkeypatch, sequence_parallel, rank).build(0, step)
+    assert metadata.prefill is not None
+    batch = metadata.prefill.shardq_split
+    assert batch is not None and batch.sequence_parallel == sequence_parallel
+    start = batch.num_decode_tokens
+    rows = torch.cat((torch.arange(start).cuda(), batch.local_token_ids + start))
+    covered = metadata.num_decode_tokens
+    for chunk in metadata.prefill.chunks:
+        assert chunk.token_start == covered
+        covered = chunk.token_end
+        torch.testing.assert_close(
+            chunk.cu_seqlen_ke - chunk.cu_seqlen_ks,
+            context[rows[chunk.token_start : chunk.token_end]].int(),
+            rtol=0,
+            atol=0,
+        )
+    assert covered == len(rows)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_indexer_build_survives_next_build(monkeypatch):
+    """Building the next step must not change a step's still-queued uploads."""
+    device = torch.device("cuda")
+    builder = _indexer_builder(monkeypatch)
     # On the device up front: a blocking copy would drain the queue below.
     steps = [
         create_common_attn_metadata(
@@ -540,7 +531,7 @@ def test_indexer_build_survives_next_build(monkeypatch):
         """What the step's forward reads, queued right behind its build."""
         metadata = builder.build(0, step)
         assert metadata.prefill is not None
-        rows = metadata.query_rows
+        rows = metadata.prefill.shardq_gather_indices
         assert rows is not None
         chunk = metadata.prefill.chunks[0]
         return [t.clone() for t in (rows, chunk.cu_seqlen_ks, chunk.cu_seqlen_ke)]
@@ -603,10 +594,9 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                 device,
                 arange_block_indices=True,
             )
-            target_layers = []
-            for eligible, draft in ((False, False), (True, True), (True, False)):
-                enabled = eligible and not draft
-                prefix = f"layer_{eligible}_{draft}"
+            layer_names = []
+            for enabled in (False, True):
+                prefix = f"layer_{enabled}"
                 with torch.device(device):
                     layer = MLAAttention(
                         num_heads=32 // world,
@@ -621,23 +611,21 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                         prefix=prefix,
                         attn_backend=FlashMLASparseBackend,
                         use_sparse=True,
-                        shardq_eligible=eligible,
+                        shardq_eligible=enabled,
                         topk_indices_buffer=torch.empty(
                             (2112, 2048), dtype=torch.int32
                         ),
                     )
-                assert layer.impl.use_shardq == eligible
-                layer.is_draft_layer = draft
-                # The second target enables ShardQ for both target layers.
-                if not draft:
-                    target_layers.append(prefix)
+                assert layer.use_shardq == layer.impl.use_shardq == enabled
+                # The second layer enables ShardQ for both.
+                layer_names.append(prefix)
                 builder = FlashMLASparseBackend.get_builder_cls()(
                     layer.get_kv_cache_config(config).spec,
-                    [prefix] if draft else target_layers,
+                    layer_names,
                     config,
                     device,
                 )
-                assert (layer.parallel_group is ParallelGroup.ATTENTION) == eligible
+                assert (layer.parallel_group is ParallelGroup.ATTENTION) == enabled
                 metadata = builder.build(0, common)
                 assert (metadata.prefill_batch is not None) == enabled
                 assert metadata.prefill is not None
@@ -681,9 +669,7 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                 assert local.prefill.host_staging_plan is not None
                 assert local.prefill.host_staging_plan.first_request == 1
 
-                assert prefill_batch.exchange is not None
                 ids = prefill_batch.exchange.local_token_ids
-                assert ids is not None
                 expected_ids = mixed_metadata.req_id_per_token[
                     ids + mixed_metadata.num_decode_tokens
                 ]

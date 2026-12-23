@@ -255,8 +255,8 @@ def _decode_metadata(case, rows, ratio, query_lens, world=1, rank=0):
 def _prefill_metadata(
     case, rows, ratio, chunk_bounds, query_start_loc, gather_rows, gather, split=None
 ):
-    """`split`: this rank's ShardQ batch when `rows` and the bounds are its
-    tokens, numbered compactly."""
+    """`split`: (ShardQ split, this rank's token indices) when `rows` and
+    the bounds are a rank's tokens, numbered compactly."""
     chunks = []
     for req_lo, req_hi, t0, t1 in chunk_bounds:
         ends = torch.tensor(
@@ -297,8 +297,11 @@ def _prefill_metadata(
         num_decode_tokens=0,
         num_prefills=len(case.seq_lens),
         num_prefill_tokens=len(rows),
-        prefill=types.SimpleNamespace(chunks=chunks),
-        attention_pcp=split,
+        prefill=types.SimpleNamespace(
+            chunks=chunks,
+            shardq_split=split and split[0],
+            shardq_gather_indices=split and split[1],
+        ),
         prefill_plans=plans,
         gather_launches=plan_gather_launches(chunks, plans, gather_rows),
     )
@@ -843,7 +846,7 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
 
     def layers(tokens, pool):
         """The three layers over `tokens` (all rows when None)."""
-        meta_rows, bounds, qsl, batch = rows, chunk_bounds, query_start_loc, None
+        meta_rows, bounds, qsl, shardq = rows, chunk_bounds, query_start_loc, None
         if tokens is not None:
             meta_rows = [rows[t] for t in tokens]
             compact = np.searchsorted(tokens, [b[2:] for b in chunk_bounds])
@@ -854,16 +857,16 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
             ]
             qsl = np.searchsorted(tokens, query_start_loc).tolist()
             # What the layers read of this rank's attention PCP batch.
-            batch = types.SimpleNamespace(
+            split = types.SimpleNamespace(
                 num_decode_tokens=0,
                 num_tokens_per_rank=counts.tolist(),
                 token_ids=torch.from_numpy(token_ids).to(DEVICE),
-                query_rows=torch.from_numpy(tokens).to(DEVICE),
             )
+            shardq = (split, torch.from_numpy(tokens).to(DEVICE))
 
         def run(op, ratio, *args, **kwargs):
             metadata = _prefill_metadata(
-                case, meta_rows, ratio, bounds, qsl, 128, gather, batch
+                case, meta_rows, ratio, bounds, qsl, 128, gather, shardq
             )
             _forward_context(monkeypatch, metadata)
             out = torch.full((num_rows, TOPK), 7, dtype=torch.int32, device=DEVICE)

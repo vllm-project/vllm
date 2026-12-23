@@ -3,7 +3,7 @@
 """Shared MHA implementation and metadata builder for sparse MLA backends."""
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from shutil import which
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
@@ -19,6 +19,7 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
+    MLAAttention,
     MLACommonBaseImpl,
     MLACommonDecodeMetadata,
     MLACommonMetadata,
@@ -41,11 +42,7 @@ from vllm.utils.torch_utils import (
     PIN_MEMORY,
     np_to_pinned_tensor,
 )
-from vllm.v1.attention.backend import (
-    AttentionLayer,
-    AttentionMetadataBuilder,
-    CommonAttentionMetadata,
-)
+from vllm.v1.attention.backend import AttentionLayer, AttentionMetadataBuilder
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
@@ -62,10 +59,7 @@ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.cp_common import direct_cp_enabled
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
-from vllm.v1.attention.ops.shardq import (
-    build_attention_pcp_batch,
-    shared_pcp_groups,
-)
+from vllm.v1.attention.ops.shardq import build_attention_pcp_batch
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     build_hisparse_prefill_staging_plan,
@@ -77,6 +71,8 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_context
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.linear import ColumnParallelLinear
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQPlanner
     from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
@@ -287,47 +283,12 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     cp_kv_cache_interleave_size: int = 1
     # Index of the first query token's top-k in the top-k buffer.
     topk_start: int = 0
-    # The KV cache holds every DCP rank's KV shard (a gathered context), so
-    # the top-k converts without the DCP filter.
+    # The KV cache holds every DCP rank's KV shard (a DCP ShardQ step's
+    # gathered context), so the top-k converts without the DCP filter.
     kv_gathered: bool = False
 
 
 T = TypeVar("T", bound=SparseMLACommonMetadata)
-
-
-def prefill_batch_metadata(
-    common_attn_metadata: "CommonAttentionMetadata",
-    num_decodes: int,
-    num_decode_tokens: int,
-    block_table: torch.Tensor,
-) -> "CommonAttentionMetadata":
-    """Slice the rank-local batch to exclude the decode prefix."""
-    cam = common_attn_metadata
-    reqs = slice(num_decodes, cam.num_reqs)
-
-    def prefill_slice(x):
-        return None if x is None else x[reqs]
-
-    return CommonAttentionMetadata(
-        query_start_loc=cam.query_start_loc[num_decodes : cam.num_reqs + 1]
-        - num_decode_tokens,
-        query_start_loc_cpu=cam.query_start_loc_cpu[num_decodes : cam.num_reqs + 1]
-        - num_decode_tokens,
-        seq_lens=cam.seq_lens[reqs],
-        num_reqs=cam.num_reqs - num_decodes,
-        num_actual_tokens=cam.num_actual_tokens - num_decode_tokens,
-        max_query_len=cam.max_query_len,
-        max_seq_len=cam.max_seq_len,
-        block_table_tensor=block_table[reqs],
-        slot_mapping=cam.slot_mapping,
-        pcp_partitioned=cam.pcp_partitioned,
-        dcp_local_seq_lens=prefill_slice(cam.dcp_local_seq_lens),
-        positions=None if cam.positions is None else cam.positions[num_decode_tokens:],
-        is_prefilling=prefill_slice(cam.is_prefilling),
-        seq_lens_cpu_upper_bound=prefill_slice(cam.seq_lens_cpu_upper_bound),
-        req_idx=prefill_slice(cam.req_idx),
-        rswa_prefix_lens=prefill_slice(cam.rswa_prefix_lens),
-    )
 
 
 class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
@@ -342,6 +303,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.vllm_config = vllm_config
+        self.device = device
         self.model_config = vllm_config.model_config
         self.mla_dims = get_mla_dims(self.model_config)
         self.topk_tokens: int = vllm_config.model_config.hf_text_config.index_topk
@@ -448,20 +411,30 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self._prefill_backend = (
             layer_prefill_backend.clone() if layer_prefill_backend is not None else None
         )
-        self.token_sharded_groups = shared_pcp_groups(self)
-        self.plan_context = None
-        if self.token_sharded_groups and self.dcp_world_size > 1:
-            from vllm.v1.attention.ops.dcp_shardq.context import make_dcp_shardq_planner
-
-            self.plan_context = make_dcp_shardq_planner(
-                kv_cache_spec, attention_layer, device
+        layers = vllm_config.compilation_config.static_forward_context
+        self.use_shardq = any(
+            getattr(layers[name], "use_shardq", False) for name in layer_names
+        )
+        # Under DCP, ShardQ steps attend a gathered copy of their context.
+        self.dcp_shardq: DcpShardQPlanner | None = None
+        if self.use_shardq and self.dcp_world_size > 1:
+            from vllm.v1.attention.ops.dcp_shardq.context import (
+                make_dcp_shardq_planner,
             )
-            if self.plan_context is None:
-                self.token_sharded_groups = frozenset()
-        self.prefill_req_id_per_token_buffer = (
-            torch.empty_like(self.req_id_per_token_buffer)
-            if self.token_sharded_groups
-            else None
+
+            # Only MLAAttention layers set use_shardq.
+            mla_layer = layers[layer_names[0]]
+            assert isinstance(mla_layer, MLAAttention)
+            self.dcp_shardq = make_dcp_shardq_planner(
+                kv_cache_spec, mla_layer, self.device
+            )
+            self.use_shardq = self.dcp_shardq is not None
+        self.use_sp_shardq = (
+            self.use_shardq
+            and self.dcp_world_size == 1
+            and all(
+                getattr(layers[name], "use_sp_shardq", False) for name in layer_names
+            )
         )
 
     def _init_reorder_batch_threshold(
@@ -499,13 +472,10 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         return workspace_size
 
     def _build_req_id_per_token(
-        self, common_attn_metadata: "CommonAttentionMetadata", rank_local: bool = False
+        self,
+        common_attn_metadata: "CommonAttentionMetadata",
     ) -> torch.Tensor:
-        return common_attn_metadata.token_to_req_indices(
-            self.prefill_req_id_per_token_buffer
-            if rank_local
-            else self.req_id_per_token_buffer
-        )
+        return common_attn_metadata.token_to_req_indices(self.req_id_per_token_buffer)
 
     def _build_chunked_context_fields(
         self,
@@ -549,68 +519,13 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         common_attn_metadata: "CommonAttentionMetadata",
         fast_build: bool = False,
     ) -> T:
-        cam = common_attn_metadata
-        batch = None
-        if self.token_sharded_groups:
-            batch = build_attention_pcp_batch(
-                cam, self.vllm_config, self.token_sharded_groups
-            )
-        if batch is None:
-            return self._build_batch(common_prefix_len, cam, fast_build)
-        num_decodes, num_decode_tokens = batch.num_decodes, batch.num_decode_tokens
-        local = batch.common_attn_metadata
-        context = None
-        block_table = local.block_table_tensor
-        if self.plan_context is not None:
-            context = self.plan_context(
-                cam, num_decode_tokens, batch.local_token_ids_cpu
-            )
-            if context is None:
-                return self._build_batch(common_prefix_len, cam, fast_build)
-            block_table = context.block_table[batch.row_requests]
-        metadata = self._build_batch(
-            common_prefix_len, cam, fast_build, separate_prefill_start=num_decode_tokens
-        )
-        prefill_meta = self._build_batch(
-            0,
-            prefill_batch_metadata(local, num_decodes, num_decode_tokens, block_table),
-            fast_build,
-            prefill_topk_start=num_decode_tokens,
-        )
-        if self.vllm_config.attention_config.hisparse_config is not None:
-            # Host staging is per original request, shared by both zigzag rows.
-            assert batch.local_token_ids is not None
-            prefill_meta.req_id_per_token = metadata.req_id_per_token[
-                batch.local_token_ids + num_decode_tokens
-            ]
-            prefill_meta.block_table = metadata.block_table
-            prefill_meta.prefill = metadata.prefill
-        if context is not None:
-            prefill_meta.block_size = context.block_size
-            prefill_meta.kv_gathered = True
-        metadata.prefill_batch = PrefillBatch(
-            num_decode_tokens, prefill_meta, batch, context
-        )
-        return metadata
+        req_id_per_token = self._build_req_id_per_token(common_attn_metadata)
 
-    def _build_batch(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: "CommonAttentionMetadata",
-        fast_build: bool = False,
-        separate_prefill_start: int | None = None,
-        prefill_topk_start: int | None = None,
-    ) -> T:
-        """Build the step with a split at `separate_prefill_start`, or the
-        prefill batch with indices starting at `prefill_topk_start`.
-        """
-        rank_local = prefill_topk_start is not None
-        req_id_per_token = self._build_req_id_per_token(
-            common_attn_metadata, rank_local
-        )
-
-        num_decodes, num_prefills, num_decode_tokens, _ = self._split(
-            common_attn_metadata, rank_local=rank_local
+        num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
+            common_attn_metadata,
+            decode_threshold=self.reorder_batch_threshold or 1,
+            treat_short_extends_as_decodes=not common_attn_metadata.pcp_partitioned,
+            require_uniform=self.require_uniform_decodes,
         )
         (
             prefill_query_start_loc,
@@ -629,15 +544,27 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 )
                 decode_max_query_len = int(decode_query_lens_cpu.max().item())
 
+        batch = (
+            build_attention_pcp_batch(
+                common_attn_metadata, self.vllm_config, self.use_sp_shardq
+            )
+            if self.use_shardq
+            else None
+        )
+        gathered_context = None
+        if self.dcp_shardq is not None and batch is not None:
+            # Under DCP, a step whose prefill requests do not fit the gathered
+            # context workspace keeps the DCP path whole.
+            gathered_context = self.dcp_shardq(
+                common_attn_metadata, batch.num_decode_tokens, batch.local_token_ids_cpu
+            )
+            if gathered_context is None:
+                batch = None
         prefill_max_seq_len = 0
         prefill: SparseMLAPrefillMetadata | None = None
-        if (
-            not rank_local
-            and num_prefills > 0
-            and (
-                self._prefill_backend is not None
-                or self.vllm_config.attention_config.hisparse_config is not None
-            )
+        if num_prefills > 0 and (
+            self._prefill_backend is not None
+            or self.vllm_config.attention_config.hisparse_config is not None
         ):
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
@@ -665,6 +592,13 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 )
                 if chunked_context is not None:
                     block_table = staging_plan.block_table
+            route = self._prefill_route(
+                prefill_max_seq_len,
+                prefill_max_query_len,
+                prefill_query_lens_cpu,
+                chunked_context,
+                use_shardq=batch is not None,
+            )
             prefill = SparseMLAPrefillMetadata(
                 block_table=block_table,
                 query_start_loc=prefill_query_start_loc,
@@ -676,13 +610,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 prefill_backend=self._prefill_backend,
                 topk_mask_workspace=self.topk_mask_workspace,
                 host_staging_plan=staging_plan,
-                route=self._prefill_route(
-                    prefill_max_seq_len,
-                    prefill_max_query_len,
-                    prefill_query_lens_cpu,
-                    chunked_context,
-                    separate_prefill_start is not None or rank_local,
-                ),
+                route=route,
             )
             if self._prefill_backend is not None:
                 self._prefill_backend.prepare_metadata(prefill)
@@ -707,22 +635,25 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             prefill_max_seq_len=prefill_max_seq_len,
             prefill=prefill,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
-            topk_start=prefill_topk_start or 0,
         )
+        if batch is not None:
+            # The indexer wrote these tokens' top-k compactly after the decodes.
+            start = batch.num_decode_tokens
+            prefill_metadata = replace(
+                metadata,
+                num_decodes=0,
+                num_decode_tokens=0,
+                req_id_per_token=req_id_per_token[batch.local_token_ids + start],
+                topk_start=start,
+            )
+            if gathered_context is not None:
+                prefill_metadata.block_table = gathered_context.block_table
+                prefill_metadata.block_size = gathered_context.block_size
+                prefill_metadata.kv_gathered = True
+            metadata.prefill_batch = PrefillBatch(
+                start, prefill_metadata, batch, gathered_context
+            )
         return metadata
-
-    def _split(
-        self, common_attn_metadata: "CommonAttentionMetadata", rank_local: bool = False
-    ) -> tuple[int, int, int, int]:
-        # A rank-local batch's prefill segments may be short.
-        return split_decodes_and_prefills(
-            common_attn_metadata,
-            decode_threshold=self.reorder_batch_threshold or 1,
-            treat_short_extends_as_decodes=not (
-                common_attn_metadata.pcp_partitioned or rank_local
-            ),
-            require_uniform=self.require_uniform_decodes,
-        )
 
     def _prefill_route(
         self,
@@ -730,13 +661,14 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         prefill_max_query_len: int,
         prefill_query_lens_cpu: torch.Tensor,
         chunked_context: "MLACommonPrefillMetadata.ChunkedContextMetadata | None",
-        forward_mqa: bool,
+        use_shardq: bool,
     ) -> SparseMLAPrefillRoute:
         attention_config = self.vllm_config.attention_config
+        # ShardQ's top-k are compact per rank, so its prefills run in forward_mqa.
         if (
             attention_config.sparse_mla_force_mqa
             or attention_config.hisparse_config is not None
-            or forward_mqa
+            or use_shardq
             # ROCm gathers KV inside forward_mqa, without a separate prefill batch.
             or (self.use_pcp and self.dcp_world_size > 1)
         ):
@@ -1002,10 +934,9 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
     # Reuse the index group's top-k conversion only for uniform decode batches
     # of multi-layer groups; other batches convert per layer.
     group_conversion_decode_only: ClassVar[bool] = False
-    # Whether forward_mqa runs attention PCP's rank-local rows and is
-    # validated.
+    # Whether forward_mqa runs ShardQ metadata and is validated.
     supports_shardq: ClassVar[bool] = False
-    # Whether forward_mqa also runs them over a DCP gathered context
+    # Whether forward_mqa also runs a DCP ShardQ step's gathered context
     # (kv_gathered metadata) and is validated.
     supports_dcp_shardq: ClassVar[bool] = False
 

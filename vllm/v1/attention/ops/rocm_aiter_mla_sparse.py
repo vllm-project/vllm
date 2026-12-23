@@ -26,6 +26,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerPrefillMetadata,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows
@@ -1483,23 +1484,22 @@ def reserve_shardq_exchange(k_cache_prefix: str, *gathered: torch.Tensor) -> Non
 
 def exchange_shardq_topk(
     k_cache_prefix: str,
-    metadata: DeepseekV32IndexerMetadata,
+    prefill_metadata: DeepseekV32IndexerPrefillMetadata,
     topk_buffer: torch.Tensor,
     width: int,
 ) -> None:
-    """Each rank scored only its attention PCP rows, after the decode rows;
-    for layers with `gather_shardq_topk`, gather every rank's rows
-    back into token order."""
-    batch = metadata.attention_pcp
-    if batch is None or not _gathers_shardq_topk(k_cache_prefix):
+    """Each TP rank scored only its ShardQ slice of the prefill tokens, written
+    compactly after the decode rows; for layers with `gather_shardq_topk`,
+    gather every rank's rows back into token order."""
+    split = prefill_metadata.shardq_split
+    if split is None or not _gathers_shardq_topk(k_cache_prefix):
         return
-    assert batch.token_ids is not None
-    start = batch.num_decode_tokens
-    sizes = batch.num_tokens_per_rank
+    start = split.num_decode_tokens
+    sizes = split.num_tokens_per_rank
     group = get_pcp_group(ParallelGroup.ATTENTION)
     local = topk_buffer[start : start + sizes[group.rank_in_group], :width]
     gathered = group.all_gatherv(local.contiguous(), dim=0, sizes=sizes)
-    topk_buffer[start:, :width].index_copy_(0, batch.token_ids, gathered)
+    topk_buffer[start:, :width].index_copy_(0, split.token_ids, gathered)
 
 
 def rocm_aiter_sparse_attn_indexer_fake(
@@ -1730,10 +1730,10 @@ def rocm_aiter_sparse_attn_indexer(
         k_fp8_full, k_scale_full, *gather_bufs = workspace_manager.get_simultaneous(
             *_prefill_k_workspace_specs(total_seq_lens, head_dim), *gather_specs
         )
-        # ShardQ indexes the prefill chunks in query_rows order. The
+        # Under ShardQ the chunks index the shardq_gather_indices tokens. The
         # candidate source and consumers keep their rows in that order too.
         prefill_q, prefill_weights = q_fp8, weights
-        if (indices := layer_attn_metadata.query_rows) is not None:
+        if (indices := prefill_metadata.shardq_gather_indices) is not None:
             prefill_q, prefill_weights = q_fp8[indices], weights[indices]
         for chunk in prefill_metadata.chunks:
             deinterleave_idx = chunk.pcp_deinterleave_idx
@@ -1873,7 +1873,7 @@ def rocm_aiter_sparse_attn_indexer(
                 )
 
         exchange_shardq_topk(
-            k_cache_prefix, layer_attn_metadata, topk_indices_buffer, topk_tokens
+            k_cache_prefix, prefill_metadata, topk_indices_buffer, topk_tokens
         )
 
     if has_decode:
