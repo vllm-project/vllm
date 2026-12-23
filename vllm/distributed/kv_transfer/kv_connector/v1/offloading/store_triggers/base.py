@@ -150,11 +150,11 @@ class StoreTriggerHandler(ABC):
         """
         return
 
-    def on_load_finished(self, req_status: RequestOffloadState) -> None:
-        """Called when a load finishes after Core has updated computed tokens.
+    def on_load_failed(self, req_status: RequestOffloadState) -> None:
+        """Called when a load fails after Core has updated computed tokens.
 
         Args:
-            req_status: the request whose load finished.
+            req_status: the request whose load failed.
 
         """
         return

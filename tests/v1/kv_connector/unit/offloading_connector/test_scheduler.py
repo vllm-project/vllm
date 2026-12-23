@@ -7530,6 +7530,49 @@ def test_failed_load_ends_or_reruns_its_request(
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
+def test_failed_load_with_local_prefix_stores_recomputed_chunks(
+    request_runner, async_scheduling: bool
+):
+    """A failed load that keeps a local prefix stores the recomputed suffix.
+
+    The surviving prefix was already stored, so the cursor is lowered to that
+    prefix and only the recomputed suffix is offered again.
+    """
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+    )
+    runner.scheduler.recompute_kv_load_failures = True
+    runner.new_request(token_ids=[0] * block_size * 4)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1, 2, 3))
+
+    handler = runner.offloading_spec.handler
+    runner.scheduler.kv_cache_manager.evict_blocks(
+        {
+            block_id
+            for block_id, gpu_block in runner.gpu_blocks.items()
+            if gpu_block.request_block_offset >= 2
+        }
+    )
+    runner.new_request(token_ids=[0] * (block_size * 4 + 1))
+    request = runner.scheduler.requests[str(runner.req_id)]
+    runner.manager.lookup.return_value = LookupResult.HIT
+    handler.fail_loads = True
+    runner.run(decoded_tokens=[], expected_loaded=(2, 3))
+
+    assert request.num_computed_tokens == block_size * 2
+    handler.fail_loads = False
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(2, 3))
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert request.num_output_tokens == 1
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
 @pytest.mark.parametrize(
     "case",
     [
@@ -7544,12 +7587,12 @@ def test_async_load_outcome_stores_recomputed_suffix(
 ):
     """A truncated async load must store a recomputed suffix the tier dropped.
 
-    The store cursor follows the prefix that is valid after the load
-    finishes. A failed load that leaves a nonzero GPU prefix does not look
-    up the cache again, so the recomputed suffix is offered again and
-    `prepare_store` keeps a chunk the tier still holds. A successful load
-    still skips chunks that remain readable. A full failure still restarts
-    from token 0 and stores the recomputed prefix.
+    The store cursor skips the planned hit when the load is scheduled. A
+    failed load that leaves a nonzero GPU prefix does not look up the cache
+    again, so the cursor is lowered to that prefix and the recomputed suffix
+    is offered again. `prepare_store` keeps a chunk the tier still holds. A
+    successful load still skips chunks that remain readable. A full failure
+    still restarts from token 0 and stores the recomputed prefix.
     """
     block_size = 4
     prefix_tokens = 24
@@ -7644,6 +7687,52 @@ def test_async_load_outcome_stores_recomputed_suffix(
         runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=())
 
     assert request.status == RequestStatus.FINISHED_STOPPED
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_sync_load_does_not_reoffer_chunks_stored_in_its_step(
+    request_runner, async_scheduling: bool
+):
+    """A sync load skips the hit before the same step offers stores.
+
+    The load step can compute and store past the hit. The cursor must stay
+    past those chunks, so the next step does not offer them again.
+    """
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+    )
+    config = runner.connector_scheduler.config
+    runner.connector_scheduler.config = config._replace(sync_load_budget_bytes=1 << 30)
+    offered: list = []
+
+    def store_offered_keys(keys, positions, req_context, trigger, **_):
+        keys = list(keys)
+        offered.extend(keys)
+        return generate_store_output(keys)
+
+    runner.manager.prepare_store.side_effect = store_offered_keys
+    runner.new_request(token_ids=[0] * block_size * 3)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1, 2))
+    prefix_keys = list(offered)
+    assert len(prefix_keys) == 3
+
+    runner.scheduler.reset_prefix_cache()
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(3)
+    runner.manager.lookup.return_value = LookupResult.HIT
+    offered.clear()
+    runner.new_request(token_ids=[0] * block_size * 4)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=(0, 1, 2),
+        expected_stored=(3,),
+        expected_flushed=(0, 1, 2),
+    )
+    assert offered
+    assert set(offered).isdisjoint(prefix_keys)
+    assert len(offered) == len(set(offered))
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
@@ -8026,12 +8115,12 @@ def test_reset_cache(request_runner, async_scheduling: bool):
     # Record job counter to verify the reset counter is set correctly.
     job_counter_before_reset = runner.connector_scheduler._job_counter
 
-    # The load is still in flight, so the store cursor has not skipped the
-    # planned hit yet. reset_cache must leave that progress at 0.
+    # update_state_after_alloc must have advanced ON_COMPUTE progress past 0.
     on_compute = _on_compute(runner.connector_scheduler)
     for req_status in runner.connector_scheduler._req_status.values():
         for idx in range(len(req_status.group_states)):
-            assert on_compute.first_live_chunk_idx(req_status, idx) == 0
+            first_live_chunk_idx = on_compute.first_live_chunk_idx(req_status, idx)
+            assert first_live_chunk_idx is not None and first_live_chunk_idx > 0
 
     # Reset the cache
     runner.scheduler_connector.reset_cache()

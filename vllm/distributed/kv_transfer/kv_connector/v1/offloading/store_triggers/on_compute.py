@@ -77,6 +77,24 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._drain_declines: dict[ReqId, int] = {}
 
     @override
+    def on_load_scheduled(
+        self,
+        req_status: RequestOffloadState,
+        num_cached_tokens: int,
+    ) -> None:
+        # Skip prefix-hit chunks for block-level policy; for
+        # request-level, the next stored chunk stays at 0 so all
+        # chunks (including hits) are offloaded.
+        # Round down: after a partial-tail hit the last chunk is only
+        # checkpointed up to the hit, so it must still be offered.
+        if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
+            return
+        self._next_stored_chunk_idxs[req_status.req.request_id] = [
+            num_cached_tokens // group_config.tokens_per_chunk
+            for group_config in self._config.kv_group_configs
+        ]
+
+    @override
     def on_request_removed(self, req_id: ReqId) -> None:
         self._next_stored_chunk_idxs.pop(req_id, None)
         self._forget_drain(req_id)
@@ -88,27 +106,23 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._forget_drain(req_id)
 
     @override
-    def on_load_finished(self, req_status: RequestOffloadState) -> None:
-        # The cursor follows the prefix that is valid after the load, not the
-        # hit planned when the load was scheduled. Request-level policy still
-        # offers every chunk, including hits.
-        # Round down: a partial-tail hit leaves the last chunk incomplete.
+    def on_load_failed(self, req_status: RequestOffloadState) -> None:
+        # Core has already truncated computed tokens to the surviving prefix.
+        # Lower the cursor so the recomputed suffix can be offered again.
+        # Request-level policy still offers every chunk, including hits.
         if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
             return
-        if req_status.load_failed:
-            # Core has already truncated computed tokens to the surviving prefix.
-            valid_tokens = req_status.req.num_computed_tokens
-            next_idxs = [
-                valid_tokens // group_config.tokens_per_chunk
-                for group_config in self._config.kv_group_configs
-            ]
-        else:
-            # num_hit_chunks is the accepted hit, recorded when the load was
-            # scheduled. A sync load may already have computed past that hit.
-            next_idxs = [
-                group_state.num_hit_chunks for group_state in req_status.group_states
-            ]
-        self._next_stored_chunk_idxs[req_status.req.request_id] = next_idxs
+        req_id = req_status.req.request_id
+        floor = [
+            req_status.req.num_computed_tokens // group_config.tokens_per_chunk
+            for group_config in self._config.kv_group_configs
+        ]
+        next_idxs = self._next_stored_chunk_idxs.get(req_id)
+        if next_idxs is None:
+            self._next_stored_chunk_idxs[req_id] = floor
+            return
+        for config_group_idx, chunk_floor in enumerate(floor):
+            next_idxs[config_group_idx] = min(next_idxs[config_group_idx], chunk_floor)
 
     @override
     def reset(self) -> None:
