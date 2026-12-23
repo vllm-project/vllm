@@ -43,7 +43,7 @@ from transformers.dynamic_module_utils import (
 )
 from typing_extensions import TypedDict, TypeVar
 
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import VllmConfig
 from vllm.config.multimodal import (
     ImageDummyOptions,
     MultiModalDummyOptions,
@@ -101,7 +101,6 @@ from vllm.transformers_utils.processor import (
 from vllm.transformers_utils.utils import convert_model_repo_to_path
 from vllm.utils.collection_utils import flatten_2d_lists, is_list_of
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.jsontree import json_map_leaves
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d, set_default_torch_dtype
 from vllm.v1.worker.encoder_cudagraph_defs import (
@@ -476,12 +475,6 @@ class Resampler4_5(Resampler2_5):
         x = self.ln_post(x)
         x = x @ self.proj
         return x
-
-
-def _get_image_norm(model_config: ModelConfig) -> tuple[list[float], list[float]]:
-    """Mean and std of the remote-code image processor, with its defaults."""
-    config = model_config.hf_image_processor_config
-    return config.get("norm_mean", [0.5] * 3), config.get("norm_std", [0.5] * 3)
 
 
 def get_version_by_config(config: PreTrainedConfig) -> tuple[int, ...]:
@@ -1064,6 +1057,10 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
         *,
         out_keys: set[str],
     ) -> dict[str, NestedTensors]:
+        mm_config = self.info.ctx.get_mm_config()
+        if "images" in mm_data and mm_config.mm_device_do_normalize:
+            return self._slice_images(mm_data["images"], mm_kwargs)
+
         # This processor supports zipping prompt and mm_data together
         if self.info.get_model_version() in {(2, 6), (4, 0), (4, 5), (4, 6)}:
             inputs = self.info.ctx.call_hf_processor(
@@ -1085,30 +1082,54 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
                     assert len(v) == 1, (k, len(v))
                     inputs[k].append(v[0])
 
-        outputs = {k: inputs[k] for k in out_keys}
-        mm_config = self.info.ctx.get_mm_config()
-        if "pixel_values" in outputs and mm_config.mm_device_do_normalize:
-            merged_kwargs = mm_config.merge_mm_processor_kwargs(mm_kwargs)
-            if merged_kwargs.keys() & {"norm_mean", "norm_std"}:
-                raise ValueError(
-                    "`norm_mean` and `norm_std` cannot be overridden while "
-                    "`mm_device_do_normalize` is enabled."
-                )
+        return {k: inputs[k] for k in out_keys}
 
-            # The remote-code image processor always rescales and normalizes;
-            # map its output back to raw pixels: `(x / 255 - mean) / std -> x`.
-            mean, std = _get_image_norm(self.info.ctx.model_config)
-            scale = 255 * torch.tensor(std).view(-1, 1, 1)
-            offset = 255 * torch.tensor(mean).view(-1, 1, 1)
+    def _slice_images(
+        self,
+        images: Sequence[Any],
+        mm_kwargs: Mapping[str, object],
+    ) -> dict[str, NestedTensors]:
+        """What the remote-code image processor returns for the images of each
+        prompt, but as raw `uint8` pixels: it always rescales and normalizes."""
+        image_processor = self.info.get_image_processor(**mm_kwargs)
+        patch_size = image_processor.patch_size
+        flatten_patches = self.info.get_model_version() != (2, 0)
 
-            def to_raw_pixels(x: torch.Tensor) -> torch.Tensor:
-                raw = torch.addcmul(offset, x, scale)
-                return raw.round_().clamp_(0, 255).to(torch.uint8)
+        pixel_values: list[list[torch.Tensor]] = []
+        image_sizes: list[list[torch.Tensor]] = []
+        tgt_sizes: list[torch.Tensor] = []
+        for prompt_images in images:
+            pil_images = [
+                image_processor.to_pil_image(image).convert("RGB")
+                for image in prompt_images
+            ]
+            slices: list[torch.Tensor] = []
+            grids: list[tuple[int, int]] = []
+            for image in pil_images:
+                for image_slice in image_processor.get_sliced_images(image):
+                    pixels = torch.from_numpy(np.array(image_slice))
+                    h, w = (size // patch_size for size in pixels.shape[:2])
+                    grids.append((h, w))
+                    if flatten_patches:
+                        # (3, patch_size, h * w * patch_size), with the
+                        # patches in row-major order.
+                        pixels = (
+                            pixels[: h * patch_size, : w * patch_size]
+                            .reshape(h, patch_size, w, patch_size, 3)
+                            .permute(4, 1, 0, 2, 3)
+                            .reshape(3, patch_size, -1)
+                        )
+                    else:
+                        pixels = pixels.permute(2, 0, 1).contiguous()
+                    slices.append(pixels)
 
-            outputs["pixel_values"] = json_map_leaves(
-                to_raw_pixels, outputs["pixel_values"]
-            )
-        return outputs
+            pixel_values.append(slices)
+            image_sizes.append([torch.tensor(image.size) for image in pil_images])
+            tgt_sizes.append(torch.tensor(grids))
+
+        return dict(
+            pixel_values=pixel_values, image_sizes=image_sizes, tgt_sizes=tgt_sizes
+        )
 
     def _apply_hf_processor_main(
         self,
@@ -1318,9 +1339,14 @@ class MiniCPMVBaseModel(nn.Module, SupportsMultiModal, SupportsPP):
             self.vpm = self.init_vision_module(
                 config, quant_config, prefix=maybe_prefix(prefix, "vpm")
             )
+            # The defaults are those of the remote-code image processor.
+            norm_config = vllm_config.model_config.hf_image_processor_config
             self.input_norm = (
                 FusedMMInputNorm(
-                    *_get_image_norm(vllm_config.model_config), 1 / 255, layout="bchw"
+                    norm_config.get("norm_mean", [0.5] * 3),
+                    norm_config.get("norm_std", [0.5] * 3),
+                    1 / 255,
+                    layout="bchw",
                 )
                 if multimodal_config.mm_device_do_normalize
                 else IdentityInputNorm()

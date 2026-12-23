@@ -51,7 +51,9 @@ def vqa_ppl_test(
                 trust_remote_code=model_info.trust_remote_code,
             )
         )
-    image_token_id = model_info.image_token_id or processor.image_token_id
+    image_token_id = model_info.image_token_id
+    if image_token_id is None:
+        image_token_id = processor.image_token_id
     ignore_token_ids = model_info.ignore_token_ids or []
 
     images = []
