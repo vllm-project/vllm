@@ -89,7 +89,7 @@ class DeepseekV4VLModelState(DefaultModelState):
     """Shifts image spans past the leading compressor pad and preserves spans
     wider than the sliding window (widened in-kernel by sparse-SWA)."""
 
-    def compute_mm_prefix_ranges(
+    def get_mm_prefix_ranges(
         self, new_req_data: "NewRequestData"
     ) -> list[tuple[int, int]]:
         ranges: list[tuple[int, int]] = []

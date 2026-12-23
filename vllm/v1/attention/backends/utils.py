@@ -77,24 +77,21 @@ def log2_lse_to_ln(lse: torch.Tensor) -> torch.Tensor:
 
 
 def compute_mm_prefix_ranges(
-    mm_features_per_req: Sequence[Sequence[MultiModalFeatureSpec]],
+    mm_features: Sequence[MultiModalFeatureSpec],
     sliding_window: int | None = None,
-) -> dict[int, list[tuple[int, int]]]:
-    """Per-request PrefixLM bidirectional ranges for image/video tokens."""
-    req_doc_ranges: dict[int, list[tuple[int, int]]] = {}
-    for req_idx, mm_features in enumerate(mm_features_per_req):
-        image_doc_ranges = []
-        for mm_feature in mm_features:
-            if mm_feature.modality not in ("image", "video"):
+) -> list[tuple[int, int]]:
+    """PrefixLM bidirectional ranges for a request's image/video tokens."""
+    image_doc_ranges: list[tuple[int, int]] = []
+    for mm_feature in mm_features:
+        if mm_feature.modality not in ("image", "video"):
+            continue
+        pos_info = mm_feature.mm_position
+        feature_ranges = pos_info.extract_embeds_range()
+        for r in feature_ranges:
+            if sliding_window is not None and (r[1] - r[0] + 1) > sliding_window:
                 continue
-            pos_info = mm_feature.mm_position
-            feature_ranges = pos_info.extract_embeds_range()
-            for r in feature_ranges:
-                if sliding_window is not None and (r[1] - r[0] + 1) > sliding_window:
-                    continue
-                image_doc_ranges.append(r)
-        req_doc_ranges[req_idx] = image_doc_ranges
-    return req_doc_ranges
+            image_doc_ranges.append(r)
+    return image_doc_ranges
 
 
 def compute_mm_prefix_range_tensor(

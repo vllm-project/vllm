@@ -362,7 +362,6 @@ class MambaHybridModelState(DefaultModelState):
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             positions=input_batch.positions,
-            mm_req_doc_ranges=self._get_mm_req_doc_ranges(input_batch, cudagraph_mode),
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,

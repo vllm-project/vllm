@@ -58,7 +58,7 @@ class DefaultModelState(ModelState):
                 ).values()
             )
 
-    def compute_mm_prefix_ranges(
+    def get_mm_prefix_ranges(
         self, new_req_data: NewRequestData
     ) -> list[tuple[int, int]]:
         sliding_window = (
@@ -67,25 +67,13 @@ class DefaultModelState(ModelState):
             else self.model_config.get_sliding_window()
         )
         return compute_mm_prefix_ranges(
-            [new_req_data.mm_features],
+            new_req_data.mm_features,
             sliding_window=sliding_window,
-        )[0]
-
-    def _get_mm_req_doc_ranges(
-        self, input_batch: InputBatch
-    ) -> dict[int, list[tuple[int, int]]] | None:
-        if self.mm_prefix_ranges is None:
-            return None
-        ranges = {
-            i: r
-            for i, req_id in enumerate(input_batch.req_ids)
-            if (r := self.mm_prefix_ranges.get(req_id))
-        }
-        return ranges or None
+        )
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         if self.mm_prefix_ranges is not None:
-            self.mm_prefix_ranges[new_req_data.req_id] = self.compute_mm_prefix_ranges(
+            self.mm_prefix_ranges[new_req_data.req_id] = self.get_mm_prefix_ranges(
                 new_req_data
             )
         if self.rope_state is not None:
@@ -171,7 +159,12 @@ class DefaultModelState(ModelState):
         seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
         max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
 
-        req_doc_ranges = self._get_mm_req_doc_ranges(input_batch)
+        req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
+        if self.mm_prefix_ranges is not None:
+            req_doc_ranges = {
+                i: self.mm_prefix_ranges.get(req_id, [])
+                for i, req_id in enumerate(input_batch.req_ids)
+            }
 
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,

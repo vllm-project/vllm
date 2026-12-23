@@ -405,7 +405,7 @@ def new_input_batch(req_ids, scheduled, computed) -> InputBatch:
             [0, 0, 0],
             CUDAGraphMode.PIECEWISE,
             {0: [(0, 5), (6, 9)]},
-            {1: [(2, 5)]},
+            {0: [], 1: [(2, 5)], 2: []},
         ),
         (
             ["img", "causal"],
@@ -413,7 +413,7 @@ def new_input_batch(req_ids, scheduled, computed) -> InputBatch:
             [0, 0],
             CUDAGraphMode.PIECEWISE,
             None,
-            {0: [(2, 5)]},
+            {0: [(2, 5)], 1: []},
         ),
         # A FULL graph may run a PrefixLM prompt's last token, without ranges.
         (
@@ -422,7 +422,7 @@ def new_input_batch(req_ids, scheduled, computed) -> InputBatch:
             [9],
             CUDAGraphMode.FULL,
             None,
-            None,
+            {0: []},
         ),
     ],
 )

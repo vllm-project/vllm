@@ -15,14 +15,11 @@ auto-clearing those when `mask_mod` is set; leaving `causal=True` would
 short out the mask_mod on SM90 and clip bidirectional ranges on SM100.
 """
 
-from dataclasses import replace
-
 import numpy as np
 import pytest
 import torch
 
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
-from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import Attention
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.platforms import current_platform
@@ -230,7 +227,6 @@ def test_default_model_state_mm_prefix_ranges(backend):
     from vllm.v1.worker.cpu.model_states.default import (
         DefaultModelState as CPUDefaultModelState,
     )
-    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
     from vllm.v1.worker.gpu.model_states.default import (
         DefaultModelState as GPUDefaultModelState,
     )
@@ -256,13 +252,6 @@ def test_default_model_state_mm_prefix_ranges(backend):
     assert not state.mm_prefix_clamp_sliding_window
     state.add_request(0, new_req_data)
     assert state.mm_prefix_ranges == {"req-0": [(3, 5)]}
-    if isinstance(state, GPUDefaultModelState):
-        batch = replace(
-            InputBatch.make_dummy(2, 2, InputBuffers(2, 2, torch.device("cpu"))),
-            req_ids=["req-0", "text-only"],
-        )
-        assert state._get_mm_req_doc_ranges(batch, CUDAGraphMode.NONE) == {0: [(3, 5)]}
-        assert state._get_mm_req_doc_ranges(batch, CUDAGraphMode.FULL) is None
     state.remove_request("req-0")
     assert state.mm_prefix_ranges == {}
 

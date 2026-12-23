@@ -144,7 +144,6 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
     state.vllm_config = config
     state.num_speculative_tokens = config.num_spec_tokens_for_verification
     state.prefix_caching = True
-    state.mm_prefix_ranges = None
     state._use_replayssm_trackers = False
     state.recoverssm = None
     state._mamba_ctx = ctx
@@ -273,7 +272,6 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
     state.num_speculative_tokens = 0
     state.model_config = SimpleNamespace(max_model_len=8192)
     state.prefix_caching = False
-    state.mm_prefix_ranges = None
     state._use_replayssm_trackers = False
     state.recoverssm = None
 
@@ -344,7 +342,6 @@ def test_padded_prompt_tail_builds_as_spec_decode(
     state.num_speculative_tokens = k
     state.model_config = SimpleNamespace(max_model_len=8192)
     state.prefix_caching = False
-    state.mm_prefix_ranges = None
     state._use_replayssm_trackers = False
     state.recoverssm = None
     state._mamba_num_accepted_tokens_batch = None
@@ -413,7 +410,6 @@ def _mamba_hybrid_state(num_speculative_tokens: int) -> MambaHybridModelState:
     state.num_speculative_tokens = num_speculative_tokens
     state.model_config = SimpleNamespace(max_model_len=8192)
     state.prefix_caching = False
-    state.mm_prefix_ranges = None
     state._use_replayssm_trackers = False
     state.recoverssm = None
     state._mamba_num_accepted_tokens_batch = None

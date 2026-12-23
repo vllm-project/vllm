@@ -733,7 +733,7 @@ class Molmo3ModelState(DefaultModelState):
             vllm_config.model_config.hf_config.vision_token_ids
         )
 
-    def compute_mm_prefix_ranges(
+    def get_mm_prefix_ranges(
         self, new_req_data: "NewRequestData"
     ) -> list[tuple[int, int]]:
         if not new_req_data.mm_features:
