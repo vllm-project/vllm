@@ -490,6 +490,17 @@ def test_unbuildable_launches_are_refused(over, what):
         build_layer(LayerBuild(**{"tokens": 7, **over}))
 
 
+@pytest.mark.parametrize("tp", [4, 8])
+def test_every_served_width_builds_with_the_row_skip(tp):
+    """`max_rows` stops where the row down's ring no longer fits in LDS: a
+    width past it would fail at startup instead of running the regular layers."""
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.layer import LayerBuild, build_layer
+
+    for s in range(1, runtime.max_rows(tp, True) + 1):
+        build_layer(LayerBuild(tokens=s, tp=tp, w2_rows=True))
+
+
 @pytest.mark.parametrize(
     "key",
     [

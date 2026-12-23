@@ -39,6 +39,7 @@ from vllm.config import (
     ParallelConfig,
     VllmConfig,
 )
+from vllm.config.kernel import AmdKernelsConfig
 from vllm.platforms import current_platform
 
 # ---------------------------------------- refusals on real VllmConfigs (ROCm)
@@ -54,7 +55,9 @@ def checkpoint(tmp_path_factory):
     return path
 
 
-def _config(checkpoint, tp=8, ep=True, eager=False, tpx=False) -> VllmConfig:
+def _config(
+    checkpoint, tp=8, ep=True, eager=False, tpx=False, row_skip=False
+) -> VllmConfig:
     return VllmConfig(
         model_config=ModelConfig(
             model=str(checkpoint),
@@ -72,7 +75,11 @@ def _config(checkpoint, tp=8, ep=True, eager=False, tpx=False) -> VllmConfig:
         compilation_config=CompilationConfig(
             cudagraph_mode="NONE" if eager else "FULL_AND_PIECEWISE"
         ),
-        kernel_config=KernelConfig(monokernel=True, monokernel_tp_experts=tpx),
+        kernel_config=KernelConfig(
+            monokernel=True,
+            monokernel_tp_experts=tpx,
+            amd_kernels=AmdKernelsConfig(ergo_relu2_row_skip=row_skip),
+        ),
     )
 
 
@@ -156,20 +163,29 @@ def test_wait_deadline_follows_the_watchdog(checkpoint) -> None:
     ]
 
 
-@pytest.mark.parametrize("decode_query_len", [1, 7])
+@pytest.mark.parametrize(
+    "decode_query_len, tp, row_skip, left_out",
+    [
+        (1, 8, False, set()),
+        (7, 8, False, set()),
+        (1, 8, True, set()),
+        (1, 4, True, {16}),
+    ],
+)
 def test_launch_widths_are_the_captured_decode_graphs(
-    checkpoint, monkeypatch, decode_query_len
+    checkpoint, monkeypatch, decode_query_len, tp, row_skip, left_out
 ) -> None:
     """`launch_widths` builds every FULL decode graph's width up to
     `MAX_ROWS` that the GPU model runner's `CudaGraphManager` captures, and
-    nothing else: a missing width would silently run the regular layers."""
+    nothing else: a missing width would silently run the regular layers. Only
+    16 rows at TP4 with the row skip, which have no build, are left to them."""
     from types import SimpleNamespace
 
     from vllm.config import CUDAGraphMode
     from vllm.models.ergo.amd.mono import runtime
     from vllm.v1.worker.gpu import cudagraph_utils
 
-    config = _config(checkpoint)
+    config = _config(checkpoint, tp=tp, row_skip=row_skip)
     monkeypatch.setattr(
         cudagraph_utils,
         "get_pp_group",
@@ -188,7 +204,8 @@ def test_launch_widths_are_the_captured_decode_graphs(
         if d.num_tokens <= runtime.MAX_ROWS
     }
     widths = runtime.launch_widths(config, decode_query_len)
-    assert widths == tuple(sorted(captured)) and widths
+    assert left_out <= captured
+    assert widths == tuple(sorted(captured - left_out)) and widths
 
 
 # ----------------------------------------------- the layer launch (gfx950 GPUs)
@@ -200,7 +217,8 @@ def test_launch_widths_are_the_captured_decode_graphs(
 BOUNDS = {"res_out": (0.9999, 6e-3), "out": (0.999, 6e-3)}
 
 # (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3 and the
-# edges of `runtime.MAX_ROWS` (16); TP-sharded experts up to their widest (15).
+# edges of `runtime.MAX_ROWS` (16); TP-sharded experts and the row skip at TP4 up
+# to their widest (15).
 CASES = {
     "tp8-ep": (8, False, (False, False), (1, 2, 3, 8, 15, 16)),
     "tp8-tpx": (8, True, (False, False), (1, 7, 15)),
@@ -214,6 +232,7 @@ CASES = {
     "tp8-ep-ring32": (8, False, (False, False), (1, 2, 7, 14, 16)),
     "tp8-ep-row-skip": (8, False, (False, False), (1, 7, 14, 16)),
     "tp8-ep-ring8-row-skip": (8, False, (False, False), (1, 7, 14)),
+    "tp4-ep-row-skip": (4, False, (False, False), (1, 7, 15)),
 }
 # cases with the ring placement (`KernelConfig.ring_expert_copies`): H copies a
 # block of the previous rank's experts, each block's first H at load
@@ -224,7 +243,7 @@ RING = {"tp8-ep-ring8": 8, "tp8-ep-ring32": 32, "tp8-ep-ring8-row-skip": 8}
 # exactly: same kernel and inputs, and a dead row only adds exact zeros, so the
 # FP32 accumulation order is unchanged. The ring case has no dense run: a second
 # launch a step would move the ring's epoch-driven table switch.
-ROW_SKIP = {"tp8-ep-row-skip", "tp8-ep-ring8-row-skip"}
+ROW_SKIP = {"tp8-ep-row-skip", "tp8-ep-ring8-row-skip", "tp4-ep-row-skip"}
 # cases whose KV cache passes 4 GiB, a buffer store's 32-bit offset, with the
 # launch's slots in the blocks past it
 KV_PAST_4GIB = {"tp8-ep-kv-past-4gib"}

@@ -203,9 +203,16 @@ def expert_refusals(model) -> list[str]:
     return []
 
 
+def max_rows(tp_size: int, w2_rows: bool) -> int:
+    """The widest step the launch takes: `MAX_ROWS`, one less at TP4 with
+    `ergo_relu2_row_skip` (`w2_rows`), where wo's 16 rows leave the row down's
+    ring (`stages.rows_down`) no LDS."""
+    return MAX_ROWS - 1 if w2_rows and tp_size == 4 else MAX_ROWS
+
+
 def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
     """The token counts of the FULL decode graphs vLLM captures, as the GPU
-    model runner's `CudaGraphManager` picks them, up to `MAX_ROWS`. The launch
+    model runner's `CudaGraphManager` picks them, up to `max_rows`. The launch
     serves graph captures only, so a width no graph takes is not built."""
     from vllm.config.compilation import (
         decode_cudagraph_capture_max_tokens,
@@ -225,7 +232,11 @@ def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
             decode_cudagraph_capture_max_tokens(cc),
         )
         sizes = [n * q for n, q in shapes]
-    return tuple(sorted({s for s in sizes if 1 <= s <= MAX_ROWS}))
+    widest = max_rows(
+        vllm_config.parallel_config.tensor_parallel_size,
+        vllm_config.kernel_config.amd_kernels.ergo_relu2_row_skip,
+    )
+    return tuple(sorted({s for s in sizes if 1 <= s <= widest}))
 
 
 def _layer_tensors(layer, next_norm) -> dict:
@@ -463,7 +474,7 @@ class ErgoMono:
             logger.warning(
                 "Ergo monokernel: vLLM captures no FULL decode graph of at most "
                 "%d tokens; every step runs the regular layers",
-                MAX_ROWS,
+                max_rows(self.tp_size, self.w2_rows),
             )
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
