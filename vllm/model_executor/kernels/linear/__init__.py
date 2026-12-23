@@ -164,6 +164,9 @@ from vllm.model_executor.kernels.linear.mxfp4.b12x import (
 from vllm.model_executor.kernels.linear.mxfp4.cpu import (
     CPUMxFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp4.dequantized import (
+    DequantizedMxfp4LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp4.emulation import (
     EmulationMxfp4LinearKernel,
 )
@@ -573,6 +576,7 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         Rdna4Mxfp4LinearKernel,
         Rdna3W4A8MxFp4LinearKernel,
         AiterMxfp4LinearKernel,
+        DequantizedMxfp4LinearKernel,
         Rdna4Mxfp4EmulationLinearKernel,
         EmulationMxfp4LinearKernel,
     ],
@@ -1032,6 +1036,8 @@ def init_mxfp4_linear_kernel(
     activation_quant_key: QuantKey | None = None,
     *,
     has_static_input_scale: bool = False,
+    is_shared_expert: bool = False,
+    weight_shape: tuple[int, int] | None = None,
 ) -> MxFp4LinearKernel:
     """Select and instantiate the best MXFP4 linear kernel for the
     current platform.
@@ -1067,6 +1073,8 @@ def init_mxfp4_linear_kernel(
         activation_quant_key=activation_quant_key,
         has_static_input_scale=has_static_input_scale,
         activation_override_is_set=_user_linear_activation_override_is_set(),
+        is_shared_expert=is_shared_expert,
+        weight_shape=weight_shape,
     )
     kernel_cls, failure_reasons = _first_usable_kernel(
         possible, config, kMxfp4Static, activation_quant_key
@@ -1396,6 +1404,7 @@ __all__ = [
     "ConchLinearKernel",
     "CPUWNA16LinearKernel",
     "CutlassW4A8LinearKernel",
+    "DequantizedMxfp4LinearKernel",
     "Dynamic4bitLinearKernel",
     "RDNAHybridW4A16LinearKernel",
     "RDNAW8A16LinearKernel",
