@@ -108,7 +108,7 @@ class RequestState:
     # Context from the request's latest manager call, forwarded on the calls
     # the manager makes for it later (cascades, plan pins, finalization).
     req_context: ReqContext
-    pending_primary_stores: int = 0
+    pending_primary_store_keys: int = 0
     is_finished: bool = False
     request_level_tiers: set[int] | None = None
     skip_cascade_tiers: set[int] | None = None
@@ -1717,7 +1717,7 @@ class TieringOffloadingManager(OffloadingManager):
             return None
 
         if primary_result.keys_to_store:
-            state.pending_primary_stores += 1
+            state.pending_primary_store_keys += len(primary_result.keys_to_store)
             # A queued promotion skips a key this store writes, so the store
             # holds that key's slot instead.
             self._unallocated_promotion_keys.difference_update(
@@ -1863,8 +1863,8 @@ class TieringOffloadingManager(OffloadingManager):
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
-        assert state.pending_primary_stores > 0
-        state.pending_primary_stores -= 1
+        assert state.pending_primary_store_keys >= len(keys)
+        state.pending_primary_store_keys -= len(keys)
         self._maybe_finalize_request(req_id)
 
     def _quarantine_store(
@@ -1874,8 +1874,8 @@ class TieringOffloadingManager(OffloadingManager):
         self.primary_tier.quarantine_store(keys)
         req_id = req_context.req_id
         state = self._get_req_state(req_context)
-        assert state.pending_primary_stores > 0
-        state.pending_primary_stores -= 1
+        assert state.pending_primary_store_keys >= len(keys)
+        state.pending_primary_store_keys -= len(keys)
         self._maybe_finalize_request(req_id)
 
     def _claim(
@@ -1977,6 +1977,16 @@ class TieringOffloadingManager(OffloadingManager):
         return RequestOffloadingContext(policy=policy)
 
     @override
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        for tier in self.secondary_tiers:
+            tier.on_request_keys(keys, positions, req_context)
+
+    @override
     def on_request_finished(
         self,
         req_context: ReqContext,
@@ -2029,7 +2039,7 @@ class TieringOffloadingManager(OffloadingManager):
         state = self._req_state[req_id]
         if not state.is_finished:
             return
-        if state.pending_primary_stores != 0:
+        if state.pending_primary_store_keys != 0:
             return
         if state.pending_cascade_keys:
             return
@@ -2220,7 +2230,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         finished_req_ids = []
         for req_id, state in self._req_state.items():
-            state.pending_primary_stores = 0
+            state.pending_primary_store_keys = 0
             state.pending_cascade_keys.clear()
             state.pending_cascade_positions.clear()
             if not state.is_finished:
