@@ -39,6 +39,7 @@ from pydantic import ValidationError
 from starlette.requests import Request
 
 import vllm.envs as envs
+from tests.config_utils import create_test_vllm_config
 from tests.entrypoints.unit_tests.openai.chat_completion.test_serving_chat import (
     MockModelConfig,
 )
@@ -78,12 +79,14 @@ from vllm.logprobs import Logprob as SampleLogprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.harmony import ChunkResult, HarmonyParser, Segment
 from vllm.renderers import BaseRenderer, TokenizeParams
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
     _extract_allowed_tools_from_mcp_requests,
 )
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
+from vllm.tokenizers import get_tokenizer
 from vllm.v1.metrics.stats import RequestStateStats
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -440,63 +443,53 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
     assert chat_params.chat_template_kwargs["request_default"] == "kept"
 
 
-_REFERENCE_TEMPLATE = "{{ m.content.0.type == 'tool_reference' }}"
+_REFERENCE_TEMPLATE = (
+    "Tools: {% for message in messages %}{% for part in message.content %}"
+    "{% if part.type == 'tool_reference' %}{{ part.name }}{% endif %}"
+    "{% endfor %}{% endfor %}"
+)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("chat_template", "content_format", "exclude_tools", "expected"),
+    ("server", "nested", "content_format", "exclude_tools", "references"),
     [
-        (
-            _REFERENCE_TEMPLATE,
-            "openai",
-            False,
-            [{"type": "tool_reference", "name": "jira_search"}],
-        ),
-        ("{{ messages }}", "openai", False, None),
+        (_REFERENCE_TEMPLATE, None, "openai", False, True),
+        ("{{ messages }}", None, "openai", False, False),
+        (_REFERENCE_TEMPLATE, "{{ messages }}", "openai", False, False),
+        ("{{ messages }}", _REFERENCE_TEMPLATE, "auto", False, True),
         # Parts would be flattened to their names.
-        (_REFERENCE_TEMPLATE, "string", False, None),
+        (_REFERENCE_TEMPLATE, None, "string", False, False),
         # tool_choice="none" with the tools left out of the template.
-        (_REFERENCE_TEMPLATE, "openai", True, None),
+        (_REFERENCE_TEMPLATE, None, "openai", True, False),
     ],
     ids=[
         "template_renders_tool_reference",
         "template_does_not",
+        "nested_template_disables_server_references",
+        "nested_template_enables_server_references",
         "string_content_format",
         "tools_excluded",
     ],
 )
 async def test_online_renderer_tool_search_output_follows_template(
-    monkeypatch: pytest.MonkeyPatch,
-    chat_template,
-    content_format,
-    exclude_tools,
-    expected,
+    server, nested, content_format, exclude_tools, references
 ):
-    import vllm.renderers.online_renderer as online_renderer_module
-    from vllm.renderers.hf import HfRenderer
-
-    renderer = _new_online_renderer()
-    renderer.use_harmony = False
-    renderer.chat_template_config.chat_template = None
-    renderer.chat_template_config.chat_template_content_format = "string"
-    renderer.chat_template_config.default_chat_template_kwargs = {}
-    renderer.model_config = MockModelConfig()
-    renderer.renderer = MagicMock(
-        spec=HfRenderer, chat_template_config=renderer.chat_template_config
+    hf = HfRenderer(
+        create_test_vllm_config(), get_tokenizer("vllm/tiny-random-LlamaForCausalLM")
     )
-    renderer.renderer.tokenizer = MagicMock()
-    renderer.exclude_tools_when_tool_choice_none = exclude_tools
-    renderer.renderer.resolve_chat_template.return_value = chat_template
-    monkeypatch.setattr(
-        online_renderer_module,
-        "resolve_chat_template_content_format",
-        MagicMock(return_value=content_format),
+    hf.set_chat_template_config(
+        ChatTemplateConfig(
+            chat_template=server,
+            chat_template_content_format=content_format,
+            trust_request_chat_template=True,
+        )
     )
-    monkeypatch.setattr(
-        renderer,
-        "preprocess_chat",
-        AsyncMock(return_value=([], [tokens_input([1, 2])])),
+    renderer = OnlineRenderer(
+        hf.model_config,
+        hf,
+        request_logger=None,
+        exclude_tools_when_tool_choice_none=exclude_tools,
     )
     jira = {
         "type": "function",
@@ -511,16 +504,20 @@ async def test_online_renderer_tool_search_output_follows_template(
         ],
         tools=[{"type": "tool_search", "execution": "client"}, jira],
         tool_choice="none" if exclude_tools else "auto",
+        chat_template_kwargs={"chat_template": nested} if nested else None,
     )
 
-    result = await renderer.render_responses(request)
+    try:
+        result = await renderer.render_responses(request)
+    finally:
+        hf.shutdown()
 
     assert not isinstance(result, ErrorResponse)
     content = result.messages[-1]["content"]
-    if expected is None:
-        assert json.loads(content)["name"] == "jira_search"
+    if references:
+        assert content == [{"type": "tool_reference", "name": "jira_search"}]
     else:
-        assert content == expected
+        assert json.loads(content)["name"] == "jira_search"
 
 
 _REUSED_IDS = [10, 20, 30]

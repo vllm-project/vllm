@@ -9,6 +9,7 @@ import pytest_asyncio
 import requests
 
 from tests.utils import RemoteOpenAIServer
+from vllm.tokenizers import get_tokenizer
 
 MODEL_NAME = "Qwen/Qwen3-0.6B"
 
@@ -284,6 +285,48 @@ async def test_min_tokens_delays_stop_sequence(client: anthropic.AsyncAnthropic)
         **kwargs, extra_body={"temperature": 0.0, "min_tokens": 16}
     )
     assert resp.usage.output_tokens >= 16
+
+
+@pytest.mark.skip_rust_frontend("Rust does not probe inline system message ordering")
+def test_messages_use_server_template_only():
+    model = "vllm/tiny-random-LlamaForCausalLM"
+    args = [
+        "--enforce-eager",
+        "--enable-scale-out",
+        "--trust-request-chat-template",
+        "--chat-template",
+        "{% for m in messages %}{% if m.role == 'system' and not loop.first %}"
+        "{{ raise_exception('System must come first') }}{% endif %}"
+        "{{ m.role }} {% endfor %}{{ suffix }}",
+    ]
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "user", "content": "Hello"},
+            {"role": "system", "content": "Reminder"},
+            {"role": "user", "content": "Continue"},
+        ],
+        "chat_template_kwargs": {"suffix": "done"},
+    }
+    with RemoteOpenAIServer(model, args) as server:
+        url = server.url_for("v1/messages")
+        generation = {**body, "max_tokens": 1, "temperature": 0}
+        render = requests.post(f"{url}/render", json=generation)
+        render.raise_for_status()
+        expected = get_tokenizer(model).encode(
+            "system user user done", add_special_tokens=False
+        )
+        assert render.json()["token_ids"] == expected
+        override = {"chat_template": "{{ messages }}"}
+        for endpoint, payload in [
+            (url, generation),
+            (f"{url}/count_tokens", body),
+            (f"{url}/render", generation),
+        ]:
+            for extra in (override, {"chat_template_kwargs": override}):
+                response = requests.post(endpoint, json={**payload, **extra})
+                assert response.status_code == 400
+                assert "chat_template" in response.json()["error"]["message"]
 
 
 @pytest.mark.asyncio

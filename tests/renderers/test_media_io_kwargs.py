@@ -354,7 +354,7 @@ class TestCmplPath:
         _, outputs = asyncio.run(
             online_renderer.preprocess_chat(
                 request,
-                [{"role": "user", "content": "hello"}],
+                request.messages,
                 tok_params=object(),
             )
         )

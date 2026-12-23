@@ -644,27 +644,46 @@ class BaseRenderer(ABC, Generic[_T]):
         template_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> ChatParams:
-        """Filter unset request kwargs, resolve reasoning effort, and apply defaults."""
+        """Resolve request parameters against the configured defaults.
+
+        `template_kwargs` supplies defaults such as tools. Only the request
+        and `ChatTemplateConfig` can select the template.
+        """
+        from .chat_utils.chat_template import validate_chat_template
+
         config = template_config or self.chat_template_config
+        # Drop unset values even without defaults so templates and parsers agree.
+        kwargs = filter_unset_kwargs(chat_params.chat_template_kwargs)
+        nested_template = kwargs.pop("chat_template", None)
         template = chat_params.chat_template
+        if template is None:
+            template = nested_template
         content_format = chat_params.chat_template_content_format
         effort = chat_params.reasoning_effort
         template_defaults = None
         if config is not None:
-            template = template or config.chat_template
+            if template is None:
+                template = config.chat_template
             content_format = config.resolve_content_format(content_format)
             effort = config.resolve_reasoning_effort(effort)
             template_defaults = config.default_chat_template_kwargs
         if template_kwargs:
+            if "chat_template" in template_kwargs:
+                raise ValueError(
+                    "template_kwargs cannot contain 'chat_template'. "
+                    "Set it on RawChatParams or ChatTemplateConfig instead."
+                )
             template_defaults = merge_kwargs(template_defaults, template_kwargs)
 
-        # Drop unset values even without defaults so templates and parsers agree.
-        kwargs = filter_unset_kwargs(chat_params.chat_template_kwargs)
         if effort is not None:
             kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
             kwargs.setdefault("enable_thinking", effort != "none")
         if template_defaults:
             kwargs = template_defaults | kwargs
+            default_template = kwargs.pop("chat_template", None)
+            if template is None:
+                template = default_template
+        validate_chat_template(template, check_path=False)
 
         resolved_mm_kwargs = chat_params.mm_processor_kwargs
         if mm_processor_kwargs:

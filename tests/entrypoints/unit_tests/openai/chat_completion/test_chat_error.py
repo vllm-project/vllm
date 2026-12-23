@@ -565,6 +565,21 @@ def mm_policy_renderer():
 
 
 @pytest.mark.asyncio
+async def test_preprocess_chat_rejects_tools_with_resolved_params(mm_policy_renderer):
+    renderer = OnlineRenderer(
+        mm_policy_renderer.model_config, mm_policy_renderer, request_logger=None
+    )
+    request = ChatCompletionRequest(
+        model=MODEL_NAME, messages=[{"role": "user", "content": "hello"}]
+    )
+    params = renderer.effective_chat_params(request)
+    with pytest.raises(TypeError, match="tool_dicts and chat_params"):
+        await renderer.preprocess_chat(
+            request, request.messages, tool_dicts=[], chat_params=params
+        )
+
+
+@pytest.mark.asyncio
 async def test_online_renderer_rejects_mm_processor_kwargs_by_default(
     mm_policy_renderer,
 ):
