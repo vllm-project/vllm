@@ -18,6 +18,7 @@ use crate::error::{Error, Result, bail_multimodal};
 struct ExpansionLane<'a> {
     modality: Modality,
     marker_token_ids: &'a [u32],
+    wrapped_marker_token_ids: Option<&'a [u32]>,
     embed_token_id: u32,
     placeholder_token: &'a str,
     replacements: VecDeque<&'a PromptReplacement>,
@@ -32,10 +33,20 @@ impl<'a> ExpansionLane<'a> {
         Some(Self {
             modality: media.modality,
             marker_token_ids: &media.placeholder.marker_token_ids,
+            wrapped_marker_token_ids: media.placeholder.wrapped_marker_token_ids.as_deref(),
             embed_token_id: media.placeholder.embed_token_id,
             placeholder_token: &media.placeholder.token,
             replacements: media.replacements.iter().map(AsRef::as_ref).collect(),
         })
+    }
+
+    /// The marker tokens at the start of `prompt` that the next pending
+    /// replacement takes the place of, with their wrapper if it is there.
+    fn marker_at(&self, prompt: &[u32]) -> Option<&'a [u32]> {
+        self.replacements.front()?;
+        (self.wrapped_marker_token_ids.into_iter())
+            .chain([self.marker_token_ids])
+            .find(|marker| prompt.starts_with(marker))
     }
 }
 
@@ -77,17 +88,17 @@ pub(super) fn expand_prompt_token_ids(
 
     let mut prompt_index = 0;
     while prompt_index < prompt_token_ids.len() {
-        let lane = lanes.iter_mut().find(|lane| {
-            !lane.replacements.is_empty()
-                && prompt_token_ids[prompt_index..].starts_with(lane.marker_token_ids)
+        let matched = lanes.iter_mut().find_map(|lane| {
+            let marker = lane.marker_at(&prompt_token_ids[prompt_index..])?;
+            Some((lane, marker))
         });
-        let Some(lane) = lane else {
+        let Some((lane, marker)) = matched else {
             expanded.push(prompt_token_ids[prompt_index]);
             prompt_index += 1;
             continue;
         };
 
-        prompt_index += lane.marker_token_ids.len();
+        prompt_index += marker.len();
         let replacement = lane.replacements.pop_front().expect("lane queue is non-empty");
         debug_assert_eq!(replacement.modality, lane.modality);
 
@@ -170,7 +181,8 @@ mod tests {
         LLAMA4_IMAGE_END_ID, LLAMA4_IMAGE_ID, LLAMA4_IMAGE_START_ID, LLAMA4_PATCH_ID,
         LLAMA4_TILE_X_SEPARATOR_ID, LLAMA4_TILE_Y_SEPARATOR_ID, QWEN3_IMAGE_PAD_ID,
         QWEN3_VIDEO_PAD_ID, STEP3_IM_END_ID, STEP3_IM_PATCH_ID, STEP3_IM_START_ID,
-        STEP3_PATCH_END_ID, STEP3_PATCH_NEWLINE_ID, STEP3_PATCH_START_ID, step3_vl_tokenizer,
+        STEP3_PATCH_END_ID, STEP3_PATCH_NEWLINE_ID, STEP3_PATCH_START_ID, qwen3_vl_info,
+        step3_vl_tokenizer,
     };
     use super::super::{PreparedMedia, ResolvedPlaceholder};
     use super::*;
@@ -188,6 +200,7 @@ mod tests {
             ResolvedPlaceholder {
                 token: placeholder_token.to_string(),
                 marker_token_ids: vec![marker_token_id],
+                wrapped_marker_token_ids: None,
                 embed_token_id,
             },
             replacements,
@@ -208,6 +221,7 @@ mod tests {
             placeholder: ResolvedPlaceholder {
                 token: "<image-placeholder>".to_string(),
                 marker_token_ids: marker_token_ids.clone(),
+                wrapped_marker_token_ids: None,
                 embed_token_id: QWEN3_IMAGE_PAD_ID,
             },
             replacements: vec![replacement.into()],
@@ -519,6 +533,43 @@ mod tests {
         assert_bool_mask(range, &[false, true, true, true]);
     }
 
+    /// Every frame block has its own markers, so the pair the chat template
+    /// writes around the video goes with the placeholder. A placeholder without
+    /// the whole pair is replaced alone.
+    #[test]
+    fn expand_prompt_tokens_replaces_the_qwen3_vl_video_wrapper() {
+        const START: u32 = 151652;
+        const PAD: u32 = QWEN3_VIDEO_PAD_ID;
+        const END: u32 = 151653;
+        const TIMESTAMP: u32 = 7;
+
+        let info = qwen3_vl_info();
+        let frame = [TIMESTAMP, START, PAD, PAD, END];
+        let replacement = PromptReplacement::sequence(
+            Modality::Video,
+            "<|video_pad|>",
+            frame.map(|token| token as TokenId).to_vec(),
+        );
+        let prepared = [PreparedMedia::from_preprocessed(
+            Modality::Video,
+            info.video.as_ref().unwrap().placeholder.clone(),
+            vec![replacement; 3],
+            Vec::new(),
+        )];
+        let mut prompt_token_ids = vec![1, START, PAD, END, START, PAD, END, 2, START, PAD, 3];
+
+        let ranges = expand_prompt_token_ids(&mut prompt_token_ids, &prepared).unwrap();
+
+        let expected = [&[1], &frame[..], &frame, &[2, START], &frame, &[3]].concat();
+        assert_eq!(prompt_token_ids, expected);
+        let ranges = &ranges[&Modality::Video];
+        assert_eq!(
+            ranges.iter().map(|range| (range.offset, range.length)).collect::<Vec<_>>(),
+            [(1, 5), (6, 5), (13, 5)]
+        );
+        assert_bool_mask(&ranges[0], &[false, false, true, true, false]);
+    }
+
     const QWEN3_AUDIO_PAD_ID: u32 = 151_676;
     fn qwen3_audio_prepared(replacements: Vec<PromptReplacement>) -> PreparedMedia {
         prepared_media(
@@ -678,6 +729,7 @@ mod tests {
             ResolvedPlaceholder {
                 token: placeholder_token.to_string(),
                 marker_token_ids: vec![start, embed, end],
+                wrapped_marker_token_ids: None,
                 embed_token_id: embed,
             },
             replacements,
