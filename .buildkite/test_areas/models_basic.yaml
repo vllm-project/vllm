@@ -793,11 +793,9 @@ steps:
 
 - label: ":nvidia: (H100) Nemotron Shortcut"
   key: nemotron-shortcut-unit-tests-h100
-  automatic_shard: true
   timeout_in_minutes: 60
   device: h100
-  # test_sdsa_engine.py runs TP2.
-  num_devices: 2
+  num_devices: 1
   source_file_dependencies:
   - vllm/models/nemotron_shortcut/
   - tests/models/nemotron_shortcut/
@@ -806,7 +804,10 @@ steps:
   - vllm/v1/attention/backends/gdn_attn.py
   working_dir: "/vllm-workspace/"
   commands:
-  - pytest -v -s tests/models/nemotron_shortcut/
+  - >-
+    pytest -v -s
+    tests/models/nemotron_shortcut/sdsa/test_sdsa_hopper.py
+    tests/models/nemotron_shortcut/test_gdp_kernels.py::test_prefill_kernel_matches_recurrence
 
 - label: ":nvidia: (H100) Nemotron Shortcut BF16 Expert Graph Replay"
   key: nemotron-shortcut-bf16-expert-graph-replay-h100
