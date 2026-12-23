@@ -42,18 +42,24 @@
 //      v_wmma_f32_16x16x16_bf16_w32 wins. Below that the scalar path wins
 //      and is the more accurate of the two.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
+#include <type_traits>
 
-#include <torch/all.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 
 #include "qdq_4_rdna3.cuh"
+#include "torch_utils.h"
 
 #if defined(__HIPCC__) && defined(__gfx1100__)
   #define __HIP__RDNA3__
@@ -615,7 +621,7 @@ __global__ void gemm_q4_kernel_rdna3(
   //
   // partials == nullptr && gridDim.z == 1: single split block per output
   //   element — direct store of the rounded accumulator. No scratch, no
-  //   reduce, no atomics; c may be left uninitialized (torch::empty).
+  //   reduce, no atomics; c may be left uninitialized.
   //
   // partials == nullptr && gridDim.z > 1: LEGACY pre-#54706 CAS epilogue
   //   (A/B control only; never selected by launch_gemm_q4_deterministic).
@@ -844,13 +850,13 @@ __global__ void reduce_partials_rdna3(const float* __restrict__ partials,
 // block of each (x, y) tile performs the fixed ascending-z reduction
 // in-kernel with a single final cast (see the kernel epilogue). The scalar
 // kernel writes every in-range (z, m, n) partial exactly once, so a plain
-// at::empty scratch suffices; row-tile bound:
+// uninitialized scratch suffices; row-tile bound:
 //   scratch_bytes = z_count * TILE_M * size_n * 4
 // is independent of the caller's M (the scalar domain is M < 64, so a single
 // tile covers it). The PyTorch caching allocator (including its CUDA-graph
 // capture pool) owns scratch reuse and lifetime.
 //
-// The arrival tickets are per-call at::zeros state: every launch of this
+// The arrival tickets are per-call zero-filled state: every launch of this
 // call counts on tickets that start at zero (the kernel re-arms them for
 // the next row tile), and concurrent invocations get distinct allocations
 // from the stream-aware caching allocator, so no synchronization state is
@@ -871,11 +877,13 @@ void launch_gemm_q4_deterministic(const T* a, const uint32_t* b_q_weight,
                    /*partials=*/nullptr, /*tickets=*/nullptr, stream);
     return;
   }
-  at::TensorOptions dev_opts = at::TensorOptions().device(
-      at::Device(at::kCUDA, c10::cuda::current_device()));
-  at::Tensor partials = at::empty({z_count, std::min(TILE_M, size_m), size_n},
-                                  dev_opts.dtype(at::kFloat));
-  float* partials_ptr = partials.data_ptr<float>();
+  const torch::stable::Device device(
+      torch::headeronly::DeviceType::CUDA,
+      torch::stable::accelerator::getCurrentDeviceIndex());
+  torch::stable::Tensor partials = torch::stable::empty(
+      {z_count, std::min(TILE_M, size_m), size_n},
+      torch::headeronly::ScalarType::Float, std::nullopt, device);
+  float* partials_ptr = partials.mutable_data_ptr<float>();
 
   int* tickets_ptr = nullptr;
   if constexpr (std::is_same<T, half>::value) {
@@ -888,14 +896,14 @@ void launch_gemm_q4_deterministic(const T* a, const uint32_t* b_q_weight,
       const int mc = mcount_for_rows(rows);
       max_gy = std::max(max_gy, (rows + mc - 1) / mc);
     }
-    at::Tensor tickets =
-        at::zeros({(long)gx * max_gy}, dev_opts.dtype(at::kInt));
+    torch::stable::Tensor tickets = torch::stable::new_zeros(
+        partials, {(long)gx * max_gy}, torch::headeronly::ScalarType::Int);
     for (int row0 = 0; row0 < size_m; row0 += TILE_M) {
       const int rows = std::min(TILE_M, size_m - row0);
       launch_gemm_q4(a + (long)row0 * size_k, b_q_weight, b_qzeros, b_scales,
                      c + (long)row0 * size_n, rows, size_n, size_k, groups,
-                     use_v2_format, partials_ptr, tickets.data_ptr<int>(),
-                     stream);
+                     use_v2_format, partials_ptr,
+                     tickets.mutable_data_ptr<int>(), stream);
     }
   } else {
     // bf16: separate fixed-order reduce (measured faster than the fused
@@ -931,9 +939,11 @@ void launch_gemm_q4_deterministic(const T* a, const uint32_t* b_q_weight,
 // Output:
 //   c         [M, N]            same dtype as a
 
-torch::Tensor gptq_gemm_rdna3_wmma(torch::Tensor a, torch::Tensor b_q_weight,
-                                   torch::Tensor b_qzeros,
-                                   torch::Tensor b_scales, bool use_v2_format);
+torch::stable::Tensor gptq_gemm_rdna3_wmma(torch::stable::Tensor a,
+                                           torch::stable::Tensor b_q_weight,
+                                           torch::stable::Tensor b_qzeros,
+                                           torch::stable::Tensor b_scales,
+                                           bool use_v2_format);
 
 // WMMA dispatch threshold, from the measured scalar/WMMA crossover on
 // gfx1100 (ratio = scalar_us / wmma_us, >1 means WMMA faster; median of
@@ -964,75 +974,80 @@ torch::Tensor gptq_gemm_rdna3_wmma(torch::Tensor a, torch::Tensor b_q_weight,
 // still; that is tuning work beyond this fix.
 constexpr int64_t WMMA_MIN_M = 12;
 
-torch::Tensor gptq_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
-                              torch::Tensor b_qzeros, torch::Tensor b_scales,
-                              bool use_v2_format) {
+torch::stable::Tensor gptq_gemm_rdna3(torch::stable::Tensor a,
+                                      torch::stable::Tensor b_q_weight,
+                                      torch::stable::Tensor b_qzeros,
+                                      torch::stable::Tensor b_scales,
+                                      bool use_v2_format) {
   if (a.dim() == 2 && b_q_weight.dim() == 2 && a.size(1) % 16 == 0 &&
       b_q_weight.size(1) % 16 == 0 && a.size(0) >= WMMA_MIN_M) {
     return gptq_gemm_rdna3_wmma(a, b_q_weight, b_qzeros, b_scales,
                                 use_v2_format);
   }
 
-  TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_qzeros.is_cuda(), "b_qzeros must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_scales.is_cuda(), "b_scales must be a CUDA/HIP tensor");
-  TORCH_CHECK(a.dim() == 2, "a must be 2D [M, K]");
-  TORCH_CHECK(b_q_weight.dim() == 2, "b_q_weight must be 2D [K/8, N]");
-  TORCH_CHECK(
-      a.scalar_type() == torch::kHalf || a.scalar_type() == torch::kBFloat16,
+  STD_TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(b_qzeros.is_cuda(), "b_qzeros must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(b_scales.is_cuda(), "b_scales must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(a.dim() == 2, "a must be 2D [M, K]");
+  STD_TORCH_CHECK(b_q_weight.dim() == 2, "b_q_weight must be 2D [K/8, N]");
+  STD_TORCH_CHECK(
+      a.scalar_type() == torch::headeronly::ScalarType::Half ||
+          a.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "a must be half or bfloat16");
-  TORCH_CHECK(a.scalar_type() == b_scales.scalar_type(),
-              "b_scales dtype must match a");
+  STD_TORCH_CHECK(a.scalar_type() == b_scales.scalar_type(),
+                  "b_scales dtype must match a");
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
-  auto stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      a.get_device_index());
+  auto stream = get_current_cuda_stream(a.get_device_index());
 
   int size_m = (int)a.size(0);
   int size_k = (int)a.size(1);
   int size_n = (int)b_q_weight.size(1);
   int groups = (int)b_qzeros.size(0);
 
-  TORCH_CHECK(b_q_weight.size(0) * 8 == size_k,
-              "b_q_weight first dim must be K/8");
-  TORCH_CHECK(size_k % (groups * 32) == 0,
-              "group size (K/groups = ", size_k / groups,
-              ") must be a multiple of 32: the kernel checks group "
-              "transitions at 32-K granularity");
-  TORCH_CHECK(b_scales.size(0) == groups,
-              "b_scales must have same group count as qzeros");
-  TORCH_CHECK(b_scales.size(1) == size_n, "b_scales last dim must be N");
-  TORCH_CHECK(size_n % 8 == 0,
-              "N must be a multiple of 8 (packed qzeros layout: 8 4-bit zero "
-              "points per uint32 along N; also keeps the 4-column epilogue "
-              "store in bounds)");
+  STD_TORCH_CHECK(b_q_weight.size(0) * 8 == size_k,
+                  "b_q_weight first dim must be K/8");
+  STD_TORCH_CHECK(size_k % (groups * 32) == 0,
+                  "group size (K/groups = ", size_k / groups,
+                  ") must be a multiple of 32: the kernel checks group "
+                  "transitions at 32-K granularity");
+  STD_TORCH_CHECK(b_scales.size(0) == groups,
+                  "b_scales must have same group count as qzeros");
+  STD_TORCH_CHECK(b_scales.size(1) == size_n, "b_scales last dim must be N");
+  STD_TORCH_CHECK(size_n % 8 == 0,
+                  "N must be a multiple of 8 (packed qzeros layout: 8 4-bit "
+                  "zero points per uint32 along N; also keeps the 4-column "
+                  "epilogue store in bounds)");
 
-  auto opts = torch::TensorOptions().dtype(a.dtype()).device(a.device());
   // The deterministic epilogue writes every output element exactly once
   // (reduce pass below — or the direct store when z_count == 1), so c needs
   // no zero-initialization. This is a one-way door: the legacy CAS epilogue
   // (see the kernel's store-mode comment) ADDS into c and would require
-  // torch::zeros here if it were ever re-selected.
-  at::Tensor c = torch::empty({size_m, size_n}, opts);
+  // a zero-filled c here if it were ever re-selected.
+  torch::stable::Tensor c = torch::stable::empty(
+      {size_m, size_n}, a.scalar_type(), std::nullopt, a.device());
 
   // Deterministic split-K: FP32 partials + fixed-order reduction (see
   // launch_gemm_q4_deterministic). The CAS-atomic low-precision epilogue
   // this replaces was order-dependent and produced different results for
   // identical inputs on gfx11 once more than a few split blocks contended.
-  if (a.scalar_type() == torch::kHalf) {
+  if (a.scalar_type() == torch::headeronly::ScalarType::Half) {
     vllm::gptq_rdna3::launch_gemm_q4_deterministic<half>(
-        (const half*)a.data_ptr(), (const uint32_t*)b_q_weight.data_ptr(),
-        (const uint32_t*)b_qzeros.data_ptr(), (const half*)b_scales.data_ptr(),
-        (half*)c.data_ptr(), size_m, size_n, size_k, groups, use_v2_format,
-        stream);
+        (const half*)a.const_data_ptr(),
+        (const uint32_t*)b_q_weight.const_data_ptr(),
+        (const uint32_t*)b_qzeros.const_data_ptr(),
+        (const half*)b_scales.const_data_ptr(), (half*)c.mutable_data_ptr(),
+        size_m, size_n, size_k, groups, use_v2_format, stream);
   } else {
     vllm::gptq_rdna3::launch_gemm_q4_deterministic<vllm::gptq_rdna3::bf16_t>(
-        (const vllm::gptq_rdna3::bf16_t*)a.data_ptr(),
-        (const uint32_t*)b_q_weight.data_ptr(),
-        (const uint32_t*)b_qzeros.data_ptr(),
-        (const vllm::gptq_rdna3::bf16_t*)b_scales.data_ptr(),
-        (vllm::gptq_rdna3::bf16_t*)c.data_ptr(), size_m, size_n, size_k, groups,
-        use_v2_format, stream);
+        (const vllm::gptq_rdna3::bf16_t*)a.const_data_ptr(),
+        (const uint32_t*)b_q_weight.const_data_ptr(),
+        (const uint32_t*)b_qzeros.const_data_ptr(),
+        (const vllm::gptq_rdna3::bf16_t*)b_scales.const_data_ptr(),
+        (vllm::gptq_rdna3::bf16_t*)c.mutable_data_ptr(), size_m, size_n, size_k,
+        groups, use_v2_format, stream);
   }
 
   return c;
