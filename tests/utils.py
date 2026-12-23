@@ -110,6 +110,13 @@ ROCM_ENGINE_KWARGS: dict = (
     if current_platform.is_rocm()
     else {}
 )
+# ROCm: cap consecutive whitespace in JSON structured outputs, so a model that
+# wants a token the schema forbids cannot pad until it runs out of tokens.
+ROCM_JSON_WHITESPACE_ARGS = (
+    ["--structured-outputs-config.max_whitespace_cnt", "32"]
+    if current_platform.is_rocm()
+    else []
+)
 _TILELANG_TVM_PYTHONPATH_FRAGMENT = os.path.join(
     "tilelang", "3rdparty", "tvm", "python"
 )

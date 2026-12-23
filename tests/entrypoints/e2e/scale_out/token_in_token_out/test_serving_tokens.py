@@ -13,7 +13,7 @@ import pytest_asyncio
 from prometheus_client.parser import text_string_to_metric_families
 from transformers import AutoTokenizer
 
-from tests.utils import RemoteOpenAIServer
+from tests.utils import ROCM_JSON_WHITESPACE_ARGS, RemoteOpenAIServer
 from vllm.config import ModelConfig
 from vllm.v1.engine.detokenizer import check_stop_strings
 
@@ -734,7 +734,9 @@ async def test_render_then_generate_forwards_reasoning_parser_kwargs(client, mes
 @pytest.mark.asyncio
 @pytest.mark.skip_rust_frontend("does not forward reasoning fields to the engine")
 @pytest.mark.parametrize(
-    "server", [["--reasoning-parser", "deepseek_v3"]], indirect=True
+    "server",
+    [["--reasoning-parser", "deepseek_v3", *ROCM_JSON_WHITESPACE_ARGS]],
+    indirect=True,
 )
 async def test_render_then_generate_forwards_reasoning_ended(
     client, tokenizer, messages

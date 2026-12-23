@@ -40,6 +40,9 @@ class XgrammarBackend(StructuredOutputBackend):
         self.disable_any_whitespace = (
             self.vllm_config.structured_outputs_config.disable_any_whitespace
         )
+        self.max_whitespace_cnt = (
+            self.vllm_config.structured_outputs_config.max_whitespace_cnt
+        )
         model_config = self.vllm_config.model_config
         is_plamo3 = (
             model_config is not None and model_config.hf_config.model_type == "plamo3"
@@ -142,12 +145,14 @@ class XgrammarBackend(StructuredOutputBackend):
                 grammar_spec,
                 any_whitespace=not self.disable_any_whitespace,
                 separators=separators,
+                max_whitespace_cnt=self.max_whitespace_cnt,
             )
         elif request_type == StructuredOutputOptions.JSON_OBJECT:
             ctx = self.compiler.compile_json_schema(
                 '{"type": "object"}',
                 any_whitespace=not self.disable_any_whitespace,
                 separators=separators,
+                max_whitespace_cnt=self.max_whitespace_cnt,
             )
         elif request_type == StructuredOutputOptions.GRAMMAR:
             if grammar_is_likely_lark(grammar_spec):
@@ -177,11 +182,12 @@ class XgrammarBackend(StructuredOutputBackend):
                     )
                     for s in s_tag["structures"]
                 ]
-                ctx = self.full_vocab_compiler.compile_structural_tag(
+                s_tag = xgr.StructuralTag.from_legacy_structural_tag(
                     tags, s_tag["triggers"]
-                )
-            else:
-                ctx = self.full_vocab_compiler.compile_structural_tag(grammar_spec)
+                ).model_dump(mode="json")
+            if self.max_whitespace_cnt is not None:
+                _limit_json_whitespace(s_tag, self.max_whitespace_cnt)
+            ctx = self.full_vocab_compiler.compile_structural_tag(s_tag)
         else:
             logger.error(
                 "Validation should have already occurred. Please file an issue."
@@ -312,6 +318,23 @@ class XgrammarGrammar(StructuredOutputGrammar):
         self.matcher.reset()
         self.num_processed_tokens = 0
         self._is_terminated = False
+
+
+def _limit_json_whitespace(node: Any, max_whitespace_cnt: int) -> None:
+    """Set the whitespace limit on each JSON-style `json_schema` format in a
+    parsed structural tag. Formats that set their own limit keep it."""
+    if isinstance(node, list):
+        for item in node:
+            _limit_json_whitespace(item, max_whitespace_cnt)
+    elif isinstance(node, dict):
+        if node.get("type") != "json_schema":
+            for value in node.values():
+                _limit_json_whitespace(value, max_whitespace_cnt)
+        elif (
+            node.get("style", "json") == "json"
+            and node.get("max_whitespace_cnt") is None
+        ):
+            node["max_whitespace_cnt"] = max_whitespace_cnt
 
 
 # cf https://github.com/mlc-ai/xgrammar/blob/a32ac892676d2eedc0327416105b9b06edfb94b2/cpp/json_schema_converter.cc
