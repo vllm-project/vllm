@@ -15,14 +15,14 @@ from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _make_vllm_config,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from tests.v1.kv_connector.unit.utils import as_single_stage
+from tests.v1.kv_connector.unit.utils import as_single_stage, gdn_spec
 from tests.v1.kv_offload.conftest import positions_for
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -97,7 +97,7 @@ _GDN_HF_CONFIG = SimpleNamespace(
 
 
 def make_gdn_offloading_spec(tp_size: int) -> TieringOffloadingSpec:
-    """Build a TieringOffloadingSpec for one GDN layer at ``tp_size``.
+    """Build a TieringOffloadingSpec for one GDN layer at `tp_size`.
 
     GDN canonical pages are rank-major at the writer's TP: the page is
     TP-independent in size but its byte layout depends on the TP that wrote
@@ -110,7 +110,7 @@ def make_gdn_offloading_spec(tp_size: int) -> TieringOffloadingSpec:
     config.model_config.hf_text_config = _GDN_HF_CONFIG
     config.cache_config.kv_cache_layout = "LBNHC"
     widths = (8 * 4 // tp_size, 8 * 4 // tp_size, 16 * 4 // tp_size)
-    cache_spec = MambaSpec(
+    cache_spec = gdn_spec(
         block_size=16,
         shapes=((sum(widths), 4), (16 // tp_size, 4, 4)),
         dtypes=(torch.float16, torch.float16),
@@ -190,8 +190,8 @@ def run_gdn_cross_tp_promotion(
     target_keys: list[OffloadKey],
     expected: torch.Tensor,
 ) -> None:
-    """Store GDN canonical pages at ``writer_tp`` and promote them at
-    ``reader_tp``.
+    """Store GDN canonical pages at `writer_tp` and promote them at
+    `reader_tp`.
 
     GDN canonical pages are rank-major at the writer's TP, so the promoting
     engine must learn that TP from the tier to load the page through the
