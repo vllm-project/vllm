@@ -13,6 +13,12 @@ from unittest.mock import MagicMock
 import pytest
 
 from tests.parser.engine.conftest import make_mock_tokenizer
+from tests.parser.engine.replay_harness import (
+    _test_request,
+    accumulate_deltas,
+    collect_output,
+    replay_streaming,
+)
 from tests.parser.engine.streaming_helpers import (
     collect_content,
     collect_function_name,
@@ -1534,3 +1540,111 @@ def test_mimo_preserves_verbatim_parameter_values(
     )
     assert collect_function_name(results) == "run"
     assert json.loads(collect_tool_arguments(results)) == {"text": value}
+
+
+class TestStreamedToolNameMatchesNonStreaming:
+    """Streaming strips the function name like non-streaming does."""
+
+    @pytest.fixture
+    def days_tool(self):
+        from vllm.entrypoints.openai.chat_completion.protocol import (
+            ChatCompletionToolsParam,
+        )
+
+        return ChatCompletionToolsParam(
+            type="function",
+            function={
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"days": {"type": "integer"}},
+                },
+            },
+        )
+
+    def _compare(self, mock_tokenizer, request, text, chunks):
+        def make_parser():
+            return ParserEngine(
+                mock_tokenizer,
+                parser_engine_config=qwen3_config(thinking=False),
+            )
+
+        batch = [
+            (call.function.name, json.loads(call.function.arguments))
+            for call in make_parser().extract_tool_calls(text, request).tool_calls
+        ]
+        results = simulate_tool_streaming(make_parser(), request, chunks)
+        streamed = [
+            (call["name"], json.loads(call["arguments"]))
+            for call in accumulate_deltas([delta for delta, _ in results])["tool_calls"]
+        ]
+        assert streamed == batch
+        return streamed
+
+    @pytest.mark.parametrize("name", ["\n", "   ", " \n "])
+    def test_whitespace_only_name_is_dropped(self, mock_tokenizer, mock_request, name):
+        text = (
+            f"<tool_call><function={name}><parameter=a>1</parameter>"
+            "</function></tool_call>"
+        )
+        calls = self._compare(
+            mock_tokenizer,
+            mock_request,
+            text,
+            [
+                "<tool_call>",
+                f"<function={name}>",
+                "<parameter=a>1</parameter>",
+                "</function>",
+                "</tool_call>",
+            ],
+        )
+        assert calls == []
+
+    def test_trailing_whitespace_only_name_after_valid_call(self, mock_tokenizer):
+        from vllm.parser.qwen3 import Qwen3Parser
+
+        pieces = [
+            (100, TOOL_CALL_START),
+            (1, "<function=get_weather><parameter=city>Paris</parameter></function>"),
+            (2, "<function=\n"),
+        ]
+        text = "".join(piece for _, piece in pieces)
+
+        def make_parser():
+            return Qwen3Parser(
+                mock_tokenizer, chat_template_kwargs={"enable_thinking": False}
+            )
+
+        output = collect_output(
+            replay_streaming(make_parser(), pieces, chunk_size=1, finished_on_last=True)
+        )
+        _, _, calls = make_parser().parse(text, _test_request(), enable_auto_tools=True)
+
+        expected = [("get_weather", {"city": "Paris"})]
+        assert [(c.name, json.loads(c.arguments)) for c in calls or []] == expected
+        assert [
+            (c["name"], json.loads(c["arguments"])) for c in output.tool_calls
+        ] == expected
+
+    def test_padded_name_is_stripped_and_schema_typed(
+        self, mock_tokenizer, mock_request, days_tool
+    ):
+        mock_request.tools = [days_tool]
+        text = (
+            "<tool_call><function= get_weather ><parameter=days>3</parameter>"
+            "</function></tool_call>"
+        )
+        calls = self._compare(
+            mock_tokenizer,
+            mock_request,
+            text,
+            [
+                "<tool_call>",
+                "<function= get_weather >",
+                "<parameter=days>3</parameter>",
+                "</function>",
+                "</tool_call>",
+            ],
+        )
+        assert calls == [("get_weather", {"days": 3})]

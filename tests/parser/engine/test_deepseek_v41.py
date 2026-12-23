@@ -298,3 +298,29 @@ def test_long_string_argument_streams_before_close():
     ]
     assert len(arg_chunks) > len(body) // 64
     assert json.loads("".join(arg_chunks)) == {"text": body}
+
+
+@pytest.mark.parametrize("name", ["   ", "\n"])
+def test_whitespace_only_invoke_name_is_dropped_when_streaming(name):
+    text = (
+        f'<｜DSML｜ calls><｜DSML｜ invoke name="{name}">'
+        "</｜DSML｜ invoke></｜DSML｜ calls>"
+    )
+    tokenizer, tokens = tokenizer_for(text, False)
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": False}),
+            tokens,
+            chunk_size=10000,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+        )
+    )
+    _, _, calls = parser_for(tokenizer, {"thinking": False}).parse(
+        text,
+        _test_request(tools=DUMMY_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    assert output.tool_calls == []
+    assert not calls
