@@ -72,6 +72,7 @@ from vllm.models.deepseek_v41.nvidia.specialized_decode.runtime.metadata_graphs 
 )
 from vllm.models.deepseek_v41.nvidia.specialized_decode.sampling.sharded_markov import (  # noqa: E501
     RANK_DIM,
+    ShardedMarkovSampling,
     make_sharded_sampler,
 )
 from vllm.platforms import current_platform
@@ -1423,9 +1424,9 @@ def _markov_eager(case, cache, tokens):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_sharded_markov_chain_matches_eager(dtype):
-    """The vocabulary-sharded chain on one rank (the whole head) draws the
-    eager loop's tokens and caches its logits bitwise, eagerly and replayed
-    from a CUDA graph."""
+    """The vocabulary-sharded chain on one rank (the whole head), called as the
+    draft model's hook, draws the eager loop's tokens, caches its logits bitwise
+    and writes the drafts' confidences, eagerly and replayed from a CUDA graph."""
     case = _markov_case(dtype)
     want_cache, want_tokens = _markov_outputs(case)
     _markov_eager(case, want_cache, want_tokens)
@@ -1435,29 +1436,51 @@ def test_sharded_markov_chain_matches_eager(dtype):
     assert sampler is not None and sampler.supports(case.rows, case.base)
     cache, tokens = _markov_outputs(case)
 
-    def run():
-        sampler.fork_noise(case.idx_mapping, case.sample_pos, case.seeds)
-        sampler.join_noise()
-        sampler.sample(
-            case.base,
-            case.input_ids,
-            MARKOV_QUERY,
-            case.idx_mapping,
-            case.temperature,
-            cache,
-            tokens,
+    def confidence(hidden, embeds, shape):
+        return torch.sigmoid(hidden[:, 0] + embeds.flatten(0, 1)[:, 0].float()).view(
+            shape
         )
 
-    graph, _ = _capture(run)
+    hidden = torch.randn(case.rows * MARKOV_STEPS, 1, device=DEVICE)
+    anchor_idx = torch.arange(case.rows, device=DEVICE) * MARKOV_QUERY
+    prev = torch.cat(
+        (case.input_ids[anchor_idx, None], want_tokens[: case.rows, :-1]), dim=1
+    )
+    want_confidence = confidence(hidden, case.embed[prev], prev.shape)
+    spec = SimpleNamespace(
+        model=SimpleNamespace(
+            compute_draft_logits=lambda _: case.base,
+            markov_embed=lambda ids: case.embed[ids],
+        ),
+        num_speculative_steps=MARKOV_STEPS,
+        num_query_per_req=MARKOV_QUERY,
+        sample_indices=torch.arange(len(hidden), device=DEVICE),
+        sample_idx_mapping=case.idx_mapping,
+        sample_pos=case.sample_pos,
+        seeds=case.seeds,
+        temperature=case.temperature,
+        input_buffers=SimpleNamespace(input_ids=case.input_ids),
+        _anchor_idx=anchor_idx,
+        draft_logits=SimpleNamespace(values=cache, row_mapping=None),
+        draft_tokens=tokens,
+        use_confidence_head=True,
+        _confidence=confidence,
+        draft_token_confidence_probs=torch.zeros(tokens.shape, device=DEVICE),
+    )
+    hook = ShardedMarkovSampling(sampler, fallback=None, local_logits=False)
+    graph, _ = _capture(lambda: hook(spec, case.rows, hidden))
     # Padding rows draw nothing that is read.
     real = case.rows - 1
     for replay in range(3):
         if replay:
             cache.zero_()
             tokens.zero_()
+            spec.draft_token_confidence_probs.zero_()
             graph.replay()
             torch.accelerator.synchronize()
         assert torch.equal(tokens[:real], want_tokens[:real]), replay
+        got_confidence = spec.draft_token_confidence_probs
+        assert torch.equal(got_confidence[:real], want_confidence[:real]), replay
         assert torch.equal(cache, want_cache), replay
 
 

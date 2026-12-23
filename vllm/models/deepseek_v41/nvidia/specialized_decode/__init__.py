@@ -97,10 +97,16 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
             and parallel.prefill_context_parallel_size == 1
             and not parallel.use_ubatching
         ),
-        "DSpark speculative decoding without adaptive verification": (
+        "DSpark speculative decoding, with a confidence head under adaptive "
+        "verification": (
             spec is not None
             and spec.method == "dspark"
-            and not spec.enable_adaptive_verification
+            and (
+                not spec.enable_adaptive_verification
+                or getattr(
+                    spec.draft_model_config.hf_config, "enable_confidence_head", True
+                )
+            )
         ),
         "the FLASHINFER_MLA_SPARSE_DSV41 attention backend, an fp8 KV cache "
         "and the MXFP4 indexer with sparse logits": (

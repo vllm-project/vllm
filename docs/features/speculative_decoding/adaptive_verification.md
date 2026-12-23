@@ -18,6 +18,8 @@ Adaptive verification is supported for model-based drafters (EAGLE, MTP, DFlash,
 - **Online acceptance estimator**: every other model-based drafter predicts acceptance from its draft logits with a small logistic model, recalibrated during serving against the target's verification results.
 - **Suffix acceptance statistics**: suffix decoding has no draft logits, so it estimates acceptance from the observed acceptance rate of past drafts with the same source (own history or corpus), match length and position.
 
+DeepSeek-V4.1's specialized decode (`--additional-config '{"decode_backend": "latency_specialized"}'`) supports adaptive verification with the confidence head only: with `use_confidence_head: false`, the server refuses to start.
+
 ## Usage
 
 It is off by default. Enable it in the speculative config with `enable_adaptive_verification`. For example, with DSpark:

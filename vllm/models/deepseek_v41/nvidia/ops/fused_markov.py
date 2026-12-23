@@ -139,6 +139,19 @@ def _markov_select_kernel(
     tl.store(embed_ptr + req * RANK + r, tl.load(embed_weight_ptr + token * RANK + r))
 
 
+def write_draft_confidences(spec, num_reqs: int, sample_hidden: torch.Tensor) -> None:
+    """The confidence head's output for the sampled drafts, as the speculator's
+    loop writes it: a position's reads its hidden state and the token before it."""
+    if not spec.use_confidence_head:
+        return
+    anchor = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
+    drafts = spec.draft_tokens[:num_reqs]
+    prev = torch.cat((anchor[:, None], drafts[:, :-1]), dim=1)
+    spec.draft_token_confidence_probs[:num_reqs] = spec._confidence(
+        sample_hidden, spec.model.markov_embed(prev), drafts.shape
+    )
+
+
 class FusedMarkovSampler:
     """`DSparkSpeculator._sample_sequential`'s hook. Its scratch is allocated
     at model init, so CUDA graphs keep the addresses."""
@@ -159,9 +172,8 @@ class FusedMarkovSampler:
 
     def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
         model, n_spec = spec.model, spec.num_speculative_steps
-        base_logits = model.compute_draft_logits(
-            head_hidden[spec.sample_indices[: num_reqs * n_spec]]
-        )
+        sample_hidden = head_hidden[spec.sample_indices[: num_reqs * n_spec]]
+        base_logits = model.compute_draft_logits(sample_hidden)
         markov_embed = model.markov_embed(
             spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
         )
@@ -204,4 +216,5 @@ class FusedMarkovSampler:
                 **consts,
             )
             markov_embed = self.markov_embed[:num_reqs]
+        write_draft_confidences(spec, num_reqs, sample_hidden)
         return True

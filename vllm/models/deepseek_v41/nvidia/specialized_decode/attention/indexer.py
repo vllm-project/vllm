@@ -5,7 +5,7 @@
 `decode_rows` runs a dense indexer (`SparseAttnIndexer`) on a copy of the
 varlen decode branch of `sparse_attn_indexer`, with two additions:
 
-- Row sharding. The indexer is replicated across the TP ranks. In a uniform
+- Row sharding. The indexer is replicated across the TP ranks. In a
   decode step of at least `ROW_SHARD_MIN_ROWS` rows, each rank scores,
   selects candidates for and top-k's only its contiguous slice of the rows
   (an even number of them, so the last ranks' slices may be short or empty);
@@ -37,7 +37,7 @@ consumers read; that selection starts once the token top-k has finished.
 pure-decode step in one kernel (`sparse_topk_small`).
 
 The row-sharded path issues TP collectives, so its gates read only host state
-that every TP rank shares: the step's row and request counts.
+that every TP rank shares: the step's row count.
 """
 
 from collections.abc import Callable
@@ -103,31 +103,28 @@ ROW_SHARD_MIN_ROWS = 12
 DEFERRED_BLOCKS_MAX_ROWS = 2
 
 
-def row_shard_rows(num_rows: int, num_requests: int, world_size: int) -> int | None:
+def row_shard_rows(num_rows: int, world_size: int) -> int | None:
     """Rows each rank's slice spans in a pure-decode step, or None when the
     step stays replicated. Rank `r` scores rows `[r n, (r + 1) n)`
     clipped to the step's rows.
 
     Slices start on an even row: DeepGEMM's paged MQA logits needs its int32
     `indices` 8-byte aligned. Varlen rows are independent, so a slice may
-    split a request. Steps whose rows are not a multiple of their requests
-    (some capture and profiling runs) stay replicated.
+    split a request.
     """
-    if world_size < 2 or not num_requests or num_rows % num_requests:
-        return None
-    if num_rows < ROW_SHARD_MIN_ROWS:
+    if world_size < 2 or num_rows < ROW_SHARD_MIN_ROWS:
         return None
     rows = -(-num_rows // world_size)
     return rows + rows % 2
 
 
 def row_shard_bounds(
-    num_rows: int, num_requests: int, world_size: int, rank: int
+    num_rows: int, world_size: int, rank: int
 ) -> tuple[int, int] | None:
     """Rows `[start, end)` that `rank` scores in a pure-decode step (an
     empty range for a rank past the last row), or None when the step stays
     replicated."""
-    rows = row_shard_rows(num_rows, num_requests, world_size)
+    rows = row_shard_rows(num_rows, world_size)
     if rows is None:
         return None
     start = min(rank * rows, num_rows)
@@ -246,7 +243,7 @@ def plan_decode_rows(op: SparseAttnIndexer, num_tokens: int) -> DecodeRowsPlan |
         return None
     num_rows = metadata.num_decode_tokens
     tp_group = get_tp_group()
-    shard = row_shard_rows(num_rows, metadata.num_decodes, tp_group.world_size)
+    shard = row_shard_rows(num_rows, tp_group.world_size)
     if shard is not None and any(
         buffer is not None and buffer.shape[0] < tp_group.world_size * shard
         for buffer in (op.topk_indices_buffer, op.candidate_blocks)
@@ -256,9 +253,7 @@ def plan_decode_rows(op: SparseAttnIndexer, num_tokens: int) -> DecodeRowsPlan |
     bounds = (
         None
         if shard is None
-        else row_shard_bounds(
-            num_rows, metadata.num_decodes, tp_group.world_size, tp_group.rank_in_group
-        )
+        else row_shard_bounds(num_rows, tp_group.world_size, tp_group.rank_in_group)
     )
     start, end = bounds or (0, num_rows)
     fast_candidates = (
