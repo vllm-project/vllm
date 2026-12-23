@@ -19,7 +19,9 @@ use self::format::{
 use self::template::{CompiledChatTemplate, TemplateContext, request_template_fuel};
 use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
 use crate::error::{Result, bail_invalid_continue_final_message, invalid_continue_final_message};
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ResolvedToolContext};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatOptions, ChatRequest, ResolvedToolContext,
+};
 use crate::{
     AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions,
 };
@@ -35,21 +37,21 @@ pub use template::{load_chat_template, resolve_chat_template};
 
 pub use self::format::ChatTemplateContentFormatOption;
 
-/// Extract the effective chat-template kwargs visible to the renderer from the request,
-/// using the provided defaults as the base.
+/// Extract the effective chat-template kwargs visible to the renderer from the request's
+/// chat options, using the provided defaults as the base.
 fn effective_template_kwargs(
     default_template_kwargs: &HashMap<String, JsonValue>,
-    request: &ChatRequest,
+    chat_options: &ChatOptions,
 ) -> HashMap<String, JsonValue> {
     let mut kwargs = default_template_kwargs.clone();
-    kwargs.extend(request.chat_options.template_kwargs.clone());
+    kwargs.extend(chat_options.template_kwargs.clone());
 
-    if let Some(reasoning_effort) = &request.chat_options.reasoning_effort {
+    if let Some(reasoning_effort) = &chat_options.reasoning_effort {
         kwargs.insert(
             "reasoning_effort".to_string(),
             serde_json::json!(reasoning_effort),
         );
-        if !request.chat_options.template_kwargs.contains_key("enable_thinking") {
+        if !chat_options.template_kwargs.contains_key("enable_thinking") {
             kwargs.insert(
                 "enable_thinking".to_string(),
                 serde_json::json!(reasoning_effort.as_str() != Some("none")),
@@ -287,7 +289,7 @@ impl HfChatRenderer {
         );
 
         let effective_template_kwargs =
-            effective_template_kwargs(&self.default_template_kwargs, request);
+            effective_template_kwargs(&self.default_template_kwargs, &request.chat_options);
         let prompt = effective_template
             .apply(TemplateContext {
                 messages: &messages,
@@ -330,6 +332,12 @@ impl ChatRenderer for HfChatRenderer {
 
     fn renders_request_chat_template(&self) -> bool {
         true
+    }
+
+    fn none_effort_fallback(&self) -> Option<&'static str> {
+        self.default_template
+            .as_ref()
+            .and_then(CompiledChatTemplate::none_effort_fallback)
     }
 }
 
@@ -1119,6 +1127,31 @@ mod tests {
         let with_system = render(ChatMessage::system("base"));
         assert_eq!(render(ChatMessage::developer("base", None)), with_system);
         assert!(with_system.contains("<|vision_start|><|image_pad|><|vision_end|>"));
+    }
+
+    #[test]
+    fn native_developer_messages_keep_media_parts() {
+        // Muse Spark: the template names `developer` and escapes placeholder
+        // spellings in string content, so an image renders only as a part.
+        let template = "{%- macro render_content(content) %}{%- if content is string %}{{ content | replace('<image>', '< image>') }}{%- else %}{%- for part in content %}{%- if part.type == 'image' %}<image>{%- else %}{{ part.text | replace('<image>', '< image>') }}{%- endif %}{%- endfor %}{%- endif %}{%- endmacro %}{%- for m in messages %}{%- if m.role in ['system', 'developer', 'user'] %}<{{ m.role }}>{{ render_content(m.content) }}{%- endif %}{%- endfor %}";
+        let render = |first| {
+            let request = sample_request(vec![
+                first,
+                ChatMessage::user(vec![
+                    ChatContentPart::text("question"),
+                    ChatContentPart::image_url("data:image/png;base64,a"),
+                ]),
+            ]);
+            render_mm(template, &request, ChatTemplateContentFormatOption::Auto)
+                .unwrap()
+                .prompt
+                .into_text()
+                .unwrap()
+        };
+        expect!["<developer>base<user>question<image>"]
+            .assert_eq(&render(ChatMessage::developer("base", None)));
+        expect!["<system>base<user>question<image>"]
+            .assert_eq(&render(ChatMessage::system("base")));
     }
 
     #[test]

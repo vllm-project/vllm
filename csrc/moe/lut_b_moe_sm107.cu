@@ -190,6 +190,7 @@ __global__ void __launch_bounds__(kThreads)
             "r"(smem_addr(&tmem_base)),
         "n"(kTmemCols)
         : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
   }
 
   uint8_t const* a_row =
@@ -327,9 +328,7 @@ __global__ void __launch_bounds__(kThreads)
 
   if (tid < 32) {
     asm volatile(
-        "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1; "
-        "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::"r"(
-            tmem),
+        "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(tmem),
         "n"(kTmemCols)
         : "memory");
   }
