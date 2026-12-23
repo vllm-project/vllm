@@ -10,7 +10,9 @@ use serde_json::Value as JsonValue;
 use vllm_metrics::METRICS;
 
 use crate::error::{ApiError, invalid_request};
-use crate::routes::weight_checker::{WeightCheckerModel, mismatches, weight_checksums};
+use crate::routes::weight_checker::{
+    WeightCheckerModel, check_weight_checker_conflict, mismatches, weight_checksums,
+};
 use crate::state::AppState;
 use crate::utils::Json;
 use crate::utils::utility_call_error;
@@ -29,6 +31,8 @@ pub(crate) struct UpdateWeightsRequest {
 pub(crate) struct FinishWeightUpdateRequest {
     weight_version: Option<String>,
     baseline: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    model: WeightCheckerModel,
 }
 
 #[derive(Deserialize)]
@@ -172,6 +176,9 @@ pub async fn finish_weight_update(
     let request = body.map(|Json(request)| request).unwrap_or_default();
 
     let client = state.engine_core_client();
+    if request.baseline.is_some() {
+        check_weight_checker_conflict(client, request.model, false).await?;
+    }
     let _recorder = METRICS.api_server.record_weight_operation("finish");
     client
         .finish_weight_update()
@@ -185,7 +192,7 @@ pub async fn finish_weight_update(
     }
     let mismatches = match request.baseline {
         Some(baseline) => Some(mismatches(
-            &weight_checksums(client, WeightCheckerModel::Target).await?,
+            &weight_checksums(client, request.model).await?,
             &baseline,
         )),
         None => None,

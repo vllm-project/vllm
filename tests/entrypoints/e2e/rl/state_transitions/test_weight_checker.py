@@ -108,6 +108,13 @@ class TestSingleGPU:
             response = weight_checker(server_url, action, model="both")
             assert response.status_code == 409, response.text
             assert "resident speculative draft model" in response.text
+        finish_resp = requests.post(
+            f"{server_url}/finish_weight_update",
+            json={"baseline": target, "model": "draft"},
+            timeout=10,
+        )
+        assert finish_resp.status_code == 409, finish_resp.text
+        assert "resident speculative draft model" in finish_resp.text
         assert checksums(server_url) == target
 
     def test_checksum_is_stable_and_compare_reports_differences(self, server_url):
@@ -318,9 +325,22 @@ def test_eagle_reset_and_recover(eagle_checkpoints):
     with paused_eagle_server(eagle_checkpoints) as (url, baseline, shared):
         target_keys = {key for key in baseline if not key.startswith("draft:")}
         draft_keys = baseline.keys() - target_keys
+        draft_baseline = {key: baseline[key] for key in draft_keys}
         target_shared = {key.removeprefix("draft:") for key in shared}
         target_client = HTTPVLLMWeightSyncClient(url)
         draft_client = DraftWeightSyncClient(url)
+        draft_verify_client = DraftWeightSyncClient(url)
+        draft_verify_client.finish_weight_update = partial(  # type: ignore[method-assign]
+            draft_verify_client.finish_weight_update,
+            baseline=draft_baseline,
+            model="draft",
+        )
+        both_verify_client = DraftWeightSyncClient(url)
+        both_verify_client.finish_weight_update = partial(  # type: ignore[method-assign]
+            both_verify_client.finish_weight_update,
+            baseline=baseline,
+            model="both",
+        )
         draft_with_shared = nn.ModuleDict(
             {
                 **dict(draft.named_children()),
@@ -330,11 +350,15 @@ def test_eagle_reset_and_recover(eagle_checkpoints):
         )
         for model, reset_keys, restore in [
             ("target", target_keys | shared, [(target_client, target)]),
-            ("draft", draft_keys | target_shared, [(draft_client, draft_with_shared)]),
+            (
+                "draft",
+                draft_keys | target_shared,
+                [(draft_verify_client, draft_with_shared)],
+            ),
             (
                 "both",
                 baseline.keys(),
-                [(target_client, target), (draft_client, draft)],
+                [(target_client, target), (both_verify_client, draft)],
             ),
         ]:
             weight_checker(url, "reset", model=model).raise_for_status()
@@ -342,3 +366,14 @@ def test_eagle_reset_and_recover(eagle_checkpoints):
             for client, module in restore:
                 send_ipc_weights(client, module)
             assert_mismatches(url, baseline, set())
+
+        orig_fc = draft.fc.weight.detach().clone()
+        try:
+            with torch.no_grad():
+                draft.fc.weight.add_(1)
+            with pytest.raises(RuntimeError, match=r"draft:.*fc\.weight"):
+                send_ipc_weights(draft_verify_client, draft)
+        finally:
+            with torch.no_grad():
+                draft.fc.weight.copy_(orig_fc)
+            send_ipc_weights(draft_client, draft)
