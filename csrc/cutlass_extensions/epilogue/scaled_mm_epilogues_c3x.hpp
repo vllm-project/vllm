@@ -327,16 +327,17 @@ struct ScaledEpilogueBiasAzpToken
   // This is the AZP adjustment term, J @ B, shape (1,n)
   using AzpAdj = typename SUPER::template RowLoad<int32_t>;
 
-  // Per-token zero points can make the product or subtraction exceed int32.
+  // Compute azp * azp_adj
   using ComputeAzp = cutlass::epilogue::fusion::Sm90Compute<
-      cutlass::multiplies, int64_t, int64_t,
+      cutlass::multiplies, int32_t, int32_t,
       cutlass::FloatRoundStyle::round_to_nearest>;
 
   using EVTComputeAzp =
       cutlass::epilogue::fusion::Sm90EVT<ComputeAzp, Azp, AzpAdj>;
 
+  // Compute float(accum - azp*azp_adj), all operands are int32_t
   using ComputeAcc = cutlass::epilogue::fusion::Sm90Compute<
-      cutlass::minus, float, int64_t,
+      cutlass::minus, float, int32_t,
       cutlass::FloatRoundStyle::round_to_nearest>;
 
   using EVTComputeAcc =
