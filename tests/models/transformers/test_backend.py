@@ -1015,13 +1015,23 @@ def test_looped_model_attention(cache_mode: str, cache_layers: list[int]):
     )
     attention = model.layers[1].self_attn
     fuser = AttentionFuser.match(None, attention)
-    stub = MagicMock(
+    stub = SimpleNamespace(
         text_config=model.config,
+        model_config=SimpleNamespace(
+            model_arch_config=[SimpleNamespace(head_size=16)] * NUM_LAYERS,
+            get_num_attention_heads=lambda parallel_config, arch_config: 4,
+            get_num_kv_heads=lambda parallel_config, arch_config: 4,
+        ),
+        parallel_config=None,
+        cache_config=None,
+        quant_config=None,
         attention_fusers={1: ("layers.1.self_attn", fuser)},
         get_submodule=model.get_submodule,
         pp_group=SimpleNamespace(world_size=1),
         _get_attn_cls=lambda: StubAttention,
         _pp_indices=lambda: (1, 2),
+        _select_attention=Base._select_attention,
+        check_version=Base.check_version,
     )
     stub._get_cache_offsets = partial(Base._get_cache_offsets, stub)
     Base._create_attention_instances(stub)
