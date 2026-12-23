@@ -196,16 +196,13 @@ class LRUCachePolicy(CachePolicy):
         self._indexes[retained].add(key, self._ranks[key])
 
     @override
-    def mark_evictable(self, key: OffloadKey) -> None:
+    def mark_evictable(self, keys: Iterable[OffloadKey]) -> None:
         # chunks can become evictable when,
         # store completes - i.e. ref_cnt -1 -> 0 # not in evictable list
         # all loads complete - i.e ref_cnt 1 -> 0  # not in evictable list
-        self._push_evictable(key)
-
-    @override
-    def mark_evictable_batch(self, keys: Sequence[OffloadKey]) -> None:
-        for key in reversed(keys):
-            self.mark_evictable(key)
+        # Increasing ranks append to the index tail.
+        for key in sorted(keys, key=self._ranks.__getitem__):
+            self._push_evictable(key)
 
     @override
     def mark_non_evictable(self, key: OffloadKey) -> None:

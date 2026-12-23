@@ -152,13 +152,9 @@ class CachePolicy(ABC):
         """Called whenever a resident chunk gains its first lease or loses its last."""
         return
 
-    def mark_evictable(self, key: OffloadKey) -> None:
-        """Called when a chunk's ref_cnt transitions to 0."""
+    def mark_evictable(self, keys: Iterable[OffloadKey]) -> None:
+        """Called when the ref_cnt of each chunk transitions to 0."""
         return
-
-    def mark_evictable_batch(self, keys: Sequence[OffloadKey]) -> None:
-        for key in keys:
-            self.mark_evictable(key)
 
     def mark_non_evictable(self, key: OffloadKey) -> None:
         """Called when a chunk's ref_cnt transitions from 0."""

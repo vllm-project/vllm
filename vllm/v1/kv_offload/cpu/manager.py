@@ -467,7 +467,7 @@ class CPUOffloadingManager(OffloadingManager):
                 evictable.append(key)
         if evictable:
             self._num_evictable_cache_chunks += len(evictable)
-            self._policy.mark_evictable_batch(evictable)
+            self._policy.mark_evictable(evictable)
         self._add_removed_event(removed_keys)
 
     @override
@@ -697,6 +697,7 @@ class CPUOffloadingManager(OffloadingManager):
     ) -> list[OffloadKey]:
         stored_keys: list[OffloadKey] = []
         stored_positions: list[int | None] = []
+        evictable: list[OffloadKey] = []
         removed_keys: list[OffloadKey] = []
 
         now = monotonic()
@@ -710,7 +711,7 @@ class CPUOffloadingManager(OffloadingManager):
                 chunk.ref_cnt = 0
                 chunk.ready_time = chunk.last_demand_time = now
                 self._num_evictable_cache_chunks += 1
-                self._policy.mark_evictable(key)
+                evictable.append(key)
                 if self.events is not None:
                     stored_keys.append(key)
                     stored_positions.append(
@@ -719,6 +720,8 @@ class CPUOffloadingManager(OffloadingManager):
             else:
                 self._remove_chunk(key, chunk)
                 removed_keys.append(key)
+        if evictable:
+            self._policy.mark_evictable(evictable)
 
         if removed_keys and self.events is not None:
             self.events.append(

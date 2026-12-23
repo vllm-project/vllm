@@ -204,12 +204,13 @@ class _HeapLRUReference(CachePolicy):
             self._push_evictable(key)
             self._maybe_compact_heap()
 
-    def mark_evictable(self, key: OffloadKey) -> None:
+    def mark_evictable(self, keys: Iterable[OffloadKey]) -> None:
         # chunks can become evictable when,
         # store completes - i.e. ref_cnt -1 -> 0 # not in evictable list
         # all loads complete - i.e ref_cnt 1 -> 0  # not in evictable list
-        self._evictable.add(key)
-        self._push_evictable(key)
+        for key in keys:
+            self._evictable.add(key)
+            self._push_evictable(key)
         self._maybe_compact_heap()
 
     def mark_non_evictable(self, key: OffloadKey) -> None:
@@ -305,7 +306,7 @@ def test_lru_eviction_matches_heap_reference(seed: int):
             key = rng.choice(pending)
             for p in policies:
                 p.chunks[key].ref_cnt = 0
-                p.mark_evictable(key)
+                p.mark_evictable([key])
         elif kind < 0.52:
             if not reference._evictable:
                 continue
@@ -358,7 +359,7 @@ def test_lru_eviction_matches_heap_reference(seed: int):
         for key, chunk in p.chunks.items():
             if chunk.ref_cnt != 0:
                 chunk.ref_cnt = 0
-                p.mark_evictable(key)
+                p.mark_evictable([key])
     n = len(reference.chunks)
     assert _evicted(reference.evict(n, set())) == _evicted(policy.evict(n, set()))
     _assert_index_invariant(policy)
@@ -381,6 +382,23 @@ def test_lru_finished_request_ranks_are_appended_to_the_tail():
     _assert_index_invariant(policy)
 
 
+def test_lru_mark_evictable_appends_keys_in_rank_order():
+    policy = LRUCachePolicy(16)
+    index = policy._indexes[False]
+    ctx = ReqContext(req_id="r")
+    keys = [_key(i) for i in range(8)]
+    for i, key in enumerate(keys):
+        chunk = ChunkStatus(i)
+        policy.insert(key, chunk, (i + 1) * 16, ctx)
+        chunk.ref_cnt = 0
+
+    policy.mark_evictable(set(keys))
+
+    assert list(index.tail) == list(reversed(keys))
+    assert not index.sorted_ranks
+    _assert_index_invariant(policy)
+
+
 def test_lru_running_request_chunks_are_evicted_by_provisional_rank():
     policy = LRUCachePolicy(16)
     running_keys = [_key(i) for i in range(4)]
@@ -397,7 +415,7 @@ def test_lru_running_request_chunks_are_evicted_by_provisional_rank():
         chunk = ChunkStatus(i)
         policy.insert(key, chunk, (i + 1) * 16, running)
         chunk.ref_cnt = 0
-        policy.mark_evictable(key)
+        policy.mark_evictable([key])
     assert set(running_keys[1:]) <= set(policy._indexes[False].sorted_ranks)
     _assert_index_invariant(policy)
 
