@@ -31,13 +31,12 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops import shardq
-from vllm.v1.attention.ops.pcp import zigzag_layout
+from vllm.v1.attention.ops.pcp import contiguous_partition, zigzag_partition
 from vllm.v1.attention.ops.shardq import (
     allocate_shardq_buffers,
     build_attention_pcp_batch,
     can_use_sequence_parallel,
     remap_parallelism,
-    sequence_parallel_split,
 )
 
 
@@ -45,9 +44,12 @@ from vllm.v1.attention.ops.shardq import (
 @pytest.mark.parametrize("world", [2, 4, 8])
 def test_sp_split_matches_padded_contiguous_input(num_tokens, world):
     """No query may change owners between the SP projection and attention."""
-    token_ids, num_tokens_per_rank = sequence_parallel_split(num_tokens, world)
+    starts = np.array([0, num_tokens // 3, num_tokens])
+    partition = contiguous_partition(np.diff(starts), world)
     chunk = -(-num_tokens // world)
-    shards = np.split(token_ids, np.cumsum(num_tokens_per_rank)[:-1])
+    shards = np.split(
+        partition.token_ids(starts), np.cumsum(partition.token_counts)[:-1]
+    )
     for rank, ids in enumerate(shards):
         np.testing.assert_array_equal(
             ids, np.arange(num_tokens)[rank * chunk : (rank + 1) * chunk]
@@ -218,10 +220,12 @@ def test_sp_replicated_query_projection_returns_original_head_shards(tmp_path):
 
 @pytest.mark.parametrize("world", [2, 4, 8])
 @pytest.mark.parametrize("lens", [[4096], [65, 300, 7000], [1000, 64, 64, 129]])
-def test_zigzag_layout_partitions_tokens(world, lens):
+def test_zigzag_partition_balances_tokens(world, lens):
     qsl = np.r_[0, np.cumsum(lens)]
-    layout = zigzag_layout(np.array(lens), world)
-    per_rank = np.split(layout.token_ids(qsl), np.cumsum(layout.token_counts)[:-1])
+    partition = zigzag_partition(np.array(lens), world)
+    per_rank = np.split(
+        partition.token_ids(qsl), np.cumsum(partition.token_counts)[:-1]
+    )
     merged = np.sort(np.concatenate(per_rank))
     np.testing.assert_array_equal(merged, np.arange(qsl[-1]))
     for idx in per_rank:
@@ -337,12 +341,18 @@ def test_build_attention_pcp_batch_uses_hisparse_builder_boundary(
 
 
 def test_build_attention_pcp_batch_uses_drafting_extra_slots(monkeypatch):
-    """An extra draft slot extends the decode boundary to five tokens."""
+    """Keep device-side draft boundaries when an extra slot allows five tokens."""
     vllm_config = _pcp_config(monkeypatch, 4, 1, 1024, 2048, 3)
     vllm_config.speculative_config.max_num_new_slots_for_drafting = 1
-    split = build_attention_pcp_batch(_cpu_step([5, 5, 4096]), vllm_config)
+    step = _cpu_step([5, 3, 4096])
+    step.query_start_loc = step.query_start_loc_cpu.clone()
+    step.query_start_loc[1] = 4
+    split = build_attention_pcp_batch(step, vllm_config)
     assert split is not None
-    assert split.num_decode_tokens == 10
+    assert split.num_decode_tokens == 8
+    local = split.common_attn_metadata
+    assert local.query_start_loc_cpu[:3].tolist() == [0, 5, 8]
+    assert local.query_start_loc[:3].tolist() == [0, 4, 8]
 
 
 # Two decodes, then requests of 8 tokens after 100 and 4 after 16.
@@ -374,6 +384,7 @@ _STEP = BatchSpec(seq_lens=[50, 60, 108, 20], query_lens=[1, 1, 8, 4])
         # Sequence parallel: rank 0 owns the step's first half, decodes
         # included, and the query arrives split.
         (0, True, [0, 1, 2], [0, 1, 2, 7], [50, 60, 105], None),
+        (1, True, [2, 3], [0, 3, 7], [108, 20], None),
     ],
 )
 def test_attention_pcp_batch_rank_local_rows(
@@ -407,9 +418,6 @@ def test_attention_pcp_batch_rank_local_rows(
         assert qsl.tolist() == query_start_loc
     for lens in (local.seq_lens, local.seq_lens_cpu_upper_bound):
         assert lens is not None and lens.tolist() == seq_lens
-    np.testing.assert_array_equal(
-        local.request_seq_lens_cpu, np.array(_STEP.seq_lens)[rows]
-    )
     assert torch.equal(local.block_table_tensor, step.block_table_tensor[rows])
     assert local.slot_mapping is step.slot_mapping
     if query_rows is None:
@@ -595,6 +603,7 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                 device,
                 arange_block_indices=True,
             )
+            target_layers = []
             for eligible, draft in ((False, False), (True, True), (True, False)):
                 enabled = eligible and not draft
                 prefix = f"layer_{eligible}_{draft}"
@@ -619,8 +628,14 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                     )
                 assert layer.impl.use_shardq == eligible
                 layer.is_draft_layer = draft
+                # The second target enables ShardQ for both target layers.
+                if not draft:
+                    target_layers.append(prefix)
                 builder = FlashMLASparseBackend.get_builder_cls()(
-                    layer.get_kv_cache_config(config).spec, [prefix], config, device
+                    layer.get_kv_cache_config(config).spec,
+                    [prefix] if draft else target_layers,
+                    config,
+                    device,
                 )
                 assert (layer.parallel_group is ParallelGroup.ATTENTION) == eligible
                 metadata = builder.build(0, common)

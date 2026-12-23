@@ -54,7 +54,8 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.attention.ops.shardq import (
     AttentionPCPBatch,
-    make_prefill_planner,
+    build_attention_pcp_batch,
+    shared_pcp_groups,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -1030,8 +1031,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
         # Under DCP the MLA layer plans both caches together.
-        self.plan_rank_local = (
-            make_prefill_planner(self) if self.dcp_world_size == 1 else None
+        self.token_sharded_groups = (
+            shared_pcp_groups(self) if self.dcp_world_size == 1 else frozenset()
+        )
+        self.gather_shardq_topk = any(
+            getattr(layers.get(name), "gather_shardq_topk", False)
+            for name in self.layer_names
         )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
@@ -1570,9 +1575,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 pcp_partitioned=common_attn_metadata.pcp_partitioned,
             )
 
-        batch = (
-            self.plan_rank_local(common_attn_metadata) if self.plan_rank_local else None
-        )
+        batch = None
+        if self.token_sharded_groups:
+            batch = build_attention_pcp_batch(
+                common_attn_metadata,
+                self.vllm_config,
+                self.token_sharded_groups,
+                exchange_tokens=self.gather_shardq_topk,
+            )
         if batch is not None:
             # Score this rank's rows; every token's keys are written above.
             common_attn_metadata = batch.common_attn_metadata

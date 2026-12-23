@@ -138,14 +138,14 @@ def _local_query_tokens(metadata: "MLACommonMetadata | None") -> int | None:
 
 def _prefill_groups(config: VllmConfig) -> frozenset[ParallelGroup]:
     parallel = config.parallel_config
-    sizes = parallel.prefill_context_parallel_group_sizes
-    q_pcp = sizes.get(ParallelGroup.Q_PROJ, 1)
-    if q_pcp == 1:
+    q_pcp = parallel.for_group(ParallelGroup.Q_PROJ).prefill_context_parallel_size
+    if q_pcp == parallel.prefill_context_parallel_size:
         return ATTENTION_ONLY
     if parallel.max_dcp_size > 1:
         raise ValueError("pcp.q_proj cannot be combined with DCP.")
     tp = parallel.tensor_parallel_size
-    if q_pcp != tp or sizes.get(ParallelGroup.ATTENTION) != tp:
+    attn_pcp = parallel.for_group(ParallelGroup.ATTENTION).prefill_context_parallel_size
+    if q_pcp != tp or attn_pcp != tp:
         raise ValueError("pcp.q_proj and pcp.attention must both equal tp.")
     if (
         not current_platform.is_cuda()
