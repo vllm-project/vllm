@@ -7,6 +7,10 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
+from vllm.distributed.parallel_state import (
+    get_pp_group,
+    model_parallel_is_initialized,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -57,6 +61,7 @@ class SharedExperts(torch.nn.Module):
         self._moe_config = moe_config
 
         self._mk_can_overlap_shared_experts = mk_can_overlap_shared_experts
+        self._aux_stream_warmed = False
 
         # With fully-sharded LoRA the shared experts' LoRA layers issue TP
         # collectives themselves, so they must not run on the aux stream
@@ -147,7 +152,20 @@ class SharedExperts(torch.nn.Module):
             self._input_ready_event[idx].wait(self._stream)
             self._output[idx] = self._layer(shared_experts_input)
             self._output_ready_event[idx].record(self._stream)
+        self._aux_stream_warmed = True
         return True
+
+    @property
+    def needs_aux_stream_warmup(self) -> bool:
+        """Whether this layer can dispatch onto aux_stream but has not yet done so."""
+        return (
+            not self._aux_stream_warmed
+            and current_platform.is_cuda_alike()
+            and self._stream is not None
+            and envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD > 0
+            and not self._disable_shared_experts_overlap
+            and not self._mk_can_overlap_shared_experts()
+        )
 
     def wait(self) -> None:
         """Block the main stream until `maybe_forward_async` output is ready."""
@@ -180,3 +198,24 @@ class SharedExperts(torch.nn.Module):
         self._output[self._output_idx] = self._layer(shared_experts_input)
 
         assert self._output[self._output_idx] is not None
+
+
+def needs_shared_experts_aux_stream_warmup(model: torch.nn.Module) -> bool:
+    """Return True if any SharedExperts layer may use aux_stream after workspace
+    locking but has not yet executed on aux_stream during warmup.
+
+    Synchronizes across pipeline-parallel ranks so ranks without MoE layers
+    stay in lockstep with ranks that need a 1-token warmup pass.
+    """
+    needs_warmup = any(
+        module.needs_aux_stream_warmup
+        for module in model.modules()
+        if isinstance(module, SharedExperts)
+    )
+    if model_parallel_is_initialized():
+        pp_group = get_pp_group()
+        if pp_group.world_size > 1:
+            flag = torch.tensor([int(needs_warmup)], dtype=torch.int32, device="cpu")
+            pp_group.cpu_all_reduce_(flag)
+            needs_warmup = int(flag.item()) > 0
+    return needs_warmup

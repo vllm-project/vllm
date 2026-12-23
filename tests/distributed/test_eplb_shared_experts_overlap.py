@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,17 @@ import torch.nn as nn
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
-from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+from vllm.model_executor.layers.fused_moe.modular_kernel import (
+    FusedMoEKernelModularImpl,
+)
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExperts,
+    SharedExpertsOrder,
+    needs_shared_experts_aux_stream_warmup,
+)
+from vllm.model_executor.layers.quantization.quark.quark_moe import (
+    QuarkOCP_MX_MoEMethod,
+)
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 
 
@@ -283,3 +294,221 @@ def test_real_moe_runner_eplb_weights_exclude_shared_experts(monkeypatch):
                 assert not _tensors_overlap(registered, s_tensor), (
                     f"registered EPLB weight {idx} overlaps shared tensor '{s_name}'"
                 )
+
+
+def test_quark_ocp_mx_forwards_shared_experts_under_mk_overlap():
+    """Regression test: QuarkOCP_MX_MoEMethod.apply must forward shared_experts.
+
+    When EPLB + async prepare/finalize selects MK_INTERNAL_OVERLAPPED, the
+    runner delegates the shared MLP call to the modular kernel. Dropping
+    shared_experts in QuarkOCP_MX_MoEMethod.apply skipped the MLP and tripped
+    SharedExperts.output's assertion on the first forward.
+    """
+    calls = 0
+
+    class _CountingSharedMLP(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            nonlocal calls
+            calls += 1
+            return x * 2.0
+
+    shared_mlp = _CountingSharedMLP()
+    moe_config = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(
+            enable_eplb=True,
+            all2all_backend="deepep_high_throughput",
+            use_fi_nvl_two_sided_kernels=False,
+        )
+    )
+    shared_experts = SharedExperts.__new__(SharedExperts)
+    nn.Module.__init__(shared_experts)
+    shared_experts.enable_dbo = False
+    shared_experts._output = [None, None]
+    shared_experts._layer = shared_mlp
+    shared_experts._moe_config = moe_config
+    shared_experts._mk_can_overlap_shared_experts = lambda: True
+    shared_experts._lora_fully_sharded = False
+    shared_experts._stream = None
+    shared_experts._aux_stream_warmed = False
+
+    class _FakeKernel:
+        prepare_finalize = SimpleNamespace(supports_async=lambda: True)
+
+        def apply(
+            self,
+            *,
+            hidden_states: torch.Tensor,
+            shared_experts: SharedExperts | None = None,
+            shared_experts_input: torch.Tensor | None = None,
+            **_kwargs,
+        ) -> torch.Tensor:
+            FusedMoEKernelModularImpl._maybe_apply_shared_experts(
+                self, shared_experts, shared_experts_input
+            )
+            return hidden_states
+
+    method = QuarkOCP_MX_MoEMethod.__new__(QuarkOCP_MX_MoEMethod)
+    method.moe_kernel = _FakeKernel()
+
+    layer = SimpleNamespace(
+        w13_weight=torch.zeros(2, 4, 4),
+        w2_weight=torch.zeros(2, 4, 4),
+        activation="silu",
+        global_num_experts=2,
+        apply_router_weight_on_input=False,
+        expert_map=None,
+    )
+    x = torch.ones(4, 8)
+    shared_in = torch.full((4, 8), 3.0)
+    topk_weights = torch.ones(4, 1)
+    topk_ids = torch.zeros(4, 1, dtype=torch.int64)
+
+    assert (
+        shared_experts._determine_shared_experts_order(shared_in)
+        == SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+    )
+    # Runner-side NO_OVERLAP call is a no-op when MK owns the overlap.
+    assert shared_experts(shared_in, SharedExpertsOrder.NO_OVERLAP) is None
+    assert calls == 0
+
+    routed_out = method.apply(
+        layer=layer,
+        x=x,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        shared_experts=shared_experts,
+        shared_experts_input=shared_in,
+    )
+    assert torch.equal(routed_out, x)
+    assert calls == 1
+    assert torch.equal(shared_experts.output, shared_in * 2.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_aux_stream_marlin_workspace_warmed_before_lock(monkeypatch):
+    """Regression test: aux_stream must be warmed before lock_workspace().
+
+    With passthrough + EPLB and Marlin linears in the shared MLP, warming only
+    batches larger than VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD (e.g. 4096
+    and 512) leaves the aux stream untouched. A later 16-token eager prefill
+    then allocates Marlin locks keyed by aux_stream after workspace locking and
+    raises AssertionError unless a 1-token warmup runs first.
+    """
+    import vllm.envs as envs
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+        get_marlin_workspace,
+    )
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.workspace import (
+        init_workspace_manager,
+        lock_workspace,
+        reset_workspace_manager,
+    )
+
+    monkeypatch.setattr(envs, "VLLM_DISABLE_SHARED_EXPERTS_STREAM", False)
+    monkeypatch.setattr(envs, "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 256)
+
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+
+    class _MarlinSharedMLP(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            ws = get_marlin_workspace(x.device)
+            assert ws.device == x.device
+            return x + 1.0
+
+    def _build_model() -> tuple[nn.Module, SharedExperts]:
+        moe_config = SimpleNamespace(
+            moe_parallel_config=SimpleNamespace(
+                enable_eplb=True,
+                all2all_backend="passthrough",
+                use_fi_nvl_two_sided_kernels=False,
+            )
+        )
+        se = SharedExperts(
+            layer=_MarlinSharedMLP(),
+            moe_config=moe_config,
+            enable_dbo=False,
+            mk_can_overlap_shared_experts=lambda: False,
+        )
+        model = nn.Sequential(se)
+        return model, se
+
+    def _run_shared(se: SharedExperts, num_tokens: int) -> torch.Tensor:
+        x = torch.ones((num_tokens, 8), device=device, dtype=torch.bfloat16)
+        if se.maybe_forward_async(x):
+            se.wait()
+        else:
+            se(x, SharedExpertsOrder.NO_OVERLAP)
+        return se.output
+
+    # 1. Confirm the bug when only large batches run before lock_workspace().
+    reset_workspace_manager()
+    try:
+        init_workspace_manager(device)
+        model, se = _build_model()
+        _run_shared(se, 4096)
+        _run_shared(se, 512)
+        assert needs_shared_experts_aux_stream_warmup(model)
+        lock_workspace()
+        with pytest.raises(AssertionError, match="Workspace is locked"):
+            _run_shared(se, 16)
+    finally:
+        reset_workspace_manager()
+
+    # 2. With GPUModelRunner.capture_model() warming aux_stream before lock,
+    # a 16-token eager batch after lock succeeds.
+    reset_workspace_manager()
+    try:
+        init_workspace_manager(device)
+        model, se = _build_model()
+        _run_shared(se, 4096)
+        _run_shared(se, 512)
+        assert needs_shared_experts_aux_stream_warmup(model)
+
+        dummy_calls: list[tuple[int, bool]] = []
+        runner = GPUModelRunner.__new__(GPUModelRunner)
+        runner.model = model
+        runner.model_state = SimpleNamespace(
+            supports_mm_inputs=False,
+            capture_inner_cudagraphs=lambda *a, **kw: None,
+        )
+        runner.cudagraph_manager = SimpleNamespace(
+            needs_capture=lambda: True,
+            capture=lambda *a, **kw: None,
+            capture_stream=None,
+        )
+        runner.lora_config = None
+        runner.maybe_setup_dummy_loras = lambda _cfg: nullcontext()
+        runner.input_buffers = None
+        runner.pcp_manager = None
+        runner.intermediate_tensors = None
+        runner.block_tables = None
+        runner.attn_groups = None
+        runner.kv_cache_config = None
+        runner.use_aux_hidden_state_outputs = False
+        runner.pp_handler = None
+        runner.speculator = None
+        runner.adaptive_verification = None
+        runner.kv_connector = SimpleNamespace(reset_capture_state=lambda: None)
+
+        def _fake_dummy_run(num_tokens: int, *, skip_eplb: bool = False, **_kw):
+            dummy_calls.append((num_tokens, skip_eplb))
+            _run_shared(se, num_tokens)
+            return None, None
+
+        runner._dummy_run = _fake_dummy_run
+
+        runner.capture_model(profile_only=False)
+        assert dummy_calls == [(1, True)]
+        assert not needs_shared_experts_aux_stream_warmup(model)
+
+        out = _run_shared(se, 16)
+        torch.accelerator.synchronize()
+        assert out.shape == (16, 8)
+        assert torch.all(out == 2.0)
+
+        # Already warmed -> no extra _dummy_run on a subsequent capture call.
+        runner.capture_model(profile_only=True)
+        assert dummy_calls == [(1, True)]
+    finally:
+        reset_workspace_manager()

@@ -55,6 +55,9 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    needs_shared_experts_aux_stream_warmup,
+)
 from vllm.model_executor.layers.mamba.checkpoint import (
     align_mamba_prefill_checkpoints,
 )
@@ -1268,6 +1271,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return 0
 
         compilation_counter.num_gpu_runner_capture_triggers += 1
+
+        if needs_shared_experts_aux_stream_warmup(self.model):
+            self._dummy_run(1, skip_eplb=True)
 
         start_time = time.perf_counter()
         with freeze_gc_for_cudagraph_capture():
