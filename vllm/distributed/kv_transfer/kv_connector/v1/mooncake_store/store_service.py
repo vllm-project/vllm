@@ -3,7 +3,10 @@
 
 import queue
 import threading
-from collections.abc import Callable
+import time
+from collections import Counter
+from collections.abc import Callable, Sequence
+from queue import Queue
 from typing import Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
@@ -58,11 +61,82 @@ class _StoreCircuitBreaker(CircuitBreaker):
 class MooncakeStoreService:
     """Own cache I/O policy; transfer threads retain CUDA buffer ownership."""
 
+    SAVE_START_TIMEOUT_S = 5.0
+    MAX_SAVE_QUEUE_SIZE = 256
+
+    class SaveBlockBudget:
+        """Charge shared blocks until the last job using them completes."""
+
+        def __init__(self, max_blocks: int) -> None:
+            self.max_blocks = max_blocks
+            self._blocks: Counter[int] = Counter()
+
+        @property
+        def num_blocks(self) -> int:
+            return len(self._blocks)
+
+        def acquire(self, blocks: Sequence[int], reserved_blocks: int = 0) -> bool:
+            unique = set(blocks)
+            new_blocks = sum(block not in self._blocks for block in unique)
+            if (
+                not unique
+                or len(self._blocks) + new_blocks + reserved_blocks > self.max_blocks
+            ):
+                return False
+            self._blocks.update(unique)
+            return True
+
+        def release(self, blocks: Sequence[int]) -> None:
+            for block in set(blocks):
+                assert self._blocks[block] > 0, f"Save block {block} is not held"
+                self._blocks[block] -= 1
+                if self._blocks[block] == 0:
+                    del self._blocks[block]
+
+    class SaveQueue(Queue[ReqMeta | None]):
+        def __init__(self) -> None:
+            super().__init__(maxsize=MooncakeStoreService.MAX_SAVE_QUEUE_SIZE)
+
+        def put(
+            self, item: ReqMeta | None, block: bool = True, timeout: float | None = None
+        ) -> None:
+            if item is not None:
+                # Assigned locally: monotonic clocks on different hosts cannot
+                # be compared through scheduler metadata.
+                item.save_start_deadline = (
+                    time.monotonic() + MooncakeStoreService.SAVE_START_TIMEOUT_S
+                )
+            super().put(item, block, timeout)
+
+        def expire(self) -> list[ReqMeta]:
+            expired: list[ReqMeta] = []
+            with self.mutex:
+                now = time.monotonic()
+                while self.queue:
+                    item = self.queue[0]
+                    if (
+                        item is None
+                        or item.save_start_deadline is None
+                        or item.save_start_deadline > now
+                    ):
+                        break
+                    self._get()
+                    expired.append(item)
+                    assert self.unfinished_tasks > 0, "Queued save has no task charge"
+                    self.unfinished_tasks -= 1
+                if expired:
+                    self.not_full.notify_all()
+                    if self.unfinished_tasks == 0:
+                        self.all_tasks_done.notify_all()
+            return expired
+
     def __init__(self, store: Any) -> None:
         self.store = store
-        self.save_queue: queue.Queue[ReqMeta | None] = queue.Queue()
+        self.save_queue = self.SaveQueue()
         self.load_queue: queue.Queue[ReqMeta] = queue.Queue()
-        self.save_breaker = _StoreCircuitBreaker("Mooncake save", 5.0)
+        self.save_breaker = _StoreCircuitBreaker(
+            "Mooncake save", self.SAVE_START_TIMEOUT_S
+        )
         self._save_generation: int | None = None
         # None: no PUT; True: successful PUT; False: any SDK failure.
         self._save_outcome: bool | None = None
@@ -70,11 +144,20 @@ class MooncakeStoreService:
         self._read_lock = threading.Lock()
         self._read_failures = 0
 
-    def submit_save(self, request: ReqMeta, finish: Callable[[ReqMeta], None]) -> None:
+    def submit_save(
+        self, request: ReqMeta, finish: Callable[[ReqMeta, str], None]
+    ) -> None:
         if self.save_breaker.is_open:
-            finish(request)
+            finish(request, "circuit_breaker")
             return
-        self.save_queue.put_nowait(request)
+        try:
+            self.save_queue.put_nowait(request)
+        except queue.Full:
+            finish(request, "queue_overflow")
+
+    def expire_saves(self, finish: Callable[[ReqMeta, str], None]) -> None:
+        for request in self.save_queue.expire():
+            finish(request, "start_timeout")
 
     @staticmethod
     def _validate_results(results: list[int], count: int) -> bool:

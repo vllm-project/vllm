@@ -16,11 +16,14 @@ from collections import Counter
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from prometheus_client import CollectorRegistry, Gauge, Histogram
+from prometheus_client import Counter as PrometheusCounter
 from transformers import OPTConfig
 
 from tests.v1.attention.utils import dense_kv_cache_views
@@ -41,6 +44,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
     gdn_spec,
 )
+from vllm.config import DeviceConfig, VllmConfig
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -77,9 +81,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import (
     MooncakeStoreConnectorStats,
+    MooncakeStorePromMetrics,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
     _partial_tail_non_mamba_puts,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
+    MooncakeStoreService,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.platforms import current_platform
@@ -2187,12 +2195,14 @@ def test_save_breaker_backoff_and_recovery(monkeypatch):
     assert sender.take_completed_saves() == {
         request.store_job_id: 1 for request in jobs
     }
+    assert sender.take_dropped_saves() == {jobs[-1].store_job_id: "circuit_breaker"}
     store.batch_get_into_multi_buffers.return_value = [256]
     assert sender.store_service.get(["key"], [[0x1000]], [[256]]) == [256]
     now[0] = 29.0
     rejected = _make_store_req("cooldown", [b"a0", b"a1"])
     _run_store_req(sender, rejected)
     assert sender.request_queue.empty()
+    assert sender.take_dropped_saves() == {rejected.store_job_id: "circuit_breaker"}
     now[0] = 31.0
     store.batch_is_exist.side_effect = None
     store.batch_is_exist.return_value = [1, 1]
@@ -2204,6 +2214,7 @@ def test_save_breaker_backoff_and_recovery(monkeypatch):
     now[0] = 53.0
     skipped = _make_store_req("probe-cooldown", [b"a0", b"a1"])
     _run_store_req(sender, skipped)
+    assert sender.take_dropped_saves() == {skipped.store_job_id: "circuit_breaker"}
     sender.take_completed_saves()
     now[0] = 73.0
     probe = _make_store_req("probe", [b"a0", b"a1"])
@@ -2227,12 +2238,82 @@ def test_boundary_success_does_not_mask_regular_put_failure() -> None:
     store.batch_is_exist.return_value = [0, 0]
     store.batch_put_from_multi_buffers.side_effect = [[0, 0], [-900, -900]] * 3
     sender = _make_store_sending_thread(store)
-    for index in range(3):
-        req = _make_store_req(f"mixed-{index}", [b"a0", b"a1"])
+    for i in range(3):
+        req = _make_store_req(f"mixed-{i}", [b"a0", b"a1"])
         req.boundary_puts = [BoundaryPut(0, 1, 16), BoundaryPut(0, 2, 32)]
         _run_store_req(sender, req)
     assert sender.store_service.save_breaker.is_open
     assert store.batch_put_from_multi_buffers.call_count == 6
+
+
+def test_save_queue_overflow_and_expiry_leave_active_put_held(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    store = MagicMock()
+    store.batch_is_exist.return_value = [0, 0]
+    sender = _make_store_sending_thread(store)
+    active = _make_store_req("active", [b"a0", b"a1"])
+    active.store_job_id = next(_TEST_SAVE_SEQ)
+    sender.add_request(active)
+    run = lambda: sender._handle_request(sender.request_queue.get_nowait())
+    with _blocked_sdk(store, "batch_put_from_multi_buffers", [-900, -900], run):
+        queued_ids = set()
+        for index in range(MooncakeStoreService.MAX_SAVE_QUEUE_SIZE):
+            request = _make_store_req(f"queued-{index}", [b"a0", b"a1"])
+            request.store_job_id = next(_TEST_SAVE_SEQ)
+            queued_ids.add(request.store_job_id)
+            sender.add_request(request)
+        overflow = _make_store_req("overflow", [b"a0", b"a1"])
+        overflow.store_job_id = next(_TEST_SAVE_SEQ)
+        sender.add_request(overflow)
+        assert sender.take_completed_saves() == {overflow.store_job_id: 1}
+        assert sender.take_dropped_saves() == {overflow.store_job_id: "queue_overflow"}
+        now[0] = MooncakeStoreService.SAVE_START_TIMEOUT_S + 1
+        assert sender.take_completed_saves() == dict.fromkeys(queued_ids, 1)
+        assert sender.take_dropped_saves() == dict.fromkeys(queued_ids, "start_timeout")
+        assert sender.request_queue.unfinished_tasks == 1
+        assert store.batch_put_from_multi_buffers.call_count == 1
+    assert sender.take_completed_saves() == {active.store_job_id: 1}
+    assert sender.request_queue.unfinished_tasks == 0
+
+
+def test_save_drop_metrics_deduplicate_totals_across_reports():
+    registry = CollectorRegistry()
+    factories = {
+        cls: partial(cls, registry=registry)
+        for cls in (PrometheusCounter, Gauge, Histogram)
+    }
+    metrics = MooncakeStorePromMetrics(
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        factories,
+        ["model"],
+        {0: ["test"]},
+    )
+    recorded: dict[str, int] = {}
+    stats = MooncakeStoreConnectorStats()
+    stats.record_save_drop_totals({"block_budget": 2}, recorded)
+    metrics.observe(stats.to_dict())
+    stats.reset()
+    totals = {
+        "block_budget": 2,
+        "start_timeout": 1,
+        "queue_overflow": 1,
+        "circuit_breaker": 1,
+    }
+    stats.record_save_drop_totals(totals, recorded)
+    stats.record_save_drop_totals(totals, recorded)
+    assert stats.reduce() == {
+        f"save_jobs_dropped_{reason}": count
+        for reason, count in totals.items()
+        if reason != "block_budget"
+    }
+    metrics.observe(stats.to_dict())
+    name = "vllm:mooncake_store_save_jobs_dropped_total"
+    for reason, count in totals.items():
+        assert (
+            registry.get_sample_value(name, {"model": "test", "reason": reason})
+            == count
+        )
 
 
 def test_store_sending_thread_reports_job_when_the_preamble_raises():
@@ -5018,6 +5099,7 @@ def _make_bare_worker(
     worker.store.register_buffer.return_value = 0
     worker.kv_role = kv_role
     worker.can_put = kv_role in ("kv_producer", "kv_both") or save_decode_cache
+    worker.store_service = mooncake_store_worker.MooncakeStoreService(worker.store)
     worker._capacity_only = False
     worker._selective_lease = None
     worker.block_size = block_size
