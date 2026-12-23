@@ -3842,15 +3842,8 @@ def _live_sleep_worker(
 
 def _remote_regions_for(worker):
     return [
-        _region(
-            0x2000 + index * 0x1000,
-            block_len=worker.block_len_per_layer[index],
-            kv_block_len=worker.kv_block_len_per_layer[index],
-            row_offset=-1,
-            layer_name=name,
-            layer_index=worker.registered_layer_indices[index],
-        )
-        for index, name in enumerate(worker.registered_layer_names)
+        msgspec.structs.replace(region, base_addr=region.base_addr + 0x100000)
+        for region in worker.registered_regions
     ]
 
 
@@ -4205,11 +4198,13 @@ async def test_layerwise_ready_rejects_unregistered_kv():
     ) as worker:
         worker.register_kv_caches(kv_caches)
         worker.unregister_kv_caches()
-        meta = _xfer_meta(
-            _remote_regions_for(worker),
-            {"d-req-sleep": ("xfer-sleep", [[1]])},
+        meta = msgspec.structs.replace(
+            _xfer_meta(
+                _remote_regions_for(worker),
+                {"d-req-sleep": ("xfer-sleep", [[1]])},
+            ),
             protocol_version=1,
-            logical_block_size=maybe_update_block_size(16),
+            logical_block_size=worker.logical_block_size,
             cache_specs=worker._cache_specs,
         )
         sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
