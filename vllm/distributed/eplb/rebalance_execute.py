@@ -21,7 +21,7 @@ from vllm.distributed.eplb.migration_scheduler import (
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+from vllm.utils.torch_utils import async_tensor_h2d
 
 logger = init_logger(__name__)
 
@@ -45,162 +45,18 @@ class TransferMetadata:
 
 
 @dataclass(slots=True)
-class PackedLayerCommit:
-    """Local workspace rows for a globally changed layer."""
-
-    dst_rows: list[int]
-    buf_rows: list[int]
-    pointers: Sequence[int] = ()
-
-    @property
-    def contiguous(self) -> bool:
-        # The planner packs consecutive buffer rows in increasing target order.
-        return self.dst_rows[-1] - self.dst_rows[0] + 1 == len(self.dst_rows)
-
-
-@dataclass(slots=True)
-class PackedTransfer:
-    """One batch sharing the original one-layer buffer."""
-
-    packed_layers: dict[int, PackedLayerCommit]
-    sends: list[tuple[int, int, int, int]]
-    """(layer, local source row, destination rank, buffer row)."""
-    physical_to_logical: torch.Tensor
-    logical_to_physical: torch.Tensor | None
-    """Only permutations have a single inverse. Resident plans publish active maps."""
-    indices: torch.Tensor | None = None
-    scatter: Sequence[Callable | None] = ()
-    copy_d2d: Callable[[int, int, int, int], None] | None = None
-    receives: list[tuple[int, int]] | None = None
-    """Remote (source rank, buffer row) pairs in matching send order."""
-    publish: Callable[[], None] | None = None
-
-    def commit(
-        self,
-        expert_weights: Sequence[Sequence[torch.Tensor]],
-        buffer: Sequence[torch.Tensor],
-    ) -> None:
-        if self.copy_d2d is None:
-            for layer, item in self.packed_layers.items():
-                if item.dst_rows:
-                    copy_rows(
-                        expert_weights[layer], item.dst_rows, buffer, item.buf_rows
-                    )
-            return
-
-        rows = (
-            self.indices.to(buffer[0].device, non_blocking=True)
-            if self.indices is not None
-            else None
-        )
-        offset = 0
-        stream = torch.cuda.current_stream().cuda_stream
-        for layer, item in self.packed_layers.items():
-            n = len(item.dst_rows)
-            if not n:
-                continue
-            if item.contiguous:
-                for ptr, src in zip(item.pointers, buffer):
-                    size = src.nbytes // src.shape[0]
-                    self.copy_d2d(
-                        ptr + item.dst_rows[0] * size,
-                        src.data_ptr() + item.buf_rows[0] * size,
-                        n * size,
-                        stream,
-                    )
-            else:
-                assert rows is not None
-                indices = rows[offset : offset + 2 * n]
-                offset += 2 * n
-                for d, s, kernel in zip(expert_weights[layer], buffer, self.scatter):
-                    if n <= 8 and kernel is not None:
-                        kernel(_as_words(d), _as_words(s), indices)
-                    else:
-                        _scatter_rows(d, s, indices, n)
-
-
-def _as_words(t: torch.Tensor) -> torch.Tensor:
-    return t.view(t.shape[0], -1).view(torch.int32)
-
-
-def _resident_sources(
-    old: np.ndarray, wanted: np.ndarray, dst: np.ndarray, num_local: int
-) -> np.ndarray:
-    # Dormant copies are valid. Prefer the first local copy, then the first
-    # global one, even if more than two copies of the same weights exist.
-    size = len(old)
-    positions = np.arange(size)
-    local = np.full((size // num_local, size), size)
-    np.minimum.at(local, (positions // num_local, old), positions)
-    src = local[dst // num_local, wanted]
-    return np.where(src == size, local.min(axis=0)[wanted], src)
-
-
-def plan_packed_transfer(
-    old_map: torch.Tensor,
-    new_map: torch.Tensor,
-    start: int,
-    rank: int,
-    num_local: int,
-    *,
-    resident: bool = False,
-) -> PackedTransfer:
-    """Pack consecutive layers until any rank would exhaust its buffer."""
-    old, new = old_map.numpy(), new_map.numpy()
-    slots = [0] * (old.shape[1] // num_local)
-    layers = {}
-    sends = []
-    receives = [] if resident else None
-    end = start
-    while end < len(old):
-        dst = np.flatnonzero(old[end] != new[end])
-        if dst.size:
-            counts = np.bincount(dst // num_local, minlength=len(slots))
-            if (counts + slots > num_local).any():
-                break
-            # Each rank derives the same compact buffer offsets in destination
-            # order. Stage local cycles just like peer pushes before any commit.
-            wanted = new[end, dst]
-            src = (
-                _resident_sources(old[end], wanted, dst, num_local)
-                if resident
-                else np.argsort(old[end])[wanted]
-            )
-            rows = []
-            first = slots[rank]
-            for i, j in zip(src.tolist(), dst.tolist()):
-                peer, row = divmod(j, num_local)
-                if i // num_local == rank:
-                    sends.append((end, i % num_local, peer, slots[peer]))
-                if peer == rank:
-                    rows.append(row)
-                    if receives is not None and i // num_local != rank:
-                        receives.append((i // num_local, slots[peer]))
-                slots[peer] += 1
-            layers[end] = PackedLayerCommit(rows, list(range(first, slots[rank])))
-        end += 1
-    physical = new_map[start:end]
-    logical = None if resident else physical.argsort(dim=1)
-    if PIN_MEMORY:
-        physical = physical.contiguous().pin_memory()
-        if logical is not None:
-            logical = logical.pin_memory()
-    return PackedTransfer(layers, sends, physical, logical, receives=receives)
-
-
-@dataclass(slots=True)
 class AsyncEplbLayerResult:
-    """The result of one completed async EPLB buffer transfer."""
+    """The result of one completed async EPLB layer transfer."""
 
     layer_idx: int
-    """Index of the last MoE layer covered by this transfer."""
+    """Index of the MoE layer that was transferred."""
     new_physical_to_logical_map: torch.Tensor
     """
-    New physical→logical mapping for layer_idx, on CPU.
+    New physical→logical mapping for layers_idx, on CPU.
     Shape: (num_physical_experts)
     """
-    transfer_metadata: TransferMetadata | PackedTransfer
-    """Packed transfers include both maps for the entire batch."""
+    transfer_metadata: TransferMetadata
+    """Metadata describing what was received during transfer_layer."""
     consumed_event: CpuGpuEvent
     """
     Event used to synchronize access to the intermediate buffer. The async worker calls
@@ -208,6 +64,8 @@ class AsyncEplbLayerResult:
     thread calls record() after it finishes transferring weights out of the intermediate
     buffer in _move_to_workspace()
     """
+    publish: Callable[[], None] | None = None
+    """Publish staged resident maps and split routes after copying the weights."""
 
 
 def get_ep_ranks_with_experts_batch(
@@ -742,15 +600,11 @@ def copy_rows(
         return
     rows = async_tensor_h2d(dst_rows + src_rows, dst[0].device, torch.int32)
     for d, s in zip(dst, src):
-        _scatter_rows(d, s, rows, len(dst_rows))
-
-
-def _scatter_rows(d: torch.Tensor, s: torch.Tensor, rows: torch.Tensor, n: int) -> None:
-    row_len = d.numel() // d.shape[0]
-    block = 16384 // d.element_size()
-    _copy_rows_kernel[(n, triton.cdiv(row_len, block))](
-        d, s, rows, n, row_len, BLOCK=block
-    )
+        row_len = d.numel() // d.shape[0]
+        block = 16384 // d.element_size()
+        _copy_rows_kernel[(len(dst_rows), triton.cdiv(row_len, block))](
+            d, s, rows, len(dst_rows), row_len, BLOCK=block
+        )
 
 
 def transfer_layer(

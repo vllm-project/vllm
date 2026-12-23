@@ -48,11 +48,11 @@ logger = init_logger(__name__)
 def get_split_route_packer() -> Callable | None:
     from vllm.utils.deep_gemm import _import_deep_gemm
 
-    dg = _import_deep_gemm()
-    pack = getattr(dg, "pack_split_route_cfg", None)
+    deep_gemm = _import_deep_gemm()
+    pack = getattr(deep_gemm, "pack_split_route_cfg", None)
     if pack is None or not envs.VLLM_MOE_SKIP_PADDING:
         return None
-    if current_platform.is_device_capability(100) and dg.get_num_sms() == 148:
+    if current_platform.is_device_capability(100) and deep_gemm.get_num_sms() == 148:
         return pack
     return None
 
@@ -364,9 +364,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     """
 
-    eplb_tile_m_hint = 16  # Small batches. The exact tile needs a buffer.
-    eplb_route_copies = 1
-    eplb_protect_tail = False
     resident_local_experts: torch.Tensor | None = None
     _symm_buffers: ClassVar[dict[tuple, Any]] = {}
     _synchronized_ep_groups: ClassVar[set[tuple[int, int]]] = set()
@@ -1123,20 +1120,15 @@ class DeepGemmMegaMoEExperts(nn.Module):
     def get_block_m(self, num_tokens: int, *, for_planning: bool = False) -> int:
         """BLOCK_M the MegaMoE kernel picks for `num_tokens`: this rank's tokens,
         or the `num_tokens_for_block_m` passed to it."""
-        if for_planning:
-            # Registration precedes symmetric buffer allocation.
-            from vllm.utils.deep_gemm import _import_deep_gemm
-
-            alignment = _import_deep_gemm()._C.get_token_alignment_for_mega_moe()
-            capacity = round_up(self.max_num_tokens, alignment)
-        else:
-            capacity = self.get_symm_buffer().num_max_tokens_per_rank
-        return self._block_m(num_tokens, capacity)
-
-    def _block_m(self, num_tokens: int, capacity: int) -> int:
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
+        if for_planning:
+            # EPLB registration precedes symmetric buffer allocation.
+            alignment = deep_gemm._C.get_token_alignment_for_mega_moe()
+            capacity = round_up(self.max_num_tokens, alignment)
+        else:
+            capacity = self.get_symm_buffer().num_max_tokens_per_rank
         args = (
             get_ep_group().world_size,
             self.num_experts,
@@ -1320,9 +1312,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         shared_block_m = None
         if self.shared_spec is not None and self.shared_spec.scale_group_k:
             shared_x_sf = symm_buffer.shared_l1_acts_sf
-            shared_block_m = self._block_m(
-                block_m_num_tokens, symm_buffer.num_max_tokens_per_rank
-            )
+            shared_block_m = self.get_block_m(block_m_num_tokens)
         if fmt.uses_nvfp4_api:
             l2_activation_scale = self.l2_activation_scale
             prepare_megamoe_nvfp4_inputs(
@@ -1355,10 +1345,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
             quantized = fmt.hidden_quant is not None
             state = self.eplb_state
             if (
-                state.split_route_cfg is not None
-                and is_padding is not None
+                shared_block_m == 240
                 and block_m_num_tokens == 8192
-                and shared_block_m == 240
+                and is_padding is not None
+                and state.split_route_cfg is not None
                 and symm_buffer.num_max_tokens_per_rank == 9600
             ):
                 # Stage masked logical IDs. Only the receiver counts these routes.

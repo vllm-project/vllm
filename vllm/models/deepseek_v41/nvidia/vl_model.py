@@ -17,7 +17,7 @@ Thin multimodal wrapper around the text-only `DeepseekV41LLMForCausalLM`:
 """
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Annotated
+from typing import Annotated
 
 import torch
 from torch import nn
@@ -61,9 +61,6 @@ from .model import (
     _linear_scale_param_name,
     _make_deepseek_v4_weights_mapper,
 )
-
-if TYPE_CHECKING:
-    from vllm.distributed.eplb.initial_placement import ExpertLayout
 
 
 class DeepseekV4VLImagePixelInputs(TensorSchema):
@@ -328,9 +325,6 @@ class DeepseekV41ForCausalLM(
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.language_model.get_expert_mapping()
-
-    def get_expert_layout(self, ep_size: int) -> "ExpertLayout":
-        return self.language_model.get_expert_layout(ep_size)
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         """Pre-hc_head residual stream buffer for the MTP/DSpark draft model."""

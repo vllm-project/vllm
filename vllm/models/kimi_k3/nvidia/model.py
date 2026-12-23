@@ -127,7 +127,6 @@ from ..common.mm_preprocess import (
 from .specialized_decode.runtime import specialized_decode_config
 
 if TYPE_CHECKING:
-    from vllm.distributed.eplb import initial_placement as placement
     from vllm.v1.worker.gpu.model_states.interface import ModelState
 
     from .specialized_decode.runtime.decode import SpecializedDecode
@@ -1861,8 +1860,6 @@ class KimiK3ForConditionalGeneration(
 ):
     """Kimi-K3 model with Kimi-K2.5 vision and KimiLinear text."""
 
-    ep_weight_plan: "placement.EpWeightPlan | None" = None
-
     supports_encoder_tp_data = True
     supports_mm_device_do_normalize = True
 
@@ -2271,30 +2268,6 @@ class KimiK3ForConditionalGeneration(
             vllm_config, attn_page_size_1_token, mamba_page_size, alignment
         )
 
-    def get_expert_layout(self, ep_size: int) -> "placement.ExpertLayout | None":
-        from vllm.distributed.eplb import initial_placement as placement
-
-        cfg = self.config.text_config
-        if cfg.num_experts is None:
-            return None
-        return placement.ExpertLayout(
-            owner=self,
-            layer_ids=[
-                i
-                for i in range(cfg.first_k_dense_replace, cfg.num_hidden_layers)
-                if i % cfg.moe_layer_freq == 0
-            ],
-            rank_capacities=placement.linear_rank_capacities(cfg.num_experts, ep_size),
-            raw_prefixes=(
-                "language_model.model.layers.{}.block_sparse_moe",
-                "language_model.layers.{}.block_sparse_moe",
-            ),
-            num_expert_groups=cfg.num_expert_group,
-        )
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         loader = AutoWeightsLoader(self)
-        if self.ep_weight_plan is not None:
-            weights = cast(WeightsMapper, self.hf_to_vllm_mapper).apply(weights)
-            return loader.load_weights(self.ep_weight_plan.permute_moe_weights(weights))
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)

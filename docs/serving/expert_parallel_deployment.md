@@ -240,21 +240,6 @@ Enable EPLB with the `--enable-eplb` flag.
 
 When enabled, vLLM collects load statistics with every forward pass and periodically rebalances expert distribution.
 
-### Covariance initial placement
-
-Use `--enable-expert-parallel --eplb-config '{"initial_placement":"covariance"}'`
-with the default safetensors loader for NVIDIA DeepSeek-V4.1 (including VL),
-Kimi K3 or Inkling. Router weights determine placement without traffic samples.
-By default the loader renumbers gate rows, biases and experts together. Drafts stay separate.
-
-Leave `--enable-eplb` off for static EP. On EPLB-capable models, enable it for
-moves or set `"rebalance":false` to freeze it. EPLB needs even shards. Use linear EP,
-one expert group and zero redundancy unless using [resident replicas](#resident-replicas).
-Elastic EP, LoRA and `--enable-return-routed-experts` are incompatible.
-Kimi K3.1 Pro and DeepSeek-V4.1-Flash can skip remote weights with
-`--enable-ep-weight-filter --safetensors-load-strategy lazy`. Scales remain
-available. Inkling reads fused weights before slicing them.
-
 ### Multimodel EPLB with speculative decoding
 
 When speculative decoding uses a draft model that implements `MixtureOfExperts`
@@ -309,9 +294,9 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `num_redundant_experts` | Additional experts needed to make the total divisible by EP size; computed when unset | `auto` |
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
-| `policy` | The policy type for expert parallel load balancing: `"default"`, [`"lpt_2d"`](#decode-and-prefill-aware-incremental-policy), or [`"covariance"`](#covariance-policy) | `"default"` |
+| `policy` | Choose `"default"`, [`"lpt_2d"`](#decode-and-prefill-aware-incremental-policy) or [`"resident"`](#resident-replicas) | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
-| `initial_placement` | [Router-based placement](#covariance-initial-placement) (`"covariance"`) or an [expert plan](#static-expert-placement) (`.npz`). File plans require EPLB and a compatible loader, set the default redundancy and support shipped bare names. | `null` |
+| `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
 
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
@@ -345,46 +330,36 @@ vllm serve <target-moe-model> \
   --speculative-config '{"method":"draft_model","model":"<draft-moe-model>","num_speculative_tokens":5}'
 ```
 
-### Covariance policy
+### Resident replicas
 
-Use `--enable-expert-parallel --enable-eplb` with
-`--eplb-config '{"policy":"covariance","num_redundant_experts":0}'`
-to separate experts that peak together. This works with the existing initial layout.
-Each model needs one copy per expert and evenly sized EP shards. Across nodes,
-use one expert group and a shared NVLink domain verified by `symm_mem`.
-Other layouts use the default planner. Target and draft qualify independently.
-
-With `step_interval < window_size`, counts follow each moved expert, including
-steps collected during async transfers. Fixed permutations retain overlap.
-Longer or equal intervals, elastic EP, fault tolerance, restore and resize
-invalidate covariance history. Async intervals restart after the final commit.
-Async Gloo can shard layers on a shared NVLink domain. Elastic and fault-tolerant
-planning stays replicated. Allow for host staging and first-solve Numba compilation.
-
-#### Resident replicas
-
-For single-node DeepSeek-V4.1 prefill with native MegaMoE, set both covariance
-options and a positive number of redundant experts. For example, the following
-configuration adds two spare slots per rank.
+For DeepSeek-V4.1 prefill with native NVIDIA MegaMoE, use `"policy":"resident"`
+and a positive `num_redundant_experts`. For example, 384 logical experts and
+16 extra copies occupy 50 physical slots on each of eight ranks.
 
 ```bash
 VLLM_MOE_SKIP_PADDING=1 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
   --data-parallel-size 8 --enable-expert-parallel --enable-eplb \
   --moe-backend deep_gemm_mega_moe --max-num-batched-tokens 8192 \
-  --eplb-config '{"initial_placement":"covariance","policy":"covariance","num_redundant_experts":16,"communicator":"symm_mem","step_interval":64,"window_size":256}'
+  --eplb-config '{"policy":"resident","num_redundant_experts":16,"communicator":"symm_mem","step_interval":64,"window_size":256}'
 ```
 
-Use async EPLB with `symm_mem` or `torch_gloo` and two to eight DP ranks.
-Leave TP, PP and PCP at one and disable drafts, microbatching, fault tolerance
-and migration batching. Divide primary and spare slots evenly across ranks,
-with at most one spare per primary. Each rank loads inactive copies from the
-next rank. Extra weights and scales reduce the space available for the KV cache.
+Resident EPLB starts with one active copy per expert. Spare weights
+and scales occupy memory even while dormant. The planner uses per-step logical
+loads to activate a second host for hot experts outside the decoder replay
+layers. Each layer publishes its new routes after its weights arrive.
 
-Gates retain checkpoint IDs. The planner can activate a second host outside
-replay layers. On eight 148-SM B200s with 384 experts and 16 spares, DeepGEMM
-builds exposing `pack_split_route_cfg` can split work using current batch counts
-(Lag-0) for masked 8192-token launches with 240-row tiles and padding skipping.
-Other launches and older builds use the active replica map.
+Use async EPLB on one node with two to eight DP ranks, linear placement and
+`symm_mem` or `torch_gloo` (the resident default). Leave TP, PP and PCP at one.
+The total slot count must divide evenly across ranks, with at most one extra
+slot per logical expert. Leave initial placement plans, speculative decoding,
+elastic EP, fault tolerance, microbatching and migration batching disabled.
+Disable EP weight filtering for checkpoint reloads after migration.
+
+With [DeepGEMM #91](https://github.com/vllm-project/DeepGEMM/pull/91), the fused
+SM100 kernel splits work using the current batch's counts (Lag-0). This path
+requires eight 148-SM B200s, the 384+16 layout above, padding skipping and
+masked 8192-token launches with 240-row tiles. Other launches and builds
+without the split route API use the active replica map.
 
 ### Decode and prefill aware incremental policy
 

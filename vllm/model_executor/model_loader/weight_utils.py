@@ -50,8 +50,6 @@ from vllm.model_executor.layers.quantization import (
     get_quantization_config,
 )
 from vllm.model_executor.model_loader.ep_weight_filter import (
-    LocalExpertIds,
-    make_expert_filter,
     should_skip_weight,
 )
 from vllm.model_executor.utils import copy_weight_
@@ -1113,7 +1111,7 @@ def safetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
     safetensors_load_strategy: str | None = None,
-    local_expert_ids: LocalExpertIds | None = None,
+    local_expert_ids: set[int] | None = None,
     *,
     safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
     safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
@@ -1125,7 +1123,6 @@ def safetensors_weights_iterator(
     this rank are skipped **before** reading from disk, which drastically
     reduces storage I/O for MoE models under EP.
     """
-    skip = make_expert_filter(local_expert_ids)
     loading_desc = "Loading safetensors checkpoint shards"
     if safetensors_load_strategy == "eager":
         loading_desc += " (eager)"
@@ -1210,7 +1207,7 @@ def safetensors_weights_iterator(
             with open(st_file, "rb") as f:
                 state_dict = load(f.read())
             for name, param in state_dict.items():
-                if skip is None or not skip(name):
+                if not should_skip_weight(name, local_expert_ids):
                     yield name, param
         elif safetensors_load_strategy == "torchao":
             # we can't load flattened torchao tensor subclasses directly into the model
@@ -1227,7 +1224,7 @@ def safetensors_weights_iterator(
             with safe_open(st_file, framework="pt") as f:
                 state_dict = {}
                 for name in f.keys():  # noqa: SIM118
-                    if skip is not None and skip(name):
+                    if should_skip_weight(name, local_expert_ids):
                         continue
                     state_dict[name] = f.get_tensor(name)
 
@@ -1245,7 +1242,7 @@ def safetensors_weights_iterator(
         else:
             with safe_open(st_file, framework="pt") as f:
                 for name in f.keys():  # noqa: SIM118
-                    if skip is not None and skip(name):
+                    if should_skip_weight(name, local_expert_ids):
                         continue
                     param = f.get_tensor(name)
                     yield name, param
@@ -1449,7 +1446,7 @@ _ENGRAM_WEIGHT_RE = re.compile(
 def instanttensor_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
-    local_expert_ids: LocalExpertIds | None = None,
+    local_expert_ids: set[int] | None = None,
     *,
     ep_filter_enabled: bool = False,
     load_engram_on_cpu: bool = False,
@@ -1496,9 +1493,10 @@ def instanttensor_weights_iterator(
     tensor_filter: list[str] | None = None
     if cpu_weights or filter_experts:
         process_group = None
-        skip = make_expert_filter(local_expert_ids)
         tensor_filter = [
-            name for name in gpu_weight_names if skip is None or not skip(name)
+            name
+            for name in gpu_weight_names
+            if not should_skip_weight(name, local_expert_ids)
         ]
 
     if gpu_weight_names:

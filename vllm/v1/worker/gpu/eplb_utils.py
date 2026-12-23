@@ -55,16 +55,15 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
             result = fn(self, *args, **kwargs)
             if is_dummy:
                 is_profile = kwargs.get("is_profile", False)
-                # Only execute_dummy_batch allows skipping drafts. Its idle rank
-                # receives real routes, unlike a probe with the same shape.
-                live = (
+                # Only execute_dummy_batch allows skipping drafts. An idle EP
+                # rank can receive real tokens, unlike a probe of the same shape.
+                live_receiver = (
                     not is_profile
+                    and kwargs.get("allow_skip_drafts", False)
                     and self.eplb.state is not None
                     and self.eplb.state.split_load is not None
-                    and not self.eplb.suppressed
-                    and kwargs.get("allow_skip_drafts", False)
                 )
-                self.eplb.step(is_dummy=not live, is_profile=is_profile)
+                self.eplb.step(is_dummy=not live_receiver, is_profile=is_profile)
             else:
                 self.eplb.step(is_dummy=False, is_profile=False)
             return result

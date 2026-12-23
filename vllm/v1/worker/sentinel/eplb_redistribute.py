@@ -285,7 +285,8 @@ def reset_eplb_async_state(eplb_state: EplbState | None) -> None:
             # Wake an async worker waiting on consumed_event; the in-flight
             # layer result is discarded, not applied.
             result.consumed_event.record()
-        ms.clear_window()
+        ms.expert_load_pass.zero_()
+        ms.expert_load_window.zero_()
 
     eplb_state.expert_rearrangement_step = 0
     eplb_state.expert_load_window_step = 0

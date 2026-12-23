@@ -49,17 +49,15 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+from vllm.utils.torch_utils import PIN_MEMORY
 
 from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStats
-from .policy.abstract import WindowContext
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
     AsyncEplbLayerResult,
-    PackedTransfer,
     copy_rows,
     move_from_buffer,
     rearrange_expert_weights_inplace,
@@ -67,34 +65,6 @@ from .rebalance_execute import (
 from .resident_state import ResidentState
 
 logger = init_logger(__name__)
-
-
-def _window_metadata(
-    layers: Sequence[object], tp_size: int
-) -> tuple[int | None, tuple[int, ...]]:
-    """Read the selected dispatch and expert tile once at registration."""
-    # MoERunner imports EplbLayerState.
-    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
-
-    def route_copies(layer: object) -> int:
-        if not isinstance(layer, MoERunner):
-            return getattr(layer, "eplb_route_copies", tp_size)
-        # SP routes distinct tokens. Pre-gathered routes have local valid lengths.
-        config = layer.moe_config.moe_parallel_config
-        if (
-            config.is_sequence_parallel
-            or layer.do_naive_dispatch_combine
-            or (config.pcp_size > 1 and not config.use_all2all_kernels)
-        ):
-            return 1
-        return tp_size
-
-    experts = layers[0]
-    if isinstance(experts, MoERunner):
-        kernel = experts.routed_experts.quant_method.moe_kernel
-        experts = getattr(kernel, "fused_experts", None)
-    tile_m = getattr(experts, "eplb_tile_m_hint", None)
-    return tile_m, tuple(route_copies(layer) for layer in layers)
 
 
 def _compute_eplb_load_stats(
@@ -257,7 +227,7 @@ class EplbModelState:
     A sliding window of expert load.
 
     Shape: (window_size, num_moe_layers, num_physical_experts). Resident
-    placement stores logical experts on the last axis.
+    placement folds each sample into logical experts before a commit.
 
     NOTE: The expert_load_view now records load for all physical experts
     rather than just local experts. This ensures consistent load statistics
@@ -285,7 +255,7 @@ class EplbModelState:
     rebalanced relies on the GIL to synchronize access between the main thread and
     the async worker.
     """
-    eplb_stats: EplbStats | WindowContext | None
+    eplb_stats: EplbStats | None
     """
     EPLB stats for the model.
     """
@@ -298,12 +268,6 @@ class EplbModelState:
     The communicator for expert weight transfers; None without rebalancing.
     """
     resident: ResidentState | None = None
-    tile_m: int | None = None
-    route_copies: tuple[int, ...] = ()
-    window_layers: tuple[int, ...] | None = ()
-    """Layers to permute at commit. None discards the window after migration."""
-    window_snapshot: torch.Tensor | None = None
-    host_window: torch.Tensor | None = None
     pending_result: AsyncEplbLayerResult | None = None
     """
     Set by the async worker after all writes to expert_buffer are done. Consumed
@@ -332,89 +296,79 @@ class EplbModelState:
     indexes this list with `dbo_current_ubatch_id()`.
     """
 
-    @torch.inference_mode(False)
-    def reset_window_snapshot(self) -> None:
-        """Keep the async window and its host staging buffer at the active EP size."""
-        self.window_snapshot = torch.empty_like(self.expert_load_window)
-        self.host_window = torch.empty_like(
-            self.expert_load_window, device="cpu", pin_memory=PIN_MEMORY
-        )
-
-    def clear_window(self) -> None:
-        """Invalidate only this model's samples, preserving the shared cursor."""
-        self.expert_load_window.zero_()
-        self.expert_load_pass.zero_()
-        self.window_layers = None
-
-    def _permute_window(self, layers: slice | torch.Tensor) -> None:
-        # The forward map is new, but the inverse still names the old slots.
-        inverse = self.logical_to_physical_map[layers, :, 0]
-        new = self.physical_to_logical_map[layers]
-        old = inverse.gather(1, new.long()).long()
-        counts = self.expert_load_window[:, layers]
-        self.expert_load_window[:, layers] = counts.gather(2, old.expand_as(counts))
-
-    def _commit_eplb_maps_for_layers(
-        self,
-        layers: slice,
-        physical: torch.Tensor,
-        inverse: torch.Tensor | None = None,
-    ) -> None:
-        """Publish the forward map, remap live samples, then replace the inverse."""
-        dst = self.physical_to_logical_map[layers]
-        assert physical.shape == dst.shape
-        if inverse is None and PIN_MEMORY and physical.is_cpu:
-            physical = physical.new_empty(physical.shape, pin_memory=True).copy_(
-                physical
-            )
-        dst.copy_(physical, non_blocking=True)
-
-        if self.window_layers:
-            changed = [i for i in self.window_layers if layers.start <= i < layers.stop]
-            if changed:
-                if changed[-1] - changed[0] + 1 == len(changed):
-                    self._permute_window(slice(changed[0], changed[-1] + 1))
-                else:
-                    self._permute_window(
-                        async_tensor_h2d(changed, device=dst.device, dtype=torch.long)
-                    )
-
-        if inverse is not None:
-            # Packed permutations already have a pinned inverse and one replica.
-            self.logical_to_physical_map[layers, :, 0].copy_(inverse, non_blocking=True)
-            return
-
-        logical, replicas = compute_logical_maps(
-            physical, self.logical_to_physical_map.shape[1]
-        )
-        _pad_out_tensor(src=logical, dst=self.logical_to_physical_map[layers])
-        if PIN_MEMORY:
-            replicas = replicas.pin_memory()
-        self.logical_replica_count[layers].copy_(replicas, non_blocking=True)
-
     def _commit_eplb_maps_for_layer(
         self,
         new_physical_to_logical_map: torch.Tensor,
         layer: int,
     ) -> None:
-        """Per-layer commit hook for async EPLB."""
-        self._commit_eplb_maps_for_layers(
-            slice(layer, layer + 1), new_physical_to_logical_map.unsqueeze(0)
+        """Per-layer version of _commit_eplb_maps used by the sync portion of
+        async EPLB. Copies all of the new_* maps into this model state. After
+        this function completes, the new mappings will become the current
+        mappings and will be visible to the model.
+        """
+        # Commit physical_to_logical_map
+        src = new_physical_to_logical_map
+        dst = self.physical_to_logical_map[layer]
+        assert src.shape == dst.shape, (
+            "The number of physical experts must stay the same while running "
+            "Async EPLB. "
+            f"Current number of physical experts: {dst.shape[0]}. New number of "
+            "physical "
+            f"experts {src.shape[0]}."
         )
+        if PIN_MEMORY and src.is_cpu:
+            src = src.new_empty(src.shape, pin_memory=True).copy_(src)
+        dst.copy_(src, non_blocking=True)
+
+        num_logical_experts = self.logical_to_physical_map.shape[1]
+        new_logical, new_replica_count = compute_logical_maps(src, num_logical_experts)
+        # Commit logical_to_physical_map
+        _pad_out_tensor(src=new_logical, dst=self.logical_to_physical_map[layer])
+
+        # Commit logical_replica_count
+        src = new_replica_count
+        dst = self.logical_replica_count[layer]
+        assert src.shape == dst.shape
+        if PIN_MEMORY:
+            src = src.pin_memory()
+        dst.copy_(src, non_blocking=True)
 
     def _commit_eplb_maps(
         self,
         new_physical_to_logical_map: torch.Tensor,
     ) -> None:
-        """Commit all layers, resizing the active view after a synchronous reshard."""
-        physical = new_physical_to_logical_map
-        if physical.shape[1] != self.physical_to_logical_map.shape[1]:
-            dst = self.physical_to_logical_map_buffer[:, : physical.shape[1]]
-            assert dst.shape == physical.shape
+        """Copies all of the new_* maps into self. After this function completes,
+        the new mappings will become the current mappings and will be visible to the
+        model.
+        """
+        # Commit physical_to_logical_map
+        src = new_physical_to_logical_map
+        dst = self.physical_to_logical_map
+
+        if PIN_MEMORY and src.is_cpu:
+            src = src.new_empty(src.shape, pin_memory=True).copy_(src)
+        # When the number of physical experts changes, refresh the active map view to
+        # cover the new size before copying it.
+        if src.shape[1] != dst.shape[1]:
+            dst = self.physical_to_logical_map_buffer[:, : src.shape[1]]
+            assert dst.shape == src.shape
             self.physical_to_logical_map = dst
-        self._commit_eplb_maps_for_layers(
-            slice(0, len(self.physical_to_logical_map)), physical
+        dst.copy_(src, non_blocking=True)
+
+        num_logical_experts = self.logical_to_physical_map.shape[1]
+        new_logical, new_replica_count = compute_logical_maps(src, num_logical_experts)
+        # Commit logical_to_physical_map
+        _pad_out_tensor(
+            src=new_logical,
+            dst=self.logical_to_physical_map,
         )
+
+        # Commit logical_replica_count
+        src = new_replica_count
+        dst = self.logical_replica_count
+        if PIN_MEMORY:
+            src = src.pin_memory()
+        dst.copy_(src, non_blocking=True)
 
     def _move_to_workspace(
         self,
@@ -422,27 +376,17 @@ class EplbModelState:
     ) -> None:
         result = self.pending_result
         assert result is not None
-        metadata = result.transfer_metadata
-        if isinstance(metadata, PackedTransfer):
-            if metadata.packed_layers:
-                metadata.commit(self.model.expert_weights, self.expert_buffer)
-            if metadata.publish is not None:
-                metadata.publish()
-            elif metadata.packed_layers:
-                self._commit_eplb_maps_for_layers(
-                    slice(self.num_committed_layers, result.layer_idx + 1),
-                    metadata.physical_to_logical,
-                    metadata.logical_to_physical,
-                )
-        else:
-            move_from_buffer(
-                expert_weights=self.model.expert_weights[result.layer_idx],
-                expert_weights_buffers=self.expert_buffer,
-                transfer_metadata=metadata,
-                new_indices=result.new_physical_to_logical_map.numpy(),
-                ep_rank=ep_rank,
-            )
+        move_from_buffer(
+            expert_weights=self.model.expert_weights[result.layer_idx],
+            expert_weights_buffers=self.expert_buffer,
+            transfer_metadata=result.transfer_metadata,
+            new_indices=result.new_physical_to_logical_map.numpy(),
+            ep_rank=ep_rank,
+        )
 
+        if result.publish is not None:
+            result.publish()
+        else:
             self._commit_eplb_maps_for_layer(
                 result.new_physical_to_logical_map,
                 result.layer_idx,
@@ -462,7 +406,7 @@ class EplbState:
 
     model_state_cls: type[EplbModelState] = EplbModelState
     split_load: torch.Tensor | None = None
-    """Native receive counters of the resident target. Drafts are unsupported."""
+    """Physical pass counters shared with native MegaMoE split dispatch."""
 
     def __init__(self, parallel_config: ParallelConfig, device: torch.device):
         self.parallel_config = parallel_config
@@ -514,8 +458,6 @@ class EplbState:
         """
         self._should_record_value: bool | None = None
         """Last value written to `should_record_tensor`."""
-        self._packed_restart_step = 0
-        """Earliest step to restart the interval after packing, or zero."""
         self.step_has_prefill: bool = False
         """Whether the coming step schedules prefill tokens on this rank."""
         self.expert_load_window_has_prefill = torch.zeros(
@@ -632,7 +574,7 @@ class EplbState:
         eplb_config = self.parallel_config.eplb_config
         self.is_async = eplb_config.use_async and eplb_config.rebalance
         initial_map = _initial_physical_to_logical_map(model)
-        if initial_map is None and eplb_config.initial_placement_path is not None:
+        if initial_map is None and eplb_config.initial_placement is not None:
             raise ValueError(
                 f"EPLB initial_placement is set, but {type(model).__name__} does "
                 "not load its experts in a given placement"
@@ -694,16 +636,21 @@ class EplbState:
         )
 
         resident = None
-        if eplb_config.use_resident_placement:
-            if initial_map is None:
-                raise ValueError("Resident placement requires a loaded slot map")
+        if eplb_config.policy == "resident":
+            group = get_ep_group()
             resident = ResidentState(
-                initial_map, model.num_logical_experts, get_ep_group().world_size
+                model,
+                physical_to_logical_map_list,
+                group.world_size,
+                group.rank_in_group,
+                model_config,
             )
-            inverse, counts = resident.maps(initial_map, resident.active_slot_mask)
+            inverse, counts = resident.maps(
+                resident.host_map, resident.active_slot_mask
+            )
+            physical_to_logical_map = resident.host_map.to(self.device)
             logical_to_physical_map = inverse.to(self.device)
             logical_replica_count = counts.to(self.device)
-            physical_to_logical_map = initial_map.to(self.device)
         elif initial_map is not None:
             # The model loaded its weights in its own per-layer placement.
             logical_to_physical_map, logical_replica_count = compute_logical_maps(
@@ -785,15 +732,9 @@ class EplbState:
         )
         self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
         if resident is not None:
-            resident.bind(
-                model.moe_layers,
-                model_config.hf_text_config.sliding_window,
-                inverse,
-                get_eplb_group().cpu_group.rank(),
-                expert_load_pass,
+            self.split_load = resident.bind_split_routes(
+                model, inverse, expert_load_pass
             )
-            if resident.split_route_cfg is not None:
-                self.split_load = expert_load_pass
 
         communicator: EplbCommunicator | None = None
         expert_buffer: list[torch.Tensor] | None = []
@@ -843,31 +784,6 @@ class EplbState:
             resident=resident,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
         )
-        if self.policy.window_planner and eplb_config.rebalance and model.moe_layers:
-            model_state.tile_m, model_state.route_copies = _window_metadata(
-                model.moe_layers, self.parallel_config.tensor_parallel_size
-            )
-        if (
-            self.is_async
-            and self.policy.window_planner is not None
-            and communicator is not None
-            # Subclasses may require per-layer commit hooks.
-            and type(model_state) is EplbModelState
-            and not self.parallel_config.enable_fault_tolerance
-            and not self.parallel_config.enable_elastic_ep
-            and not eplb_config.migration_batching_enabled
-        ):
-            ctx = self._window_context(model_state, get_node_count())
-            if resident is not None:
-                communicator.prepare_packed(
-                    model.expert_weights, num_nodes=ctx.num_nodes, buffer=expert_buffer
-                )
-            elif self.policy.preserves_single_replica_permutation(ctx):
-                communicator.prepare_packed(
-                    model.expert_weights, num_nodes=ctx.num_nodes
-                )
-        if resident and (communicator is None or not communicator.supports_packed):
-            raise ValueError("Resident placement requires compatible packed weights")
         self.model_states[hash_config_cached(model_config)] = model_state
 
     def prepare_forward(
@@ -1008,15 +924,17 @@ class EplbState:
                     (self.expert_rearrangement_step, copied, stats)
                 )
 
-        # Window planners reduce matching steps across EP ranks, including idle ones.
-        uses_window = self.policy.window_planner is not None
-        if uses_window or not is_dummy:
+        # Update the expert load sliding window
+        # Per-step histories must stay aligned across idle and busy DP ranks.
+        if not is_dummy or self.parallel_config.eplb_config.policy == "resident":
             should_record = self._should_record_current_step(log_stats=log_stats)
             if should_record:
                 for ms in self.model_states.values():
                     sample = ms.expert_load_window[self.expert_load_window_step]
                     if ms.resident is not None:
-                        ms.resident.fold(sample, ms)
+                        sample.zero_().scatter_add_(
+                            1, ms.physical_to_logical_map, ms.expert_load_pass
+                        )
                     else:
                         sample.copy_(ms.expert_load_pass)
                     ms.expert_load_pass.zero_()
@@ -1037,39 +955,22 @@ class EplbState:
         self.expert_rearrangement_step += 1
 
         if self.is_async:
-            committed = False
-            for ms in self.model_states.values():
-                # All ranks must enter the readiness collective together.
-                if not ms.rebalanced or not self._all_ranks_result_ready(ms):
-                    continue
-                pending = ms.pending_result
-                assert pending is not None
-                if ms.num_committed_layers == 0 and (
-                    self._packed_restart_step
-                    or isinstance(pending.transfer_metadata, PackedTransfer)
+            # Run _move_to_workspace if all ranks have finished transferring the
+            # new weights to the intermediate buffer
+            for eplb_model_state in self.model_states.values():
+                # rebalanced must remain consistent amongst all ranks otherwise the
+                # all_reduce in _all_ranks_result_ready will hang
+                if eplb_model_state.rebalanced and self._all_ranks_result_ready(
+                    eplb_model_state
                 ):
-                    # Preserve one step per layer, serving models in series.
-                    first = max(
-                        self.expert_rearrangement_step, self._packed_restart_step + 1
-                    )
-                    self._packed_restart_step = first + ms.model.num_moe_layers - 1
-                ms._move_to_workspace(ep_rank=ep_group.rank())
-                committed = True
-            if (
-                (committed or self._packed_restart_step)
-                and self.expert_rearrangement_step >= self._packed_restart_step
-                and not self._async_rearrangement_in_progress()
-            ):
-                # Earlier models may have recorded more steps while waiting.
-                if uses_window:
-                    for ms in self.model_states.values():
-                        if ms.window_layers is None:
-                            ms.clear_window()
-                self.expert_rearrangement_step = self._packed_restart_step = 0
+                    eplb_model_state._move_to_workspace(ep_rank=ep_group.rank())
+                    if not self._async_rearrangement_in_progress():
+                        # Start the next interval after the final commit, allowing
+                        # the load window to fill under the new placement.
+                        self.expert_rearrangement_step = 0
 
         if (
             rebalance
-            and not self._packed_restart_step
             and self.expert_rearrangement_step
             >= self.expert_rearrangement_step_interval
         ):
@@ -1213,45 +1114,6 @@ class EplbState:
                 ls.should_record_tensor = self.should_record_tensor
                 ls.num_unpadded_tokens_tensors = num_unpadded_tokens_tensors
 
-    def _window_context(self, ms: EplbModelState, nodes: int) -> WindowContext:
-        assert ms.communicator is not None
-        return WindowContext(
-            num_replicas=ms.model.num_physical_experts,
-            num_groups=ms.model.num_expert_groups,
-            num_nodes=nodes,
-            num_gpus=get_ep_group().device_group.size(),
-            num_logical=ms.model.num_logical_experts,
-            tile_m=ms.tile_m,
-            single_nvlink_domain=ms.communicator.single_nvlink_domain,
-            is_async=self.is_async,
-            fault_tolerant=self.parallel_config.enable_fault_tolerance,
-            elastic=self.parallel_config.enable_elastic_ep,
-            policy_type=type(self.policy),
-            route_copies=ms.route_copies,
-        )
-
-    def _window_layers(
-        self,
-        stats: EplbStats | WindowContext | None,
-        old: torch.Tensor,
-        new: torch.Tensor,
-        *,
-        packed: bool = False,
-    ) -> tuple[int, ...] | None:
-        """Use the planner's CPU maps, including changes on other EP ranks."""
-        sliding = self.expert_rearrangement_step_interval < self.expert_load_window_size
-        if not isinstance(stats, WindowContext):
-            return () if not sliding or torch.equal(old, new) else None
-        if not (sliding or packed) or stats.elastic or stats.fault_tolerant:
-            return None
-        expected = torch.arange(stats.num_logical, device="cpu").expand(len(old), -1)
-        if not all(torch.equal(m.sort(1).values, expected) for m in (old, new)):
-            return None
-        if not sliding:
-            # Every sample will be overwritten before the next plan.
-            return ()
-        return tuple((new != old).any(1).nonzero().flatten().tolist())
-
     def rearrange(
         self,
         is_profile: bool = False,
@@ -1269,8 +1131,9 @@ class EplbState:
             use_last_expert_load: Use the last reshuffle's logical-expert totals.
 
         """
-        if is_profile and self.parallel_config.eplb_config.use_resident_placement:
-            return None  # Both packed transports already own their receive buffers.
+        if is_profile and self.parallel_config.eplb_config.policy == "resident":
+            # Both resident transports already own their receive buffers.
+            return None
         ep_group = get_ep_group().device_group
         ep_rank = ep_group.rank()
 
@@ -1288,21 +1151,11 @@ class EplbState:
                 "(profile)" if is_profile else "",
             )
 
-        planner = self.policy.window_planner
-        contexts: dict[str, WindowContext] = {}
-        reshard = rank_mapping is not None or use_last_expert_load
-        use_window = not is_profile and not reshard and planner is not None
-        nodes = get_node_count() if use_window else None
         # Map the physical expert load to global logical experts
         global_expert_load_windows = []
         phased = self.policy.needs_prefill_load and not use_last_expert_load
         prefill_expert_load_windows = []
-        for key, eplb_model_state in self.model_states.items():
-            if planner is not None and nodes is not None:
-                ctx = self._window_context(eplb_model_state, nodes)
-                if eplb_model_state.resident is not None or planner.supports(ctx):
-                    contexts[key] = ctx
-                    continue
+        for eplb_model_state in self.model_states.values():
             if use_last_expert_load:
                 # Distribute rank 0's saved counts through the existing all-reduce.
                 saved_load = eplb_model_state.last_expert_load
@@ -1311,6 +1164,10 @@ class EplbState:
                 )
                 continue
             expert_load_window = eplb_model_state.expert_load_window
+            if eplb_model_state.resident is not None:
+                # The all-reduce mutates its input. Keep the local ring intact.
+                global_expert_load_windows.append(expert_load_window.clone())
+                continue
             physical_to_logical = eplb_model_state.physical_to_logical_map
             invalid_idx = eplb_model_state.model.num_logical_experts
             logical_expert_load_window = torch.zeros(
@@ -1359,7 +1216,7 @@ class EplbState:
             num_nodes = _node_count_with_rank_mapping(tcp_store_group, rank_mapping)
             num_gpus = sum(new_rank != -1 for new_rank in rank_mapping.values())
         else:
-            num_nodes = nodes or get_node_count()
+            num_nodes = get_node_count()
             num_gpus = ep_group.size()
 
         if num_gpus % num_nodes != 0:
@@ -1371,9 +1228,9 @@ class EplbState:
             )
 
         # Get new expert mappings
-        totals = iter(global_expert_load_windows)
-        prefill_totals = iter(prefill_expert_load_windows)
-        for key, eplb_model_state in self.model_states.items():
+        for i, (eplb_model_state, global_expert_load_window) in enumerate(
+            zip(self.model_states.values(), global_expert_load_windows)
+        ):
             model = eplb_model_state.model
             num_replicas = model.num_physical_experts
             num_groups = model.num_expert_groups
@@ -1381,51 +1238,33 @@ class EplbState:
                 num_replicas = num_replicas // ep_group.size() * num_gpus
 
             topology = (num_replicas, num_groups, num_nodes, num_gpus)
-            ctx = contexts.get(key)
-            if planner is not None and not is_profile and reshard:
-                eplb_model_state.clear_window()
-            if ctx is None:
-                total = next(totals)
-                prefill = next(prefill_totals) if phased else None
-                if not is_profile:
-                    eplb_model_state.last_expert_load = total
+            resident = eplb_model_state.resident
+            if resident is not None:
+                eplb_model_state.last_expert_load = global_expert_load_window.sum(0)
+            elif not is_profile:
+                eplb_model_state.last_expert_load = global_expert_load_window
             if not self.is_async or is_profile:
+                # Get new expert mappings for the model. The policy runs on the
+                # host, so the load window and current map have to come back.
                 with gpu_sync_allowed():
+                    load_window_cpu = global_expert_load_window.cpu()
+                    prefill_cpu = (
+                        prefill_expert_load_windows[i].cpu() if phased else None
+                    )
                     old_physical_to_logical_map = (
                         eplb_model_state.physical_to_logical_map.cpu()
                     )
-                    if ctx is None:
-                        load_window_cpu = total.cpu()
-                        prefill_cpu = prefill.cpu() if prefill is not None else None
-                    else:
-                        window_cpu = eplb_model_state.expert_load_window.cpu()
-                old_map = old_physical_to_logical_map
-                solve = self.policy.rebalance_experts
-                if ctx is None:
-                    stats = _planning_stats(load_window_cpu, topology, prefill_cpu)
-                    new_physical_to_logical_map = solve(stats, old_map)
-                else:
-                    assert planner is not None
-                    group = get_eplb_group().cpu_group
-                    plan = planner.plan(
-                        window_cpu, old_map, ctx=ctx, group=group, solve=solve
-                    )
-                    if plan is None:
-                        eplb_model_state.clear_window()
-                        continue
-                    new_physical_to_logical_map = plan.new_map
-                    load_window_cpu = plan.logical_load
-                    eplb_model_state.last_expert_load.copy_(
-                        load_window_cpu, non_blocking=True
-                    )
+                new_physical_to_logical_map = self.policy.rebalance_experts(
+                    _planning_stats(load_window_cpu, topology, prefill_cpu),
+                    old_physical_to_logical_map,
+                )
 
                 skip_rearrange = not is_profile and torch.equal(
                     new_physical_to_logical_map, old_physical_to_logical_map
                 )
-                fallback = planner is not None and ctx is None
                 if (
                     not skip_rearrange
-                    and (fallback or not self.policy.gates_itself)
+                    and not self.policy.gates_itself
                     and current_platform.is_rocm()
                     and not is_profile
                     and rank_mapping is None
@@ -1448,13 +1287,6 @@ class EplbState:
                             current_imbalance,
                             proposed_imbalance,
                         )
-
-                if use_window and (ctx is not None or not skip_rearrange):
-                    eplb_model_state.window_layers = self._window_layers(
-                        ctx, old_map, new_physical_to_logical_map
-                    )
-                    if eplb_model_state.window_layers is None:
-                        eplb_model_state.clear_window()
 
                 if not skip_rearrange:
                     # Update expert weights
@@ -1495,21 +1327,18 @@ class EplbState:
                         changed,
                     )
             else:
-                if ctx is not None:
-                    ms = eplb_model_state
-                    if ms.window_snapshot is None:
-                        ms.reset_window_snapshot()
-                    assert ms.window_snapshot is not None
-                    ms.window_snapshot.copy_(ms.expert_load_window)
-                    ms.eplb_stats = ctx
+                # Snapshot the windows on the main thread so that the async
+                # worker can read them safely while the main thread runs.
+                if resident is not None:
+                    eplb_model_state.eplb_stats = resident.stats(
+                        global_expert_load_window, topology
+                    )
                 else:
                     eplb_model_state.eplb_stats = _planning_stats(
-                        total.clone(),
+                        global_expert_load_window.clone(),
                         topology,
-                        prefill.clone() if prefill is not None else None,
+                        prefill_expert_load_windows[i].clone() if phased else None,
                     )
-                if use_window:
-                    eplb_model_state.window_layers = ()
                 eplb_model_state.num_committed_layers = 0
                 eplb_model_state.worker_progress = -1
                 eplb_model_state.rebalanced = True
@@ -1541,11 +1370,6 @@ class EplbState:
     def stop_async_loop(self, timeout: float = 5) -> None:
         """Cancel and stop the async worker before releasing model resources."""
         worker = self.async_worker
-        in_progress = (
-            self.policy.window_planner is not None
-            and self._async_rearrangement_in_progress()
-        )
-        self._packed_restart_step = 0
         self.async_worker_stop.set()
         if self.policy_process is not None:
             self.policy_process.close()
@@ -1559,8 +1383,6 @@ class EplbState:
                 )
             else:
                 for ms in self.model_states.values():
-                    if in_progress:
-                        ms.clear_window()
                     ms.rebalanced = False
                     ms.pending_result = None
             self.async_worker = None
@@ -1580,13 +1402,10 @@ class EplbState:
 
         No-op when no async cycle is in progress (rebalanced=False).
         """
-        self._packed_restart_step = 0
-        if not self._async_rearrangement_in_progress():
+        if not self.is_async:
             return
         for model_key, ms in self.model_states.items():
             needs_drain = ms.rebalanced
-            if self.policy.window_planner and (needs_drain or ms.window_layers is None):
-                ms.clear_window()
             if needs_drain:
                 logger.info(
                     "Draining async EPLB worker for model %s",
@@ -1636,8 +1455,6 @@ class EplbState:
 
     def _allreduce_list(self, tensor_list: list[torch.Tensor]) -> list[torch.Tensor]:
         """All-reduce a list of tensors."""
-        if not tensor_list:
-            return tensor_list
         ep_group = get_ep_group().device_group
         if len(tensor_list) == 1:
             all_reduce(tensor_list[0], group=ep_group)
@@ -1693,10 +1510,7 @@ class EplbState:
         eplb_model_state.physical_to_logical_map_buffer.copy_(
             expanded_physical_to_logical
         )
-        if self.policy.window_planner is not None:
-            eplb_model_state.clear_window()
-        else:
-            eplb_model_state.expert_load_pass.zero_()
+        eplb_model_state.expert_load_pass.zero_()
         physical_to_logical_map = eplb_model_state.physical_to_logical_map
 
         (logical_to_physical_map_cpu, logical_replica_count_cpu) = compute_logical_maps(
@@ -1745,10 +1559,6 @@ class EplbState:
         model_state.expert_load_window = torch.nn.functional.pad(
             model_state.expert_load_window, (0, pad_size)
         )
-        if self.policy.window_planner is not None:
-            model_state.clear_window()
-            if model_state.window_snapshot is not None:
-                model_state.reset_window_snapshot()
 
     def create_communicator(
         self, model_config: ModelConfig, group_coordinator: GroupCoordinator
@@ -1793,7 +1603,6 @@ class EplbLayerState:
     Reference to the parent `EplbModelState`'s tensor list so the
     router can read the correct per-[u]batch unpadded token count.
     """
-
     split_route_cfg: torch.Tensor | None = None
     split_recv_stats: torch.Tensor | None = None
 
@@ -1859,7 +1668,7 @@ def compute_logical_maps(
         physical_to_logical_map: [num_layers, num_physical_experts], logical
             expert index for each physical expert slot
         num_logical_experts: total number of logical experts
-        max_replicas: optional fixed inverse width for resident placement
+        max_replicas: fixed inverse width for resident routing
 
     Returns:
         logical_to_physical_map: [num_layers, num_logical_experts, max_replicas],

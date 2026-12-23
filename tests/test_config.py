@@ -3470,7 +3470,6 @@ def _write_deepseek_v2_config(path: Path, num_experts: int) -> ModelConfig:
 def _eplb_parallel_config(
     num_redundant_experts: int,
     draft_num_redundant_experts: int | None = None,
-    initial_placement: str | None = None,
 ) -> ParallelConfig:
     return ParallelConfig(
         tensor_parallel_size=4,
@@ -3479,7 +3478,6 @@ def _eplb_parallel_config(
         eplb_config=EPLBConfig(
             num_redundant_experts=num_redundant_experts,
             draft_num_redundant_experts=draft_num_redundant_experts,
-            initial_placement=initial_placement,
         ),
         distributed_executor_backend="mp",
     )
@@ -3524,7 +3522,7 @@ def test_draft_without_draft_eplb_count_drops_initial_placement(
 ):
     """With draft EPLB left on but no draft-specific count, the draft config
     is still derived so that it does not load the target's placement plan."""
-    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     target_model_config = _write_deepseek_v2_config(tmp_path / "target", 6)
     plan = _write_plan(tmp_path / "plan.npz", 6, 4, 2)
     target_parallel_config = ParallelConfig(
@@ -3556,49 +3554,6 @@ def test_draft_without_draft_eplb_count_drops_initial_placement(
     # the target's count came from the plan's slots
     assert draft_eplb_config.num_redundant_experts == 2
     assert target_parallel_config.eplb_config.initial_placement == plan
-
-
-def test_covariance_skips_extract_hidden_states_draft(tmp_path: Path):
-    from safetensors.torch import save_file
-
-    from vllm.model_executor.model_loader.covariance import covariance_weights
-    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-
-    target = _write_deepseek_v2_config(tmp_path, 4)
-    parallel = ParallelConfig(
-        enable_expert_parallel=True,
-        tensor_parallel_size=2,
-        distributed_executor_backend="mp",
-        eplb_config=EPLBConfig(initial_placement="covariance"),
-    )
-    spec = SpeculativeConfig(
-        method="extract_hidden_states",
-        num_speculative_tokens=1,
-        target_model_config=target,
-        target_parallel_config=parallel,
-        draft_model_config={"hf_config": {"eagle_aux_hidden_state_layer_ids": [1]}},
-    )
-    config = VllmConfig(
-        model_config=target, parallel_config=parallel, speculative_config=spec
-    )
-    save_file({"embedding": torch.ones(1)}, tmp_path / "model.safetensors")
-    loader = DefaultModelLoader(config.load_config)
-    weights = covariance_weights(
-        loader, spec.draft_model_config, torch.nn.Module(), config
-    )
-    assert dict(weights).keys() == {"embedding"}
-
-
-@pytest.mark.parametrize("load_format", ["dummy", "pt", "npcache"])
-def test_covariance_rejects_unsupported_loader(load_format):
-    parallel = ParallelConfig(
-        enable_expert_parallel=True,
-        eplb_config=EPLBConfig(initial_placement="covariance"),
-    )
-    with pytest.raises(ValueError, match=f"default loader, got '{load_format}'"):
-        VllmConfig(
-            parallel_config=parallel, load_config=LoadConfig(load_format=load_format)
-        )
 
 
 def test_initial_placement_rejects_other_placement_strategy(
@@ -3709,16 +3664,13 @@ def test_draft_eplb_defaults_from_draft_expert_count(
 
 
 @pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize("initial_placement", [None, "covariance"])
 def test_draft_eplb_defaults_to_minimum_when_unset(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial_placement: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     target_model_config = _write_deepseek_v2_config(tmp_path / "target", 4)
     draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 6)
-    target_parallel_config = _eplb_parallel_config(
-        0, initial_placement=initial_placement
-    )
+    target_parallel_config = _eplb_parallel_config(0)
 
     speculative_config = SpeculativeConfig(
         method="eagle3",
@@ -3735,7 +3687,6 @@ def test_draft_eplb_defaults_to_minimum_when_unset(
     )
     draft_vllm_config = speculative_config.apply_draft_eplb_overrides(base_vllm_config)
     assert draft_vllm_config.parallel_config.eplb_config.num_redundant_experts == 2
-    assert draft_vllm_config.parallel_config.eplb_config.initial_placement is None
 
 
 @pytest.mark.skip_global_cleanup
@@ -3764,7 +3715,7 @@ def test_draft_eplb_rejects_invalid_explicit_count(
 def test_target_eplb_validation_suggests_lowest_valid_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     target_model_config = _write_deepseek_v2_config(tmp_path / "target", 6)
     target_parallel_config = _eplb_parallel_config(num_redundant_experts=0)
 

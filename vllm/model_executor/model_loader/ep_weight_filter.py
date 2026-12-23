@@ -8,12 +8,7 @@ majority of storage I/O for MoE models (experts typically account for
 ~85-90 % of total weight bytes).
 """
 
-from collections.abc import Callable
-
 import regex as re
-
-# A model with a different permutation per MoE layer keys by checkpoint prefix.
-LocalExpertIds = set[int] | dict[str, set[int]]
 
 # Matches per-expert weight names like ".experts.42.gate_proj.weight".
 # Does NOT match 3D fused-expert names like ".experts.gate_proj.weight"
@@ -124,14 +119,3 @@ def should_skip_weight(
     if not weight_name.endswith((".weight", ".weight_packed")):
         return False
     return eid not in local_expert_ids
-
-
-def make_expert_filter(ids: LocalExpertIds | None) -> Callable[[str], bool] | None:
-    """Bind the checkpoint ID lookup once per iterator."""
-    if ids is None:
-        return None
-    if isinstance(ids, dict):
-        return lambda name: should_skip_weight(
-            name, ids.get(name.partition(".experts.")[0])
-        )
-    return lambda name: should_skip_weight(name, ids)

@@ -1857,11 +1857,6 @@ class VllmConfig:
         self._reject_mismatched_float_kv_cache()
         self._resolve_and_verify_engram_config()
 
-        if self.parallel_config.eplb_config.use_covariance_placement:
-            from vllm.distributed.eplb.initial_placement import verify_covariance_config
-
-            verify_covariance_config(self)
-
         self._check_supports_watermarking()
         # Models may have supplied their own DCP defaults above; anything still
         # unset falls back to the stock ones.

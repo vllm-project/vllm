@@ -7,9 +7,8 @@ import itertools
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from datetime import timedelta
-from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -36,12 +35,8 @@ from vllm.distributed.utils import cpu_all_reduce_, is_weak_contiguous
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import PIN_MEMORY
-
-if TYPE_CHECKING:
-    from .rebalance_execute import PackedTransfer
 
 logger = init_logger(__name__)
 
@@ -51,42 +46,8 @@ def has_nixl() -> bool:
     return nixl_utils.NixlWrapper is not None
 
 
-def _packed_layout_matches(
-    expert_weights: Sequence[Sequence[torch.Tensor]], buffer: Sequence[torch.Tensor]
-) -> bool:
-    slots = buffer[0].shape[0]
-    return all(
-        len(layer) == len(buffer)
-        and all(
-            w.is_contiguous()
-            and w.device == b.device
-            and w.shape == b.shape
-            and w.shape[0] == slots
-            and w.dtype == b.dtype
-            for w, b in zip(layer, buffer)
-        )
-        for layer in expert_weights
-    )
-
-
 class EplbCommunicator(ABC):
     """Abstract EPLB communicator for expert weight transfers."""
-
-    supports_packed: bool = False
-
-    def prepare_packed(  # noqa: B027
-        self,
-        expert_weights: Sequence[Sequence[torch.Tensor]],
-        *,
-        num_nodes: int,
-        buffer: Sequence[torch.Tensor] | None = None,
-    ) -> None:
-        """Set supports_packed if this backend can transfer multiple layers."""
-
-    def execute_packed(
-        self, plan: "PackedTransfer", expert_weights: Sequence[Sequence[torch.Tensor]]
-    ) -> None:
-        raise NotImplementedError
 
     @abstractmethod
     def add_send(
@@ -140,8 +101,6 @@ class EplbCommunicator(ABC):
         A backend that holds per peer state can use this to let go of the
         ranks this reconfiguration removed. Default is a no-op.
         """
-
-    single_nvlink_domain: bool = False
 
     @property
     def needs_recv_rows(self) -> bool:
@@ -248,42 +207,6 @@ class TorchDistGlooStagedEplbCommunicator(EplbCommunicator):
         self._stream = stream
         self._ops: list[tuple[str, torch.Tensor, int]] = []
         self._log_initialized()
-
-    @torch.inference_mode(False)
-    def prepare_packed(
-        self,
-        expert_weights: Sequence[Sequence[torch.Tensor]],
-        *,
-        num_nodes: int,
-        buffer: Sequence[torch.Tensor] | None = None,
-    ) -> None:
-        # Only resident plans provide the receive buffer and matching Gloo rows.
-        if buffer is None or num_nodes != 1:
-            self.supports_packed = False
-            return
-        valid = _packed_layout_matches(expert_weights, buffer)
-        invalid = torch.tensor([not valid], dtype=torch.int32, device="cpu")
-        torch.distributed.all_reduce(invalid, group=self._cpu_group)
-        self.supports_packed = not invalid.item()
-        self._packed_buffer = buffer
-
-    def execute_packed(
-        self, plan: "PackedTransfer", expert_weights: Sequence[Sequence[torch.Tensor]]
-    ) -> None:
-        assert plan.receives is not None
-        buffer = self._packed_buffer
-        rank = self._cpu_group.rank()
-        with device_stream(self._stream):
-            for layer, src, peer, row in plan.sends:
-                tensors = [w[src] for w in expert_weights[layer]]
-                if peer == rank:
-                    for dst, value in zip(buffer, tensors):
-                        dst[row].copy_(value, non_blocking=True)
-                else:
-                    self.add_send(tensors, peer, row)
-            for peer, row in plan.receives:
-                self.add_recv([b[row] for b in buffer], peer, row)
-        self.execute()
 
     def add_send(
         self,
@@ -947,8 +870,6 @@ class SymmMemEplbCommunicator(EplbCommunicator):
     def needs_recv_rows(self) -> bool:
         return True
 
-    single_nvlink_domain = True
-
     @property
     def owned_expert_buffer(self) -> list[torch.Tensor]:
         return self._buffer
@@ -982,85 +903,6 @@ class SymmMemEplbCommunicator(EplbCommunicator):
                     peer[row].copy_(src, non_blocking=True)
             self._barrier()  # Every push has landed in its receiver's buffer.
         self._sends.clear()
-
-    @torch.inference_mode(False)
-    def prepare_packed(
-        self,
-        expert_weights: Sequence[Sequence[torch.Tensor]],
-        *,
-        num_nodes: int,
-        buffer: Sequence[torch.Tensor] | None = None,
-    ) -> None:
-        """Enable packed transfers only if all ranks can use the same row layout."""
-        self.supports_packed = False
-        if num_nodes != 1:
-            return
-
-        slots = self._buffer[0].shape[0]
-        valid = _packed_layout_matches(expert_weights, self._buffer)
-        invalid = torch.tensor([not valid], dtype=torch.int32, device="cpu")
-        self._group_coordinator.cpu_all_reduce_(invalid)
-        if invalid.item():
-            return
-
-        from cuda.bindings import runtime as cudart
-
-        kind = cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice
-
-        def copy_d2d(dst: int, src: int, size: int, stream: int) -> None:
-            (err,) = cudart.cudaMemcpyAsync(dst, src, size, kind, stream)
-            if int(err) != 0:
-                raise RuntimeError(f"EPLB cudaMemcpyAsync failed: {err}")
-
-        self._copy_d2d = copy_d2d
-        self.packed_indices = torch.empty(
-            2 * slots, dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
-        )
-        self.row_bytes = [t.nbytes // slots for t in self._buffer]
-        self._peer_ptrs = [[t.data_ptr() for t in peer] for peer in self._peer_buffers]
-        self.scatter: list[Callable | None] = [None] * len(self._buffer)
-        if current_platform.has_device_capability(90):
-            for i, width in enumerate(self.row_bytes):
-                if (
-                    width > 0
-                    and width % 4096 == 0
-                    and self._buffer[i].data_ptr() % 16 == 0
-                    and all(layer[i].data_ptr() % 16 == 0 for layer in expert_weights)
-                    and has_cutedsl()
-                ):
-                    from ._packed_scatter import compile_scatter
-
-                    self.scatter[i] = compile_scatter(slots, width // 4)
-        self.supports_packed = True
-
-    def execute_packed(
-        self, plan: "PackedTransfer", expert_weights: Sequence[Sequence[torch.Tensor]]
-    ) -> None:
-        """Land local cycles and peer rows before any rank starts its commit."""
-        if not plan.packed_layers:
-            return
-        plan.copy_d2d = self._copy_d2d
-        rows = []
-        for layer, item in plan.packed_layers.items():
-            item.pointers = [w.data_ptr() for w in expert_weights[layer]]
-            if item.dst_rows and not item.contiguous:
-                rows.extend(item.dst_rows)
-                rows.extend(item.buf_rows)
-
-        # The worker cannot reuse this host slice until consumed_event completes.
-        if rows:
-            plan.indices = self.packed_indices[: len(rows)]
-            plan.indices.numpy()[:] = rows
-            plan.scatter = self.scatter
-
-        with device_stream(self._stream):
-            self._barrier()
-            stream = torch.cuda.current_stream().cuda_stream
-            for layer, src, peer, row in plan.sends:
-                ptrs = plan.packed_layers[layer].pointers
-                for d, s, n in zip(self._peer_ptrs[peer], ptrs, self.row_bytes):
-                    self._copy_d2d(d + row * n, s + src * n, n, stream)
-            self._barrier()
 
     def _barrier(self) -> None:
         with gpu_sync_allowed():

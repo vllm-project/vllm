@@ -21,7 +21,6 @@ from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.ep_weight_filter import (
-    LocalExpertIds,
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
 )
@@ -49,7 +48,6 @@ from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import list_filtered_repo_files
 
 if TYPE_CHECKING:
-    from vllm.config import ParallelConfig
     from vllm.model_executor.models.utils import WeightsMapper
 
 logger = init_logger(__name__)
@@ -95,7 +93,7 @@ class DefaultModelLoader(BaseModelLoader):
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
-        self.local_expert_ids: LocalExpertIds | None = None
+        self.local_expert_ids: set[int] | None = None
         self.ep_filter_enabled = False
         # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.
         self._encoder_only_lm_prefixes: tuple[str, ...] | None = None
@@ -302,9 +300,7 @@ class DefaultModelLoader(BaseModelLoader):
         return hf_folder, hf_weights_files, use_safetensors, index_file
 
     def _get_weights_iterator(
-        self,
-        source: Source,
-        on_resolved: Callable[[str, list[str], bool, str], None] | None = None,
+        self, source: Source
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -341,8 +337,6 @@ class DefaultModelLoader(BaseModelLoader):
             )
         if self.load_config.release_weight_page_cache:
             record_checkpoint_files(hf_weights_files)
-        if on_resolved is not None:
-            on_resolved(hf_folder, hf_weights_files, use_safetensors, index_file)
         if self.load_config.load_format == "npcache":
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False
@@ -421,8 +415,12 @@ class DefaultModelLoader(BaseModelLoader):
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 
-    def _primary_source(self, model_config: ModelConfig, model: nn.Module) -> Source:
-        return DefaultModelLoader.Source(
+    def get_all_weights(
+        self,
+        model_config: ModelConfig,
+        model: nn.Module,
+    ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        primary_weights = DefaultModelLoader.Source(
             model_config.model,
             model_config.revision,
             prefix="",
@@ -430,18 +428,7 @@ class DefaultModelLoader(BaseModelLoader):
             allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
             is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
         )
-
-    def get_all_weights(
-        self,
-        model_config: ModelConfig,
-        model: nn.Module,
-        *,
-        primary: Iterable[tuple[str, torch.Tensor]] | None = None,
-    ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        if primary is None:
-            source = self._primary_source(model_config, model)
-            primary = self._get_weights_iterator(source)
-        yield from primary
+        yield from self._get_weights_iterator(primary_weights)
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source],
@@ -479,10 +466,7 @@ class DefaultModelLoader(BaseModelLoader):
         )
 
     def _init_ep_weight_filter(
-        self,
-        model: nn.Module,
-        model_config: ModelConfig,
-        parallel_config: ParallelConfig,
+        self, model: nn.Module, model_config: ModelConfig
     ) -> None:
         """Compute local expert ids for EP weight filtering.
 
@@ -490,6 +474,11 @@ class DefaultModelLoader(BaseModelLoader):
         expert weights.  By computing the set upfront we can skip non-local
         expert tensors *before* reading them from disk.
         """
+        from vllm.config import get_current_vllm_config
+
+        vllm_config = get_current_vllm_config()
+        parallel_config = vllm_config.parallel_config
+
         if not (
             model_config.is_moe
             and parallel_config.enable_expert_parallel
@@ -583,19 +572,10 @@ class DefaultModelLoader(BaseModelLoader):
             ):
                 self.load_config.safetensors_load_strategy = "torchao"
 
-        from vllm.config import get_current_vllm_config
-
+        self._init_ep_weight_filter(model, model_config)
         self._init_mm_encoder_only_weight_filter(model, model_config)
-        config = self._loading_config or get_current_vllm_config()
-        pc = config.parallel_config
-        if pc.enable_expert_parallel and pc.eplb_config.use_covariance_placement:
-            from vllm.model_executor.model_loader.covariance import covariance_weights
 
-            weights = covariance_weights(self, model_config, model, config)
-        else:
-            self._init_ep_weight_filter(model, model_config, pc)
-            weights = self.get_all_weights(model_config, model)
-        loaded_weights = model.load_weights(weights)
+        loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(

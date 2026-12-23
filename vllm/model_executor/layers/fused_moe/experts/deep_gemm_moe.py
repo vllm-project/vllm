@@ -152,10 +152,6 @@ def _valid_deep_gemm(
 class DeepGemmExperts(mk.FusedMoEExpertsModular):
     """DeepGemm-based fused MoE expert implementation."""
 
-    @property
-    def eplb_tile_m_hint(self) -> int:
-        return get_mk_alignment_for_contiguous_layout()[0]
-
     @staticmethod
     def prepare_fp8_weights(
         layer: "RoutedExperts",
@@ -607,10 +603,6 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
     MXFP4 (FP4 E2M1 packed as uint8) weights. Requires Blackwell-family
     GPUs (SM100 datacenter or SM120 consumer).
     """
-
-    @property
-    def eplb_tile_m_hint(self) -> int:
-        return get_mk_alignment_for_contiguous_layout()[0]
 
     @staticmethod
     def prepare_mxfp4_weights(

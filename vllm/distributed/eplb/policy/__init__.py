@@ -5,14 +5,14 @@ from typing import get_args
 from vllm.config.parallel import EPLBPolicyOption
 
 from .abstract import AbstractEplbPolicy, EplbStats, PhasedEplbStats
-from .covariance import CovarianceEplbPolicy
 from .default import DefaultEplbPolicy
 from .lpt_2d import Lpt2dEplbPolicy
+from .resident import ResidentEplbPolicy
 
 EPLB_POLICIES = {
     "default": DefaultEplbPolicy,
     "lpt_2d": Lpt2dEplbPolicy,
-    "covariance": CovarianceEplbPolicy,
+    "resident": ResidentEplbPolicy,
 }
 
 # Ensure that the EPLB_POLICIES keys match the EPLBPolicyOption values
@@ -24,6 +24,6 @@ __all__ = [
     "PhasedEplbStats",
     "Lpt2dEplbPolicy",
     "DefaultEplbPolicy",
-    "CovarianceEplbPolicy",
+    "ResidentEplbPolicy",
     "EPLB_POLICIES",
 ]

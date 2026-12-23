@@ -1,171 +1,133 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Resident slots, logical load history and split dispatch for covariance EPLB."""
+"""Resident expert weights, active routes and MegaMoE receive counters."""
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 import torch
 
 from vllm.utils.torch_utils import PIN_MEMORY
 
-from .policy.abstract import WindowContext, WindowPlan
-from .policy.covariance import ResidentStats, _sum_layer_shards, solve_shards
+from .policy.resident import ResidentStats
 
 if TYPE_CHECKING:
+    from vllm.config import ModelConfig
+    from vllm.model_executor.models.interfaces import MixtureOfExperts
+
     from .eplb_state import EplbModelState
 
 
-@dataclass(slots=True)
-class ResidentPlan(WindowPlan):
-    active: torch.Tensor
-
-
 class ResidentState:
-    split_route_cfg: torch.Tensor | None = None
-
-    def __init__(self, host_map: torch.Tensor, num_logical: int, ranks: int):
-        self.host_map = host_map
-        self.num_logical = num_logical
+    def __init__(
+        self,
+        model: "MixtureOfExperts",
+        initial: Sequence[int],
+        ranks: int,
+        rank: int,
+        model_config: "ModelConfig",
+    ):
         self.ranks = ranks
-        self.max_splits = host_map.size(1) - num_logical
-        mask = self.active_slot_mask = torch.zeros_like(host_map, dtype=torch.bool)
-        mask.view(len(host_map), ranks, -1)[:, :, : num_logical // ranks] = True
+        self.rank = rank
+        self.max_splits = model.num_redundant_experts
+        self.num_logical = model.num_logical_experts
+        layers = model.moe_layers
+        if not all(hasattr(layer, "eplb_protect_tail") for layer in layers):
+            raise ValueError("Resident EPLB requires DeepSeek-V4.1 with native MegaMoE")
+        if self.max_splits > self.num_logical:
+            raise ValueError("Resident EPLB allows at most one spare per expert")
 
-    def maps(self, physical: torch.Tensor, active: torch.Tensor):
+        # The standard loader puts logical expert p % E in slot p.
+        self.host_map = torch.tensor(initial, device="cpu").repeat(len(layers), 1)
+        self.active_slot_mask = torch.zeros_like(self.host_map, dtype=torch.bool)
+        self.active_slot_mask[:, : self.num_logical] = True
+        self.protect = tuple(layer.eplb_protect_tail for layer in layers)
+        plan = []
+        for layer, row, tail in zip(layers, self.host_map, self.protect):
+            layer.resident_local_experts = row.view(ranks, -1)[rank]
+            n = layer.max_num_tokens
+            tokens = min(model_config.hf_text_config.sliding_window, n) if tail else n
+            plan.append(layer.get_block_m(tokens, for_planning=True))
+        self.plan_m = tuple(plan)
+
+    def maps(
+        self, physical: torch.Tensor, active: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         from .eplb_state import compute_logical_maps
 
-        # Dormant copies are legal migration sources, never routing destinations.
+        # Dormant copies are migration sources only.
         return compute_logical_maps(
             physical.masked_fill(~active, -1), self.num_logical, max_replicas=2
         )
 
-    def bind(self, layers, sliding_window, inverse, rank, load) -> None:
-        self.protect = tuple(layer.eplb_protect_tail for layer in layers)
-        plan = []
-        for layer, tail in zip(layers, self.protect):
-            n = layer.max_num_tokens
-            tokens = min(sliding_window, n) if tail else n
-            plan.append(layer.get_block_m(tokens, for_planning=True))
-        self.plan_m = tuple(plan)
-
+    def bind_split_routes(
+        self, model: "MixtureOfExperts", inverse: torch.Tensor, load: torch.Tensor
+    ) -> torch.Tensor | None:
         if (self.ranks, self.num_logical, self.max_splits) != (8, 384, 16):
-            return
+            return None
         from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
             get_split_route_packer,
         )
 
         pack = get_split_route_packer()
         if pack is None:
-            return
-        self.pack = pack
-        self.split_layers = tuple(
-            i
-            for i, layer in enumerate(layers)
-            if not self.protect[i] and layer.supports_split_route()
-        )
-        if not self.split_layers:
-            return
-        self.ep_rank = rank
-        self.split_route_cfg = torch.empty(
-            (len(layers), self.host_map.size(1) + 2),
-            dtype=torch.int32,
-            device=load.device,
-        )
-        for i in self.split_layers:
-            state = layers[i].eplb_state
-            state.split_route_cfg = self.split_route_cfg[i]
-            state.split_recv_stats = load[i].view(self.ranks, -1)[rank]
-        self.prepare_lag0(0, inverse)()
-
-    def prepare_lag0(self, start: int, inverse: torch.Tensor) -> Callable[[], None]:
-        updates = []
-        if self.split_route_cfg is not None:
-            for i in self.split_layers:
-                if start <= i < start + len(inverse):
-                    cfg = self.pack(
-                        inverse[i - start], self.ranks, self.ep_rank, self.max_splits
-                    )
-                    updates.append(
-                        (
-                            self.split_route_cfg[i],
-                            cfg.pin_memory() if PIN_MEMORY else cfg,
-                        )
-                    )
-
-        def publish():
-            for dst, cfg in updates:
-                dst.copy_(cfg, non_blocking=True)
-
-        return publish
-
-    def fold(self, sample: torch.Tensor, ms: "EplbModelState") -> None:
-        # Fold under the pre-commit map. The ring never needs a slot permutation.
-        sample.zero_().scatter_add_(1, ms.physical_to_logical_map, ms.expert_load_pass)
-
-    def prepare(
-        self,
-        ms: "EplbModelState",
-        start: int,
-        physical: torch.Tensor,
-        active: torch.Tensor,
-    ) -> Callable[[], None]:
-        """Stage a whole batch on the worker, including mask-only changes."""
-        rows = slice(start, start + len(physical))
-        mask = active[rows]
-        inverse, counts = self.maps(physical, mask)
-        publish_routes = self.prepare_lag0(start, inverse)
-        if PIN_MEMORY:
-            inverse, counts = inverse.pin_memory(), counts.pin_memory()
-
-        def publish() -> None:
-            self.host_map[rows].copy_(physical)
-            self.active_slot_mask[rows].copy_(mask)
-            ms.physical_to_logical_map[rows].copy_(physical, non_blocking=True)
-            ms.logical_to_physical_map[rows].copy_(inverse, non_blocking=True)
-            ms.logical_replica_count[rows].copy_(counts, non_blocking=True)
-            publish_routes()
-
-        return publish
-
-    def plan(
-        self,
-        window_cpu: torch.Tensor,
-        old_map_cpu: torch.Tensor,
-        *,
-        ctx: WindowContext,
-        group: torch.distributed.ProcessGroup,
-        solve: Callable,
-    ) -> ResidentPlan | None:
-        # Each step is scored independently, so the logical ring needs no rotation.
-        owned = slice(group.rank(), None, group.size())
-        history = _sum_layer_shards(window_cpu, group)
-        stats = ResidentStats(
-            history.contiguous(),
-            ctx.num_replicas,
-            ctx.num_groups,
-            ctx.num_nodes,
-            self.ranks,
-            self.active_slot_mask[owned].contiguous(),
-            self.plan_m[owned],
-            self.protect[owned],
-        )
-        load = history.sum(0, dtype=torch.int64)
-        full = solve_shards(
-            stats, old_map_cpu[owned].contiguous(), load, solve, group, len(old_map_cpu)
-        )
-        if full is None:
             return None
-        width = ctx.num_replicas
-        mapping, active, totals = full.split((width, width, self.num_logical), dim=1)
-        return ResidentPlan(mapping.contiguous(), totals.contiguous(), active.bool())
+        self.pack = pack
+        split_load = None
+        for i, layer in enumerate(model.moe_layers):
+            if self.protect[i] or not layer.supports_split_route():
+                continue
+            state = layer.eplb_state
+            assert state is not None
+            cfg = pack(inverse[i], self.ranks, self.rank, self.max_splits)
+            state.split_route_cfg = cfg.to(load.device)
+            state.split_recv_stats = load[i].view(self.ranks, -1)[self.rank]
+            split_load = load
+        return split_load
+
+    def stats(
+        self, history: torch.Tensor, topology: tuple[int, int, int, int]
+    ) -> ResidentStats:
+        return ResidentStats(
+            history, *topology, self.active_slot_mask, self.plan_m, self.protect
+        )
 
     def warmup(self, solve: Callable) -> None:
-        """Compile the resident solver in the policy process."""
+        """Compile both Numba kernels in the policy process before serving."""
         x = torch.zeros(1, 1, self.num_logical, dtype=torch.int32, device="cpu")
         mask = self.active_slot_mask[:1]
         stats = ResidentStats(
             x, mask.size(1), 1, 1, self.ranks, mask, self.plan_m[:1], self.protect[:1]
         )
         solve(stats, self.host_map[:1])
+
+    def prepare(
+        self,
+        ms: "EplbModelState",
+        layer: int,
+        physical: torch.Tensor,
+        active: torch.Tensor,
+    ) -> Callable[[], None]:
+        """Stage routes on the worker even when only the active mask changes."""
+        inverse, counts = self.maps(physical, active)
+        state = ms.model.moe_layers[layer].eplb_state
+        assert state is not None
+        dst = state.split_route_cfg
+        if dst is not None:
+            cfg = self.pack(inverse, self.ranks, self.rank, self.max_splits)
+            if PIN_MEMORY:
+                cfg = cfg.pin_memory()
+        if PIN_MEMORY:
+            physical = physical.pin_memory()
+            inverse, counts = inverse.pin_memory(), counts.pin_memory()
+
+        def publish() -> None:
+            self.host_map[layer].copy_(physical)
+            self.active_slot_mask[layer].copy_(active)
+            ms.physical_to_logical_map[layer].copy_(physical, non_blocking=True)
+            ms.logical_to_physical_map[layer].copy_(inverse, non_blocking=True)
+            ms.logical_replica_count[layer].copy_(counts, non_blocking=True)
+            if dst is not None:
+                dst.copy_(cfg, non_blocking=True)
+
+        return publish
