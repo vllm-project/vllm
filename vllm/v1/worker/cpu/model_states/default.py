@@ -7,10 +7,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention import Attention
-from vllm.v1.attention.backends.utils import (
-    extract_mm_prefix_ranges,
-    normalize_mm_prefix_ranges,
-)
+from vllm.v1.attention.backends.utils import normalize_mm_prefix_ranges
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.cpu.attn_utils import build_attn_metadata
@@ -64,13 +61,20 @@ class DefaultModelState(ModelState):
     def compute_mm_prefix_ranges(
         self, new_req_data: NewRequestData
     ) -> list[tuple[int, int]]:
-        return extract_mm_prefix_ranges(
-            new_req_data.mm_features,
-            sliding_window=self.model_config.get_sliding_window(),
-            clamp_sliding_window=self.mm_prefix_clamp_sliding_window,
+        max_len = (
+            None
+            if self.mm_prefix_clamp_sliding_window
+            else self.model_config.get_sliding_window()
         )
+        return [
+            r
+            for mm_feature in new_req_data.mm_features
+            if mm_feature.modality in ("image", "video")
+            for r in mm_feature.mm_position.extract_embeds_range()
+            if max_len is None or (r[1] - r[0] + 1) <= max_len
+        ]
 
-    def _get_batch_mm_prefix_ranges(
+    def _get_mm_req_doc_ranges(
         self, input_batch: InputBatch
     ) -> dict[int, list[tuple[int, int]]] | None:
         if self.mm_prefix_ranges is None:
@@ -170,7 +174,7 @@ class DefaultModelState(ModelState):
         seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
         max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
 
-        req_doc_ranges = self._get_batch_mm_prefix_ranges(input_batch)
+        req_doc_ranges = self._get_mm_req_doc_ranges(input_batch)
 
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,

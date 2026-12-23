@@ -41,7 +41,6 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImpl,
@@ -96,27 +95,6 @@ def normalize_mm_prefix_ranges(
             )
         normalized.append((start, end))
     return normalized
-
-
-def extract_mm_prefix_ranges(
-    mm_features: Sequence[MultiModalFeatureSpec],
-    sliding_window: int | None = None,
-    clamp_sliding_window: bool = False,
-) -> list[tuple[int, int]]:
-    """Extract PrefixLM bidirectional ranges for one request's image/video tokens."""
-    ranges: list[tuple[int, int]] = []
-    for mm_feature in mm_features:
-        if mm_feature.modality not in ("image", "video"):
-            continue
-        for r in mm_feature.mm_position.extract_embeds_range():
-            if (
-                not clamp_sliding_window
-                and sliding_window is not None
-                and (r[1] - r[0] + 1) > sliding_window
-            ):
-                continue
-            ranges.append(r)
-    return ranges
 
 
 def compute_mm_prefix_range_tensor(

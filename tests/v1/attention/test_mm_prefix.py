@@ -327,17 +327,15 @@ def test_default_model_state_bidirectional_ranges_and_layer_clamp(tmp_path, back
     )
     if isinstance(state, GPUDefaultModelState):
         assert isinstance(batch, GPUInputBatch)
-        assert state._get_batch_mm_prefix_ranges(batch, CUDAGraphMode.NONE) == {
-            0: [(3, 5)]
-        }
-        assert state._get_batch_mm_prefix_ranges(batch, CUDAGraphMode.FULL) is None
+        assert state._get_mm_req_doc_ranges(batch, CUDAGraphMode.NONE) == {0: [(3, 5)]}
+        assert state._get_mm_req_doc_ranges(batch, CUDAGraphMode.FULL) is None
         state.remove_request("req-0")
-        assert state._get_batch_mm_prefix_ranges(batch, CUDAGraphMode.NONE) is None
+        assert state._get_mm_req_doc_ranges(batch, CUDAGraphMode.NONE) is None
     else:
         assert isinstance(batch, CPUInputBatch)
-        assert state._get_batch_mm_prefix_ranges(batch) == {0: [(3, 5)]}
+        assert state._get_mm_req_doc_ranges(batch) == {0: [(3, 5)]}
         state.remove_request("req-0")
-        assert state._get_batch_mm_prefix_ranges(batch) is None
+        assert state._get_mm_req_doc_ranges(batch) is None
 
     # A clamping Attention layer preserves spans wider than sliding_window.
     with set_current_vllm_config(config):

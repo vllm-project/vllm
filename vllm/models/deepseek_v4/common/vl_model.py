@@ -17,7 +17,6 @@ Thin multimodal wrapper around the text-only `DeepseekV4ForCausalLM`:
   (`requires_raw_input_tokens`).
 """
 
-import functools
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
@@ -103,17 +102,6 @@ class DeepseekV4VLModelState(DefaultModelState):
         return ranges
 
 
-@functools.cache
-def _compose_dsv4_vl_model_state(
-    base_cls: type[DefaultModelState],
-) -> type[DefaultModelState]:
-    if issubclass(base_cls, DeepseekV4VLModelState):
-        return base_cls
-    return type(
-        f"DeepseekV4VL{base_cls.__name__}", (DeepseekV4VLModelState, base_cls), {}
-    )
-
-
 @MULTIMODAL_REGISTRY.register_processor(
     DeepseekV4VLMultiModalProcessor,
     info=DeepseekV4VLProcessingInfo,
@@ -143,11 +131,9 @@ class DeepseekV4ForConditionalGeneration(
     supports_tower_connector_lora = True
     supports_mm_device_do_normalize = True
 
-    def get_model_state_cls(self) -> type[DefaultModelState]:
-        base_fn = getattr(self.language_model, "get_model_state_cls", None)
-        if base_fn is None:
-            return DeepseekV4VLModelState
-        return _compose_dsv4_vl_model_state(base_fn())
+    @staticmethod
+    def get_model_state_cls() -> type[DeepseekV4VLModelState]:
+        return DeepseekV4VLModelState
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:

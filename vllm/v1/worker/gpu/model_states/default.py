@@ -11,10 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     get_transferred_mrope_position_delta,
 )
 from vllm.model_executor.layers.attention import Attention
-from vllm.v1.attention.backends.utils import (
-    extract_mm_prefix_ranges,
-    normalize_mm_prefix_ranges,
-)
+from vllm.v1.attention.backends.utils import normalize_mm_prefix_ranges
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -100,13 +97,20 @@ class DefaultModelState(ModelState):
     def compute_mm_prefix_ranges(
         self, new_req_data: NewRequestData
     ) -> list[tuple[int, int]]:
-        return extract_mm_prefix_ranges(
-            new_req_data.mm_features,
-            sliding_window=self.model_config.get_sliding_window(),
-            clamp_sliding_window=self.mm_prefix_clamp_sliding_window,
+        max_len = (
+            None
+            if self.mm_prefix_clamp_sliding_window
+            else self.model_config.get_sliding_window()
         )
+        return [
+            r
+            for mm_feature in new_req_data.mm_features
+            if mm_feature.modality in ("image", "video")
+            for r in mm_feature.mm_position.extract_embeds_range()
+            if max_len is None or (r[1] - r[0] + 1) <= max_len
+        ]
 
-    def _get_batch_mm_prefix_ranges(
+    def _get_mm_req_doc_ranges(
         self,
         input_batch: InputBatch,
         cudagraph_mode: CUDAGraphMode,
@@ -286,7 +290,7 @@ class DefaultModelState(ModelState):
             max_seq_len = self.max_model_len
         else:
             max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
-        req_doc_ranges = self._get_batch_mm_prefix_ranges(input_batch, cudagraph_mode)
+        req_doc_ranges = self._get_mm_req_doc_ranges(input_batch, cudagraph_mode)
         dcp_local_seq_lens_cpu_upper_bound = None
         if input_batch.pcp is not None:
             dcp_local_seq_lens_cpu_upper_bound = (
