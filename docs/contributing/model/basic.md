@@ -11,6 +11,9 @@ HuggingFace's [modeling_opt.py](https://github.com/huggingface/transformers/blob
 !!! warning
     Make sure to review and adhere to the original code's copyright and licensing terms!
 
+If the model's config class is not in a released version of Transformers that vLLM supports, vLLM cannot parse its `config.json`.
+Add a config class to [vllm/transformers_utils/configs](../../../vllm/transformers_utils/configs) and map its `model_type` to it in `_CONFIG_REGISTRY` in [vllm/transformers_utils/config.py](../../../vllm/transformers_utils/config.py).
+
 ## 2. Make your code compatible with vLLM
 
 To ensure compatibility with vLLM, your model must meet the following requirements:
@@ -102,10 +105,15 @@ When it comes to the linear layers, we provide the following options to parallel
 
 Note that all the linear layers above take `linear_method` as an input. vLLM will set this parameter according to different quantization schemes to support weight quantization.
 
+For a quantized checkpoint, check that a kernel supports its format (scheme, group or block size, and the shard sizes your parallelism produces) on your target hardware.
+At startup vLLM logs the backends it selected for each layer type; a selected kernel that cannot handle the format can fail late or give wrong output.
+
 ## 4. Implement the weight loading logic
 
 You now need to implement the `load_weights` method in your `*ForCausalLM` class.
 This method should load the weights from the HuggingFace's checkpoint file and assign them to the corresponding layers in your model. Specifically, for `MergedColumnParallelLinear` and `QKVParallelLinear` layers, if the original model has separated weight matrices, you need to load the different parts separately.
+
+RL frameworks reload weights into a running model through the same `load_weights`. See [Reload-Safe Weights](weight_reload.md) for the rules it and your layers must follow.
 
 ## 5. Register your model
 
