@@ -24,8 +24,15 @@ class _ToyCompiledMod(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         self.linear = nn.Linear(64, 64, bias=False)
+        self.forward_calls = 0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.forward_calls += 1
+        # Allocate a 96 MiB activation temporary (> 64 MiB prior peak,
+        # < 256 MiB compile spike) so the test verifies both halves:
+        # compile spike excluded AND second profiling forward measured.
+        act = torch.empty((24, 1024, 1024), dtype=torch.float32, device=x.device)
+        del act
         return self.linear(x)
 
 
@@ -33,14 +40,15 @@ class _ToyCompiledMod(nn.Module):
     not current_platform.is_cuda_alike(),
     reason="Requires CUDA or ROCm GPU for accelerator peak memory tracking",
 )
-def test_non_aot_compile_excludes_compile_peak_and_preserves_prior_peak(
+def test_non_aot_compile_excludes_compile_peak_and_preserves_forward_peak(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Non-AOT compilation inside memory_profiling() must:
-    1. Exclude temporary allocations made during the compile pass.
-    2. Preserve peaks recorded before compilation (e.g. multimodal encoder).
-    3. Measure the compiled forward via monitor_profiling_run without
-       triggering a second backend compilation.
+    1. Exclude temporary allocations made during the compile pass (256 MiB).
+    2. Measure the compiled forward's own activation peak (96 MiB > 64 MiB
+       prior peak) via monitor_profiling_run without a second compilation.
+    3. Outside memory_profiling(), run the forward only once so models that
+       scale inputs in place are not multiplied twice.
     """
     import vllm.envs as envs
     from vllm.compilation.backends import VllmBackend
@@ -55,8 +63,6 @@ def test_non_aot_compile_excludes_compile_peak_and_preserves_prior_peak(
         )
     )
 
-    # Inject a 256 MiB temporary compile spike inside VllmBackend.__call__
-    # (simulating Inductor/Triton compile-time temporaries).
     orig_backend_call = VllmBackend.__call__
     compile_calls = 0
 
@@ -73,14 +79,13 @@ def test_non_aot_compile_excludes_compile_peak_and_preserves_prior_peak(
         mod = _ToyCompiledMod(vllm_config=vllm_config).to("cuda")
         x = torch.randn((8, 64), device="cuda")
 
-        # Warm allocator and take baseline snapshot.
         _w = torch.zeros(1, device="cuda")
         del _w
         torch.accelerator.empty_cache()
         baseline = MemorySnapshot()
 
         with memory_profiling(baseline_snapshot=baseline, weights_memory=0) as result:
-            # Prior 64 MiB peak (e.g. encoder pass before backbone compiles).
+            # Prior 64 MiB peak (smaller than forward's 96 MiB activation).
             prior = torch.empty((16, 1024, 1024), dtype=torch.float32, device="cuda")
             del prior
 
@@ -88,7 +93,13 @@ def test_non_aot_compile_excludes_compile_peak_and_preserves_prior_peak(
             assert out.shape == (8, 64)
 
         assert compile_calls >= 1
-        # The 256 MiB compile spike must be excluded while the 64 MiB prior peak
-        # survives: peak increase should be ~64 MiB, well below 256 MiB.
-        assert result.torch_peak_increase >= 60 * 1024 * 1024
-        assert result.torch_peak_increase < 150 * 1024 * 1024
+        # Must reflect the 96 MiB forward peak (> 80 MiB, proving the second
+        # forward ran after discard_peak) and exclude the 256 MiB compile spike.
+        assert result.torch_peak_increase >= 80 * 1024 * 1024
+        assert result.torch_peak_increase < 180 * 1024 * 1024
+
+        # Outside memory_profiling(), first call runs forward only once.
+        mod_outside = _ToyCompiledMod(vllm_config=vllm_config).to("cuda")
+        out2 = mod_outside(x)
+        assert out2.shape == (8, 64)
+        assert mod_outside.forward_calls == 1

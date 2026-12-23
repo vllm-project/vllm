@@ -29,6 +29,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.utils.mem_utils import active_peak_tracker
 
 from .monitor import monitor_profiling_run, monitor_torch_compile
 
@@ -710,17 +711,14 @@ def _support_torch_compile(
                         *args,
                         **kwargs,
                     )
-                # Drop the first output so it does not inflate the baseline of
-                # the profiling forward, then run the compiled module once more
-                # unconditionally so all TP ranks execute the same number of
-                # forwards (even under VLLM_ENABLE_STARTUP_PLAN=1).
-                del output
-                with monitor_profiling_run(tag=self._compile_tag):
-                    output = TorchCompileWithNoGuardsWrapper.__call__(
-                        self,  # type: ignore[arg-type]
-                        *args,
-                        **kwargs,
-                    )
+                if active_peak_tracker.get() is not None:
+                    del output
+                    with monitor_profiling_run(tag=self._compile_tag):
+                        output = TorchCompileWithNoGuardsWrapper.__call__(
+                            self,  # type: ignore[arg-type]
+                            *args,
+                            **kwargs,
+                        )
 
         self.compiled = True
         return output
