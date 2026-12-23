@@ -80,6 +80,14 @@ class HiSparseSharedLRUPool:
         self.miss_filler = miss_filler
         self._handle: int = self._ext.create_pool(num_keys, num_slots, max_batch_keys)
         self._layer_bindings: dict[int, SharedPoolLayerBinding] = {}
+        # Single pool-owned copy stream serializes async lookahead prefetches
+        # and critical-path resolves across all layers without racing on
+        # PureLRU or scratch buffers.
+        self.copy_stream = torch.Stream(device=shared_hot_slab.device)
+        # [prefetch_hits, prefetch_misses] accumulated off the critical path.
+        self.prefetch_stats = torch.zeros(
+            2, dtype=torch.int64, device=shared_hot_slab.device
+        )
         logger.info(
             "HiSparse shared PureLRU hot pool initialized: %d layers, %d host "
             "units/layer (%d keys), %d shared slots (%.2f MiB HBM, %d B/unit).",
@@ -105,6 +113,11 @@ class HiSparseSharedLRUPool:
         self._layer_bindings[layer_id] = binding
         return binding
 
+    def wait_pending_miss_filler(self) -> None:
+        """Ensure any background async miss filler has finished queueing."""
+        if self.miss_filler is not None and hasattr(self.miss_filler, "wait_pending"):
+            self.miss_filler.wait_pending()
+
     def resolve_and_gather(
         self,
         *,
@@ -123,6 +136,7 @@ class HiSparseSharedLRUPool:
         dev_block_units: int,
         dev_attn_block_stride: int,
     ) -> None:
+        self.wait_pending_miss_filler()
         use_custom_filler = self.miss_filler is not None
         self._ext.resolve_and_gather(
             self._handle,
@@ -150,7 +164,7 @@ class HiSparseSharedLRUPool:
             miss_host_ptr, miss_dst_ptr, num_copy_ptr = self._ext.get_miss_buffers(
                 self._handle
             )
-            stream_ptr = torch.cuda.current_stream().cuda_stream
+            stream_ptr = int(torch.accelerator.current_stream().native_handle)
             self.miss_filler(
                 miss_host_ptr,
                 miss_dst_ptr,
@@ -159,6 +173,81 @@ class HiSparseSharedLRUPool:
                 self.unit_bytes,
                 stream_ptr,
             )
+
+    def prefetch_and_gather(
+        self,
+        *,
+        binding: SharedPoolLayerBinding,
+        host_cache: torch.Tensor,
+        logical_units: torch.Tensor,
+        req_id_per_token: torch.Tensor,
+        req_state_indices: torch.Tensor,
+        host_block_table: torch.Tensor,
+        device_block_table: torch.Tensor | None,
+        num_valid_rows: torch.Tensor | None,
+        host_block_units: int,
+        dev_block_units: int,
+        dev_attn_block_stride: int,
+    ) -> None:
+        """Asynchronously warm predicted units into the shared PureLRU slab.
+
+        Skips writing attention physical index tables so it can overlap with
+        earlier layers on `self.copy_stream`.
+        """
+        self.wait_pending_miss_filler()
+        use_custom_filler = self.miss_filler is not None
+        self._ext.resolve_and_gather(
+            self._handle,
+            host_cache,
+            self.shared_hot_slab,
+            logical_units,
+            req_id_per_token,
+            req_state_indices,
+            host_block_table,
+            device_block_table,
+            num_valid_rows,
+            None,
+            None,
+            self.prefetch_stats,
+            binding.layer_id,
+            self.num_host_units,
+            host_block_units,
+            dev_block_units,
+            dev_attn_block_stride,
+            binding.layer_shared_base_unit,
+            use_custom_filler,
+        )
+        if use_custom_filler:
+            assert self.miss_filler is not None
+            if hasattr(self.miss_filler, "submit_async"):
+                self.miss_filler.submit_async(binding.layer_id)
+            else:
+                miss_host_ptr, miss_dst_ptr, num_copy_ptr = self._ext.get_miss_buffers(
+                    self._handle
+                )
+                stream_ptr = int(torch.accelerator.current_stream().native_handle)
+                self.miss_filler(
+                    miss_host_ptr,
+                    miss_dst_ptr,
+                    num_copy_ptr,
+                    binding.layer_id,
+                    self.unit_bytes,
+                    stream_ptr,
+                )
+
+    def get_miss_tensors(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return zero-copy CUDA views `(miss_host_units, miss_dst_slots, num_copy)`."""
+        return self._ext.get_miss_tensors(self._handle)
+
+    def scatter_staged_units(
+        self, staging_units: torch.Tensor, *, async_prefetch: bool = False
+    ) -> None:
+        """Scatter externally staged miss units into their assigned HBM slots."""
+        self._ext.scatter_staged_units(
+            self._handle, staging_units, self.shared_hot_slab, async_prefetch
+        )
 
     def mark_dirty(self, written_units: torch.Tensor) -> None:
         if written_units.numel() == 0:
@@ -171,10 +260,15 @@ class HiSparseSharedLRUPool:
         )
 
     def reset(self) -> None:
+        self.wait_pending_miss_filler()
         if self._handle:
             self._ext.reset_pool(self._handle)
+            self.prefetch_stats.zero_()
 
     def close(self) -> None:
+        if self.miss_filler is not None and hasattr(self.miss_filler, "close"):
+            with contextlib.suppress(Exception):
+                self.miss_filler.close()
         if getattr(self, "_handle", 0):
             self._ext.destroy_pool(self._handle)
             self._handle = 0

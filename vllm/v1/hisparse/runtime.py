@@ -144,6 +144,10 @@ class ResolvedHiSparseConfig:
     eager_host_mirror: bool = True
     shared_hot_pool: bool = False
     shared_hot_pool_gib: float | None = None
+    lookahead_layers: int = 0
+    lookahead_mode: str = "speculative"
+    nvme_offload_dir: str | None = None
+    nvme_io_threads: int = 16
 
     @classmethod
     def from_vllm_config(
@@ -182,6 +186,14 @@ class ResolvedHiSparseConfig:
                 f"limit: got {device_buffer_size}, maximum is "
                 f"{max_device_buffer_size}."
             )
+        if config.lookahead_layers > 0 and not config.shared_hot_pool:
+            raise ValueError(
+                "HiSparse lookahead_layers > 0 requires shared_hot_pool=True."
+            )
+        if config.nvme_offload_dir is not None and not config.shared_hot_pool:
+            raise ValueError(
+                "HiSparse nvme_offload_dir requires shared_hot_pool=True."
+            )
         if configured_size is not None and block_size is not None:
             padding = -device_buffer_size % block_size
             if padding:
@@ -202,6 +214,10 @@ class ResolvedHiSparseConfig:
             eager_host_mirror=config.eager_host_mirror,
             shared_hot_pool=config.shared_hot_pool,
             shared_hot_pool_gib=config.shared_hot_pool_gib,
+            lookahead_layers=config.lookahead_layers,
+            lookahead_mode=config.lookahead_mode,
+            nvme_offload_dir=config.nvme_offload_dir,
+            nvme_io_threads=config.nvme_io_threads,
         )
 
     def in_units(self, rows_per_unit: int) -> ResolvedHiSparseConfig:
@@ -762,6 +778,8 @@ class HiSparseRuntime:
         self.max_union_rows = config.max_union_rows
         self.use_shared_hot_pool = config.shared_hot_pool
         self.shared_hot_pool_gib = config.shared_hot_pool_gib
+        self.lookahead_layers = config.lookahead_layers
+        self.lookahead_mode = config.lookahead_mode
         if self.device.type == "cuda" and not self.use_shared_hot_pool:
             _check_residency_shared_memory(self.device, config)
 
@@ -794,6 +812,7 @@ class HiSparseRuntime:
         self._layer_ready_events: defaultdict[int | None, torch.Event] = defaultdict(
             torch.Event
         )
+        self._prefetch_input_event = torch.Event()
         self._reset_binding_state()
 
     @property
@@ -942,6 +961,7 @@ class HiSparseRuntime:
             layer_id=layer_id,
             layer_shared_base_unit=layer_shared_base_unit,
         )
+        self.index_group.copy_stream = pool.copy_stream
         self.hot_backing = full_backing
         unit = self.rows_per_unit
         unit_bytes = unit * self.row_width * self.kv_dtype.itemsize
@@ -1197,6 +1217,56 @@ class HiSparseRuntime:
             dev_block_units=dev_block_units,
             dev_attn_block_stride=self.residency_hot.attention_block_stride,
         )
+
+    def prefetch_residency(
+        self,
+        *,
+        device_handle: HiSparseCacheHandle,
+        req_id_per_token: torch.Tensor,
+        block_table: torch.Tensor,
+        logical_topk_indices: torch.Tensor,
+        block_size: int,
+        num_valid_rows: torch.Tensor,
+    ) -> None:
+        """Asynchronously prefetch predicted logical units into the shared pool."""
+        if self.shared_pool is None or self.shared_pool_binding is None:
+            return
+        if in_piecewise_cudagraph():
+            return
+        request_state_indices = self.request_state_indices
+        if request_state_indices is None:
+            return
+        num_tokens = logical_topk_indices.shape[0]
+        if num_tokens == 0:
+            return
+        compute_stream = torch.accelerator.current_stream()
+        self._prefetch_input_event.record(compute_stream)
+        pool_stream = self.shared_pool.copy_stream
+        pool_stream.wait_event(self._prefetch_input_event)
+        ubatch = dbo_current_ubatch_context()
+        first_request = 0 if ubatch is None else ubatch.request_offset
+        host_block_units = block_size // self.rows_per_unit
+        dev_block_units = (
+            device_handle.view.block_size // self.rows_per_unit
+            if device_handle is not None and device_handle.view is not None
+            else 0
+        )
+        with pool_stream:
+            self.shared_pool.prefetch_and_gather(
+                binding=self.shared_pool_binding,
+                host_cache=self.residency_host_cache,
+                logical_units=logical_topk_indices,
+                req_id_per_token=req_id_per_token[:num_tokens].contiguous(),
+                req_state_indices=request_state_indices[first_request:],
+                host_block_table=block_table[first_request:],
+                device_block_table=(
+                    device_handle.block_table if device_handle is not None else None
+                ),
+                num_valid_rows=num_valid_rows,
+                host_block_units=host_block_units,
+                dev_block_units=dev_block_units,
+                dev_attn_block_stride=self.residency_hot.attention_block_stride,
+            )
 
     def _resolve_and_stage_group(
         self,
@@ -1566,6 +1636,25 @@ class HiSparseCacheHandle:
             return_valid_counts=return_valid_counts,
             attention_indices_out=attention_indices_out,
             valid_counts_out=valid_counts_out,
+            num_valid_rows=num_valid_rows,
+        )
+
+    def prefetch_residency(
+        self,
+        req_id_per_token: torch.Tensor,
+        block_table: torch.Tensor,
+        logical_topk_indices: torch.Tensor,
+        *,
+        block_size: int,
+        num_valid_rows: torch.Tensor,
+    ) -> None:
+        """Asynchronously warm predicted logical units on the shared pool stream."""
+        self.runtime.prefetch_residency(
+            device_handle=self,
+            req_id_per_token=req_id_per_token[: logical_topk_indices.shape[0]],
+            block_table=block_table,
+            logical_topk_indices=logical_topk_indices,
+            block_size=block_size,
             num_valid_rows=num_valid_rows,
         )
 

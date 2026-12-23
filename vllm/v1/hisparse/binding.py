@@ -323,6 +323,7 @@ def init_hisparse_kv_cache(
             host_pool=host_pool,
             shared_hot_backing=shared_backing_box[0] if shared_backing_box else None,
             shared_plan=shared_plan,
+            vllm_config=vllm_config,
         )
         initialize_hisparse_runtime_buffers(
             cache_handles,
@@ -396,6 +397,7 @@ def bind_hisparse_kv_caches(
     host_pool: HiSparseHostPool,
     shared_hot_backing: tuple[torch.Tensor, int] | None = None,
     shared_plan: tuple[int, int, int, int] | None = None,
+    vllm_config: VllmConfig | None = None,
 ) -> list[HiSparseCacheHandle]:
     """Bind existing cache storage and block tables; return the bound handles."""
     assert host_pool.registered is not None
@@ -536,6 +538,24 @@ def bind_hisparse_kv_caches(
             max_batch_keys=max_batch_keys,
             unit_bytes=unit_bytes,
         )
+        hisparse_cfg = (
+            vllm_config.attention_config.hisparse_config
+            if vllm_config is not None
+            else None
+        )
+        if hisparse_cfg is not None and hisparse_cfg.nvme_offload_dir is not None:
+            from vllm.v1.hisparse.nvme_tier import DirectNVMeMissFiller
+
+            pool.miss_filler = DirectNVMeMissFiller(
+                pool=pool,
+                offload_dir=hisparse_cfg.nvme_offload_dir,
+                num_layers=len(owner_handles),
+                num_host_units=num_host_units,
+                unit_bytes=unit_bytes,
+                max_batch_keys=max_batch_keys,
+                io_threads=hisparse_cfg.nvme_io_threads,
+                host_caches=[h.runtime.residency_host_cache for h in owner_handles],
+            )
         for layer_id, owner_handle in enumerate(owner_handles):
             rt = owner_handle.runtime
             byte_offset = rt.hot_byte_offset

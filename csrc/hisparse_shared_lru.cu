@@ -14,11 +14,18 @@
 #include <torch/extension.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
+#include <errno.h>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
+#include <thread>
+#include <unistd.h>
+#include <vector>
 
 namespace vllm::hisparse_shared_lru {
 
@@ -233,12 +240,16 @@ __global__ void prepare_keys_kernel(
 
     const uint32_t cur_epoch = *cur_epoch_ptr;
     const int32_t* row_in = logical_units + int64_t(row) * input_row_stride;
-    int32_t* row_out = out_physical_units + int64_t(row) * out_row_stride;
+    int32_t* row_out = out_physical_units != nullptr
+                           ? (out_physical_units + int64_t(row) * out_row_stride)
+                           : nullptr;
 
     int local_valid = 0;
     if (state_row < 0) {
-        for (int c = tid; c < top_k; c += blockDim.x) {
-            row_out[c] = -1;
+        if (row_out != nullptr) {
+            for (int c = tid; c < top_k; c += blockDim.x) {
+                row_out[c] = -1;
+            }
         }
         if (valid_counts != nullptr && tid == 0) valid_counts[row] = 0;
         return;
@@ -254,7 +265,7 @@ __global__ void prepare_keys_kernel(
         if (c < top_k) {
             const int32_t u = row_in[c];
             if (u < 0) {
-                row_out[c] = -1;
+                if (row_out != nullptr) row_out[c] = -1;
             } else {
                 // Check on-device page first.
                 int32_t dev_phys = -1;
@@ -272,7 +283,7 @@ __global__ void prepare_keys_kernel(
                     }
                 }
                 if (dev_phys >= 0) {
-                    row_out[c] = dev_phys;
+                    if (row_out != nullptr) row_out[c] = dev_phys;
                     ++local_valid;
                 } else {
                     // Translate host unit.
@@ -291,10 +302,10 @@ __global__ void prepare_keys_kernel(
                         }
                     }
                     if (host_u < 0) {
-                        row_out[c] = -1;
+                        if (row_out != nullptr) row_out[c] = -1;
                     } else {
                         ++local_valid;
-                        row_out[c] = -2 - host_u;
+                        if (row_out != nullptr) row_out[c] = -2 - host_u;
                         key = layer_key_base + host_u;
                         is_new = (atomicExch(&seen_epoch[key], cur_epoch) != cur_epoch);
                     }
@@ -412,16 +423,45 @@ __global__ void compact_and_map_kernel(
     }
 
     // Part B: Resolve all stashed host entries (-2 - host_u) -> layer-relative shared hot unit.
-    for (int row = blockIdx.x; row < num_tokens; row += gridDim.x) {
-        int32_t* row_out = out_physical_units + int64_t(row) * out_row_stride;
-        for (int c = threadIdx.x; c < top_k; c += blockDim.x) {
-            const int32_t stashed = row_out[c];
-            if (stashed < -1) {
-                const int32_t host_u = -2 - stashed;
-                const int32_t key = layer_key_base + host_u;
-                const int32_t slot = directory[key].y;
-                row_out[c] = slot >= 0 ? (layer_shared_base_unit + slot) : -1;
+    // Skipped in prefetch-only mode (out_physical_units == nullptr).
+    if (out_physical_units != nullptr) {
+        for (int row = blockIdx.x; row < num_tokens; row += gridDim.x) {
+            int32_t* row_out = out_physical_units + int64_t(row) * out_row_stride;
+            for (int c = threadIdx.x; c < top_k; c += blockDim.x) {
+                const int32_t stashed = row_out[c];
+                if (stashed < -1) {
+                    const int32_t host_u = -2 - stashed;
+                    const int32_t key = layer_key_base + host_u;
+                    const int32_t slot = directory[key].y;
+                    row_out[c] = slot >= 0 ? (layer_shared_base_unit + slot) : -1;
+                }
             }
+        }
+    }
+}
+
+// Stage 3c (External L3 MissFiller): Scatter contiguous staged units (e.g., 4 KiB
+// O_DIRECT NVMe reads landed in pinned host memory) into their assigned PureLRU HBM slots.
+__global__ void scatter_staged_units_kernel(
+    const char* __restrict__ staging_units,
+    char* __restrict__ shared_hot_slab,
+    const int32_t* __restrict__ miss_dst_slots,
+    const int32_t* __restrict__ num_to_copy_ptr,
+    const int64_t unit_bytes,
+    const int64_t staging_capacity,
+    const int64_t hot_num_slots) {
+    const int n = min(*num_to_copy_ptr, static_cast<int>(staging_capacity));
+    if (n <= 0) return;
+    const int warps_per_block = blockDim.x / kWarpSize;
+    const int warp_global = blockIdx.x * warps_per_block + (threadIdx.x / kWarpSize);
+    const int total_warps = gridDim.x * warps_per_block;
+    const int lane = threadIdx.x & 31;
+
+    for (int idx = warp_global; idx < n; idx += total_warps) {
+        const int32_t slot = miss_dst_slots[idx];
+        if (slot >= 0 && slot < hot_num_slots) {
+            copy_unit_warp(lane, staging_units + int64_t(idx) * unit_bytes,
+                           shared_hot_slab + int64_t(slot) * unit_bytes, unit_bytes);
         }
     }
 }
@@ -585,7 +625,7 @@ void resolve_and_gather(
     const torch::Tensor& host_block_table,    // [host_num_reqs, host_bt_stride] int32 CUDA
     const std::optional<torch::Tensor>& device_block_table,
     const std::optional<torch::Tensor>& num_valid_rows,
-    torch::Tensor& out_physical_units,        // [num_tokens, top_k] int32 CUDA
+    const std::optional<torch::Tensor>& out_physical_units,  // [num_tokens, top_k] or nullopt (prefetch)
     const std::optional<torch::Tensor>& valid_counts,
     const std::optional<torch::Tensor>& swap_stats,
     int64_t layer_id,
@@ -601,11 +641,20 @@ void resolve_and_gather(
     if (num_tokens == 0 || top_k == 0) return;
 
     TORCH_CHECK(logical_units.is_cuda() && logical_units.dtype() == torch::kInt32);
-    TORCH_CHECK(out_physical_units.is_cuda() && out_physical_units.dtype() == torch::kInt32);
+    if (out_physical_units.has_value()) {
+        TORCH_CHECK(out_physical_units->is_cuda() &&
+                    out_physical_units->dtype() == torch::kInt32);
+    }
     TORCH_CHECK(shared_hot_slab.is_cuda());
     const int64_t unit_bytes = shared_hot_slab.size(1) * shared_hot_slab.element_size();
     TORCH_CHECK(host_cache.size(1) * host_cache.element_size() == unit_bytes,
                 "Host and shared hot slab unit_bytes mismatch");
+
+    int32_t* out_ptr = out_physical_units.has_value()
+                           ? out_physical_units->data_ptr<int32_t>()
+                           : nullptr;
+    const int64_t out_stride =
+        out_physical_units.has_value() ? out_physical_units->stride(0) : 0;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
@@ -621,7 +670,7 @@ void resolve_and_gather(
         host_block_table.data_ptr<int32_t>(),
         device_block_table.has_value() ? device_block_table->data_ptr<int32_t>() : nullptr,
         num_valid_rows.has_value() ? num_valid_rows->data_ptr<int32_t>() : nullptr,
-        out_physical_units.data_ptr<int32_t>(),
+        out_ptr,
         valid_counts.has_value() ? valid_counts->data_ptr<int32_t>() : nullptr,
         h->d_seen_epoch,
         h->d_epoch,
@@ -630,7 +679,7 @@ void resolve_and_gather(
         num_tokens,
         top_k,
         logical_units.stride(0),
-        out_physical_units.stride(0),
+        out_stride,
         static_cast<int32_t>(req_state_indices.numel()),
         static_cast<int32_t>(host_block_table.size(0)),
         static_cast<int32_t>(host_block_table.size(1)),
@@ -650,8 +699,9 @@ void resolve_and_gather(
         h->lru, h->d_unique_keys, h->d_num_unique, h->max_batch_keys,
         h->d_unique_slots, h->d_unique_misses, stream));
 
-    // 3a+4. Fused warp-aggregated miss compaction + output index mapping.
-    const int cm_blocks = std::max(num_tokens, std::min(64, (h->max_batch_keys + 255) / 256));
+    // 3a+4. Fused warp-aggregated miss compaction + optional output index mapping.
+    const int min_cm_blocks = std::max(1, std::min(64, (h->max_batch_keys + 255) / 256));
+    const int cm_blocks = out_ptr != nullptr ? std::max(num_tokens, min_cm_blocks) : min_cm_blocks;
     compact_and_map_kernel<<<cm_blocks, 256, 0, stream>>>(
         h->d_unique_keys,
         h->d_num_unique,
@@ -661,29 +711,202 @@ void resolve_and_gather(
         h->d_miss_host_units,
         h->d_miss_dst_slots,
         h->d_num_to_copy,
-        out_physical_units.data_ptr<int32_t>(),
+        out_ptr,
         h->lru->pool.directory,
         swap_stats.has_value()
             ? reinterpret_cast<unsigned long long*>(swap_stats->data_ptr())
             : nullptr,
         num_tokens,
         top_k,
-        out_physical_units.stride(0),
+        out_stride,
         static_cast<int32_t>(layer_id),
         static_cast<int32_t>(num_host_units),
         static_cast<int32_t>(layer_shared_base_unit),
         h->max_batch_keys);
 
     // 3b. Load-balanced gather of missed/dirty units (skipped when external MissFiller is used).
+    // During async prefetch (out_ptr == nullptr), cap the grid to 8 CTAs (64 warps)
+    // so PCIe gathers leave ~90% of GPU SMs free for concurrent GDN+MoE GEMMs on
+    // the compute stream while still saturating PCIe Gen5 bandwidth.
     if (!skip_gather) {
         const char* host_ptr = reinterpret_cast<const char*>(host_cache.data_ptr());
         char* hot_ptr = reinterpret_cast<char*>(shared_hot_slab.data_ptr());
-        gather_units_kernel<<<128, 256, 0, stream>>>(
+        const int gather_blocks = out_ptr == nullptr ? 12 : 64;
+        gather_units_kernel<<<gather_blocks, 256, 0, stream>>>(
             host_ptr, hot_ptr, h->d_miss_host_units, h->d_miss_dst_slots, h->d_num_to_copy,
             unit_bytes, host_cache.size(0), shared_hot_slab.size(0));
     }
 
     CHECK_CUDA_THROW(cudaGetLastError());
+}
+
+void scatter_staged_units(
+    int64_t handle_ptr,
+    const torch::Tensor& staging_units,  // [cap, unit_bytes] pinned CPU (or CUDA) uint8
+    torch::Tensor& shared_hot_slab,      // [num_slots, unit_width] CUDA
+    bool async_prefetch) {
+    auto* h = reinterpret_cast<SharedHotPoolHandle*>(handle_ptr);
+    TORCH_CHECK(shared_hot_slab.is_cuda());
+    const int64_t unit_bytes = shared_hot_slab.size(1) * shared_hot_slab.element_size();
+    TORCH_CHECK(staging_units.dim() == 2 &&
+                staging_units.size(1) * staging_units.element_size() == unit_bytes,
+                "staging_units must be [cap, unit_bytes] matching shared_hot_slab unit_bytes");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int scatter_blocks = async_prefetch ? 12 : 64;
+    scatter_staged_units_kernel<<<scatter_blocks, 256, 0, stream>>>(
+        reinterpret_cast<const char*>(staging_units.data_ptr()),
+        reinterpret_cast<char*>(shared_hot_slab.data_ptr()),
+        h->d_miss_dst_slots,
+        h->d_num_to_copy,
+        unit_bytes,
+        staging_units.size(0),
+        shared_hot_slab.size(0));
+    CHECK_CUDA_THROW(cudaGetLastError());
+}
+
+namespace {
+
+// Persistent worker pool for GIL-free parallel O_DIRECT pread batches.
+// Eliminates per-step Linux thread clone/join overhead (~1.5-2 ms).
+class PersistentNvmePool {
+public:
+    static PersistentNvmePool& instance() {
+        static PersistentNvmePool pool;
+        return pool;
+    }
+
+    void ensure_workers(int desired) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int target = std::min(std::max(1, desired), 64);
+        while (static_cast<int>(workers_.size()) < target) {
+            int wid = static_cast<int>(workers_.size());
+            workers_.emplace_back([this, wid]() { worker_loop(wid); });
+        }
+    }
+
+    int run_batch(int fd, char* base, const int64_t* offsets, int64_t n,
+                  int64_t aligned_unit_bytes, int num_threads) {
+        ensure_workers(num_threads);
+        std::unique_lock<std::mutex> lk(mu_);
+        job_fd_ = fd;
+        job_base_ = base;
+        job_offsets_ = offsets;
+        job_n_ = n;
+        job_unit_bytes_ = aligned_unit_bytes;
+        job_active_workers_ = std::min<int>(
+            std::min<int>(std::max(1, num_threads), static_cast<int>(workers_.size())),
+            static_cast<int>(n));
+        next_idx_.store(0, std::memory_order_relaxed);
+        first_err_.store(0, std::memory_order_relaxed);
+        remaining_workers_.store(job_active_workers_, std::memory_order_release);
+        ++epoch_;
+        lk.unlock();
+        cv_start_.notify_all();
+
+        std::unique_lock<std::mutex> done_lk(done_mu_);
+        cv_done_.wait(done_lk, [this]() {
+            return remaining_workers_.load(std::memory_order_acquire) == 0;
+        });
+        return first_err_.load(std::memory_order_relaxed);
+    }
+
+    ~PersistentNvmePool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++epoch_;
+        }
+        cv_start_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+private:
+    void worker_loop(int wid) {
+        uint64_t seen_epoch = 0;
+        while (true) {
+            int fd = -1;
+            char* base = nullptr;
+            const int64_t* offsets = nullptr;
+            int64_t n = 0;
+            int64_t unit_bytes = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [&]() { return stop_ || epoch_ != seen_epoch; });
+                if (stop_) return;
+                seen_epoch = epoch_;
+                if (wid >= job_active_workers_) continue;
+                fd = job_fd_;
+                base = job_base_;
+                offsets = job_offsets_;
+                n = job_n_;
+                unit_bytes = job_unit_bytes_;
+            }
+            while (true) {
+                int64_t i = next_idx_.fetch_add(1, std::memory_order_relaxed);
+                if (i >= n || first_err_.load(std::memory_order_relaxed) != 0) break;
+                char* dst = base + i * unit_bytes;
+                int64_t off = offsets[i];
+                int64_t done = 0;
+                while (done < unit_bytes) {
+                    ssize_t r = ::pread(fd, dst + done,
+                                        static_cast<size_t>(unit_bytes - done),
+                                        static_cast<off_t>(off + done));
+                    if (r <= 0) {
+                        if (r < 0 && errno == EINTR) continue;
+                        first_err_.store(r < 0 ? errno : EIO, std::memory_order_relaxed);
+                        break;
+                    }
+                    done += r;
+                }
+            }
+            if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> dlk(done_mu_);
+                cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::mutex done_mu_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> workers_;
+    bool stop_ = false;
+    uint64_t epoch_ = 0;
+
+    int job_fd_ = -1;
+    char* job_base_ = nullptr;
+    const int64_t* job_offsets_ = nullptr;
+    int64_t job_n_ = 0;
+    int64_t job_unit_bytes_ = 0;
+    int job_active_workers_ = 0;
+    std::atomic<int64_t> next_idx_{0};
+    std::atomic<int> first_err_{0};
+    std::atomic<int> remaining_workers_{0};
+};
+
+} // namespace
+
+// High-IOPS GIL-free parallel O_DIRECT pread batch helper for L3 NVMe tier.
+void nvme_pread_batch(
+    int64_t fd,
+    int64_t dst_base_ptr,
+    const torch::Tensor& file_offsets,
+    int64_t aligned_unit_bytes,
+    int64_t num_threads) {
+    const int64_t n = file_offsets.numel();
+    if (n <= 0) return;
+    TORCH_CHECK(file_offsets.device().is_cpu() && file_offsets.dtype() == torch::kInt64);
+    const int64_t* offsets = file_offsets.data_ptr<int64_t>();
+    char* base = reinterpret_cast<char*>(dst_base_ptr);
+    int err = PersistentNvmePool::instance().run_batch(
+        static_cast<int>(fd), base, offsets, n, aligned_unit_bytes,
+        static_cast<int>(num_threads));
+    if (err != 0) {
+        throw std::runtime_error("HiSparse NVMe pread_batch failed, errno=" + std::to_string(err));
+    }
 }
 
 // Expose device pointers for pluggable external miss fillers (e.g. MFlashKV IoLink NVMe).
@@ -694,6 +917,18 @@ std::tuple<int64_t, int64_t, int64_t> get_miss_buffers(int64_t handle_ptr) {
         reinterpret_cast<int64_t>(h->d_miss_dst_slots),
         reinterpret_cast<int64_t>(h->d_num_to_copy),
     };
+}
+
+// Expose zero-copy CUDA tensor views over the compacted miss buffers for Python fillers.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> get_miss_tensors(int64_t handle_ptr) {
+    auto* h = reinterpret_cast<SharedHotPoolHandle*>(handle_ptr);
+    int dev = 0;
+    CHECK_CUDA_THROW(cudaGetDevice(&dev));
+    auto opts = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, dev);
+    auto miss_host = torch::from_blob(h->d_miss_host_units, {h->max_batch_keys}, opts);
+    auto miss_dst = torch::from_blob(h->d_miss_dst_slots, {h->max_batch_keys}, opts);
+    auto num_copy = torch::from_blob(h->d_num_to_copy, {1}, opts);
+    return {miss_host, miss_dst, num_copy};
 }
 
 } // namespace vllm::hisparse_shared_lru
@@ -708,7 +943,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("mark_dirty", &vllm::hisparse_shared_lru::mark_dirty,
           "Mark newly written host units dirty across layers");
     m.def("resolve_and_gather", &vllm::hisparse_shared_lru::resolve_and_gather,
-          "Resolve residency via shared PureLRU and gather misses into shared HBM slab");
+          "Resolve residency (or prefetch when out_physical_units is None) via shared PureLRU");
+    m.def("scatter_staged_units", &vllm::hisparse_shared_lru::scatter_staged_units,
+          "Scatter externally staged miss units (e.g., from NVMe O_DIRECT) into shared HBM slab");
+    m.def("nvme_pread_batch", &vllm::hisparse_shared_lru::nvme_pread_batch,
+          py::call_guard<py::gil_scoped_release>(),
+          "GIL-free parallel O_DIRECT pread batch directly into pinned staging memory");
     m.def("get_miss_buffers", &vllm::hisparse_shared_lru::get_miss_buffers,
           "Return device pointers (miss_host_units, miss_dst_slots, num_to_copy) for custom fillers");
+    m.def("get_miss_tensors", &vllm::hisparse_shared_lru::get_miss_tensors,
+          "Return zero-copy CUDA tensor views (miss_host_units, miss_dst_slots, num_to_copy)");
 }

@@ -17,7 +17,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
@@ -753,6 +753,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # at, so skip_topk steps reuse step 0's open-group tail with its blocks.
         # None elsewhere: attention reads the batch's logical positions.
         self.topk_positions_buffer: torch.Tensor | None = None
+        hisparse_cfg = vllm_config.attention_config.hisparse_config
+        self._lookahead_mode: str = (
+            hisparse_cfg.lookahead_mode if hisparse_cfg is not None else "speculative"
+        )
+        self._lookahead_blocks_buf: torch.Tensor | None = None
+        self._lookahead_ready_tokens: int = 0
 
         static_context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in static_context:
@@ -803,6 +809,95 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             block_stride_alignment=unit_bytes if self.index_group else None,
         )
         return FullAttentionManager.layer_config(spec)
+
+    def _get_lookahead_metadata(self) -> Qwen4ExpQSAHiSparseMetadata | None:
+        if (
+            self.hisparse_cache is None
+            or self.hisparse_cache.runtime.shared_pool is None
+            or self.hisparse_cache.host_block_table is None
+            or self.hisparse_cache.all_context_pages_on_device
+            or self.kv_cache.numel() == 0
+            or self.indexer.skip_topk
+            or in_piecewise_cudagraph()
+        ):
+            return None
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list):
+            metadata = metadata[0]
+        if not isinstance(metadata, dict):
+            return None
+        main_metadata = metadata.get(self.layer_name)
+        if not isinstance(main_metadata, Qwen4ExpQSAHiSparseMetadata):
+            return None
+        num_decode = main_metadata.num_decode_tokens
+        if (
+            num_decode <= 0
+            or num_decode != main_metadata.num_actual_tokens
+            or num_decode > self.hisparse_cache.runtime.max_swap_rows
+        ):
+            return None
+        return main_metadata
+
+    def can_start_lookahead_prefetch(self) -> bool:
+        """Fast check for whether async lookahead prefetch applies this step."""
+        return self._get_lookahead_metadata() is not None
+
+    def _project_indexer_q(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        index_q_size = self.indexer.index_n_heads * self.indexer.index_head_dim
+        if not self.fuse_indexer_projection:
+            projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
+            return projected_qk[..., :index_q_size]
+        q_start = 2 * self.q_size + 2 * self.kv_size
+        q_end = q_start + index_q_size
+        weight = getattr(self.qkv_proj, "weight", None)
+        if (
+            isinstance(weight, torch.Tensor)
+            and weight.dtype == hidden_states.dtype
+            and weight.ndim == 2
+            and weight.shape[0] >= q_end
+        ):
+            return torch.nn.functional.linear(hidden_states, weight[q_start:q_end])
+        qkv_full, _ = self.qkv_proj(hidden_states)
+        return qkv_full[..., q_start:q_end]
+
+    def start_lookahead_prefetch(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> None:
+        """Predict this layer's decode blocks early and warm the shared PureLRU."""
+        self._lookahead_ready_tokens = 0
+        main_metadata = self._get_lookahead_metadata()
+        if main_metadata is None or self.hisparse_cache is None:
+            return
+        assert self.hisparse_cache.host_block_table is not None
+        num_decode = main_metadata.num_decode_tokens
+        max_rows = self.hisparse_cache.runtime.max_swap_rows
+        if (
+            self._lookahead_blocks_buf is None
+            or self._lookahead_blocks_buf.shape != (max_rows, self.block_topk)
+            or self._lookahead_blocks_buf.device != hidden_states.device
+        ):
+            self._lookahead_blocks_buf = torch.empty(
+                (max_rows, self.block_topk),
+                dtype=torch.int32,
+                device=hidden_states.device,
+            )
+        projected_q = self._project_indexer_q(hidden_states[:num_decode])
+        predicted_rows = self.indexer.predict_decode_blocks(
+            projected_q, positions, self._lookahead_blocks_buf
+        )
+        if predicted_rows <= 0:
+            return
+        self.hisparse_cache.prefetch_residency(
+            main_metadata.req_id_per_token,
+            self.hisparse_cache.host_block_table,
+            self._lookahead_blocks_buf[:predicted_rows],
+            block_size=main_metadata.block_size,
+            num_valid_rows=main_metadata.query_start_loc[-1:],
+        )
+        if self._lookahead_mode == "deterministic":
+            self._lookahead_ready_tokens = predicted_rows
 
     @eager_break_during_capture
     def _run_qsa(
@@ -893,15 +988,43 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 num_tokens, slot_mapping.shape[0]
             )
             main_kv_cache = self.impl.kv_view(device_view)
-        selected, main_outputs = self.indexer(
-            projected_qk,
-            positions,
-            self.topk_indices_buffer[:num_tokens],
-            attn=self,
-            qkv=qkv,
-            slot_mapping=slot_mapping,
-            main_kv_cache=main_kv_cache,
+        lookahead_ready = self._lookahead_ready_tokens
+        self._lookahead_ready_tokens = 0
+        use_deterministic_lookahead = (
+            lookahead_ready == num_tokens
+            and self._lookahead_mode == "deterministic"
+            and num_tokens == main_metadata.num_decode_tokens
+            and self._lookahead_blocks_buf is not None
         )
+        if use_deterministic_lookahead:
+            assert self._lookahead_blocks_buf is not None
+            self.topk_indices_buffer[:num_tokens].copy_(
+                self._lookahead_blocks_buf[:num_tokens]
+            )
+            prev_skip_topk = self.indexer.skip_topk
+            self.indexer.skip_topk = True
+            try:
+                selected, main_outputs = self.indexer(
+                    projected_qk,
+                    positions,
+                    self.topk_indices_buffer[:num_tokens],
+                    attn=self,
+                    qkv=qkv,
+                    slot_mapping=slot_mapping,
+                    main_kv_cache=main_kv_cache,
+                )
+            finally:
+                self.indexer.skip_topk = prev_skip_topk
+        else:
+            selected, main_outputs = self.indexer(
+                projected_qk,
+                positions,
+                self.topk_indices_buffer[:num_tokens],
+                attn=self,
+                qkv=qkv,
+                slot_mapping=slot_mapping,
+                main_kv_cache=main_kv_cache,
+            )
         if selected.shape != (num_tokens, self.indexer.block_topk):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         positions_buffer = self.topk_positions_buffer
