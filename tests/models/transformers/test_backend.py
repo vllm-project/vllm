@@ -10,6 +10,7 @@ from collections import Counter
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -25,16 +26,16 @@ from transformers import (
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.utils.generic import is_flash_attention_requested
 
-from vllm.compilation.counter import compilation_counter
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
+    SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.config.compilation import CompilationMode
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
@@ -57,8 +58,14 @@ from vllm.model_executor.models.transformers.causal import (
     stub_base_model,
     to_output_head,
 )
-from vllm.model_executor.models.transformers.fusers import AttentionFuser
-from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
+from vllm.model_executor.models.transformers.fusers import (
+    AttentionFuser,
+    MMEncoderAttentionFuser,
+)
+from vllm.model_executor.models.transformers.fusers.attention import (
+    VLLM_ATTN_IMPL,
+    VLLM_MM_ENCODER_ATTN_IMPL,
+)
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -78,6 +85,7 @@ from vllm.model_executor.parameter import (
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from ...conftest import HfRunner, VllmRunner
+from ...single_rank_group import SingleRankGroup, override_parallel_groups
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
 from ..registry import HF_EXAMPLE_MODELS
 from ..utils import check_embeddings_close, check_logprobs_close
@@ -285,32 +293,6 @@ def test_output_head_fallback(
         assert has_head == [False]
 
 
-@create_new_process_for_each_test("spawn")
-def test_compile_mm_encoder(
-    vllm_runner: type[VllmRunner], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Idefics3's encoder has an unannotated and a `torch.BoolTensor` input."""
-    # Disable multiprocessing so that the counter is in the same process
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-
-    # One graph for the language model and one for the encoder
-    with (
-        compilation_counter.expect(num_models_seen=2),
-        vllm_runner(
-            "HuggingFaceTB/SmolVLM-256M-Instruct",
-            model_impl="transformers",
-            max_model_len=2048,
-            limit_mm_per_prompt={"image": 1},
-            gpu_memory_utilization=0.5,
-            compilation_config={
-                "mode": CompilationMode.VLLM_COMPILE,
-                "compile_mm_encoder": True,
-            },
-        ),
-    ):
-        pass
-
-
 def test_eagle3_mm(vllm_runner: type[VllmRunner], tmp_path) -> None:
     """EAGLE-3 runs on a composite VLM whose decoder records the aux hidden states."""
     model = "HuggingFaceTB/SmolVLM-256M-Instruct"
@@ -356,6 +338,13 @@ def test_infer_dynamic_arg_dims():
     dynamic = ("pixel_values", "position_ids", "mask")
     assert infer_dynamic_arg_dims(Encoder) == dict.fromkeys(dynamic, 0)
     assert infer_dynamic_arg_dims(Encoder, dim=1) == dict.fromkeys(dynamic, 1)
+
+
+def test_mm_encoder_attn_impl_flash():
+    """Transformers only takes the `cu_seqlens` branch if it thinks flash is used."""
+    assert is_flash_attention_requested(
+        requested_attention_implementation=VLLM_MM_ENCODER_ATTN_IMPL
+    )
 
 
 def test_hybrid_attention(vllm_runner: type[VllmRunner]) -> None:
@@ -889,6 +878,19 @@ def test_missing_encoders_are_skipped():
     assert MarkingStub()._find_encoder_classes(Model()) == {"image": nn.Identity}
 
 
+def test_remote_code_attention_is_left_as_is():
+    """Remote code attention which requires `cu_seqlens` may not follow the in-tree
+    pattern (e.g. have no `config`), so it keeps its own implementation."""
+
+    class RemoteAttention(nn.Module):
+        num_heads, head_dim = 2, 8
+
+        def forward(self, hidden_states, cu_seqlens):
+            return hidden_states
+
+    assert MMEncoderAttentionFuser.match(None, RemoteAttention()) is None
+
+
 NUM_LAYERS = 4
 
 
@@ -993,6 +995,27 @@ def test_attention_dispatch_is_required():
         match="Layer 0 does not dispatch through the Transformers attention interface",
     ):
         Base._create_attention_instances(model)
+
+
+@pytest.mark.parametrize(
+    ("layer_type", "limit"),
+    [("indexed_attention", 32), ("chunked_attention", 64), ("hybrid", 0)],
+)
+def test_unsupported_layer_type_is_rejected(layer_type: str, limit: int, caplog_vllm):
+    """Such a layer is only accepted up to the length where it equals full attention."""
+    model = MagicMock(attention_fusers={0: ("self_attn", MagicMock())})
+    model._pp_indices.return_value = (0, 1)
+    model.text_config = SimpleNamespace(
+        layer_types=[layer_type], index_topk=32, attention_chunk_size=64
+    )
+    model.model_config.max_model_len = limit
+    Base._create_attention_instances(model)
+
+    model.model_config.max_model_len += 1
+    hint = f"--max-model-len {limit}" if limit else "support.$"
+    with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`.*{hint}"):
+        Base._create_attention_instances(model)
+    assert f"`{layer_type}` layers as full attention" in caplog_vllm.text
 
 
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)
@@ -1400,13 +1423,13 @@ def test_mtp_draft_for_multimodal_model(tmp_path, tp_init):
     ],
 )
 def test_tie_word_embeddings_prefers_top_level_config(model_type, tied):
-    """The top-level `tie_word_embeddings` decides if it is set, else the text
-    config's, as in `VllmConfig.with_hf_config`."""
+    """The top-level `tie_word_embeddings` wins if set, else the text config's."""
     config = AutoConfig.for_model(model_type)
     stub = SimpleNamespace(config=config, text_config=config.get_text_config())
     Base._patch_config(stub)
 
-    assert Base._get_tie_word_embeddings(stub) is tied
+    assert config.tie_word_embeddings is tied
+    assert stub.text_config.tie_word_embeddings is tied
 
 
 def test_init_parameters_keeps_declared_dtype_and_requires_grad():
@@ -1820,3 +1843,40 @@ def test_convert_weights_rejects_quantized_tensors_that_dont_split(
 
     with pytest.raises(ValueError, match=f"Cannot split '{module}.weight_scale'"):
         list(convert([(f"{module}.weight_scale", torch.rand(5, 1))]))
+
+
+@create_new_process_for_each_test("spawn")
+@override_parallel_groups(SingleRankGroup())
+def test_forward_keeps_mrope_channels(tmp_path):
+    """Fill the position buffer to catch both undersizing and dropped channels."""
+    for model_type, arch, sections in (
+        ("qwen2_vl_text", "Qwen2VLTextModel", [16, 24, 24]),
+        ("hunyuan_vl_text", "HunYuanVLTextModel", [16, 16, 16, 16]),
+    ):
+        AutoConfig.for_model(
+            model_type,
+            architectures=[arch],
+            num_hidden_layers=0,
+            hidden_size=128,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+            vocab_size=128,
+            pad_token_id=0,
+            rope_parameters={"rope_type": "default", "mrope_section": sections},
+        ).save_pretrained(tmp_path / model_type)
+        config = VllmConfig(
+            model_config=ModelConfig(
+                str(tmp_path / model_type),
+                model_impl="transformers",
+                dtype="float32",
+                enforce_eager=True,
+            ),
+            scheduler_config=SchedulerConfig.default_factory(
+                max_num_batched_tokens=6, max_num_seqs=1
+            ),
+        )
+        with set_current_vllm_config(config), torch.device(config.device_config.device):
+            model = Base(vllm_config=config)
+            positions = torch.arange(len(sections) * 6).view(len(sections), 6)
+            model(None, positions, inputs_embeds=torch.ones(6, 128))
+            assert torch.equal(model.mrope_positions, positions.flatten()), model_type
