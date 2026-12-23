@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Conservative native ROCm source attribution, without requiring a GPU."""
+"""Native kernel source attribution without requiring a GPU."""
 
+import gzip
 import importlib.util
 import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,6 +33,42 @@ amdhsa.kernels:
   - .name: {SYMBOL}
     .symbol: {SYMBOL}.kd
 """
+
+
+def test_cuda_map_assigns_objects_to_the_nearest_ninja_build(tmp_path):
+    build = tmp_path / "build"
+    nested = build / "external"
+    for root in (build, nested):
+        root.mkdir()
+        (root / "build.ninja").touch()
+        (root / "CMakeFiles").mkdir()
+
+    # A FetchContent subdirectory shares its parent's Ninja build.
+    for root in (build, build / "_deps" / "lib-build", nested):
+        obj = root / "CMakeFiles" / "host.dir" / "host.cpp.o"
+        obj.parent.mkdir(parents=True)
+        obj.touch()
+
+    output = tmp_path / "map.json.gz"
+    subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "kernel_symbol_map.py"),
+            f"--out={output}",
+            f"--cuobjdump={sys.executable}",  # Host objects never invoke cuobjdump.
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    with gzip.open(output, "rt") as stream:
+        result = json.load(stream)
+    obj_path = "CMakeFiles/host.dir/host.cpp.o"
+    assert sorted(entry["object"] for entry in result["objects"]) == [
+        obj_path,
+        obj_path,
+        f"_deps/lib-build/{obj_path}",
+    ]
+    assert result["stats"]["objects"] == 3
 
 
 def test_descriptor_suffix_matches_mangled_dispatch_name():

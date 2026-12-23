@@ -303,15 +303,16 @@ def main() -> int:
     jobs: list[tuple[Path, str, Path]] = []  # (build_dir, obj_rel, obj_path)
     all_deps: dict[Path, dict[str, list[str]]] = {}
     if "reason" not in result:
-        for bd in build_dirs:
-            all_deps[bd] = ninja_deps(ninja, bd)
-            for obj in bd.rglob("*.o"):
-                rel = obj.relative_to(bd).as_posix()
-                # CMake's compiler-identification probes are objects too.
-                if "CompilerId" in rel:
-                    continue
-                if "/CMakeFiles/" in f"/{rel}" or rel.startswith("CMakeFiles/"):
-                    jobs.append((bd, rel, obj))
+        all_deps = {bd: ninja_deps(ninja, bd) for bd in build_dirs}
+        for obj in a.build_root.rglob("*.o"):
+            # Nested Ninja builds have their own relative paths and dependency logs.
+            bd = next((p for p in obj.parents if p in all_deps), None)
+            if bd is None:
+                continue
+            rel = obj.relative_to(bd)
+            # CMake's compiler-identification probes are objects too.
+            if "CMakeFiles" in rel.parts and "CompilerId" not in rel.as_posix():
+                jobs.append((bd, rel.as_posix(), obj))
         n_deps = sum(len(d) for d in all_deps.values())
         log(f"{len(jobs)} objects, {n_deps} dependency records")
 
