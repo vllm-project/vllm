@@ -41,6 +41,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
     AiterTritonMxfp8LinearKernel,
+    get_mxfp8_linear_kernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
     _FUSED_QUANT_MAX_M,
@@ -59,6 +60,12 @@ from vllm.model_executor.layers.fused_moe import (
     GateLinear,
     RoutedScaleMode,
     fused_moe_make_expert_params_mapping,
+)
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
+from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+    fused_topk_bias,
 )
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
@@ -115,6 +122,11 @@ from vllm.models.minimax_m3.amd import (
     akr_config,
     akr_gemm,
     akr_moe,
+)
+from vllm.models.minimax_m3.amd.aiter_mega_moe import (
+    AiterMegaMoERuntime,
+    MiniMaxM3AiterMegaMoEExperts,
+    use_aiter_mega_moe,
 )
 from vllm.models.minimax_m3.amd.glue import M3Glue
 from vllm.models.minimax_m3.amd.glue.carry import Mxfp8Carry
@@ -353,7 +365,7 @@ class MiniMaxM3MLP(nn.Module):
         """Whether down_proj's kernel quantizes its input inside the GEMM at
         this token count; that is already a single launch, so keep it."""
         if not isinstance(
-            _mxfp8_linear_kernel(self.down_proj), RocmDotScaledMxfp8LinearKernel
+            get_mxfp8_linear_kernel(self.down_proj), RocmDotScaledMxfp8LinearKernel
         ):
             return False
         n, k = self.down_proj.weight.shape
@@ -457,6 +469,7 @@ class MiniMaxM3MoE(nn.Module):
         layer_id: int,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        mega_moe_runtime: AiterMegaMoERuntime | None = None,
     ) -> None:
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -516,6 +529,15 @@ class MiniMaxM3MoE(nn.Module):
                 prefix=f"{prefix}.shared_experts",
             )
 
+        self.use_mega_moe = mega_moe_runtime is not None
+        if mega_moe_runtime is not None:
+            self.top_k = config.num_experts_per_tok
+            self.experts = MiniMaxM3AiterMegaMoEExperts(
+                mega_moe_runtime, f"{prefix}.experts"
+            )
+            self.use_akr_moe = False
+            return
+
         # The aiter MoE fused path goes through aiter's biased grouped top-k
         # (GroupedTopKRouter, as in DeepSeek-V4): M3 is not group-routed, so a
         # trivial single group (num_expert_group=topk_group=1) reduces to plain
@@ -562,6 +584,8 @@ class MiniMaxM3MoE(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         # after the quant methods' passes (finalize_model_weights: children first)
+        if self.use_mega_moe:
+            self.experts.finalize_weights(self.shared_experts)
         if self.use_akr_moe:
             self._akr_weights = akr_moe.build_weights(self)
 
@@ -579,6 +603,8 @@ class MiniMaxM3MoE(nn.Module):
         the shared expert's gate_up_proj (the routed path needs the bf16 rows)."""
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
+        if self.use_mega_moe:
+            return self._forward_mega_moe(hidden_states, shared_prequant)
         if self.use_akr_moe:
             return akr_moe.forward(self, hidden_states).view(num_tokens, hidden_dim)
         if shared_prequant is not None:
@@ -592,6 +618,29 @@ class MiniMaxM3MoE(nn.Module):
         )
 
         return final_hidden_states.view(num_tokens, hidden_dim)
+
+    def _forward_mega_moe(
+        self,
+        hidden_states: torch.Tensor,
+        shared_prequant: QuantizedActivation | None,
+    ) -> torch.Tensor:
+        router_logits, _ = self.gate(hidden_states)
+        topk_weights, topk_ids = fused_topk_bias(
+            hidden_states=hidden_states,
+            gating_output=router_logits,
+            scoring_func="sigmoid",
+            e_score_correction_bias=self.e_score_correction_bias.data,
+            topk=self.top_k,
+            renormalize=True,
+            routed_scaling_factor=self.routed_scaling_factor,
+        )
+        # MegaMoE skips expert id -1: DP and CUDA graph padding rows.
+        is_padding = get_moe_padding_mask(hidden_states.shape[0])
+        if is_padding is not None:
+            topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+        return self.experts(
+            hidden_states, topk_weights, topk_ids, self.shared_experts, shared_prequant
+        )
 
 
 class MiniMaxM3Attention(nn.Module):
@@ -1531,15 +1580,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         return self.impl.forward(self, query, self.kv_cache, output, **kw)
 
 
-def _mxfp8_linear_kernel(linear: nn.Module):
-    """The MXFP8 kernel of `linear`, or None."""
-    # Quark keeps the kernel on the layer's scheme, ModelOpt on the method.
-    kernel = getattr(getattr(linear, "scheme", None), "ocp_mx_linear", None)
-    if kernel is None:
-        kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
-    return kernel
-
-
 def _can_fuse_input_norm_mxfp8(qkv_proj: nn.Module) -> bool:
     """Whether `input_layernorm` can hand `qkv_proj` an MXFP8 activation.
 
@@ -1549,7 +1589,7 @@ def _can_fuse_input_norm_mxfp8(qkv_proj: nn.Module) -> bool:
     """
     if envs.VLLM_BATCH_INVARIANT or get_input_quant_key(qkv_proj) != kMxfp8Dynamic:
         return False
-    kernel = _mxfp8_linear_kernel(qkv_proj)
+    kernel = get_mxfp8_linear_kernel(qkv_proj)
     return isinstance(
         kernel,
         (
@@ -1577,6 +1617,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         sparse_bt_buffer: torch.Tensor | None = None,
         sparse_ctx_buffer: torch.Tensor | None = None,
         indexer_cp: bool = False,
+        mega_moe_runtime: AiterMegaMoERuntime | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -1620,6 +1661,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 layer_id=layer_id,
                 quant_config=quant_config,
                 prefix=f"{prefix}.block_sparse_moe",
+                mega_moe_runtime=mega_moe_runtime,
             )
         else:
             self.mlp = MiniMaxM3MLP(
@@ -1650,6 +1692,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         )
         if self.is_moe_layer and self.block_sparse_moe.use_akr_moe:
             ffn_mlp = None  # the amd_kernels MoE block runs its shared expert itself
+        elif self.is_moe_layer and self.block_sparse_moe.use_mega_moe:
+            # MegaMoE reads the shared expert's stock weight layouts and the
+            # post-norm's MXFP8 rows; amd_kernels' linears keep their own.
+            pass
         elif ffn_mlp is not None:
             akr_gemm.mark_akr_linear(ffn_mlp.gate_up_proj)
             akr_gemm.mark_akr_linear(ffn_mlp.down_proj)
@@ -1880,11 +1926,19 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 "stage starts on a top-k computing layer."
             )
 
+        mega_moe_runtime = (
+            AiterMegaMoERuntime(
+                config, vllm_config.scheduler_config.max_num_batched_tokens
+            )
+            if use_aiter_mega_moe(vllm_config)
+            else None
+        )
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: MiniMaxM3DecoderLayer(
                 config,
                 prefix,
+                mega_moe_runtime=mega_moe_runtime,
                 cache_config=cache_config,
                 quant_config=quant_config,
                 topk_indices_buffer=self.topk_indices_buffer,
