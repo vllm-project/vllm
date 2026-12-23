@@ -4,6 +4,7 @@
 import ctypes
 import gc
 import struct
+import sys
 import threading
 import time
 import weakref
@@ -330,7 +331,7 @@ def make_worker(backend, monkeypatch):
     worker._producer_pushes.poll.return_value = []
     worker._producer_pushes.cancel_requests.return_value = []
     worker._producer_pushes.pending = False
-    worker._producer_pushes.needs_source.return_value = False
+    worker._producer_pushes.bind_source.return_value = False
     worker._control_executor = MagicMock()
     worker._consumer_memory = MagicMock()
     worker._consumer_memory.drain_reclaimed.return_value = set()
@@ -339,7 +340,9 @@ def make_worker(backend, monkeypatch):
     worker._failed_saves = set()
     worker._push_ready = threading.Event()
     monkeypatch.setattr(worker, "_flush_pending_pushes", MagicMock())
-    monkeypatch.setattr(worker, "_bind_push_source", MagicMock())
+    monkeypatch.setattr(
+        worker, "_bind_push_source", MagicMock(wraps=worker._bind_push_source)
+    )
     connector = object.__new__(ECMooncakeConnector)
     connector._worker = worker
     connector._role = ECConnectorRole.WORKER
@@ -1037,6 +1040,7 @@ def test_demand_read_preserves_reservations_until_completion(
         (512, "poisoned"),
         (512, "poisoned-with-exception"),
         (256, "unsafe-put"),
+        (256, "reservation-race"),
     ],
 )
 def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
@@ -1055,6 +1059,7 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     completed, entered, finish = threading.Event(), threading.Event(), threading.Event()
     observed = []
     registered = set()
+    allow_failure = threading.Event()
 
     class Engine:
         def get_rpc_port(self):
@@ -1093,6 +1098,9 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
 
         def request(self, address, data):
             if data["op"] == "reserve":
+                if outcome == "reservation-race":
+                    assert allow_failure.wait(5)
+                    raise TimeoutError("reservation failed during source handoff")
                 return dict(
                     dst_session="pd",
                     dst_ptr=destination.data_ptr(),
@@ -1108,7 +1116,9 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         def batch_put_from_multi_buffers(self, keys, pointers, sizes, config):
             entered.set()
             assert finish.wait(5)
-            assert pointers[0][1] == observed[0]
+            assert pointers[0][1] == (
+                value.data_ptr() if outcome == "reservation-race" else observed[0]
+            )
             result = super().batch_put_from_multi_buffers(keys, pointers, sizes, config)
             return [-800] if outcome == "unsafe-put" else result
 
@@ -1148,18 +1158,40 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     )
     try:
         instance.start_save_caches(metadata, {})
-        instance.save_caches({"a": value}, "a")
+
+        def pause_before_bind(frame, event, arg):
+            if (
+                event == "call"
+                and frame.f_code is worker.ECMooncakeWorker._bind_push_source.__code__
+            ):
+                allow_failure.set()
+                deadline = time.monotonic() + 5
+                while instance._producer_pushes.pending:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.001)
+            return None
+
+        previous_trace = sys.gettrace()
+        try:
+            if outcome == "reservation-race":
+                sys.settrace(pause_before_bind)
+            instance.save_caches({"a": value}, "a")
+        finally:
+            sys.settrace(previous_trace)
         instance.build_connector_worker_meta()
-        assert completed.wait(5)  # PD is notified even while PUT is blocked.
         assert entered.wait(5)
-        if outcome in {"pool", "unsafe-put"}:
-            assert instance._producer_memory.stage([value]) is None
-        assert torch.equal(destination, value)
-        assert (
-            observed[0] != value.data_ptr()
-            if capacity > 1 and not poisoned
-            else observed[0] == value.data_ptr()
-        )
+        if outcome == "reservation-race":
+            assert not observed and not instance._output_store._deferred
+        else:
+            assert completed.wait(5)  # PD is notified even while PUT is blocked.
+            if outcome in {"pool", "unsafe-put"}:
+                assert instance._producer_memory.stage([value]) is None
+            assert torch.equal(destination, value)
+            assert (
+                observed[0] != value.data_ptr()
+                if capacity > 1 and not poisoned
+                else observed[0] == value.data_ptr()
+            )
         finish.set()
     finally:
         finish.set()
@@ -1194,3 +1226,86 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
             assert records[0].exc_info[0] is RuntimeError
     else:
         assert not registered
+
+
+def test_producer_pool_orders_each_copy_stream_after_initial_allocation(monkeypatch):
+    """Emulate CUDA boundaries; real pool regions retain their copied bytes."""
+    from contextlib import contextmanager
+
+    from vllm.distributed.ec_transfer.ec_connector.mooncake import transfer
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.memory import (
+        ProducerMemoryPool,
+    )
+
+    active = threading.local()
+    ready, allocation_stream = MagicMock(), MagicMock()
+    streams = []
+    allocate = torch.empty
+
+    class CudaTensor:
+        device = torch.device("cuda")
+
+        def __init__(self, cpu):
+            self.cpu = cpu
+
+        def __getattr__(self, name):
+            return getattr(self.cpu, name)
+
+        def narrow(self, *args):
+            return CudaTensor(self.cpu.narrow(*args))
+
+        def view(self, *args):
+            return CudaTensor(self.cpu.view(*args))
+
+        def copy_(self, source, **kwargs):
+            assert active.stream.wait_event.call_count == 1
+            self.cpu.copy_(source.cpu)
+
+    @contextmanager
+    def activate(stream):
+        active.stream = stream
+        yield
+
+    def new_stream(**kwargs):
+        stream = MagicMock()
+
+        def wait(event):
+            assert event is ready
+            assert ready.record.call_args.args == (allocation_stream,)
+
+        stream.wait_event.side_effect = wait
+        streams.append(stream)
+        return stream
+
+    native = MagicMock()
+    native.initialize.return_value = native.batch_register_memory.return_value = 0
+    native.unregister_memory.return_value = 0
+    monkeypatch.setattr(transfer, "TransferEngine", lambda: native)
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda *a, **kw: CudaTensor(allocate(*a, **{**kw, "device": "cpu"})),
+    )
+    monkeypatch.setattr(torch.cuda, "Event", lambda: ready)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: allocation_stream)
+    monkeypatch.setattr(torch.cuda, "Stream", new_stream)
+    monkeypatch.setattr(torch.cuda, "stream", activate)
+    transport = transfer.MooncakeTransfer("127.0.0.1", "tcp")
+    pool = ProducerMemoryPool(256, transport)
+    source = CudaTensor(torch.arange(4, dtype=torch.float32).reshape(2, 2))
+
+    def copy_twice():
+        for _ in range(2):
+            staged = pool.stage([source])
+            assert staged is not None
+            assert torch.equal(staged.tensors[0].cpu, source.cpu)
+            pool.release(staged)
+
+    copy_twice()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(copy_twice).result(timeout=5)
+    assert ready.record.call_count == 1
+    assert len(streams) == 2
+    assert all(stream.wait_event.call_count == 1 for stream in streams)
+    pool.close()
+    transport.close()

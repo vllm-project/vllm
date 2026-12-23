@@ -939,7 +939,11 @@ class ECMooncakeWorker:
         if tensor.device.type == "cuda":
             ready_event = torch.Event()
             ready_event.record(torch.accelerator.current_stream(tensor.device))
-        self._producer_pushes.bind_source(mm_hash, tensor, ready_event)
+        if (
+            not self._producer_pushes.bind_source(mm_hash, tensor, ready_event)
+            and self._output_store is not None
+        ):
+            self._output_store.submit_deferred([mm_hash])
 
     def _cancel_orphaned_reservation(self, record: ProducerPushRecord) -> None:
         resolution_error: Exception | None = None
@@ -998,8 +1002,6 @@ class ECMooncakeWorker:
         tensor = encoder_cache[mm_hash]
         if self._output_store is not None:
             self._output_store.save_output(mm_hash, tensor)
-            if not self._producer_pushes.needs_source(mm_hash):
-                self._output_store.submit_deferred([mm_hash])
         self._bind_push_source(tensor, mm_hash)
 
     def build_connector_worker_meta(self) -> ECMooncakeWorkerMetadata | None:
