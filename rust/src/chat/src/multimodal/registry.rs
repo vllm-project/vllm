@@ -139,8 +139,8 @@ impl MultimodalRegistry {
         self
     }
 
-    pub(crate) fn processor(&self) -> Option<&Arc<dyn MultimodalProcessor>> {
-        self.processor.as_ref()
+    pub(crate) fn processor(&self) -> Option<Arc<dyn MultimodalProcessor>> {
+        self.processor.clone()
     }
 
     /// Resolve the model processor spec for one loaded model: a registered

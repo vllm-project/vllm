@@ -614,6 +614,20 @@ struct PreparedItem {
 }
 
 impl MultimodalModelInfo {
+    /// The support `processor` declares, in place of a spec. It was built with
+    /// the options and files it needs. `tokenizer` encodes the rendered prompts.
+    pub(crate) fn external(
+        processor: Arc<dyn MultimodalProcessor>,
+        tokenizer: DynTokenizer,
+    ) -> Self {
+        Self {
+            processor: ProcessorKind::External {
+                processor,
+                tokenizer,
+            },
+        }
+    }
+
     /// Load and resolve multimodal support from model files.
     ///
     /// Returns `Ok(None)` for a text-only model: no registered model spec and
@@ -625,9 +639,6 @@ impl MultimodalModelInfo {
     /// every media request. A declared modality that does not resolve while
     /// another does is warned about and rejected per request. File read/parse
     /// failures are errors too.
-    ///
-    /// A processor set in `registry` serves the model instead of a spec. It
-    /// was built with the options and files it needs, so none are read here.
     pub fn from_paths(
         model_id: String,
         model_type: Option<String>,
@@ -638,14 +649,6 @@ impl MultimodalModelInfo {
         media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
-        if let Some(processor) = registry.processor() {
-            return Ok(Some(Self {
-                processor: ProcessorKind::External {
-                    processor: Arc::clone(processor),
-                    tokenizer,
-                },
-            }));
-        }
         let config = match files.config {
             Some(path) => {
                 read_checkpoint_json(path).map_err(|error| multimodal!("{}", error.as_report()))?

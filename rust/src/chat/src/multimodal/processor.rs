@@ -98,9 +98,7 @@ mod tests {
     use vllm_text::Prompt;
     use vllm_tokenizer::test_utils::TestTokenizer;
 
-    use super::super::{
-        MultimodalModelInfo, MultimodalRegistry, RawMediaAtPlaceholder, finalize_rendered_prompt,
-    };
+    use super::super::{MultimodalModelInfo, RawMediaAtPlaceholder, finalize_rendered_prompt};
     use super::*;
     use crate::error::multimodal_processor;
     use crate::request::{ChatContentPart, ChatMessage, ChatRequest};
@@ -152,20 +150,8 @@ mod tests {
             reply,
             requests: Mutex::default(),
         });
-        let mut registry = MultimodalRegistry::default();
-        registry.set_processor(processor.clone());
-        let info = MultimodalModelInfo::from_paths(
-            "test-model".to_string(),
-            None,
-            Default::default(),
-            Arc::new(TestTokenizer::new().with_regular_token("<video>", VIDEO_ID)),
-            HashMap::new(),
-            &HashMap::new(),
-            &Default::default(),
-            &registry,
-        )
-        .unwrap()
-        .unwrap();
+        let tokenizer = TestTokenizer::new().with_regular_token("<video>", VIDEO_ID);
+        let info = MultimodalModelInfo::external(processor.clone(), Arc::new(tokenizer));
         (info, processor)
     }
 

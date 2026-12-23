@@ -48,6 +48,8 @@ impl HfChatBackend {
         let model_type = model_config.model_type().unwrap_or_default();
         let multimodal_model_info = if options.language_model_only {
             None
+        } else if let Some(processor) = registry.multimodal.processor() {
+            Some(MultimodalModelInfo::external(processor, tokenizer.clone()))
         } else {
             MultimodalModelInfo::from_paths(
                 model_id.clone(),
