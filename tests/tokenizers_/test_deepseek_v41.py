@@ -389,9 +389,6 @@ def render_with_media(request, monkeypatch):
         get_placeholder_str=lambda *args: "<｜deepseek_image｜>"
     )
     monkeypatch.setattr(
-        BaseMultiModalItemTracker, "mm_processor", property(lambda self: processor)
-    )
-    monkeypatch.setattr(
         BaseMultiModalItemTracker, "model_cls", property(lambda self: model_cls)
     )
     cls = RENDERER_REGISTRY.load_renderer_cls("deepseek_v41")
@@ -405,6 +402,7 @@ def render_with_media(request, monkeypatch):
         hf_config=SimpleNamespace(),
     )
     renderer.tokenizer = _TOK
+    renderer.mm_processor = cast(Any, processor)
     renderer._apply_chat_template_async = make_async(renderer._apply_chat_template)
 
     def run(messages, **kwargs):

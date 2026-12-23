@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -30,6 +31,7 @@ from vllm.entrypoints.pooling.scoring.io_processor import (
     LateInteractionIOProcessor,
     _apply_post_tokenization_to_token_type_ids,
 )
+from vllm.entrypoints.pooling.scoring.protocol import ScoreDataRequest
 from vllm.entrypoints.pooling.scoring.types import (
     ScoreContentPartParam,
     ScoreData,
@@ -43,10 +45,12 @@ from vllm.entrypoints.pooling.types import (
     EncodeCMPLRenderParams,
     OfflineScoringInputsContext,
     PoolingEngineInput,
+    PoolingServeContext,
     ScoringRenderParams,
 )
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.jina_vl import JinaVLForSequenceClassification
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput, RequestError
@@ -597,6 +601,60 @@ def test_string_scoring_templates_keep_model_placeholders(
     assert prompt == "a<|vision_start|><|image_pad|><|vision_end|>"
 
 
+@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
+def test_scoring_reuses_renderer_mm_processor(
+    multimodal_reranker_processor, monkeypatch
+):
+    """Only the renderer builds a processor; scoring requests must not build more."""
+    from vllm.entrypoints.pooling.scoring import io_processor as score_io_mod
+
+    cross_encoder = multimodal_reranker_processor
+    bi_encoder = BiEncoderIOProcessor(
+        cross_encoder.vllm_config, cross_encoder.renderer, ChatTemplateConfig()
+    )
+    create_processor = MagicMock(side_effect=AssertionError("built a new processor"))
+    monkeypatch.setattr(MULTIMODAL_REGISTRY, "create_processor", create_processor)
+    image: ScoreContentPartParam = {
+        "type": "image_url",
+        "image_url": {"url": encode_image_url(Image.new("RGB", (2, 2)))},
+    }
+    data = ScoringData(data_1=[[image]], data_2=[[image]])
+
+    bi_encoder.get_request_factory_offline(
+        OfflineScoringInputsContext(
+            pooling_task="embed",
+            tokenization_kwargs=None,
+            lora_request=None,
+            priorities=None,
+            scoring_data=data,
+            chat_template=None,
+            pooling_params=PoolingParams(task="embed"),
+        )
+    )
+    request = ScoreDataRequest(data_1={"content": [image]}, data_2={"content": [image]})
+    bi_encoder.get_request_factory_online(
+        PoolingServeContext(
+            request=request,
+            model_name="model",
+            request_id="request-0",
+            pooling_params=request.to_pooling_params("embed"),
+            lora_request=None,
+            priorities=None,
+            prompt_extras=None,
+        )
+    )
+    cross_encoder.get_score_prompt("a", [image], {}, chat_template=_BLOCK_TEMPLATE)
+
+    # Without a usable chat template, the pair is parsed a second time
+    monkeypatch.setattr(
+        score_io_mod,
+        "safe_apply_chat_template",
+        MagicMock(side_effect=score_io_mod.ChatTemplateResolutionError("no template")),
+    )
+    cross_encoder.get_score_prompt("a", [image], {}, chat_template=_BLOCK_TEMPLATE)
+    create_processor.assert_not_called()
+
+
 def test_scoring_auto_uses_configured_content_format(llm_reranker_processor):
     processor = llm_reranker_processor
     processor.chat_template_config.chat_template_content_format = "openai"
@@ -688,6 +746,7 @@ class TestCrossEncoderMediaIoKwargsFallback:
             model_config,
             content_format="string",
             media_io_kwargs=None,
+            mm_processor=None,
         ):
             seen_kwargs.append(media_io_kwargs)
             return orig_parse(
@@ -696,6 +755,7 @@ class TestCrossEncoderMediaIoKwargsFallback:
                 model_config,
                 content_format=content_format,
                 media_io_kwargs=media_io_kwargs,
+                mm_processor=mm_processor,
             )
 
         def _raise_template_error(*args, **kwargs):

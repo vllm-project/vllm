@@ -10,6 +10,7 @@ from vllm import PromptType, TextPrompt
 from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
+from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.renderers.chat_utils import (
     BaseMultiModalItemTracker,
     ChatCompletionContentPartParam,
@@ -174,6 +175,7 @@ def score_data_to_prompts(
     role: str,
     model_config: ModelConfig,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+    mm_processor: BaseMultiModalProcessor | None = None,
 ) -> list[PromptType]:
     """Convert a list of ScoreData into PromptType objects.
 
@@ -191,7 +193,7 @@ def score_data_to_prompts(
             prompts.append(data)
         else:
             text, mm_data, mm_uuids = parse_score_data_single(
-                data, role, model_config, media_io_kwargs
+                data, role, model_config, media_io_kwargs, mm_processor
             )
             prompt: TextPrompt = TextPrompt(prompt=text)
             if mm_data is not None:
@@ -238,6 +240,7 @@ def parse_score_data_single(
     role: str,
     model_config: ModelConfig,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+    mm_processor: BaseMultiModalProcessor | None = None,
 ) -> tuple[str, MultiModalDataDict | None, MultiModalUUIDDict | None]:
     """Parse **one** ScoreData into a text prompt and its own multi-modal
     data.
@@ -247,7 +250,7 @@ def parse_score_data_single(
     This is the correct behaviour for late-interaction scoring, where
     query and document are encoded independently.
     """
-    mm_tracker = MultiModalItemTracker(model_config, media_io_kwargs)
+    mm_tracker = MultiModalItemTracker(model_config, media_io_kwargs, mm_processor)
     content = _parse_score_content(role, data, mm_tracker)
 
     prompt = _ensure_str(content)
@@ -261,11 +264,12 @@ def parse_score_messages(
     model_config: ModelConfig,
     content_format: ChatTemplateContentFormat = "string",
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+    mm_processor: BaseMultiModalProcessor | None = None,
 ) -> tuple[
     list[ConversationMessage], MultiModalDataDict | None, MultiModalUUIDDict | None
 ]:
     """Parse a scoring pair, retaining content blocks for OpenAI-format templates."""
-    mm_tracker = MultiModalItemTracker(model_config, media_io_kwargs)
+    mm_tracker = MultiModalItemTracker(model_config, media_io_kwargs, mm_processor)
     conversation = _parse_score_content("query", data_1, mm_tracker, content_format)
     conversation += _parse_score_content("document", data_2, mm_tracker, content_format)
     mm_items, mm_uuids = mm_tracker.resolve_items()

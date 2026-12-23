@@ -28,6 +28,7 @@ class TerratorchRenderer(BaseRenderer):
             content_format="string",
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            mm_processor=self.mm_processor,
         )
 
         prompt = parse_dec_only_prompt([1])  # Dummy token IDs
@@ -51,6 +52,7 @@ class TerratorchRenderer(BaseRenderer):
             content_format="string",
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            mm_processor=self.mm_processor,
         )
 
         prompt = parse_dec_only_prompt([1])  # Dummy token IDs

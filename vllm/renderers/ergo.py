@@ -255,6 +255,7 @@ class ErgoRenderer(BaseRenderer[ErgoTokenizer]):
             content_format="string",
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            mm_processor=self.mm_processor,
         )
         return conversation, parse_dec_only_prompt(self._render(messages, params))
 
@@ -269,6 +270,7 @@ class ErgoRenderer(BaseRenderer[ErgoTokenizer]):
             content_format="string",
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            mm_processor=self.mm_processor,
         )
         token_ids = await self._render_async(messages, params)
         return conversation, parse_dec_only_prompt(token_ids)

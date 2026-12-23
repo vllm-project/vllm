@@ -338,6 +338,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             content_format="openai",
             media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
             mm_processor_kwargs=params.mm_processor_kwargs,
+            mm_processor=self.mm_processor,
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
@@ -362,6 +363,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             content_format="openai",
             media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
             mm_processor_kwargs=params.mm_processor_kwargs,
+            mm_processor=self.mm_processor,
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)

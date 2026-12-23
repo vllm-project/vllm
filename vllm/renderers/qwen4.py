@@ -137,6 +137,7 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
             # The native encoder tokenizes each tool-result part separately;
             # Jinja-oriented joining changes its token IDs.
             normalize_for_jinja=False,
+            mm_processor=self.mm_processor,
         )
         prompt = parse_dec_only_prompt(self._apply_chat_template(conversation, params))
         if mm_data is not None:
@@ -160,6 +161,7 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
             # The native encoder tokenizes each tool-result part separately;
             # Jinja-oriented joining changes its token IDs.
             normalize_for_jinja=False,
+            mm_processor=self.mm_processor,
         )
         token_ids = await self._apply_chat_template_async(conversation, params)
         prompt = parse_dec_only_prompt(token_ids)

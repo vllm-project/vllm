@@ -251,11 +251,13 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         self,
         model_config: ModelConfig,
         media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        mm_processor: BaseMultiModalProcessor | None = None,
     ):
         super().__init__()
 
         self._model_config = model_config
         self._media_io_kwargs = media_io_kwargs
+        self._mm_processor = mm_processor
 
         self._items_by_modality = defaultdict[str, list[_T]](list)
         # Track original modality for each vision_chunk item (image or video)
@@ -308,7 +310,10 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         return MULTIMODAL_REGISTRY
 
     @cached_property
-    def mm_processor(self):
+    def mm_processor(self) -> BaseMultiModalProcessor:
+        # Renderers pass their own processor so that none is built for each request
+        if self._mm_processor is not None:
+            return self._mm_processor
         return self.mm_registry.create_processor(self.model_config)
 
     @property

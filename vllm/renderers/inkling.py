@@ -196,6 +196,7 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
             content_format="string",
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            mm_processor=self.mm_processor,
         )
 
         token_ids = self._render(messages, params)
@@ -219,6 +220,7 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
             content_format="string",
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            mm_processor=self.mm_processor,
         )
 
         token_ids = await self._render_async(messages, params)

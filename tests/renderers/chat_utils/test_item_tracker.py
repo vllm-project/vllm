@@ -8,10 +8,14 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.renderers import ChatParams
 from vllm.renderers.chat_utils import AsyncMultiModalItemTracker
 from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
+from vllm.renderers.hf import HfRenderer
+from vllm.tokenizers import cached_tokenizer_from_config
 
 from ...models.utils import build_model_context
 
@@ -192,3 +196,29 @@ async def test_resolve_items_clears_tracked_items_on_failure():
         await tracker.resolve_items()
 
     assert not tracker._items_by_modality
+
+
+@pytest.mark.asyncio
+async def test_chat_requests_reuse_renderer_mm_processor(monkeypatch):
+    """Only the renderer builds a processor; chat requests must not build more."""
+    model_config = build_model_context(
+        "Qwen/Qwen2-VL-2B-Instruct", limit_mm_per_prompt={"image": 1}
+    ).model_config
+    renderer = HfRenderer(
+        VllmConfig(model_config=model_config),
+        cached_tokenizer_from_config(model_config),
+    )
+    create_processor = MagicMock(side_effect=AssertionError("built a new processor"))
+    monkeypatch.setattr(MULTIMODAL_REGISTRY, "create_processor", create_processor)
+    # An empty image with a UUID needs no download
+    image = {"type": "image_url", "image_url": None, "uuid": "image-0"}
+    messages = [{"role": "user", "content": [image]}]
+    try:
+        _, prompt = renderer.render_messages(messages, ChatParams())
+        _, prompt_async = await renderer.render_messages_async(messages, ChatParams())
+    finally:
+        renderer.shutdown()
+
+    assert prompt.get("multi_modal_uuids") == {"image": ["image-0"]}
+    assert prompt_async.get("multi_modal_uuids") == {"image": ["image-0"]}
+    create_processor.assert_not_called()

@@ -146,7 +146,10 @@ class Intellect4Renderer(BaseRenderer[HfTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         conversation, _, _ = parse_chat_messages(
-            messages, self.model_config, content_format="string"
+            messages,
+            self.model_config,
+            content_format="string",
+            mm_processor=self.mm_processor,
         )
         token_ids = self._render(messages, params)
         return conversation, parse_dec_only_prompt(token_ids)
@@ -157,7 +160,10 @@ class Intellect4Renderer(BaseRenderer[HfTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         conversation, _, _ = await parse_chat_messages_async(
-            messages, self.model_config, content_format="string"
+            messages,
+            self.model_config,
+            content_format="string",
+            mm_processor=self.mm_processor,
         )
         token_ids = await self._render_async(messages, params)
         return conversation, parse_dec_only_prompt(token_ids)

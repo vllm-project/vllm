@@ -285,10 +285,18 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
             (ctx.prompt_extras or {}).get("media_io_kwargs"),
         )
         data_1 = score_data_to_prompts(
-            scoring_data.data_1, "query", self.model_config, media_io_kwargs
+            scoring_data.data_1,
+            "query",
+            self.model_config,
+            media_io_kwargs,
+            self.renderer.mm_processor,
         )
         data_2 = score_data_to_prompts(
-            scoring_data.data_2, "document", self.model_config, media_io_kwargs
+            scoring_data.data_2,
+            "document",
+            self.model_config,
+            media_io_kwargs,
+            self.renderer.mm_processor,
         )
         prompts = data_1 + data_2
         ctx.n_queries = len(data_1)
@@ -354,10 +362,18 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
             prompt_extras.get("media_io_kwargs"),
         )
         data_1 = score_data_to_prompts(
-            scoring_data.data_1, "query", self.model_config, media_io_kwargs
+            scoring_data.data_1,
+            "query",
+            self.model_config,
+            media_io_kwargs,
+            self.renderer.mm_processor,
         )
         data_2 = score_data_to_prompts(
-            scoring_data.data_2, "document", self.model_config, media_io_kwargs
+            scoring_data.data_2,
+            "document",
+            self.model_config,
+            media_io_kwargs,
+            self.renderer.mm_processor,
         )
         prompts = data_1 + data_2
 
@@ -844,7 +860,12 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             )
 
         conversation, mm_data, mm_uuids = parse_score_messages(
-            data_1, data_2, model_config, content_format, media_io_kwargs
+            data_1,
+            data_2,
+            model_config,
+            content_format,
+            media_io_kwargs,
+            self.renderer.mm_processor,
         )
 
         # Limit text before composing the pair, preserving image blocks.
@@ -942,7 +963,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 prompt_inputs = tokenizer(full_prompt, **encode_kwargs)
             except ChatTemplateResolutionError:
                 conversation, mm_data, mm_uuids = parse_score_messages(
-                    data_1, data_2, model_config, media_io_kwargs=media_io_kwargs
+                    data_1,
+                    data_2,
+                    model_config,
+                    media_io_kwargs=media_io_kwargs,
+                    mm_processor=self.renderer.mm_processor,
                 )
                 prompt_1, prompt_2 = (message["content"] for message in conversation)
                 assert isinstance(prompt_1, str) and isinstance(prompt_2, str)
