@@ -390,11 +390,14 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
     """Maps `ReqMeta.store_job_id` to the number of ranks done with that job."""
 
     completed_saves: dict[int, int] = field(default_factory=dict)
+    read_failures: int = 0
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
     ) -> "MooncakeStoreWorkerMetadata":
         assert isinstance(other, MooncakeStoreWorkerMetadata)
+        # One SDK failure can be reported by every TP rank.
+        self.read_failures = max(self.read_failures, other.read_failures)
         for store_job_id, count in other.completed_saves.items():
             self.completed_saves[store_job_id] = (
                 self.completed_saves.get(store_job_id, 0) + count
