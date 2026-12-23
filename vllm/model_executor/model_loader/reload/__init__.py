@@ -27,7 +27,6 @@ __all__ = [
     "SparsePlan",
     "check_plannable",
     "check_sparse_plannable",
-    "fill_padding_regions",
     "get_padding_specs",
     "load_planned",
     "plan_loads",
@@ -53,7 +52,6 @@ from .lifecycle import (
 )
 from .padding import (
     PaddingSpec,
-    fill_padding_regions,
     get_padding_specs,
     set_padding_specs,
 )

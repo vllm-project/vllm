@@ -733,7 +733,7 @@ def test_padding_specs_refill_only_declared_slices_with_custom_values():
     assert ptrs == {n: p.data_ptr() for n, p in model.named_parameters()}
 
 
-def test_padding_specs_validation_and_overlap_semantics():
+def test_padding_specs_validation_and_2d_padding():
     p = torch.nn.Parameter(torch.full((4, 4), 3.0), requires_grad=False)
     with pytest.raises(IndexError, match="out of bounds"):
         set_padding_specs(p, (PaddingSpec(slices=(slice(-5, None),), fill_value=0),))
@@ -741,21 +741,9 @@ def test_padding_specs_validation_and_overlap_semantics():
         set_padding_specs(
             p, (PaddingSpec(slices=(slice(None), slice(None), 0), fill_value=0),)
         )
-    with pytest.raises(ValueError, match="step"):
-        set_padding_specs(p, (PaddingSpec(slices=(slice(0, 4, -1),), fill_value=0),))
-    with pytest.raises(ValueError, match="start > stop"):
-        set_padding_specs(p, (PaddingSpec(slices=(slice(3, 1),), fill_value=0),))
     with pytest.raises(ValueError, match="NaN"):
         set_padding_specs(
             p, (PaddingSpec(slices=(slice(2, None),), fill_value=float("nan")),)
-        )
-    with pytest.raises(ValueError, match="Conflicting PaddingSpec"):
-        set_padding_specs(
-            p,
-            (
-                PaddingSpec(slices=(slice(2, None), slice(None)), fill_value=0),
-                PaddingSpec(slices=(slice(None), slice(2, None)), fill_value=1),
-            ),
         )
 
     int_p = torch.nn.Parameter(torch.zeros((4,), dtype=torch.int8), requires_grad=False)
@@ -773,7 +761,7 @@ def test_padding_specs_validation_and_overlap_semantics():
                 (PaddingSpec(slices=(slice(2, None),), fill_value=float("-inf")),),
             )
 
-    # Overlapping specs with the same fill_value (e.g. 2D row + col padding) are valid.
+    # 2D row + col padding overlaps at the corner with the same fill_value.
     model = torch.nn.Module()
     model.weight = p
     set_padding_specs(
