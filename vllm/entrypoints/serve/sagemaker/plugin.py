@@ -16,7 +16,7 @@ from vllm.entrypoints.serve.sagemaker.api_router import (
 )
 
 
-class SageMakerEndpointPlugin:
+class SageMakerEndpointPlugin:  # unref: ignore[unused-class]
     """Built-in endpoint plugin for AWS SageMaker hosting contracts."""
 
     name = "sagemaker"
