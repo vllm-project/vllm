@@ -4,20 +4,60 @@
 
 from functools import cache
 
-import cutlass
-import cutlass.cute as cute
 import torch
-from cutlass import Int32, Int64, Uint8
+
+from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_cutedsl
 
 
-def _elem(dtype, addr):
-    return cute.make_tensor(
-        cute.make_ptr(dtype, addr, cute.AddressSpace.gmem), cute.make_layout(1)
-    )
+def try_cute_map_and_record(
+    ids: torch.Tensor,
+    mapping: torch.Tensor,
+    load: torch.Tensor,
+    record: torch.Tensor,
+    limit: torch.Tensor | None,
+) -> torch.Tensor | None:
+    if (
+        torch.compiler.is_compiling()
+        or ids.dtype != torch.int32
+        or ids.ndim != 2
+        or ids.shape[1] not in (6, 8)
+        or ids.shape[0] == 0
+        or mapping.shape not in ((256, 1), (384, 1))
+        or load.shape != (mapping.shape[0],)
+        or mapping.dtype != torch.int64
+        or load.dtype != torch.int32
+        or record.dtype != torch.bool
+        or not ids.is_contiguous()
+        or not mapping.is_contiguous()
+        or not load.is_contiguous()
+        or not ids.is_cuda
+        or not current_platform.is_cuda()
+        or not (ids.device == mapping.device == load.device == record.device)
+        or (
+            limit is not None
+            and (limit.dtype != torch.int32 or limit.device != ids.device)
+        )
+        or not has_cutedsl()
+    ):
+        return None
+
+    out = torch.empty_like(ids)
+    map_and_record(ids, mapping, out, load, record, limit)
+    return out
 
 
 @cache
 def _compile_kernel(num_experts: int, top_k: int):
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64, Uint8
+
+    def _elem(dtype, addr):
+        return cute.make_tensor(
+            cute.make_ptr(dtype, addr, cute.AddressSpace.gmem), cute.make_layout(1)
+        )
+
     @cute.kernel
     def route(
         load: cute.Tensor,
