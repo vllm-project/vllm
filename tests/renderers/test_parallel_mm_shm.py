@@ -354,6 +354,7 @@ def test_processor_only_cache_pin_survives_concurrent_eviction():
                 cached[0]["pixel_values"].data, item_a["pixel_values"].data
             )
             merged, _ = cache.get_and_update_item(None, "k1")
+            assert merged is not None
             assert torch.equal(merged["pixel_values"].data, item_a["pixel_values"].data)
         except BaseException as exc:
             errors.append(exc)
@@ -526,7 +527,7 @@ def test_numba_workqueue_threading_layer_serializes_concurrent_threads():
     assert errors == []
     assert max_active == 1
     assert os.environ.get("NUMBA_THREADING_LAYER") == prev_env
-    assert numba.config.THREADING_LAYER == prev_cfg
+    assert prev_cfg == numba.config.THREADING_LAYER
 
 
 def test_audio_resampler_torchaudio_concurrent_preserves_mkldnn():
