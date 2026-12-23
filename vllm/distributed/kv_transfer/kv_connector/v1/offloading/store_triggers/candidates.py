@@ -383,17 +383,18 @@ def iter_store_chunks(
         start = chunk_idx * blocks_per_chunk
         if block_ids[start + blocks_per_chunk - 1] == 0:
             continue
-        # The mask is relative to the selected range. A null page outside
-        # the reachable window is a placeholder, not a missing KV block.
+        # A null page is a placeholder for a block this request can no longer
+        # need. The chunk is still stored under its normal key, so any other
+        # request whose sliding window overlaps the chunk loads it wholesale —
+        # including readers with a shorter prefix whose window starts earlier
+        # and still needs that page. Keep a chunk only when every page is live,
+        # so no reader can hit a block no request ever wrote.
         offset = (chunk_idx - start_chunk_idx) * blocks_per_chunk
         if block_mask is not None and not any(
             block_mask[offset + b] for b in range(blocks_per_chunk)
         ):
             continue
-        if any(
-            block_ids[start + b] == 0 and (block_mask is None or block_mask[offset + b])
-            for b in range(blocks_per_chunk)
-        ):
+        if any(block_ids[start + b] == 0 for b in range(blocks_per_chunk)):
             continue
         yield chunk_idx
 
