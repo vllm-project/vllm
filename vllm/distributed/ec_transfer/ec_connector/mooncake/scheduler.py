@@ -639,6 +639,7 @@ class ECMooncakeScheduler:
         reset concurrency-safe.
         """
         self._local_cache.clear()
+        self._kept.clear()
         self._transfers.invalidate_local(time.monotonic())
         self._scheduler_pending_work = False
         self._pushes_to_prepare.clear()

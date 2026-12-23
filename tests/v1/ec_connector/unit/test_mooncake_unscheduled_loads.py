@@ -570,6 +570,27 @@ def test_keep_from_before_a_cache_reset_does_not_copy_a_new_load(ec):
     assert ec.encoder_cache == {}
 
 
+def test_keep_from_before_a_cache_reset_does_not_free_a_slot_a_request_needs(ec):
+    _schedule_and_finish(ec, "r1", ("h1", 1))
+    ec.sched.reset()
+    ec.worker.reset()
+    ec.encoder_cache.clear()
+
+    waiting = _request("r2", ("h1", "t2"))
+    ec.push("t2", "h1", 2)
+    assert not ec.sched.ensure_cache_available(waiting, 0)
+    ec.sched.update_state_after_alloc(_request("r3", ("h1", None)), 0)
+    ec.step()
+    ec.push("t4", "h4", 4)
+    ec.reserve("t5", "h5")
+
+    ec.step(freed=["h1"])
+    assert not ec.sched.ensure_cache_available(waiting, 0)
+    ec.step()
+    assert not ec.sched.take_unavailable_requests()
+    assert torch.equal(ec.encoder_cache["h1"], _full(2))
+
+
 def test_worker_keeps_an_entry_the_receive_buffer_does_not_own(ec):
     req = _request("r", ("h1", "t1"), ("h2", "t2"))
     ec.push("t1", "h1")
