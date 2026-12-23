@@ -116,8 +116,10 @@ def test_unsupported_gpu_and_flydsl_target(monkeypatch, cdna, name, target, want
     except RuntimeError:
         pytest.skip("FlyDSL finds no ROCm GPU here and FLYDSL_GPU_ARCH is not set")
 
+    name_reads = []
+
     def device_name(device_id=0):
-        assert name is not None, "gfx950 must not need the device name"
+        name_reads.append(device_id)
         if isinstance(name, Exception):
             raise name
         return name
@@ -130,6 +132,8 @@ def test_unsupported_gpu_and_flydsl_target(monkeypatch, cdna, name, target, want
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
     monkeypatch.setattr(arch, "target_arch", lambda: target)
     reasons = runtime.unsupported(_vllm_config())
+    if cdna == 4:
+        assert name_reads == [], "gfx950 must not need the device name"
     if want is None:
         assert reasons == []
     else:
