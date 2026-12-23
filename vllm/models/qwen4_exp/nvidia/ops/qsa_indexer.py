@@ -13,6 +13,8 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
 from vllm.utils.math_utils import round_up
 
+from .qsa_packed_rows import _load_qat_rows
+
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
 
@@ -89,16 +91,28 @@ def _qsa_mqa_paged_uniform_kernel(
             mask=live,
             other=0,
         )
-        keys = tl.load(
-            k_cache_ptr
-            + physical_page[:, None].to(tl.int64) * stride_cache_block
-            + page_offset[:, None] * stride_cache_token
-            + dims[None, :],
-            mask=live[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0.0,
-            eviction_policy="evict_first",
-        )
-        scores = tl.dot(keys, query, out_dtype=tl.float32)
+        if tl.constexpr(k_cache_ptr.dtype.element_ty == tl.uint8):
+            rows_ptr = (
+                k_cache_ptr
+                + physical_page.to(tl.int64) * stride_cache_block
+                + page_offset * stride_cache_token
+            )
+            even, odd = _load_qat_rows(rows_ptr, live, HEAD_DIM, True)
+            keys = tl.interleave(even, odd)
+        else:
+            keys = tl.load(
+                k_cache_ptr
+                + physical_page[:, None].to(tl.int64) * stride_cache_block
+                + page_offset[:, None] * stride_cache_token
+                + dims[None, :],
+                mask=live[:, None] & (dims[None, :] < HEAD_DIM),
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+        if tl.constexpr(k_cache_ptr.dtype.element_ty == tl.uint8):
+            scores = tl.dot(keys, query.to(tl.float16), out_dtype=tl.float32)
+        else:
+            scores = tl.dot(keys, query, out_dtype=tl.float32)
         scores = tl.where(valid_query[None, :], tl.maximum(scores, 0.0), 0.0)
         scores = tl.reshape(
             scores,
@@ -205,19 +219,31 @@ def _qsa_mqa_paged_prefill_kernel(
             mask=live,
             other=0,
         )
-        keys = tl.load(
-            k_cache_ptr
-            + physical_page[:, None].to(tl.int64) * stride_cache_block
-            + page_offset[:, None] * stride_cache_token
-            + dims[None, :],
-            mask=live[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0.0,
-            eviction_policy="evict_first",
-        )
+        if tl.constexpr(k_cache_ptr.dtype.element_ty == tl.uint8):
+            rows_ptr = (
+                k_cache_ptr
+                + physical_page.to(tl.int64) * stride_cache_block
+                + page_offset * stride_cache_token
+            )
+            even, odd = _load_qat_rows(rows_ptr, live, HEAD_DIM, True)
+            keys = tl.interleave(even, odd)
+        else:
+            keys = tl.load(
+                k_cache_ptr
+                + physical_page[:, None].to(tl.int64) * stride_cache_block
+                + page_offset[:, None] * stride_cache_token
+                + dims[None, :],
+                mask=live[:, None] & (dims[None, :] < HEAD_DIM),
+                other=0.0,
+                eviction_policy="evict_first",
+            )
         # With an fp8 cache, SM90 lowers this dot to reduced-precision wgmma
         # accumulation; SM100 tcgen05 accumulates in fp32. The SM90 error
         # (~1e-4 relative) is far below the e4m3 quantization noise floor.
-        scores = tl.dot(keys, query, out_dtype=tl.float32)
+        if tl.constexpr(k_cache_ptr.dtype.element_ty == tl.uint8):
+            scores = tl.dot(keys, query.to(tl.float16), out_dtype=tl.float32)
+        else:
+            scores = tl.dot(keys, query, out_dtype=tl.float32)
         scores = tl.reshape(scores, (BLOCK_N, TILE_R, NUM_HEADS_PADDED))
         score = tl.sum(tl.maximum(scores, 0.0), axis=2)
         store_mask = (
@@ -337,6 +363,7 @@ def warmup_qsa_mqa_paged_decode(
     """Compile every reachable decode specialization without launching it."""
     page_size = k_cache.shape[1]
     page_table_width = page_table.shape[1]
+    block_n = 32 if k_cache.dtype == torch.uint8 else _DECODE_BLOCK_N
     columns = page_table_width * page_size
     profiles = _qsa_decode_warmup_profiles(
         max_decode_query_len,
@@ -357,7 +384,7 @@ def warmup_qsa_mqa_paged_decode(
     for decode_query_len, num_requests in profiles:
         num_rows = decode_query_len * num_requests
         q_ptr = TritonWarmupTensor(
-            k_cache.dtype,
+            torch.float8_e4m3fn if k_cache.dtype == torch.uint8 else k_cache.dtype,
             shape=(num_rows, num_heads, head_dim),
         )
         logits_ptr = TritonWarmupTensor(
@@ -383,15 +410,15 @@ def warmup_qsa_mqa_paged_decode(
             NUM_HEADS=num_heads,
             HEAD_DIM=head_dim,
             DECODE_QUERY_LEN=decode_query_len,
-            BLOCK_N=_DECODE_BLOCK_N,
+            BLOCK_N=block_n,
             TILES_PER_PROG=tiles_per_program,
             STAGES=2,
             launch_pdl=use_pdl,
             # tuned on GB300
-            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+            num_warps=2 if k_cache.dtype == torch.bfloat16 else 1,
             grid=(
                 num_requests,
-                triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+                triton.cdiv(columns, block_n * tiles_per_program),
             ),
         )
     return profiles
@@ -421,7 +448,9 @@ def _prefill_logits(
         num_queries, logits_width
     )
 
-    if current_platform.is_device_capability_family(100):
+    if k_cache.dtype == torch.uint8:
+        TILE_R, STAGES, num_warps = 16, 1, 4
+    elif current_platform.is_device_capability_family(100):
         # tuned on GB300
         if k_cache.dtype == torch.float8_e4m3fn:
             TILE_R, STAGES, num_warps = 32, 2, 8
@@ -430,8 +459,8 @@ def _prefill_logits(
     else:
         # safe default for non-SM100 GPUs (fits in 99 KiB smem without spills)
         TILE_R, STAGES, num_warps = 32, 2, 8
-    BLOCK_N = 64
-    K_TILES = 16
+    BLOCK_N = 128 if k_cache.dtype == torch.uint8 else 64
+    K_TILES = 1 if k_cache.dtype == torch.uint8 else 16
     grid = (
         page_table.shape[0],
         triton.cdiv(min(num_queries, max_query_len), TILE_R),
@@ -647,18 +676,24 @@ def qsa_select_paged_decode(
     assert token_topk % compress_ratio == 0
     assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
     assert decode_query_len > 0 and q.shape[0] % decode_query_len == 0
-    assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
+    assert q.dtype == k_cache.dtype or (
+        q.dtype == torch.float8_e4m3fn
+        and k_cache.dtype == torch.uint8
+        and k_cache.shape[-1] == 72
+        and q.shape[-1] == 128
+    )
     num_requests = q.shape[0] // decode_query_len
     assert page_table.shape[0] == num_requests
     assert visible_blocks.shape == (q.shape[0],)
 
+    block_n = 32 if k_cache.dtype == torch.uint8 else _DECODE_BLOCK_N
     columns = page_table.shape[1] * k_cache.shape[1]
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
     tiles_per_program = _decode_tiles_per_program(num_requests, columns)
     use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
     grid = (
         num_requests,
-        triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+        triton.cdiv(columns, block_n * tiles_per_program),
     )
     _qsa_mqa_paged_uniform_kernel[grid](
         q,
@@ -675,12 +710,12 @@ def qsa_select_paged_decode(
         NUM_HEADS=q.shape[1],
         HEAD_DIM=q.shape[2],
         DECODE_QUERY_LEN=decode_query_len,
-        BLOCK_N=_DECODE_BLOCK_N,
+        BLOCK_N=block_n,
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
         launch_pdl=use_pdl,
         # tuned on GB300
-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+        num_warps=2 if k_cache.dtype == torch.bfloat16 else 1,
     )
     _topk(
         logits,
@@ -727,7 +762,12 @@ def qsa_select_paged_prefill(
     """
     assert token_topk % compress_ratio == 0
     assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
-    assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
+    assert q.dtype == k_cache.dtype or (
+        q.dtype == torch.float8_e4m3fn
+        and k_cache.dtype == torch.uint8
+        and k_cache.shape[-1] == 72
+        and q.shape[-1] == 128
+    )
     rows = q.shape[0]
     logits_width = qsa_prefill_logits_width(
         max_seq_len, compress_ratio, page_table.shape[1] * k_cache.shape[1]

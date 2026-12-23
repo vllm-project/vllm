@@ -227,3 +227,18 @@ if __name__ == "__main__":
 ```
 
 For more detailed and up-to-date examples, see the [`llm-compressor` official examples](https://github.com/vllm-project/llm-compressor/tree/main/examples/quantization_kv_cache).
+
+## Qwen4Exp QSA indexer cache on NVIDIA SM12x
+
+Use `--attention-config '{"indexer_kv_dtype":"nvfp4"}'` to pack the pooled
+index keys on SM12x GPUs. This option requires fused QSA preparation, four
+index query heads, a single index key head, head dimension 128 and a
+compression ratio of four. The default indexer setting is unchanged.
+
+Each completed four-token group uses 64 bytes of E2M1 values and eight
+E4M3 scale bytes, compared with 128 bytes for an FP8 index key. Queries
+remain FP8. The unpooled keys and the main attention KV cache keep their
+existing precision. The saving applies only to the pooled index keys.
+A fixed cache budget can provide more capacity without reducing the GPU
+allocation. Quantization may change which blocks are selected and thus
+the generated tokens. Check accuracy and latency on your target workload.
