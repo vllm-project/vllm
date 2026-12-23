@@ -960,7 +960,7 @@ class MonoDecodeLayer:
         """Whether a whole layer's step, past the rows its attention takes, runs
         vLLM's attention and the FFN launch: `wo_b`'s output stays unreduced."""
         return (
-            not (self.ffn_only or self.draft)
+            not self.ffn_only
             and _max_rows() < rows <= _ffn_max_rows()
             and self._decode_step(layer, rows, _ffn_max_rows())[0] is None
         )
