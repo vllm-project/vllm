@@ -47,7 +47,6 @@ from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops.pcp import maybe_gather_mla_latent_cache_inputs
-from vllm.v1.attention.ops.shardq import ATTENTION_ONLY
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 if TYPE_CHECKING:
@@ -130,17 +129,16 @@ class DeepseekV32Indexer(nn.Module):
 
 def _local_query_tokens(metadata: "MLACommonMetadata | None") -> int | None:
     prefill_batch = getattr(metadata, "prefill_batch", None)
-    exchange = prefill_batch.exchange if prefill_batch is not None else None
-    if exchange is not None and ParallelGroup.Q_PROJ in exchange.token_sharded_groups:
-        return exchange.common_attn_metadata.num_actual_tokens
+    if prefill_batch is not None and prefill_batch.exchange.sequence_parallel:
+        return prefill_batch.exchange.local_token_ids.shape[0]
     return None
 
 
-def _prefill_groups(config: VllmConfig) -> frozenset[ParallelGroup]:
+def _use_sp_shardq(config: VllmConfig) -> bool:
     parallel = config.parallel_config
     q_pcp = parallel.for_group(ParallelGroup.Q_PROJ).prefill_context_parallel_size
     if q_pcp == parallel.prefill_context_parallel_size:
-        return ATTENTION_ONLY
+        return False
     if parallel.max_dcp_size > 1:
         raise ValueError("pcp.q_proj cannot be combined with DCP.")
     tp = parallel.tensor_parallel_size
@@ -156,8 +154,8 @@ def _prefill_groups(config: VllmConfig) -> frozenset[ParallelGroup]:
         logger.warning_once(
             "Ignoring -pcp.q_proj. It requires CUDA, PP=1 and no HiSparse or LoRA."
         )
-        return ATTENTION_ONLY
-    return ATTENTION_ONLY | {ParallelGroup.Q_PROJ}
+        return False
+    return True
 
 
 class _ReplicatedQProjection(ColumnParallelLinear):
@@ -191,7 +189,7 @@ class DeepseekV32Attention(MLAAttention):
         attn_backend: "type | None" = None,
         index_group_builder: "SparseMLAIndexGroupBuilder | None" = None,
     ) -> None:
-        pcp_groups = _prefill_groups(vllm_config)
+        use_sp_shardq = _use_sp_shardq(vllm_config)
         quant_config = vllm_config.quant_config
         cache_config = vllm_config.cache_config
 
@@ -263,11 +261,13 @@ class DeepseekV32Attention(MLAAttention):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             use_sparse=True,
-            pcp_groups=pcp_groups,
             indexer=indexer,
             topk_indices_buffer=topk_indices_buffer,
             index_group_builder=index_group_builder,
             attn_backend=attn_backend,
+            # MTP draft steps reuse each token slot's top-k, which ShardQ's
+            # compact per-rank layout would break. Under DCP only indexer layers
+            # gather their MLA context, so shared-top-k models keep the DCP path.
             shardq_eligible=not is_mtp_layer
             and (
                 vllm_config.parallel_config.decode_context_parallel_size == 1
@@ -275,11 +275,14 @@ class DeepseekV32Attention(MLAAttention):
             ),
         )
 
+        parallel_config = vllm_config.parallel_config
         self.sequence_parallel_moe = (
-            current_platform.is_cuda()
-            and vllm_config.parallel_config.use_sequence_parallel_moe
+            current_platform.is_cuda() and parallel_config.use_sequence_parallel_moe
         )
         self.num_local_heads = num_local_heads
+        self.use_sp_shardq = self.use_shardq and use_sp_shardq
+        if indexer is not None:
+            indexer.k_cache.use_sp_shardq = self.use_sp_shardq
         self.qk_head_dim = qk_head_dim
         self.indexer = indexer
         self.topk_indices_buffer = topk_indices_buffer
@@ -312,15 +315,14 @@ class DeepseekV32Attention(MLAAttention):
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
         self.q_a_layernorm = RMSNorm(q_lora_rank, eps=config.rms_norm_eps)
-        replicate_q = ParallelGroup.Q_PROJ in self.token_sharded_groups
-        q_proj = _ReplicatedQProjection if replicate_q else ColumnParallelLinear
+        q_proj = _ReplicatedQProjection if self.use_sp_shardq else ColumnParallelLinear
         self.q_b_proj = q_proj(
             q_lora_rank,
             num_heads * qk_head_dim,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.q_b_proj",
-            disable_tp=replicate_q,
+            disable_tp=self.use_sp_shardq,
         )
         self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=config.rms_norm_eps)
 
@@ -361,7 +363,7 @@ class DeepseekV32Attention(MLAAttention):
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
-        if isinstance(self.q_b_proj, _ReplicatedQProjection):
+        if self.use_sp_shardq:
             replace_parameter(
                 self,
                 "W_UK_T_sp",

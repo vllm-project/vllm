@@ -125,6 +125,7 @@ def _run(monkeypatch, cache, batch=None, tokens=None, cand=None, write=False):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
 
     ratio, q, weights, kv, _, _ = cache
+    indices = None if tokens is None else torch.from_numpy(tokens).cuda()
     chunks = _chunks(cache, np.arange(ROWS) if tokens is None else tokens)
     metadata = DeepseekV32IndexerMetadata(
         seq_lens=torch.empty(0, device="cuda"),
@@ -134,8 +135,9 @@ def _run(monkeypatch, cache, batch=None, tokens=None, cand=None, write=False):
         num_decode_tokens=0,
         num_prefills=len(REQUESTS),
         num_prefill_tokens=ROWS,
-        prefill=DeepseekV32IndexerPrefillMetadata(chunks),
-        attention_pcp=batch,
+        prefill=DeepseekV32IndexerPrefillMetadata(
+            chunks, shardq_gather_indices=indices, shardq_split=batch
+        ),
     )
     context = SimpleNamespace(
         attn_metadata={PREFIX: metadata},
@@ -194,7 +196,6 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
             num_decode_tokens=0,
             num_tokens_per_rank=counts.tolist(),
             token_ids=torch.from_numpy(token_ids).cuda(),
-            query_rows=mine,
         )
         gathered: list[torch.Tensor] = []
 

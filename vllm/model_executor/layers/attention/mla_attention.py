@@ -313,7 +313,6 @@ from vllm.v1.attention.ops.pcp import (
     maybe_gather_mla_latent_cache_inputs,
 )
 from vllm.v1.attention.ops.shardq import (
-    ATTENTION_ONLY,
     AttentionPCPBatch,
     allocate_shardq_buffers,
     remap_parallelism,
@@ -510,12 +509,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         topk_indices_buffer: torch.Tensor | None = None,
         index_group_builder: "SparseMLAIndexGroupBuilder | None" = None,
         non_causal_multi_token_decode: bool = False,
+        shardq_eligible: bool = False,
         sliding_window: int | None = None,
         prefill_backend_cls: type[MLAPrefillBackend] | None = None,
         kv_sharing_target_layer_name: str | None = None,
         writes_shared_kv_cache: bool = False,
-        shardq_eligible: bool = False,
-        pcp_groups: frozenset[ParallelGroup] = ATTENTION_ONLY,
         q_proj: nn.Module | None = None,
         **extra_impl_args,
     ):
@@ -540,8 +538,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.num_kv_heads = 1
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
 
-        vllm_config = get_current_vllm_config()
-        parallel_config = vllm_config.parallel_config
         if cache_config is not None:
             kv_cache_dtype: CacheDType | str = cache_config.cache_dtype
         else:
@@ -621,7 +617,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 or self.attn_backend.get_name() == "FLASHINFER"
             )
         ):
-            model_config = vllm_config.model_config
+            model_config = get_current_vllm_config().model_config
             if model_config is not None and model_config.is_hybrid:
                 raise ValueError(
                     "Prefix caching with batch invariance is not supported for "
@@ -673,26 +669,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             and isinstance(q_proj, ColumnParallelLinear)
             and q_proj.tp_size < kv_b_proj.tp_size
         )
-        self.token_sharded_groups: frozenset[ParallelGroup] = frozenset()
+        # ShardQ (see vllm.v1.attention.ops.shardq), if the impl supports it.
+        self.use_shardq = shardq_eligible and impl.use_shardq
+        impl.use_shardq = self.use_shardq
+        # Indexer cache bytes per token, for DCP ShardQ (0: no indexer).
         self.shardq_index_entry_bytes = 0
-        indexer_cache = getattr(indexer, "k_cache", None)
-        impl.use_shardq = shardq_eligible and impl.use_shardq
-        if impl.use_shardq:
+        if self.use_shardq:
             self.parallel_group = ParallelGroup.ATTENTION
-            sizes = parallel_config.prefill_context_parallel_group_sizes
-            self.token_sharded_groups = pcp_groups
-            logger.info_once(
-                "Sharding sparse MLA prefill steps of >= %d tokens across %d TP "
-                "ranks for %s.",
-                vllm_config.attention_config.sparse_mla_shard_q_min_tokens,
-                sizes[ParallelGroup.ATTENTION],
-                ", ".join(sorted(self.token_sharded_groups)),
-            )
-            if indexer_cache is not None:
-                indexer_cache.token_sharded_groups = self.token_sharded_groups
-                if impl.dcp_world_size > 1:
-                    indexer_cache.shardq_layer_name = self.layer_name
-                    self.shardq_index_entry_bytes = indexer_cache.head_dim
+            vllm_config = get_current_vllm_config()
             dtype = vllm_config.model_config.dtype
             fp8_query = (
                 is_quantized_kv_cache(self.kv_cache_dtype)
@@ -706,6 +690,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 current_platform.fp8_dtype() if fp8_query else dtype,
                 dtype,
             )
+            # The indexer follows the split (skip-topk layers have none).
+            indexer_op = getattr(indexer, "indexer_op", None)
+            if indexer_op is not None:
+                indexer_op.k_cache.use_shardq = True
+                # Under DCP the indexer gathers this layer's context too.
+                indexer_op.k_cache.shardq_layer_name = self.layer_name
+                self.shardq_index_entry_bytes = indexer_op.k_cache.head_dim
         index_group = getattr(impl, "index_group", None)
         self.hisparse_cache = (
             index_group.cache(cast(Any, impl).index_group_index)
@@ -729,6 +720,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         kv_b_proj.is_mla_kv_b_proj = True
         self.use_direct_call = not current_platform.opaque_attention_op()
 
+        vllm_config = get_current_vllm_config()
+        parallel_config = vllm_config.parallel_config
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
         compilation_config = vllm_config.compilation_config
@@ -796,6 +789,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
                 _COMPRESSED_SLOT_MAPPING_KERNEL.register_warmup()
                 _PREPARE_UNIFORM_DECODE_KERNEL.register_warmup()
+                indexer_cache = getattr(indexer, "k_cache", None)
                 _BUILD_PREFILL_CHUNK_METADATA_KERNEL.register_warmup(
                     vllm_config, getattr(indexer_cache, "parallel_group", None)
                 )
@@ -884,6 +878,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
             and not self.impl.is_sparse
             and not self.use_pcp
+            and not self.use_shardq
             and self.hisparse_cache is None
             and rocm_aiter_ops.is_fused_bf16_bmm_rope_cat_quant_pad_cache_mla_tuned(
                 self.num_heads, self.kv_lora_rank, self.qk_nope_head_dim
@@ -968,7 +963,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k = like.new_empty((*shape, self.qk_nope_head_dim + self.qk_rope_head_dim))
         del kv_nope, k
         self.impl.reserve_workspace()
-        if self.token_sharded_groups and self.impl.dcp_world_size > 1:
+        if self.use_shardq and self.impl.dcp_world_size > 1:
             from vllm.v1.attention.ops.dcp_shardq.context import reserve_dcp_shardq
 
             reserve_dcp_shardq(self, like.device)
@@ -1522,7 +1517,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             if q.shape[0] > self.dcp_manager.direct_query_gather_max_tokens:
                 return None
             # DCP ShardQ steps do not gather the query.
-            if getattr(attn_metadata, "prefill_batch", None) is not None:
+            if getattr(attn_metadata, "dcp_gathered_context", None) is not None:
                 return None
         if self.writes_kv_cache:
             torch.ops.vllm.unified_mla_kv_cache_update(
@@ -2309,7 +2304,13 @@ class MLACommonMetadata(AttentionMetadata, Generic[D]):
 
     prefill: MLACommonPrefillMetadata | None = None
     decode: D | None = None
-    prefill_batch: "PrefillBatch | None" = None
+    # Set on token-sharded TP prefill steps (see vllm.v1.attention.ops.shardq).
+    prefill_batch: PrefillBatch | None = None
+
+    @property
+    def dcp_gathered_context(self) -> "DcpShardQContext | None":
+        """The gathered context of a DCP ShardQ step, or None."""
+        return None if self.prefill_batch is None else self.prefill_batch.context
 
     def __post_init__(self):
         if self.head_dim is not None and not MLACommonBackend.supports_head_size(

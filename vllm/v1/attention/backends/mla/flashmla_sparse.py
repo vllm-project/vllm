@@ -755,41 +755,28 @@ class FlashMLASparseMetadataBuilder(
         fast_build: bool = False,
     ) -> FlashMLASparseMetadata:
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        prefill_batch = metadata.prefill_batch
-        if (
-            prefill_batch is not None
-            and not metadata.fp8_use_mixed_batch
-            and self.use_fp8_kv_cache
-        ):
-            local = prefill_batch.attn_metadata
-            assert isinstance(local, FlashMLASparseMetadata)
-            local.fp8_extra_metadata = self._build_fp8_separate_prefill_decode_local(
-                common_attn_metadata, metadata
-            )
-        return metadata
-
-    def _build_batch(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-        separate_prefill_start: int | None = None,
-        prefill_topk_start: int | None = None,
-    ) -> FlashMLASparseMetadata:
-        metadata = super()._build_batch(
-            common_prefix_len,
-            common_attn_metadata,
-            fast_build,
-            separate_prefill_start,
-            prefill_topk_start,
-        )
         metadata.fp8_use_mixed_batch = self.fp8_use_mixed_batch
         if self.use_fp8_kv_cache:
-            if metadata.fp8_use_mixed_batch:
-                metadata.fp8_extra_metadata = self._build_fp8_mixed_decode_prefill()
-            elif prefill_topk_start is None:
-                metadata.fp8_extra_metadata = self._build_fp8_separate_prefill_decode(
+            metadata.fp8_extra_metadata = (
+                self._build_fp8_mixed_decode_prefill()
+                if self.fp8_use_mixed_batch
+                else self._build_fp8_separate_prefill_decode(
                     common_attn_metadata, metadata
+                )
+            )
+        if metadata.prefill_batch is not None:
+            # These tokens run in their own kernel call, with all heads, so they
+            # need their own metadata.
+            local = metadata.prefill_batch.attn_metadata
+            assert isinstance(local, FlashMLASparseMetadata)
+            local.fp8_use_mixed_batch = self.fp8_use_mixed_batch
+            if self.use_fp8_kv_cache:
+                local.fp8_extra_metadata = (
+                    self._build_fp8_mixed_decode_prefill()
+                    if self.fp8_use_mixed_batch
+                    else self._build_fp8_separate_prefill_decode_local(
+                        common_attn_metadata, metadata
+                    )
                 )
         return metadata
 
@@ -1063,7 +1050,6 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             == topk_indices.shape[0]
         )
         uses_host_cache = isinstance(index_group, HiSparseMLAIndexGroup)
-        # Prefill rows attending as their own batch convert per layer.
         if self.dcp_world_size > 1:
             # The indexer emits global token ids; keep this rank's shard and
             # pack its local slots to the front of each row for topk_length.
@@ -1079,7 +1065,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 NUM_TOPK_TOKENS=topk_indices.shape[1],
                 return_valid_counts=True,
             )
-        elif not uses_host_cache and decode_only and not attn_metadata.topk_start:
+        elif not uses_host_cache and decode_only:
             topk_indices, topk_length = self._convert_logical_to_physical_topk(
                 topk_indices,
                 attn_metadata,
@@ -1242,18 +1228,14 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         )
         if self.pcp_dcp_kv_gather:
             pass
-        elif (
-            num_prefill_tokens == 0
-            and not uses_host_cache
-            and not attn_metadata.topk_start
-        ):
+        elif num_prefill_tokens == 0 and not uses_host_cache:
             topk_indices, topk_length = self._convert_logical_to_physical_topk(
                 topk_indices,
                 attn_metadata,
                 block_stride_rows=block_stride_rows,
                 return_valid_counts=True,
             )
-        elif num_prefill_tokens > 0 or attn_metadata.topk_start:
+        elif num_prefill_tokens > 0:
             topk_indices, topk_length = triton_convert_req_index_to_global_index(
                 attn_metadata.req_id_per_token[: topk_indices.shape[0]],
                 attn_metadata.block_table,
@@ -1468,8 +1450,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 == attn_metadata.num_actual_tokens
                 == topk_indices.shape[0]
             )
-            # Prefill rows attending as their own batch convert per layer.
-            if decode_only and not attn_metadata.topk_start:
+            if decode_only:
                 topk_indices = self._convert_logical_to_physical_topk(
                     topk_indices,
                     attn_metadata,
