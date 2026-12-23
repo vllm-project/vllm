@@ -591,6 +591,10 @@ def test_fail_closed_cases():
     )
     asym_kv_cache = torch.zeros(NUM_BLOCKS, 2, 4, 192 + 128, dtype=torch.int8)
     assert _try_mapping(asym_kv_spec, asym_kv_cache, _ctx(0, tp=4, total=8)) is None
+    asym_kv_packed_cache = torch.zeros(NUM_BLOCKS, 2, 4, 2 * 192, dtype=torch.int8)
+    assert (
+        _try_mapping(asym_kv_spec, asym_kv_packed_cache, _ctx(0, tp=4, total=8)) is None
+    )
 
 
 def test_opaque_fallback_places_page_whole():
