@@ -54,7 +54,10 @@ from vllm.tokenizers.hf import HfTokenizer, get_encoding_offsets, maybe_make_thr
 from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
 from vllm.utils.mistral import is_mistral_tokenizer
-from vllm.utils.torch_utils import set_default_torch_num_threads
+from vllm.utils.torch_utils import (
+    mm_processor_omp_num_threads,
+    set_default_torch_num_threads,
+)
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
 from .embed_utils import safe_load_prompt_embeds
@@ -198,7 +201,7 @@ class BaseRenderer(ABC, Generic[_T]):
             self.clear_mm_cache, executor=self._mm_executor
         )
         self._process_multimodal_async = make_async(
-            self._process_multimodal, executor=self._mm_executor
+            self._process_multimodal_for_async, executor=self._mm_executor
         )
         self._safe_load_prompt_embeds_async = make_async(
             safe_load_prompt_embeds, executor=self._executor
@@ -214,6 +217,7 @@ class BaseRenderer(ABC, Generic[_T]):
         self._mm_processor_only_cache: BaseMultiModalProcessorCache | None = None
 
         self._mm_cache_stats: MultiModalCacheStats | None = None
+        self._mm_processor_num_threads: int = 1
 
         if config.model_config.supports_multimodal_inputs:
             # Install the process-global GPU memory pool used to gate
@@ -225,6 +229,10 @@ class BaseRenderer(ABC, Generic[_T]):
                     mm_config.mm_ipc_gpu_memory_gb,
                     config.parallel_config._api_process_count,
                 )
+
+            self._mm_processor_num_threads = mm_processor_omp_num_threads(
+                config.parallel_config._api_process_count
+            )
 
             with set_default_torch_num_threads():
                 self.mm_processor = mm_registry.create_processor(
@@ -1188,6 +1196,26 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return mm_uuid_items
 
+    def _process_multimodal_for_async(
+        self,
+        prompt: list[int],
+        mm_data: MultiModalDataDict,
+        mm_uuids: MultiModalUUIDDict | None,
+        mm_processor_kwargs: Mapping[str, object] | None,
+        media_io_kwargs: Mapping[str, Mapping[str, object]] | None = None,
+        *,
+        skip_mm_cache: bool = False,
+    ) -> "MultiModalInput":
+        return self._process_multimodal(
+            prompt,
+            mm_data,
+            mm_uuids,
+            mm_processor_kwargs,
+            media_io_kwargs,
+            skip_mm_cache=skip_mm_cache,
+            num_threads=self._mm_processor_num_threads,
+        )
+
     def _process_multimodal(
         self,
         prompt: list[int],
@@ -1197,6 +1225,7 @@ class BaseRenderer(ABC, Generic[_T]):
         media_io_kwargs: Mapping[str, Mapping[str, object]] | None = None,
         *,
         skip_mm_cache: bool = False,
+        num_threads: int | None = None,
     ) -> "MultiModalInput":
         self._drain_mm_cache_invalidations()
         mm_processor = self.get_mm_processor()
@@ -1224,7 +1253,7 @@ class BaseRenderer(ABC, Generic[_T]):
         )
         mm_timing_ctx = self._mm_timing_registry.get(mm_req_id)
 
-        with set_default_torch_num_threads():
+        with set_default_torch_num_threads(num_threads):
             mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
 
         if skip_mm_cache:

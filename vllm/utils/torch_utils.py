@@ -259,6 +259,7 @@ def available_cpu_count() -> int:
 # Marks OMP_NUM_THREADS as chosen by vLLM for its worker processes rather than
 # set by the user, so a worker knows it may drop the value once startup is done.
 OMP_NUM_THREADS_SET_BY_VLLM = "VLLM_OMP_NUM_THREADS_SET_BY_VLLM"
+DEFAULT_MM_PROCESSOR_NUM_THREADS = 4
 
 
 def startup_omp_num_threads(num_local_procs: int) -> int:
@@ -271,6 +272,37 @@ def startup_omp_num_threads(num_local_procs: int) -> int:
     other workers sharing the node.
     """
     return max(1, available_cpu_count() // max(1, num_local_procs))
+
+
+def mm_processor_omp_num_threads(num_local_procs: int = 1) -> int:
+    """Thread count for online frontend multimodal preprocessing.
+
+    Online multimodal preprocessing runs on `_mm_executor` outside the engine
+    step hot loop and is CPU-bound (image resize/normalize, audio feature
+    extraction). Uses up to half of each API process's usable CPUs (capped at
+    `DEFAULT_MM_PROCESSOR_NUM_THREADS`) so tokenizer, media I/O, API server,
+    and engine-core tasks keep at least half the CPU budget. Respects an
+    externally-set `OMP_NUM_THREADS` (ignoring values set internally by vLLM
+    for worker startup).
+    """
+    if (
+        omp_num_threads := os.environ.get("OMP_NUM_THREADS")
+    ) is not None and os.environ.get(OMP_NUM_THREADS_SET_BY_VLLM) != "1":
+        try:
+            return max(1, int(omp_num_threads))
+        except ValueError:
+            logger.warning_once(
+                "OMP_NUM_THREADS is invalid; falling back to automatic "
+                "multimodal preprocessing thread budget."
+            )
+
+    return max(
+        1,
+        min(
+            available_cpu_count() // (2 * max(1, num_local_procs)),
+            DEFAULT_MM_PROCESSOR_NUM_THREADS,
+        ),
+    )
 
 
 def set_torch_threads_for_runtime() -> None:
@@ -307,18 +339,42 @@ def set_torch_threads_for_runtime() -> None:
         torch.set_num_threads(1)
 
 
+_torch_num_threads_lock = threading.Lock()
+_torch_num_threads_active: list[int] = []
+_torch_num_threads_saved: int | None = None
+
+
+def _reset_torch_num_threads_after_fork() -> None:
+    global _torch_num_threads_lock, _torch_num_threads_saved
+
+    # A child inherits the thread setting, but not the parent's live scopes.
+    _torch_num_threads_lock = threading.Lock()
+    _torch_num_threads_active.clear()
+    _torch_num_threads_saved = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_torch_num_threads_after_fork)
+
+
 @contextlib.contextmanager
 def set_default_torch_num_threads(num_threads: int | None = None):
     """Sets the default number of threads for PyTorch to the given value.
 
     `None` means using the value of the environment variable `OMP_NUM_THREADS`
     (or `1` if that is not available).
+
+    Thread-safe and nesting-safe: overlapping scopes apply the strictest
+    (minimum) active thread cap and restore the original setting once the
+    last active scope exits.
     """
+    global _torch_num_threads_saved
+
     if num_threads is None:
         num_threads = 1
 
         try:
-            num_threads = int(os.environ["OMP_NUM_THREADS"])
+            num_threads = max(1, int(os.environ["OMP_NUM_THREADS"]))
         except KeyError:
             logger.debug_once(
                 "OMP_NUM_THREADS is not set; defaulting Torch threads to %d.",
@@ -330,13 +386,30 @@ def set_default_torch_num_threads(num_threads: int | None = None):
                 num_threads,
             )
 
-    old_num_threads = torch.get_num_threads()
-    torch.set_num_threads(num_threads)
+    lock = _torch_num_threads_lock
+    with lock:
+        old_num_threads = (
+            torch.get_num_threads() if not _torch_num_threads_active else None
+        )
+        # Only register the scope once the setting succeeds.
+        torch.set_num_threads(min([num_threads, *_torch_num_threads_active]))
+        if old_num_threads is not None:
+            _torch_num_threads_saved = old_num_threads
+        _torch_num_threads_active.append(num_threads)
 
     try:
         yield
     finally:
-        torch.set_num_threads(old_num_threads)
+        # A scope entered before a fork does not belong to the child.
+        if lock is _torch_num_threads_lock:
+            with lock:
+                _torch_num_threads_active.remove(num_threads)
+                if _torch_num_threads_active:
+                    torch.set_num_threads(min(_torch_num_threads_active))
+                elif _torch_num_threads_saved is not None:
+                    saved = _torch_num_threads_saved
+                    _torch_num_threads_saved = None
+                    torch.set_num_threads(saved)
 
 
 @contextlib.contextmanager

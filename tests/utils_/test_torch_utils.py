@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import subprocess
+import sys
+import threading
+
 import numpy as np
 import pytest
 import torch
 
+from vllm.utils import torch_utils
 from vllm.utils.torch_utils import (
+    DEFAULT_MM_PROCESSOR_NUM_THREADS,
     OMP_NUM_THREADS_SET_BY_VLLM,
     LayerName,
     async_tensor_h2d,
@@ -13,7 +19,9 @@ from vllm.utils.torch_utils import (
     current_stream,
     get_kv_cache_torch_dtype,
     is_lossless_cast,
+    mm_processor_omp_num_threads,
     set_default_torch_dtype,
+    set_default_torch_num_threads,
     set_random_seed,
     set_torch_threads_for_runtime,
     startup_omp_num_threads,
@@ -227,6 +235,184 @@ def test_runtime_threads_override_vllm_set_omp_num_threads(
     monkeypatch.setenv(OMP_NUM_THREADS_SET_BY_VLLM, "1")
     torch.set_num_threads(3)
     set_torch_threads_for_runtime()
+    assert torch.get_num_threads() == 1
+
+
+def test_mm_processor_omp_num_threads_auto_caps_and_reserves_headroom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Automatic MM thread budget uses at most half of usable CPUs split across
+    API processes, capped at `DEFAULT_MM_PROCESSOR_NUM_THREADS`."""
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.delenv(OMP_NUM_THREADS_SET_BY_VLLM, raising=False)
+
+    monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 64)
+    assert mm_processor_omp_num_threads(1) == DEFAULT_MM_PROCESSOR_NUM_THREADS
+    assert mm_processor_omp_num_threads(8) == 4
+    assert mm_processor_omp_num_threads(16) == 2
+    assert mm_processor_omp_num_threads(64) == 1
+
+    monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 16)
+    assert mm_processor_omp_num_threads(1) == 4
+    assert mm_processor_omp_num_threads(2) == 4
+    assert mm_processor_omp_num_threads(4) == 2
+
+    monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 4)
+    assert mm_processor_omp_num_threads(1) == 2
+    assert mm_processor_omp_num_threads(2) == 1
+
+
+def test_mm_processor_omp_num_threads_respects_user_omp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """User-set `OMP_NUM_THREADS` wins; vLLM's internal worker value does not."""
+    monkeypatch.delenv(OMP_NUM_THREADS_SET_BY_VLLM, raising=False)
+    monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 16)
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "3")
+    assert mm_processor_omp_num_threads(1) == 3
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    assert mm_processor_omp_num_threads(1) == 1
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "0")
+    assert mm_processor_omp_num_threads(1) == 1
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "64")
+    monkeypatch.setenv(OMP_NUM_THREADS_SET_BY_VLLM, "1")
+    assert mm_processor_omp_num_threads(1) == DEFAULT_MM_PROCESSOR_NUM_THREADS
+
+    monkeypatch.delenv(OMP_NUM_THREADS_SET_BY_VLLM, raising=False)
+    monkeypatch.setenv("OMP_NUM_THREADS", "not-an-int")
+    assert mm_processor_omp_num_threads(1) == DEFAULT_MM_PROCESSOR_NUM_THREADS
+
+
+def test_set_default_torch_num_threads_restores_after_exception(
+    restore_torch_threads,
+) -> None:
+    torch.set_num_threads(1)
+    with (
+        pytest.raises(RuntimeError, match="expected failure"),
+        set_default_torch_num_threads(4),
+    ):
+        assert torch.get_num_threads() == 4
+        raise RuntimeError("expected failure")
+    assert torch.get_num_threads() == 1
+
+
+def test_set_default_torch_num_threads_failed_entry_and_nested_scope(
+    restore_torch_threads,
+) -> None:
+    torch.set_num_threads(2)
+    with pytest.raises(RuntimeError), set_default_torch_num_threads(0):
+        pytest.fail("invalid thread count entered the scope")
+
+    with set_default_torch_num_threads(4):
+        assert torch.get_num_threads() == 4
+        with set_default_torch_num_threads(1):
+            assert torch.get_num_threads() == 1
+        assert torch.get_num_threads() == 4
+        with pytest.raises(RuntimeError), set_default_torch_num_threads(0):
+            pytest.fail("invalid nested thread count entered the scope")
+        assert torch.get_num_threads() == 4
+    assert torch.get_num_threads() == 2
+
+
+@pytest.mark.parametrize("omp", ["0", "-1"])
+def test_set_default_torch_num_threads_nonpositive_omp(
+    restore_torch_threads, monkeypatch: pytest.MonkeyPatch, omp: str
+) -> None:
+    torch.set_num_threads(2)
+    monkeypatch.setenv("OMP_NUM_THREADS", omp)
+    with set_default_torch_num_threads():
+        assert torch.get_num_threads() == 1
+    assert torch.get_num_threads() == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux fork")
+def test_set_default_torch_num_threads_fork_does_not_inherit_parent_scopes():
+    # Use an isolated process so no initialized CUDA or OpenMP work from pytest
+    # is inherited by the forked child.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import multiprocessing as mp
+import torch
+from vllm.utils.torch_utils import set_default_torch_num_threads
+
+def child():
+    torch.set_num_threads(2)
+    with set_default_torch_num_threads(3):
+        assert torch.get_num_threads() == 3
+    assert torch.get_num_threads() == 2
+
+torch.set_num_threads(2)
+with set_default_torch_num_threads(1):
+    p = mp.get_context("fork").Process(target=child)
+    p.start()
+    p.join(timeout=15)
+    if p.is_alive():
+        p.kill()
+        p.join()
+    assert p.exitcode == 0, p.exitcode
+    assert torch.get_num_threads() == 1
+assert torch.get_num_threads() == 2
+""",
+        ],
+        check=True,
+        timeout=60,
+    )
+
+
+@pytest.mark.parametrize("exit_order", ["a_first", "b_first"])
+def test_set_default_torch_num_threads_interleaved_exit_orders(
+    restore_torch_threads, exit_order: str
+) -> None:
+    """Overlapping 4-thread MM preprocessing and 1-thread scopes (e.g. audio
+    resampling) must restore the baseline thread count regardless of exit order."""
+    torch.set_num_threads(1)
+    a_entered = threading.Event()
+    b_entered = threading.Event()
+    first_exited = threading.Event()
+    observed: dict[str, int] = {}
+
+    def thread_a() -> None:
+        with set_default_torch_num_threads(4):
+            observed["a_in"] = torch.get_num_threads()
+            a_entered.set()
+            assert b_entered.wait(timeout=5)
+            if exit_order == "b_first":
+                assert first_exited.wait(timeout=5)
+        if exit_order == "a_first":
+            first_exited.set()
+
+    def thread_b() -> None:
+        assert a_entered.wait(timeout=5)
+        with set_default_torch_num_threads(1):
+            observed["b_in"] = torch.get_num_threads()
+            b_entered.set()
+            if exit_order == "a_first":
+                assert first_exited.wait(timeout=5)
+        if exit_order == "b_first":
+            first_exited.set()
+
+    ta = threading.Thread(target=thread_a)
+    tb = threading.Thread(target=thread_b)
+    ta.start()
+    tb.start()
+    ta.join(timeout=10)
+    tb.join(timeout=10)
+    assert not ta.is_alive() and not tb.is_alive()
+
+    assert observed["a_in"] == 4
+    assert observed["b_in"] == 1
+    assert torch.get_num_threads() == 1
+
+    # Subsequent scope still applies and restores cleanly.
+    with set_default_torch_num_threads(4):
+        assert torch.get_num_threads() == 4
     assert torch.get_num_threads() == 1
 
 
