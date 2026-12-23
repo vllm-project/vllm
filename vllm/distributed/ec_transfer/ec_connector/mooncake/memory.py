@@ -287,6 +287,7 @@ class ProducerMemoryPool:
         self._allocator = ContiguousAllocator(capacity)
         self._lock = threading.Lock()
         self._local = threading.local()
+        self._pool_ready: torch.cuda.Event | None = None
         self._poisoned = False
         self._readers: dict[int, int] = {}
         self._retained = []
@@ -313,6 +314,10 @@ class ProducerMemoryPool:
             pool = allocator.tensor
             if pool is None:
                 return None
+            if pool.device.type == "cuda" and self._pool_ready is None:
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(pool.device))
+                self._pool_ready = ready
             for tensor in tensors:
                 region = allocator.allocate(tensor.nbytes)
                 if region is None:
@@ -330,6 +335,8 @@ class ProducerMemoryPool:
                 stream = getattr(self._local, "stream", None)
                 if stream is None:
                     stream = torch.cuda.Stream(device=pool.device)
+                    assert self._pool_ready is not None
+                    stream.wait_event(self._pool_ready)
                     self._local.stream = stream
                 with torch.cuda.stream(stream):
                     for destination, source in zip(staged, tensors):

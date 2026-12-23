@@ -145,16 +145,13 @@ class ProducerPushManager:
             )
             return record, True
 
-    def needs_source(self, mm_hash: str) -> bool:
-        with self._lock:
-            return bool(self._source_waiters.get(mm_hash))
-
     def bind_source(
         self,
         mm_hash: str,
         tensor: torch.Tensor,
         ready_event: torch.Event | None,
-    ) -> None:
+    ) -> bool:
+        bound = False
         with self._lock:
             waiters = self._source_waiters.pop(mm_hash, OrderedDict())
             for transfer_id in waiters:
@@ -166,7 +163,9 @@ class ProducerPushManager:
                     continue
                 record.source_tensor = tensor
                 record.source_event = ready_event
+                bound = True
         self._wake()
+        return bound
 
     def submit_batches(
         self,
