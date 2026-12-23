@@ -63,6 +63,7 @@ from vllm.outputs import RequestError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -1572,6 +1573,66 @@ def test_schedule_prefills_gating(has_running: bool):
     # No running work to protect (or cadence now open): the prefill is admitted.
     assert "new0" in output.num_scheduled_tokens
     assert any(r.req_id == "new0" for r in output.scheduled_new_reqs)
+
+
+def _setup_waiting_behind_decode(num_tokens: int, cached_tokens: int):
+    """A scheduler with one request decoding and one waiting, whose `num_tokens`
+    prompt starts with the decoding one's `cached_tokens` or is a prefix of it."""
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    decoding, waiting = (
+        create_requests(1, num_tokens=n, same_prompt=True, req_ids=[req_id])[0]
+        for n, req_id in ((cached_tokens, "decoding"), (num_tokens, "waiting"))
+    )
+    scheduler.add_request(decoding)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=["decoding"],
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    scheduler.add_request(waiting)
+    return scheduler
+
+
+@pytest.mark.parametrize(
+    "num_tokens, admitted",
+    [
+        pytest.param(97, True, id="one_token_left"),
+        pytest.param(96, False, id="last_block_recomputed"),
+        pytest.param(98, False, id="two_tokens_left"),
+        pytest.param(177, False, id="uncached_block_left"),
+    ],
+)
+def test_throttled_step_admits_only_one_token_left(num_tokens: int, admitted: bool):
+    """A prefix hit that leaves one token costs no more than a decode, so a
+    throttled step admits it; any other hit still needs prefill and waits."""
+    scheduler = _setup_waiting_behind_decode(num_tokens, cached_tokens=160)
+    output = scheduler.schedule(throttle_prefills=True)
+
+    expected = {"decoding": 1, "waiting": 1} if admitted else {"decoding": 1}
+    assert output.num_scheduled_tokens == expected
+
+
+def test_throttled_step_does_not_walk_deferred_prefix(monkeypatch):
+    """The head of the queue is deferred again on every throttled step, so that must
+    not cost one probe per cached block of its prompt."""
+    scheduler = _setup_waiting_behind_decode(16 * 64 + 1, cached_tokens=16 * 63)
+    probes = []
+    get_cached_block = BlockPool.get_cached_block
+
+    def spy(self, *args):
+        probes.append(args)
+        return get_cached_block(self, *args)
+
+    monkeypatch.setattr(BlockPool, "get_cached_block", spy)
+    output = scheduler.schedule(throttle_prefills=True)
+
+    assert output.num_scheduled_tokens == {"decoding": 1}
+    assert len(probes) <= 1
 
 
 def _setup_cache_aware(num_tokens: int = 48, **kwargs):

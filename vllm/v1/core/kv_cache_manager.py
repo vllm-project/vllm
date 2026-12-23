@@ -396,6 +396,34 @@ class KVCacheManager:
         """Whether a local prefix cache lookup may be run for this request."""
         return self.enable_caching and request.prefix_cache_hit_limit != 0
 
+    def may_hit_all_but_last_token(
+        self, request: Request, max_cache_hit_length: int | None = None
+    ) -> bool:
+        """Whether `get_computed_blocks` could leave a single token to compute.
+
+        Such a hit ends in a cached block in every group, so one probe rules out
+        most requests. True still needs the full lookup to confirm.
+        """
+        hit_length = request.num_tokens - 1
+        if hit_length == 0:
+            return True
+        num_hashes, remainder = divmod(hit_length, self.block_pool.hash_block_size)
+        if (
+            remainder
+            or num_hashes > len(request.block_hashes)
+            or not self.prefix_cache_lookup_enabled(request)
+            or request.get_max_cache_hit_length(max_cache_hit_length) < hit_length
+        ):
+            return False
+        group_id = next(
+            i
+            for i, group in enumerate(self.kv_cache_config.kv_cache_groups)
+            if group.prefix_cacheable
+        )
+        block_pool = self.coordinator.single_type_managers[group_id].block_pool
+        last_hash = request.block_hashes[num_hashes - 1]
+        return block_pool.get_cached_block(last_hash, [group_id]) is not None
+
     def get_num_cached_tokens(self, request: Request) -> int:
         """How many of a request's tokens are already in the prefix cache.
 

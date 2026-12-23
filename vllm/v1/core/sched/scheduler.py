@@ -1289,6 +1289,17 @@ class Scheduler(SchedulerInterface):
                             max_cache_hit_length
                         )
                         max_cache_hit_length = max(0, max_cache_hit_length - 1)
+                    if (
+                        defer_prefills
+                        and self.connector is None
+                        and self.ec_connector is None
+                        and not self.kv_cache_manager.may_hit_all_but_last_token(
+                            request, max_cache_hit_length
+                        )
+                    ):
+                        # Deferred below whatever the hit: skip the lookup, which
+                        # would repeat on every throttled step.
+                        break
                     (
                         new_computed_blocks,
                         num_new_local_computed_tokens,
