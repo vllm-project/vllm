@@ -24,7 +24,7 @@ use vllm_engine_core_client::protocol::multimodal::{
 };
 use vllm_metrics::MmCacheHandles;
 use vllm_shm_object_storage::{
-    PutFailure, SingleWriterShmObjectStorage, SingleWriterShmRingBuffer,
+    PutFailure, SignedHandle, SingleWriterShmObjectStorage, SingleWriterShmRingBuffer,
 };
 
 /// Configuration for the writer-side multimodal processor shm cache.
@@ -244,17 +244,9 @@ impl<Entry: MmCacheEntry> MmCachePins<Entry> {
         if self.cache.n_readers() == 0 {
             return None;
         }
-        let (address, monotonic_id, signature, local) = {
-            let mut inner = self.cache.inner.lock();
-            let (address, monotonic_id, local) = inner.get_cached(hash)?;
-            let signature = inner.make_signature(hash, address, monotonic_id);
-            (address, monotonic_id, signature, local)
-        };
-        self.ids.lock().push(monotonic_id);
-        Some(Entry::from((
-            address_as_item(address, monotonic_id, signature),
-            local,
-        )))
+        let (handle, local) = self.cache.inner.lock().get_cached(hash)?;
+        self.ids.lock().push(handle.monotonic_id);
+        Some(Entry::from((address_as_item(handle), local)))
     }
 
     /// Store the payload in SHM, pin it, and return the entry with its signed
@@ -280,23 +272,17 @@ impl<Entry: MmCacheEntry> MmCachePins<Entry> {
         };
 
         let stored_local = local.clone();
-        let put_result = {
-            let mut inner = self.cache.inner.lock();
-            inner
-                .put_with(hash, payload_len, stored_local, |buf| {
-                    serialize_mm_item_into(&item, buf)
-                })
-                .map(|res| {
-                    res.map(|(address, monotonic_id)| {
-                        let signature = inner.make_signature(hash, address, monotonic_id);
-                        (address, monotonic_id, signature)
-                    })
-                })
-        };
+        let put_result = self.cache.inner.lock().put_with(hash, payload_len, stored_local, |buf| {
+            serialize_mm_item_into(&item, buf)
+        });
         let item = match put_result {
-            Ok(Ok((address, monotonic_id, signature))) => {
-                self.ids.lock().push(monotonic_id);
-                address_as_item(address, monotonic_id, signature)
+            Ok(Ok(handle)) => {
+                self.ids.lock().push(handle.monotonic_id);
+                address_as_item(handle)
+            }
+            Ok(Err(PutFailure::Signing(error))) => {
+                warn!(%error, "failed to sign shm handle; sending inline");
+                item
             }
             Err(error) => {
                 warn!(
@@ -377,7 +363,12 @@ fn handle_of(item: &MmKwargsItem) -> Option<(usize, u32, [u8; 32])> {
 ///
 /// The signature is the HMAC-SHA256 handle signature as a list of 32 ints
 /// (0-255), which workers verify in get/touch before reading shared memory.
-fn address_as_item(address: usize, monotonic_id: u32, signature: [u8; 32]) -> MmKwargsItem {
+fn address_as_item(handle: SignedHandle) -> MmKwargsItem {
+    let SignedHandle {
+        address,
+        monotonic_id,
+        signature,
+    } = handle;
     fn elem(value: MmKwargValue) -> MmFieldElem {
         MmFieldElem {
             data: Some(value),
@@ -521,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn address_items_are_signed_over_the_key() {
+    fn address_items_carry_the_handle_signature() {
         let cache = create_cache(1 << 20, 1 << 16);
         cache.set_n_readers(1);
 
@@ -529,10 +520,7 @@ mod tests {
         let signature = signature_of(&item);
 
         let inner = cache.inner.lock();
-        assert_eq!(signature, inner.make_signature("hash-a", 0, 0));
-        // Not over another key, and not over another handle.
-        assert_ne!(signature, inner.make_signature("hash-b", 0, 0));
-        assert_ne!(signature, inner.make_signature("hash-a", 0, 1));
+        assert_eq!(signature.as_slice(), inner.get_signature("hash-a").unwrap());
     }
 
     #[test]
