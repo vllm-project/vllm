@@ -33,6 +33,9 @@ pub struct NixlStats {
     /// Declined expired-read counter increments collected since the previous update.
     #[serde(default)]
     pub num_declined_expired_reads: Vec<u64>,
+    /// Missing `transfer_id` counter increments collected since the previous update.
+    #[serde(default)]
+    pub num_missing_transfer_id_reqs: Vec<u64>,
 }
 
 // Buckets copied verbatim from the Python `NixlPromMetrics` class so
@@ -91,6 +94,7 @@ pub(super) struct NixlMetrics {
     num_kv_expired_reqs: Family<EngineLabels, U64Counter>,
     num_notifications_after_expiry: Family<EngineLabels, U64Counter>,
     num_declined_expired_reads: Family<EngineLabels, U64Counter>,
+    num_missing_transfer_id_reqs: Family<EngineLabels, U64Counter>,
 }
 
 impl NixlMetrics {
@@ -171,6 +175,14 @@ impl NixlMetrics {
             num_declined_expired_reads.clone(),
         );
 
+        let num_missing_transfer_id_reqs = Family::default();
+        registry.register(
+            "vllm:nixl_num_missing_transfer_id_reqs",
+            "Number of push-mode requests that skipped KV transfer because transfer_id was \
+             missing from kv_transfer_params. NOTE: Tracked on both P and D instances",
+            num_missing_transfer_id_reqs.clone(),
+        );
+
         Self {
             xfer_time_seconds,
             post_time_seconds,
@@ -181,6 +193,7 @@ impl NixlMetrics {
             num_kv_expired_reqs,
             num_notifications_after_expiry,
             num_declined_expired_reads,
+            num_missing_transfer_id_reqs,
         }
     }
 
@@ -221,5 +234,172 @@ impl NixlMetrics {
         self.num_declined_expired_reads
             .get_or_create(labels)
             .inc_by(stats.num_declined_expired_reads.iter().sum());
+        self.num_missing_transfer_id_reqs
+            .get_or_create(labels)
+            .inc_by(stats.num_missing_transfer_id_reqs.iter().sum());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::{KvConnectorStats, Metrics, SchedulerSeriesConfig};
+
+    fn decode_msgpack(payload: &serde_json::Value) -> KvConnectorStats {
+        rmp_serde::from_slice(&rmp_serde::to_vec_named(payload).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn missing_transfer_id_reqs_decoded_and_recorded() {
+        let metrics = Metrics::new();
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
+
+        // Scheduler-only push-mode payload (no worker transfers, only missing
+        // transfer_id skips) plus an unknown future key that must be ignored.
+        let payload = json!({
+            "transfer_duration": [],
+            "post_duration": [],
+            "bytes_transferred": [],
+            "num_descriptors": [],
+            "num_failed_transfers": [],
+            "num_failed_notifications": [],
+            "num_failed_handshakes": [],
+            "num_kv_expired_reqs": [],
+            "num_notifications_after_expiry": [],
+            "num_declined_expired_reads": [],
+            "num_missing_transfer_id_reqs": [1, 2],
+            "num_future_counter": [99],
+        });
+
+        let json_stats: KvConnectorStats = serde_json::from_value(payload.clone()).unwrap();
+        assert!(matches!(
+            &json_stats,
+            KvConnectorStats::Nixl(stats) if stats.num_missing_transfer_id_reqs == [1, 2]
+        ));
+        let msgpack_stats = decode_msgpack(&payload);
+        assert_eq!(msgpack_stats, json_stats);
+
+        handles.kv_connector.record(&msgpack_stats);
+
+        let rendered = metrics.render().unwrap();
+        assert!(
+            rendered.contains(
+                "# HELP vllm:nixl_num_missing_transfer_id_reqs Number of push-mode requests \
+                 that skipped KV transfer because transfer_id was missing from \
+                 kv_transfer_params. NOTE: Tracked on both P and D instances.\n\
+                 # TYPE vllm:nixl_num_missing_transfer_id_reqs counter\n"
+            ),
+            "unexpected HELP/TYPE in rendered metrics:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "vllm:nixl_num_missing_transfer_id_reqs_total{model_name=\"model\",engine=\"0\"} 3"
+            ),
+            "expected counter value 3 in rendered metrics:\n{rendered}"
+        );
+
+        // MultiConnector child under NixlPushConnector increments the same counter.
+        let multi_payload = json!({
+            "NixlPushConnector": {
+                "transfer_duration": [],
+                "post_duration": [],
+                "bytes_transferred": [],
+                "num_descriptors": [],
+                "num_failed_transfers": [],
+                "num_failed_notifications": [],
+                "num_kv_expired_reqs": [],
+                "num_missing_transfer_id_reqs": [1],
+            }
+        });
+        let multi_stats = decode_msgpack(&multi_payload);
+        assert!(matches!(multi_stats, KvConnectorStats::Multi(_)));
+        handles.kv_connector.record(&multi_stats);
+
+        let rendered = metrics.render().unwrap();
+        assert!(
+            rendered.contains(
+                "vllm:nixl_num_missing_transfer_id_reqs_total{model_name=\"model\",engine=\"0\"} 4"
+            ),
+            "expected cumulative counter value 4 in rendered metrics:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn legacy_nixl_stats_without_missing_transfer_id_key_defaults_to_zero() {
+        let metrics = Metrics::new();
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
+
+        // Legacy payload omitting num_missing_transfer_id_reqs (and other #[serde(default)] keys).
+        let legacy_payload = json!({
+            "transfer_duration": [0.01],
+            "post_duration": [0.001],
+            "bytes_transferred": [4096],
+            "num_descriptors": [2],
+            "num_failed_transfers": [],
+            "num_failed_notifications": [],
+            "num_kv_expired_reqs": [],
+        });
+
+        let json_stats: KvConnectorStats = serde_json::from_value(legacy_payload.clone()).unwrap();
+        assert!(matches!(
+            &json_stats,
+            KvConnectorStats::Nixl(stats) if stats.num_missing_transfer_id_reqs.is_empty()
+        ));
+        let msgpack_stats = decode_msgpack(&legacy_payload);
+        assert_eq!(msgpack_stats, json_stats);
+
+        handles.kv_connector.record(&msgpack_stats);
+        let rendered = metrics.render().unwrap();
+        assert!(
+            rendered.contains(
+                "vllm:nixl_num_missing_transfer_id_reqs_total{model_name=\"model\",engine=\"0\"} 0"
+            ),
+            "expected legacy payload to default counter to 0:\n{rendered}"
+        );
+
+        // Recording a non-zero update followed by another legacy payload preserves the count.
+        let update_payload = json!({
+            "transfer_duration": [],
+            "post_duration": [],
+            "bytes_transferred": [],
+            "num_descriptors": [],
+            "num_failed_transfers": [],
+            "num_failed_notifications": [],
+            "num_kv_expired_reqs": [],
+            "num_missing_transfer_id_reqs": [1, 1],
+        });
+        handles.kv_connector.record(&decode_msgpack(&update_payload));
+        handles.kv_connector.record(&msgpack_stats);
+
+        let rendered = metrics.render().unwrap();
+        assert!(
+            rendered.contains(
+                "vllm:nixl_num_missing_transfer_id_reqs_total{model_name=\"model\",engine=\"0\"} 2"
+            ),
+            "expected counter to remain 2 after subsequent legacy payload:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn nixl_push_connector_creates_missing_transfer_id_series_at_startup() {
+        let metrics = Metrics::new();
+        let kv_connectors = ["NixlPushConnector".to_owned()];
+        metrics.scheduler.resolve_handles(
+            "model",
+            0,
+            SchedulerSeriesConfig {
+                kv_connectors: &kv_connectors,
+                kv_cache_metrics: false,
+            },
+        );
+
+        let rendered = metrics.render().unwrap();
+        assert!(
+            rendered.contains(
+                "vllm:nixl_num_missing_transfer_id_reqs_total{model_name=\"model\",engine=\"0\"} 0"
+            ),
+            "expected startup series for NixlPushConnector:\n{rendered}"
+        );
     }
 }
