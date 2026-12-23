@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Token-parallel attention for DeepSeek V4 eager-SP prefill on XPU.
+"""SP-fused ShardQ for DeepSeek V4 prefill on XPU.
 
 On mixed steps, decode tokens remain head-parallel while prefill tokens run
-token-parallel across each rank's eager-SP chunk.
+token-parallel across each rank's contiguous SP chunk.
 """
 
 from dataclasses import dataclass
@@ -12,10 +12,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm._xpu_ops import xpu_ops
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
@@ -42,11 +42,17 @@ from vllm.v1.worker.workspace import current_workspace_manager
 logger = init_logger(__name__)
 
 
+def _xpu_ops():
+    from vllm._xpu_ops import xpu_ops
+
+    return xpu_ops
+
+
 def _mxfp8(data: torch.Tensor, scale: torch.Tensor) -> QuantizedActivation:
     return QuantizedActivation(data, scale, torch.bfloat16, data.shape, kMxfp8Dynamic)
 
 
-@dataclass(frozen=True)
+@dataclass
 class _TokenShard:
     chunk_start: int
     start: int
@@ -54,6 +60,8 @@ class _TokenShard:
     rows_per_rank: int
     num_decode_tokens: int = 0
     q_is_shard_local: bool = False
+    indexer_sp_split: bool = False
+    indexer_ran: bool = False
 
     @property
     def num_own_decode(self) -> int:
@@ -88,7 +96,7 @@ def _shard_proj(proj: nn.Module, dim: int, start: int, size: int) -> nn.Module:
     if shard is None:
         raise NotImplementedError(
             f"{proj.prefix}: {type(proj.quant_method).__name__} weights cannot "
-            "be sliced into views; token-parallel attention needs them."
+            "be sliced into views; SP ShardQ needs them."
         )
     return shard
 
@@ -127,6 +135,7 @@ def _token_shard(
     num_tokens: int,
     num_decode_tokens: int,
     q_is_shard_local: bool = False,
+    indexer_sp_split: bool = False,
 ) -> _TokenShard:
     rows_per_rank = cdiv(num_tokens, get_tensor_model_parallel_world_size())
     chunk_start = get_tensor_model_parallel_rank() * rows_per_rank
@@ -139,6 +148,7 @@ def _token_shard(
         rows_per_rank,
         num_decode_tokens,
         q_is_shard_local,
+        indexer_sp_split,
     )
 
 
@@ -237,38 +247,53 @@ def _q_kv_rmsnorm(q, kv, q_weight, kv_weight, eps):
     return q_out, kv_out
 
 
-def _can_project_own_rows(attn, num_tokens: int) -> bool:
+def _indexer_prefill_metadata(attn, attn_metadata=None):
     indexer = attn.indexer
     if indexer is None:
-        return True
-    metadata = get_forward_context().attn_metadata
-    if not isinstance(metadata, dict):
-        return False
-    indexer_metadata = metadata.get(indexer.k_cache.prefix)
+        return None
+    if attn_metadata is None:
+        attn_metadata = get_forward_context().attn_metadata
+    if not isinstance(attn_metadata, dict):
+        return None
+    indexer_metadata = attn_metadata.get(indexer.k_cache.prefix)
     if not isinstance(indexer_metadata, DeepseekV32IndexerMetadata):
-        return False
-    op = indexer.indexer_op
-    prefill = getattr(indexer_metadata, "prefill", None)
-    chunks = getattr(prefill, "chunks", None) if prefill is not None else None
-    if not (
-        getattr(op, "tp_row_split", False)
-        and indexer_metadata.num_decodes == 0
-        and indexer_metadata.num_prefills > 0
-        and chunks
-        and getattr(op, "dcp_world_size", 1) == 1
-        and not getattr(op, "use_pcp", False)
-        and not getattr(op, "candidate_write", False)
-        and all(chunk.pcp_deinterleave_idx is None for chunk in chunks)
-    ):
-        return False
-    start, end = chunks[0].token_start, chunks[-1].token_end
-    world_size = get_tensor_model_parallel_world_size()
-    return (
-        start == 0
-        and end == num_tokens
-        and end >= 2 * world_size
-        and cdiv(end, world_size) == cdiv(num_tokens, world_size)
-    )
+        return None
+    return indexer_metadata.prefill
+
+
+def _has_indexer_sp_split(attn) -> bool:
+    prefill = _indexer_prefill_metadata(attn)
+    split = getattr(prefill, "shardq_split", None)
+    return split is not None and split.sequence_parallel
+
+
+def _gather_shardq_topk(attn, attn_metadata, num_tokens: int) -> None:
+    prefill = _indexer_prefill_metadata(attn, attn_metadata)
+    split = getattr(prefill, "shardq_split", None)
+    if split is None:
+        return
+    topk_buffer = attn.topk_indices_buffer
+    topk_tokens = attn.indexer.topk_tokens
+    group = get_tp_group()
+    if split.sequence_parallel:
+        rows_per_rank = cdiv(num_tokens, group.world_size)
+        own_len = int(split.num_tokens_per_rank[group.rank_in_group])
+        own = topk_buffer.new_full((rows_per_rank, topk_tokens), -1)
+        if own_len > 0:
+            own[:own_len] = topk_buffer[:own_len, :topk_tokens]
+        gathered = group.all_gather(own, dim=0)
+        topk_buffer[:num_tokens, :topk_tokens] = gathered[:num_tokens]
+        return
+    start = split.num_decode_tokens
+    sizes = split.num_tokens_per_rank.tolist()
+    local = topk_buffer[start : start + sizes[group.rank_in_group], :topk_tokens]
+    gathered = group.all_gatherv(local.contiguous(), dim=0, sizes=sizes)
+    if (rows := prefill.shardq_rows) is None:
+        rows = torch.as_tensor(
+            split.token_ids, dtype=torch.long, device=topk_buffer.device
+        )
+        prefill.shardq_rows = rows
+    topk_buffer[start + rows, :topk_tokens] = gathered
 
 
 def _own_rows_input_projections(attn, hidden_states, shard):
@@ -320,19 +345,20 @@ def _own_rows_input_projections(attn, hidden_states, shard):
     )
 
 
-def token_parallel_forward(attn, positions, hidden_states):
-    """Run all attention heads for this rank's token shard."""
+def forward_sp_shardq(attn, positions, hidden_states):
+    """Run all attention heads for this rank's SP token shard."""
     num_tokens = positions.shape[0]
     metadata = _swa_metadata(attn)
     assert metadata is not None
     num_decode_tokens = metadata.num_decode_tokens
-    own_rows = num_decode_tokens == 0 and _can_project_own_rows(attn, num_tokens)
+    indexer_sp_split = _has_indexer_sp_split(attn)
+    own_rows = num_decode_tokens == 0 and (attn.indexer is None or indexer_sp_split)
     if own_rows:
         logger.info_once(
-            "DeepSeek V4 token-parallel own-row projections active (indexer=%s)",
+            "DeepSeek V4 SP ShardQ own-row projections active (indexer=%s)",
             attn.indexer is not None,
         )
-    shard = _token_shard(num_tokens, num_decode_tokens, own_rows)
+    shard = _token_shard(num_tokens, num_decode_tokens, own_rows, indexer_sp_split)
     if own_rows:
         (
             full_hidden_states,
@@ -342,8 +368,6 @@ def token_parallel_forward(attn, positions, hidden_states):
             indexer_kv_score,
             indexer_weights,
         ) = _own_rows_input_projections(attn, hidden_states, shard)
-        if attn.indexer is not None:
-            attn.indexer._tpa_shard = shard
         qr_scale = None
     else:
         full_hidden_states = hidden_states
@@ -351,10 +375,12 @@ def token_parallel_forward(attn, positions, hidden_states):
             attn._run_parallel_input_projections(hidden_states)
         )
         qr, qr_scale, kv = attn._split_qkv_and_norm(qr_kv)
+    if attn.indexer is not None:
+        attn.indexer._shardq_shard = shard
     output = _alloc_attn_output(attn, shard, kv.device)
     decode = _DecodeRows() if num_decode_tokens > 0 else None
-    attn._tpa_shard = shard
-    attn._tpa_decode = decode
+    attn._shardq_shard = shard
+    attn._shardq_decode = decode
     try:
         attn._prepare_and_attn(
             full_hidden_states,
@@ -368,10 +394,10 @@ def token_parallel_forward(attn, positions, hidden_states):
             output,
         )
     finally:
-        attn._tpa_shard = None
-        attn._tpa_decode = None
+        attn._shardq_shard = None
+        attn._shardq_decode = None
         if attn.indexer is not None:
-            attn.indexer._tpa_shard = None
+            attn.indexer._shardq_shard = None
 
     chunk_positions = positions[
         shard.chunk_start : shard.chunk_start + shard.rows_per_rank
@@ -395,7 +421,7 @@ def token_parallel_forward(attn, positions, hidden_states):
 
 def _output_projection(attn, output, positions):
     wo_a_scale = attn.wo_a.bmm_scale
-    output_fp8, output_scale = xpu_ops.deepseek_inv_rope_fp8_quant(
+    output_fp8, output_scale = _xpu_ops().deepseek_inv_rope_fp8_quant(
         output,
         positions,
         attn.rotary_emb.cos_sin_cache,
@@ -417,8 +443,8 @@ def _output_projection(attn, output, positions):
 
 
 def wq_b_proj(attn, qr, qr_scale=None) -> torch.Tensor:
-    shard = attn._tpa_shard
-    decode = attn._tpa_decode
+    shard = attn._shardq_shard
+    decode = attn._shardq_decode
     if decode is not None:
         decode.q = attn.tp_weights.wq_b(_rows(qr, 0, shard.num_decode_tokens))
     if shard.end <= shard.start:
@@ -434,25 +460,27 @@ def wq_b_proj(attn, qr, qr_scale=None) -> torch.Tensor:
 
 def indexer_forward_q_own_rows(indexer, original_forward_q):
     def forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb):
-        shard = getattr(indexer, "_tpa_shard", None)
+        shard = getattr(indexer, "_shardq_shard", None)
         if shard is not None:
-            start, end = shard.start, shard.end
-            num_own_rows = end - start
-            if isinstance(qr, QuantizedActivation):
-                if qr.data.shape[0] != num_own_rows:
-                    qr = QuantizedActivation(
-                        qr.data[start:end],
-                        qr.scale[start:end].contiguous(),
-                        qr.orig_dtype,
-                        (num_own_rows, qr.data.shape[1]),
-                        qr.quant_key,
-                    )
-            elif qr.shape[0] != num_own_rows:
-                qr = qr[start:end].contiguous()
-            if indexer_weights.shape[0] != num_own_rows:
-                indexer_weights = indexer_weights[start:end]
-            if positions.shape[0] != num_own_rows:
-                positions = positions[start:end]
+            shard.indexer_ran = True
+            if shard.indexer_sp_split:
+                start, end = shard.chunk_start, shard.end
+                num_own_rows = end - start
+                if isinstance(qr, QuantizedActivation):
+                    if qr.data.shape[0] != num_own_rows:
+                        qr = QuantizedActivation(
+                            qr.data[start:end],
+                            qr.scale[start:end].contiguous(),
+                            qr.orig_dtype,
+                            (num_own_rows, qr.data.shape[1]),
+                            qr.quant_key,
+                        )
+                elif qr.shape[0] != num_own_rows:
+                    qr = qr[start:end].contiguous()
+                if indexer_weights.shape[0] != num_own_rows:
+                    indexer_weights = indexer_weights[start:end]
+                if positions.shape[0] != num_own_rows:
+                    positions = positions[start:end]
         return original_forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb)
 
     return forward_q
@@ -460,7 +488,7 @@ def indexer_forward_q_own_rows(indexer, original_forward_q):
 
 def qnorm_rope_kv_insert(attn, q, kv, positions, attn_metadata) -> torch.Tensor:
     """Insert every KV row and prepare prefill and decode query rows."""
-    shard = attn._tpa_shard
+    shard = attn._shardq_shard
     start, end, num_decode_tokens = (
         shard.start,
         shard.end,
@@ -472,6 +500,7 @@ def qnorm_rope_kv_insert(attn, q, kv, positions, attn_metadata) -> torch.Tensor:
     cache_2d = cache.view(cache.shape[0], -1)
     slot_mapping = swa.slot_mapping
     num_tokens = slot_mapping.shape[0]
+    xpu_ops = _xpu_ops()
 
     def insert(q_rows, row_start: int, row_end: int, num_heads: int, apply_q_norm):
         return xpu_ops.qnorm_rope_kv_quant_insert(
@@ -496,7 +525,7 @@ def qnorm_rope_kv_insert(attn, q, kv, positions, attn_metadata) -> torch.Tensor:
             1,
             False,
         )
-    decode = attn._tpa_decode
+    decode = attn._shardq_decode
     if decode is not None:
         assert decode.q is not None
         decode.q = insert(
@@ -515,6 +544,13 @@ def qnorm_rope_kv_insert(attn, q, kv, positions, attn_metadata) -> torch.Tensor:
 def forward_mqa(attn, q, output, attn_metadata) -> None:
     swa_metadata = attn_metadata.get(attn.swa_cache_layer.prefix)
     flashmla_metadata = attn_metadata.get(attn.prefix)
+    shard = attn._shardq_shard
+    if shard.indexer_ran:
+        _gather_shardq_topk(
+            attn,
+            attn_metadata,
+            swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens,
+        )
     swa_only = attn.compress_ratio <= 1
     kv_cache = None if swa_only else attn.kv_cache
     _sparse_prefill(
@@ -525,9 +561,9 @@ def forward_mqa(attn, q, output, attn_metadata) -> None:
         flashmla_metadata,
         swa_metadata,
         swa_only,
-        attn._tpa_shard,
+        shard,
     )
-    decode = attn._tpa_decode
+    decode = attn._shardq_decode
     if decode is not None:
         assert decode.q is not None
         decode.output = decode.q.new_empty(decode.q.shape)
@@ -621,7 +657,7 @@ def _sparse_prefill(
             max_gather,
             max_compressed,
         )
-        xpu_ops.sparse_mla_prefill(
+        _xpu_ops().sparse_mla_prefill(
             q=q[start - shard_start : end - shard_start],
             kv=kv_workspace[:current_chunk_size].reshape(-1, 1, q.shape[-1]),
             indices=combined_indices[start - query_start : end - query_start].unsqueeze(

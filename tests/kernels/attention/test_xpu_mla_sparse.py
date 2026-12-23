@@ -390,7 +390,7 @@ def test_v4_prefill_call_site_passes_attn_sink(monkeypatch):
         "combine_topk_swa_indices",
         lambda *a, **k: (torch.zeros(4, 16, dtype=torch.int32, device="xpu"), None),
     )
-    monkeypatch.setattr(xpu_sparse.xpu_ops, "sparse_mla_prefill", spy)
+    monkeypatch.setattr(xpu_sparse._xpu_ops(), "sparse_mla_prefill", spy)
 
     q = torch.zeros(4, _H, 512, dtype=torch.bfloat16, device="xpu")
     layer._forward_prefill(
@@ -445,7 +445,7 @@ def test_v4_decode_call_sites_pass_attn_sink(monkeypatch):
     # DeepseekV4XPUAttention._forward_decode -> xpu_ops.sparse_mla_decode
     seen_layer = {}
     monkeypatch.setattr(
-        xpu_sparse.xpu_ops, "sparse_mla_decode", lambda **kw: seen_layer.update(kw)
+        xpu_sparse._xpu_ops(), "sparse_mla_decode", lambda **kw: seen_layer.update(kw)
     )
     layer = _attn_layer(
         compress_ratio=1,

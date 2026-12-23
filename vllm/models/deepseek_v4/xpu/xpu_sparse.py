@@ -11,9 +11,11 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 
-from vllm._xpu_ops import xpu_ops
 from vllm.config import VllmConfig
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4.common.ops import (
     combine_topk_swa_indices,
@@ -30,7 +32,40 @@ from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataB
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from . import token_parallel_attention as tpa
+from . import shardq
+
+logger = init_logger(__name__)
+
+
+def _xpu_ops():
+    from vllm._xpu_ops import xpu_ops
+
+    return xpu_ops
+
+
+def _use_sp_shardq(vllm_config: VllmConfig, prefix: str) -> bool:
+    attention_config = vllm_config.attention_config
+    parallel_config = vllm_config.parallel_config
+    config = vllm_config.model_config.hf_config
+    enabled = (
+        attention_config.sparse_mla_shard_q
+        and attention_config.sparse_mla_shard_q_mode == "fuse_sp"
+        and get_tensor_model_parallel_world_size() > 1
+        and parallel_config.decode_context_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and attention_config.hisparse_config is None
+        and extract_layer_index(prefix) < config.num_hidden_layers
+    )
+    if not enabled:
+        return False
+    if not _xpu_ops().has_qnorm_rope_kv_quant_insert():
+        logger.warning_once(
+            "sparse_mla_shard_q_mode='fuse_sp' on XPU requires DeepKLOX "
+            "qnorm_rope_kv_quant_insert; disabling SP ShardQ."
+        )
+        return False
+    return True
+
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -118,22 +153,37 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
     backend_cls = DeepseekV4XPUSparseBackend
     PREFILL_CHUNK_AREA: ClassVar[int] = 16384
 
-    def __init__(self, *args, token_parallel: bool = False, **kwargs) -> None:
-        kwargs["replicate_heads"] = token_parallel
-        super().__init__(*args, **kwargs)
-        self.token_parallel = token_parallel
-        self.tp_weights: tpa.TPWeightViews | None = None
-        self._tpa_shard = None
-        self._tpa_decode = None
-        if self.token_parallel and self.indexer is not None:
-            self.indexer._tpa_shard = None
-            self.indexer.__dict__["forward_q"] = tpa.indexer_forward_q_own_rows(
+    def __init__(self, vllm_config: VllmConfig, prefix: str, *args, **kwargs) -> None:
+        use_sp_shardq = _use_sp_shardq(vllm_config, prefix)
+        kwargs["replicate_heads"] = use_sp_shardq
+        super().__init__(vllm_config, prefix, *args, **kwargs)
+        self.use_shardq = use_sp_shardq
+        self.use_sp_shardq = use_sp_shardq
+        self.tp_weights: shardq.TPWeightViews | None = None
+        self._shardq_shard = None
+        self._shardq_decode = None
+        if self.use_sp_shardq and self.indexer is not None:
+            self.indexer.k_cache.use_shardq = True
+            self.indexer.k_cache.use_sp_shardq = True
+            self.indexer._shardq_shard = None
+            self.indexer.__dict__["forward_q"] = shardq.indexer_forward_q_own_rows(
                 self.indexer, self.indexer.forward_q
             )
 
+    def uses_fused_sp_shardq(self) -> bool:
+        return self.use_sp_shardq and shardq.has_prefills(self)
+
+    def forward_sp_shardq(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        return shardq.forward_sp_shardq(self, positions, hidden_states)
+
+    def build_sp_shardq_weight_views(self) -> None:
+        shardq.build_weight_views(self)
+
     def _wq_b_proj(self, qr, qr_scale=None):
-        if self._tpa_shard is not None:
-            return tpa.wq_b_proj(self, qr, qr_scale)
+        if self._shardq_shard is not None:
+            return shardq.wq_b_proj(self, qr, qr_scale)
         if self.tp_weights is not None:
             return self.tp_weights.wq_b(qr)
         return super()._wq_b_proj(qr, qr_scale)
@@ -157,10 +207,10 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
         )
         assert swa_metadata is not None
 
-        if self._tpa_shard is not None:
-            return tpa.qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata)
+        if self._shardq_shard is not None:
+            return shardq.qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata)
 
-        xpu_ops.deepseek_qnorm_rope_kv_insert(
+        _xpu_ops().deepseek_qnorm_rope_kv_insert(
             q,
             kv,
             self.swa_cache_layer.kv_cache,
@@ -186,7 +236,7 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             wo_a_weight = self.wo_a.bmm_weight
             wo_a_scale = self.wo_a.bmm_scale
 
-        o_fp8, o_scale = xpu_ops.deepseek_inv_rope_fp8_quant(
+        o_fp8, o_scale = _xpu_ops().deepseek_inv_rope_fp8_quant(
             o,
             positions,
             self.rotary_emb.cos_sin_cache,
@@ -241,8 +291,8 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             return
 
         assert isinstance(attn_metadata, dict)
-        if self._tpa_shard is not None:
-            tpa.forward_mqa(self, q, output, attn_metadata)
+        if self._shardq_shard is not None:
+            shardq.forward_mqa(self, q, output, attn_metadata)
             return
         assert output.shape == q.shape, (
             f"output buffer shape {output.shape} must match q shape {q.shape}"
@@ -324,7 +374,7 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
         swa_lens = swa_metadata.decode_swa_lens
 
         assert swa_indices is not None and swa_lens is not None
-        xpu_ops.sparse_mla_decode(
+        _xpu_ops().sparse_mla_decode(
             q=q,
             kv_cache=self.swa_cache_layer.kv_cache,
             extra_kv_cache=kv_cache,
@@ -449,7 +499,7 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             )
 
             kv_ws = kv[:chunk_size].reshape(-1, 1, q.shape[-1])
-            xpu_ops.sparse_mla_prefill(
+            _xpu_ops().sparse_mla_prefill(
                 q=q[query_start:query_end],
                 kv=kv_ws,
                 indices=combined_indices.unsqueeze(1),

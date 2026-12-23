@@ -8,8 +8,6 @@ import regex as re
 import torch
 import torch.nn as nn
 
-import vllm.envs as envs
-from vllm._xpu_ops import xpu_ops
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_ep_group,
@@ -20,7 +18,6 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -65,15 +62,12 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
-from vllm.models.deepseek_v4.xpu import token_parallel_attention as tpa
 from vllm.models.deepseek_v4.xpu.xpu_sparse import DeepseekV4XPUAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
 from vllm.utils.import_utils import mayiuse_deepklox
 from vllm.utils.torch_utils import direct_register_custom_op
-
-logger = init_logger(__name__)
 
 
 class DeepseekV4MLP(nn.Module):
@@ -824,23 +818,11 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hidden_size = config.hidden_size
 
         self.rms_norm_eps = config.rms_norm_eps
-        token_parallel = (
-            envs.VLLM_XPU_TOKEN_PARALLEL_ATTN
-            and get_tensor_model_parallel_world_size() > 1
-            and extract_layer_index(prefix) < config.num_hidden_layers
-        )
-        if token_parallel and not xpu_ops.has_qnorm_rope_kv_quant_insert():
-            logger.warning_once(
-                "VLLM_XPU_TOKEN_PARALLEL_ATTN=1 requires DeepKLOX "
-                "qnorm_rope_kv_quant_insert; disabling token-parallel attention."
-            )
-            token_parallel = False
         self.attn = DeepseekV4XPUAttention(
             vllm_config,
             prefix=f"{prefix}.attn",
             topk_indices_buffer=topk_indices_buffer,
             aux_stream_list=aux_stream_list,
-            token_parallel=token_parallel,
         )
         self.ffn = DeepseekV4MoE(vllm_config, prefix=f"{prefix}.ffn")
 
@@ -976,13 +958,13 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         if not self.mhc_fuse_norm:
             x = self.attn_norm(x)
-        if self.attn.token_parallel and tpa.has_prefills(self.attn):
+        if self.attn.uses_fused_sp_shardq():
             x = tensor_model_parallel_all_gather(
-                tpa.token_parallel_forward(self.attn, positions, x), dim=0
+                self.attn.forward_sp_shardq(positions, x), dim=0
             )[: positions.shape[0]]
         else:
             x = self.attn(positions, x, None)
-            if self.attn.token_parallel:
+            if self.attn.use_sp_shardq:
                 x = tensor_model_parallel_all_reduce(x)
 
         residual, post_mix, res_mix, x = self.mhc_fused_post_pre(
@@ -1400,8 +1382,8 @@ class DeepseekV4ForCausalLM(nn.Module, SupportsPP, SupportsEagle3, SupportsLoRA)
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mega_moe_weights()
         for module in self.modules():
-            if isinstance(module, DeepseekV4XPUAttention) and module.token_parallel:
-                tpa.build_weight_views(module)
+            if isinstance(module, DeepseekV4XPUAttention) and module.use_sp_shardq:
+                module.build_sp_shardq_weight_views()
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
