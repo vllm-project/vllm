@@ -12,7 +12,6 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
-from itertools import chain
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -381,12 +380,7 @@ class ECCPUWorker:
         # copying unconditionally means every participating rank reports each
         # transfer exactly once, which is what the scheduler counts to release
         # the pin.
-        # Ordered by first block so entries that neighbour each other in the
-        # region land next to each other in the destination and coalesce into
-        # one descriptor. Every loop below consumes this same order.
-        load_items = sorted(
-            connector_metadata.loads.items(), key=lambda kv: kv[1][1][0]
-        )
+        load_items = connector_metadata.loads.items()
         total_blocks = sum(len(block_ids) for _, (_, block_ids, _) in load_items)
 
         stream = self._acquire_stream()
@@ -394,25 +388,42 @@ class ECCPUWorker:
         start_event = self._acquire_event()
         end_event = self._acquire_event()
         with current_platform.stream(stream):
-            # Single contiguous destination buffer for all loads.
-            dst_buf = torch.empty(
-                total_blocks, block_size, dtype=torch.int8, device=device_type
-            )
-            dst_buf.record_stream(compute_stream)
-            # See save_caches: device addresses are added up in uint64.
-            dst_buf_base = np.uint64(dst_buf.data_ptr())
-
+            # Cache entries are evicted independently. A view into a batch-wide
+            # allocation would keep every other entry alive until the last eviction.
             bufs = self._buf_pool.acquire(total_blocks)
-            slots, first_blocks, num_blocks = _coalesce_runs(
-                list(chain.from_iterable(ids for _, (_, ids, _) in load_items))
-            )
-            bufs.add_copies(
-                0,
-                src_base + first_blocks * block_size,
-                dst_buf_base + slots.astype(np.uint64) * np.uint64(block_size),
-                num_blocks * block_size,
-            )
-            op_idx = slots.size
+            loaded: dict[str, torch.Tensor] = {}
+            op_idx = 0
+            num_bytes = 0
+            for mm_hash, (_, block_ids, shape) in load_items:
+                dst = torch.empty(shape, dtype=dtype, device=device_type)
+                assert len(block_ids) == -(-dst.nbytes // block_size)
+                dst.record_stream(compute_stream)
+                loaded[mm_hash] = dst
+                num_bytes += dst.nbytes
+
+                # A contiguous embedding needs only one descriptor.
+                first = block_ids[0]
+                if connector_metadata.load_blocks_sorted and block_ids[
+                    -1
+                ] - first + 1 == len(block_ids):
+                    bufs.src_np[op_idx] = src_base + first * block_size
+                    bufs.dst_np[op_idx] = dst.data_ptr()
+                    bufs.sizes_np[op_idx] = dst.nbytes
+                    op_idx += 1
+                    continue
+
+                slots, first_blocks, num_blocks = _coalesce_runs(block_ids)
+                run_bytes = num_blocks * block_size
+                # Exclude padding in the final block, as in save_caches.
+                run_bytes[-1] = dst.nbytes - slots[-1] * block_size
+                bufs.add_copies(
+                    op_idx,
+                    src_base + first_blocks * block_size,
+                    np.uint64(dst.data_ptr())
+                    + slots.astype(np.uint64) * np.uint64(block_size),
+                    run_bytes,
+                )
+                op_idx += slots.size
 
             start_event.record(stream)
             self._submit_transfer(
@@ -428,17 +439,11 @@ class ECCPUWorker:
                     completions=[tid for _, (tid, _, _) in load_items],
                     bufs=bufs,
                     stream=stream,
-                    num_bytes=total_blocks * block_size,
+                    num_bytes=num_bytes,
                 )
             )
 
-            # Slice contiguous buffer into per-hash views.
-            offset = 0
-            for mm_hash, (_, block_ids, shape) in load_items:
-                n = len(block_ids)
-                flat = dst_buf[offset : offset + n].view(dtype).reshape(-1)
-                encoder_cache[mm_hash] = flat[: shape[0] * shape[1]].view(shape)
-                offset += n
+            encoder_cache.update(loaded)
 
         current_platform.current_stream().wait_stream(stream)
 

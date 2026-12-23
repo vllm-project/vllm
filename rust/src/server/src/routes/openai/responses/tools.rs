@@ -20,45 +20,127 @@ use std::collections::HashMap;
 
 use itertools::Itertools as _;
 use serde_json::{Value, json};
-use vllm_chat::ChatTool;
+use vllm_chat::{ChatMessage, ChatTool};
 
 use super::types::{
-    NamespaceTool, NamespacedTool, ResponseInputItem, ResponsesInput, ResponsesTool, ToolSearchTool,
+    NamespaceTool, NamespacedTool, ResponseInputItem, ResponseInputRole, ResponsesInput,
+    ResponsesTool, ToolSearchTool,
 };
 use crate::error::{ApiError, bail_invalid_request};
+use crate::utils::ToolDeclarations;
 
 const NAMESPACE_TOOL_SEPARATOR: &str = "__";
 
 /// Name of the function a `tool_search` tool is shown as.
 pub(super) const TOOL_SEARCH_NAME: &str = "tool_search";
 
-/// Move the tools of `additional_tools` input items into the request tools.
+/// Add the tools of `additional_tools` input items to the request tools.
 ///
 /// Mirrors the Python `hoist_additional_tools_items` validator and
 /// `_merge_additional_tools` in `responses/protocol.py`. Clients such as Codex
 /// declare tools through these items rather than the top-level `tools`, and
-/// everything after this reads the request tools, so it runs first. The items
-/// leave the input, and their tools follow the top-level ones in input order,
-/// one definition per function: a repeated function replaces the earlier
-/// definition in place, so the latest one wins (a client resending its
-/// history carries every redefinition). A namespace that is already present
-/// takes the new description and gains only its new functions. Duplicates
-/// within the top-level `tools` alone are kept.
+/// everything after this reads the request tools, so it runs first. Their
+/// tools follow the top-level ones in input order, one definition per
+/// function: a repeated function replaces the earlier definition in place, so
+/// the latest one wins (a client resending its history carries every
+/// redefinition). A namespace that is already present takes the new
+/// description and gains only its new functions. Duplicates within the
+/// top-level `tools` alone are kept.
+///
+/// The items before the conversation starts, which declare a client's initial
+/// tools, leave the input. A later item stays, and
+/// [`place_additional_tools`] moves its functions to its position.
 pub(super) fn hoist_additional_tools(input: &mut ResponsesInput, tools: &mut Vec<ResponsesTool>) {
     let ResponsesInput::Items(items) = input else {
         return;
     };
     let mut declared = Vec::new();
+    let mut started = false;
     items.retain_mut(|item| match item {
+        ResponseInputItem::AdditionalTools(item) if started => {
+            declared.extend(item.tools.iter().cloned());
+            true
+        }
         ResponseInputItem::AdditionalTools(item) => {
             declared.append(&mut item.tools);
             false
         }
-        _ => true,
+        ResponseInputItem::Message(message) => {
+            started |= !matches!(
+                message.role,
+                ResponseInputRole::System | ResponseInputRole::Developer
+            );
+            true
+        }
+        _ => {
+            started = true;
+            true
+        }
     });
     for tool in declared {
         merge_declared_tool(tools, tool);
     }
+}
+
+/// Move the functions of the `additional_tools` items left in the input from
+/// the request tools to the developer messages at their positions, and return
+/// the tools left at the request level.
+///
+/// Such an item loads tools mid-conversation, so a renderer whose format can
+/// declare tools there writes them at that point instead of in the tool list
+/// at the start of the prompt. `items` holds the index of each item's message
+/// and its tools. A function that a later item declares again moves on to
+/// that item, away from where it was declared before. A deferred function and
+/// the `tool_search` tool are not loaded and stay request tools.
+pub(super) fn place_additional_tools(
+    messages: &mut Vec<ChatMessage>,
+    tools: Vec<ChatTool>,
+    items: Vec<(usize, Vec<ResponsesTool>)>,
+) -> Vec<ChatTool> {
+    if items.is_empty() {
+        return tools;
+    }
+
+    let mut tools = ToolDeclarations::new(tools);
+    for (message_index, declared) in &items {
+        for name in function_names(declared) {
+            let tool = tools.get(&name).expect("hoisted into the request tools");
+            if tool.defer_loading != Some(true) {
+                tools.declare(*message_index, tool.clone());
+            }
+        }
+    }
+    let request_tools = tools.place(messages);
+
+    for (message_index, _) in items.into_iter().rev() {
+        if messages[message_index].declared_tools().is_none() {
+            messages.remove(message_index);
+        }
+    }
+    request_tools
+}
+
+/// The names the model sees for the functions of `tools`.
+fn function_names(tools: &[ResponsesTool]) -> Vec<Cow<'_, str>> {
+    let mut names = Vec::new();
+    for tool in tools {
+        match tool {
+            ResponsesTool::Function(function) => names.push(Cow::Borrowed(function.name.as_str())),
+            ResponsesTool::Namespace(namespace) => {
+                names.extend(
+                    namespace.tools.iter().map(|NamespacedTool::Function(function)| {
+                        ToolIdentity {
+                            namespace: Some(&namespace.name),
+                            name: &function.name,
+                        }
+                        .flat_name()
+                    }),
+                );
+            }
+            ResponsesTool::ToolSearch(_) => {}
+        }
+    }
+    names
 }
 
 /// Add one tool of an `additional_tools` item to the request tools.
@@ -641,9 +723,10 @@ mod tests {
     }
 
     #[test]
-    fn additional_tools_items_leave_the_input_after_top_level_tools() {
+    fn additional_tools_follow_top_level_tools_and_leading_items_leave_the_input() {
         let (input, tools) = hoist(
             json!([
+                {"role": "developer", "content": "rules"},
                 additional_tools(json!([clock("", json!([function("sleep", "")]))])),
                 {"role": "user", "content": "hi"},
                 additional_tools(json!([function("get_time", "")])),
@@ -655,7 +738,14 @@ mod tests {
             panic!("item list");
         };
         assert!(
-            matches!(&items[..], [ResponseInputItem::Message(_)]),
+            matches!(
+                &items[..],
+                [
+                    ResponseInputItem::Message(_),
+                    ResponseInputItem::Message(_),
+                    ResponseInputItem::AdditionalTools(_)
+                ]
+            ),
             "{items:?}"
         );
         expect![[r#"
