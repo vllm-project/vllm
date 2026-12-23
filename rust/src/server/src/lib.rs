@@ -64,6 +64,7 @@ pub use vllm_llm::AdmissionLimits;
 use vllm_llm::{EngineCoreLlm, Llm};
 pub use vllm_metrics::CustomHistogramBuckets;
 use vllm_metrics::METRICS;
+use vllm_mm_cache::MmHandouts;
 use vllm_text::TextLlm;
 
 use crate::listener::{Listener, ListenerAddr, MaybeTlsListener};
@@ -79,6 +80,10 @@ const GRPC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(7200);
 /// How long the server waits for a keepalive PING reply before dropping the gRPC
 /// connection. 20s matches the gRPC-core default.
 const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Minimum time to drain requests when the LLM is unhealthy at shutdown, even
+/// under `--shutdown-timeout 0`: they have already failed, and only their error
+/// responses are left to send.
+const UNHEALTHY_MIN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn monitor_llm_health(
     mut health: watch::Receiver<bool>,
@@ -201,7 +206,7 @@ async fn build_state(
             let (llm, server_info) = connect_engine_core(
                 config,
                 &engine_core,
-                mm_processor_cache.as_deref(),
+                mm_processor_cache.as_ref(),
                 text_backend.is_moe(),
                 metrics_model_name.clone(),
             )
@@ -235,7 +240,8 @@ async fn build_state(
                 .collect(),
         )
         .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
-        .with_mm_processor_cache(mm_processor_cache);
+        .with_mm_processor_cache(mm_processor_cache)
+        .with_media_concurrency(config.media_concurrency);
 
     let decisions = match config.decisions_read_strategy {
         Some(DecisionsReadStrategy::NextToken) => (NextTokenReads::probe(&chat))
@@ -248,6 +254,7 @@ async fn build_state(
         .with_model_path(config.model.clone())
         .with_api_server_options(config.api_server_options)
         .with_api_keys(config.api_keys.clone())
+        .context("failed to hash configured API keys")?
         .with_cors(config.cors.clone())
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
@@ -281,7 +288,7 @@ async fn build_state(
 async fn connect_engine_core(
     config: &ServerConfig,
     engine_core: &EngineCoreConfig,
-    mm_processor_cache: Option<&MmProcessorCache>,
+    mm_processor_cache: Option<&Arc<MmProcessorCache>>,
     model_is_moe: bool,
     metrics_model_name: String,
 ) -> Result<(EngineCoreLlm, ServerInfoSnapshot)> {
@@ -310,6 +317,7 @@ async fn connect_engine_core(
     // The handshake is complete, so the engine world size (TP * PP) is known:
     // teach the shm cache its reader count before serving traffic. Until this
     // runs, all cache operations safely fall back to sending items inline.
+    let mut mm_handouts = None;
     if let Some(cache) = mm_processor_cache {
         // A dense headless rank reports DP=1. Coordinated ranks keep the
         // deployment DP size and their workers have no shared cache receiver.
@@ -318,6 +326,10 @@ async fn connect_engine_core(
             let n_readers = engine.world_size as u32;
             info!(shm_name = %cache.shm_name(), n_readers, "shm mm processor cache reader count set");
             cache.set_n_readers(n_readers);
+            // Only one engine is connected when there is a cache to share.
+            let index = client.engine_indices()[0];
+            cache.set_metrics(METRICS.mm_cache.resolve(client.model_name(), index));
+            mm_handouts = Some(Arc::clone(cache) as Arc<dyn MmHandouts>);
         } else {
             warn!("Sending multimodal inputs inline for coordinated data parallel ranks.");
         }
@@ -329,7 +341,8 @@ async fn connect_engine_core(
         .with_log_stats(engine_core.log_stats_interval.filter(|_| !engine_core.disable_log_stats))
         .with_request_id_randomization(!engine_core.disable_request_id_randomization)
         .with_stream_interval(engine_core.stream_interval)
-        .with_admission_limits(engine_core.admission_limits);
+        .with_admission_limits(engine_core.admission_limits)
+        .with_mm_handouts(mm_handouts);
     Ok((llm, server_info))
 }
 
@@ -454,9 +467,7 @@ async fn serve(
 
     info!(model, "starting vLLM server");
 
-    let listener = Listener::bind(&config.listener_mode)
-        .await
-        .context("failed to bind listener for OpenAI server")?;
+    let listener = Listener::bind("OpenAI server", &config.listener_mode).await?;
     let bind_address = listener.local_addr_display()?;
 
     // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
@@ -469,9 +480,7 @@ async fn serve(
     // synchronously here so bind errors (port in use, permission denied, ...)
     // surface before serving rather than being deferred until shutdown.
     let grpc_setup = if let Some(grpc_listener_mode) = &config.grpc_listener_mode {
-        let grpc_listener = Listener::bind(grpc_listener_mode)
-            .await
-            .with_context(|| format!("failed to bind gRPC listener for {grpc_listener_mode:?}"))?;
+        let grpc_listener = Listener::bind("gRPC", grpc_listener_mode).await?;
         let addr = grpc_listener.local_addr_display()?;
         let grpc_tls = server_tls.as_ref().and_then(|tls| tls.grpc.clone());
         let message_limit = state.api_server_options.request_body_limit_bytes.unwrap_or(usize::MAX);
@@ -528,10 +537,14 @@ async fn serve(
         let shutdown = server_shutdown.clone();
         let force_shutdown = force_shutdown.clone();
         let shutdown_deadline = shutdown_deadline.clone();
-        let shutdown_timeout = config.shutdown_timeout;
+        let mut shutdown_timeout = config.shutdown_timeout;
+        let health = state.llm().subscribe_health();
 
         async move {
             shutdown.cancelled().await;
+            if !*health.borrow() {
+                shutdown_timeout = shutdown_timeout.max(UNHEALTHY_MIN_DRAIN_TIMEOUT);
+            }
             let deadline = Instant::now() + shutdown_timeout;
             let _ = shutdown_deadline.set(deadline);
 

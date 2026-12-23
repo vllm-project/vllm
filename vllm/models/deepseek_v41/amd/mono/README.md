@@ -19,7 +19,10 @@ new, reading vLLM's KV records and weights as loaded.
   vLLM's Engram running before K1). On the index sources (2, 8, 14, 20 with
   their compressor; 24, 28, 32, 36) K1 also hands out its normed input and bf16
   qr, vLLM's compressor and indexer run between K1 and K2, and K2 builds the
-  key table from that top-k. The FFN launch serves a layer outside these (an
+  key table from that top-k. At TP8 on plain fp8 rows K1 also runs the index
+  source's kv_score and weights_proj GEMVs on its normed input (`stages/ixp.py`,
+  between the q / kv norms and wq_b), and the compressor and the indexer's query
+  chain take those outputs. The FFN launch serves a layer outside these (an
   MXFP8 KV cache, another indexer). The DSpark draft's three layers run the same
   K1 / K2 on a runner of their own (128 experts / top-3, window-only attention over
   the block's non-causal SWA rows).
@@ -37,7 +40,20 @@ new, reading vLLM's KV records and weights as loaded.
   (`MonoBuild.tuned_front`), and so does the FFN seam of K2 and of the FFN
   launch (`MonoBuild.tuned_seam`, on the generic layout). `MonoBuild.generic`
   builds the generic code for them too: the numerics test's bit-for-bit
-  reference.
+  reference. A TP4 / TP8 ratio-2 target layer at up to 24 rows
+  (`MonoBuild.tp4_tuned`) also moves tag-free peer words and runs a shorter
+  chain in front of the MoE; the FFN seam's tag-free words
+  (`MonoBuild.dense_seam`) serve every TP4 / TP8 layer at up to 24 rows.
+- gfx942's fast build (`MonoBuild.fast`): at TP8 on an MI300X (304 compute
+  units), K2 runs one CTA a CU (`arch.k2_ctas`) and the whole
+  layers take paths built for that grid: the attention all-reduce as a
+  reduce-scatter and an all-gather on the CTAs past 256, a split K1 seam and
+  front, the MoE's up / gate GEMVs on a fold-encoded copy of w13
+  (`weights942.fold_copy`). They give the other paths' values bit for bit.
+  The FFN launch, with a plain copy of w13, is unchanged. Under
+  `VLLM_BATCH_INVARIANT`, on another GPU (an MI325X among them), in a TP
+  group that mixes MI300X with another GPU, and at TP4, gfx942 compiles its
+  256-CTA kernels unchanged.
 - Contract: a drop-in for `DeepseekV4DecoderLayer.forward`:
   in  `x` (the previous FFN output, reduced, bf16 [M, 5120]), `residual`
       (bf16 [M, 4, 5120]), `post_mix` [M, 4, 1], `res_mix` [M, 4, 4],
@@ -70,7 +86,8 @@ new, reading vLLM's KV records and weights as loaded.
 
 A layer's K2 and the next layer's K1 run as one launch (`layer.build_mono_k2k1`)
 at every step width of 1..8 requests (6 rows a request, 5 for the draft's
-layers; `mono_decode.MERGE_WIDTHS`, TP4 and TP8): the K2 body without its
+layers; `mono_decode.MERGE_WIDTHS`, TP4 and TP8; at TP2 the target's layers at
+1..4 requests): the K2 body without its
 reduce stage, then the K1 body, whose seam slice takes the MoE's partials
 straight from the peers. The FP4 groups an ug task takes are per TP size and
 step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
@@ -95,13 +112,25 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
   (value, tag) pairs. Every rank runs the same launches, so the epochs agree;
   peer regions alternate by epoch parity, and a rank cannot run two steps ahead
   of a peer (each step's reduce waits on every rank's push).
+  The TP4 / TP8 tuned builds' two all-gathers (FFN seam, MoE) push tag-free
+  words instead (`common/sync.py`, `dense_put`), in regions past the tagged
+  ones. A tag-free wait gives up after `DENSE_SPIN_LIMIT` (2^31 - 1)
+  back-to-back re-polls, minutes, and sets a sticky error word in the rank's
+  peer buffer; K1's index projections (`stages/ixp.py`) flag the same word
+  when a part wait gives up. Each runner (the target's, and the DSpark draft's
+  with its own peer buffer) asserts its word is 0 once a step, at the first
+  layer it launches.
+  gfx942's fast build keeps its reduce-scatter and all-gather regions there
+  (`layer.rsag_shift`) and no tag-free words.
 
 ## DSpark draft head and glue (outside the layer launches)
 
 - `draft_head.py`: with greedy drafts, the 5 Markov positions run vocab-sharded
   in one Triton launch (each rank's lm_head shard, the bias of the previous
   token, a cross-rank argmax by tagged words in peer memory). Probabilistic
-  drafts keep `ops/fused_markov.py`.
+  drafts at TP8 run the same way in `draft_head_sampled.py` (vLLM's keyed
+  Gumbel noise, tagged 64-bit words, the full-vocabulary draft logits staged
+  from the peers' shards); other TP sizes keep `ops/fused_markov.py`.
 - `draft_embed.py`: the block's embedding as one launch that reads each token's
   row from the owner rank's vocab shard in peer memory, writing the rows and
   the hc_mult streams. Where it does not apply, the draft takes the target's
@@ -146,6 +175,40 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
   us per layer, M = 1..48, TP2 / TP4; then e2e (AgentX, InferenceX#3690
   recipe).
 
+### gfx942 at TP8: the cases that need eight MI300X
+
+CI's MI300 nodes have 1, 2 and 4 GPUs, so its gfx942 steps
+(`.buildkite/test_areas/monokernels.yaml`) skip every TP8 case, and with them
+what the ranks of the fast build (`MonoBuild.fast`) exchange. Run the two
+files on eight MI300X before changing this directory:
+
+```bash
+pytest -v -s tests/models/test_dsv41_mono_numerics.py
+pytest -v -s tests/models/test_dsv41_mono_layers.py
+```
+
+They give `11 passed, 8 skipped` and `12 passed, 12 skipped` there (the skips
+are gfx950's cases), in about 16 and 35 minutes with a cold JIT cache. A node
+of fewer GPUs skips these eleven as "needs 8 GPUs":
+
+- `test_mono_fast_build_matches_main_942`: the fast build against the
+  256-CTA kernels on the same steps, digest by digest on every rank: every
+  output of the whole layer and of the FFN launches, the window cache and
+  the scratch before its roundings, so also the attention all-reduce over
+  the eight ranks. It is skipped, not passed, where the GPUs are not MI300X.
+  `DSV41_MONO_EXACT_INPUTS=300` runs 300 inputs a step shape in place of 4
+  (about 12 minutes).
+- `test_mono_decode_942_replays[8]`: K2 and two FFN launches at three step
+  widths alternating in one graph on one peer buffer, the hand-offs between
+  the ranks.
+- `test_largestep_hook_matches_moe[*-TP8-inter288]` (four cases): the
+  large-step MoE on the layer's weight copies against vLLM's MoE.
+- `test_mono_decode_matches_the_model[auto-8-8]`, `[auto-8-42]`, `[auto-8-48]`
+  and `[auto-8-96]`: a five-layer model's decode steps of 8, 42, 48 and 96
+  rows with `--monokernel` on and off.
+- `test_largestep_in_padded_cuda_graphs[TP8-45req-padded-to-48]`: the
+  large-step block in padded CUDA graphs against eager steps.
+
 ## Step glue and fused LM head (gfx950; `amd/model_state.py`, `glue.py`, `lm_head/`)
 
 `DeepseekV41RocmModelState` (the model's own `get_model_state_cls`) attaches
@@ -164,6 +227,12 @@ every override defers to the parent.
   with batch-sharded sampling, trace replay, sampling masks, fp64 Gumbel noise,
   NaN counting, adaptive verification or FLy. Greedy ids equal vLLM's sampler;
   temperature rows reproduce `gumbel_sample`'s noise.
+  Without top-p rows the tail after the GEMM is `lm_head/merged.py` instead: one
+  launch picks and pushes each row's best candidate into every rank's mailbox,
+  a second polls it, verifies the drafts, counts them and does the runner's
+  `post_update` (the model runner skips its own). Steps with top-p rows, TP > 8
+  or no peer mapping use the all-gather path above. When every token is a logits
+  row, `select_sample_hidden_states` returns a view in place of the gather.
 - `glue.py`: the Engram masks, the aux-layer hidden-state means and the
   embedding gather as fewer launches (`amd/model.py`); an aux state that an
   amd_kernels mHC seam already emitted as a mean is kept as it is.

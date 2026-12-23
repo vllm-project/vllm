@@ -36,7 +36,6 @@ serde-json-fmt.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
-sha2.workspace = true
 socket2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
@@ -78,7 +77,9 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 vllm-engine-core-client = { workspace = true, features = ["test-util"] }
+vllm-mm-cache = { workspace = true, features = ["test-util"] }
 vllm-remote-llm.workspace = true
+vllm-text = { workspace = true, features = ["test-util"] }
 vllm-tokenizer = { workspace = true, features = ["test-utils"] }
 zeromq.workspace = true
 
