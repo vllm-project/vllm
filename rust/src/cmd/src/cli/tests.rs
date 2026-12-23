@@ -257,6 +257,8 @@ fn serve_render_and_args_json_read_media_access_flags() {
             "cdn.example",
             "--allowed-local-media-path",
             "/srv/media",
+            "--media-fetch-max-retries",
+            "3",
         ];
         let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
         Cli::try_parse_from(args.chain(flags)).unwrap().command
@@ -280,6 +282,7 @@ fn serve_render_and_args_json_read_media_access_flags() {
             allowed_local_media_path: Some(
                 "/srv/media",
             ),
+            fetch_max_retries: 2,
         }
     "#]]
     .assert_debug_eq(&media_access);
@@ -287,7 +290,7 @@ fn serve_render_and_args_json_read_media_access_flags() {
     let args = parse_runtime_args_json(
         r#"{"model_tag": "Qwen/Qwen3-0.6B",
             "allowed_media_domains": ["media.example", "cdn.example"],
-            "allowed_local_media_path": "/srv/media"}"#,
+            "allowed_local_media_path": "/srv/media", "media_fetch_max_retries": 3}"#,
     )
     .unwrap();
     assert_eq!(args.media.media_access(), media_access);
@@ -3766,7 +3769,6 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
     for flags in [
         // Python's defaults are refused too when set explicitly: the Rust
         // frontend does not honor them.
-        ["--media-fetch-max-retries", "3"],
         ["--media-url-allow-redirects", "0"],
         ["--max-image-pixels", "178956970"],
         ["--max-audio-decode-duration-s", "600"],
@@ -3794,10 +3796,7 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
         "media_cache": "/tmp/media",
     }))
     .unwrap();
-    expect![
-        "VLLM_MEDIA_FETCH_MAX_RETRIES: only values up to 1 are implemented in Rust frontend, not 3"
-    ]
-    .assert_eq(&json(serde_json::json!({ "media_fetch_max_retries": 3 })).unwrap_err());
+
     expect!["VLLM_VIDEO_LOADER_BACKEND: unknown variant `identity`, expected `opencv`"]
         .assert_eq(&json(serde_json::json!({ "video_loader_backend": "identity" })).unwrap_err());
     expect!["VLLM_MAX_IMAGE_PIXELS: argument is not implemented in Rust frontend yet"]
@@ -3882,7 +3881,7 @@ fn args_json_tells_malformed_from_rejected() {
         (r#"{"model_tag":"m","tool_server":"demo"}"#, "rejected"),
         (r#"{"model_tag":"m","enable_cohere_api":true}"#, "rejected"),
         (
-            r#"{"model_tag":"m","media_fetch_max_retries":3}"#,
+            r#"{"model_tag":"m","media_fetch_max_retries":5000000000}"#,
             "rejected",
         ),
         (
@@ -4930,6 +4929,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                    fetch_max_retries: 0,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -5097,6 +5097,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                    fetch_max_retries: 0,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -5370,6 +5371,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                    fetch_max_retries: 0,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
