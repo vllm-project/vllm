@@ -78,7 +78,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
                 f" tokens but the KV cache groups require {alignment}."
             )
         self.layout = SnapshotLayout(
-            self.block_pool,
+            self.hash_block_size,
             self.group_block_sizes,
             kv_group_ids,
             state_groups,
@@ -87,7 +87,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             pending_group_ids=pending_group_ids,
             tail_groups=tail_groups,
         )
-        self.snapshot_cache = SnapshotCache(self.layout)
+        self.snapshot_cache = SnapshotCache(self.layout, self.block_pool)
         # How far each running request has looked for windows.
         self._checked_windows: dict[str, int] = {}
         self.block_pool.prefix_cache = self.snapshot_cache
@@ -173,7 +173,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             i += 1
             state = None
             if layout.hybrid:
-                state, next_position = layout.window_at(
+                state, next_position = cache.window_at(
                     request.block_hashes,
                     p,
                     tables,

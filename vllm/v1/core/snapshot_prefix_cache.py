@@ -15,7 +15,7 @@ import itertools
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 from vllm.utils.math_utils import round_down
-from vllm.v1.core.block_pool import Released
+from vllm.v1.core.block_pool import BlockPool, Released
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -48,10 +48,14 @@ class SnapshotCache:
     _SHARED_HIT = -1
 
     def __init__(
-        self, layout: SnapshotLayout, *, eviction: type[SnapshotLRU] = SupersededLRU
+        self,
+        layout: SnapshotLayout,
+        pool: BlockPool,
+        *,
+        eviction: type[SnapshotLRU] = SupersededLRU,
     ) -> None:
         self.layout = layout
-        self.pool = layout.pool
+        self.pool = pool
         self.sub_block = layout.sub_block
         self.hybrid = layout.hybrid
         self.alignment = layout.alignment
@@ -106,9 +110,7 @@ class SnapshotCache:
                 layout.allow_partial_hash_hits or self.hybrid or layout.tail_groups
             ):
                 break
-            end = layout.extend_hit(
-                block_hashes, layout.kv_group_ids[0], position, limit
-            )
+            end = self.extend_hit(block_hashes, layout.kv_group_ids[0], position, limit)
             if not layout.allow_partial_hash_hits:
                 extra = round_down(end, layout.scheduler_block_size) - position
                 break
@@ -118,12 +120,12 @@ class SnapshotCache:
             if not self._covered:
                 break
             for gid in layout.kv_group_ids[1:]:
-                end = layout.extend_hit(block_hashes, gid, position, end)
+                end = self.extend_hit(block_hashes, gid, position, end)
             if not end or layout.key(block_hashes, end) not in self._covered:
                 break
             limit = end - 1
         if node is not None:
-            node.restore(layout, blocks)
+            node.restore(layout, self.pool.null_block, blocks)
         return tuple(blocks), node, position, extra
 
     def _match_index(
@@ -145,14 +147,135 @@ class SnapshotCache:
                 and (not self.hybrid or node.state is not None)
                 and (
                     not layout.tail_groups
-                    or layout.load_draft(hashes, position, num_request_tokens, blocks)
+                    or self.load_draft(hashes, position, num_request_tokens, blocks)
                 )
             ):
                 return node
             position -= step
             if position and position == probe_at:
-                position = round_down(layout.prefix_bound(hashes, position), step)
+                position = round_down(self.prefix_bound(hashes, position), step)
         return None
+
+    def prefix_bound(self, hashes: Sequence[BlockHash], limit: int) -> int:
+        """A missing full-attention block rules out all snapshots past it. Prune
+        only at an observed miss: positive probes never imply a hit."""
+        layout = self.layout
+        gid = layout.kv_group_ids[0]
+        size = layout.block_sizes[gid]
+        lo, hi = 0, limit // size + 1
+        probe = 1
+        while lo + 1 < hi:
+            if self.pool.get_cached_block_for_group(
+                layout.key(hashes, probe * size), gid
+            ):
+                lo = probe
+            else:
+                hi = probe
+            probe = (lo + hi) // 2
+        return min(limit, hi * size - 1)
+
+    def held_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
+        """The pool's copy of `key` if a snapshot holds it (a block cached by
+        a running request alone is its own to commit)."""
+        for block in self.pool.cached_copies(key):
+            if block.cache_ref_cnt:
+                return block
+        return None
+
+    def window_at(
+        self,
+        hashes: Sequence[BlockHash],
+        position: int,
+        tables: Sequence[list[KVCacheBlock]],
+        states: Mapping[int, KVCacheBlock] | None = None,
+    ) -> tuple[list[KVCacheBlock] | None, int]:
+        """Return the window or the next position worth trying. Probe the edge
+        that rules out the most windows."""
+        layout = self.layout
+        out: list[KVCacheBlock] = []
+        for gid, group in layout.state_groups.items():
+            if gid in layout.pending_group_ids:
+                if states is None or (state := states.get(gid)) is None:
+                    return None, 0
+                out.append(state)
+                continue
+            start, end = group.get_required_context_block_range(position, position)
+            table = tables[gid]
+            if end > len(table):
+                return None, 0
+            bs = layout.block_sizes[gid]
+            window = out if len(layout.state_groups) == 1 else []
+            for i in range(end - 1, start - 1, -1):
+                key = make_block_hash_with_group_id(
+                    layout.key(hashes, (i + 1) * bs), gid
+                )
+                local = table[i]
+                block: KVCacheBlock | None = local
+                if local.block_hash is None:
+                    block = self.held_block(key)
+                elif local.block_hash != key:
+                    block = None
+                if block is None:
+                    reach = layout.window_reach[gid]
+                    return None, (i + 1) * bs + reach if reach else 0
+                window.append(block)
+            window.reverse()
+            if window is not out:
+                out.extend(window)
+        return out, 0
+
+    def extend_hit(
+        self,
+        block_hashes: list[BlockHash],
+        gid: int,
+        position: int,
+        limit: int,
+    ) -> int:
+        """Find a possible fork beyond the hit without replacing its blocks."""
+        layout = self.layout
+        bs = layout.block_sizes[gid]
+        hbs = layout.hash_block_size
+        end = position
+        for p in range(round_down(position, bs) + bs, limit + 1, bs):
+            if not self.pool.get_cached_block_for_group(
+                block_hashes[p // hbs - 1], gid
+            ):
+                break
+            end = p
+        if not layout.allow_partial_hash_hits:
+            return end
+        top = min(limit, round_down(end, bs) + bs - hbs)
+        for i in range(top // hbs, end // hbs, -1):
+            if self.pool.get_cached_block_for_group(block_hashes[i - 1], gid):
+                return i * hbs
+        return end
+
+    def load_draft(
+        self,
+        block_hashes: Sequence[BlockHash],
+        position: int,
+        num_request_tokens: int,
+        blocks: list[list[KVCacheBlock]],
+    ) -> bool:
+        """A failed candidate must leave the previous hit's draft windows intact."""
+        layout = self.layout
+        draft = {}
+        for gid, group in layout.tail_groups.items():
+            bs = layout.block_sizes[gid]
+            start, end = group.get_required_context_block_range(
+                position, num_request_tokens
+            )
+            window = [self.pool.null_block] * start
+            for i in range(start, end):
+                key = layout.key(block_hashes, min((i + 1) * bs, position))
+                cached = self.pool.get_cached_block_for_group(key, gid)
+                if not cached:
+                    return False
+                window.append(cached)
+            draft[gid] = window
+        for gid, window in draft.items():
+            blocks[gid] = window
+        return True
 
     def acquire(
         self,
@@ -250,6 +373,7 @@ class SnapshotCache:
                 parent = cut
             node = Snapshot.from_block_tables(
                 self.layout,
+                self.pool,
                 parent,
                 prefix_hash,
                 position,
@@ -287,7 +411,7 @@ class SnapshotCache:
     def _publish_partial(
         self, node: Snapshot, cache_partial_block: CachePartialBlock | None
     ) -> None:
-        if node.publish_partial_blocks(self.layout, cache_partial_block):
+        if node.publish_partial_blocks(self.layout, self.pool, cache_partial_block):
             self._covered.add(node.key)
 
     def new_step_starts(self) -> None:
