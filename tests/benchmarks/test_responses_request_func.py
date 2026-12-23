@@ -483,6 +483,15 @@ def test_truncated_stream_is_not_reported_as_success():
     assert "terminal event" in output.error
 
 
+def test_cancelled_response_after_text_is_not_reported_as_success():
+    output = run([text_delta("partial"), usage_event(5, 1, status="cancelled")])
+
+    assert not output.success
+    assert "cancelled" in output.error
+    assert output.generated_text == "partial"
+    assert output.output_tokens == 1
+
+
 def test_mid_stream_error_is_not_reported_as_success():
     """An error payload mid-stream must not be counted as a success.
 

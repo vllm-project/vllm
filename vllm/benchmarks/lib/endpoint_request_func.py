@@ -668,7 +668,10 @@ async def async_request_openai_responses(
                             most_recent_timestamp = timestamp
                         elif event_type in _RESPONSES_TERMINAL_EVENTS:
                             saw_terminal_event = True
-                            usage = (data.get("response") or {}).get("usage") or {}
+                            final_response = data.get("response") or {}
+                            if final_response.get("status") == "cancelled":
+                                stream_error = stream_error or "Response was cancelled."
+                            usage = final_response.get("usage") or {}
                             if (n_output := usage.get("output_tokens")) is not None:
                                 output.output_tokens = n_output
                             if (n_input := usage.get("input_tokens")) is not None:
