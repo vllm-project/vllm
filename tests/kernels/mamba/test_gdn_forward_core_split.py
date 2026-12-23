@@ -104,7 +104,7 @@ def _build_layer(cfg, model, conv_state, ssm_state, a_log, dt_bias, conv_weight)
     return layer
 
 
-def _run_forward_core(layer, cfg, meta, mixed_qkv, b, a):
+def _run_forward_core(layer, cfg, meta, mixed_qkv, b, a, *, clone: bool = True):
     out = torch.zeros(
         mixed_qkv.shape[0],
         layer.num_v_heads,
@@ -112,8 +112,10 @@ def _run_forward_core(layer, cfg, meta, mixed_qkv, b, a):
         dtype=mixed_qkv.dtype,
         device=mixed_qkv.device,
     )
+    if clone:
+        mixed_qkv, b, a = mixed_qkv.clone(), b.clone(), a.clone()
     with set_current_vllm_config(cfg), set_forward_context({layer.prefix: meta}, cfg):
-        layer._forward_core(mixed_qkv.clone(), b.clone(), a.clone(), out)
+        layer._forward_core(mixed_qkv, b, a, out)
     return out
 
 
@@ -263,6 +265,91 @@ def test_forward_core_split_matches_unified(
     )
 
 
+@torch.inference_mode()
+def test_mixed_batch_uses_fused_prefill_conv(dist_init):
+    """Mixed decode+prefill Qwen steps run causal_conv1d_update on decodes and
+    gdn_prefill_conv on prefills without mutating strided qkvz inputs."""
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    cfg = _make_vllm_config("qwen", "triton")
+    hc = cfg.model_config.hf_text_config
+    h, hv, k, v = (
+        hc.linear_num_key_heads,
+        hc.linear_num_value_heads,
+        hc.linear_key_head_dim,
+        hc.linear_value_head_dim,
+    )
+    conv_dim = 2 * h * k + hv * v
+    conv_shape, ssm_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
+        1, h, hv, k, v, 4, 0
+    )
+    batch = BatchSpec(seq_lens=[64, 64, 512, 337], query_lens=[1, 1, 512, 300])
+    builder = GDNAttentionMetadataBuilder(
+        MambaSpec(
+            block_size=BLOCK_SIZE,
+            shapes=(conv_shape, ssm_shape),
+            dtypes=(torch.bfloat16, torch.float32),
+        ),
+        [PREFIX],
+        cfg,
+        device,
+    )
+    common = create_common_attn_metadata(
+        batch, BLOCK_SIZE, device, arange_block_indices=True
+    )
+    common = common.replace(block_table_tensor=common.block_table_tensor + 1)
+    with set_current_vllm_config(cfg):
+        meta = builder.build(0, common)
+    pool_size = int(meta.non_spec_state_indices_tensor.max().item()) + 1
+    conv_state = (
+        torch.randn(pool_size, *conv_shape, dtype=torch.bfloat16, device=device) * 0.05
+    )
+    ssm_state = (
+        torch.randn(pool_size, *ssm_shape, dtype=torch.float32, device=device) * 0.05
+    )
+    a_log = torch.randn(hv, dtype=torch.float32, device=device) * 0.1
+    dt_bias = torch.randn_like(a_log) * 0.1
+    conv_weight = torch.randn(conv_dim, 1, 4, dtype=torch.bfloat16, device=device) * 0.1
+    n_tok = batch.compute_num_tokens()
+    qkvz = (
+        torch.randn(n_tok, conv_dim + hv * v, dtype=torch.bfloat16, device=device) * 0.1
+    )
+    ba = torch.randn(n_tok, 2 * hv, dtype=torch.bfloat16, device=device) * 0.1
+    qkvz_fused, ba_fused = qkvz.clone(), ba.clone()
+    mixed_qkv_fused = qkvz_fused[:, :conv_dim]
+    b_fused, a_fused = ba_fused.chunk(2, dim=-1)
+    assert not mixed_qkv_fused.is_contiguous() and not a_fused.is_contiguous()
+    layer_fused = _build_layer(
+        cfg, "qwen", conv_state.clone(), ssm_state.clone(), a_log, dt_bias, conv_weight
+    )
+    layer_ref = _build_layer(
+        cfg, "qwen", conv_state.clone(), ssm_state.clone(), a_log, dt_bias, conv_weight
+    )
+    with patch(
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn.causal_conv1d_fn",
+        side_effect=AssertionError("mixed batch should not call causal_conv1d_fn"),
+    ):
+        out_fused = _run_forward_core(
+            layer_fused, cfg, meta, mixed_qkv_fused, b_fused, a_fused, clone=False
+        )
+    assert torch.equal(qkvz_fused, qkvz)
+    with patch(
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn.gdn_prefill_conv_supported",
+        return_value=False,
+    ):
+        b_ref, a_ref = ba.clone().chunk(2, dim=-1)
+        out_ref = _run_forward_core(
+            layer_ref, cfg, meta, qkvz.clone()[:, :conv_dim], b_ref, a_ref, clone=False
+        )
+    torch.testing.assert_close(
+        layer_fused.kv_cache[0], layer_ref.kv_cache[0], atol=0, rtol=0
+    )
+    torch.testing.assert_close(out_fused, out_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        layer_fused.kv_cache[1], layer_ref.kv_cache[1], atol=2e-2, rtol=2e-2
+    )
+
+
 @requires_flashinfer_gdn
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
@@ -356,8 +443,9 @@ def test_flashinfer_prefill_correctness(
 
     (out_ref, conv_ref, ssm_ref), (out, conv, ssm) = results
     atol = rtol = 2e-2 if state_dtype == torch.float32 else 6e-2
-    # The conv kernel skips null-block rows: the dummy row's output is undefined.
+    # The conv kernel zeroes null-block outputs without touching null state.
     real = slice(None, -prefill_lens[-1])
+    assert torch.isfinite(out).all()
     torch.testing.assert_close(out[real], out_ref[real], atol=atol, rtol=rtol)
     torch.testing.assert_close(conv, conv_ref, atol=0, rtol=0)
     assert meta.non_spec_state_indices_tensor is not None

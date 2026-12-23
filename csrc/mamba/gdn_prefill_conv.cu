@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 // GDN prefill: causal conv1d + post-conv prep in one kernel, replacing
-// causal_conv1d_fn + fused_post_conv_prep on pure-prefill batches. One warp per
+// causal_conv1d_fn + fused_post_conv_prep on prefill batches. One warp per
 // (sequence chunk, head), 4 channels per lane; H and HV are runtime values.
 // Numerics: conv state bit-exact; q/k/v within ~2 bf16 ulp (fp32 conv,
 // tanh.approx SiLU); g/beta within 1e-4 rel (__expf/__logf).
@@ -120,6 +120,42 @@ __device__ __noinline__ void gbeta_epilogue(
   }
 }
 
+__device__ __noinline__ void null_epilogue(__nv_bfloat16* q, __nv_bfloat16* k,
+                                           __nv_bfloat16* v, float* g,
+                                           float* beta, int H, int HV,
+                                           bool output_g_exp, int head,
+                                           int seq_start, int row0, int end,
+                                           int lane) {
+  constexpr int D = 128;
+  const int c0 = head * D + lane * 4;
+  __nv_bfloat16* out_head;
+  int out_stride;
+  if (head < H) {
+    out_head = q + (long)seq_start * (H * D) + c0;
+    out_stride = H * D;
+  } else if (head < 2 * H) {
+    out_head = k + (long)seq_start * (H * D) + c0 - H * D;
+    out_stride = H * D;
+  } else {
+    out_head = v + (long)seq_start * (HV * D) + c0 - 2 * H * D;
+    out_stride = HV * D;
+  }
+  const long ostep = (long)out_stride * 2;
+  char* o_cur = reinterpret_cast<char*>(out_head) + (long)row0 * ostep;
+  for (int r = row0; r < end; r++) {
+    *reinterpret_cast<uint2*>(o_cur) = uint2{0u, 0u};
+    o_cur += ostep;
+  }
+  if (head >= 2 * H) {
+    int hv = head - 2 * H;
+    for (int r = row0 + lane; r < end; r += 32) {
+      long tok = seq_start + r;
+      g[tok * HV + hv] = output_g_exp ? 1.f : 0.f;
+      beta[tok * HV + hv] = 0.f;
+    }
+  }
+}
+
 __device__ __noinline__ void state_epilogue(long stride_state_dim,
                                             long stride_state_token,
                                             __nv_bfloat16* state_head, int c0,
@@ -183,9 +219,13 @@ __global__ void __launch_bounds__(32, 25) gdn_prefill_conv_kernel(Ptrs p) {
   const int row0 = chunk * CHUNK;
   if (row0 >= seqlen) return;  // spare program (also: empty sequences)
   const int slot = p.cache_indices[(long)seq * p.stride_cache_indices];
-  if (p.null_block_id >= 0 && slot == p.null_block_id) return;
-  const bool load_init = p.has_init[seq];
   const int end = min(seqlen, row0 + CHUNK);
+  if (p.null_block_id >= 0 && slot == p.null_block_id) {
+    null_epilogue(p.q, p.k, p.v, p.g, p.beta, p.H, p.HV, p.output_g_exp, head,
+                  seq_start, row0, end, lane);
+    return;
+  }
+  const bool load_init = p.has_init[seq];
 
   const int c0 = head * D + lane * 4;  // first of this thread's 4 channels
   const __nv_bfloat16* x_head = p.x + (long)seq_start * p.stride_x_token + c0;
