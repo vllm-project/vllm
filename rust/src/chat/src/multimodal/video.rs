@@ -305,7 +305,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert!(info.spec().video.is_some());
+        assert!(info.into_spec().video.is_some());
 
         // `video_processor` section of the combined processor config.
         let processor_config_path = dir.path().join("processor_config.json");
@@ -321,7 +321,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert!(info.spec().video.is_some());
+        assert!(info.into_spec().video.is_some());
 
         // Neither source: video support still resolves on the image config.
         let info = info_for(MultimodalConfigFiles {
@@ -330,7 +330,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert!(info.spec().video.is_some());
+        assert!(info.into_spec().video.is_some());
 
         // Malformed dedicated file is a real error, not a silent fallback.
         std::fs::write(&video_config_path, r#"{"size""#).unwrap();
@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn build_video_item_names_primary_tensor_and_layouts() {
-        let info = qwen3_vl_info();
+        let info = qwen3_vl_info().into_spec();
         // One clip flattened to 6 patches with 4 features each.
         let preprocessed = PreprocessedEncoderInputs {
             encoder_input: ArrayD::zeros(vec![6, 4]).into(),
@@ -370,7 +370,7 @@ mod tests {
         };
 
         let item = build_video_item(
-            info.spec().video.as_ref().unwrap(),
+            info.video.as_ref().unwrap(),
             preprocessed,
             "<hash>".to_string(),
             ModelDtype::Float32,
@@ -409,8 +409,8 @@ mod tests {
                 "image_token_id": QWEN3_IMAGE_PAD_ID,
                 "video_token_id": QWEN3_VIDEO_PAD_ID,
             });
-            let info = test_info(model_type, config, qwen3_vl_tokenizer());
-            let support = info.spec().video.as_ref().unwrap();
+            let info = test_info(model_type, config, qwen3_vl_tokenizer()).into_spec();
+            let support = info.video.as_ref().unwrap();
             let frames = vec![image::DynamicImage::new_rgb8(56, 56); 4];
             let clip = VideoClipOptions {
                 sample_fps: 1.6,
@@ -449,7 +449,7 @@ mod tests {
 
         use super::super::tests::{glm53_flash_info, glm53_flash_video_config};
 
-        let info = glm53_flash_info(glm53_flash_video_config());
+        let info = glm53_flash_info(glm53_flash_video_config()).into_spec();
         let clip = |sampling: Option<VideoSamplingInfo>| {
             let frames = (0..8)
                 .map(|_| DynamicImage::ImageRgb8(RgbImage::from_pixel(80, 40, Rgb([128; 3]))))
@@ -469,9 +469,8 @@ mod tests {
 
         // Eight frames the loader picked from a 30 fps source; the temporal
         // groups of two start at frames 0, 17, 35, 53.
-        let support = info.spec().video.as_ref().unwrap();
+        let support = info.video.as_ref().unwrap();
         let (sampled, _) = info
-            .spec()
             .preprocess_video_item(
                 support,
                 clip(Some(VideoSamplingInfo {
@@ -484,7 +483,6 @@ mod tests {
             .await
             .unwrap();
         let (fallback, _) = info
-            .spec()
             .preprocess_video_item(
                 support,
                 clip(None),
@@ -496,7 +494,7 @@ mod tests {
 
         let text = |replacement: &PromptReplacement| {
             let ids: Vec<u32> = replacement.tokens.iter().map(|&token| token as u32).collect();
-            info.spec().context.tokenizer().decode(&ids, false).unwrap()
+            info.context.tokenizer().decode(&ids, false).unwrap()
         };
         let sampled_text = text(&sampled);
         let fallback_text = text(&fallback);
@@ -525,7 +523,7 @@ mod tests {
         use super::super::expand::expand_prompt_token_ids;
         use super::super::tests::nemotron_omni_info;
 
-        let info = nemotron_omni_info();
+        let info = nemotron_omni_info().into_spec();
         let frame_len = 3 * 80 * 40;
         let video = DecodedRgbVideo::new(
             bytes::Bytes::from(vec![128; frame_len * 4]),
@@ -558,10 +556,9 @@ mod tests {
             1.0,
         )
         .with_sampling(clip.sampling.clone());
-        let support = info.spec().video.as_ref().unwrap();
+        let support = info.video.as_ref().unwrap();
         let prepare = async |clip| {
             let (replacement, item) = info
-                .spec()
                 .preprocess_video_item(
                     support,
                     Arc::new(clip),
@@ -610,7 +607,7 @@ mod tests {
         // An 80x40 frame gets a 22x44 patch grid, or 11x22 tokens.
         let ids: Vec<u32> =
             prepared.replacements[0].tokens.iter().map(|&token| token as u32).collect();
-        let text = info.spec().context.tokenizer().decode(&ids, false).unwrap();
+        let text = info.context.tokenizer().decode(&ids, false).unwrap();
         assert_eq!(text.matches("<image>").count(), 2 * 11 * 22);
         expect_test::expect![[r#"
             Frame 1 sampled at 0.00 seconds and frame 2 sampled at 0.99 seconds: <img></img>

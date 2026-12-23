@@ -543,7 +543,7 @@ mod tests {
         const END: u32 = 151653;
         const TIMESTAMP: u32 = 7;
 
-        let info = qwen3_vl_info();
+        let info = qwen3_vl_info().into_spec();
         let frame = [TIMESTAMP, START, PAD, PAD, END];
         let replacement = PromptReplacement::sequence(
             Modality::Video,
@@ -552,7 +552,7 @@ mod tests {
         );
         let prepared = [PreparedMedia::from_preprocessed(
             Modality::Video,
-            info.spec().video.as_ref().unwrap().placeholder.clone(),
+            info.video.as_ref().unwrap().placeholder.clone(),
             vec![replacement; 3],
             Vec::new(),
         )];

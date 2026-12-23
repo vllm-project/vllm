@@ -18,7 +18,6 @@ vllm-engine-core-client.workspace = true
 zeromq.workspace = true
 
 [dev-dependencies]
-expect-test.workspace = true
 rmp-serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

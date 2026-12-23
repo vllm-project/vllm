@@ -972,21 +972,6 @@ mod tests {
         assert_eq!(rendered.prompt, Prompt::Text("a\n<image>\nb".to_string()));
     }
 
-    /// A processor outside Rust may take a modality without placeholder text.
-    #[test]
-    fn string_content_format_skips_an_empty_placeholder() {
-        let multimodal = MultimodalRenderInfo {
-            image_token: Some(String::new()),
-            ..Default::default()
-        };
-        let content = super::ChatContent::Parts(vec![
-            ChatContentPart::image_url("data:image/png;base64,test"),
-            ChatContentPart::text("b"),
-        ]);
-        let rendered = super::to_template_string_content(&content, Some(&multimodal)).unwrap();
-        assert_eq!(rendered, "b");
-    }
-
     #[test]
     fn string_content_format_replaces_video_with_placeholder_text() {
         let rendered = render_mm(

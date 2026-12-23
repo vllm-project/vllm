@@ -253,8 +253,8 @@ pub(super) mod tests {
                 entry(test_item(0), Arc::new(test_replacement())),
             )
             .data;
-        let info = qwen3_vl_info();
-        let placeholder = &info.spec().image.as_ref().unwrap().placeholder;
+        let info = qwen3_vl_info().into_spec();
+        let placeholder = &info.image.as_ref().unwrap().placeholder;
         let keys = ["content:a", "uuid:b", "content:hot", "content:a", "uuid:b"];
         let sources = keys.iter().enumerate().map(|(i, key)| (i, key.to_string())).collect();
         let PreparedMedia {
@@ -262,7 +262,6 @@ pub(super) mod tests {
             items,
             ..
         } = info
-            .spec()
             .prepare_media(
                 Modality::Image,
                 placeholder,
@@ -310,12 +309,11 @@ pub(super) mod tests {
         let cache = test_shm_cache();
         let metrics = vllm_metrics::Metrics::new();
         cache.set_metrics(metrics.mm_cache.resolve("model", 0));
-        let info = qwen3_vl_info();
+        let info = qwen3_vl_info().into_spec();
         let result = info
-            .spec()
             .prepare_media(
                 Modality::Image,
-                &info.spec().image.as_ref().unwrap().placeholder,
+                &info.image.as_ref().unwrap().placeholder,
                 vec![((), "content:a".to_string())],
                 Some(&cache.pins()),
                 async |_| Err(crate::Error::Multimodal("undecodable image".to_string())),
@@ -443,10 +441,11 @@ pub(super) mod tests {
         key: &str,
         m: Modality,
     ) -> (MmKwargsItem, u32) {
+        let info = info.clone().into_spec();
         let tok = match m {
-            Modality::Image => info.spec().image.as_ref().unwrap().placeholder.embed_token_id,
-            Modality::Video => info.spec().video.as_ref().unwrap().placeholder.embed_token_id,
-            Modality::Audio => info.spec().audio.as_ref().unwrap().placeholder.embed_token_id,
+            Modality::Image => info.image.as_ref().unwrap().placeholder.embed_token_id,
+            Modality::Video => info.video.as_ref().unwrap().placeholder.embed_token_id,
+            Modality::Audio => info.audio.as_ref().unwrap().placeholder.embed_token_id,
             Modality::ImageEmbeds => unreachable!(),
         };
         let ph = info.placeholder_token(m).unwrap();

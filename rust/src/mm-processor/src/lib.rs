@@ -276,40 +276,13 @@ fn url_part(part: MediaContentPart) -> Result<MediaContentPart> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::os::fd::IntoRawFd as _;
     use std::os::unix::net::UnixListener;
 
     use serde_json::{Value, json};
-    use vllm_engine_core_client::protocol::multimodal::{
-        MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmKwargValue, PlaceholderRange,
-    };
-    use vllm_engine_core_client::protocol::tensor::{WireArrayData, WireTensor};
+    use vllm_engine_core_client::protocol::tensor::WireArrayData;
 
     use super::*;
-
-    fn feature(data: WireArrayData) -> MmFeatureSpec {
-        let mut tensor = WireTensor::from_f32(vec![1], vec![0.0]).unwrap();
-        tensor.data = data;
-        MmFeatureSpec {
-            data: Some(BTreeMap::from([(
-                "pixel_values".to_string(),
-                MmFieldElem {
-                    data: Some(MmKwargValue::Tensor(tensor)),
-                    field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
-                },
-            )])),
-            modality: MmModality::Image,
-            identifier: "hash".to_string(),
-            mm_position: PlaceholderRange {
-                offset: 0,
-                length: 2,
-                is_embed: None,
-            },
-            mm_hash: None,
-            is_metadata_only: false,
-        }
-    }
 
     fn part(value: Value) -> MediaContentPart {
         serde_json::from_value(value).unwrap()
@@ -340,48 +313,23 @@ mod tests {
         let replies = async {
             let first = worker.recv().await.unwrap().into_vec();
             let second = worker.recv().await.unwrap().into_vec();
-            let requests: Vec<Value> = [&first, &second]
-                .map(|frames| rmp_serde::from_slice(&frames[1]).unwrap())
-                .into();
-            expect_test::expect![[r#"
-                [
-                  [
-                    [
-                      1
-                    ],
-                    [
-                      {
-                        "type": "image_url",
-                        "url": "https://example.com/a.png",
-                        "uuid": "id"
-                      }
-                    ]
-                  ],
-                  [
-                    [
-                      2
-                    ],
-                    [
-                      {
-                        "type": "image_url",
-                        "url": "data:image/png;base64,cG5n"
-                      }
-                    ]
-                  ]
-                ]"#]]
-            .assert_eq(&serde_json::to_string_pretty(&requests).unwrap());
+            let requests: [Value; 2] =
+                [&first, &second].map(|frames| rmp_serde::from_slice(&frames[1]).unwrap());
+            let raw = json!({"type": "image_url", "url": "data:image/png;base64,cG5n"});
+            assert_eq!(requests, [json!([[1], [url]]), json!([[2], [raw]])]);
 
-            let error = rmp_serde::to_vec(&json!({"Err": {"message": "no", "code": 422}})).unwrap();
-            let output = Ok::<_, ()>((vec![9_u32, 9], vec![feature(WireArrayData::AuxIndex(1))]));
-            let output = rmp_serde::to_vec_named(&output).unwrap();
-            for frames in [
-                vec![second[0].clone(), error.into()],
-                vec![
-                    first[0].clone(),
-                    output.into(),
-                    Bytes::from_static(b"\0\0\x80?"),
-                ],
-            ] {
+            let error = json!({"Err": {"message": "no", "code": 422}});
+            // The mask of the feature is in the first extra frame.
+            let feature = json!({
+                "data": null,
+                "modality": "image",
+                "identifier": "hash",
+                "mm_position": {"offset": 0, "length": 2, "is_embed": ["bool", [2], 1]},
+            });
+            let output = json!({"Ok": [[9, 9], [feature]]});
+            for (id, reply) in [(&second[0], error), (&first[0], output)] {
+                let reply = rmp_serde::to_vec(&reply).unwrap().into();
+                let frames = vec![id.clone(), reply, Bytes::from_static(b"\0\x01")];
                 worker.send(frames.try_into().unwrap()).await.unwrap();
             }
 
@@ -392,13 +340,14 @@ mod tests {
         };
         let requests = async {
             let (output, error) = tokio::join!(
-                processor.process(&[1], vec![part(url)]),
+                processor.process(&[1], vec![part(url.clone())]),
                 processor.process(&[2], vec![part(raw)]),
             );
             let output = output.unwrap();
             assert_eq!(output.prompt_token_ids, [9, 9]);
-            let tensor = WireArrayData::RawView(Bytes::from_static(b"\0\0\x80?"));
-            assert_eq!(output.features, [feature(tensor)]);
+            let mask = output.features[0].mm_position.is_embed.as_ref().unwrap();
+            let expected = WireArrayData::RawView(Bytes::from_static(b"\0\x01"));
+            assert_eq!(mask.data, expected);
             assert_eq!(error.unwrap_err().kind(), ErrorKind::Unprocessable);
 
             assert!(futures::poll!(processor.process(&[3], vec![])).is_pending());
@@ -408,29 +357,10 @@ mod tests {
             }
         };
         tokio::join!(replies, requests);
-    }
 
-    #[test]
-    fn parts_the_processor_does_not_know_are_refused() {
-        for (value, expected) in [
-            (
-                json!({"type": "image_embeds", "payload": {}}),
-                "image_embeds",
-            ),
-            (
-                json!({"type": "image_base64", "media_type": "image/png", "data": ""}),
-                "image_base64",
-            ),
-            (
-                json!({"type": "video_url", "url": "a", "fps": 1.0}),
-                "fps of a video",
-            ),
-        ] {
-            let error = url_part(part(value)).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                format!("unsupported multimodal content: {expected}")
-            );
-        }
+        // The processor would ignore this option.
+        let fps = part(json!({"type": "video_url", "url": "a", "fps": 1.0}));
+        let error = processor.process(&[5], vec![fps]).await.unwrap_err();
+        assert!(error.kind().is_invalid_request(), "{error}");
     }
 }

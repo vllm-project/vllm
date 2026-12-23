@@ -1860,9 +1860,9 @@ mod tests {
 
     impl MultimodalModelInfo {
         /// The processor of a model resolved from a spec.
-        pub(super) fn spec(&self) -> &SpecProcessor {
-            match &self.processor {
-                ProcessorKind::Spec(spec) => spec,
+        pub(super) fn into_spec(self) -> SpecProcessor {
+            match self.processor {
+                ProcessorKind::Spec(spec) => *spec,
                 ProcessorKind::External { .. } => panic!("not a spec processor"),
             }
         }
@@ -1926,7 +1926,7 @@ mod tests {
     ) -> Result<Option<MultimodalModelInfo>> {
         let registry = models::test_helpers::builtin();
         let model_spec = context.resolve_model_spec(&registry).expect("model spec should resolve");
-        let spec = SpecProcessor::from_loaded(
+        SpecProcessor::from_loaded(
             context,
             model_spec,
             preprocessor_config,
@@ -1935,8 +1935,8 @@ mod tests {
             limit_mm_per_prompt,
             &MediaAccess::default(),
             &registry,
-        )?;
-        Ok(spec.map(Into::into))
+        )
+        .map(|spec| spec.map(Into::into))
     }
 
     fn test_context_info(
@@ -2280,9 +2280,9 @@ mod tests {
         // GLM-5.3-Flash: the GLM-5 family's own loader rule walks the clip
         // at its fixed rate (`RateWalk`); the processor config's `fps` does
         // not change the loader's sampling rate.
-        let info = glm53_flash_info(glm53_flash_video_config());
+        let info = glm53_flash_info(glm53_flash_video_config()).into_spec();
         assert_eq!(
-            info.spec().video_sampling_policy(),
+            info.video_sampling_policy(),
             Some((
                 FrameSampling::RateWalk {
                     max_frames: 2048,
@@ -2291,9 +2291,9 @@ mod tests {
                 Some(2.0)
             ))
         );
-        let info = glm53_flash_info(PreProcessorConfig::default());
+        let info = glm53_flash_info(PreProcessorConfig::default()).into_spec();
         assert_eq!(
-            info.spec().video_sampling_policy(),
+            info.video_sampling_policy(),
             Some((
                 FrameSampling::RateWalk {
                     max_frames: 2048,
@@ -2306,18 +2306,18 @@ mod tests {
         // Qwen3-VL declares its family's even-rounded rule and no rate, so a
         // request without `fps` keeps the connector default.
         assert_eq!(
-            qwen3_vl_info().spec().video_sampling_policy(),
+            qwen3_vl_info().into_spec().video_sampling_policy(),
             Some((FrameSampling::EvenRounded, None))
         );
 
         // A model without a video lane leaves the tracker at connector
         // defaults.
-        assert_eq!(llama4_info().spec().video_sampling_policy(), None);
+        assert_eq!(llama4_info().into_spec().video_sampling_policy(), None);
     }
 
     #[test]
     fn qwen3_vl_resolves_image_and_video_support() {
-        let info = qwen3_vl_info();
+        let info = qwen3_vl_info().into_spec();
 
         assert_eq!(
             info.placeholder_token(Modality::Image),
@@ -2328,8 +2328,8 @@ mod tests {
             Some("<|video_pad|>")
         );
         assert_ne!(
-            info.spec().image.as_ref().unwrap().placeholder.marker_token_ids,
-            info.spec().video.as_ref().unwrap().placeholder.marker_token_ids,
+            info.image.as_ref().unwrap().placeholder.marker_token_ids,
+            info.video.as_ref().unwrap().placeholder.marker_token_ids,
         );
     }
 
@@ -2392,34 +2392,35 @@ mod tests {
             (qwen3_vl_info(), TransparencyPolicy::CompositeOverWhite),
             (kimi_k3_info(), TransparencyPolicy::KeepAlpha),
         ] {
+            let info = info.into_spec();
             let media = MediaContentPart::ImageData {
                 data: png.clone(),
                 mime_type: Some("image/png".to_string()),
                 uuid: None,
                 detail: None,
             };
-            let fetched = info.spec().fetch_raw_media(vec![media], None).await.unwrap();
+            let fetched = info.fetch_raw_media(vec![media], None).await.unwrap();
             let (input, key) = fetched.images.into_iter().next().unwrap();
-            let frame = info.spec().decode_image_input(input, &key).await.unwrap();
+            let frame = info.decode_image_input(input, &key).await.unwrap();
             assert_eq!(frame.transparency(), expected);
         }
     }
 
     #[test]
     fn vision_preprocessing_context_uses_runtime_budget_and_text_tokens() {
-        let info = qwen3_vl_info();
-        let context = info.spec().vision_preprocessing_context(
+        let info = qwen3_vl_info().into_spec();
+        let context = info.vision_preprocessing_context(
             &[11, QWEN3_IMAGE_PAD_ID, 12, QWEN3_VIDEO_PAD_ID, 13],
             Some(4096),
         );
 
         assert_eq!(context.token_budget, Some(4096 - 3));
         assert_eq!(
-            info.spec().vision_preprocessing_context(&[11, 12, 13], Some(2)).token_budget,
+            info.vision_preprocessing_context(&[11, 12, 13], Some(2)).token_budget,
             Some(0)
         );
         assert_eq!(
-            info.spec().vision_preprocessing_context(&[11], None).token_budget,
+            info.vision_preprocessing_context(&[11], None).token_budget,
             None
         );
     }
@@ -2835,8 +2836,8 @@ mod tests {
     /// before tokenizing, once per video in the request.
     #[test]
     fn rewrites_one_rendered_marker_per_media_item() {
-        let mut spec = nemotron_omni_info().spec().clone();
-        spec.context.tokenizer = TokenizerResolver(Arc::new(
+        let mut info = nemotron_omni_info().into_spec();
+        info.context.tokenizer = TokenizerResolver(Arc::new(
             TestTokenizer::new()
                 .with_regular_token("<SPECIAL_30>", 1030)
                 .with_regular_token("prefix <video>", 1040),
@@ -2848,24 +2849,24 @@ mod tests {
             fps: None,
             max_long_side_pixel: None,
         };
-        let tokenizer = spec.context.tokenizer();
+        let tokenizer = info.context.tokenizer();
         for (prompt, expected) in [
             ("prefix <video>\n", "prefix <SPECIAL_30>\n"),
             ("<video> <SPECIAL_30>", "<SPECIAL_30> <SPECIAL_30>"),
         ] {
             let mut tokens = tokenizer.encode(prompt, false).unwrap();
-            spec.rewrite_tokenized_markers(&mut tokens, std::slice::from_ref(&video))
+            info.rewrite_tokenized_markers(&mut tokens, std::slice::from_ref(&video))
                 .unwrap();
             assert_eq!(tokenizer.decode(&tokens, false).unwrap(), expected);
         }
 
         let prompt = "<image> <video>\nwhat is a <video> tag?".to_string();
         assert_eq!(
-            spec.rewrite_rendered_markers(prompt.clone(), &[video]),
+            info.rewrite_rendered_markers(prompt.clone(), &[video]),
             "<image> <SPECIAL_30>\nwhat is a <video> tag?"
         );
         assert_eq!(
-            spec.rewrite_rendered_markers(prompt.clone(), &[png_640x480()]),
+            info.rewrite_rendered_markers(prompt.clone(), &[png_640x480()]),
             prompt
         );
     }
@@ -3156,7 +3157,8 @@ mod tests {
             &models::test_helpers::builtin(),
         )
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .into_spec();
         let audio = Arc::new(AudioClip::new(
             bytes::Bytes::new(),
             DecodedAudio {
@@ -3166,12 +3168,12 @@ mod tests {
             AudioSource::InlineBytes,
             "audio".to_owned(),
         ));
-        let audio_support = info.spec().audio.as_ref().unwrap();
-        let preprocessed = info.spec().preprocess_audios(audio_support, &[audio]).await.unwrap();
+        let audio_support = info.audio.as_ref().unwrap();
+        let preprocessed = info.preprocess_audios(audio_support, &[audio]).await.unwrap();
         let (replacements, _) = audio_support
             .spec
             .build_batch(
-                &info.spec().context,
+                &info.context,
                 preprocessed,
                 vec!["content:audio".to_owned()],
                 ModelDtype::Float32,
@@ -3198,9 +3200,8 @@ mod tests {
             "video".to_owned(),
         ));
         let (replacement, _) = info
-            .spec()
             .preprocess_video_item(
-                info.spec().video.as_ref().unwrap(),
+                info.video.as_ref().unwrap(),
                 clip,
                 "content:video".to_owned(),
                 ModelDtype::Float32,
@@ -3211,24 +3212,24 @@ mod tests {
         // Two frames uniformly sampled at 2 fps with temporal_patch_size=2
         // form one clip whose first frame is stamped at 0/2.0 = 0.00s.
         assert_eq!(
-            info.spec().context.tokenizer().decode(&token_ids, false).unwrap(),
+            info.context.tokenizer().decode(&token_ids, false).unwrap(),
             "<|vid_start|>Time: 0.00s<|video|><|vid_end|>"
         );
     }
 
     #[test]
     fn muse_spark_resolves_all_modalities_with_model_kwarg_names() {
-        let info = muse_spark_info();
+        let info = muse_spark_info().into_spec();
 
         assert_eq!(info.placeholder_token(Modality::Image), Some("<|patch|>"));
         assert_eq!(info.placeholder_token(Modality::Video), Some("<|video|>"));
         assert_eq!(info.placeholder_token(Modality::Audio), Some("<|audio|>"));
-        let image = info.spec().image.as_ref().unwrap();
+        let image = info.image.as_ref().unwrap();
         assert_eq!(image.placeholder.marker_token_ids, vec![200092]);
         assert_eq!(image.placeholder.embed_token_id, 200092); // <|patch|>
-        let video = info.spec().video.as_ref().unwrap();
+        let video = info.video.as_ref().unwrap();
         assert_eq!(video.placeholder.embed_token_id, 200091); // <|video|>
-        let audio = info.spec().audio.as_ref().unwrap();
+        let audio = info.audio.as_ref().unwrap();
         assert_eq!(audio.placeholder.embed_token_id, 200038); // <|audio|>
 
         // The MuseSpark engine reads its forward kwargs under model-specific
@@ -3244,11 +3245,11 @@ mod tests {
             "model_type": "muse_spark",
             "audio_config": null,
         });
-        let info = test_info("muse_spark", config, muse_spark_tokenizer());
+        let info = test_info("muse_spark", config, muse_spark_tokenizer()).into_spec();
 
         assert_eq!(info.placeholder_token(Modality::Image), Some("<|patch|>"));
         assert_eq!(info.placeholder_token(Modality::Video), Some("<|video|>"));
-        assert!(info.spec().audio.is_none());
+        assert!(info.audio.is_none());
     }
 
     fn step5_vl_info() -> MultimodalModelInfo {
@@ -3258,13 +3259,13 @@ mod tests {
 
     #[test]
     fn step5_vl_resolves_image_support_only() {
-        let info = step5_vl_info();
+        let info = step5_vl_info().into_spec();
 
         assert_eq!(info.placeholder_token(Modality::Image), Some("<im_patch>"));
         assert_eq!(info.placeholder_token(Modality::Video), None);
         assert_eq!(info.placeholder_token(Modality::Audio), None);
 
-        let image = info.spec().image.as_ref().expect("image support should resolve");
+        let image = info.image.as_ref().expect("image support should resolve");
         // The marker and the embed token are the same `<im_patch>` token; the
         // structural tokens only appear inside the replacement sequence.
         assert_eq!(image.placeholder.marker_token_ids, vec![STEP3_IM_PATCH_ID]);
@@ -3274,13 +3275,12 @@ mod tests {
 
     #[test]
     fn step5_vl_declares_unlimited_image_modality_only() {
-        let info = step5_vl_info();
+        let info = step5_vl_info().into_spec();
         let raw = info
-            .spec()
             .context
             .resolve_model_spec(&models::test_helpers::builtin())
             .expect("step3_vl spec should resolve");
-        let limits = raw.modality_limits(&info.spec().context.metadata()).unwrap();
+        let limits = raw.modality_limits(&info.context.metadata()).unwrap();
 
         assert_eq!(limits.get(&Modality::Image), Some(&usize::MAX));
         assert_eq!(limits.get(&Modality::Video), None);
@@ -3393,14 +3393,13 @@ mod tests {
         // has no `<|video_pad|>` placeholder, so only the image lane resolves.
         let tokenizer =
             TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN3_IMAGE_PAD_ID);
-        let info = test_info_with_limits("qwen3_vl", qwen3_vl_config(), tokenizer, HashMap::new());
+        let info = test_info("qwen3_vl", qwen3_vl_config(), tokenizer).into_spec();
         assert_eq!(
             info.placeholder_token(Modality::Image),
             Some("<|image_pad|>")
         );
 
         let error = info
-            .spec()
             .prepare_videos(Vec::new(), ModelDtype::Float32, None)
             .await
             .err()
@@ -3410,7 +3409,6 @@ mod tests {
         // The checkpoint does not declare audio, so the model itself does not
         // take it.
         let error = info
-            .spec()
             .prepare_audios(Vec::new(), None)
             .await
             .err()
@@ -3527,14 +3525,14 @@ mod tests {
 
     #[test]
     fn deepseek_v41_resolves_image_support_only() {
-        let info = deepseek_v41_info();
+        let info = deepseek_v41_info().into_spec();
 
         assert_eq!(
             info.placeholder_token(Modality::Image),
             Some("<｜deepseek_image｜>")
         );
         assert_eq!(info.placeholder_token(Modality::Video), None);
-        let image = info.spec().image.as_ref().expect("image support");
+        let image = info.image.as_ref().expect("image support");
         assert_eq!(
             image.placeholder.marker_token_ids,
             vec![DEEPSEEK_V41_IMAGE_ID]
@@ -3885,7 +3883,7 @@ mod tests {
 
     #[test]
     fn hy4_vl_resolves_image_and_video_support_with_checkpoint_ids() {
-        let info = hy4_vl_info();
+        let info = hy4_vl_info().into_spec();
 
         assert_eq!(
             info.placeholder_token(Modality::Image),
@@ -3895,13 +3893,13 @@ mod tests {
             info.placeholder_token(Modality::Video),
             Some(HY4_VIDEO_TOKEN)
         );
-        let image = info.spec().image.as_ref().expect("image support should resolve");
+        let image = info.image.as_ref().expect("image support should resolve");
         assert_eq!(
             image.placeholder.marker_token_ids,
             vec![HY4_IMAGE_START_ID, HY4_IMAGE_TOKEN_ID, HY4_IMAGE_END_ID]
         );
         assert_eq!(image.placeholder.embed_token_id, HY4_IMAGE_TOKEN_ID);
-        let video = info.spec().video.as_ref().expect("video support should resolve");
+        let video = info.video.as_ref().expect("video support should resolve");
         assert_eq!(
             video.placeholder.marker_token_ids,
             vec![HY4_VIDEO_START_ID, HY4_VIDEO_TOKEN_ID, HY4_VIDEO_END_ID]
@@ -3912,7 +3910,7 @@ mod tests {
         assert_eq!(image.spec.primary_key(), "pixel_values");
         assert_eq!(video.spec.primary_key(), "pixel_values_videos");
         assert_eq!(
-            info.spec().video_sampling_policy(),
+            info.video_sampling_policy(),
             Some((FrameSampling::EvenRounded, Some(2.0)))
         );
     }
@@ -4046,7 +4044,7 @@ mod tests {
         use llm_multimodal::VideoSource;
         use vllm_engine_core_client::protocol::multimodal::{MmField, MmKwargValue};
 
-        let info = hy4_vl_info();
+        let info = hy4_vl_info().into_spec();
         let frames =
             vec![DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, Rgb([120, 30, 200]))); 2];
         let clip = Arc::new(VideoClip::new_with_sample_fps(
@@ -4056,9 +4054,8 @@ mod tests {
             "clip".to_string(),
             2.0,
         ));
-        let support = info.spec().video.as_ref().unwrap();
+        let support = info.video.as_ref().unwrap();
         let (replacement, item) = info
-            .spec()
             .preprocess_video_item(
                 support,
                 clip,
@@ -4078,8 +4075,7 @@ mod tests {
         // grid merges to 16 x (16 + 1 newline) = 272 embed tokens, and the
         // 2 fps clip stamps its frames at 0.0s and 0.5s.
         let stamp = |text: &str| {
-            info.spec()
-                .context
+            info.context
                 .tokenizer()
                 .encode(text, false)
                 .unwrap()

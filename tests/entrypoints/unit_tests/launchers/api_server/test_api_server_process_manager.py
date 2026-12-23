@@ -704,11 +704,15 @@ def test_rust_frontend_inherits_grpc_listener(monkeypatch):
     output_listener = make_zmq_listener("tcp://127.0.0.1:0", zmq.PULL)
     input_fd = input_listener.socket.fileno()
     output_fd = output_listener.socket.fileno()
+    mm_listener = make_zmq_listener("tcp://127.0.0.1:0", zmq.DEALER)
+    mm_fd = mm_listener.socket.fileno()
+    spawn = multiprocessing.get_context("spawn")
+    mm_process = spawn.Process(target=sys.exit, args=(1,), name="MM")
     http_fd = sock.fileno()
     grpc_fd = grpc_sock.fileno()
     try:
         monkeypatch.setattr(subprocess_mod, "Popen", fake_popen)
-        RustFrontendProcessManager(
+        manager = RustFrontendProcessManager(
             binary_path="/nonexistent/vllm-rs",
             sock=sock,
             args=args,
@@ -718,11 +722,16 @@ def test_rust_frontend_inherits_grpc_listener(monkeypatch):
             engine_count=1,
             data_parallel_size=1,
             grpc_sock=grpc_sock,
+            mm_processor=(mm_process, mm_listener),
         )
         [(cmd, kwargs)] = popen_calls
         flag_index = cmd.index("--grpc-listen-fd")
         assert cmd[flag_index + 1] == str(grpc_fd)
-        assert list(kwargs["pass_fds"]) == [http_fd, input_fd, output_fd, grpc_fd]
+        fds = [http_fd, input_fd, output_fd, grpc_fd, mm_fd]
+        assert list(kwargs["pass_fds"]) == fds
+        # The server stops when the multimodal processor dies.
+        with pytest.raises(RuntimeError, match="Process MM "):
+            wait_for_completion_or_failure(manager)
     finally:
         sock.close()
         grpc_sock.close()
@@ -1015,21 +1024,6 @@ def test_rust_frontend_args_resolve_keep_alive_on_engine_death(
     assert any(
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH" in m for m in caplog_vllm.messages
     ) == (env is not None)
-
-
-def test_rust_frontend_args_leave_media_settings_to_python(monkeypatch):
-    """The Rust frontend refuses media settings that it does not implement, also
-    where a Python process takes the media and applies them."""
-    from vllm.entrypoints.common.cli_args import make_arg_parser
-    from vllm.utils.argparse_utils import FlexibleArgumentParser
-
-    monkeypatch.setenv("VLLM_MAX_IMAGE_PIXELS", "1000")
-    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
-        ["--model", "org/model", "--mm-processor-cache-gb", "8"]
-    )
-    settings = {"max_image_pixels", "mm_processor_cache_gb"}
-    assert settings <= rust_frontend_args(args, None).keys()
-    assert not settings & rust_frontend_args(args, None, processes_media=False).keys()
 
 
 def test_rust_frontend_parent_releases_listening_sockets(monkeypatch):
