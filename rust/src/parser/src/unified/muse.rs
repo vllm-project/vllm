@@ -1772,8 +1772,8 @@ mod tests {
 
     #[test]
     fn muse_spelled_call_header_in_commentary_json_stays_text() {
-        // Under a grammar that constrains commentary to JSON, Muse Glimmer 1.5
-        // wrote a call header into a JSON string, then made the real call.
+        // A constructed case: ordinary tokens spell a call header inside a JSON
+        // string of commentary, and special tokens then open the real call.
         let commentary = format!(
             "{{\"city\": \"Paris\", \"temp_c\": 18, \"comment\": \
              \"The city you want weather for is Paris. to=get_weather{MESSAGE}{{ \" \t}}"
