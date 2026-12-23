@@ -7,10 +7,8 @@ use std::num::NonZeroU32;
 
 use serde_json::Value;
 use uuid::Uuid;
-use vllm_engine_core_client::protocol::dtype::TensorDtype;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
-use vllm_engine_core_client::protocol::tensor::WireArrayData;
 use vllm_llm::{
     Error as LlmError, GenerateRequest, Logprobs, PositionLogprobs, PreExpandedMediaItem,
     TokenLogprob,
@@ -46,7 +44,7 @@ pub(crate) fn to_grpc_request(
         .unwrap_or_default()
         .into_iter()
         .map(pre_expanded_media_to_proto)
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
     let mut extra_args = sampling_params.extra_args.unwrap_or_default();
     let kv = pb::KvCacheParameters {
         cache_salt: request.cache_salt.unwrap_or_default(),
@@ -204,48 +202,25 @@ pub(crate) fn logprobs_from_proto(
     Ok(Some(Logprobs { positions }))
 }
 
-fn pre_expanded_media_to_proto(item: PreExpandedMediaItem) -> Result<pb::MediaItem, LlmError> {
+fn pre_expanded_media_to_proto(item: PreExpandedMediaItem) -> pb::MediaItem {
     let modality = match item.modality {
         MmModality::Image => pb::Modality::Image,
         MmModality::Video => pb::Modality::Video,
         MmModality::Audio => pb::Modality::Audio,
     } as i32;
-    let is_embed = match &item.placeholder.is_embed {
-        None => Vec::new(),
-        Some(mask) => {
-            if mask.dtype != TensorDtype::Bool || mask.shape != [item.placeholder.length] {
-                return Err(LlmError::InvalidMultimodalInput {
-                    message: "placeholder is_embed must be a boolean tensor of shape [length]"
-                        .to_owned(),
-                });
-            }
-            let WireArrayData::RawView(bytes) = &mask.data else {
-                return Err(LlmError::InvalidMultimodalInput {
-                    message: "placeholder is_embed must be stored inline".to_owned(),
-                });
-            };
-            // Empty `is_embed` on the wire means every token receives an embedding.
-            if bytes.iter().all(|&byte| byte != 0) {
-                Vec::new()
-            } else {
-                bytes.iter().map(|&byte| byte != 0).collect()
-            }
-        }
-    };
-    Ok(pb::MediaItem {
+    pb::MediaItem {
         modality,
         source: Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
             source: Some(pb::expanded_media::Source::RawBytes(item.bytes.to_vec())),
             offset: item.placeholder.offset as u64,
             length: item.placeholder.length as u64,
-            is_embed,
             // A uuid keys the item instead of its bytes, and the worker rejects
             // an item that carries both keys.
             mm_hash: item.uuid.is_none().then_some(item.mm_hash),
         })),
         mime_type: item.mime_type.unwrap_or_default(),
         uuid: item.uuid.unwrap_or_default(),
-    })
+    }
 }
 
 /// Convert a structured-output constraint to its proto form. Constraint options
@@ -433,7 +408,6 @@ mod tests {
     #[test]
     fn pre_expanded_media_encodes_raw_bytes_placeholder_and_content_hash() {
         use vllm_engine_core_client::protocol::multimodal::PlaceholderRange;
-        use vllm_engine_core_client::protocol::tensor::WireTensor;
 
         let request = GenerateRequest {
             mm_raw: Some(vec![
@@ -446,7 +420,7 @@ mod tests {
                     placeholder: PlaceholderRange {
                         offset: 2,
                         length: 4,
-                        is_embed: Some(WireTensor::from_bool(vec![4], vec![true; 4]).unwrap()),
+                        is_embed: None,
                     },
                 },
                 PreExpandedMediaItem {
@@ -458,9 +432,7 @@ mod tests {
                     placeholder: PlaceholderRange {
                         offset: 8,
                         length: 3,
-                        is_embed: Some(
-                            WireTensor::from_bool(vec![3], vec![false, true, false]).unwrap(),
-                        ),
+                        is_embed: None,
                     },
                 },
             ]),
@@ -483,8 +455,6 @@ mod tests {
                 ])),
                 offset: 2,
                 length: 4,
-                // All-true masks are omitted on the wire.
-                is_embed: Vec::new(),
                 mm_hash: Some("content:abc123".to_owned()),
             }))
         );
@@ -497,7 +467,6 @@ mod tests {
                 source: Some(pb::expanded_media::Source::RawBytes(vec![0xff, 0xd8])),
                 offset: 8,
                 length: 3,
-                is_embed: vec![false, true, false],
                 // The uuid keys the item, and the worker takes only one key.
                 mm_hash: None,
             }))
