@@ -474,12 +474,7 @@ impl ChatMessage {
     pub fn text_content(&self) -> Result<String> {
         match self {
             Self::Assistant { content } => Ok(content.text()),
-            Self::System { .. }
-            | Self::Developer { .. }
-            | Self::ToolDeclaration { .. }
-            | Self::User { .. }
-            | Self::ToolResponse { .. }
-            | Self::Custom { .. } => self
+            _ => self
                 .content()
                 .map_or_else(|| Ok(String::new()), ChatContent::try_flatten_to_text),
         }
