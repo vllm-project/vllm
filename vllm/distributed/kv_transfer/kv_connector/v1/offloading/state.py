@@ -13,10 +13,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
@@ -65,6 +67,13 @@ class GroupOffloadConfig(NamedTuple):
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
         return self.manager_config.manager_cls
+
+    def cache_hit_first_chunk(self, num_tokens: int) -> int | None:
+        """First chunk a DFlash hit for `num_tokens` reads; None for other groups."""
+        if not issubclass(self.manager_cls, DFlashSlidingWindowManager):
+            return None
+        reach = self.manager_cls.sliding_window_reach(self.manager_config)
+        return max(num_tokens - reach, 0) // self.tokens_per_chunk
 
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
         window = self.sliding_window_size_in_chunks
@@ -204,10 +213,14 @@ class SchedulerOffloadConfig(NamedTuple):
             config.requires_cow_source for config in kv_group_configs
         )
         store_triggers = spec.store_triggers
-        if StoreTrigger.ON_PREEMPTION in store_triggers and has_partial_recurrent_group:
+        if (
+            StoreTrigger.ON_PREEMPTION in store_triggers
+            and has_partial_recurrent_group
+            and (retention_interval != 0 or spec.blocks_per_chunk != 1)
+        ):
             raise ValueError(
-                "store_trigger='on_preemption' is not supported for models with "
-                "Mamba prefix-caching KV cache groups."
+                "store_trigger='on_preemption' with Mamba prefix caching requires "
+                "prefix_cache_retention_interval=0 and blocks_per_chunk=1."
             )
         # Store sub-block tails only when core can reuse them. Recurrent blocks
         # stay unsharded under DCP and must divide the full-attention chunk.
@@ -426,6 +439,26 @@ class _VllmReqContext(ReqContext):
         return self._key_index.get_prefix_keys(end_token)
 
 
+class LoadPlanInputs(NamedTuple):
+    """What a committed load plan was computed from; a change re-plans."""
+
+    num_computed_tokens: int
+    max_num_new_tokens: int | None
+    max_load_tokens: int | None
+    num_block_hashes: int
+    # Catches hashes a streaming turn replaced without changing their count.
+    last_block_hash: BlockHash | None
+
+
+class CommittedLoadPlan(NamedTuple):
+    """A committed load that waits for its keys to become readable."""
+
+    keys: tuple[OffloadKey, ...]
+    # Each key's end-token position, parallel to `keys`.
+    positions: tuple[int, ...]
+    inputs: LoadPlanInputs
+
+
 @dataclass(slots=True)
 class RequestGroupState:
     offload_keys: Sequence[OffloadKey]
@@ -506,6 +539,10 @@ class RequestOffloadState:
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
+    # Offload tokens beyond the locally computed prefix that this admission's
+    # own lookup confirmed readable from the offload tiers. 0 when lookup
+    # missed (e.g. when this connector cannot read the producer's tier).
+    num_offload_hit_tokens: int = 0
     # In-flight job IDs. Per the connector's invariant, at any given time
     # this contains either a single load job, or one or more store jobs.
     transfer_jobs: set[int] = field(default_factory=set)
@@ -531,6 +568,9 @@ class RequestOffloadState:
     # A load for this request failed; all its later lookups, including after
     # preemption, skip the offloaded cache so a faulting load is not retried.
     load_failed: bool = False
+    # Committed again instead of re-walked while its inputs hold; dropped once
+    # the load is prepared or the plan is released.
+    committed_plan: CommittedLoadPlan | None = None
     # Sources returned by the commit, kept for
     # get_external_cache_hit_sources().
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
@@ -586,6 +626,16 @@ class RequestOffloadState:
 
     def freeze_context(self) -> None:
         self.finished_context = self.make_req_context()
+
+    def load_plan_inputs(self, max_num_new_tokens: int | None) -> LoadPlanInputs:
+        hashes = self.req.block_hashes
+        return LoadPlanInputs(
+            num_computed_tokens=self.num_locally_computed_tokens,
+            max_num_new_tokens=max_num_new_tokens,
+            max_load_tokens=self.max_load_tokens,
+            num_block_hashes=len(hashes),
+            last_block_hash=hashes[-1] if hashes else None,
+        )
 
     def make_req_context(
         self, load_tier_filter: TierFilter | None = None

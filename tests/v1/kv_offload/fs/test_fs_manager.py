@@ -10,6 +10,7 @@ from collections.abc import Iterator
 import pytest
 
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     CompletedTransfer,
     LookupResult,
     OffloadKey,
@@ -78,7 +79,7 @@ def _write_file(mapper: FileMapper, key: OffloadKey) -> None:
 
 
 def _store(manager: FSOffloadingManager, key: OffloadKey, success=True) -> None:
-    manager.prepare_store([key], _CTX, trigger=_TRIGGER)
+    manager.prepare_store([key], [16], _CTX, trigger=_TRIGGER)
     manager.complete_store([key], _CTX, trigger=_TRIGGER, success=success)
 
 
@@ -124,11 +125,11 @@ def test_in_flight_store_is_pending_and_not_restored(manager):
     """A key whose store is in flight looks up as HIT_PENDING and is not
     handed out to a second store job."""
     key = _key(1)
-    first = manager.prepare_store([key], _CTX, trigger=_TRIGGER)
+    first = manager.prepare_store([key], [16], _CTX, trigger=_TRIGGER)
     assert first is not None and first.keys_to_store == [key]
 
     assert manager.lookup(key, _CTX) is LookupResult.HIT_PENDING
-    second = manager.prepare_store([key], _CTX, trigger=_TRIGGER)
+    second = manager.prepare_store([key], [16], _CTX, trigger=_TRIGGER)
     assert second is not None and second.keys_to_store == []
 
 
@@ -139,7 +140,7 @@ def test_successful_store_hits_and_is_not_restored(manager):
     _store(manager, key)
 
     assert manager.lookup(key, _CTX) is LookupResult.HIT
-    output = manager.prepare_store([key], _CTX, trigger=_TRIGGER)
+    output = manager.prepare_store([key], [16], _CTX, trigger=_TRIGGER)
     assert output is not None and output.keys_to_store == []
 
 
@@ -150,7 +151,7 @@ def test_failed_store_is_forgotten(manager):
     _store(manager, key, success=False)
 
     assert _resolve(manager, key) is LookupResult.MISS
-    output = manager.prepare_store([key], _CTX, trigger=_TRIGGER)
+    output = manager.prepare_store([key], [16], _CTX, trigger=_TRIGGER)
     assert output is not None and output.keys_to_store == [key]
 
 
@@ -177,9 +178,20 @@ def test_commit_accepts_keys_the_index_dropped(manager, mapper):
         _write_file(mapper, key)
         assert _resolve(manager, key) is LookupResult.HIT
 
-    sources = manager.commit_hits(keys, _CTX)
+    committed = manager.commit_hits(keys, [16, 32, 48], _CTX)
 
-    assert sources == dict.fromkeys(keys, CacheHitSource.DISK)
+    assert committed == CommittedHits(
+        dict.fromkeys(keys, CacheHitSource.DISK), readable=True
+    )
+
+
+def test_commit_is_not_readable_while_a_key_is_being_stored(manager):
+    key = _key(0)
+    assert manager.prepare_store([key], [16], _CTX, trigger=_TRIGGER)
+
+    committed = manager.commit_hits([key], [16], _CTX)
+
+    assert committed is not None and not committed.readable
 
 
 def test_reset_cache_drops_index_and_in_flight_stores(manager):
@@ -187,25 +199,50 @@ def test_reset_cache_drops_index_and_in_flight_stores(manager):
     so both can be stored again."""
     stored, in_flight = _key(1), _key(2)
     _store(manager, stored)
-    manager.prepare_store([in_flight], _CTX, trigger=_TRIGGER)
+    manager.prepare_store([in_flight], [16], _CTX, trigger=_TRIGGER)
 
     manager.reset_cache()
 
-    output = manager.prepare_store([stored, in_flight], _CTX, trigger=_TRIGGER)
+    output = manager.prepare_store(
+        [stored, in_flight], [16, 32], _CTX, trigger=_TRIGGER
+    )
     assert output is not None
     assert output.keys_to_store == [stored, in_flight]
 
 
+@pytest.mark.parametrize("initially_present", [True, False], ids=["removed", "added"])
+def test_reset_cache_reprobes_disk_for_active_request(
+    manager, mapper, initially_present
+):
+    """A request spanning a reset must see changes to the shared directory."""
+    key = _key(1)
+    if initially_present:
+        _write_file(mapper, key)
+    before = LookupResult.HIT if initially_present else LookupResult.MISS
+    assert _resolve(manager, key) is before
+
+    if initially_present:
+        os.remove(mapper.get_file_name(key))
+    else:
+        _write_file(mapper, key)
+    manager.reset_cache()
+
+    after = LookupResult.MISS if initially_present else LookupResult.HIT
+    assert _resolve(manager, key) is after
+
+
 def test_on_step_end_completes_stores_and_ignores_successful_loads(manager):
     stored, failed, loaded = _key(1), _key(2), _key(3)
-    manager.prepare_store([stored, failed], _CTX, trigger=_TRIGGER)
+    manager.prepare_store([stored, failed], [16, 32], _CTX, trigger=_TRIGGER)
 
     result = manager.on_step_end(
         StepEndContext(
             transfers=[
-                CompletedTransfer([loaded], _CTX, trigger=None),
-                CompletedTransfer([stored], _CTX, trigger=_TRIGGER, success=True),
-                CompletedTransfer([failed], _CTX, trigger=_TRIGGER, success=False),
+                CompletedTransfer([loaded], [16], _CTX, trigger=None),
+                CompletedTransfer([stored], [16], _CTX, trigger=_TRIGGER, success=True),
+                CompletedTransfer(
+                    [failed], [32], _CTX, trigger=_TRIGGER, success=False
+                ),
             ]
         )
     )
@@ -225,12 +262,14 @@ def test_failed_load_is_forgotten(manager, mapper):
 
     manager.on_step_end(
         StepEndContext(
-            transfers=[CompletedTransfer([key], _CTX, trigger=None, success=False)]
+            transfers=[
+                CompletedTransfer([key], [16], _CTX, trigger=None, success=False)
+            ]
         )
     )
 
     assert _resolve(manager, key, other) is LookupResult.MISS
-    output = manager.prepare_store([key], other, trigger=_TRIGGER)
+    output = manager.prepare_store([key], [16], other, trigger=_TRIGGER)
     assert output is not None and output.keys_to_store == [key]
 
 
