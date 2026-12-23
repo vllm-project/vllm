@@ -1076,6 +1076,63 @@ def test_fused_layer_rejects_incompatible_storage_before_copy(
     assert torch.all(weight == 7)
 
 
+@pytest.mark.parametrize("fused", ["gate_up_proj", "qkv_proj"])
+@pytest.mark.parametrize("field", ["weight", "weight_scale", "weight_packed"])
+def test_fused_layer_ignored_stream_rejects_before_copy(
+    default_vllm_config, fused, field
+):
+    from vllm.model_executor.layers.linear import (
+        MergedColumnParallelLinear,
+        QKVParallelLinear,
+    )
+    from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
+    from vllm.model_executor.models.utils import AutoWeightsLoader
+
+    prefix = f"block.{fused}"
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {"all": _w8a8_group("Linear")},
+            "ignore": [prefix],
+        }
+    )
+    config.packed_modules_mapping = Qwen3ForCausalLM.packed_modules_mapping
+    parts = config.packed_modules_mapping[fused]
+    kwargs = dict(
+        bias=False, params_dtype=torch.bfloat16, quant_config=config, prefix=prefix
+    )
+    with override_parallel_groups(SingleRankGroup()):
+        if fused == "qkv_proj":
+            layer = QKVParallelLinear(64, 32, 1, **kwargs)
+        else:
+            layer = MergedColumnParallelLinear(64, [32, 32], **kwargs)
+    model = torch.nn.Module()
+    model.block = torch.nn.ModuleDict({fused: layer})
+    weight = layer.get_parameter("weight")
+    weight.data.fill_(7)
+    mapper = Qwen3ForCausalLM.hf_to_vllm_mapper
+    # The first incompatible field must fail even when scales arrive first.
+    tensor = {
+        "weight": torch.ones(32, 64, dtype=torch.int8),
+        "weight_scale": torch.ones(32, 1),
+        "weight_packed": torch.ones(32, 8, dtype=torch.int32),
+    }[field]
+    with pytest.raises(ValueError, match=prefix):
+        AutoWeightsLoader(model).load_weights(
+            [(f"block.{parts[0]}.{field}", tensor)], mapper=mapper
+        )
+    assert torch.all(weight == 7)
+    assert not layer.loaded_shard_ids
+
+    # Regular float casts should still work on the same unquantized layer.
+    valid = [
+        (f"block.{part}.weight", torch.full((32, 64), i, dtype=torch.float16))
+        for i, part in enumerate(parts)
+    ]
+    AutoWeightsLoader(model).load_weights(reversed(valid), mapper=mapper)
+    torch.testing.assert_close(weight, torch.cat([w for _, w in valid]).bfloat16())
+
+
 def test_fused_layer_checks_split_weights_against_fused_target(default_vllm_config):
     from vllm.model_executor.layers.linear import MergedColumnParallelLinear
     from vllm.model_executor.layers.quantization.online.requantization import (

@@ -38,7 +38,8 @@ For example, if `w1` and `w3` share a buffer, excluding only `w3` or quantizing 
 When path rules are present, vLLM uses the Safetensors index or tensor headers to identify the stored projections and reject conflicting schemes before allocation.
 For example, a checkpoint with a single `qkv_proj.weight` uses the rule for `qkv_proj`. A checkpoint with separate Q, K and V weights must resolve to compatible schemes for all three.
 MoE weights can be split, fused within an expert, or stacked across experts. Both linear layers and experts can store scales separately from fused weights.
-For streams without an index, vLLM uses the model's projection names and checks the incoming weights before copying them.
+Without a Safetensors index or headers, vLLM uses the model's projection names and checks each incoming weight before copying it.
+For example, if you ignore `mlp.gate_up_proj`, vLLM allocates an unquantized layer and rejects split INT8 weights. To load quantized `gate_proj` and `up_proj` weights, remove the fused exclusion or provide checkpoint metadata that identifies the split weights.
 Use explicit targets for the stored names when a stream can use several layouts. W4A8 and W8A8 can both use `torch.int8`, so the storage dtype alone cannot identify the scheme.
 
 ## Resources
