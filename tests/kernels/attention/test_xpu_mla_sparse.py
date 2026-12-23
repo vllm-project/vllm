@@ -179,6 +179,110 @@ requires_xpu = pytest.mark.skipif(
 )
 
 
+@requires_xpu
+@pytest.mark.parametrize(
+    "max_topk,max_swa,topk_lengths",
+    [
+        (0, 0, None),
+        (0, 17, None),
+        (32, 16, None),
+        (32, 16, [-2, 0, 5, 32, 50]),
+        (129, 17, [-2, 0, 5, 129, 150]),
+        (2048, 128, [-2, 0, 5, 2048, 2050]),
+    ],
+)
+def test_v4_decode_workspace_indices(max_topk, max_swa, topk_lengths):
+    from vllm.models.deepseek_v4.xpu.xpu_sparse_decode_fp8 import (
+        _build_decode_workspace_indices,
+    )
+
+    swa_lengths = [-1, 0, 3, max_swa, max_swa + 10]
+    num_tokens = len(swa_lengths)
+    # Exercise strided lens tensors as well as conversion to int32.
+    swa_lens = torch.tensor(
+        swa_lengths, dtype=torch.int64, device="xpu"
+    ).repeat_interleave(2)[::2]
+    topk_lens = (
+        torch.tensor(topk_lengths, dtype=torch.int64, device="xpu").repeat_interleave(
+            2
+        )[::2]
+        if topk_lengths is not None
+        else None
+    )
+    actual = _build_decode_workspace_indices(
+        num_tokens, max_topk, max_swa, swa_lens, topk_lens
+    )
+
+    width = max(16, math.ceil((max_topk + max_swa) / 16) * 16)
+    expected = []
+    for token, swa_len in enumerate(swa_lengths):
+        topk_len = (
+            max(0, min(topk_lengths[token], max_topk))
+            if topk_lengths is not None
+            else 0
+        )
+        swa_len = max(0, min(swa_len, max_swa))
+        topk_start = token * max_topk
+        swa_start = num_tokens * max_topk + token * max_swa
+        row = list(range(topk_start, topk_start + topk_len))
+        row += list(range(swa_start, swa_start + swa_len))
+        row += [-1] * (width - len(row))
+        expected.append(row)
+
+    assert actual.dtype == torch.int32
+    assert actual.is_contiguous()
+    assert torch.equal(
+        actual.cpu(),
+        torch.tensor(expected, dtype=torch.int32),
+    )
+
+
+@requires_xpu
+def test_v4_decode_workspace_indices_empty():
+    from vllm.models.deepseek_v4.xpu.xpu_sparse_decode_fp8 import (
+        _build_decode_workspace_indices,
+    )
+
+    lens = torch.empty(0, dtype=torch.int32, device="xpu")
+    actual = _build_decode_workspace_indices(0, 129, 17, lens, lens)
+    assert actual.shape == (0, 160)
+    assert actual.dtype == torch.int32
+
+
+@requires_xpu
+@pytest.mark.skipif(
+    not hasattr(torch.xpu, "XPUGraph") or not hasattr(torch.xpu, "graph"),
+    reason="XPU Graph support is required",
+)
+def test_v4_decode_workspace_indices_graph_replay():
+    from vllm.models.deepseek_v4.xpu.xpu_sparse_decode_fp8 import (
+        _build_decode_workspace_indices,
+    )
+
+    num_tokens, max_topk, max_swa = 4, 129, 17
+    swa_lens = torch.tensor([0, 5, 10, 17], dtype=torch.int32, device="xpu")
+    topk_lens = torch.tensor([0, 8, 100, 129], dtype=torch.int32, device="xpu")
+    args = (num_tokens, max_topk, max_swa, swa_lens, topk_lens)
+
+    # Compile before capture; the captured shapes remain fixed on replay.
+    _build_decode_workspace_indices(*args)
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        actual = _build_decode_workspace_indices(*args)
+
+    for swa, topk in [
+        ([17, 0, 50, -2], [129, 3, 0, -7]),
+        ([5, 2, 17, 8], [10, 140, 25, 129]),
+    ]:
+        swa_lens.copy_(torch.tensor(swa, dtype=torch.int32, device="xpu"))
+        topk_lens.copy_(torch.tensor(topk, dtype=torch.int32, device="xpu"))
+        graph.replay()
+        torch.xpu.synchronize()
+        expected = _build_decode_workspace_indices(*args)
+        assert torch.equal(actual, expected)
+
+
 def _rel_l2(a, b):
     return ((a.float() - b.float()).norm() / b.float().norm()).item()
 
