@@ -16,6 +16,7 @@ from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_cutedsl
 
 
 @pytest.mark.parametrize(
@@ -424,6 +425,59 @@ def test_parallel_groups_match_tp(shardq_runner, shardq_checkpoint, monkeypatch)
             name_0="TP",
             name_1=name,
         )
+
+
+def _use_glm53_decode(worker):
+    from vllm.model_executor.layers.attention.attention import get_attention_context
+    from vllm.models.deepseek_v32.nvidia.glm53_decode.attention import Glm53DsaDecode
+
+    worker.glm53_decode_tokens = []
+
+    def route(attn):
+        stock, decode = attn.forward, Glm53DsaDecode(attn)
+
+        def forward(positions, hidden_states, **kwargs):
+            tokens = hidden_states.shape[0]
+            metadata = get_attention_context(attn.layer_name)[0]
+            if metadata.num_decode_tokens != tokens:
+                return stock(positions, hidden_states, **kwargs)
+            worker.glm53_decode_tokens.append(tokens)
+            return decode(positions, hidden_states)
+
+        attn.forward = forward
+
+    for layer in worker.model_runner.model.model.layers:
+        route(layer.self_attn)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(90)
+    or not has_cutedsl(),
+    reason="Requires Hopper CuTe DSL",
+)
+def test_glm53_decode_matches_stock(shardq_runner, shardq_checkpoint):
+    """GLM-5.3's decode attention drives the stock module's projections and backend."""
+    with shardq_runner(
+        shardq_checkpoint,
+        enable_prefix_caching=False,
+        enforce_eager=True,
+        max_num_batched_tokens=2048,
+        kv_cache_memory_bytes=1 << 30,
+        kv_cache_dtype="fp8_ds_mla",
+        attention_config={"backend": "FLASHMLA_SPARSE"},
+    ) as runner:
+        stock = _generate(runner.llm, [1537, 17, 3], max_tokens=8)
+        runner.llm.collective_rpc(_use_glm53_decode)
+        specialized = _generate(runner.llm, [1537, 17, 3], max_tokens=8)
+        for tokens in runner.llm.collective_rpc(lambda w: w.glm53_decode_tokens):
+            assert 3 in tokens
+    check_logprobs_close(
+        outputs_0_lst=stock,
+        outputs_1_lst=specialized,
+        name_0="Stock decode",
+        name_1="GLM-5.3 decode",
+    )
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA path")

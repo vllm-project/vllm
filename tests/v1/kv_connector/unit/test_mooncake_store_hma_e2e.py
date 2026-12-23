@@ -166,7 +166,7 @@ def _build_worker_with_dict_store(vllm_config, kv_cache_config, store):
             ) as mock_pcp,
             patch(
                 "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store"
-                ".worker.get_dcp_group"
+                ".worker.get_max_dcp_group"
             ) as mock_dcp,
             patch(
                 "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store"
