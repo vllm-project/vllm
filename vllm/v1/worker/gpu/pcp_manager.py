@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -18,10 +18,8 @@ from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
 )
-from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.backend import AttentionMetadataBuilder
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -49,44 +47,6 @@ class PCPBatchMetadata:
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
     # Maximum number of request segments over all PCP ranks, at least one.
     max_num_segments: int | None = None
-
-
-class PCPSegmentAttnMetadata(ModelSpecificAttnMetadata):
-    """Forward model metadata and provide the gather limit for eager PCP."""
-
-    def __init__(
-        self,
-        pcp_batch: PCPBatchMetadata,
-        metadata: ModelSpecificAttnMetadata | None,
-        builder_type: type["AttentionMetadataBuilder"],
-        cudagraph_mode: CUDAGraphMode,
-    ) -> None:
-        self.metadata = metadata
-        self.builder_type = builder_type
-        self.max_num_segments = (
-            pcp_batch.max_num_segments if cudagraph_mode == CUDAGraphMode.NONE else None
-        )
-
-    def get_extra_common_attn_kwargs(
-        self, kv_cache_group_id: int, num_reqs: int
-    ) -> dict[str, Any]:
-        if self.metadata is None:
-            return {}
-        return self.metadata.get_extra_common_attn_kwargs(kv_cache_group_id, num_reqs)
-
-    def get_extra_attn_kwargs(
-        self, attn_metadata_builder: Any, num_reqs: int
-    ) -> dict[str, Any]:
-        kwargs = (
-            self.metadata.get_extra_attn_kwargs(attn_metadata_builder, num_reqs)
-            if self.metadata is not None
-            else {}
-        )
-        if self.max_num_segments is not None and isinstance(
-            attn_metadata_builder, self.builder_type
-        ):
-            return {**kwargs, "pcp_max_num_segments": self.max_num_segments}
-        return kwargs
 
 
 @dataclass(frozen=True, slots=True)
