@@ -192,8 +192,10 @@ class ARCCachePolicy(CachePolicy):
             for key in keys:
                 if key in self.t1:
                     self._reuse_t1(key)
+                    self._bump_rank(key, in_t2=True)
                 elif key in self.t2:
                     self.t2.move_to_end(key)
+                    self._bump_rank(key, in_t2=True)
             return
         for key in keys:
             if key not in self.t1:

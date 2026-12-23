@@ -2087,10 +2087,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         job_id = self._generate_job_id()
         if req_id is None:
-            # A job that belongs to no request: its source blocks already
-            # hold new data, so flush it in this step. It carries no fences:
-            # it is waited for before the next forward pass, so no block can
-            # be reallocated under it.
+            # A job that belongs to no request: its source blocks get new
+            # data in this step's forward pass, so flush it in this step.
+            # It carries no fences: it is waited for before the next forward
+            # pass, so no block can be reallocated under it.
             self._current_batch_jobs_to_flush.add(job_id)
             self._job_statuses[job_id] = job_status
             return job_id

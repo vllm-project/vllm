@@ -74,7 +74,10 @@ class CachePolicy(ABC):
     ) -> None:
         """Add a newly allocated chunk with the storing request's context.
 
-        `position` is the key's end-token position in that request, if known.
+        `position` is the key's end-token position in that request, if known;
+        it is `None` when no position is available. `req_context` is `None`
+        for a store that belongs to no request
+        (`StoreTrigger.ON_OVERWRITE`).
 
         For ARC: also removes from ghost lists.
         """

@@ -3946,6 +3946,10 @@ def test_arc_offer_without_a_request_promotes_to_t2():
     assert first in policy.t2
     assert second in policy.t1
 
+    evicted = policy.evict(1, set())
+    assert evicted is not None
+    assert [key for key, _ in evicted] == [second]
+
 
 def test_arc_offer_without_a_request_keeps_the_prefix_newest():
     """The handler offers the deepest chunk first, so the prefix must end up
@@ -3961,6 +3965,10 @@ def test_arc_offer_without_a_request_keeps_the_prefix_newest():
 
     assert list(policy.t2) == [deep, prefix]
     assert not policy.t1
+
+    evicted = policy.evict(1, set())
+    assert evicted is not None
+    assert [key for key, _ in evicted] == [deep]
 
 
 def test_store_trigger_and_success_are_keyword_only():

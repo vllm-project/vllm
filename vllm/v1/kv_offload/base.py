@@ -278,7 +278,7 @@ class OffloadingEvent:
             locality=locality,
             removal_expected=removal_expected,
             req_id=None if req_context is None else req_context.req_id,
-            positions=list(positions),
+            positions=None if req_context is None else list(positions),
         )
 
 
