@@ -722,16 +722,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             # of the other TP sizes the storage namespace admits.
             own_tp = self.config.parallel.tp_size
             wanted = [
-                tp
-                for tp in self.config.canonical_gdn_tp_candidates
-                if tp != own_tp
+                tp for tp in self.config.canonical_gdn_tp_candidates if tp != own_tp
             ]
             for ref in all_refs:
                 assert ref.mapping is not None
                 missing = [
-                    tp
-                    for tp in wanted
-                    if tp not in (ref.mapping.cross_tp_runs or {})
+                    tp for tp in wanted if tp not in (ref.mapping.cross_tp_runs or {})
                 ]
                 if not ref.mapping.parallelism_agnostic and missing:
                     raise RuntimeError(
