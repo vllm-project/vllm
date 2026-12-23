@@ -47,7 +47,6 @@ from PIL import Image as PILImage
 from torch import nn
 from transformers import BatchFeature, MuseGlimmerConfig, MuseGlimmerProcessor
 
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.multimodal import (
     ImageDummyOptions,
@@ -59,9 +58,10 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
-from vllm.inputs import MultiModalDataDict
+from vllm.inputs import ModalityData, MultiModalDataDict
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
+from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -71,16 +71,53 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
+    MultiModalEmbeddings,
+    SupportsEagle3,
+    SupportsLoRA,
+    SupportsMultiModal,
+    SupportsPP,
+)
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.models.qwen2_vl import Qwen2VLMultiModalDataParser
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
+    extract_layer_index,
+    make_empty_intermediate_tensors_factory,
+    make_layers,
+    maybe_prefix,
+)
+from vllm.model_executor.models.vision import (
+    get_fp8_padded_hidden_size,
+    is_vit_use_data_parallel,
+)
+from vllm.models.muse_glimmer.common.kernels import (
+    apply_packed_gate,
+    fused_sandwich_norm,
+    fused_weightless_qk_norm_rope,
+    scale_and_soft_cap,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
-from vllm.multimodal.parse import ImageSize, MultiModalDataItems, VideoProcessorItems
+from vllm.multimodal.inputs import (
+    MultiModalFieldConfig,
+    MultiModalKwargsItems,
+    VideoItem,
+)
+from vllm.multimodal.parse import (
+    DictEmbeddingItems,
+    ImageSize,
+    ModalityDataItems,
+    MultiModalDataItems,
+    VideoProcessorItems,
+)
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
@@ -90,29 +127,12 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.multimodal.processing.processor import HFMultiModalInputs
+from vllm.platforms import current_platform
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
-
-from .interfaces import (
-    EagleModelMixin,
-    MultiModalEmbeddings,
-    SupportsEagle3,
-    SupportsLoRA,
-    SupportsMultiModal,
-    SupportsPP,
-)
-from .utils import (
-    AutoWeightsLoader,
-    WeightsMapper,
-    extract_layer_index,
-    make_empty_intermediate_tensors_factory,
-    make_layers,
-    maybe_prefix,
-)
-from .vision import get_fp8_padded_hidden_size, is_vit_use_data_parallel
 
 
 def _text_config(config):
@@ -285,7 +305,66 @@ class MuseGlimmerVideoPixelInputs(TensorSchema):
     video_grid_thw: Annotated[torch.Tensor, TensorShape("nv", 3)]
 
 
+def _video_metadata_fields(
+    data: Mapping[str, torch.Tensor],
+) -> dict[str, MultiModalFieldConfig]:
+    grid = data.get("video_grid_thw", torch.empty((0, 3)))
+    return {
+        "video_grid_thw": MultiModalFieldConfig.batched("video", keep_on_cpu=True),
+        "video_group_timestamps": MultiModalFieldConfig.flat_from_sizes(
+            "video", grid[:, 0], keep_on_cpu=True
+        ),
+    }
+
+
+class MuseGlimmerMultiModalDataParser(Qwen2VLMultiModalDataParser):
+    embedding_fields = {
+        "image": {"image_grid_thw": "metadata"},
+        "video": {
+            "video_grid_thw": "metadata",
+            "video_group_timestamps": "metadata",
+        },
+    }
+
+    def _parse_video_data(
+        self,
+        data: dict[str, torch.Tensor] | ModalityData[VideoItem],
+    ) -> ModalityDataItems[Any, Any] | None:
+        if isinstance(data, dict):
+            return DictEmbeddingItems(
+                data,
+                modality="video",
+                required_fields=self.placeholder_metadata_fields("video"),
+                fields_factory=_video_metadata_fields,
+            )
+        return super()._parse_video_data(data)
+
+    def parse_mm_data(self, mm_data: MultiModalDataDict) -> MultiModalDataItems:
+        mm_items = super().parse_mm_data(mm_data)
+        for modality, items in mm_items.items():
+            data = items.get_passthrough_data()
+            if not data:
+                continue
+
+            fields = self.placeholder_metadata_fields(modality)
+            if not self.allow_missing_mm_embeddings or data.keys() != fields:
+                raise ValueError(
+                    f"Muse Glimmer expects only {sorted(fields)} on the EC consumer"
+                )
+        return mm_items
+
+
 class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+    def get_data_parser(self):
+        config = self.get_hf_config()
+        if not _muse_glimmer_has_vision(config):
+            return super().get_data_parser()
+        return MuseGlimmerMultiModalDataParser(
+            config.vision_config.merge_size,
+            expected_hidden_size=self._get_expected_hidden_size(),
+            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
+        )
+
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         if not _muse_glimmer_has_vision(self.get_hf_config()):
             return {}
@@ -672,7 +751,7 @@ class MuseGlimmerMultiModalProcessor(
     ) -> Mapping[str, MultiModalFieldConfig]:
         image_grid_thw = hf_inputs.get("image_grid_thw", torch.empty((0, 3)))
         video_grid_thw = hf_inputs.get("video_grid_thw", torch.empty((0, 3)))
-        fields = dict(
+        return dict(
             pixel_values=MultiModalFieldConfig.flat_from_sizes(
                 "image", image_grid_thw.prod(-1)
             ),
@@ -680,13 +759,8 @@ class MuseGlimmerMultiModalProcessor(
             pixel_values_videos=MultiModalFieldConfig.flat_from_sizes(
                 "video", video_grid_thw.prod(-1)
             ),
-            video_grid_thw=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
+            **_video_metadata_fields(hf_inputs),
         )
-        if "video_group_timestamps" in hf_inputs:
-            fields["video_group_timestamps"] = MultiModalFieldConfig.flat_from_sizes(
-                "video", video_grid_thw[:, 0], keep_on_cpu=True
-            )
-        return fields
 
     def _get_prompt_updates(
         self,
@@ -1449,9 +1523,53 @@ class MuseGlimmerMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
         return x
+
+
+_QKVG_PROJS = ("q_proj", "k_proj", "v_proj", "output_gate_proj")
+_QKVG_MAPPER = WeightsMapper(
+    orig_to_new_stacked={
+        f".self_attn.{name}.": (".self_attn.qkv_proj.", idx)
+        for idx, name in enumerate(_QKVG_PROJS)
+    }
+)
+
+
+def _can_pack_output_gate(vllm_config: VllmConfig, prefix: str) -> bool:
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx950
+
+        if not on_gfx950():
+            return False
+    elif not current_platform.is_cuda():
+        return False
+
+    # MergedColumnParallelLinear doesn't replicate KV heads or implement
+    # QKVParallelLinear's LoRA sharding.
+    if (
+        vllm_config.parallel_config.tensor_parallel_size != 1
+        or vllm_config.lora_config is not None
+        or vllm_config.model_config.dtype != torch.bfloat16
+    ):
+        return False
+
+    quant = vllm_config.quant_config
+    if quant is None:
+        return True
+    if quant.get_name() != "modelopt_mixed":
+        return False
+
+    # Only fuse the weight-only recipe. Never change the gate's activation
+    # precision or silently quantize a projection that was excluded.
+    config = _text_config(vllm_config.model_config.hf_config)
+    return all(
+        quant.get_linear_format(f"{prefix}.layers.{i}.self_attn.{name}")
+        == (("group_size", "16"), ("quant_algo", "W4A16_NVFP4"))
+        for i in range(config.num_hidden_layers)
+        for name in _QKVG_PROJS
+    )
 
 
 class MuseGlimmerAttention(nn.Module):
@@ -1461,6 +1579,7 @@ class MuseGlimmerAttention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        pack_output_gate: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
@@ -1492,30 +1611,40 @@ class MuseGlimmerAttention(nn.Module):
         self.qk_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps, has_weight=False)
         self.scale_query_by = config.qk_scale_factor
 
-        self.qkv_proj = QKVParallelLinear(
-            self.hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-        )
+        if pack_output_gate:
+            self.qkv_proj = MergedColumnParallelLinear(
+                self.hidden_size,
+                [self.q_size, self.kv_size, self.kv_size, self.q_size],
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
+            self.qkv_proj.requires_shared_weight_global_scale = True
+            self.output_gate_proj = None
+        else:
+            self.qkv_proj = QKVParallelLinear(
+                self.hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
+            self.output_gate_proj = ColumnParallelLinear(
+                self.hidden_size,
+                self.total_num_heads * self.head_dim,
+                bias=False,
+                gather_output=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.output_gate_proj",
+            )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             self.hidden_size,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
-        )
-
-        self.output_gate_proj = ColumnParallelLinear(
-            self.hidden_size,
-            self.total_num_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.output_gate_proj",
         )
 
         self.rotary_emb = (
@@ -1529,6 +1658,18 @@ class MuseGlimmerAttention(nn.Module):
             )
             if self.use_rope
             else None
+        )
+
+        self.use_fused_qk = (
+            current_platform.is_cuda_alike()
+            and self.head_dim == 128
+            and (
+                self.rotary_emb is None
+                or (
+                    type(self.rotary_emb) is RotaryEmbedding
+                    and self.rotary_emb.rotary_dim == self.head_dim
+                )
+            )
         )
 
         is_sliding = config.layer_types[self.layer_idx] == "sliding_attention"
@@ -1551,24 +1692,41 @@ class MuseGlimmerAttention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
+        gate = None
+        if self.output_gate_proj is None:
+            qkv, gate = qkv.split([self.q_size + 2 * self.kv_size, self.q_size], dim=-1)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
-        q = q.reshape(-1, self.head_dim)
-        q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
-        k = k.reshape(-1, self.head_dim)
-        k = self.qk_norm(k).reshape(-1, self.kv_size)
-        q = q.to(v.dtype)
-        k = k.to(v.dtype)
+        if self.use_fused_qk and qkv.dtype == torch.bfloat16 and positions.ndim == 1:
+            q, k = fused_weightless_qk_norm_rope(
+                qkv,
+                positions,
+                self.rotary_emb.cos_sin_cache if self.rotary_emb is not None else None,
+                self.num_heads,
+                self.num_kv_heads,
+                self.qk_norm.variance_epsilon,
+                self.scale_query_by,
+            )
+        else:
+            # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
+            q = q.reshape(-1, self.head_dim)
+            q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
+            k = k.reshape(-1, self.head_dim)
+            k = self.qk_norm(k).reshape(-1, self.kv_size)
+            q = q.to(v.dtype)
+            k = k.to(v.dtype)
 
-        if self.rotary_emb is not None:
-            q, k = self.rotary_emb(positions, q, k)
+            if self.rotary_emb is not None:
+                q, k = self.rotary_emb(positions, q, k)
 
         attn_output = self.attn(q, k, v)
 
-        # Gate reads the layer input hidden states (not the attn output).
-        gate, _ = self.output_gate_proj(hidden_states)
-        attn_output = torch.sigmoid(gate) * attn_output
+        if gate is None:
+            assert self.output_gate_proj is not None
+            gate, _ = self.output_gate_proj(hidden_states)
+            attn_output = torch.sigmoid(gate) * attn_output
+        else:
+            attn_output = apply_packed_gate(attn_output, gate)
 
         output, _ = self.o_proj(attn_output)
         return output
@@ -1581,12 +1739,14 @@ class MuseGlimmerDecoderLayer(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        pack_output_gate: bool = False,
     ) -> None:
         super().__init__()
         self.self_attn = MuseGlimmerAttention(
             config=config,
             cache_config=cache_config,
             quant_config=quant_config,
+            pack_output_gate=pack_output_gate,
             prefix=f"{prefix}.self_attn",
         )
         self.mlp = MuseGlimmerMLP(
@@ -1614,23 +1774,48 @@ class MuseGlimmerDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        *,
+        normalized_input: torch.Tensor | None = None,
+        next_input_norm: GemmaRMSNorm | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Gemma2-style sandwich, replicated explicitly (matches HF MuseGlimmer).
+        # The decoder provides a normalized input or the next layer's norm
+        # when fusing across layers. Standalone layers use the ordinary norms.
+        fuse = normalized_input is not None or next_input_norm is not None
         residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
+        if normalized_input is None:
+            normalized_input = self.input_layernorm(hidden_states)
+        x = self.self_attn(positions=positions, hidden_states=normalized_input)
+        post = self.post_attention_layernorm
+        pre = self.pre_feedforward_layernorm
+        if fuse:
+            x, residual = fused_sandwich_norm(
+                x,
+                residual,
+                post.weight,
+                pre.weight,
+                post.variance_epsilon,
+                pre.variance_epsilon,
+            )
+        else:
+            residual = residual + post(x)
+            x = pre(residual)
 
-        residual = hidden_states
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = self.post_feedforward_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
-        return hidden_states, residual
+        x = self.mlp(x)
+        post = self.post_feedforward_layernorm
+        if next_input_norm is not None:
+            normalized, hidden_states = fused_sandwich_norm(
+                x,
+                residual,
+                post.weight,
+                next_input_norm.weight,
+                post.variance_epsilon,
+                next_input_norm.variance_epsilon,
+            )
+            # The draft taps the unnormalized state at this boundary.
+            return hidden_states, normalized
+        return residual + post(x), residual
 
 
-@support_torch_compile
 class MuseGlimmerModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1652,10 +1837,20 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             config.hidden_size, eps=config.rms_norm_eps, has_weight=False
         )
 
+        self.fuse_across_layers = (
+            current_platform.is_cuda_alike()
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and config.hidden_size <= 8192
+        )
+        self.pack_output_gate = _can_pack_output_gate(vllm_config, prefix)
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: MuseGlimmerDecoderLayer(
-                config, cache_config, quant_config, prefix=prefix
+                config,
+                cache_config,
+                quant_config,
+                prefix=prefix,
+                pack_output_gate=self.pack_output_gate,
             ),
             prefix=f"{prefix}.layers",
         )
@@ -1690,11 +1885,23 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
         aux_hidden_states = self._maybe_add_hidden_state(
             [], self.start_layer, hidden_states, None
         )
+        fuse = self.fuse_across_layers and hidden_states.dtype == torch.bfloat16
+        normalized = None
         for layer_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
         ):
-            hidden_states, residual = layer(positions, hidden_states, residual)
+            next_input_norm = None
+            if fuse and layer_idx + 1 < self.end_layer:
+                next_input_norm = self.layers[layer_idx + 1].input_layernorm
+            hidden_states, residual = layer(
+                positions,
+                hidden_states,
+                residual,
+                normalized_input=normalized,
+                next_input_norm=next_input_norm,
+            )
+            normalized = residual if next_input_norm is not None else None
             self._maybe_add_hidden_state(
                 aux_hidden_states, layer_idx + 1, hidden_states, None
             )
@@ -1814,6 +2021,12 @@ class MuseGlimmerForCausalLM(
         super().__init__()
         config = vllm_config.model_config.hf_config
         text_config = _text_config(config)
+        if current_platform.is_rocm() and vllm_config.quant_config is not None:
+            from vllm.models.muse_glimmer.amd.nvfp4 import (
+                with_glimmer_nvfp4,
+            )
+
+            vllm_config = with_glimmer_nvfp4(vllm_config)
         quant_config = vllm_config.quant_config
         self.config = config
         self.text_config = text_config
@@ -1959,15 +2172,17 @@ class MuseGlimmerForCausalLM(
         logits = self.logits_processor(self.lm_head, hidden_states)
         if logits is None:
             return None
-        logits = logits * self.output_multiplier
-        if self.final_logit_softcapping is not None:
-            cap = self.final_logit_softcapping
-            logits = cap * torch.tanh(logits / cap)
-        return logits
+        return scale_and_soft_cap(
+            logits, self.output_multiplier, self.final_logit_softcapping
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        mapper = self.hf_to_vllm_mapper
+        if self.model.pack_output_gate:
+            # Route the text attention shards before generic QKV / MLP rules.
+            mapper = _QKVG_MAPPER | mapper
+        return loader.load_weights(weights, mapper=mapper)
 
     def get_mm_mapping(self) -> MultiModelKeys:
         """Get the module prefix in multimodal models"""
