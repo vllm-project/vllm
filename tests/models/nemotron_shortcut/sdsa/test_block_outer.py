@@ -16,7 +16,8 @@ from vllm.models.nemotron_shortcut.nvidia.model import (
     NemotronShortcutForCausalLM,
     check_supported,
 )
-from vllm.models.nemotron_shortcut.nvidia.sdsa import backend
+from vllm.models.nemotron_shortcut.nvidia.sdsa import SdsaConfig, backend
+from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import SdsaIndexerCache
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
@@ -240,3 +241,13 @@ def test_mtp_indexer_cache_follows_its_own_kv_cache():
     assert auto is not None and auto == block["fp8"]
     assert block["bf16"] is not None and block["nvfp4"] is not None
     assert block["bf16"] < auto < block["nvfp4"]
+
+
+def test_mtp_indexer_uses_aligned_block_size(default_vllm_config):
+    draft = CacheConfig(block_size=64, cache_dtype="bfloat16")
+    indexer = SdsaIndexerCache(SdsaConfig(indexer_dtype="bf16"), "mtp.indexer", draft)
+    default_vllm_config.cache_config.block_size = 384
+
+    spec = indexer.get_kv_cache_config(default_vllm_config).spec
+    assert spec.block_size == 384
+    assert spec.page_size_bytes == 384 * INDEXER_BYTES
