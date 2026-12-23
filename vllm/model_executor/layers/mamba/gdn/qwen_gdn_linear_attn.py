@@ -151,6 +151,15 @@ if GDN_AITER_FUSED_DECODE_AVAILABLE:
         fused_gdn_decode_qkvz as gdn_aiter_fused_gdn_decode_qkvz,
     )
 
+GDN_AITER_FUSED_DECODE_GFX942 = (
+    GDN_AITER_TRITON_AVAILABLE and rocm_aiter_ops.is_fused_gdn_decode_gfx942_enabled()
+)
+
+if GDN_AITER_FUSED_DECODE_GFX942:
+    from aiter.ops.asm.fused_gdn_decode import (
+        fused_gdn_decode as gdn_aiter_fused_gdn_decode_qkvz,
+    )
+
 logger = init_logger(__name__)
 
 
@@ -1088,15 +1097,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.gdn_prefill_backend = self.chunk_gated_delta_rule.gdn_prefill_backend
         self._prefill_kernels_warmed_up = False
         self.use_aiter_fused_gdn_decode = False
-        if GDN_AITER_FUSED_DECODE_AVAILABLE:
-            reason = self._aiter_fused_gdn_decode_unsupported_reason(vllm_config)
+        if GDN_AITER_FUSED_DECODE_AVAILABLE or GDN_AITER_FUSED_DECODE_GFX942:
+            if GDN_AITER_FUSED_DECODE_GFX942:
+                reason = self._gfx942_fused_gdn_decode_unsupported_reason(vllm_config)
+            else:
+                reason = self._aiter_fused_gdn_decode_unsupported_reason(vllm_config)
             if reason is None:
                 self.use_aiter_fused_gdn_decode = True
             else:
                 logger.info_once(
                     "Not using the AITER fused GDN decode kernel: %s", reason
                 )
-        if self.use_aiter_fused_gdn_decode and self.conv1d.bias is None:
+        if GDN_AITER_FUSED_DECODE_GFX942:
+            self._aiter_fused_conv_bias = None
+        elif self.use_aiter_fused_gdn_decode and self.conv1d.bias is None:
             # The fused kernel requires a conv bias.
             self.register_buffer(
                 "_aiter_fused_conv_bias",
@@ -1292,6 +1306,36 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 "SiLU conv and gate "
                 "activations, a BF16 convolution cache, a BF16 or FP32 recurrent "
                 "state, an unquantized out_proj and no speculative decoding"
+            )
+        return None
+
+    def _gfx942_fused_gdn_decode_unsupported_reason(
+        self, vllm_config: VllmConfig
+    ) -> str | None:
+        if self.cache_config.use_replayssm:
+            return "ReplaySSM decodes through its own kernel"
+        conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()[:2]
+        if (
+            self.beta_scale != 1.0
+            or self.qkvz_layout != "flat"
+            or self.head_k_dim != 128
+            or self.head_v_dim != 128
+            or self.num_k_heads // self.tp_size != 16
+            or self.num_v_heads // self.tp_size != 64
+            or self.conv_kernel_size != 4
+            or self.conv1d.bias is not None
+            or self.activation != "silu"
+            or self.norm.activation != "silu"
+            or vllm_config.model_config.dtype != torch.bfloat16
+            or conv_state_dtype != torch.bfloat16
+            or recurrent_state_dtype != torch.float32
+            or self.speculative_config is not None
+        ):
+            return (
+                "the fused gfx942 kernel requires a BF16 GDN model with 16 key and "
+                "64 value heads of size 128 per GPU, the flat layout, conv width 4 "
+                "without bias, SiLU conv and gate activations, a BF16 convolution "
+                "cache, an FP32 recurrent state and no speculative decoding"
             )
         return None
 

@@ -362,6 +362,7 @@ def test_hip_prefill_backend_without_kernel():
         (3, "flat", torch.float32),
         (3, "flat", torch.bfloat16),
         (2, "interleaved", torch.float32),
+        (4, "flat", torch.float32),
     ],
 )
 # Key heads per rank of a 16-key-head model at TP 8..1; the kernel supports
@@ -379,8 +380,16 @@ def test_fused_decode_matches_unfused(
         MambaStateShapeCalculator,
     )
 
-    if not qwen_gdn_linear_attn.GDN_AITER_FUSED_DECODE_AVAILABLE:
-        pytest.skip("needs AITER's fused GDN decode kernel (gfx950)")
+    # gfx950 has ratios 2 and 3, gfx942 has 64 value heads at ratio 4.
+    gfx942 = ratio == 4
+    if gfx942 and heads != 16:
+        pytest.skip("the gfx942 kernel takes 16 key heads only")
+    if not (
+        qwen_gdn_linear_attn.GDN_AITER_FUSED_DECODE_GFX942
+        if gfx942
+        else qwen_gdn_linear_attn.GDN_AITER_FUSED_DECODE_AVAILABLE
+    ):
+        pytest.skip("needs AITER's fused GDN decode kernel for this shape")
     torch.manual_seed(0)
     dim = 128
     v_heads = heads * ratio
@@ -414,9 +423,9 @@ def test_fused_decode_matches_unfused(
             weight=(0.1 * torch.randn(qkv_dim, 1, 4)).bfloat16().cuda(), bias=None
         ),
         norm=norm,
-        _aiter_fused_conv_bias=torch.zeros(
-            qkv_dim, device="cuda", dtype=torch.bfloat16
-        ),
+        _aiter_fused_conv_bias=None
+        if gfx942
+        else torch.zeros(qkv_dim, device="cuda", dtype=torch.bfloat16),
         use_replayssm=False,
     )
     for name in (
@@ -451,6 +460,10 @@ def test_fused_decode_matches_unfused(
         # forward_cuda: the Triton kernel ROCm enables for unquantized models.
         results.append((out if fused else norm.forward_cuda(out, z), *layer.kv_cache))
 
+    if gfx942:
+        for actual, expected in zip(*results):
+            assert torch.equal(actual, expected)
+        return
     # The fused kernel rounds a few steps differently from the unfused kernels:
     # about 1 bf16 ULP on the output and 1e-4 on the state.
     for actual, expected, atol in zip(*results, (4e-3, 0.0, 1e-3)):
