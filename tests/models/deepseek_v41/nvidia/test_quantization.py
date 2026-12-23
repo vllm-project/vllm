@@ -24,58 +24,18 @@ def _platform(capability):
 
 
 @pytest.mark.parametrize(
-    ("capability", "backend", "per_quant", "expected", "tp_size"),
-    [
-        (80, "auto", None, True, 8),
-        (90, "auto", None, True, 8),
-        (89, "auto", None, False, 8),
-        (100, "auto", None, False, 8),
-        # An explicit MXFP8 backend keeps vLLM's choice on SM90 ...
-        (90, "marlin", None, False, 8),
-        (90, "auto", {"mxfp8": "humming"}, False, 8),
-        (90, "auto", {"nvfp4_w4a16": "humming"}, True, 8),
-        # ... but not on SM80, whose attention reads the BF16 wo_a weight.
-        (80, "marlin", None, True, 8),
-        # At TP1 on SM90 every rank holds whole dense layers, and the two extra
-        # copies cost 12.4 GiB per GPU; TP2 and up keep BF16 and the GEMV.
-        (90, "auto", None, False, 1),
-        (90, "auto", None, True, 2),
-        (90, "auto", None, True, 16),
-        (80, "auto", None, True, 1),
-        (100, "auto", None, False, 1),
-    ],
+    ("capability", "expected"),
+    [(80, True), (89, False), (90, False), (100, False)],
 )
-def test_mxfp8_linear_as_bf16(
-    monkeypatch, capability, backend, per_quant, expected, tp_size
-):
+def test_mxfp8_linear_as_bf16(monkeypatch, capability, expected):
     monkeypatch.setattr(quantization, "current_platform", _platform(capability))
-    monkeypatch.setattr(
-        quantization, "get_tensor_model_parallel_world_size", lambda: tp_size
-    )
-    kernel_config = SimpleNamespace(
-        linear_backend=backend, linear_backend_per_quant=per_quant
-    )
-    monkeypatch.setattr(
-        quantization,
-        "get_current_vllm_config",
-        lambda: SimpleNamespace(kernel_config=kernel_config),
-    )
     assert quantization.mxfp8_linear_as_bf16() == expected
 
 
-def test_mxfp8_linear_method_is_stock_at_sm90_tp1(monkeypatch):
+def test_mxfp8_linear_method_is_stock_at_sm90(monkeypatch):
     from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
 
     monkeypatch.setattr(quantization, "current_platform", _platform(90))
-    monkeypatch.setattr(quantization, "get_tensor_model_parallel_world_size", lambda: 1)
-    kernel_config = SimpleNamespace(
-        linear_backend="auto", linear_backend_per_quant=None
-    )
-    monkeypatch.setattr(
-        quantization,
-        "get_current_vllm_config",
-        lambda: SimpleNamespace(kernel_config=kernel_config),
-    )
     assert quantization.mxfp8_linear_method_cls() is ModelOptLinearMethod
 
 
@@ -102,7 +62,7 @@ def test_bf16_mxfp8_linear_method_takes_emulation(monkeypatch):
     ("capability", "expected"),
     [
         (80, quantization.MarlinMxfp4MoEMethod),
-        (90, quantization.MarlinMxfp4MoEMethod),
+        (90, Mxfp4MoEMethod),
         (100, Mxfp4MoEMethod),
     ],
 )
@@ -300,133 +260,3 @@ def test_gemv_linear_reload(monkeypatch):
     layer.weight, layer.weight_scale = stale.weight, stale.weight_scale
     with pytest.raises(RuntimeError, match="no longer fit"):
         kernel.process_weights_after_loading(layer)
-
-
-@pytest.mark.parametrize(
-    ("capability", "expected"),
-    [
-        (90, quantization.DeferringMarlinExperts),
-        (80, quantization.DeferringMarlinExperts),
-        (100, None),
-    ],
-)
-def test_marlin_experts_can_defer(monkeypatch, capability, expected):
-    """On SM80 and SM90 the Marlin experts are the ones that can leave the
-    top-k reduction to the boundaries' all-reduce; elsewhere vLLM's stay."""
-    from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
-        MarlinExperts,
-    )
-
-    monkeypatch.setattr(quantization, "current_platform", _platform(capability))
-
-    def init(self, moe, activation_key=None):
-        self.mxfp4_backend = Mxfp4MoeBackend.MARLIN
-        self.experts_cls = MarlinExperts
-
-    monkeypatch.setattr(Mxfp4MoEMethod, "__init__", init)
-    method = quantization.MarlinMxfp4MoEMethod(SimpleNamespace(moe_backend="auto"))
-    assert method.experts_cls is (expected or MarlinExperts)
-
-
-@needs_sm80
-@pytest.mark.parametrize("rows", [6, 49])
-def test_deferring_marlin_experts(rows):
-    """On Marlin itself: a call the layer defers hands over GEMM2's rows
-    unweighted, one per route, bitwise the rows Marlin's post-GEMM2 hook
-    gets, with the identity row index; their weighted sum is Marlin's
-    finalized output within BF16 rounding. A larger call finalizes as Marlin
-    does."""
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.config import (
-        mxfp4_w4a16_moe_quant_config,
-    )
-    from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
-        MarlinExperts,
-    )
-    from vllm.model_executor.layers.fused_moe.moe_output import (
-        UnfinalizedMoEOutput,
-    )
-    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
-        rand_marlin_weight_mxfp4_like,
-    )
-
-    torch.manual_seed(0)
-    num_experts, top_k, hidden, intermediate = 16, 6, 512, 256
-
-    def mxfp4_experts(n, k):
-        packed = [
-            rand_marlin_weight_mxfp4_like(
-                torch.randn(n, k, device="cuda", dtype=torch.bfloat16), 32
-            )
-            for _ in range(num_experts)
-        ]
-        return (
-            torch.stack([qweight for _, qweight, _ in packed]).contiguous(),
-            torch.stack([scales for _, _, scales in packed]),
-        )
-
-    w1, w1_scale = mxfp4_experts(2 * intermediate, hidden)
-    w2, w2_scale = mxfp4_experts(hidden, intermediate)
-    moe_config = SimpleNamespace(
-        swiglu_limit=None,
-        swiglu_alpha=None,
-        swiglu_beta=None,
-        activation_situ_beta=None,
-        activation_situ_linear_beta=None,
-        qat_activation_key=None,
-        use_deferred_moe_finalize=True,
-        defer_moe_finalize_max_num_tokens=48,
-        experts_per_token=top_k,
-        should_defer_moe_finalize=lambda n: 0 < n <= 48,
-    )
-    quant_config = mxfp4_w4a16_moe_quant_config(w1_scale, w2_scale)
-    experts = quantization.DeferringMarlinExperts(moe_config, quant_config)
-    experts.process_weights_after_loading(torch.nn.Module())
-    # A weight reload builds new experts; graphs keep reading the same index.
-    rebuilt = quantization.DeferringMarlinExperts(moe_config, quant_config)
-    rebuilt.process_weights_after_loading(torch.nn.Module())
-    assert rebuilt.route_index is experts.route_index
-    marlin = MarlinExperts(moe_config, quant_config)
-
-    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16) / 4
-    topk_weights = torch.rand(rows, top_k, device="cuda")
-    topk_ids = torch.stack(
-        [torch.randperm(num_experts, device="cuda")[:top_k] for _ in range(rows)]
-    ).to(torch.int32)
-
-    def run(kernel):
-        output = torch.zeros(rows, hidden, device="cuda", dtype=torch.bfloat16)
-        args = (topk_weights, topk_ids, MoEActivation.SILU, num_experts, None)
-        got = kernel.apply(output, x, w1, w2, *args, *[None] * 5, False)
-        return got, output
-
-    finalized = run(marlin)[1]
-    got, output = run(experts)
-    if rows > 48:
-        assert got is None
-        torch.testing.assert_close(output, finalized, atol=0, rtol=0)
-        return
-    hooked: list[UnfinalizedMoEOutput] = []
-    marlin.post_gemm2_hook = lambda unfinalized, _: hooked.append(unfinalized)
-    run(marlin)
-    assert isinstance(got, UnfinalizedMoEOutput) and got.route_major
-    assert torch.equal(got.gemm2_permuted, hooked[0].gemm2_permuted)
-    assert torch.equal(
-        got.expanded_idx_to_permuted_idx, hooked[0].expanded_idx_to_permuted_idx
-    )
-    assert got.expert_weights is topk_weights
-    summed = (
-        got.gemm2_permuted.view(rows, top_k, hidden).float()
-        * topk_weights.unsqueeze(-1)
-    ).sum(1)
-    torch.testing.assert_close(summed.bfloat16(), finalized, atol=2e-2, rtol=2e-2)
-
-
-def test_deferring_marlin_experts_refuse_unsupported():
-    """A call the layer defers fails loudly where the deferred path does not
-    apply, instead of finalizing behind the layer's back."""
-    experts = object.__new__(quantization.DeferringMarlinExperts)
-    experts.moe_config = SimpleNamespace(should_defer_moe_finalize=lambda n: True)
-    experts._lora_context = object()
-    with pytest.raises(NotImplementedError):
-        experts.apply(None, torch.empty(1, 8), *[None] * 12, False)  # type: ignore[call-arg]
