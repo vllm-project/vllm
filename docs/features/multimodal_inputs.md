@@ -823,13 +823,16 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
 
 !!! note
     If an image, video or audio URL cannot be fetched, the request fails with HTTP 422 (`UnprocessableEntityError`).
-    This covers 4xx responses from the media host, malformed URLs, and DNS failures, connection errors, timeouts
-    and 5xx responses that persist after retries.
-
     `VLLM_MEDIA_FETCH_MAX_RETRIES` counts the initial attempt. Python defaults to three attempts
-    and the Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) defaults to one. In Rust, each attempt
-    has its own timeout. With the value set to `3`, a slow media host can take up to three
-    fetch timeouts plus the backoff delays between attempts.
+    and retries connection errors (including DNS failures), timeouts, response-body transfer failures and HTTP 5xx responses.
+
+    The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) defaults to one attempt. When retries are enabled,
+    it retries fetch timeouts, transport errors after a connection is established (such as an interrupted response body),
+    and HTTP 408, 429, 500, 502, 503 and 504.
+    DNS failures, refused connections and TLS handshake failures fail on the first attempt.
+
+    Each Rust attempt has its own timeout. A request holds a media processing slot across all attempts and backoff delays.
+    If all slots are busy (four by default), other requests that need media processing wait, including those with inline images.
 
 ### Video Inputs
 
