@@ -420,11 +420,13 @@ def test_gfx1151_bf16_prefill_zr_matches_reference(dtype, M, K, N):
     x, w_int4, b_q, scales, zp_raw, zp_packed = _make_prefill_case(
         M, K, N, G, dtype, has_zp=False
     )
-    # Include both exact zero and tiny sub-threshold scale (2e-38) to cover
-    # the abs(sc) < _ZERO_SCALE_EPS overflow guard.
+    # Include an exact zero in group 0 and a tiny sub-threshold scale (2e-38)
+    # in group 2 after a non-zero group 1 so the running partial sum exceeds
+    # fp32_max * 2e-38 ≈ 6.8 and would overflow without the abs(sc) < eps guard.
     if dtype == torch.bfloat16 and M == 256:
         scales[:, 0] = 0
-        scales[:, 1] = 2e-38
+        scales[:, 1] = 1.0
+        scales[:, 2] = 2e-38
     x_pad = torch.zeros((M, K + 64), device=device, dtype=dtype)[:, :K]
     x_pad.copy_(x)
     b_pad = torch.zeros((N, K // 8 + 32), device=device, dtype=b_q.dtype)[:, : K // 8]
