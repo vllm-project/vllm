@@ -429,6 +429,7 @@ def make_request(request_id: str = "req", **overrides) -> SimpleNamespace:
         "block_ids": ([1, 2],),
         "prompt_token_ids": list(range(num_prompt_tokens)),
         "all_token_ids": list(range(num_tokens)),
+        "kv_transfer_params": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)

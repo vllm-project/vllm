@@ -153,10 +153,15 @@ steps:
   - vllm/v1/attention/backends/mla/indexer.py
   - tests/model_executor/layers/test_mla_short_prefill_indexer.py
   - tests/models/deepseek_v41/nvidia/test_candidate_indexer.py
+  - vllm/models/deepseek_v41/nvidia/ops/mhc.py
+  - vllm/models/deepseek_v41/nvidia/ops/mhc_boundary.py
+  - tests/kernels/mhc/test_mhc_kernels.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
     - pytest -v -s tests/kernels/test_top_k_per_row.py
+    # DeepSeek-V4.1 CuTe DSL mHC boundary on SM90
+    - pytest -v -s tests/kernels/mhc/test_mhc_kernels.py -k boundary
     - >-
       pytest -v -s
       tests/model_executor/layers/test_mla_short_prefill_indexer.py
@@ -469,10 +474,16 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/kernels/
+  - tests/models/muse_glimmer/test_decoder.py
+  - tests/models/muse_glimmer/test_decoder_kernels.py
   - tests/single_rank_group.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/kernels/
+    - >-
+        pytest -v -s
+        tests/kernels/
+        tests/models/muse_glimmer/test_decoder.py
+        tests/models/muse_glimmer/test_decoder_kernels.py
         --ignore=tests/kernels/attention
         --ignore=tests/kernels/core
         --ignore=tests/kernels/fla
@@ -508,12 +519,15 @@ steps:
       - csrc/
       - vllm/
       - tests/kernels/
+      - tests/models/muse_glimmer/test_amd_nvfp4.py
+      - tests/models/muse_glimmer/test_decoder_kernels.py
       - tests/single_rank_group.py
       - vllm/platforms/rocm.py
       # Keep the ROCm exclusions from #50519: incompatible FlyDSL TurboQuant
       # and a CUDA source check whose files are absent from the AMD test image.
       commands:
-      - pytest -v -s
+      - >-
+          pytest -v -s
           tests/kernels/test_apply_repetition_penalties.py
           tests/kernels/test_awq_int4_to_int8.py
           tests/kernels/test_bf16_skinny_gemm.py
@@ -541,6 +555,8 @@ steps:
           tests/kernels/test_onednn.py
           tests/kernels/test_relu2_fp8_quant.py
           tests/kernels/ultraquant
+          tests/models/muse_glimmer/test_amd_nvfp4.py
+          tests/models/muse_glimmer/test_decoder_kernels.py
           --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
       - pytest -v -s tests/kernels/test_fused_muse_spark_qknorm_rope_kv_insert.py -k rocm
 
