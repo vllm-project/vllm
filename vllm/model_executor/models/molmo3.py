@@ -768,6 +768,8 @@ class Molmo3ModelState(DefaultModelState):
             else:
                 continue
             for start, end in spans:
+                if start >= end:
+                    continue
                 if sliding_window is not None and (end - start + 1) > sliding_window:
                     continue
                 ranges.append((start, end))

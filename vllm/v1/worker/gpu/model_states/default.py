@@ -11,7 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     get_transferred_mrope_position_delta,
 )
 from vllm.model_executor.layers.attention import Attention
-from vllm.v1.attention.backends.utils import normalize_mm_prefix_ranges
+from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -34,7 +34,6 @@ from vllm.v1.worker.utils import AttentionGroup
 class DefaultModelState(ModelState):
     supports_prompt_embeds = True
     mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = None
-    mm_prefix_clamp_sliding_window: bool = False
 
     def __init__(
         self,
@@ -97,18 +96,15 @@ class DefaultModelState(ModelState):
     def compute_mm_prefix_ranges(
         self, new_req_data: NewRequestData
     ) -> list[tuple[int, int]]:
-        max_len = (
+        sliding_window = (
             None
             if self.mm_prefix_clamp_sliding_window
             else self.model_config.get_sliding_window()
         )
-        return [
-            r
-            for mm_feature in new_req_data.mm_features
-            if mm_feature.modality in ("image", "video")
-            for r in mm_feature.mm_position.extract_embeds_range()
-            if max_len is None or (r[1] - r[0] + 1) <= max_len
-        ]
+        return compute_mm_prefix_ranges(
+            [new_req_data.mm_features],
+            sliding_window=sliding_window,
+        )[0]
 
     def _get_mm_req_doc_ranges(
         self,
@@ -126,8 +122,8 @@ class DefaultModelState(ModelState):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         if self.mm_prefix_ranges is not None:
-            self.mm_prefix_ranges[new_req_data.req_id] = normalize_mm_prefix_ranges(
-                self.compute_mm_prefix_ranges(new_req_data)
+            self.mm_prefix_ranges[new_req_data.req_id] = self.compute_mm_prefix_ranges(
+                new_req_data
             )
         if self.rope_state is not None:
             # `prompt_embeds` is a passthrough modality with no grid info, but

@@ -34,7 +34,6 @@ from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.utils import (
     fill_mm_prefix_query_ranges,
-    normalize_mm_prefix_ranges,
 )
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheLayout
@@ -205,25 +204,6 @@ def test_returns_none_when_no_range_covers_a_query_token():
     assert _query_ranges({0: [(1, 3)]}, query_lens=[1], seq_lens=[9]) is None
 
 
-def test_normalize_mm_prefix_ranges_valid_and_degenerate():
-    assert normalize_mm_prefix_ranges([]) == []
-    assert normalize_mm_prefix_ranges([(3, 3), (0, -1), (5, 2)]) == []
-    assert normalize_mm_prefix_ranges([(0, 3), (4, 4), (4, 7), (9, 8)]) == [
-        (0, 3),
-        (4, 7),
-    ]
-
-
-@pytest.mark.parametrize(
-    "ranges",
-    [[(-1, 4)], [(0, 5), (3, 8)], [(0, 5), (5, 8)], [(5, 8), (0, 3)]],
-    ids=["negative_start", "overlapping", "touching_endpoint", "unsorted"],
-)
-def test_normalize_mm_prefix_ranges_rejects_invalid(ranges):
-    with pytest.raises(ValueError):
-        normalize_mm_prefix_ranges(ranges)
-
-
 def _make_gemma3_vllm_config(
     tmp_path, *, sliding_window: int | None = None
 ) -> VllmConfig:
@@ -310,12 +290,12 @@ def test_default_model_state_bidirectional_ranges_and_layer_clamp(tmp_path, back
     req = _make_new_req_data(
         "req-0",
         [
-            _mm_spec("image", 1, 5, torch.tensor([True, False, True, True, True])),
+            _mm_spec("image", 1, 5, torch.tensor([False, False, True, True, True])),
             _mm_spec("image", 7, 8),
         ],
     )
 
-    # Without a clamping Attention layer, wide spans drop and (1, 1) normalizes out.
+    # Without a clamping Attention layer, spans wider than sliding_window drop.
     state = state_cls(config, torch.nn.Module(), None, torch.device("cpu"))
     assert not state.mm_prefix_clamp_sliding_window
     state.add_request(0, req)
@@ -351,19 +331,19 @@ def test_default_model_state_bidirectional_ranges_and_layer_clamp(tmp_path, back
     clamped.add_request(0, req)
     assert clamped.mm_prefix_ranges == {"req-0": [(3, 5), (7, 14)]}
 
-    # Subclass override still goes through normalize_mm_prefix_ranges.
-    class _BadGPUState(GPUDefaultModelState):
+    # Subclass override hooks into DefaultModelState.add_request.
+    class _CustomGPUState(GPUDefaultModelState):
         def compute_mm_prefix_ranges(self, new_req_data):
-            return [(2, 5), (4, 7)]
+            return [(0, 4)]
 
-    class _BadCPUState(CPUDefaultModelState):
+    class _CustomCPUState(CPUDefaultModelState):
         def compute_mm_prefix_ranges(self, new_req_data):
-            return [(2, 5), (4, 7)]
+            return [(0, 4)]
 
-    bad_cls = _BadGPUState if backend == "gpu" else _BadCPUState
-    bad = bad_cls(config, torch.nn.Module(), None, torch.device("cpu"))
-    with pytest.raises(ValueError, match="non-overlapping"):
-        bad.add_request(0, _make_new_req_data("bad"))
+    custom_cls = _CustomGPUState if backend == "gpu" else _CustomCPUState
+    custom = custom_cls(config, torch.nn.Module(), None, torch.device("cpu"))
+    custom.add_request(0, _make_new_req_data("custom"))
+    assert custom.mm_prefix_ranges == {"custom": [(0, 4)]}
 
 
 def test_molmo3_bidirectional_ranges_images_and_video(tmp_path):

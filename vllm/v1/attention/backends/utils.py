@@ -41,6 +41,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImpl,
@@ -75,26 +76,25 @@ def log2_lse_to_ln(lse: torch.Tensor) -> torch.Tensor:
     return lse * _LN_2
 
 
-def normalize_mm_prefix_ranges(
-    ranges: Sequence[tuple[int, int]],
-) -> list[tuple[int, int]]:
-    """Drop degenerate `(start >= end)` spans and validate `0 <= start < end`
-    with strictly sorted, non-overlapping spans (`start > prev_end`)."""
-    normalized: list[tuple[int, int]] = []
-    for start, end in ranges:
-        if start >= end:
-            continue
-        if start < 0:
-            raise ValueError(
-                f"Bidirectional range must have start >= 0, got {(start, end)}"
-            )
-        if normalized and start <= normalized[-1][1]:
-            raise ValueError(
-                "Bidirectional ranges must be strictly sorted and "
-                f"non-overlapping, got {normalized[-1]} followed by {(start, end)}"
-            )
-        normalized.append((start, end))
-    return normalized
+def compute_mm_prefix_ranges(
+    mm_features_per_req: Sequence[Sequence[MultiModalFeatureSpec]],
+    sliding_window: int | None = None,
+) -> dict[int, list[tuple[int, int]]]:
+    """Per-request PrefixLM bidirectional ranges for image/video tokens."""
+    req_doc_ranges: dict[int, list[tuple[int, int]]] = {}
+    for req_idx, mm_features in enumerate(mm_features_per_req):
+        image_doc_ranges = []
+        for mm_feature in mm_features:
+            if mm_feature.modality not in ("image", "video"):
+                continue
+            pos_info = mm_feature.mm_position
+            feature_ranges = pos_info.extract_embeds_range()
+            for r in feature_ranges:
+                if sliding_window is not None and (r[1] - r[0] + 1) > sliding_window:
+                    continue
+                image_doc_ranges.append(r)
+        req_doc_ranges[req_idx] = image_doc_ranges
+    return req_doc_ranges
 
 
 def compute_mm_prefix_range_tensor(
