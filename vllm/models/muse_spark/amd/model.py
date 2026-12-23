@@ -455,11 +455,15 @@ class MuseSparkMoE(nn.Module):
 
     def _mega_moe_for(self, shard: TokenShard) -> mega_moe.MuseSparkMegaMoE | None:
         """The layer's MegaMoE when this batch takes it, else None. The choice
-        depends only on the batch size, so every EP rank makes the same one."""
+        depends only on the batch size and on route capture, so every EP rank
+        makes the same one."""
         if (
             shard.num_tokens < _MEGA_MOE_MIN_TOKENS
             or self._mega_vllm_config is None
             or self.is_sequence_parallel
+            # Routes are captured for the whole batch; MegaMoE computes only
+            # this rank's.
+            or self.moe_router.capture_fn is not None
         ):
             return None
         if self._mega_moe is not None:
