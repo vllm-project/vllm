@@ -41,16 +41,18 @@ class Started(NamedTuple):
 
 
 class OverlappedMoe(MoeStage):
-    def __init__(self, modules, config):
-        super().__init__(modules, config)
+    @classmethod
+    def unsupported(cls, modules):
         # flashinfer#10950: some tactics can hang if other kernels delay them. The
         # tables leave them out, the autotuner (None) does not.
-        tactics = getattr(_kernel(modules[0]), "_tactics", None)
-        if tactics is None or not current_platform.is_device_capability(100):
-            raise ValueError(
-                "The overlapped MoE needs an SM100 GPU, FlashInfer's CuTe DSL experts "
-                "and no FlashInfer autotuning."
-            )
+        if current_platform.is_device_capability(100) and all(
+            getattr(_kernel(mlp), "_tactics", None) is not None for mlp in modules
+        ):
+            return None
+        return (
+            "an SM100 GPU, the flashinfer_cutedsl moe_backend and no FlashInfer "
+            "autotuning"
+        )
 
     def prepare(self, rows):
         # The priority has its own pool: a default stream can be the one that captures.

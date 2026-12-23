@@ -45,7 +45,7 @@ class SpecializedDraft:
             return None
         step = captured_step(rows, self.query_lens)
         if step is not None:
-            logger.info_once("Specialized decode captures %d draft rows.", rows)
+            logger.debug_once("Specialized decode captures %d draft rows.", rows)
         return step
 
     def run(

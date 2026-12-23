@@ -6,6 +6,10 @@ from typing import Any
 
 import torch
 
+from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+    FlashInferCutedslMxfp8LinearKernel,
+)
+
 from . import stages
 from .attention_front import GROUP, MAX_ROWS, AttentionFront, Weight
 from .stock import unreduced
@@ -15,18 +19,34 @@ class FusedAttention(stages.AttentionStage):
     """One launch for all projections and cache writes, then the stock selection,
     sparse MQA and o_proj."""
 
+    @classmethod
+    def unsupported(cls, modules):
+        if not all(
+            attn.indexer is not None
+            and attn.indexer.use_fused_fp8
+            and attn.attn.impl.is_fp8
+            for attn in modules
+        ):
+            return "a DSA indexer in every layer, with fp8 caches"
+        linears = [
+            linear for attn in modules for linear in (attn.qkv_proj, attn.indexer.wq_b)
+        ]
+        # `Weight.of` reads the layout of these.
+        if not (
+            all(linear.weight.dtype == torch.bfloat16 for linear in linears)
+            or all(
+                isinstance(
+                    getattr(linear.quant_method, "kernel", None),
+                    FlashInferCutedslMxfp8LinearKernel,
+                )
+                for linear in linears
+            )
+        ):
+            return "BF16 linears or the flashinfer_cutedsl linear_backend for MXFP8"
+        return None
+
     def supports(self, rows: int) -> bool:
-        if rows > MAX_ROWS or any(attn.indexer is None for attn in self.modules):
-            return False
-        dtypes = {
-            linear.weight.dtype
-            for attn in self.modules
-            for linear in (attn.qkv_proj, attn.indexer.wq_b)
-        }
-        return dtypes in ({torch.float8_e4m3fn}, {torch.bfloat16}) and all(
-            attn.indexer.use_fused_fp8 and attn.attn.impl.is_fp8
-            for attn in self.modules
-        )
+        return rows <= MAX_ROWS
 
     def prepare(self, rows) -> None:
         for attn in self.modules:

@@ -28,6 +28,13 @@ _OUTPUT_TILE = 32
 
 
 class FusedGdp(GdpStage):
+    @classmethod
+    def unsupported(cls, modules):
+        dtypes = (torch.bfloat16, torch.float32)
+        if all(attn.get_state_dtype() == dtypes for attn in modules):
+            return None
+        return "a BF16 mamba_cache_dtype and an FP32 mamba_ssm_cache_dtype"
+
     def supports(self, rows):
         return rows % TOKENS == 0
 

@@ -79,6 +79,12 @@ class Stage(ABC):
         self.modules = modules
         self.config = config
 
+    @classmethod
+    def unsupported(cls, modules: Sequence[nn.Module]) -> str | None:
+        """What this implementation needs and lacks here, None if it can run. Every TP
+        rank answers alike."""
+        return None
+
     def supports(self, rows: int) -> bool:
         """Whether this implementation runs `rows` rows; the stock one does if not."""
         return True

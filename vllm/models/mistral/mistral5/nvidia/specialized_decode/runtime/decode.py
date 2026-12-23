@@ -106,7 +106,7 @@ class SpecializedDecode:
             return None
         step = captured_step(rows, (self.q,))
         if step is not None:
-            logger.info_once("Specialized decode captures %d target rows.", rows)
+            logger.debug_once("Specialized decode captures %d target rows.", rows)
         return step
 
     def run(

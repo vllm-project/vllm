@@ -911,6 +911,16 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
 
 !!! note
+    On SM100 GPUs (B200, GB200), `Mistral5ForConditionalGeneration` runs a specialized
+    decode by default: Nano on one GPU and Flash with `--tensor-parallel-size 4`, both
+    with `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`. It
+    shortens the decode steps of up to 16 requests. Nano's CUDA graphs take about 2 GiB
+    more memory at the default `--max-num-seqs`. Other setups, `vllm bench forward`
+    included, run the stock decode, and the log names what is missing.
+    `--additional-config '{"decode_backend":"stock"}'` turns it off. With
+    `"latency_specialized"` or a `"policy"`, an unsupported setup fails at startup.
+
+!!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to
     the same vLLM implementation.
     Audio inputs are only supported by the Omni variants; `NemotronH_Nano_VL_V2`

@@ -47,17 +47,15 @@ class SpecializedDecodeModelState(MambaHybridModelState):
         start = time.perf_counter()
         with torch.no_grad():
             stages.prepare(rows)
-        logger.info(
-            "Specialized decode (%s, TP%d, up to %d requests, policy %s) prepared in "
-            "%.1f s.",
+        prepared = {name for name, _ in stages.prepared}
+        entries = config.policy.entries.items()
+        logger.info_once(
+            "Specialized decode (%s, TP%d) for CUDA graphs of %s requests prepared in "
+            "%.1f s. Rows and stages, the others are stock: %s.",
             config.model,
             config.tp_size,
-            max(config.requests, default=0),
-            config.policy.entries,
+            config.requests,
             time.perf_counter() - start,
+            ", ".join(f"{name} {rows}" for name, rows in entries if name in prepared)
+            or "none",
         )
-        if not stages.prepared:
-            logger.warning(
-                "Specialized decode: the policy specializes no stage, so every stage "
-                "runs its stock implementation."
-            )

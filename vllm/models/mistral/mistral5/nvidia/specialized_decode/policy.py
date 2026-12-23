@@ -9,10 +9,14 @@ from typing import TYPE_CHECKING, Any
 import regex as re
 from torch import nn
 
+from vllm.logger import init_logger
+
 from .stages import STAGES, Stage
 
 if TYPE_CHECKING:
     from . import DecodeConfig
+
+logger = init_logger(__name__)
 
 # Stage name -> implementation name -> "module:class", relative to this package.
 # "stock" (`stock.py`) always exists.
@@ -23,7 +27,8 @@ IMPLEMENTATIONS["moe"]["overlap"] = "moe:OverlappedMoe"
 
 # Model -> stage name -> "rows:implementation", e.g. "1-4:stock,8-64:fused". Rows
 # that an entry leaves out run stock. `additional_config["policy"]` replaces entries.
-DEFAULT: dict[str, dict[str, str]] = {"nano": {}, "flash": {}}
+_MEASURED = {"gdp": "4-64:fused", "attention": "4-64:fused", "moe": "1-64:overlap"}
+DEFAULT: dict[str, dict[str, str]] = {"nano": _MEASURED, "flash": _MEASURED}
 
 
 def rows_table(spec: str) -> dict[int, str]:
@@ -40,9 +45,14 @@ def rows_table(spec: str) -> dict[int, str]:
 
 
 class Policy:
-    def __init__(self, entries: Mapping[str, str]) -> None:
-        self.entries = dict(entries)
-        self.tables = {name: rows_table(spec) for name, spec in entries.items()}
+    """`entries` were asked for. A stage of `defaults` runs stock where it can't run."""
+
+    def __init__(
+        self, entries: Mapping[str, str], defaults: Mapping[str, str] | None = None
+    ) -> None:
+        self.requested = frozenset(entries)
+        self.entries = {**(defaults or {}), **entries}
+        self.tables = {name: rows_table(spec) for name, spec in self.entries.items()}
         for name, table in self.tables.items():
             if name not in IMPLEMENTATIONS:
                 raise ValueError(f"Unknown specialized decode stage {name!r}")
@@ -68,7 +78,14 @@ class Stages:
         gives it."""
         for name, table in self._config.policy.tables.items():
             for choice in sorted(set(table.values()) - {"stock"}):
-                stage = _load(name, choice)(self._modules[name], self._config)
+                cls = _load(name, choice)
+                if missing := cls.unsupported(self._modules[name]):
+                    reason = f"The {choice} {name} stage needs {missing}."
+                    if name in self._config.policy.requested:
+                        raise ValueError(reason)
+                    logger.info_once("Running the stock %s stage. %s", name, reason)
+                    continue
+                stage = cls(self._modules[name], self._config)
                 selected = [
                     r
                     for r in sorted(rows[name])

@@ -20,13 +20,18 @@ from vllm import LLM, SamplingParams
 from vllm.benchmarks.forward.capture import ForwardBench
 from vllm.benchmarks.forward.main import add_cli_args, run_case
 from vllm.benchmarks.forward.shapes import parse_case
-from vllm.config import CUDAGraphMode, set_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed.parallel_state import graph_capture
 from vllm.engine.arg_utils import EngineArgs
 from vllm.forward_context import get_forward_context, override_forward_context
+from vllm.model_executor.model_loader import get_model
 from vllm.models.mistral.mistral5.nvidia.moe import MistralLatentMoE
-from vllm.models.mistral.mistral5.nvidia.sparse_mqa import SparseMQAMetadata
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
+    SparseMQAMetadata,
+    SparseMQAMetadataBuilder,
+)
 from vllm.models.mistral.mistral5.nvidia.specialized_decode import (
+    TP_SIZE,
     DecodeConfig,
     _model,
     specialized_decode_config,
@@ -41,22 +46,37 @@ from vllm.models.mistral.mistral5.nvidia.specialized_decode.policy import (
 )
 from vllm.models.mistral.mistral5.nvidia.specialized_decode.runtime.decode import (
     captured_step,
+    target_modules,
 )
 from vllm.models.mistral.mistral5.nvidia.specialized_decode.stages import STAGES
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.mistral import adapt_config_dict
 from vllm.utils.network_utils import get_open_port
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 PARAMS = {"nano": _mistral5_nano_params, "flash": _mistral5_flash_params}
 # Every kind of block: GDP and sparse MQA, with a dense FFN, an MoE and none.
 PATTERN = "M-M*EMEM*EM-"
 NUM_REQUESTS = (1, 5, 16)
 BACKEND = {"decode_backend": "latency_specialized"}
+STOCK_POLICY = {"gdp": "", "attention": "", "moe": ""}
+# Settings that the stock decode takes and one of the default's stages can't.
+STOCK_STAGES = [
+    ("gdp", {"mamba_ssm_cache_dtype": "bfloat16"}),
+    ("gdp", {"mamba_cache_dtype": "float32"}),
+    ("gdp", {"mamba_cache_dtype": "float16"}),
+    ("attention", {"linear_backend": "flashinfer_cutlass"}),
+    ("moe", {"moe_backend": "humming"}),
+]
 needs_blackwell = pytest.mark.skipif(
     not (
         current_platform.is_cuda() and current_platform.is_device_capability_family(100)
     ),
     reason="needs SM100 or SM103",
+)
+needs_sm100 = pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.is_device_capability(100)),
+    reason="Requires SM100",
 )
 
 
@@ -98,6 +118,27 @@ def test_stage_runs_only_the_rows_it_was_prepared_for(monkeypatch):
     assert even == [2, 4]
 
 
+class _UnsupportedMoe(stock.Moe):
+    @classmethod
+    def unsupported(cls, modules):
+        return "another GPU"
+
+
+def test_only_a_requested_stage_must_run(monkeypatch):
+    monkeypatch.setattr(stock, "UnsupportedMoe", _UnsupportedMoe, raising=False)
+    monkeypatch.setitem(IMPLEMENTATIONS["moe"], "new", "stock:UnsupportedMoe")
+    entries = {"moe": "1-4:new"}
+
+    def prepare(policy: Policy) -> Stages:
+        stages = Stages(DecodeConfig("nano", 1, 4, (1,), policy), {"moe": []})
+        stages.prepare({"moe": range(1, 5)})
+        return stages
+
+    assert type(prepare(Policy({}, entries)).select("moe", 4)) is stock.Moe
+    with pytest.raises(ValueError, match="new moe stage needs another GPU"):
+        prepare(Policy(entries, entries))
+
+
 @pytest.mark.parametrize("model", list(PARAMS))
 def test_model_geometry(model: str):
     """Both released configs match exactly; another width names what differs."""
@@ -132,27 +173,118 @@ def config_checkpoint(path, model: str) -> str:
     return str(path)
 
 
-@needs_blackwell
-def test_opt_in_and_deployment_checks(tmp_path):
+def engine_config(path, model: str = "nano", **settings) -> VllmConfig:
+    """The defaults of a server with MTP, on a measured GPU count."""
     vllm_config = EngineArgs(
-        config_checkpoint(tmp_path, "nano"),
+        config_checkpoint(path, model),
+        load_format="dummy",
         config_format="mistral",
         skip_tokenizer_init=True,
         max_model_len=8192,
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+        **settings,
     ).create_engine_config()
-    assert specialized_decode_config(vllm_config) is None
-    vllm_config.additional_config = BACKEND
+    vllm_config.parallel_config.tensor_parallel_size = TP_SIZE[model]
+    return vllm_config
+
+
+@pytest.fixture
+def sm100(monkeypatch):
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda sm: sm == 100)
+
+
+@pytest.fixture
+def debug_log(monkeypatch):
+    """New processes log which rows the executors capture."""
+    monkeypatch.setenv("VLLM_LOGGING_LEVEL", "DEBUG")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+
+
+@needs_blackwell
+@pytest.mark.parametrize("model", list(PARAMS))
+def test_on_by_default_where_measured(tmp_path, sm100, model: str):
+    vllm_config = engine_config(tmp_path, model)
     config = specialized_decode_config(vllm_config)
     assert config is not None and config.requests[-1] == 16
-    vllm_config.additional_config = BACKEND | {"policy": "4:stock"}
+    assert config.policy.entries == {
+        "gdp": "4-64:fused",
+        "attention": "4-64:fused",
+        "moe": "1-64:overlap",
+    }
+    spec = AttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
+    )
+
+    def updates_draft_metadata() -> bool:
+        builder = SparseMQAMetadataBuilder(spec, [], vllm_config, torch.device("cuda"))
+        return builder.supports_draft_decode_metadata_update
+
+    assert updates_draft_metadata() == (model == "nano")
+    vllm_config.additional_config = {"decode_backend": "stock"}
+    assert specialized_decode_config(vllm_config) is None
+    assert not updates_draft_metadata()
+
+
+@needs_blackwell
+def test_stock_by_default_elsewhere(tmp_path, sm100, monkeypatch):
+    vllm_config = engine_config(tmp_path)
+
+    def explicit(**extra):
+        vllm_config.additional_config = extra
+        try:
+            return specialized_decode_config(vllm_config)
+        finally:
+            vllm_config.additional_config = {}
+
+    # Setting -> what an explicit request says it needs, None if that runs.
+    parallel, kernel = vllm_config.parallel_config, vllm_config.kernel_config
+    compilation = vllm_config.compilation_config
+    for target, name, value, need in (
+        (parallel, "tensor_parallel_size", 2, "parallel size 1 for nano"),
+        (vllm_config, "speculative_config", None, "a one-layer MoE MTP"),
+        (vllm_config.load_config, "load_format", "modelexpress", "no ModelExpress"),
+        (kernel, "enable_flashinfer_autotune", True, None),
+        (compilation, "cudagraph_mode", CUDAGraphMode.NONE, None),
+        (current_platform, "is_device_capability", lambda sm: sm == 103, None),
+        (current_platform, "is_device_capability", lambda sm: sm == 90, "SM100"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(target, name, value)
+            assert specialized_decode_config(vllm_config) is None
+            for request in (BACKEND, {"policy": {"gdp": "4:stock"}}):
+                if need is None:
+                    assert explicit(**request) is not None
+                else:
+                    with pytest.raises(ValueError, match=need):
+                        explicit(**request)
     with pytest.raises(ValueError, match="is not a dict"):
-        specialized_decode_config(vllm_config)
-    draft_config = vllm_config.speculative_config.draft_model_config.hf_text_config
-    draft_config.ffn_layer_types = ["dense"]
-    vllm_config.parallel_config.tensor_parallel_size = 2
-    with pytest.raises(ValueError, match="parallel size 1 for nano; a one-layer MoE"):
-        specialized_decode_config(vllm_config)
+        explicit(policy="4:stock")
+    with pytest.raises(ValueError, match="auto/stock/latency_specialized"):
+        explicit(decode_backend="fast")
+
+
+@needs_sm100
+@pytest.mark.usefixtures("dist_init", "workspace_init")
+@pytest.mark.parametrize(("stage", "settings"), STOCK_STAGES)
+def test_only_the_stage_that_cannot_run_is_stock(tmp_path, stage: str, settings):
+    """By default a setting that one stage can't take puts that stage on stock. A policy
+    that names the stage raises."""
+    vllm_config = engine_config(tmp_path, **settings)
+    config = specialized_decode_config(vllm_config)
+    assert config is not None
+    with set_current_vllm_config(vllm_config):
+        modules = target_modules(get_model(vllm_config=vllm_config))
+
+    def prepare(policy: Policy) -> Stages:
+        stages = Stages(replace(config, policy=policy), modules)
+        stages.prepare(dict.fromkeys(modules, (4,)))
+        return stages
+
+    default = config.policy.entries
+    prepared = prepare(config.policy).prepared
+    assert {name for name, _ in prepared} == set(default) - {stage}
+    with pytest.raises(ValueError, match=f"{stage} stage needs"):
+        prepare(Policy({stage: default[stage]}, default))
 
 
 def _check_other_batches_run_stock(rows: int) -> None:
@@ -268,7 +400,7 @@ def run_bench(
         enable_prefix_caching=False,
         compilation_config={"cudagraph_mode": "NONE"},
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
-        additional_config=BACKEND | {"policy": policy or {}},
+        additional_config=BACKEND | {"policy": STOCK_POLICY | (policy or {})},
     )
     runner = llm.llm_engine.model_executor.driver_worker.worker.model_runner
     # Dummy weights use one seed: tell parameters of the same shape apart.
@@ -294,9 +426,9 @@ def run_bench(
     [("nano", 1), pytest.param("flash", 4, marks=multi_gpu_marks(num_gpus=4))],
 )
 def test_stock_stages_match_stock_decode(
-    tmp_path, capfd: pytest.CaptureFixture, model: str, tp_size: int
+    tmp_path, capfd: pytest.CaptureFixture, debug_log, model: str, tp_size: int
 ):
-    """With an empty policy, the executors' graphs give the stock forward's hidden
+    """With every stage on stock, the executors' graphs give the stock forward's hidden
     states (target and every draft step), draft tokens, attention and MoE inputs, KV
     cache and recurrent states, bit for bit."""
     torch.multiprocessing.spawn(
@@ -311,4 +443,33 @@ def test_stock_stages_match_stock_decode(
         assert f"captures {num_reqs} draft rows." in log
     assert "captures 24 draft rows" not in log
     assert "the engine captures none" in log
-    assert "the policy specializes no stage" in log
+    assert "the others are stock: none." in log
+
+
+@needs_sm100
+@pytest.mark.parametrize("stock_stages", [{}, dict(STOCK_STAGES)], ids=["none", "all"])
+def test_engine_default(
+    tmp_path, capfd: pytest.CaptureFixture, debug_log, stock_stages: dict[str, dict]
+):
+    """The default starts and serves, also with settings that none of its stages can
+    run."""
+    settings = {k: v for item in stock_stages.values() for k, v in item.items()}
+    llm = LLM(
+        config_checkpoint(tmp_path, "nano"),
+        load_format="dummy",
+        config_format="mistral",
+        skip_tokenizer_init=True,
+        max_model_len=8192,
+        max_num_seqs=2,
+        gpu_memory_utilization=0.5,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+        **settings,
+    )
+    params = SamplingParams(max_tokens=16, ignore_eos=True, detokenize=False)
+    (output,) = llm.generate({"prompt_token_ids": [1] * 64}, params)
+    assert len(output.outputs[0].token_ids) == 16
+    log = capfd.readouterr().out
+    assert "captures 8 target rows" in log
+    for stage in ("gdp", "attention", "moe"):
+        is_stock = stage in stock_stages
+        assert (f"Running the stock {stage} stage. " in log) == is_stock
