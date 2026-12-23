@@ -15,6 +15,7 @@ as the draft model's `sample_sequential` and run by
 - With a batch-sharded cache (batch-sharded sampling) each rank caches the
   call's full rows of the requests it verifies, bit for bit, and writes no
   other row; its drafts are the replicated cache's but for rare rounding flips.
+- When a rank stays away, the others' health check raises.
 """
 
 import pytest
@@ -114,6 +115,18 @@ def _speculator(model, device, sharded: bool = False, max_rows: int = MAX_ROWS):
     return s
 
 
+def _compiled_variants() -> set:
+    from vllm.models.ergo.amd import akr_markov_fp32 as route
+
+    kernels = (route._chain_kernel, route._round_kernel, route._combine_kernel)
+    return {
+        (kernel.fn.__name__, key)
+        for kernel in (*kernels, route._cache_copy_kernel)
+        for caches in kernel.device_caches.values()
+        for key in caches[0]
+    }
+
+
 def fp32_sharded_markov_matches_the_stock_loop(
     env: dict[str, str], world_size: int
 ) -> None:
@@ -139,6 +152,7 @@ def fp32_sharded_markov_matches_the_stock_loop(
         chain = Fp32ShardedMarkov(model, NSPEC, MAX_ROWS, VOCAB // WORLD)
         chain.warm_up()
         assert chain.chain_programs  # rows up to CHAIN_ROWS take the one launch
+        warmed = _compiled_variants()
         model.sample_sequential = chain
         lm64, w2_64 = lm.double(), w2.double()
         # the stock loop keys each step's draw by its cache column
@@ -215,6 +229,8 @@ def fp32_sharded_markov_matches_the_stock_loop(
                 drafts += int(valid.sum())
                 diverged += int((tokens != stock)[valid].any(dim=1).sum())
         assert int(chain.health.item()) == 0
+        # a rank that compiles in a step keeps its peers polling
+        assert _compiled_variants() == warmed
         # rounding flips are rare: the drafts are the stock loop's in practice
         assert diverged <= max(1, drafts // 50), (diverged, drafts)
         if int(env["RANK"]) == 0:
@@ -250,6 +266,7 @@ def fp32_sharded_markov_writes_the_batch_sharded_cache(
         sharded.input_buffers = replicated.input_buffers
         chain = Fp32ShardedMarkov(model, NSPEC, SHARDED_MAX_ROWS, VOCAB // WORLD)
         chain.warm_up()
+        warmed = _compiled_variants()
         model.sample_sequential = chain
         cache = sharded.draft_logits
         rank = get_tp_group().rank_in_group
@@ -301,8 +318,50 @@ def fp32_sharded_markov_writes_the_batch_sharded_cache(
             others = [r for r in range(cache.values.shape[0]) if r not in written]
             assert not cache.values[others].any(), rows
         assert int(chain.health.item()) == 0
+        assert _compiled_variants() == warmed
         # rounding flips are rare: the drafts are the replicated cache's in practice
         assert diverged <= max(1, drafts // 50), (diverged, drafts)
+
+
+def fp32_sharded_markov_reports_a_missing_rank(
+    env: dict[str, str], world_size: int
+) -> None:
+    set_env_vars_and_device(env)
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed.parallel_state import ensure_model_parallel_initialized
+    from vllm.models.ergo.amd import akr_markov_fp32 as route
+    from vllm.triton_utils import tl
+
+    # Read when the kernels compile, below.
+    route.POLL_LIMIT = tl.constexpr(1 << 12)
+    # The gather after the steps would wait for the missing rank too.
+    route.tensor_model_parallel_all_gather = lambda x, dim: x.repeat(1, world_size)
+    with set_current_vllm_config(VllmConfig()):
+        ensure_model_parallel_initialized(world_size, 1)
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+        w1, w2, lm = (
+            torch.zeros(VOCAB, k, dtype=torch.bfloat16, device=device)
+            for k in (RANK_DIM, RANK_DIM, HIDDEN)
+        )
+        model = _DraftModel(w1, w2, lm)
+        spec = _speculator(model, device)
+        for rows in (1, MAX_ROWS):  # the one launch, the per-step kernels
+            chain = route.Fp32ShardedMarkov(model, NSPEC, MAX_ROWS, VOCAB // WORLD)
+            chain.warm_up()
+            missing = int(env["RANK"]) == 0
+            if not missing:
+                hidden = torch.zeros(
+                    rows * NSPEC, HIDDEN, dtype=torch.bfloat16, device=device
+                )
+                assert chain(spec, rows, hidden)
+            torch.accelerator.synchronize()
+            if missing:
+                chain.poll_health()
+            else:
+                with pytest.raises(RuntimeError, match="timed out at draft step 0"):
+                    chain.poll_health()
+            # The ranks read each other's mailboxes until here.
+            torch.distributed.barrier()
 
 
 def _require_route():
@@ -327,3 +386,10 @@ def test_fp32_sharded_markov_writes_the_batch_sharded_cache(monkeypatch):
     _require_route()
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     distributed_run(fp32_sharded_markov_writes_the_batch_sharded_cache, WORLD)
+
+
+@multi_gpu_test(num_gpus=WORLD)
+def test_fp32_sharded_markov_reports_a_missing_rank(monkeypatch):
+    _require_route()
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    distributed_run(fp32_sharded_markov_reports_a_missing_rank, WORLD)

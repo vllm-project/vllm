@@ -18,8 +18,8 @@ the requests it verifies, for its rows of the batch-sharded cache. With the
 replicated cache, up to CHAIN_ROWS requests take all the steps in one launch
 (`_chain_kernel`), in place of a round and a combine kernel per step.
 
-A combine that waits too long for a peer rank sets a health word; the model
-state checks it every step (asynchronous copy) and raises (fail-stop).
+A combine that waits too long for a peer rank sets a health word in host memory;
+the model state checks it every step and raises (fail-stop).
 """
 
 import os
@@ -189,8 +189,11 @@ def _wait_tags(ptr, tag, mask, health_ptr, step, polls):
     ):
         got = tl.atomic_add(ptr, zero, mask=mask, sem="relaxed", scope="sys")
         polls += 1
-    if (polls >= POLL_LIMIT) & (start < POLL_LIMIT):
-        tl.atomic_xchg(health_ptr, step + 1, sem="relaxed")
+    # Keep the first step that timed out. The word is in host memory, so read it
+    # only then.
+    if (polls >= POLL_LIMIT) & (start < POLL_LIMIT):  # noqa: SIM102
+        if tl.load(health_ptr) == 0:
+            tl.store(health_ptr, step + 1)
     return tl.where(mask, got, -(1 << 63)), polls
 
 
@@ -207,6 +210,7 @@ def _chain_kernel(
     w1_ptr,
     w1_stride,
     prev_ptr,
+    prev_stride,
     idx_map_ptr,
     idx_stride,
     pos_ptr,
@@ -247,7 +251,7 @@ def _chain_kernel(
     rr = tl.arange(0, MIN_DOT)
     rm = rr < NROWS
     epoch = tl.load(epoch_ptr + rr, mask=rm, other=0) + 1
-    prev = tl.load(prev_ptr + rr, mask=rm, other=0).to(tl.int64)
+    prev = tl.load(prev_ptr + rr * prev_stride, mask=rm, other=0).to(tl.int64)
     req = tl.load(idx_map_ptr + rr * idx_stride, mask=rm, other=-1).to(tl.int64)
     temps = tl.load(temp_ptr + req, mask=req >= 0, other=0.0).to(tl.float32)
     seeds = tl.load(seeds_ptr + req, mask=req >= 0, other=0)
@@ -432,17 +436,15 @@ class Fp32ShardedMarkov:
             self.rank, tp.cpu_group, device, (self.part_offset + parts) * 8, 1
         )
         self.peers = torch.tensor(self.comm.bases, dtype=torch.int64, device=device)
-        self.health = torch.zeros(1, dtype=torch.int32, device=device)
-        self._health_host = torch.zeros(1, dtype=torch.int32).pin_memory()
-        self._health_event = torch.cuda.Event()
-        self._health_pending = False
+        # In host memory: a launch writes it only when a wait times out.
+        self.health = torch.zeros(1, dtype=torch.int32).pin_memory()
 
     def warm_up(self) -> None:
         """Compile every kernel variant on every rank, then wait for all ranks,
         so that no combine waits on a peer's compilation (a collective). The
         stand-ins have the dtypes and strides of the speculator's buffers."""
         n = self.nspec
-        dev = self.health.device
+        dev = self.epoch.device
         i64, f32 = torch.int64, torch.float32
         # a replicated and a batch-sharded cache (row_mapping)
         row_mappings = (None, torch.full((1,), -1, dtype=torch.int32, device=dev))
@@ -454,7 +456,7 @@ class Fp32ShardedMarkov:
                     rows,
                     torch.empty(rows, n, self.vocab_local, dtype=f32, device=dev),
                     lambda i, bias=bias: bias,
-                    torch.zeros(rows, dtype=torch.int32, device=dev),
+                    torch.zeros(rows, n, dtype=torch.int32, device=dev)[:, 0],
                     torch.full((rows, n), -1, dtype=i64, device=dev),
                     torch.zeros(rows, n, dtype=i64, device=dev),
                     torch.ones(rows, dtype=f32, device=dev),
@@ -467,24 +469,14 @@ class Fp32ShardedMarkov:
         torch.distributed.barrier(group=get_tp_group().cpu_group)
 
     def poll_health(self) -> None:
-        """Raise if a wait of the Markov steps timed out: checks the
-        last asynchronous copy of the health word that has landed, then starts
-        the next one (no host sync)."""
-        if torch.cuda.is_current_stream_capturing():
-            return
-        if self._health_pending and self._health_event.query():
-            self._health_pending = False
-            step = int(self._health_host[0])
-            if step:
-                raise RuntimeError(
-                    "amd_kernels ergo_draft_markov_sharded: rank "
-                    f"{self.rank} timed out at draft step {step - 1} (a peer rank, "
-                    "or a one-launch chain without every program resident)"
-                )
-        if not self._health_pending:
-            self._health_host.copy_(self.health, non_blocking=True)
-            self._health_event.record()
-            self._health_pending = True
+        """Raise if a wait of the Markov steps has timed out (a host read)."""
+        step = int(self.health[0])
+        if step:
+            raise RuntimeError(
+                "amd_kernels ergo_draft_markov_sharded: rank "
+                f"{self.rank} timed out at draft step {step - 1} (a peer rank, "
+                "or a one-launch chain without every program resident)"
+            )
 
     def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
         """The draft model's `sample_sequential`: False, having done nothing,
@@ -501,12 +493,12 @@ class Fp32ShardedMarkov:
             return False
         n_spec = self.nspec
         num_sample = num_reqs * n_spec
-        sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
-        base = model.compute_draft_logits_local(sample_hidden)
+        # Sampled from the anchor: every query position is a step, in order.
+        base = model.compute_draft_logits_local(head_hidden[:num_sample])
         base = base.view(num_reqs, n_spec, -1)
         idx_map = spec.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
         sample_pos = spec.sample_pos[:num_sample].view(num_reqs, n_spec)
-        prev = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
+        prev = spec.input_buffers.input_ids[:num_sample:n_spec]
         embed = self.embed[:num_reqs]
 
         def bias(i: int) -> torch.Tensor:
@@ -575,6 +567,7 @@ class Fp32ShardedMarkov:
                 self.w1,
                 self.w1.stride(0),
                 prev,
+                prev.stride(0),
                 idx_map,
                 idx_map.stride(0),
                 sample_pos,
