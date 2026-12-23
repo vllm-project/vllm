@@ -859,6 +859,14 @@ def _add_planned_model(
     return state, model_state
 
 
+def test_default_policy_preserves_history_on_resize(monkeypatch):
+    state, ms = _add_planned_model(monkeypatch, None)
+    ms.expert_load_window.fill_(7)
+    state.reconfigure_physical_expert_slots(_EplbTestModelConfig("planned"), 4)
+    assert ms.expert_load_window.shape == (4, 2, 4)
+    assert ms.expert_load_window.eq(7).all()
+
+
 def test_add_model_uses_model_initial_placement(monkeypatch):
     # 6 slots over 2 ranks; layer 0 replicates expert 3, layer 1 expert 0 twice.
     initial = torch.tensor([[3, 0, 1, 2, 3, 1], [0, 2, 0, 1, 3, 0]])

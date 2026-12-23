@@ -4,12 +4,9 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Protocol
+from typing import ClassVar, Protocol
 
 import torch
-
-if TYPE_CHECKING:
-    from .covariance import AdaptivePD
 
 
 @dataclass(slots=True)
@@ -66,9 +63,6 @@ class WindowContext:
     elastic: bool
     policy_type: type["AbstractEplbPolicy"]
     route_copies: tuple[int, ...] = ()
-    adaptive_pd: "AdaptivePD | None" = None
-    window_step: int = 0
-    window_steps: int | None = None
 
 
 @dataclass(slots=True)

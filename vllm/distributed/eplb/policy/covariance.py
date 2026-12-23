@@ -3,95 +3,17 @@
 """Spread experts that are busy in the same steps across EP ranks."""
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 import torch.distributed as dist
 
-from vllm import envs
-from vllm.logger import init_logger
-
 from .abstract import AbstractEplbPolicy, EplbStats, WindowContext, WindowPlan
 from .default import DefaultEplbPolicy
 
-logger = init_logger(__name__)
 _DEFAULT_TILE_M = 32
-
-
-@dataclass(frozen=True, slots=True)
-class AdaptivePD:
-    prefill: bool
-    layer_m: tuple[int, ...]
-    layer_c0: tuple[float, ...]
-    c0_source: str = "fallback"
-
-
-def _compute_m(layer: object) -> int:
-    return (
-        getattr(layer, "eplb_compute_m", None)
-        or getattr(layer, "eplb_tile_m_hint", None)
-        or getattr(layer, "block_m", None)
-        or _DEFAULT_TILE_M
-    )
-
-
-def resolve_adaptive_pd(
-    layers: Sequence[object], num_layers: int, num_replicas: int, num_logical: int
-) -> AdaptivePD | None:
-    mode = envs.VLLM_EPLB_ADAPTIVE_PD_MODE
-    role = envs.VLLM_EPLB_PD_ROLE
-    if mode == "off" or (mode is None and role is None) or num_replicas != num_logical:
-        return None
-    if role is None:
-        raise ValueError("Adaptive EPLB requires VLLM_EPLB_PD_ROLE=prefill or decode")
-    tiles = tuple(_compute_m(layer) for layer in layers)
-    logger.info("EPLB role=%s layers=%d tiles=%s", role, num_layers, sorted(set(tiles)))
-    return AdaptivePD(role == "prefill", tiles, tuple(m / 2.0 for m in tiles))
-
-
-def slice_valid_window(
-    window: torch.Tensor, step: int, steps: int | None
-) -> torch.Tensor:
-    if steps is None or steps >= len(window):
-        return window
-    if steps <= step:
-        return window[step - steps : step]
-    return torch.cat((window[step - steps :], window[:step]))
-
-
-def layer_gram(
-    counts: torch.Tensor, m: int, prefill: bool, c0: float, copies: int
-) -> tuple[torch.Tensor, float] | None:
-    if len(counts) < 2 or counts.size(1) < 2:
-        return None
-    c = counts.float() / copies
-    if prefill:
-        w = m * (c / m).ceil()
-        w = w / w.sum(1, True).clamp_min(1).sqrt()
-        price = w.mean(1).square().sum()
-    else:
-        w = c + c0 * (c > 0)
-        price = w.square().mean(1).sum()
-    if not (price > 0 and math.isfinite(price)):
-        return None
-    z = w - w.mean(1, True)
-    return z.T @ z, -float(price)
-
-
-def adaptive_stats(
-    logical: torch.Tensor, pd: AdaptivePD, owned: slice, route_copies: tuple[int, ...]
-) -> tuple[torch.Tensor, torch.Tensor]:
-    _, layers, experts = logical.shape
-    gram = logical.new_zeros((layers, experts, experts), dtype=torch.float32)
-    thresholds = gram.new_full((layers,), -math.inf)
-    copies = route_copies[owned] if route_copies else (1,) * layers
-    for i, (m, c0) in enumerate(zip(pd.layer_m[owned], pd.layer_c0[owned])):
-        result = layer_gram(logical[:, i], m, pd.prefill, c0, copies[i])
-        if result is not None:
-            gram[i], thresholds[i] = result
-    return gram, thresholds
 
 
 @dataclass(slots=True)
@@ -199,10 +121,6 @@ class CovarianceWindowPlanner:
         )
         owned = slice(group.rank(), None, group.size()) if shard else slice(None)
         old = old_map_cpu[owned].contiguous()
-        if (pd := ctx.adaptive_pd) is not None:
-            window_cpu = slice_valid_window(
-                window_cpu, ctx.window_step, ctx.window_steps
-            )
         if shard:
             window_cpu = _sum_layer_shards(window_cpu, group)
 
@@ -215,13 +133,10 @@ class CovarianceWindowPlanner:
         if not shard:
             dist.all_reduce(logical, group=group)
         load = logical.sum(dim=0, dtype=torch.int64)
-        if pd is None:
-            tile = ctx.tile_m or _DEFAULT_TILE_M
-            inputs = _load_gram(
-                logical, ctx.num_gpus, tile, len(old_map_cpu), owned, ctx.route_copies
-            )
-        else:
-            inputs = adaptive_stats(logical, pd, owned, ctx.route_copies)
+        tile = ctx.tile_m or _DEFAULT_TILE_M
+        inputs = _load_gram(
+            logical, ctx.num_gpus, tile, len(old_map_cpu), owned, ctx.route_copies
+        )
         del logical
         stats = CovarianceEplbStats(
             load, ctx.num_replicas, ctx.num_groups, ctx.num_nodes, ctx.num_gpus, *inputs

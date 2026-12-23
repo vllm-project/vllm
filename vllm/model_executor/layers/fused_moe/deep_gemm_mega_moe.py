@@ -1030,7 +1030,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
         dst = dst.permute(0, 3, 1, 2, *range(4, dst.dim()))
         return dst, src.reshape(-1, 4, 2, 8, *k)
 
-    def get_symm_buffer(self, create: bool = True):
+    def get_symm_buffer(self):
+        from vllm.utils.deep_gemm import _import_deep_gemm
+
+        deep_gemm = _import_deep_gemm()
         group = get_ep_group().device_group
         key = (
             id(group),
@@ -1048,11 +1051,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
         )
         symm_buffer = self._symm_buffers.get(key)
         if symm_buffer is None:
-            if not create:
-                return None
-            from vllm.utils.deep_gemm import _import_deep_gemm
-
-            deep_gemm = _import_deep_gemm()
             args = (
                 group,
                 self.num_experts,

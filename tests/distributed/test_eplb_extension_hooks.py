@@ -447,7 +447,6 @@ def test_covariance_sliding_window_follows_swaps(covariance_state, cpu_group):
         assert torch.equal(ms.physical_to_logical_map, initial)
         assert torch.equal(ms.last_expert_load, snapshot)
         assert state.expert_rearrangement_step == 0
-    assert ms.window_steps == len(history)
 
 
 @pytest.mark.parametrize(
@@ -479,10 +478,8 @@ def test_covariance_clears_history_after_last_commit(
         target.expert_load_pass.fill_(9)
         state.step()
     assert not target.expert_load_window.any()
-    assert target.window_steps == 0
     sliding = interval < state.expert_load_window_size
     assert draft.expert_load_window.sum() == (40 if sliding else 0)
-    assert draft.window_steps == (interval + state.is_async if sliding else 0)
     assert state.expert_rearrangement_step == 0
 
 
@@ -503,11 +500,10 @@ def test_covariance_invalidates_history(covariance_state, model_state, action):
     state.model_states[hash_config_cached(config)] = model_state
     model_state.expert_load_pass.fill_(7)
     state.step()
-    assert model_state.window_steps == 1
+    assert model_state.expert_load_window[0].eq(7).all()
     if state.is_async:
         state.rearrange(use_last_expert_load=True)
         assert not model_state.expert_load_window.any()
-        assert model_state.window_steps == 0
         _wait_for(lambda: model_state.pending_result is not None)
     model_state.expert_load_pass.fill_(9)
     if action == "step":
@@ -525,7 +521,7 @@ def test_covariance_invalidates_history(covariance_state, model_state, action):
     assert not model_state.rebalanced
     assert not model_state.expert_load_pass.any()
     assert not model_state.expert_load_window.any()
-    assert model_state.window_steps == 0
+    assert model_state.window_layers is None
 
 
 def test_sync_commit_updates_maps_before_device_work(model_state):

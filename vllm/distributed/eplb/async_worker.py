@@ -113,8 +113,10 @@ def transfer_run_periodically(
 ) -> None:
     rank = get_eplb_group().device_group.rank()
     while True:
-        if not state.rearrange_event.wait_for_record(timeout=0.1):
-            if state.async_worker_stop.is_set():
+        # A signal published just before stop still owes peers a planner vote.
+        stopping = state.async_worker_stop.is_set()
+        if not state.rearrange_event.wait_for_record(timeout=0 if stopping else 0.1):
+            if stopping:
                 return
             continue
         # Preserve the signal's epoch even if waiting on the device fails.
@@ -313,7 +315,7 @@ def _transfer_cycle(
             if state.async_worker_stop.is_set():
                 return
             if state.ft_reset_epoch == reset_epoch:
-                if layer_idx == 0:
+                if layer_idx == 0 and state.policy.window_planner is not None:
                     if logical_load is not None:
                         model_state.last_expert_load = logical_load
                     if model_state.window_layers is not None:

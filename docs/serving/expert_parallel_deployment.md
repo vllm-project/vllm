@@ -345,13 +345,6 @@ invalidate covariance history. Async intervals restart after the final commit.
 Async Gloo can shard layers on a shared NVLink domain. Elastic and fault-tolerant
 planning stays replicated. Allow for host staging and first-solve Numba compilation.
 
-On dedicated workers, set `VLLM_EPLB_PD_ROLE=prefill` for normalized tile cost
-or `VLLM_EPLB_PD_ROLE=decode` for tokens plus an active-expert cost.
-Set the same role across EP ranks. Decode probes supported grouped DeepGEMM
-and MegaMoE kernels at startup. The fallback cost is half the layer tile height.
-Leave the role unset for mixed traffic and the original covariance estimator.
-`VLLM_EPLB_ADAPTIVE_PD_MODE=off` overrides a role. `align` requires a role.
-
 ### Decode and prefill aware incremental policy
 
 `"policy": "lpt_2d"` balances, per MoE layer, the expert load of decode steps and that of steps that schedule prefill tokens as two objectives: the two kinds of steps route tokens to different experts, and each step waits for its busiest rank. A layer far from balance (as at startup) is placed from scratch; afterwards each rearrangement moves at most a few replicas per layer, and a new placement is kept only if the imbalance of the decode and the prefill load, counted apart, drops by at least 1%. Use it with redundant experts and a short `step_interval`, since every rearrangement moves little:
