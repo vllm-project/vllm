@@ -16,6 +16,7 @@ const QWEN3_JSON_CONFIG: JsonToolCallConfig = JsonToolCallConfig {
     marker_whitespace: JsonToolCallWhitespace::Exact("\n"),
     delimiter: None,
     name_key: "name",
+    leading_type: None,
     arguments_key: &["arguments"],
 };
 

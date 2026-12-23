@@ -14,6 +14,7 @@ const INTERNLM2_CONFIG: JsonToolCallConfig = JsonToolCallConfig {
     marker_whitespace: JsonToolCallWhitespace::Optional,
     delimiter: None,
     name_key: "name",
+    leading_type: None,
     // The Python parser's `get_arguments()` accepts either `parameters` or
     // `arguments` and prefers `parameters` when both are present. This Rust
     // parser uses first-encountered semantics because the header parser only

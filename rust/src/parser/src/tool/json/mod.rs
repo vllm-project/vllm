@@ -19,7 +19,7 @@ mod qwen;
 
 use vllm_tokenizer::DecodedText;
 use winnow::ascii::multispace0 as ws0;
-use winnow::combinator::{alt, seq};
+use winnow::combinator::{alt, opt, seq};
 use winnow::error::{AddContext, ModalResult, StrContext, StrContextValue};
 use winnow::prelude::*;
 use winnow::stream::{Partial, Stream};
@@ -46,6 +46,9 @@ pub(crate) struct JsonToolCallConfig {
     pub marker_whitespace: JsonToolCallWhitespace,
     pub delimiter: Option<&'static str>,
     pub name_key: &'static str,
+    /// Value of an optional `"type"` member that may precede the name key
+    /// (e.g. `Some("function")`); `None` accepts no such member.
+    pub leading_type: Option<&'static str>,
     /// Candidate JSON keys naming the arguments payload, tried in order.
     /// Most parsers use a single key like `["arguments"]`, but some accept
     /// multiple (e.g. InternLM2 accepts `parameters` or `arguments`).
@@ -257,6 +260,7 @@ fn tool_call_name(
         _: ws0,
         _: literal("{"),
         _: ws0,
+        _: |input: &mut JsonToolInput<'_>| leading_type_member(input, config.leading_type),
         _: |input: &mut JsonToolInput<'_>| json_key(input, config.name_key),
         _: ws0,
         _: literal(":"),
@@ -266,6 +270,28 @@ fn tool_call_name(
     .context(StrContext::Label(config.parser_name))
     .parse_next(input)?;
     Ok(function_name)
+}
+
+/// Parse an optional `"type": "<value>",` member ahead of the name key.
+fn leading_type_member(
+    input: &mut JsonToolInput<'_>,
+    type_value: Option<&'static str>,
+) -> ModalResult<()> {
+    let Some(type_value) = type_value else {
+        return Ok(());
+    };
+    opt(seq!(
+        _: |input: &mut JsonToolInput<'_>| json_key(input, "type"),
+        _: ws0,
+        _: literal(":"),
+        _: ws0,
+        _: json_str.verify(|value: &String| value == type_value),
+        _: ws0,
+        _: literal(","),
+        _: ws0,
+    ))
+    .void()
+    .parse_next(input)
 }
 
 /// Validate the separator and arguments key before streaming the value.
@@ -439,6 +465,7 @@ mod tests {
         marker_whitespace: JsonToolCallWhitespace::Optional,
         delimiter: Some("<"),
         name_key: "function",
+        leading_type: None,
         arguments_key: &["parameters"],
     };
 
@@ -623,6 +650,23 @@ mod tests {
             }
         "#]]
         .assert_debug_eq(&output);
+    }
+
+    #[test]
+    fn leading_type_member_is_rejected_unless_configured() {
+        let mut parser = JsonToolCallParser::new(DELIMITED_CONFIG);
+        let mut output = ToolParserOutput::default();
+        let input = r#"<tool_calls>{"type":"function","function":"f","parameters":{}}"#;
+
+        assert!(parser.parse_into(DecodedText::unattributed(input), &mut output).is_err());
+
+        let config = JsonToolCallConfig {
+            leading_type: Some("function"),
+            ..DELIMITED_CONFIG
+        };
+        let mut parser = JsonToolCallParser::new(config);
+        let output = collect_chunks(&mut parser, &[input, "</tool_calls>"]);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("f"));
     }
 
     #[test]

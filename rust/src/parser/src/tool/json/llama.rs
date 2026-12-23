@@ -43,6 +43,9 @@ enum LlamaJsonEvent {
 /// {"name":"get_weather","parameters":{"location":"Tokyo"}}; {"name":"add","parameters":{"x":1,"y":2}}
 /// ```
 ///
+/// Each call may open with a `"type": "function"` member before `"name"`, as
+/// Llama 3.3 writes it.
+///
 /// Arguments are already OpenAI-style JSON text, so they are streamed as raw
 /// argument deltas without schema conversion or JSON normalization.
 ///
@@ -213,6 +216,7 @@ fn llama_tool_call_header_event(input: &mut JsonToolInput<'_>) -> ModalResult<Ll
         marker_whitespace: JsonToolCallWhitespace::Optional,
         delimiter: Some(";"),
         name_key: "name",
+        leading_type: Some("function"),
         arguments_key: &["parameters"],
     };
 
@@ -524,6 +528,52 @@ mod tests {
 
         expect![[r#"
             tool parser parsing failed: near "{\"parameters\":{},\"name\":\"get_weather\"}": invalid Llama JSON
+            expected `name`"#]]
+        .assert_eq(&error.to_report_string());
+    }
+
+    #[test]
+    fn llama_json_accepts_leading_type_member() {
+        let input =
+            r#"{"type": "function", "name": "define_word", "parameters": {"word": "ephemeral"}}"#;
+        let mut parser = Llama3JsonToolParser::new(&test_tools());
+
+        let output = parser.parse_complete(input).unwrap();
+
+        assert_eq!(output.normal_text(), "");
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("define_word"));
+        assert_eq!(output.calls()[0].arguments, r#"{"word": "ephemeral"}"#);
+    }
+
+    #[test]
+    fn llama_json_streaming_accepts_leading_type_member_in_semicolon_separated_calls() {
+        let input = concat!(
+            r#"{"type": "function", "name": "get_weather", "parameters": {"location": "Dallas"}}; "#,
+            r#"{"type":"function","name":"add","parameters":{"x":4,"y":5}}"#,
+        );
+        let chunks = split_by_chars(input, 3);
+        let mut parser = Llama3JsonToolParser::new(&test_tools());
+
+        let output = collect_stream(&mut parser, &chunks);
+
+        assert_eq!(output.normal_text(), "");
+        assert_eq!(output.calls().len(), 2);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(output.calls()[0].arguments, r#"{"location": "Dallas"}"#);
+        assert_eq!(output.calls()[1].name.as_deref(), Some("add"));
+        assert_eq!(output.calls()[1].arguments, r#"{"x":4,"y":5}"#);
+    }
+
+    #[test]
+    fn llama_json_rejects_other_leading_type_value() {
+        let mut parser = Llama3JsonToolParser::new(&test_tools());
+        let error = parser
+            .parse_chunk(r#"{"type":"tool","name":"get_weather","parameters":{}}"#)
+            .unwrap_err();
+
+        expect![[r#"
+            tool parser parsing failed: near "{\"type\":\"tool\",\"name\":\"get_weather\",\"parameters\":{}}": invalid Llama JSON
             expected `name`"#]]
         .assert_eq(&error.to_report_string());
     }

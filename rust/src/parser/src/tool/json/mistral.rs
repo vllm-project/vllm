@@ -39,6 +39,7 @@ const MISTRAL_CONFIG: JsonToolCallConfig = JsonToolCallConfig {
     marker_whitespace: JsonToolCallWhitespace::Optional,
     delimiter: Some(","),
     name_key: "name",
+    leading_type: None,
     arguments_key: &["arguments"],
 };
 

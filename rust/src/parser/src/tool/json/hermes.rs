@@ -16,6 +16,7 @@ const HERMES_CONFIG: JsonToolCallConfig = JsonToolCallConfig {
     marker_whitespace: JsonToolCallWhitespace::Optional,
     delimiter: None,
     name_key: "name",
+    leading_type: None,
     arguments_key: &["arguments"],
 };
 

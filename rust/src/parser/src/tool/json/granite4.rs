@@ -227,6 +227,7 @@ fn header_event(input: &mut JsonToolInput<'_>) -> ModalResult<Granite4Event> {
         marker_whitespace: JsonToolCallWhitespace::Optional,
         delimiter: None,
         name_key: "name",
+        leading_type: None,
         arguments_key: &["arguments"],
     };
 
