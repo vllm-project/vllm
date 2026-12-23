@@ -612,6 +612,13 @@ class MiniMaxVLPatchMerger(nn.Module):
 
 
 class MiniMaxVLVisionModel(nn.Module):
+    # Cap unmerged patches per eager vision pass so multi-video batches and
+    # startup encoder profiling bound transient activation memory. Segments
+    # produced by _apply_max_frames_limit have independent attention and 3D
+    # RoPE, and the projector + patch merger act independently per
+    # spatial_merge_size² patch group, so chunking preserves outputs.
+    _MAX_PATCHES_PER_CHUNK = 32_768
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
             ".q_proj.": (".qkv_proj.", "q"),
@@ -672,7 +679,24 @@ class MiniMaxVLVisionModel(nn.Module):
         self.dtype = self.multi_modal_projector.linear_1.weight.dtype
         self.out_hidden_size = text_hidden_size
 
-    def forward(
+    def _project_and_merge(self, hidden: torch.Tensor) -> torch.Tensor:
+        max_patches = self._MAX_PATCHES_PER_CHUNK
+        if hidden.shape[0] <= max_patches:
+            return self.patch_merge_mlp(self.multi_modal_projector(hidden))
+
+        merge2 = self.spatial_merge_size**2
+        step = max((max_patches // merge2) * merge2, merge2)
+        out: torch.Tensor | None = None
+        for start in range(0, hidden.shape[0], step):
+            end = min(start + step, hidden.shape[0])
+            merged = self.patch_merge_mlp(self.multi_modal_projector(hidden[start:end]))
+            if out is None:
+                out = merged.new_empty((hidden.shape[0] // merge2, merged.shape[-1]))
+            out[start // merge2 : end // merge2] = merged
+        assert out is not None
+        return out
+
+    def _forward_chunk(
         self,
         pixel_values: torch.Tensor,
         grid_thw: list[list[int]] | None = None,
@@ -686,9 +710,57 @@ class MiniMaxVLVisionModel(nn.Module):
         )
         if hidden.dim() == 3:
             hidden = hidden.squeeze(0)
-        hidden = self.multi_modal_projector(hidden)
-        hidden = self.patch_merge_mlp(hidden)
-        return hidden
+        if encoder_metadata is not None:
+            return self.patch_merge_mlp(self.multi_modal_projector(hidden))
+        return self._project_and_merge(hidden)
+
+    def forward(
+        self,
+        pixel_values: torch.Tensor,
+        grid_thw: list[list[int]] | None = None,
+        *,
+        encoder_metadata: dict[str, torch.Tensor | None] | None = None,
+    ) -> torch.Tensor:
+        if encoder_metadata is not None or not grid_thw:
+            return self._forward_chunk(
+                pixel_values, grid_thw, encoder_metadata=encoder_metadata
+            )
+
+        limited = self.vision_model._apply_max_frames_limit(grid_thw)
+        seg_sizes = [t * h * w for t, h, w in limited]
+        total_patches = sum(seg_sizes)
+        if total_patches <= self._MAX_PATCHES_PER_CHUNK or len(limited) == 1:
+            return self._forward_chunk(pixel_values, limited)
+
+        merge2 = self.spatial_merge_size**2
+        out: torch.Tensor | None = None
+        patch_offset = 0
+        seg_idx = 0
+        while seg_idx < len(limited):
+            chunk_grids: list[list[int]] = []
+            chunk_patches = 0
+            while seg_idx < len(limited):
+                seg_patches = seg_sizes[seg_idx]
+                if (
+                    chunk_grids
+                    and chunk_patches + seg_patches > self._MAX_PATCHES_PER_CHUNK
+                ):
+                    break
+                chunk_grids.append(limited[seg_idx])
+                chunk_patches += seg_patches
+                seg_idx += 1
+
+            chunk_end = patch_offset + chunk_patches
+            merged = self._forward_chunk(
+                pixel_values[patch_offset:chunk_end], chunk_grids
+            )
+            if out is None:
+                out = merged.new_empty((total_patches // merge2, merged.shape[-1]))
+            out[patch_offset // merge2 : chunk_end // merge2] = merged
+            patch_offset = chunk_end
+
+        assert out is not None
+        return out
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
