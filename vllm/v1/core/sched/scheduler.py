@@ -1147,7 +1147,10 @@ class Scheduler(SchedulerInterface):
                     duplicate_encoder_inputs,
                     evictions,
                 )
-                if self.policy == SchedulingPolicy.PRIORITY and evictions:
+                if evictions and (
+                    self.policy == SchedulingPolicy.PRIORITY
+                    or self._prefer_recomputable_preemption_victim()
+                ):
                     running_encoder_evictions[request_id] = evictions
 
         # Record the LoRAs of all running requests, including those not
@@ -2095,17 +2098,20 @@ class Scheduler(SchedulerInterface):
             for feature in request.mm_features
         )
 
-    def _select_preemption_victim(self) -> Request:
+    def _prefer_recomputable_preemption_victim(self) -> bool:
         mm_config = self.vllm_config.model_config.multimodal_config
         # On a KV consumer with `allow_missing_mm_embeddings` and no EC
         # connector, preempting a metadata-only MM request forces it to fail on
         # reschedule; prefer locally recomputable victims when available.
-        prefer_recomputable = (
+        return (
             mm_config is not None
             and mm_config.allow_missing_mm_embeddings
             and not self.is_encoder_decoder
             and self.ec_connector is None
         )
+
+    def _select_preemption_victim(self) -> Request:
+        prefer_recomputable = self._prefer_recomputable_preemption_victim()
         if self.policy == SchedulingPolicy.PRIORITY:
             if prefer_recomputable:
                 return max(
