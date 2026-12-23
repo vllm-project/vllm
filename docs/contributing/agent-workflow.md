@@ -19,7 +19,12 @@ pre-commit install
 
 # Editable install with precompiled artifacts:
 VLLM_USE_PRECOMPILED=1 uv pip install -e . --torch-backend=auto
+
+# Precompiled FlashInfer kernels; rerun whenever the FlashInfer version changes:
+vllm download-kernels
 ```
+
+If FlashInfer reports missing kernels or `nvcc`, run `vllm download-kernels` rather than installing a CUDA toolkit or looking for kernel wheels elsewhere.
 
 For performance work (benchmarks, profiling, A/B comparisons), use Python 3.14.4+ or 3.13.13+, never 3.12 or older. Earlier versions map and unmap a frame-stack chunk on every call that crosses a chunk boundary ([python/cpython#142183](https://github.com/python/cpython/issues/142183)). Depending on stack depth, this can more than double host time on hot Python paths, so a measurement can move just because a code change shifted the stack. Check `.venv/bin/python --version` before measuring.
 
