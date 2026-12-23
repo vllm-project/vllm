@@ -2318,6 +2318,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         job_status.req_id,
                     )
                     req_status.load_failed = True
+                    # Core has already truncated computed tokens. Lower the
+                    # store cursor to that surviving prefix.
+                    for handler in self._store_handlers.values():
+                        handler.on_load_failed(req_status)
                 transfers.append(
                     CompletedTransfer(
                         keys=job_status.keys,
