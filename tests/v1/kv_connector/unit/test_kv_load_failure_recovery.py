@@ -896,15 +896,224 @@ def test_aborted_load_evicts_later_chunks(by_block, delay):
     assert not _cached(scheduler, (blocks[1:],))
 
 
+@pytest.mark.parametrize("by_block", [False, True])
+@pytest.mark.parametrize("policy", ["fail", "recompute", None])
+@pytest.mark.parametrize("enable_prefix_caching", [True, False])
+def test_aborted_load_failure_ignores_reused_physical_blocks(
+    by_block, policy, enable_prefix_caching
+):
+    """When freed physical blocks are reused by an unrelated request before
+    the aborted loader's step output returns, reporting the old load's failure
+    must not fail, preempt, or evict the unrelated request's blocks."""
+    config = create_vllm_config(
+        kv_role="kv_producer",
+        kv_load_failure_policy="fail",
+        max_num_batched_tokens=16,
+    )
+    config.scheduler_config.async_scheduling = True
+    config.scheduler_config.async_scheduling_depth = 3
+    config.scheduler_config.scheduler_reserve_full_isl = False
+    config.cache_config.enable_prefix_caching = enable_prefix_caching
+    # 4 blocks total: block 0 is null, 1..3 are usable.
+    scheduler = create_scheduler(config, num_blocks=4)
+    assert not scheduler.defer_block_free
+    scheduler.connector = connector = create_mock_connector()
+    connector.take_events.return_value = ()
+    connector.request_finished.return_value = (False, None)
+    connector.get_kv_load_failure_policy.return_value = policy
+
+    req_a = create_request(num_tokens=48)
+    req_b = create_request(num_tokens=17)
+    matches = {req_a.request_id: (16, False)}
+    connector.get_num_new_matched_tokens.side_effect = lambda req, _: matches.pop(
+        req.request_id, (0, False)
+    )
+
+    scheduler.add_request(req_a)
+    step1 = scheduler.schedule()
+    a_step1_blocks = list(scheduler.kv_cache_manager.get_block_ids(req_a.request_id)[0])
+    step2 = scheduler.schedule()
+    a_step2_blocks = list(scheduler.kv_cache_manager.get_block_ids(req_a.request_id)[0])
+    assert len(a_step2_blocks) == 3
+
+    scheduler.finish_requests([req_a.request_id], RequestStatus.FINISHED_ABORTED)
+    scheduler.add_request(req_b)
+    step3 = scheduler.schedule()
+    assert req_b.request_id in step3.num_scheduled_tokens
+    b_blocks = list(scheduler.kv_cache_manager.get_block_ids(req_b.request_id)[0])
+    assert set(b_blocks) & set(a_step2_blocks)
+
+    failure = (
+        {"invalid_block_ids": {a_step1_blocks[0]}}
+        if by_block
+        else {"failed_sync_recving": {req_a.request_id}}
+    )
+    out1 = create_model_runner_output([req_a], **failure)
+    out1.sampled_token_ids = [[]]
+    scheduler.update_from_output(step1, out1)
+
+    assert req_b.status == RequestStatus.RUNNING
+    if enable_prefix_caching:
+        assert _cached(scheduler, (b_blocks,))
+        # Unreused blocks of A must still be evicted from prefix cache.
+        unreused = [b for b in a_step2_blocks if b not in b_blocks]
+        assert not _cached(scheduler, (unreused,))
+    out2 = create_model_runner_output([req_a])
+    out2.sampled_token_ids = [[]]
+    scheduler.update_from_output(step2, out2)
+    scheduler.finish_requests([req_b.request_id], RequestStatus.FINISHED_ABORTED)
+    scheduler.update_from_output(step3, create_model_runner_output([req_b]))
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
+@pytest.mark.parametrize("detach", ["abort", "preempt"])
+@pytest.mark.parametrize("by_block", [False, True])
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_detached_load_failure_recovers_sharer_and_ignores_reused_block(
+    detach, by_block, policy
+):
+    """After a sync loader is aborted or preempted and its freed block is
+    reused by an unrelated request, a true APC sharer must still be recovered
+    under the loader's policy while the unrelated reuser stays untouched."""
+    config = create_vllm_config(
+        kv_role="kv_producer",
+        kv_load_failure_policy="fail",
+        max_num_batched_tokens=32,
+    )
+    config.scheduler_config.async_scheduling = True
+    config.scheduler_config.async_scheduling_depth = 3
+    config.scheduler_config.scheduler_reserve_full_isl = False
+    # 5 blocks total: block 0 is null, 1..4 are usable.
+    scheduler = create_scheduler(config, num_blocks=5)
+    assert not scheduler.defer_block_free
+    scheduler.connector = connector = create_mock_connector()
+    connector.take_events.return_value = ()
+    connector.request_finished.return_value = (False, None)
+    connector.get_kv_load_failure_policy.return_value = policy
+
+    loader = create_request(num_tokens=48, common_prefix_len=16)
+    sharer = create_request(num_tokens=32, common_prefix_len=16)
+    unrelated = create_request(num_tokens=16)
+    matches = {loader.request_id: (16, False)}
+    connector.get_num_new_matched_tokens.side_effect = lambda req, _: matches.pop(
+        req.request_id, (0, False)
+    )
+
+    # Step 1 (budget 16 for chunk 1): loader loads [1] and computes [2].
+    scheduler.max_num_scheduled_tokens = 16
+    scheduler.add_request(loader)
+    step1 = scheduler.schedule()
+    loader_s1 = list(scheduler.kv_cache_manager.get_block_ids(loader.request_id)[0])
+
+    # Step 2 (budget 32): loader computes chunk 2 [3]; sharer hits [1] and computes [4].
+    scheduler.max_num_scheduled_tokens = 32
+    scheduler.add_request(sharer)
+    step2 = scheduler.schedule()
+    loader_s2 = list(scheduler.kv_cache_manager.get_block_ids(loader.request_id)[0])
+    sharer_blks = list(scheduler.kv_cache_manager.get_block_ids(sharer.request_id)[0])
+    assert len(loader_s2) == 3
+    assert sharer_blks[0] == loader_s1[0]
+
+    if detach == "abort":
+        scheduler.finish_requests([loader.request_id], RequestStatus.FINISHED_ABORTED)
+    else:
+        scheduler.running.remove(loader)
+        scheduler._preempt_request(loader, time.monotonic())
+
+    # Step 3: unrelated request reuses one of loader's freed blocks.
+    scheduler.add_request(unrelated)
+    step3 = scheduler.schedule()
+    assert unrelated.request_id in step3.num_scheduled_tokens
+    unrelated_blks = list(
+        scheduler.kv_cache_manager.get_block_ids(unrelated.request_id)[0]
+    )
+    assert set(unrelated_blks) & set(loader_s2[1:])
+
+    failure = (
+        {"invalid_block_ids": {loader_s1[0]}}
+        if by_block
+        else {"failed_sync_recving": {loader.request_id}}
+    )
+    out1 = create_model_runner_output([loader], **failure)
+    out1.sampled_token_ids[0] = []
+    scheduler.update_from_output(step1, out1)
+
+    expected = (
+        RequestStatus.PREEMPTED
+        if policy == "recompute"
+        else RequestStatus.FINISHED_ERROR
+    )
+    assert sharer.status == expected
+    if detach == "preempt":
+        assert loader.status == expected
+    assert unrelated.status == RequestStatus.RUNNING
+    assert _cached(scheduler, (unrelated_blks,))
+    assert not _cached(scheduler, ([loader_s1[0]],))
+    for step, reqs in ((step2, [loader, sharer]), (step3, [sharer, unrelated])):
+        scheduler.update_from_output(step, create_model_runner_output(reqs))
+    for req in (loader, sharer, unrelated):
+        if not req.is_finished():
+            scheduler.finish_requests([req.request_id], RequestStatus.FINISHED_ABORTED)
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
 @pytest.mark.parametrize("invalid_policy", ["retry", "FAIL", False])
-def test_invalid_kv_load_failure_policy_raises(invalid_policy):
+@pytest.mark.parametrize("load_async", [False, True])
+@pytest.mark.parametrize("local_prefix", [0, 32])
+def test_invalid_kv_load_failure_policy_raises(
+    invalid_policy, load_async, local_prefix
+):
     scheduler = create_scheduler(create_vllm_config(kv_load_failure_policy="fail"))
     scheduler.connector = create_mock_connector()
-    scheduler.connector.get_num_new_matched_tokens.return_value = (16, False)
+    scheduler.connector.take_events.return_value = ()
+    scheduler.connector.request_finished.return_value = (False, None)
+    if local_prefix:
+        seed = create_request(
+            num_tokens=local_prefix + 1, common_prefix_len=local_prefix
+        )
+        scheduler.connector.get_num_new_matched_tokens.return_value = (0, False)
+        scheduler.add_request(seed)
+        step = scheduler.schedule()
+        scheduler.update_from_output(
+            step, create_model_runner_output([seed], use_eos=True)
+        )
+
+    free_before = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    request = create_request(num_tokens=96, common_prefix_len=96)
+    scheduler.connector.get_num_new_matched_tokens.return_value = (
+        48 if local_prefix else 64,
+        load_async,
+    )
     scheduler.connector.get_kv_load_failure_policy.return_value = invalid_policy
-    scheduler.add_request(create_request(num_tokens=32))
+    scheduler.add_request(request)
     with pytest.raises(ValueError, match="invalid policy"):
         scheduler.schedule()
+
+    # Rollback must leak no blocks and leave no uncomputed prefix cached.
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_before
+    assert scheduler.kv_cache_manager.get_block_ids(request.request_id) == ([],)
+    probe = create_request(num_tokens=96, common_prefix_len=96)
+    assert scheduler.kv_cache_manager.get_computed_blocks(probe)[1] == local_prefix
+
+    # Fixing the connector lets the still-waiting request schedule cleanly.
+    scheduler.connector.get_kv_load_failure_policy.return_value = "recompute"
+    retry_step = scheduler.schedule()
+    expected_status = (
+        RequestStatus.WAITING_FOR_REMOTE_KVS if load_async else RequestStatus.RUNNING
+    )
+    assert request.status == expected_status
+    scheduler.finish_requests([request.request_id], RequestStatus.FINISHED_ABORTED)
+    if load_async:
+        scheduler.update_from_output(
+            scheduler.schedule(),
+            create_model_runner_output([], finished_recving={request.request_id}),
+        )
+    else:
+        scheduler.update_from_output(retry_step, create_model_runner_output([request]))
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
 
 
 def test_per_request_policy_lifecycle_cleanup():
