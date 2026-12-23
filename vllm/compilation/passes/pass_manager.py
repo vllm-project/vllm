@@ -50,6 +50,7 @@ if current_platform.is_cuda_alike():
 if current_platform.is_rocm() and rocm_aiter_ops.is_enabled():
     from vllm.platforms.rocm import on_gfx950
 
+    from .fusion.mimo_rope_kvcache_fusion import MiMoV2RopeKVCacheFusionPass
     from .fusion.muse_glimmer_qk_rope_cache_fusion import (
         MuseGlimmerQkRopeCacheFusionPass,
     )
@@ -251,6 +252,13 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                 self.passes += [SplitCoalescingPass(config)]
                 self.passes += [ScatterSplitReplacementPass(config)]
                 self.passes += [RopeKVCacheFusionPass(config)]
+                if (
+                    current_platform.is_rocm()
+                    and rocm_aiter_ops.is_enabled()
+                    and model_config is not None
+                    and model_config.hf_text_config.model_type == "mimo_v2"
+                ):
+                    self.passes += [MiMoV2RopeKVCacheFusionPass(config)]
 
             if self.pass_config.fuse_rope_kvcache_cat_mla:
                 self.passes += [MLARoPEKVCacheCatFusionPass(config)]

@@ -445,3 +445,22 @@ steps:
   - tests/models/test_muse_spark_rocm_mono_fp8.py
   commands:
   - pytest -v -s tests/models/test_muse_spark_rocm_mono_fp8.py
+
+- label: ":amd: (MI355) MiMo-V2 RoPE + KV-Cache Fusion"
+  key: mimo-v2-rope-kv-fusion-amd
+  automatic_shard: true
+  dind: false
+  device: mi355_1
+  num_devices: 1
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/mimo_v2/amd/
+  - vllm/compilation/passes/fusion/mimo_rope_kvcache_fusion.py
+  - tests/kernels/attention/test_mimo_rope_kv_cache.py
+  - tests/compile/passes/test_mimo_rope_kvcache_fusion.py
+  commands:
+  - pytest -v -s tests/kernels/attention/test_mimo_rope_kv_cache.py
+  - pytest -v -s tests/compile/passes/test_mimo_rope_kvcache_fusion.py
