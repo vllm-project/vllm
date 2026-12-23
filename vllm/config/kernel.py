@@ -380,9 +380,10 @@ class AmdKernelsConfig:
     context projection (`fc`) and context K/V weights on every rank (+0.78 GiB
     per GPU at TP8), so that each rank projects its own rows of a prefill step
     and the Ulysses exchange hands out the draft's context K/V, in place of
-    all-gathers of the target's hidden states. Ignored, with a warning, where the
-    Ulysses exchanges do not run on the peer pull or the draft's weights do not
-    fit them."""
+    all-gathers of the target's hidden states. Such a step runs the target's last
+    layer only for the sampled rows, unless a request returns prompt logprobs.
+    Ignored, with a warning, where the Ulysses exchanges do not run on the peer
+    pull or the draft's weights do not fit them."""
 
     ergo_ffn_packed_weights: bool = False
     """Ergo routes `shared_ffn` / `dense_ffn`: a copy of the shared-expert and

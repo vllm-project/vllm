@@ -635,20 +635,47 @@ def _write_draft_checkpoint(path: Path) -> None:
 
 
 _context_stores = 0
+_sampled_errors: list[torch.Tensor] = []  # [2, rows] a step
 
 
-def _count_context_stores(worker) -> None:
-    """Counts the steps whose draft context K/V come from the token shards."""
+def _watch_sharded_steps(worker) -> None:
+    """Counts the steps whose draft context K/V come from the token shards. Where
+    the last layer runs on the sampled rows, records how far each row's experts'
+    input and output are from the whole layer's on the same inputs, which the step
+    then goes on with."""
     from vllm.models.ergo.amd.akr_spec import ShardedContext
+    from vllm.models.ergo.amd.model import ErgoDecoderLayer
+    from vllm.models.ergo.amd.ops.sequence_parallel import sp_select_rows
 
-    store = ShardedContext.store
+    store, forward = ShardedContext.store, ErgoDecoderLayer.forward_sampled
+    plan = worker.model_runner.model.model.plan
 
-    def counted(self, *args) -> None:
+    def counted_store(self, *args) -> None:
         global _context_stores
         _context_stores += 1
         store(self, *args)
 
-    ShardedContext.store = counted
+    def compared_forward(self, positions, residual, attention_input, next_norm, rows):
+        ffn_inputs = []
+        hook = self.feed_forward.register_forward_pre_hook(
+            lambda _, args: ffn_inputs.append(args[0].clone())
+        )
+        # First, so that it reads the K/V it stored itself.
+        out = forward(self, positions, residual, attention_input, next_norm, rows)[1]
+        step = plan.for_step(positions.shape[0])
+        whole = self(positions, residual, attention_input, next_norm, step=step)
+        hook.remove()
+        residual, expected = (sp_select_rows(x, rows.rows) for x in whole)
+        expected_input = sp_select_rows(ffn_inputs[1], rows.rows)
+        errors = [
+            (x.float() - y.float()).norm(dim=-1) / y.float().norm(dim=-1)
+            for x, y in ((ffn_inputs[0], expected_input), (out, expected))
+        ]
+        _sampled_errors.append(torch.stack(errors))
+        return residual, expected
+
+    ShardedContext.store = counted_store
+    ErgoDecoderLayer.forward_sampled = compared_forward
 
 
 def _reload_refills_context_weights(worker) -> bool:
@@ -668,14 +695,14 @@ def _reload_refills_context_weights(worker) -> bool:
     return all(torch.equal(new, 2 * old) for new, old in zip(held, before))
 
 
-def _save_draft_kv(worker, path: str) -> int:
-    """Saves this rank's draft KV cache; the number of steps counted."""
+def _save_draft_kv(worker, path: str) -> tuple[int, list[list[list[float]]]]:
+    """Saves this rank's draft KV cache; what `_watch_sharded_steps` recorded."""
     from vllm.distributed import get_tensor_model_parallel_rank
 
     (layer,) = worker.model_runner.get_draft_model().model.layers
     kv_cache = layer.self_attn.attn.kv_cache.float().cpu()
     torch.save(kv_cache, f"{path}.{get_tensor_model_parallel_rank()}")
-    return _context_stores
+    return _context_stores, [e.tolist() for e in _sampled_errors]
 
 
 @gfx950_only
@@ -686,9 +713,15 @@ def test_draft_context_from_token_shards_matches_gather(
     """With `ergo_draft_context_full_weights` the draft's KV cache, the decoded
     tokens and the prompt logprobs are those of all-gathered aux states: over a
     chunk alone, chunks beside decoding requests, padding rows, and a request
-    with prompt logprobs beside others. A weight reload refills its weights."""
+    with prompt logprobs beside others. A weight reload refills its weights. The
+    last layer, whose cache is FP8 as Ergo is served, runs on the sampled rows
+    alone, except beside a prompt shorter than a verify step's rows, and gives
+    them the whole layer's output."""
     pytest.importorskip("amd_kernels")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    # An engine in this process holds all prompts before its first step, so both
+    # arms group them into the same steps and give them the same cache blocks.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
     # Steps past the captured sizes shard and run Ulysses attention.
@@ -700,7 +733,7 @@ def test_draft_context_from_token_shards_matches_gather(
     _write_draft_checkpoint(tmp_path / "draft")
     greedy = SamplingParams(max_tokens=4, temperature=0.0, logprobs=5, detokenize=False)
     args = {k: v for k, v in ENGINE_ARGS.items() if "quantization" not in k}
-    decoded, logprobs, stores = {}, {}, {}
+    decoded, logprobs, watched = {}, {}, {}
     for full_weights in (False, True):
         with vllm_runner(
             str(tmp_path),
@@ -718,6 +751,8 @@ def test_draft_context_from_token_shards_matches_gather(
                 "model": str(tmp_path / "draft"),
                 "num_speculative_tokens": 3,
             },
+            kv_cache_dtype="fp8",
+            kv_cache_dtype_skip_layers=["sliding_window"],
             compilation_config={"cudagraph_capture_sizes": [4, 8, graph_tokens]},
             max_num_seqs=4,
             enable_chunked_prefill=True,
@@ -728,13 +763,13 @@ def test_draft_context_from_token_shards_matches_gather(
             llm.llm.apply_model(
                 partial(_set_ulysses_min_tokens, min_tokens=graph_tokens + 1)
             )
-            llm.llm.collective_rpc(_count_context_stores)
+            llm.llm.collective_rpc(_watch_sharded_steps)
             # Alone, the longest prompt takes two chunks; together, its second
             # chunk runs beside the other requests' decode steps.
             outs = llm.llm.generate(prompts[-1:], greedy)
             outs += llm.llm.generate(prompts, greedy)
             save = partial(_save_draft_kv, path=str(tmp_path / f"kv_{full_weights}"))
-            stores[full_weights] = llm.llm.collective_rpc(save)
+            watched[full_weights] = llm.llm.collective_rpc(save)
             mixed = [greedy, greedy, SAMPLING_PARAMS, greedy]
             scored = llm.llm.generate(prompts, mixed)
             logprobs[full_weights] = _prompt_logprobs(scored[2:3])
@@ -745,7 +780,15 @@ def test_draft_context_from_token_shards_matches_gather(
             if full_weights:
                 assert all(llm.llm.collective_rpc(_reload_refills_context_weights))
     # The first chunk alone, then both steps of the prompts run together.
-    assert stores[False] == [0, 0] and min(stores[True]) >= 3, stores
+    assert watched[False] == [(0, [])] * 2, watched
+    for stores, sampled_errors in watched[True]:
+        # A step that prefills the 1-token prompt runs the last layer whole.
+        assert stores >= 3 and len(sampled_errors) >= stores - 1, watched
+        ffn_input, output = torch.cat([torch.tensor(e) for e in sampled_errors], 1)
+        # The two run different attention and experts kernels, whose rounding may
+        # turn a near-tied expert and with it that row's output.
+        assert ffn_input.max() < 0.03, sampled_errors
+        assert (output < 0.03).sum() >= 0.75 * len(output), sampled_errors
     check_logprobs_close(
         outputs_0_lst=decoded[False],
         outputs_1_lst=decoded[True],

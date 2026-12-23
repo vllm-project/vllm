@@ -20,6 +20,7 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_gather,
 )
+from vllm.forward_context import override_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -53,8 +54,9 @@ from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.moe import ROUTES as moe_routes
 from .ops.norm import AllReduceBoundary, residual_norm
-from .ops.sequence_parallel import sp_gather_rows
+from .ops.sequence_parallel import sp_select_rows
 from .ops.ulysses_exchange import UlyssesExchange
+from .sampled_rows import SampledRows
 
 logger = init_logger(__name__)
 
@@ -272,10 +274,39 @@ class ErgoDecoderLayer(nn.Module):
             out = self.mono(self, positions, residual, attention_input)
             if out is not None:
                 return out
+        branch = self.attention(positions, attention_input, sequence_parallel)
+        return self._after_attention(branch, residual, next_norm, next_input, step)
+
+    def forward_sampled(
+        self,
+        positions: torch.Tensor,
+        residual: torch.Tensor,
+        attention_input: torch.Tensor,
+        next_norm: RMSNorm,
+        sampled: SampledRows,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`forward` of a sharded step on the peer pull, for the last layer: K and V
+        of every row, and the outputs of `sampled.rows`, the same on every rank."""
+        q = self.attention.store_kv(positions, attention_input)
+        residual = sp_select_rows(residual, sampled.rows)
+        with override_forward_context(sampled.forward_context):
+            branch = self.attention.attend_sampled(q, sampled)
+            return self._after_attention(branch, residual, next_norm)
+
+    def _after_attention(
+        self,
+        branch: torch.Tensor,
+        residual: torch.Tensor,
+        next_norm: RMSNorm,
+        next_input: torch.Tensor | None = None,
+        step: StepSharding = NOT_SHARDED,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The layer from the attention's output `branch` on."""
+        sequence_parallel = step.sharded
         attn_boundary = None if sequence_parallel else self.attn_boundary
         ffn_boundary = None if sequence_parallel else self.ffn_boundary
         residual, ffn_input = (attn_boundary or residual_norm)(
-            self.attention(positions, attention_input, sequence_parallel),
+            branch,
             residual,
             self.post_attention_norm.weight,
             self.post_attention_residual.branch_coefficient,
@@ -515,6 +546,14 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def pulls_exchanges(self, num_tokens: int) -> bool:
+        """Whether a step of `num_tokens` tokens is sharded and runs its Ulysses
+        exchanges on the peer pull."""
+        return (
+            self.plan.for_step(num_tokens).sharded
+            and self.layers[0].attention.exchange_for(num_tokens) is not None
+        )
+
     def _staging(
         self, num_tokens: int
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -563,11 +602,13 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         sample_rows: torch.Tensor | None = None,
+        sampled: SampledRows | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """With `sample_rows`, a step on the Ulysses peer pull gathers only what
         the runner reads: the final states are valid in those rows alone, and
         each aux state is the current rank's `sp_shard` rows
-        (`akr_spec.ShardedContext`)."""
+        (`akr_spec.ShardedContext`). With `sampled`, the same rows prepared for it,
+        the last layer runs on them alone."""
         num_tokens = positions.shape[-1]
         if inputs_embeds is None and self.vocab_table is not None:
             from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import (
@@ -591,10 +632,8 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         if sequence_parallel:
             residual = sp_shard(residual)
             hidden_states = sp_shard(hidden_states)
-        if not sequence_parallel or not self.layers[0].attention.exchange_for(
-            num_tokens
-        ):
-            sample_rows = None
+        if not self.pulls_exchanges(num_tokens):
+            sample_rows = sampled = None
         aux_hidden_states: list[torch.Tensor] = []
         hidden = self.config.hidden_size
         for layer_id, layer in enumerate(self.layers):
@@ -616,6 +655,11 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                     aux_hidden_states.append(store_aux_hidden_state(residual, aux))
             last = layer_id + 1 == len(self.layers)
             next_norm = self.norm if last else self.layers[layer_id + 1].attention_norm
+            if last and sampled is not None:
+                residual, hidden_states = layer.forward_sampled(
+                    positions, residual, hidden_states, next_norm, sampled
+                )
+                continue
             # Under DBO the micro-batches' outputs land in one buffer.
             residual, hidden_states = layer(
                 positions,
@@ -626,7 +670,11 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 step,
             )
         if sample_rows is not None:
-            hidden_states = sp_gather_rows(hidden_states, sample_rows, num_tokens)
+            if sampled is None:
+                hidden_states = sp_select_rows(hidden_states, sample_rows)
+            rows = hidden_states
+            hidden_states = rows.new_empty(num_tokens, rows.shape[1])
+            hidden_states[sample_rows] = rows
         elif sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:num_tokens]
             if out_rows is not None:
@@ -732,8 +780,9 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         sample_rows: torch.Tensor | None = None,
+        sampled: SampledRows | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        return self.model(input_ids, positions, inputs_embeds, sample_rows)
+        return self.model(input_ids, positions, inputs_embeds, sample_rows, sampled)
 
     def get_model_state_cls(self):
         # the DSpark drafter routes' warm-up and health check (see akr_spec)

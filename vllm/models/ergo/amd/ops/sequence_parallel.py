@@ -36,15 +36,11 @@ def sp_reduce_scatter_fp32(x: torch.Tensor) -> torch.Tensor:
     return sp_reduce_scatter(x.float()).to(x.dtype)
 
 
-def sp_gather_rows(
-    x: torch.Tensor, index: torch.Tensor, num_tokens: int
-) -> torch.Tensor:
-    """`sp_all_gather(x)[:num_tokens]`, valid only in the rows `index`."""
+def sp_select_rows(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """`sp_all_gather(x)[index]`."""
     chunk = x.shape[0]
     local = index - get_tensor_model_parallel_rank() * chunk
     elsewhere = (local < 0) | (local >= chunk)
     # Exact: every other rank adds zeros.
     picked = x[local.clamp(0, chunk - 1)].masked_fill_(elsewhere[:, None], 0)
-    out = x.new_empty(num_tokens, x.shape[1])
-    out[index] = tensor_model_parallel_all_reduce(picked)
-    return out
+    return tensor_model_parallel_all_reduce(picked)

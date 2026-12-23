@@ -54,6 +54,8 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 
+from .sampled_rows import SampledRows, SampledRowsBuilder
+
 logger = init_logger(__name__)
 
 ROUTES = AmdKernelsRoutes(
@@ -201,6 +203,10 @@ def _make_model_state_cls():
             self.serve_sharded_context = False
             # The live requests that read hidden states of prompt rows.
             self.prompt_row_reqs: set[str] = set()
+            # The last layer's rows, from the attention metadata build of a step
+            # that passes `sample_rows` to its forward.
+            self.sampled_rows_builder: SampledRowsBuilder | None = None
+            self.sampled_rows: SampledRows | None = None
 
         def initialize_kv_cache(self, kv_cache_config, block_tables) -> None:
             super().initialize_kv_cache(kv_cache_config, block_tables)
@@ -209,6 +215,19 @@ def _make_model_state_cls():
                 return
             if self.sharded_context.one_kv_group(kv_cache_config):
                 self.serve_sharded_context = True
+                spec = self.vllm_config.speculative_config
+                attn = self.model.model.layers[-1].attention.attn
+                # Adaptive verification sizes the decode rows on the device alone.
+                # The 64-wide heads' verify kernel keeps one work map, which a
+                # step's second metadata build would overwrite.
+                if (
+                    spec is not None
+                    and not spec.enable_adaptive_verification
+                    and not getattr(attn.impl, "_fast_verify", False)
+                ):
+                    self.sampled_rows_builder = SampledRowsBuilder(
+                        self.vllm_config, attn.layer_name, self.device
+                    )
             else:  # frees its weights
                 self.sharded_context.draft.sharded_context = None
                 self.sharded_context = None
@@ -226,17 +245,46 @@ def _make_model_state_cls():
             super().remove_request(req_id)
             self.prompt_row_reqs.discard(req_id)
 
-        def prepare_inputs(self, input_batch, req_states) -> dict:
-            inputs = super().prepare_inputs(input_batch, req_states)
+        def reads_sampled_rows_only(self, input_batch) -> bool:
             graph_tokens = (
                 self.vllm_config.compilation_config.max_cudagraph_capture_size
             )
-            if (
+            return (
                 self.serve_sharded_context
                 and input_batch.num_tokens > (graph_tokens or 0)
                 and self.prompt_row_reqs.isdisjoint(input_batch.req_ids)
+            )
+
+        def prepare_attn(
+            self,
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            *args,
+            **kwargs,
+        ) -> dict:
+            prepare = super().prepare_attn
+            kv = block_tables, slot_mappings, attn_groups, kv_cache_config
+            metadata = prepare(input_batch, cudagraph_mode, *kv, *args, **kwargs)
+            if (
+                self.sampled_rows_builder is not None
+                and self.reads_sampled_rows_only(input_batch)
+                and self.model.model.pulls_exchanges(input_batch.num_tokens)
             ):
+                self.sampled_rows = self.sampled_rows_builder.build(
+                    prepare, input_batch, *kv
+                )
+            return metadata
+
+        def prepare_inputs(self, input_batch, req_states) -> dict:
+            inputs = super().prepare_inputs(input_batch, req_states)
+            if self.reads_sampled_rows_only(input_batch):
                 inputs["sample_rows"] = input_batch.logits_indices
+                inputs["sampled"] = self.sampled_rows
+            self.sampled_rows = None
             return inputs
 
         def store_draft_context(

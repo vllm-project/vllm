@@ -15,7 +15,10 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.attention.attention import (
+    get_attention_context,
+    unified_kv_cache_update,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -29,6 +32,7 @@ from ..configs import ErgoConfig
 from .akr_attention import ErgoAttentionKernels, decode_only
 from .ops.sequence_parallel import sp_reduce_scatter_fp32
 from .ops.ulysses_exchange import KVCacheRows, UlyssesExchange
+from .sampled_rows import SampledRows
 
 # Smaller token-sharded steps all-gather and reduce-scatter around attention:
 # Ulysses only gets ahead from about 3k tokens at TP8 on MI355X.
@@ -153,23 +157,13 @@ class ErgoAttention(nn.Module):
             qkv_weight, o_weight = self.ulysses_weights
             rows = x.shape[0]
             if exchange := self.exchange_for(num_tokens):
-                gemm_into(x, qkv_weight, exchange.q_buffer[:rows])
-                cache = self._bf16_cache_rows(num_tokens)
-                q, k, v = exchange.pull_heads_normed(
-                    rows,
-                    self.q_norm.weight,
-                    self.k_norm.weight,
-                    self.eps,
-                    positions,
-                    None if self.rotary_emb is None else self.rotary_emb.cos_sin_cache,
-                    cache,
-                )
+                q, k, v, stored = self._pull_qkv(exchange, positions, x)
                 self.attn(
                     q,
                     k,
                     v,
                     output=exchange.o_buffer[:num_tokens],
-                    kv_stored=cache is not None,
+                    kv_stored=stored,
                 )
                 x = exchange.pull_tokens(num_tokens, rows)
             else:
@@ -183,6 +177,47 @@ class ErgoAttention(nn.Module):
             x = sp_all_gather(x)[:num_tokens]
         output = self.akr.wo_proj(self, self.core(positions, x))
         return sp_reduce_scatter_fp32(output) if sequence_parallel else output
+
+    def _pull_qkv(
+        self, exchange: UlyssesExchange, positions: torch.Tensor, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+        """This rank's heads of Q, K and V of every row, from its `sp_shard` rows
+        `x`, and whether K and V are in the cache already."""
+        assert self.ulysses_weights is not None
+        rows = x.shape[0]
+        gemm_into(x, self.ulysses_weights[0], exchange.q_buffer[:rows])
+        cache = self._bf16_cache_rows(positions.shape[0])
+        q, k, v = exchange.pull_heads_normed(
+            rows,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.eps,
+            positions,
+            None if self.rotary_emb is None else self.rotary_emb.cos_sin_cache,
+            cache,
+        )
+        return q, k, v, cache is not None
+
+    def store_kv(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """Store K and V of every row of a step on the peer pull, and return Q for
+        `attend_sampled`."""
+        exchange = self.exchange_for(positions.shape[0])
+        assert exchange is not None
+        q, k, v, stored = self._pull_qkv(exchange, positions, x)
+        # No O exchange follows, and the next exchange stages the same region.
+        exchange.handle.barrier()
+        if not stored:
+            heads = self.wqkv.num_kv_heads, self.head_dim
+            unified_kv_cache_update(
+                k.view(-1, *heads), v.view(-1, *heads), self.attn.layer_name
+            )
+        return q
+
+    def attend_sampled(self, q: torch.Tensor, sampled: SampledRows) -> torch.Tensor:
+        """The output of the sampled rows, as of a decode step's, under their
+        forward context."""
+        output = self.attn(q[sampled.query_rows], None, None)
+        return self.akr.wo_proj(self, output[sampled.query_index])
 
     def exchange_for(self, num_tokens: int) -> UlyssesExchange | None:
         """The peer pull, where a token-sharded step of `num_tokens` tokens runs
