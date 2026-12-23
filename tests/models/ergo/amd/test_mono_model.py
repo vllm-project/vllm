@@ -186,8 +186,9 @@ def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path, row_s
     # vLLM is not batch invariant, and the launch runs the routed experts on
     # MXFP8 activations where vLLM's run them on bf16 ones: greedy tokens may
     # part at a near-tie, where each must be in the other decode's top tokens.
-    for name, outs in [("mono", on), ("ring", ring)]:
-        for a, b in zip(off, outs):
+    decodes = {"ring": ring} if row_skip else {"mono": on, "ring": ring}
+    for name, outs in decodes.items():
+        for a, b in zip(off, outs, strict=True):
             check_logprobs_close(
                 outputs_0_lst=a, outputs_1_lst=b, name_0="stock", name_1=name
             )

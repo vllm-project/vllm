@@ -151,7 +151,8 @@ def _layer_checks(mono, model, experts, inp, i, s, kv, tag):
         mine = torch.arange(s, device=res_out.device)[:, None] % tp == rank
         rounded = res_out.bfloat16().float()
         assert torch.equal(out["res_out"], torch.where(mine, res_out, rounded)), tag
-        assert not torch.equal(res_out, rounded), tag  # fp32 at its owner
+        # fp32 at its owner: next to no value is a bf16 one by chance
+        assert (res_out != rounded).float().mean() > 0.999, tag
     return out, cache.clone()
 
 
