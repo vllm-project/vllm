@@ -580,12 +580,14 @@ class TileGemm122<uint8_t, kv_cache_t> {
 // scalar_t     = BF16 (input query/output type)
 // kv_cache_scalar_t = Float8_e4m3fn or Float8_e5m2
 // ---------------------------------------------------------------------------
-template <typename scalar_t, int64_t head_dim, typename kv_cache_scalar_t>
+template <typename scalar_t, int64_t head_dim, typename kv_cache_scalar_t,
+          int64_t head_dim_v>
   requires(std::is_same_v<scalar_t, c10::BFloat16> &&
            (std::is_same_v<kv_cache_scalar_t, c10::Float8_e4m3fn> ||
             std::is_same_v<kv_cache_scalar_t, c10::Float8_e5m2>) &&
-           (head_dim % 64 == 0))
-class AttentionImpl<ISA::AMX_FP8, scalar_t, head_dim, kv_cache_scalar_t> {
+           (head_dim % 64 == 0) && (head_dim_v % 64 == 0))
+class AttentionImpl<ISA::AMX_FP8, scalar_t, head_dim, kv_cache_scalar_t,
+                    head_dim_v> {
  public:
   // Q buffer holds FP8-quantized query.
   using query_t = scalar_t;    // BF16 input
@@ -599,6 +601,7 @@ class AttentionImpl<ISA::AMX_FP8, scalar_t, head_dim, kv_cache_scalar_t> {
   constexpr static int64_t HeadDimAlignment = 64;
   constexpr static int64_t MaxQHeadNumPerIteration = 32;
   constexpr static int64_t HeadDim = head_dim;
+  constexpr static int64_t HeadDimV = head_dim_v;
   constexpr static ISA ISAType = ISA::AMX_FP8;
   constexpr static bool scale_on_logits = true;
 
@@ -750,7 +753,7 @@ class AttentionImpl<ISA::AMX_FP8, scalar_t, head_dim, kv_cache_scalar_t> {
     {
       constexpr int64_t token_num_per_sub_group = 4;
       constexpr int64_t head_elems_per_group = 16;  // AMX_TILE_ROW_BYTES/4
-      const int64_t group_num = head_dim / head_elems_per_group;
+      const int64_t group_num = head_dim_v / head_elems_per_group;
       const int64_t group_size = block_size * head_elems_per_group;
       uint8_t* vc = reinterpret_cast<uint8_t*>(value_cache);
 

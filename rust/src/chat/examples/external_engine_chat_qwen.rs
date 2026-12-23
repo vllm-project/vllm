@@ -57,7 +57,7 @@ async fn main() -> Result<()> {
     let text_backend = loaded.text_backend;
     let chat_backend = loaded.chat_backend;
 
-    let ready_timeout = Duration::from_secs(args.ready_timeout_secs);
+    let ready_timeout = Some(Duration::from_secs(args.ready_timeout_secs));
     let output_timeout = Duration::from_secs(OUTPUT_TIMEOUT_SECS);
     let request_id = unique_request_id();
     let client = EngineCoreClient::connect(EngineCoreClientConfig {
@@ -126,7 +126,7 @@ async fn main() -> Result<()> {
                     }
                     match kind {
                         AssistantBlockKind::Reasoning => print!("[reasoning] "),
-                        AssistantBlockKind::Text => print!("[answer] "),
+                        AssistantBlockKind::Text { .. } => print!("[answer] "),
                         AssistantBlockKind::ToolCall => {}
                     }
                     saw_stream_output = true;
@@ -152,7 +152,7 @@ async fn main() -> Result<()> {
                     break;
                 }
                 ChatEvent::BlockDelta { kind, delta, .. } => match kind {
-                    AssistantBlockKind::Reasoning | AssistantBlockKind::Text => {
+                    AssistantBlockKind::Reasoning | AssistantBlockKind::Text { .. } => {
                         print!("{delta}");
                     }
                     AssistantBlockKind::ToolCall => {}

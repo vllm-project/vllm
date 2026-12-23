@@ -672,7 +672,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
 
             self.model_state.add_request(req_index, new_req_data)
             self.block_tables.append_block_ids(
-                req_index, new_req_data.block_ids, overwrite=True
+                req_index, new_req_data.packed_block_ids, overwrite=True
             )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
@@ -795,8 +795,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         num_reqs = len(req_ids)
 
         is_padding = self.input_buffers.is_padding[:num_tokens]
-        if envs.VLLM_MOE_SKIP_PADDING:
-            is_padding.fill_(False)
+        is_padding.fill_(False)
 
         num_scheduled_tokens = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np

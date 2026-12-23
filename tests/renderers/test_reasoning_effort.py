@@ -16,7 +16,7 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.hf import HfRenderer
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import RawChatParams
 from vllm.renderers.types import ChatTemplateConfig
 
 
@@ -41,7 +41,7 @@ def _call_resolve(
     effort: str | None = None,
     kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    params = ChatParams(reasoning_effort=effort, chat_template_kwargs=kwargs or {})
+    params = RawChatParams(reasoning_effort=effort, chat_template_kwargs=kwargs)
     return renderer.resolve_chat_params(params).chat_template_kwargs
 
 
@@ -93,6 +93,7 @@ class TestRequestProtocols:
         )
         request = _make_request(endpoint, effort)
         params = request.build_chat_params()
+        assert isinstance(params, RawChatParams)
         assert params.reasoning_effort == effort
         kwargs = renderer.resolve_chat_params(params).chat_template_kwargs
         if expected_effort is None:
@@ -185,9 +186,11 @@ class TestMappingPrecedence:
 
 
 class TestThinkingOverrides:
-    """A supplied thinking key suppresses inference, and None inherits defaults."""
+    """Only a set thinking value suppresses inference from the request effort."""
 
-    @pytest.mark.parametrize(("value", "expected"), [(None, True), (False, False)])
+    @pytest.mark.parametrize(
+        ("value", "expected"), [(None, False), ("auto", False), (True, True)]
+    )
     def test_supplied_thinking_follows_merge_rules(self, renderer, value, expected):
         renderer.set_chat_template_config(
             ChatTemplateConfig(default_chat_template_kwargs={"enable_thinking": True})
@@ -273,7 +276,8 @@ class TestReasoningRenderParity:
         rendered = await render_parity._capture_responses(
             serving_responses, request, monkeypatch
         )
-        parser_kwargs = serving_responses._effective_chat_template_kwargs(request)
+        params = online_renderer.effective_chat_params(request)
+        parser_kwargs = online_renderer.parser_kwargs(params)
         for kwargs in (rendered.chat_params.chat_template_kwargs, parser_kwargs):
             assert kwargs["reasoning_effort"] == "none"
             assert kwargs["enable_thinking"] is False

@@ -195,7 +195,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             if let Some(url) = &args.remote_generation_url {
                 // Generation runs on a remote gRPC endpoint: no Python engine to
                 // launch and no engine-core handshake, so serve over a `GrpcLlm`.
-                let llm = GrpcLlm::from_url(url.clone(), args.remote_max_model_len()?)?;
+                let llm = GrpcLlm::from_url(url.clone(), args.remote_max_model_len()?)
+                    .context("invalid `--remote-generation-url`")?;
                 return Server::new(server_config, LlmSource::Provided(Box::new(llm)), registry)
                     .serve(shutdown_signal())
                     .await;

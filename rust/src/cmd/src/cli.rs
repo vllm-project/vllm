@@ -68,7 +68,7 @@ use crate::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
 #[command(
     name = "vllm-rs",
     about = "Rust frontend and managed-engine CLI for vLLM.",
-    version = vllm_build_info::VERSION
+    version = vllm_build_info::version()
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -171,15 +171,14 @@ pub struct RenderArgs {
     /// Public model names accepted by the API.
     #[arg(long, num_args = 0..)]
     served_model_name: Vec<String>,
-    /// Accept any requested model name. Like Python, it is set only through
-    /// `VLLM_SKIP_MODEL_NAME_VALIDATION`.
+    /// Accept any requested model name. Replaces the deprecated
+    /// `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_SKIP_MODEL_NAME_VALIDATION",
-        action = ArgAction::Set,
         value_parser = parse_truthy_flag,
-        default_value = "0"
+        default_missing_value = "true",
+        num_args = 0..=1
     )]
     skip_model_name_validation: bool,
     /// Select the tool-call parser. Use `auto` to infer from the model or
@@ -219,11 +218,16 @@ pub struct RenderArgs {
     /// JSON mapping that rewrites a request's reasoning effort to a value the
     /// chat template supports. Efforts not listed pass through unchanged, and
     /// `reasoning_effort` in `chat_template_kwargs` is not rewritten.
+    /// Without a `none` entry, `none` becomes `low` for models that cannot turn
+    /// reasoning off; `{"none": "none"}` keeps it.
     ///
     /// Example: `{"medium": "low", "xhigh": "max"}` for a template that only
     /// knows low, high and max.
     #[arg(long, value_parser = parse_json::<ReasoningEffortMap>, value_name = "JSON")]
     reasoning_effort_map: Option<ReasoningEffortMap>,
+    /// Legacy alias for the `none` entry of `--reasoning-effort-map`; an explicit entry wins.
+    #[arg(long, hide = true)]
+    anthropic_disabled_thinking_effort: Option<String>,
     /// Whether to trust the chat template provided in the request. Only the HF
     /// chat-template renderer honors request templates; native renderers ignore
     /// them.
@@ -311,7 +315,10 @@ impl RenderArgs {
             renderer: self.renderer.clone(),
             chat_template: self.chat_template,
             default_chat_template_kwargs: self.default_chat_template_kwargs.unwrap_or_default(),
-            reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
+            reasoning_effort_map: ReasoningEffortMap::lower(
+                self.reasoning_effort_map.as_ref(),
+                self.anthropic_disabled_thinking_effort.as_deref(),
+            ),
             trust_request_chat_template: self.trust_request_chat_template,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             chat_template_content_format: self.chat_template_content_format,
@@ -323,6 +330,7 @@ impl RenderArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
+            media_concurrency: self.media.media_concurrency(),
             tls,
         }
     }
@@ -430,15 +438,14 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub override_generation_config: Map<String, Value>,
 
-    /// Maximum time to wait for the expected engines to register on the
-    /// frontend transport.
+    /// Maximum time to wait for each engine startup stage, model loading
+    /// included. No limit when not set.
     #[arg(
         long = "engine-ready-timeout-secs",
-        env = "VLLM_ENGINE_READY_TIMEOUT_S",
-        default_value_t = default_engine_ready_timeout_secs()
+        env = "VLLM_ENGINE_READY_TIMEOUT_S"
     )]
-    #[serde(default = "default_engine_ready_timeout_secs")]
-    pub engine_ready_timeout_secs: u64,
+    #[serde(default)]
+    pub engine_ready_timeout_secs: Option<u64>,
 
     /// Select the tool call parser depending on the model that you're using.
     /// Use `auto` to infer from the model or `none` to disable parsing.
@@ -540,12 +547,18 @@ pub struct SharedRuntimeArgs {
     /// JSON mapping that rewrites a request's reasoning effort to a value the
     /// chat template supports. Efforts not listed pass through unchanged, and
     /// `reasoning_effort` in `chat_template_kwargs` is not rewritten.
+    /// Without a `none` entry, `none` becomes `low` for models that cannot turn
+    /// reasoning off; `{"none": "none"}` keeps it.
     ///
     /// Example: `{"medium": "low", "xhigh": "max"}` for a template that only
     /// knows low, high and max.
     #[arg(long, value_parser = parse_json::<ReasoningEffortMap>, value_name = "JSON")]
     #[serde(default)]
     pub reasoning_effort_map: Option<ReasoningEffortMap>,
+    /// Legacy alias for the `none` entry of `--reasoning-effort-map`; an explicit entry wins.
+    #[arg(long, hide = true)]
+    #[serde(default)]
+    pub anthropic_disabled_thinking_effort: Option<String>,
     /// Whether to trust the chat template provided in the request. If False,
     /// the server will always use the chat template specified by
     /// `--chat-template` or the ones from tokenizer. Only the HF chat-template
@@ -831,11 +844,10 @@ pub struct SharedRuntimeArgs {
     pub disable_request_id_randomization: bool,
 
     /// Keep the API server running after the engine becomes permanently
-    /// unhealthy. Like Python, it is set only through
-    /// `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`.
+    /// unhealthy. Replaces the deprecated
+    /// `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         action = ArgAction::Set,
         value_parser = parse_int_flag,
@@ -858,15 +870,14 @@ pub struct SharedRuntimeArgs {
     pub http_max_request_body_size: Option<usize>,
 
     /// Accept any requested model name, served by the base model unless it
-    /// names a loaded LoRA adapter. Like Python, it is set only through
-    /// `VLLM_SKIP_MODEL_NAME_VALIDATION`.
+    /// names a loaded LoRA adapter. Replaces the deprecated
+    /// `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_SKIP_MODEL_NAME_VALIDATION",
-        action = ArgAction::Set,
         value_parser = parse_truthy_flag,
-        default_value = "0"
+        default_missing_value = "true",
+        num_args = 0..=1,
     )]
     #[serde(default)]
     pub skip_model_name_validation: bool,
@@ -1045,10 +1056,9 @@ impl FrontendConfig {
 }
 
 impl SharedRuntimeArgs {
-    /// Maximum time to wait for the expected engines to register on the
-    /// frontend transport.
-    pub fn ready_timeout(&self) -> Duration {
-        Duration::from_secs(self.engine_ready_timeout_secs)
+    /// Maximum time to wait for each engine startup stage, if set.
+    pub fn ready_timeout(&self) -> Option<Duration> {
+        self.engine_ready_timeout_secs.map(Duration::from_secs)
     }
 
     /// Maximum time to wait for active requests to drain during shutdown.
@@ -1218,12 +1228,16 @@ impl SharedRuntimeArgs {
             chat_template: self.chat_template.clone(),
             decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
             default_chat_template_kwargs: self.default_chat_template_kwargs.clone(),
-            reasoning_effort_map: self.reasoning_effort_map.clone().unwrap_or_default(),
+            reasoning_effort_map: ReasoningEffortMap::lower(
+                self.reasoning_effort_map.as_ref(),
+                self.anthropic_disabled_thinking_effort.as_deref(),
+            ),
             trust_request_chat_template: self.trust_request_chat_template,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
+            media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
@@ -1381,10 +1395,6 @@ pub enum FingerprintModeArg {
     None,
 }
 
-fn default_engine_ready_timeout_secs() -> u64 {
-    600
-}
-
 fn default_enable_log_deltas() -> bool {
     true
 }
@@ -1459,8 +1469,43 @@ pub struct StructuredOutputsConfig {
     pub extra: serde_json::Map<String, Value>,
 }
 
-/// Keys are API effort names, so unknown efforts fail at startup.
-type ReasoningEffortMap = HashMap<ReasoningEffort, String>;
+/// Keys are API effort names, so unknown efforts fail at startup. `auto` is a
+/// value only for `none`, where it means the same as no entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "HashMap<ReasoningEffort, String>")]
+pub struct ReasoningEffortMap(HashMap<ReasoningEffort, String>);
+
+impl TryFrom<HashMap<ReasoningEffort, String>> for ReasoningEffortMap {
+    type Error = String;
+
+    fn try_from(map: HashMap<ReasoningEffort, String>) -> Result<Self, Self::Error> {
+        match map
+            .iter()
+            .find(|(effort, value)| **effort != ReasoningEffort::None && *value == "auto")
+        {
+            Some((effort, _)) => Err(format!(
+                "`auto` is a value only for `none`, not for `{}`",
+                effort.as_str()
+            )),
+            None => Ok(Self(map)),
+        }
+    }
+}
+
+impl ReasoningEffortMap {
+    /// The map, with `disabled_thinking_effort` as its `none` entry unless it
+    /// has one or is `auto`.
+    fn lower(
+        map: Option<&Self>,
+        disabled_thinking_effort: Option<&str>,
+    ) -> HashMap<ReasoningEffort, String> {
+        let mut map = map.map(|map| map.0.clone()).unwrap_or_default();
+        if let Some(effort) = disabled_thinking_effort.filter(|effort| *effort != "auto") {
+            map.entry(ReasoningEffort::None).or_insert_with(|| effort.to_owned());
+        }
+        map
+    }
+}
 
 /// Parsed `VLLM_LOG_STATS_INTERVAL`, deserialized from seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -1773,13 +1818,17 @@ impl ServeArgs {
     /// resolve `--max-model-len`, the frontend parses it itself, so `auto` is
     /// rejected.
     pub(super) fn remote_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
-        self.managed_engine
-            .max_model_len
-            .as_deref()
+        let max_model_len = self.managed_engine.max_model_len.as_deref();
+        max_model_len
             .and_then(parse_human_readable_int)
             .and_then(|n| u32::try_from(n).ok())
             .and_then(NonZeroU32::new)
-            .context("remote --max-model-len must be a positive token count")
+            .with_context(|| {
+                format!(
+                    "remote --max-model-len must be a positive token count, got `{}`",
+                    max_model_len.unwrap_or_default()
+                )
+            })
     }
 
     pub(super) fn to_engine_core_config(

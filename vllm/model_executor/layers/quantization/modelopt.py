@@ -83,11 +83,16 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+from vllm.model_executor.layers.quantization.modelopt_prq import (
+    PRQ_QUANT_ALGOS,
+    check_prq_recipe,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     trtllm_nvfp4_hidden_alignment,
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     FP8_SCALE_SENTINEL,
+    dequant_block_fp8,
     process_fp8_input_tensor_strategy_moe,
     process_fp8_weight_channel_strategy,
     process_fp8_weight_tensor_strategy_moe,
@@ -2139,6 +2144,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 raise ValueError(
                     f"unsupported weight_scale_encoding for {prefix}: {recipe}"
                 )
+            if codec.upper() in PRQ_QUANT_ALGOS:
+                check_prq_recipe(recipe, prefix)
         self.fp8_config = fp8_config
         self.nvfp4_config = nvfp4_config
         self.w4a16_nvfp4_config = w4a16_nvfp4_config
@@ -2405,13 +2412,15 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
 
         return None
 
-    def _int8_pb_wo_experts_group_size(
-        self, prefix: str, quant_algo: str | None
+    def _routed_experts_group_size(
+        self, prefix: str, quant_algo: str | None, algos: tuple[str, ...]
     ) -> int | None:
-        """The group size of INT8_PB_WO routed experts, or None if they are not.
+        """The group size of routed experts in one of `algos`, or None if
+        they are not.
 
         One kernel serves every expert and projection of a MoE layer, so if
-        any of them is INT8_PB_WO, all must be, with one group size.
+        any of them uses one of `algos`, all must use the same one, with one
+        group size.
         """
         entries = {
             (str(info.get("quant_algo")).upper(), info.get("group_size"))
@@ -2419,16 +2428,16 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             for key, info in self.quantized_layers.items()
             if key.startswith(candidate + ".")
         }
-        if not entries and quant_algo == "INT8_PB_WO":
+        if not entries and quant_algo in algos:
             entries = {(quant_algo, self._resolve_layer_field(prefix, "group_size"))}
-        if all(algo != "INT8_PB_WO" for algo, _ in entries):
+        if all(algo not in algos for algo, _ in entries):
             return None
         if len(entries) == 1:
             ((_, group_size),) = entries
             if group_size:
                 return group_size
         raise ValueError(
-            f"INT8_PB_WO routed experts {prefix} need one quant_algo and "
+            f"{'/'.join(algos)} routed experts {prefix} need one quant_algo and "
             f"group_size for every expert and projection, got "
             f"{sorted(entries, key=str)}."
         )
@@ -2448,6 +2457,13 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             candidates.append(
                 "language_model.model." + prefix[len("model.language_model.") :]
             )
+        elif prefix.startswith("model.layers."):
+            # A text-only module (e.g. a multimodal checkpoint's MTP layer,
+            # built as a text draft) listed with the language model's layers,
+            # as stored or after the target model's hf_to_vllm_mapper.
+            rest = prefix[len("model.") :]
+            candidates.append("language_model.model." + rest)
+            candidates.append("model.language_model." + rest)
 
         return tuple(dict.fromkeys(candidates))
 
@@ -2487,6 +2503,21 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 f"{quant_algo} requires a linear, embedding or routed experts"
             )
 
+        if quant_algo in PRQ_QUANT_ALGOS:
+            from .modelopt_prq import ModelOptPrqLinearMethod, ModelOptPrqMoEMethod
+
+            group_size = (
+                self._routed_experts_group_size(prefix, quant_algo, PRQ_QUANT_ALGOS)
+                if isinstance(layer, RoutedExperts)
+                else self.layer_group_size(prefix)
+            )
+            assert group_size is not None
+            if isinstance(layer, RoutedExperts):
+                return ModelOptPrqMoEMethod(layer.moe_config, quant_algo, group_size)
+            if isinstance(layer, LinearBase):
+                return ModelOptPrqLinearMethod(quant_algo, group_size)
+            raise ValueError(f"{quant_algo} requires a linear or routed experts")
+
         if (
             quant_algo == "W4A16_NVFP4"
             and isinstance(layer, VocabParallelEmbedding)
@@ -2514,7 +2545,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             return build_linear_method(getattr(self, subcfg_attr), quant_algo, prefix)
 
         if isinstance(layer, RoutedExperts):
-            group_size = self._int8_pb_wo_experts_group_size(prefix, quant_algo)
+            group_size = self._routed_experts_group_size(
+                prefix, quant_algo, ("INT8_PB_WO",)
+            )
             if group_size is not None:
                 return ModelOptInt8PbWoMoEMethod(group_size, layer.moe_config)
             if quant_algo in _BLOCK_FP8_MOE_ALGOS:
@@ -2947,9 +2980,9 @@ class KFp8Block128(QuantKeyScheme):
         )
         layer.weight_block_size = [128, 128]
 
-    def process(self, layer, role) -> None:
-        if role is not WEIGHT:
-            self.reject(role)
+    @staticmethod
+    def block_scale(layer) -> torch.Tensor:
+        """The weight scale as a 2-D [out_blk, in_blk] block grid."""
         s = layer.weight_scale.data
         if s.dim() == 4:
             s = s.squeeze(1).squeeze(-1)  # [ob,1,ib,1] -> [ob,ib]
@@ -2957,7 +2990,12 @@ class KFp8Block128(QuantKeyScheme):
             raise ValueError(
                 f"Unexpected FP8_PB_WO weight_scale shape {tuple(s.shape)}"
             )
-        replace_parameter(layer, "weight_scale", s.contiguous())
+        return s
+
+    def process(self, layer, role) -> None:
+        if role is not WEIGHT:
+            self.reject(role)
+        replace_parameter(layer, "weight_scale", self.block_scale(layer).contiguous())
 
 
 class KMxfp8Static(QuantKeyScheme):
@@ -3162,10 +3200,7 @@ def select_linear_kernel(
             config, w_q_param_name="weight", w_s_param_name="weight_scale"
         )
     if w.dtype == FP4_DTYPE:
-        # W4A16 (activation is None) → use_a16=True, auto prefers FlashInfer
-        # CuTe-DSL backend on SM100/103 when available and Marlin otherwise,
-        # and honors --linear-backend (#50273); W4A4 → use_a16=False.
-        return init_nvfp4_linear_kernel(use_a16=spec.activation is None)
+        return init_nvfp4_linear_kernel(activation_quant_key=spec.activation)
     if w.scale.dtype == MXFP8_SCALE_DTYPE:
         return init_mxfp8_linear_kernel(
             weight_shape=weight_shape or layer.weight.shape,
@@ -3478,8 +3513,16 @@ class ModelOptLinearMethod(LinearMethodBase):
                 self.ctx.group_size,
                 invert_global_scales=False,
             )
+        if self.wkey.key is kFp8Static128BlockSym:
+            return dequant_block_fp8(
+                layer.weight,
+                KFp8Block128.block_scale(layer),
+                layer.weight_block_size,
+                self.out_dtype,
+            )
         raise NotImplementedError(
-            "ModelOpt weight dequantization is only supported for MXFP8 and NVFP4."
+            "ModelOpt weight dequantization is only supported for MXFP8, NVFP4 "
+            "and FP8_PB_WO."
         )
 
     def apply(self, layer, x, bias=None):

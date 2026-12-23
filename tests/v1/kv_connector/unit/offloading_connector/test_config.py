@@ -54,7 +54,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_offload.base import OffloadingSpec
+from vllm.v1.kv_offload.base import OffloadingSpec, StoreTrigger
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
@@ -514,6 +514,17 @@ def test_sync_load_budget_is_disabled_for_mamba_models(mamba: bool):
     assert scheduler_config.sync_load_budget_bytes == (0 if mamba else 1 << 30)
 
 
+def test_sync_load_budget_must_not_be_negative():
+    kv_cache_config = as_single_stage(_make_kv_cache_config())
+    config = _make_vllm_config(extra_config={"sync_load_budget_bytes": -1})
+    offloading_config = build_offloading_config(config, kv_cache_config)
+
+    with pytest.raises(ValueError, match=r"sync_load_budget_bytes \(-1\)"):
+        SchedulerOffloadConfig.from_spec(
+            MockOffloadingSpec(offloading_config), config, kv_cache_config
+        )
+
+
 def test_hisparse_offloads_only_indexer_group():
     host = make_kv_cache_group(
         ["source"],
@@ -744,6 +755,8 @@ def test_dcp_scales_uniform_type_group_alongside_mamba(spec_kind, expected):
         ),
         (make_kv_cache_group(["layer"], _MAMBA_SPEC), 1),
         (_swa_group(["layer"], _full_attention_spec()), 8),
+        (_swa_group(["layer"], _full_attention_spec(), sliding_window=129), 8),
+        (_swa_group(["layer"], _full_attention_spec(), sliding_window=1), 1),
         (
             make_kv_cache_group_from_specs(
                 {
@@ -807,6 +820,19 @@ def test_preserves_data_parallel_config():
     assert offloading_config.parallel.data_parallel_index == 2
     assert offloading_config.parallel.data_parallel_size == 4
     assert offloading_config.parallel.data_parallel_rank_local == 1
+
+
+def test_external_launcher_names_offloading_region_per_dp_engine():
+    config = _make_vllm_config()
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.engine_id = "base-engine"
+    config.parallel_config.distributed_executor_backend = "external_launcher"
+    config.parallel_config.data_parallel_index = 1
+    config.parallel_config.data_parallel_size = 2
+
+    offloading_config = build_offloading_config(config, _make_kv_cache_config())
+
+    assert offloading_config.engine_id == "base-engine_dp1"
 
 
 def test_resolves_heterogeneous_hybrid_block_sizes():
@@ -1418,6 +1444,59 @@ def test_blocks_per_chunk_must_be_positive():
         build_offloading_config(config, _make_kv_cache_config())
 
 
+@pytest.mark.parametrize("block_size", [0, -16])
+def test_block_size_must_be_positive(block_size):
+    config = _make_vllm_config(extra_config={"block_size": block_size})
+
+    with pytest.raises(ValueError, match=f"'block_size'={block_size} in"):
+        build_offloading_config(config, _make_kv_cache_config())
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "async_init",
+        "canonical_layout",
+        "offload_prompt_only",
+        "self_describing_kv_events",
+    ],
+)
+def test_boolean_option_rejects_a_string(option):
+    with pytest.raises(ValueError, match=f"{option} must be a boolean, got 'false'"):
+        _create_connector_spec(cpu_bytes_to_use=1 << 20, **{option: "false"})
+
+
+def test_fs_spec_boolean_option_rejects_a_string(tmp_path):
+    with pytest.raises(ValueError, match="enable_kv_events must be a boolean"):
+        _create_connector_spec(
+            spec_name="FSOffloadingSpec",
+            root_dir=str(tmp_path),
+            enable_kv_events="false",
+        )
+
+
+def test_cpu_bytes_to_use_must_not_be_negative():
+    with pytest.raises(ValueError, match="cpu_bytes_to_use must be >= 0, got -1"):
+        _create_connector_spec(cpu_bytes_to_use=-1)
+
+
+def test_store_threshold_needs_a_tracker():
+    with pytest.raises(ValueError, match="max_tracker_size must be >= 1"):
+        _create_connector_spec(
+            cpu_bytes_to_use=1 << 20, store_threshold=2, max_tracker_size=0
+        )
+
+
+def test_tiering_rejects_store_threshold_first():
+    with pytest.raises(ValueError, match="store_threshold is not supported"):
+        _create_connector_spec(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=1 << 20,
+            store_threshold=2,
+            max_tracker_size=0,
+        )
+
+
 @pytest.mark.parametrize(
     "spec_name,extra_config",
     [
@@ -1490,11 +1569,29 @@ def test_builtin_spec_accepts_shared_extra_config(spec_name):
         canonical_layout=False,
         offload_prompt_only=False,
         self_describing_kv_events=True,
+        store_trigger="on_compute",
         sync_load_budget_bytes=1024,
     )
     assert spec.blocks_per_chunk == 2
     assert spec.access_mode.can_read and not spec.access_mode.can_write
     assert not spec.offload_prompt_only
+    assert spec.store_triggers == (StoreTrigger.ON_COMPUTE,)
+
+
+def test_cpu_spec_accepts_on_preemption_store_trigger():
+    spec = _create_connector_spec(
+        cpu_bytes_to_use=1 << 20,
+        store_trigger="on_preemption",
+    )
+    assert spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert spec.offload_prompt_only is False
+    for prompt_only in (True, False):
+        with pytest.raises(ValueError, match="offload_prompt_only"):
+            _create_connector_spec(
+                cpu_bytes_to_use=1 << 20,
+                store_trigger="on_preemption",
+                offload_prompt_only=prompt_only,
+            )
 
 
 def test_tiering_preserves_nested_tier_options():

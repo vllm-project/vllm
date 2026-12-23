@@ -1572,7 +1572,11 @@ class TestDetectMergeInlineSystem:
         config = ChatTemplateConfig(
             chat_template="custom",
             chat_template_content_format="string",
-            default_chat_template_kwargs={"thinking": False},
+            default_chat_template_kwargs={
+                "thinking": False,
+                "add_generation_prompt": False,
+                "continue_final_message": True,
+            },
         )
         renderer = MagicMock(chat_template_config=config)
         renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
@@ -1590,6 +1594,7 @@ class TestDetectMergeInlineSystem:
         assert params.chat_template_kwargs == {
             "thinking": False,
             "add_generation_prompt": True,
+            "continue_final_message": False,
         }
 
     def test_non_jinja_merge_warning_omits_chat_template_hint(self, monkeypatch):
@@ -2464,6 +2469,61 @@ class TestProbeDisabledThinkingEffort:
             [{"role": "user", "content": "Hello"}], thinking={"type": "disabled"}
         )
         return await resolver.resolve_for(request)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("render", "configured", "expected"),
+        [
+            pytest.param(lambda effort: [1], "auto", "none", id="template ignores it"),
+            pytest.param(lambda effort: [1], "low", "none", id="explicit, ignored"),
+            pytest.param(
+                lambda effort: [0] if effort == "none" else [1],
+                "auto",
+                "none",
+                id="template honours none",
+            ),
+            pytest.param(
+                lambda effort: [9] if effort in ("none", "max") else [1],
+                "auto",
+                "low",
+                id="none renders as max",
+            ),
+            pytest.param(
+                lambda effort: [0] if effort == "none" else [1],
+                "high",
+                "high",
+                id="explicit, honoured",
+            ),
+        ],
+    )
+    async def test_rendered_effort_is_none_unless_the_prompt_differs(
+        self, render, configured, expected
+    ):
+        """The render fingerprint records this value. Two servers that render
+        disabled thinking alike must report the same one, whichever effort each
+        uses; a frontend without this option always uses `none`."""
+        renderer = MagicMock()
+        renderer.model_config.is_encoder_decoder = False
+        renderer.render_chat = AsyncMock(
+            side_effect=lambda req: (
+                [],
+                [{"prompt_token_ids": render(req.reasoning_effort)}],
+            )
+        )
+        resolver = DisabledThinkingEffortResolver(renderer, configured)
+
+        assert await resolver.rendered_effort() == expected
+
+    @pytest.mark.asyncio
+    async def test_rendered_effort_is_none_when_no_prompt_renders(self):
+        """A model without a chat template renders no chat prompt, so the
+        option cannot change one."""
+        renderer = MagicMock()
+        renderer.render_chat = AsyncMock(side_effect=ValueError("no chat template"))
+
+        assert (
+            await DisabledThinkingEffortResolver(renderer).rendered_effort() == "none"
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("expected_effort", ["low", "none"])

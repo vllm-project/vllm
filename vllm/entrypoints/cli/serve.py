@@ -9,6 +9,7 @@ import uvloop
 
 import vllm
 import vllm.envs as envs
+from vllm.config import VllmConfig
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
@@ -20,13 +21,22 @@ from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.entrypoints.launchers.api_server.entry import run_server, setup_server
 from vllm.entrypoints.launchers.dp_supervisor import run_dp_supervisor
 from vllm.entrypoints.launchers.frontend_selection import select_frontend
-from vllm.entrypoints.launchers.launcher import create_server_socket
+from vllm.entrypoints.launchers.launcher import (
+    _ENGINE_TEARDOWN_S,
+    create_server_socket,
+)
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.network_utils import get_tcp_uri
-from vllm.v1.engine.utils import CoreEngineProcManager, launch_core_engines
+from vllm.utils.numa_utils import resolve_numa_bind
+from vllm.utils.system_utils import get_mp_context
+from vllm.v1.engine.utils import (
+    CoreEngineProcManager,
+    _configure_uniproc_startup_threads,
+    launch_core_engines,
+)
 from vllm.v1.executor import Executor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
@@ -37,6 +47,9 @@ from vllm.v1.utils import (
 )
 
 logger = init_logger(__name__)
+
+# Time Python API servers get to return final responses after the engines exit.
+_API_SERVER_FLUSH_S = 5.0
 
 DESCRIPTION = """Launch a local OpenAI-compatible API server to serve LLM
 completions via HTTP. Defaults to Qwen/Qwen3-0.6B if no model is specified.
@@ -197,12 +210,37 @@ def cmd_init() -> list[CLISubcommand]:
     return [ServeSubcommand()]
 
 
+def _supports_direct_launch(args: argparse.Namespace, config: VllmConfig) -> bool:
+    parallel = config.parallel_config
+    return (
+        envs.VLLM_USE_RUST_FRONTEND is True
+        and config.shutdown_timeout == 0
+        and parallel.nnodes == 1
+        and parallel.node_rank == 0
+        and parallel.data_parallel_size == parallel.data_parallel_size_local == 1
+        and parallel.data_parallel_rank == 0
+        and parallel.distributed_executor_backend in ("mp", "uni")
+        and not (
+            args.data_parallel_rank is not None
+            or args.data_parallel_start_rank is not None
+            or args.data_parallel_external_lb
+            or args.data_parallel_hybrid_lb
+            or args.data_parallel_multi_port_external_lb
+            or args.headless_client_handshake_address
+        )
+        and not parallel.numa_bind
+    )
+
+
 def run_headless(args: argparse.Namespace):
     if args.api_server_count > 1:
         raise ValueError("api_server_count can't be set in headless mode")
 
     if args.reasoning_parser_plugin and len(args.reasoning_parser_plugin) > 3:
         ReasoningParserManager.import_reasoning_parser(args.reasoning_parser_plugin)
+
+    if args.data_parallel_hybrid_lb:
+        raise ValueError("data_parallel_hybrid_lb is not applicable in headless mode")
 
     # Create the EngineConfig.
     engine_args = vllm.AsyncEngineArgs.from_cli_args(args)
@@ -211,9 +249,6 @@ def run_headless(args: argparse.Namespace):
     vllm_config = engine_args.create_engine_config(
         usage_context=usage_context, headless=True
     )
-
-    if engine_args.data_parallel_hybrid_lb:
-        raise ValueError("data_parallel_hybrid_lb is not applicable in headless mode")
 
     parallel_config = vllm_config.parallel_config
     local_engine_count = parallel_config.data_parallel_size_local
@@ -271,6 +306,24 @@ def run_headless(args: argparse.Namespace):
         not engine_args.disable_log_stats
         or vllm_config.observability_config.otlp_traces_endpoint is not None
     )
+
+    executor_class = Executor.get_class(vllm_config)
+    if _supports_direct_launch(args, vllm_config):
+        # Forced spawn can make auto NUMA binding eligible, so resolve it first.
+        get_mp_context()
+        if not resolve_numa_bind(parallel_config, 0, 0):
+            from vllm.v1.engine.core import EngineCoreProc
+
+            with _configure_uniproc_startup_threads(executor_class, 1):
+                logger.info("Running EngineCore in the headless process")
+                EngineCoreProc.run_engine_core(
+                    vllm_config=vllm_config,
+                    local_client=False,
+                    handshake_address=handshake_address,
+                    executor_class=executor_class,
+                    collect_stats=collect_stats,
+                )
+            return
 
     # Create the engines.
     engine_manager = CoreEngineProcManager(
@@ -447,8 +500,24 @@ def run_multi_api_server(args: argparse.Namespace):
                 deadline if deadline is None else max(deadline - time.monotonic(), 0.0)
             )
 
-        api_server_manager.shutdown(timeout=timeout)
-        if local_engine_manager:
-            local_engine_manager.shutdown(timeout=to_timeout(shutdown_by))
+        if isinstance(api_server_manager, APIServerProcessManager):
+            # Stopping Python API servers closes their engine sockets and fails
+            # their in-flight requests, so drain the engines first. The Rust
+            # frontend drains itself and is stopped first, as before.
+            if shutdown_requested:
+                api_server_manager.start_draining()
+            if local_engine_manager:
+                # Time past the drain deadline to deliver the aborts.
+                local_engine_manager.shutdown(
+                    timeout=timeout + _ENGINE_TEARDOWN_S if timeout else timeout
+                )
+            # Time to return the final responses (None uses the default grace).
+            api_server_manager.shutdown(
+                timeout=None if timeout is None else _API_SERVER_FLUSH_S
+            )
+        else:
+            api_server_manager.shutdown(timeout=timeout)
+            if local_engine_manager:
+                local_engine_manager.shutdown(timeout=to_timeout(shutdown_by))
         if coordinator:
             coordinator.shutdown(timeout=to_timeout(shutdown_by))
