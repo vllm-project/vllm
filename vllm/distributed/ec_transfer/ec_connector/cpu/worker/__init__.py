@@ -8,10 +8,10 @@ blocks to copy in each direction.
 """
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
-from itertools import chain
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -22,6 +22,10 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
     create_ec_shared_region,
+)
+from vllm.distributed.ec_transfer.ec_connector.cpu.metrics import (
+    ECCPUConnectorStats,
+    ECCPUMetricName,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.worker.descriptor_buffers import (
     DescriptorBufferPool,
@@ -152,6 +156,9 @@ class ECCPUWorker:
         self._stream_pool: list[torch.Stream] = []
         self._event_pool: list[torch.Event] = []
 
+        self._stats = ECCPUConnectorStats()
+        self._encoder_events: deque[tuple[torch.Event, torch.Event]] = deque()
+
     def _acquire_stream(self) -> torch.Stream:
         if self._stream_pool:
             return self._stream_pool.pop()
@@ -164,7 +171,12 @@ class ECCPUWorker:
             else torch.Event(enable_timing=True)
         )
 
-    def _collect_finished(self, inflight: deque[Transfer], direction: str) -> list:
+    def _collect_finished(
+        self,
+        inflight: deque[Transfer],
+        direction: str,
+        metrics: tuple[str, str, str],
+    ) -> list:
         """Pop transfers whose end event has fired, recycle their stream,
         events, and buffers, and return their completions.
 
@@ -173,7 +185,11 @@ class ECCPUWorker:
         is reported exactly once because the transfer is popped as it is
         reported. A later transfer that happens to finish first simply waits
         behind the front and is reported on a subsequent poll.
+
+        `metrics` is the (bytes, time, size) metric name triple to record the
+        transfer's byte count and elapsed time under.
         """
+        bytes_metric, time_metric, size_metric = metrics
         done: list = []
         while inflight and inflight[0].end_event.query():
             transfer = inflight.popleft()
@@ -187,6 +203,10 @@ class ECCPUWorker:
                 transfer.num_bytes,
                 elapsed_ms,
             )
+            self._stats.increase_counter(bytes_metric, transfer.num_bytes)
+            self._stats.increase_counter(time_metric, elapsed_ms / 1000)
+            self._stats.observe_histogram(size_metric, transfer.num_bytes)
+
             self._buf_pool.release(transfer.bufs)
             self._stream_pool.append(transfer.stream)
             self._event_pool.append(transfer.start_event)
@@ -360,12 +380,7 @@ class ECCPUWorker:
         # copying unconditionally means every participating rank reports each
         # transfer exactly once, which is what the scheduler counts to release
         # the pin.
-        # Ordered by first block so entries that neighbour each other in the
-        # region land next to each other in the destination and coalesce into
-        # one descriptor. Every loop below consumes this same order.
-        load_items = sorted(
-            connector_metadata.loads.items(), key=lambda kv: kv[1][1][0]
-        )
+        load_items = connector_metadata.loads.items()
         total_blocks = sum(len(block_ids) for _, (_, block_ids, _) in load_items)
 
         stream = self._acquire_stream()
@@ -373,25 +388,42 @@ class ECCPUWorker:
         start_event = self._acquire_event()
         end_event = self._acquire_event()
         with current_platform.stream(stream):
-            # Single contiguous destination buffer for all loads.
-            dst_buf = torch.empty(
-                total_blocks, block_size, dtype=torch.int8, device=device_type
-            )
-            dst_buf.record_stream(compute_stream)
-            # See save_caches: device addresses are added up in uint64.
-            dst_buf_base = np.uint64(dst_buf.data_ptr())
-
+            # Cache entries are evicted independently. A view into a batch-wide
+            # allocation would keep every other entry alive until the last eviction.
             bufs = self._buf_pool.acquire(total_blocks)
-            slots, first_blocks, num_blocks = _coalesce_runs(
-                list(chain.from_iterable(ids for _, (_, ids, _) in load_items))
-            )
-            bufs.add_copies(
-                0,
-                src_base + first_blocks * block_size,
-                dst_buf_base + slots.astype(np.uint64) * np.uint64(block_size),
-                num_blocks * block_size,
-            )
-            op_idx = slots.size
+            loaded: dict[str, torch.Tensor] = {}
+            op_idx = 0
+            num_bytes = 0
+            for mm_hash, (_, block_ids, shape) in load_items:
+                dst = torch.empty(shape, dtype=dtype, device=device_type)
+                assert len(block_ids) == -(-dst.nbytes // block_size)
+                dst.record_stream(compute_stream)
+                loaded[mm_hash] = dst
+                num_bytes += dst.nbytes
+
+                # A contiguous embedding needs only one descriptor.
+                first = block_ids[0]
+                if connector_metadata.load_blocks_sorted and block_ids[
+                    -1
+                ] - first + 1 == len(block_ids):
+                    bufs.src_np[op_idx] = src_base + first * block_size
+                    bufs.dst_np[op_idx] = dst.data_ptr()
+                    bufs.sizes_np[op_idx] = dst.nbytes
+                    op_idx += 1
+                    continue
+
+                slots, first_blocks, num_blocks = _coalesce_runs(block_ids)
+                run_bytes = num_blocks * block_size
+                # Exclude padding in the final block, as in save_caches.
+                run_bytes[-1] = dst.nbytes - slots[-1] * block_size
+                bufs.add_copies(
+                    op_idx,
+                    src_base + first_blocks * block_size,
+                    np.uint64(dst.data_ptr())
+                    + slots.astype(np.uint64) * np.uint64(block_size),
+                    run_bytes,
+                )
+                op_idx += slots.size
 
             start_event.record(stream)
             self._submit_transfer(
@@ -407,17 +439,11 @@ class ECCPUWorker:
                     completions=[tid for _, (tid, _, _) in load_items],
                     bufs=bufs,
                     stream=stream,
-                    num_bytes=total_blocks * block_size,
+                    num_bytes=num_bytes,
                 )
             )
 
-            # Slice contiguous buffer into per-hash views.
-            offset = 0
-            for mm_hash, (_, block_ids, shape) in load_items:
-                n = len(block_ids)
-                flat = dst_buf[offset : offset + n].view(dtype).reshape(-1)
-                encoder_cache[mm_hash] = flat[: shape[0] * shape[1]].view(shape)
-                offset += n
+            encoder_cache.update(loaded)
 
         current_platform.current_stream().wait_stream(stream)
 
@@ -427,14 +453,56 @@ class ECCPUWorker:
 
         Returns None when nothing finished, so the scheduler sees no payload.
         """
-        completed_saves = self._collect_finished(self._inflight_saves, "save")
-        completed_loads = self._collect_finished(self._inflight_loads, "load")
+        completed_saves = self._collect_finished(
+            self._inflight_saves,
+            "save",
+            (
+                ECCPUMetricName.SAVE_BYTES,
+                ECCPUMetricName.SAVE_TIME,
+                ECCPUMetricName.SAVE_SIZE,
+            ),
+        )
+        completed_loads = self._collect_finished(
+            self._inflight_loads,
+            "load",
+            (
+                ECCPUMetricName.LOAD_BYTES,
+                ECCPUMetricName.LOAD_TIME,
+                ECCPUMetricName.LOAD_SIZE,
+            ),
+        )
         if not completed_saves and not completed_loads:
             return None
         return ECCPUWorkerMetadata(
             completed_saves=completed_saves,
             completed_loads=completed_loads,
         )
+
+    @contextmanager
+    def time_encoder_forward(self) -> Generator[None, None, None]:
+        if not self._is_save_rank:
+            yield
+            return
+        start = self._acquire_event()
+        end = self._acquire_event()
+        start.record()
+        yield
+        end.record()
+        self._encoder_events.append((start, end))
+
+    def get_ec_connector_stats(self) -> ECCPUConnectorStats | None:
+        """Return and clear the stats accumulated since the last call."""
+        # Drain only completed batches; never synchronize the forward stream.
+        while self._encoder_events and self._encoder_events[0][1].query():
+            start, end = self._encoder_events.popleft()
+            self._stats.observe_histogram(
+                ECCPUMetricName.ENCODER_TIME, start.elapsed_time(end) / 1000
+            )
+            self._event_pool.extend((start, end))
+        if self._stats.is_empty():
+            return None
+        stats, self._stats = self._stats, ECCPUConnectorStats()
+        return stats
 
     def shutdown(self) -> None:
         for transfer in (*self._inflight_saves, *self._inflight_loads):
