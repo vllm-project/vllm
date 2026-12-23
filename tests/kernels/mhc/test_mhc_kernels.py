@@ -2826,6 +2826,7 @@ def test_deepseek_v41_gfx942_seam_keeps_pre_delayed(seam, monkeypatch):
     def no_seam(*args, **kwargs):
         raise AssertionError("AITER seam called")
 
+    pytest.importorskip("aiter.ops.mhc")
     monkeypatch.setattr("aiter.ops.mhc.mhc_fused_post_pre_delayed", no_seam)
     seen = {}
 
