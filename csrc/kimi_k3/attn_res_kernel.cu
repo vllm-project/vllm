@@ -137,6 +137,10 @@ __device__ __forceinline__ void tmem_release_allocation_lock() {
   asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
 }
 
+__device__ __forceinline__ void tmem_load_wait() {
+  asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+}
+
 __device__ __forceinline__ void tmem_store_wait() {
   asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
 }
@@ -873,6 +877,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
     }
   }
 
+  tmem_load_wait();
   __syncthreads();
   if (wid == 1) {
     tmem_free(plan.tmem_base, TMEM_COLS_ALLOC);

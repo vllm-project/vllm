@@ -711,19 +711,19 @@ __launch_bounds__(kBlock, 1) __global__
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
+  cudaGridDependencySynchronize();
   if (warp == 1) {
     asm volatile(
         "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], "
         "%1;" ::"r"(smem_u32(&tmem_base)),
         "r"(kTmemCols));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::
+                     : "memory");
   }
   asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
   __syncthreads();
   asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
   uint32_t const tmem = tmem_base;
-
-  cudaGridDependencySynchronize();
 
   int const chunks = hidden / kChunkK / ksplits;  // per work unit
   int const per_tile = kHc * ksplits;
