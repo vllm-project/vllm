@@ -520,7 +520,7 @@ def stock_all_reduce(communicator) -> tuple[Any, str | None]:
     is this one), and the backend its workspace resolved to
     (VLLM_FLASHINFER_ALLREDUCE_BACKEND; auto: MNNVL, on one node TRT-LLM where
     MNNVL has no multicast). Creates the workspace on first use, collectively
-    over the TP group, as the stock path does; vLLM keeps one per process, so
+    over the TP group, as the stock path does; vLLM keeps one per row size, so
     every caller reads the same backend."""
     from vllm.distributed.device_communicators.flashinfer_all_reduce import (
         get_fi_ar_workspace,
