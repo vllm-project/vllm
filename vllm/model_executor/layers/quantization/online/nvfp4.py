@@ -17,7 +17,6 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     make_nvfp4_moe_quant_config,
     select_nvfp4_moe_backend,
 )
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.online.fp8 import (
     OnlineLinearBase,
     _is_tp_sharded,
@@ -39,7 +38,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     amax_for_moe_weight_quant,
     amax_for_tp_weight_quant,
-    kNvfp4Dynamic,
     kNvfp4DynamicToken,
     kNvfp4Static,
     weight_amax,
@@ -48,7 +46,6 @@ from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.offloader import UVAOffloader, get_offloader
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer
 
 FLOAT8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 NVFP4_BLOCK_SIZE = 16
@@ -101,63 +98,17 @@ def _pack_nvfp4(
     return packed, scales
 
 
-def _quantize_nvfp4_per_token(
-    x: torch.Tensor,
-) -> tuple[QuantizedActivation, torch.Tensor]:
-    """NVFP4-quantize the rows of `x`, each with its own global scale.
-
-    Returns the activation in the layout the W4A4 kernels accept pre-quantized
-    (packed values, swizzled block scales) and the per-row dequantization
-    scale `(M, 1)` to apply to the GEMM output.
-    """
-    from vllm.utils.flashinfer import flashinfer_nvfp4_quantize_per_token
-
-    x_2d = x.reshape(-1, x.shape[-1])
-    data, scale, row_scale = flashinfer_nvfp4_quantize_per_token(x_2d)
-    qa = QuantizedActivation(
-        data.view(torch.uint8),
-        scale.view(torch.float8_e4m3fn),
-        x.dtype,
-        x.shape,
-        kNvfp4Dynamic,
-    )
-    return qa, row_scale.reshape(-1, 1)
-
-
-class Nvfp4OnlineLinearMethod(OnlineLinearBase):
-    """Online NVFP4 linear method.
+class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
+    """Online weight-only NVFP4 (W4A16) linear method.
 
     Quantizes fp16/bf16 weights to NVFP4 during loading, with one global scale
-    per weight shared across TP ranks. Without activation quantization (the
-    default) it runs on the platform's W4A16 kernel. With `nvfp4_per_token`
-    activations (W4A4), each token is quantized with its own global scale and
-    the FP4 GEMM output is rescaled per row.
+    per weight shared across TP ranks, and runs them on the platform's W4A16
+    kernel.
+    Activations stay in the model dtype.
     """
 
     activation_quant_key: QuantKey | None = None
-    accepts_activation_override = True
-
-    def __init__(self, activation_quant_key: QuantKey | None = None):
-        super().__init__()
-        self.activation_quant_key = self.resolve_activation_quant_key(
-            activation_quant_key, explicit=True
-        )
-
-    @classmethod
-    def resolve_activation_quant_key(
-        cls, activation_quant_key: QuantKey | None, explicit: bool
-    ) -> QuantKey | None:
-        key = super().resolve_activation_quant_key(activation_quant_key, explicit)
-        if key not in (None, kNvfp4DynamicToken):
-            raise NotImplementedError(
-                f"online NVFP4 linear supports activation {kNvfp4DynamicToken} "
-                f"or null, got {key}"
-            )
-        return key
-
-    @property
-    def w4a4(self) -> bool:
-        return self.activation_quant_key is not None
+    supports_lm_head = True
 
     def create_weights(
         self,
@@ -186,20 +137,9 @@ class Nvfp4OnlineLinearMethod(OnlineLinearBase):
             **extra_weight_attrs,
         )
 
-        if self.w4a4 and not (cutlass_fp4_supported() and has_flashinfer()):
-            raise ValueError(
-                "online NVFP4 W4A4 linear requires FlashInfer and a GPU with "
-                "native FP4 GEMM (Blackwell, SM100 or SM120)."
-            )
         self.kernel = init_nvfp4_linear_kernel(
-            use_a16=not self.w4a4, act_dtype=params_dtype
+            activation_quant_key=None, act_dtype=params_dtype
         )
-        if self.w4a4 and self.kernel.input_quant_key() != kNvfp4Dynamic:
-            raise ValueError(
-                f"online NVFP4 W4A4 needs a kernel that accepts pre-quantized "
-                f"activations; {type(self.kernel).__name__} does not. Select one "
-                "with --linear-backend."
-            )
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
@@ -214,13 +154,6 @@ class Nvfp4OnlineLinearMethod(OnlineLinearBase):
         replace_parameter(layer, "weight", packed)
         replace_parameter(layer, "weight_scale", scales)
         replace_parameter(layer, "weight_global_scale", global_scale)
-        if self.w4a4:
-            # The per-row activation scale is applied after the GEMM, so the
-            # kernel's activation global scale is 1.
-            replace_parameter(layer, "alpha", global_scale.clone())
-            replace_parameter(
-                layer, "input_global_scale_inv", torch.ones_like(global_scale)
-            )
 
         self.kernel.process_weights_after_loading(layer)
         self.release_requantization_source_weights(layer)
@@ -233,13 +166,7 @@ class Nvfp4OnlineLinearMethod(OnlineLinearBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if not self.w4a4:
-            return self.kernel.apply_weights(layer, x, bias)
-        qa, row_scale = _quantize_nvfp4_per_token(x)
-        out = self.kernel.apply_weights(layer, qa)
-        out = (out.reshape(row_scale.shape[0], -1) * row_scale).to(x.dtype)
-        out = out.view(*x.shape[:-1], -1)
-        return out if bias is None else out + bias
+        return self.kernel.apply_weights(layer, x, bias)
 
 
 def _quantize_moe_weight_to_nvfp4(

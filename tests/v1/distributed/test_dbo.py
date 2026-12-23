@@ -91,19 +91,39 @@ def test_dbo_v2_features_gsm8k(feature: str, num_gpus_available):
     )
 
 
+@pytest.mark.parametrize("enable_ep", [False, True])
+def test_dbo_tp_all_reduce_overlap_gsm8k(enable_ep: bool, num_gpus_available):
+    """Test DBO all-reduce-overlap with TP (with or without EP) on one DP rank."""
+    _run_dbo_gsm8k(
+        all2all_backend=None,
+        num_gpus_available=num_gpus_available,
+        dp_size=1,
+        tp_size=2,
+        enable_ep=enable_ep,
+        extra_args=[
+            "--tensor-parallel-size",
+            "2",
+            "--dbo-schedule",
+            "all-reduce-overlap",
+        ],
+    )
+
+
 def _run_dbo_gsm8k(
-    all2all_backend: str,
+    all2all_backend: str | None,
     num_gpus_available: int,
     extra_args: list[str] | None = None,
     tp_size: int = 1,
+    dp_size: int = DP_SIZE,
+    enable_ep: bool = True,
 ):
     lm_eval = pytest.importorskip("lm_eval")
-    required_gpus = DP_SIZE * tp_size
+    required_gpus = dp_size * tp_size
 
     if num_gpus_available < required_gpus:
-        pytest.skip(f"Need at least {required_gpus} GPUs (DP={DP_SIZE}, TP={tp_size})")
+        pytest.skip(f"Need at least {required_gpus} GPUs (DP={dp_size}, TP={tp_size})")
 
-    # Server arguments for DBO + DP + EP
+    # Server arguments for DBO
     server_args = [
         "--max-model-len",
         "4096",
@@ -111,18 +131,20 @@ def _run_dbo_gsm8k(
         str(MAX_NUM_SEQS),  # Use larger batch to trigger decode DBO
         # Note: Not using --enforce-eager to test DBO's alternate CUDA graph dispatching
         "--data-parallel-size",
-        str(DP_SIZE),
-        "--enable-expert-parallel",
+        str(dp_size),
         "--enable-dbo",
         # Fix threshold so we know we trigger DBO
         "--dbo-decode-token-threshold",
         "16",
         "--dbo-prefill-token-threshold",
         "32",
-        "--all2all-backend",
-        all2all_backend,
-        *(extra_args or []),
     ]
+    if enable_ep:
+        server_args.append("--enable-expert-parallel")
+    if all2all_backend is not None:
+        server_args.extend(["--all2all-backend", all2all_backend])
+    if extra_args:
+        server_args.extend(extra_args)
 
     # Single-node test: keep NVSHMEM on NVLink and off host NICs to prevent
     # intermittent IB transport setup hangs (ibv_modify_qp) across NUMA sockets.

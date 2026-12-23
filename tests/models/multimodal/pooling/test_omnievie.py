@@ -48,12 +48,14 @@ def test_omnievie_token_embeddings_use_normalized_prefix(omnievie_model) -> None
         },
     ]
     for prompt in prompts:
-        # Encode both requests together so the comparison isolates pooling
-        # from numerical differences due to different model batch shapes.
-        full, prefix = omnievie_model.encode(
-            [prompt, prompt],
+        # Encode the requests separately so both run with the same batch shape.
+        # Rows of one batch are not guaranteed to round identically, and the
+        # scheduler may or may not put both requests in the same step.
+        (full,) = omnievie_model.encode([prompt], pooling_task="token_embed")
+        (prefix,) = omnievie_model.encode(
+            [prompt],
             pooling_task="token_embed",
-            pooling_params=[PoolingParams(), PoolingParams(dimensions=64)],
+            pooling_params=PoolingParams(dimensions=64),
         )
         assert full.outputs.data.shape == (len(full.prompt_token_ids), 2048)
         norms = full.outputs.data.float().norm(dim=-1)
@@ -155,8 +157,7 @@ def test_omnievie_rejects_unsupported_vision_attention_options(
 
 
 @pytest.mark.core_model
-@pytest.mark.parametrize("option", ["compile_mm_encoder", "cudagraph_mm_encoder"])
-def test_omnievie_rejects_vision_compilation(option) -> None:
+def test_omnievie_rejects_vision_cudagraph() -> None:
     from vllm.config import (
         CompilationConfig,
         ModelConfig,
@@ -168,10 +169,10 @@ def test_omnievie_rejects_vision_compilation(option) -> None:
     model_config = ModelConfig(model="tencent/OmniEVIE-4B", runner="pooling")
     config = VllmConfig(
         model_config=model_config,
-        compilation_config=CompilationConfig(**{option: True}),
+        compilation_config=CompilationConfig(cudagraph_mm_encoder=True),
     )
     with (
         set_current_vllm_config(config),
-        pytest.raises(ValueError, match=option),
+        pytest.raises(ValueError, match="cudagraph_mm_encoder"),
     ):
         OmniEVIEVisionEncoder(model_config.hf_config.vision_config)

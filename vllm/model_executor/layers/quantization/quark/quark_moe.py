@@ -1829,6 +1829,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         else:
             converted_weights = convert_weight_to_mxfp4_moe_kernel_format(
                 mxfp4_backend=self.mxfp4_backend,
+                experts_cls=self.experts_cls,
                 layer=layer,
                 w13_weight=layer.w13_weight,
                 w2_weight=layer.w2_weight,
@@ -1836,7 +1837,6 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 w2_weight_scale=layer.w2_weight_scale,
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
-                activation=self.moe.activation,
                 activation_quant_key=self.moe_activation_override,
             )
         w13, w2, w13_scale, w2_scale, w13_bias, w2_bias = converted_weights
