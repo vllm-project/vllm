@@ -352,8 +352,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     """
 
-    eplb_tile_m_hint = 16  # Small batches. The exact tile needs a buffer.
-    eplb_route_copies = 1
     _symm_buffers: ClassVar[dict[tuple, Any]] = {}
     _synchronized_ep_groups: ClassVar[set[tuple[int, int]]] = set()
 

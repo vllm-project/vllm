@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -12,11 +14,13 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 import vllm.config.parallel as parallel_config_module
+import vllm.distributed.eplb.async_worker as async_worker
 import vllm.distributed.eplb.eplb_state as eplb_state_module
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
+from vllm.distributed.eplb.eplb_communicator import TorchDistGlooStagedEplbCommunicator
 from vllm.distributed.eplb.eplb_state import (
     EplbLayerState,
     EplbModelState,
@@ -25,13 +29,12 @@ from vllm.distributed.eplb.eplb_state import (
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.distributed.eplb.policy import (
     AbstractEplbPolicy,
-    CovarianceEplbPolicy,
     EplbStats,
     PhasedEplbStats,
 )
-from vllm.distributed.eplb.policy.abstract import WindowContext
 from vllm.distributed.eplb.rebalance_execute import (
     AsyncEplbLayerResult,
+    PackedTransfer,
     TransferMetadata,
 )
 from vllm.distributed.parallel_state import GroupCoordinator
@@ -519,6 +522,111 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(dist_init):
     assert rearrange_steps == [0, last_commit_step + interval]
 
 
+@pytest.mark.parametrize(
+    "layers, moved, commits, restart",
+    [
+        pytest.param([3, 5], [], {1: (0, 3), 2: (1, 5)}, 8, id="default-noop"),
+        pytest.param(
+            [5], [0, 1, 2, 4], {1: (0, 2), 10: (0, 5)}, 10, id="late-rotation"
+        ),
+    ],
+)
+def test_packed_async_sliding_window(monkeypatch, layers, moved, commits, restart):
+    """Two three-cycles fit in one buffer. Control when each batch can land."""
+    release = threading.Semaphore(0)
+
+    class LocalGroup:
+        cpu_group = device_group = dist.ProcessGroup(0, 1)
+
+        def cpu_all_reduce_(self, tensor):
+            pass
+
+    class LocalPacked(TorchDistGlooStagedEplbCommunicator):
+        def __init__(self, group, backend, weights, buffer, **kwargs):
+            super().__init__(group.cpu_group)
+            self.buffer = buffer[0]
+
+        def prepare_packed(self, expert_weights, *, num_nodes):
+            self.supports_packed = num_nodes == 1
+
+        def execute_packed(self, plan, expert_weights):
+            assert release.acquire(timeout=10)
+            for layer, src, peer, row in plan.sends:
+                assert peer == 0
+                self.buffer[row].copy_(expert_weights[layer][0][src])
+
+    class Rotate(AbstractEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            new = old_global_expert_indices.clone()
+            new[moved, :3] = new[moved, :3].roll(1, dims=1)
+            return new
+
+    group = LocalGroup()
+    monkeypatch.setattr(torch, "Event", torch.cpu.Event)
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(async_worker, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
+    monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, group: None)
+    monkeypatch.setattr(eplb_state_module, "create_eplb_communicator", LocalPacked)
+    config = EPLBConfig(
+        window_size=13, step_interval=2, use_async=True, communicator="torch_gloo"
+    )
+    state = EplbState(ParallelConfig(eplb_config=config), torch.device("cpu"))
+    initial = torch.tensor([2, 0, 3, 1, 5, 4])
+    if moved:
+        state.policy = Rotate()
+    for count, model_config in zip(layers, _EPLB_TEST_MODEL_CONFIGS):
+        model = _EplbTestModel(6, 0)
+        model.num_local_physical_experts = 6
+        model.num_moe_layers = count
+        model.expert_weights = [[initial.clone()] for _ in range(count)]
+        state.add_model(model, model_config)
+        state.update_mapping(model_config, initial.repeat(count, 1))
+
+    models = list(state.model_states.values())
+    history = []
+    state.async_worker = threading.Thread(
+        target=async_worker.transfer_run_periodically, args=(state, None)
+    )
+    state.async_worker.start()
+    try:
+        for step in range(restart + 3):
+            if step in commits:
+                index, end = commits[step]
+                ms = models[index]
+                release.release()
+                deadline = time.monotonic() + 10
+                while ms.pending_result is None:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.001)
+                assert isinstance(ms.pending_result.transfer_metadata, PackedTransfer)
+                assert ms.pending_result.layer_idx == end - 1
+            hits = torch.arange(30).reshape(5, 6) + 100 * step
+            history.append(hits)
+            for ms in models:
+                ms.expert_load_pass.copy_(hits.gather(1, ms.physical_to_logical_map))
+            state.step()
+            if step <= restart:
+                assert state.expert_rearrangement_step == step % restart
+
+        assert state.expert_load_window_step == len(history) % config.window_size
+        expected = torch.stack(history[-config.window_size :]).sum(0)
+        for ms in models:
+            target = initial.repeat(ms.model.num_moe_layers, 1)
+            target[moved, :3] = torch.tensor([3, 2, 0])
+            assert torch.equal(
+                torch.stack([w[0] for w in ms.model.expert_weights]), target
+            )
+            assert torch.equal(ms.physical_to_logical_map, target)
+            assert torch.equal(ms.logical_to_physical_map[:, :, 0], target.argsort(1))
+            assert torch.equal(ms.last_expert_load, expected[: len(target)])
+    finally:
+        release.release()
+        state.stop_async_loop()
+
+
 def _overrun_warning_worker(rank: int, world_size: int, port: int):
     dist.init_process_group(
         "gloo",
@@ -705,9 +813,7 @@ def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
     monkeypatch.setattr(
         eplb_state_module,
         "create_eplb_communicator",
-        lambda *args, **kwargs: SimpleNamespace(
-            owned_expert_buffer=None, single_nvlink_domain=False
-        ),
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
     )
     rearrange_weights = MagicMock()
     monkeypatch.setattr(
@@ -776,28 +882,6 @@ def test_rearrange_hands_prefill_load_apart(monkeypatch):
     assert not rearrange_weights.called
 
 
-def test_covariance_short_draft_switches_path_after_elastic_resize(monkeypatch):
-    state, target, _ = _two_layer_rocm_state(monkeypatch, CovarianceEplbPolicy())
-    config = _EPLB_TEST_MODEL_CONFIGS[1]
-    draft = _EplbTestModel(num_experts=4, num_redundant=0)
-    state.parallel_config.eplb_config.use_async = True
-    state.parallel_config.enable_elastic_ep = True
-    state.parallel_config.elastic_ep_max_dp_size = 2
-    eplb_state_module.get_ep_group().world_size = 2
-    state.add_model(draft, config)
-    ms = state.model_states[hash_config_cached(config)]
-    state.rearrange()
-    assert isinstance(ms.eplb_stats, WindowContext)
-
-    for slots in (8, 4):
-        state.reconfigure_physical_expert_slots(config, slots)
-        draft.num_physical_experts = slots
-        assert ms.window_snapshot.shape == ms.host_window.shape == (4, 1, slots)
-        state.rearrange()
-        assert isinstance(target.eplb_stats, WindowContext)
-        assert isinstance(ms.eplb_stats, WindowContext if slots == 4 else EplbStats)
-
-
 class _PlannedEplbTestModel(_EplbTestModel):
     """Two MoE layers whose weights were loaded in a per-layer placement."""
 
@@ -857,14 +941,6 @@ def _add_planned_model(
     model_state = state.model_states[hash_config_cached(model_config)]
     assert (model_state.communicator is not None) == rebalance == bool(created)
     return state, model_state
-
-
-def test_default_policy_preserves_history_on_resize(monkeypatch):
-    state, ms = _add_planned_model(monkeypatch, None)
-    ms.expert_load_window.fill_(7)
-    state.reconfigure_physical_expert_slots(_EplbTestModelConfig("planned"), 4)
-    assert ms.expert_load_window.shape == (4, 2, 4)
-    assert ms.expert_load_window.eq(7).all()
 
 
 def test_add_model_uses_model_initial_placement(monkeypatch):

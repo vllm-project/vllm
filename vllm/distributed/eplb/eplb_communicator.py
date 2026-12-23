@@ -119,8 +119,6 @@ class EplbCommunicator(ABC):
         ranks this reconfiguration removed. Default is a no-op.
         """
 
-    single_nvlink_domain: bool = False
-
     @property
     def needs_recv_rows(self) -> bool:
         """Whether set_transfer_context must be given every rank's recv rows."""
@@ -887,8 +885,6 @@ class SymmMemEplbCommunicator(EplbCommunicator):
     @property
     def needs_recv_rows(self) -> bool:
         return True
-
-    single_nvlink_domain = True
 
     @property
     def owned_expert_buffer(self) -> list[torch.Tensor]:
