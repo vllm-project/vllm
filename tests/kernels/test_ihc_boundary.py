@@ -12,8 +12,8 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 from vllm.models.hy_v4.nvidia.triton_ihc import triton_ihc_post, triton_ihc_pre
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not ops.hy_v4_ihc_boundary_supported(4, 6144),
-    reason="needs the CUDA hy_v4_ihc_boundary op",
+    not torch.cuda.is_available() or not ops.ihc_boundary_supported(4, 6144),
+    reason="needs the CUDA ihc_boundary op",
 )
 
 HC, MAGNITUDE, HC_EPS, NORM_EPS, VARIANCE_EPS = 4, 2.0, 1e-6, 1e-5, 1e-5
@@ -104,7 +104,7 @@ def _check_boundary(
     if not with_norm:
         norm_weight = None
 
-    new_residual, hidden, gates, _ = ops.hy_v4_ihc_boundary(
+    new_residual, hidden, gates, _ = ops.ihc_boundary(
         residual,
         xa,
         post,
@@ -156,8 +156,8 @@ def test_tma_path_writes_the_two_kernel_residual():
         1025, 6144, offset_views=False
     )
     rest = (weight, scale, base, norm_weight, MAGNITUDE, HC_EPS, NORM_EPS)
-    long = ops.hy_v4_ihc_boundary(residual, xa, post, *rest, VARIANCE_EPS)
-    short = ops.hy_v4_ihc_boundary(
+    long = ops.ihc_boundary(residual, xa, post, *rest, VARIANCE_EPS)
+    short = ops.ihc_boundary(
         residual[:1024], xa[:1024], post[:1024], *rest, VARIANCE_EPS
     )
     assert torch.equal(long[0][:1024], short[0])
@@ -175,10 +175,32 @@ def test_boundary_is_deterministic(num_tokens):
         NORM_EPS,
         VARIANCE_EPS,
     )
-    first = ops.hy_v4_ihc_boundary(*args)
+    first = ops.ihc_boundary(*args)
     for _ in range(3):
-        for a, b in zip(first, ops.hy_v4_ihc_boundary(*args)):
+        for a, b in zip(first, ops.ihc_boundary(*args)):
             torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 8, 64, 1024, 1025])
+def test_post_eps_only_shifts_post_gates(num_tokens):
+    """Small, cooperative, two-kernel and TMA paths add `post_eps` to the post
+    gates only."""
+    xa, residual, post, weight, scale, base, norm_weight = _inputs(
+        num_tokens, 6144, offset_views=False
+    )
+    args = (residual, xa, post, weight, scale, base, norm_weight) + (
+        MAGNITUDE,
+        HC_EPS,
+        NORM_EPS,
+        VARIANCE_EPS,
+    )
+    default = ops.ihc_boundary(*args)
+    shifted = ops.ihc_boundary(*args, post_eps=0.25)
+    assert torch.equal(default[0], shifted[0])
+    assert torch.equal(default[1], shifted[1])
+    torch.testing.assert_close(
+        shifted[2], default[2] - HC_EPS + 0.25, rtol=0, atol=1e-6
+    )
 
 
 @pytest.mark.parametrize("num_tokens", [1, 8, 1024])
@@ -205,8 +227,8 @@ def test_fp8_out_matches_separate_quant(num_tokens, hidden_size, with_post):
         NORM_EPS,
         VARIANCE_EPS,
     )
-    plain = ops.hy_v4_ihc_boundary(*args)
-    fused = ops.hy_v4_ihc_boundary(*args, fp8_out=True)
+    plain = ops.ihc_boundary(*args)
+    fused = ops.ihc_boundary(*args, fp8_out=True)
     assert plain[3] is None
     for a, b in zip(plain[:3], fused[:3]):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
