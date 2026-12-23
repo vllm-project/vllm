@@ -9,7 +9,7 @@ use tonic::Status;
 use url::Url;
 use vllm_chat::MediaContentPart;
 use vllm_chat::multimodal::{
-    MAX_SAMPLE_FPS, MIN_SAMPLE_FPS, MultimodalInput, RawMediaAtPlaceholder,
+    MAX_SAMPLE_FPS, MIN_SAMPLE_FPS, MultimodalInput, RawMedia, RawMediaAtPlaceholder,
 };
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::tensor::WireTensor;
@@ -71,11 +71,11 @@ pub(super) fn from_proto(
     check_inline_kwargs_size(encoded_bytes)?;
 
     let mut preprocessed = Vec::new();
-    let mut raw_at_placeholders = Vec::new();
+    let mut expanded_items = Vec::new();
     for (index, mut item) in media.into_iter().enumerate() {
         match item.source.take() {
             Some(pb::media_item::Source::Expanded(expanded)) => {
-                raw_at_placeholders.push(expanded_from_proto(index, item, expanded)?);
+                expanded_items.push(expanded_from_proto(index, item, expanded)?);
             }
             source => {
                 item.source = source;
@@ -88,8 +88,7 @@ pub(super) fn from_proto(
     }
     Ok(MultimodalInput {
         preprocessed,
-        raw_at_placeholders,
-        raw: Vec::new(),
+        raw: RawMedia::AtPlaceholders(expanded_items),
     })
 }
 
@@ -460,7 +459,10 @@ mod tests {
             "https://example.com/clip.mp4".to_owned(),
         ));
         let kwargs = json_to_proto_struct(&serde_json::json!({"video": {"fps": 1}}));
-        let parts = from_proto(vec![url], kwargs.as_ref()).unwrap().raw;
+        let RawMedia::Unexpanded(parts) = from_proto(vec![url], kwargs.as_ref()).unwrap().raw
+        else {
+            panic!("a raw video should be unexpanded");
+        };
         expect_test::expect![[r#"
             [
                 VideoUrl {
@@ -687,12 +689,14 @@ mod tests {
     fn expanded_media_can_mix_with_preprocessed_features() {
         let input = from_proto(vec![preprocessed(), expanded_image(expanded(5, 4))], None).unwrap();
         assert_eq!(input.preprocessed.len(), 1);
-        assert_eq!(input.raw_at_placeholders.len(), 1);
-        assert!(input.raw.is_empty());
-        assert_eq!(input.raw_at_placeholders[0].placeholder.offset, 5);
-        assert_eq!(input.raw_at_placeholders[0].placeholder.length, 4);
+        let RawMedia::AtPlaceholders(items) = input.raw else {
+            panic!("expanded media should keep its placeholder");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].placeholder.offset, 5);
+        assert_eq!(items[0].placeholder.length, 4);
         assert_eq!(
-            input.raw_at_placeholders[0].expected_mm_hash.as_deref(),
+            items[0].expected_mm_hash.as_deref(),
             Some("content:deadbeef")
         );
     }

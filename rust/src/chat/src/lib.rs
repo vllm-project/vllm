@@ -219,43 +219,35 @@ impl ChatRequestProcessor {
             .backend
             .multimodal_model_info()
             .ok_or(Error::UnsupportedMultimodalRenderer)?;
-        let multimodal::MultimodalInput {
-            preprocessed,
-            raw_at_placeholders,
-            raw,
-        } = media;
-        if !raw_at_placeholders.is_empty() && !raw.is_empty() {
-            return Err(Error::InvalidPreprocessedMultimodal {
-                message: "raw media with a placeholder cannot be mixed with raw media without one"
-                    .to_owned(),
-            });
-        }
+        let multimodal::MultimodalInput { preprocessed, raw } = media;
         let mut features = info.prepare_preprocessed(preprocessed, token_ids.len())?;
-        if !raw_at_placeholders.is_empty() {
-            let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
-            let _permit = self.acquire_media_permit().await;
-            info.append_raw_at_placeholders(
-                &mut features,
-                raw_at_placeholders,
-                token_ids,
-                model_dtype,
-                self.max_model_len,
-                mm_cache,
-            )
-            .await?;
-        }
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
             let _permit = self.acquire_media_permit().await;
-            info.append_multimodal(
-                &mut features,
-                raw,
-                token_ids,
-                model_dtype,
-                self.max_model_len,
-                mm_cache,
-            )
-            .await?;
+            match raw {
+                multimodal::RawMedia::Unexpanded(parts) => {
+                    info.append_multimodal(
+                        &mut features,
+                        parts,
+                        token_ids,
+                        model_dtype,
+                        self.max_model_len,
+                        mm_cache,
+                    )
+                    .await?;
+                }
+                multimodal::RawMedia::AtPlaceholders(items) => {
+                    info.append_raw_at_placeholders(
+                        &mut features,
+                        items,
+                        token_ids,
+                        model_dtype,
+                        self.max_model_len,
+                        mm_cache,
+                    )
+                    .await?;
+                }
+            }
         }
         Ok(Some(features))
     }
@@ -580,7 +572,6 @@ impl ChatLlm {
         if !self.supports_multimodal()
             && self.text.llm().info().allow_missing_mm_embeddings
             && media.raw.is_empty()
-            && media.raw_at_placeholders.is_empty()
             && !media.preprocessed.is_empty()
             && media.preprocessed.iter().all(|feature| feature.is_metadata_only)
         {

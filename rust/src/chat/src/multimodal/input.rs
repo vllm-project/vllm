@@ -16,6 +16,36 @@ pub struct RawMediaAtPlaceholder {
     pub expected_mm_hash: Option<String>,
 }
 
+/// Raw media to fetch and preprocess. One prompt's items are all of one kind:
+/// expanding markers shifts the positions that placeholders declare.
+#[derive(Debug)]
+pub enum RawMedia {
+    /// Media whose markers the worker expands, only in the prompt tokens after
+    /// the last preprocessed range, which are left as they are.
+    Unexpanded(Vec<MediaContentPart>),
+    /// Media whose placeholders are already expanded in the prompt. The worker
+    /// preprocesses the media without re-expanding `token_ids` and validates
+    /// each item's span, mask, tokens, and optional content hash. The items may
+    /// sit anywhere relative to the preprocessed ranges (e.g. partial
+    /// encoder-cache misses).
+    AtPlaceholders(Vec<RawMediaAtPlaceholder>),
+}
+
+impl RawMedia {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Unexpanded(parts) => parts.is_empty(),
+            Self::AtPlaceholders(items) => items.is_empty(),
+        }
+    }
+}
+
+impl Default for RawMedia {
+    fn default() -> Self {
+        Self::Unexpanded(Vec::new())
+    }
+}
+
 /// Media supplied by a frontend handler for an already-tokenized prompt.
 #[derive(Debug, Default)]
 pub struct MultimodalInput {
@@ -23,28 +53,20 @@ pub struct MultimodalInput {
     /// prompt; validated against storage, batching, model, and prompt
     /// constraints.
     pub preprocessed: MmFeatures,
-    /// Raw media whose placeholders are already expanded in the prompt. The
-    /// worker preprocesses the media without re-expanding `token_ids` and
-    /// validates each item's span, mask, tokens, and optional content hash.
-    /// May be mixed with `preprocessed` (e.g. partial encoder-cache misses),
-    /// but not with unexpanded `raw`.
-    pub raw_at_placeholders: Vec<RawMediaAtPlaceholder>,
-    /// Raw media to fetch and preprocess. Their placeholders are expanded only
-    /// in the prompt tokens after the last preprocessed range, which are left
-    /// as they are.
-    pub raw: Vec<MediaContentPart>,
+    /// Raw media to preprocess, which may accompany `preprocessed`.
+    pub raw: RawMedia,
 }
 
 impl MultimodalInput {
     pub fn is_empty(&self) -> bool {
-        self.preprocessed.is_empty() && self.raw_at_placeholders.is_empty() && self.raw.is_empty()
+        self.preprocessed.is_empty() && self.raw.is_empty()
     }
 }
 
 impl From<Vec<MediaContentPart>> for MultimodalInput {
     fn from(raw: Vec<MediaContentPart>) -> Self {
         Self {
-            raw,
+            raw: RawMedia::Unexpanded(raw),
             ..Default::default()
         }
     }

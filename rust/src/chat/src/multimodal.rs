@@ -59,7 +59,7 @@ mod tracker;
 mod video;
 
 use self::expand::{expand_prompt_token_ids, replacement_range};
-pub use self::input::{MultimodalInput, RawMediaAtPlaceholder};
+pub use self::input::{MultimodalInput, RawMedia, RawMediaAtPlaceholder};
 pub(crate) use self::models::register_builtin;
 pub use self::registry::MultimodalRegistry;
 use self::timing::MM_STAGE_TARGET;
@@ -2014,11 +2014,11 @@ mod tests {
         )
         .with_media_concurrency(std::num::NonZeroUsize::MIN);
         let media = MultimodalInput {
-            raw_at_placeholders: vec![RawMediaAtPlaceholder {
+            raw: RawMedia::AtPlaceholders(vec![RawMediaAtPlaceholder {
                 part: png_640x480(),
                 placeholder: expanded[0].mm_position.clone(),
                 expected_mm_hash: None,
-            }],
+            }]),
             ..Default::default()
         };
 
