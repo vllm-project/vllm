@@ -178,6 +178,13 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
         ):
             if getattr(parallel, size) != 1:
                 raise NotImplementedError(f"DSpine2 requires {size} == 1.")
+        # A remote prefix can skip the rows needed to seed both GDN convolutions.
+        # PP auxiliary-state relay only covers the current forward pass.
+        transfer = vllm_config.kv_transfer_config
+        if transfer is not None and transfer.is_kv_consumer:
+            raise NotImplementedError(
+                "DSpine2 cannot restore GDN input history from remote KV."
+            )
         if parallel.tensor_parallel_size != spec.draft_tensor_parallel_size:
             raise NotImplementedError("DSpine2 requires matching target and draft TP.")
         cache = vllm_config.cache_config

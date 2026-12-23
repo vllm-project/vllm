@@ -272,6 +272,34 @@ def test_dspine_lm_head_must_allow_direct_weight_reads():
         check_dspine_lm_head(SimpleNamespace(quant_method=object()))
 
 
+@pytest.mark.parametrize(
+    "pp, dp, reason",
+    [
+        (2, 1, "pipeline_parallel_size"),
+        (1, 2, "data_parallel_size"),
+        (1, 1, "GDN input history"),
+    ],
+)
+def test_dspine2_needs_local_target_state(pp, dp, reason):
+    from vllm.config.kv_transfer import KVTransferConfig
+
+    parallel = SimpleNamespace(
+        pipeline_parallel_size=pp,
+        data_parallel_size=dp,
+        decode_context_parallel_size=1,
+        prefill_context_parallel_size=1,
+    )
+    config = SimpleNamespace(
+        parallel_config=parallel,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeConnectorV2",
+            kv_role="kv_producer" if pp == 2 else "kv_consumer",
+        ),
+    )
+    with pytest.raises(NotImplementedError, match=reason):
+        DSpine2SpeculatorConfig(SimpleNamespace()).verify_and_update_config(config)
+
+
 def test_dspine2_aux_layers():
     config = DSpine2SpeculatorConfig
     assert config.aux_layers == (20, 24, 28, 32, 34, 36, 38)
@@ -607,7 +635,18 @@ def test_b8_commits_only_verified_rows(offset):
     assert seen["h_prev"][:, 0].tolist() == last.tolist()
     assert seen["gdn_state_slots"][34].tolist() == (last + 1).tolist()
     assert seen["gdn_bnd_valid"][0].tolist() == [False, False, True]
-    assert seen["gdn_bnd_x"][38][:, -1, 0].tolist() == (last + 6).tolist()
+    # Tencent captures the next attention input for each feature, but
+    # linear_attn's own input for GDN. Layer 34 precedes the last feature.
+    assert (
+        seen["aux_prev"][:, :, 0].tolist()
+        == (last[:, None] + torch.tensor([0, 1, 2, 3, 5])).tolist()
+    )
+    for lid, tap in ((34, 4), (38, 6)):
+        for row, end in enumerate(last.tolist()):
+            count = min(row + 1, 3)
+            assert seen["gdn_bnd_x"][lid][row, -count:, 0].tolist() == list(
+                range(end + tap + 1 - count, end + tap + 1)
+            )
     # A padded row and an unfinished prefill must not produce tokens. Only
     # the prefill row can advance request history.
     before = spec._bnd[34].clone()
