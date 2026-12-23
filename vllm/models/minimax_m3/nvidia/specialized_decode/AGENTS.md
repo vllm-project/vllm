@@ -204,9 +204,9 @@ Mix rules (every mix `select` returns is correct):
 
 The kernel build (`KernelContext.build`, from the first kernel stage's
 `warm_up`) is collective and fail closed: peer memory first in a fixed order,
-then the CuTe DSL kernel modules, then the instances; after each phase the ranks agree
-(MIN over the TP CPU group), and a stage that failed anywhere runs stock
-everywhere (logged). The agreement on the stages to build comes before any
+then the CuTe DSL kernel modules, then the instances; after each phase the
+ranks agree (MIN over the TP CPU group), and a stage that failed anywhere runs
+stock everywhere (logged). The agreement on the stages to build comes before any
 collective: a rank-local failure (a failed kernel compile) drops those stages
 everywhere instead of sizing the collectives differently.
 
@@ -223,17 +223,14 @@ everywhere instead of sizing the collectives differently.
 3. Build in `KernelContext.build` (peer memory in the fixed-order phase,
    compiles in the local phase), never inside a capture. Size its grid from
    the live SM count (`kernels/geometry.py` holds every SM-count dependent
-   choice); a grid whose CTAs spin on each
-   other or on a co-running grid must pass `_arch.check_persistent_grid` /
-   `check_co_resident` with the runtime's occupancy (clusters:
-   `cudaOccupancyMaxActiveClusters`) at build, or it can deadlock.
+   choice); a grid whose CTAs spin on each other or on a co-running grid must
+   pass `_arch.check_persistent_grid` / `check_co_resident` with the runtime's
+   occupancy (clusters: `cudaOccupancyMaxActiveClusters`) at build, or it can
+   deadlock.
 4. Add it to `kernel_stage_lists` (ahead of the stock stage). Weight
    addresses may be bound at build (sleep mode is refused).
 5. Write it in CuTe DSL and compile every variant the stage uses at build,
    never inside a capture.
-
-Swapping a stage never changes the stock path: with the switch off nothing in
-this package runs.
 
 ## Serving
 
