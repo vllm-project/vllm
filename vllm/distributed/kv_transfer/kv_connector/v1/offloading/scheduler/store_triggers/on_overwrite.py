@@ -413,7 +413,8 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
             [chunk.key for chunk in chunks], positions, None
         )
         if store_output is None:
-            logger.warning("Cannot store %d overwritten chunks", len(chunks))
+            logger.debug("Cannot store %d overwritten chunks", len(chunks))
+            sink.record_allocation_failure()
             return
         accepted_keys = set(store_output.keys_to_store)
         accepted = [
