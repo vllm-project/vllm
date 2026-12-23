@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -183,6 +184,7 @@ def test_scheduler_admission_publishes_completion_and_preserves_h2d_pin(
     scheduler._dtype = SimpleNamespace(itemsize=4)
     scheduler._pending_loads = {}
     scheduler._pending_saves = {}
+    scheduler._fallback_inputs = {}
     scheduler._load_acks = {}
     scheduler._next_transfer_id = 0
     scheduler._expected_load_reports = load_reports
@@ -313,7 +315,7 @@ def test_shutdown_drains_prefetch_and_releases_ready_reservations():
 
 
 @pytest.fixture
-def indexed_scheduler(tmp_path, request, monkeypatch):
+def indexed_scheduler(tmp_path, request):
     """Real local config, mmap, index, executor and scheduler."""
     from transformers import LlamaConfig
 
@@ -328,7 +330,6 @@ def indexed_scheduler(tmp_path, request, monkeypatch):
         ECTieringScheduler,
     )
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     model_path = tmp_path / "model"
     LlamaConfig(
         architectures=["LlamaForCausalLM"],
@@ -347,6 +348,7 @@ def indexed_scheduler(tmp_path, request, monkeypatch):
         ec_transfer_config=ECTransferConfig(
             ec_connector="ECTieringConnector",
             ec_role="ec_both",
+            ec_connector_extra_config={"ec_cpu_bytes": 1 << 20},
         ),
     )
     ec_config = config.ec_transfer_config
@@ -704,21 +706,88 @@ def test_admission_retry_holds_one_image_and_recomputes_the_other(indexed_schedu
     assert primary.alloc("pressure", primary._region.num_blocks) is not None
 
 
+def _wait_for_admission(scheduler, request):
+    deadline = time.monotonic() + 10
+    while not scheduler.ensure_cache_available(request, 0):
+        if time.monotonic() >= deadline:
+            pytest.fail(f"Cache admission timed out for request {request.request_id!r}")
+        time.sleep(0.001)
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["stored", "write-in-flight"])
+def test_reset_prevents_promotion_of_old_writes(indexed_scheduler, pending):
+    scheduler = indexed_scheduler
+    manager = scheduler._tiering_manager
+    primary = scheduler._primary
+
+    def save(value):
+        entry = primary.alloc("saved", 2, (2, 32))
+        for view in primary.block_views(entry.block_ids):
+            view[:] = bytes([value]) * len(view)
+        primary.mark_ready("saved")
+        manager.register_cpu_save("saved", "image", 2)
+        manager.on_cpu_save_completed("saved")
+
+    old_key = build_ec_cache_key(manager._namespace_digest, "saved", "image", 2, 128)
+    save(1)
+    if not pending:
+        scheduler._filesystem.drain()
+        manager.poll()
+    scheduler.reset()
+    scheduler._filesystem.drain()
+    manager.poll()
+
+    request = image_request("saved")
+    scheduler.on_new_request(request)
+    _wait_for_admission(scheduler, request)
+    assert scheduler._filesystem.contains(old_key)
+    assert not scheduler.has_cache_item("saved")
+    scheduler.request_finished(request)
+
+    # A new save under the same identifier must still survive CPU eviction.
+    save(2)
+    scheduler._filesystem.drain()
+    manager.poll()
+    scheduler._cache.reset()
+    request = image_request("saved")
+    scheduler.on_new_request(request)
+    _wait_for_admission(scheduler, request)
+    assert scheduler.has_cache_item("saved")
+    entry = primary.get("saved")
+    assert b"".join(primary.block_views(entry.block_ids)) == bytes([2]) * 128
+    scheduler.request_finished(request)
+
+
+@pytest.mark.parametrize(
+    "completed", [False, True], ids=["read-in-flight", "prefetched"]
+)
 def test_cache_reset_during_filesystem_read_keeps_admission_working(
-    indexed_scheduler,
+    indexed_scheduler, completed
 ):
     scheduler = indexed_scheduler
     primary = scheduler._primary
     request = image_request("A")
     scheduler.on_new_request(request)
     assert scheduler._tiering_manager._pending_reads
+    if completed:
+        scheduler._filesystem.drain()
+        scheduler._tiering_manager.poll()
+        assert scheduler.has_cache_item("A")
     scheduler.reset()
     scheduler._filesystem.drain()
-    scheduler.ensure_cache_available(request, 0, set())
-    scheduler._filesystem.drain()
-    assert scheduler.ensure_cache_available(request, 0, set())
+    _wait_for_admission(scheduler, request)
+    assert primary.get("A") is None
     scheduler.request_finished(request)
     assert primary.alloc("pressure", primary._region.num_blocks) is not None
+
+
+def test_waiting_request_hold_does_not_keep_engine_stepping(indexed_scheduler):
+    scheduler = indexed_scheduler
+    scheduler._primary.alloc("C", 2, (2, 32))
+    scheduler._primary.mark_ready("C")
+    scheduler.on_new_request(image_request("C", request_id="waiting"))
+    assert not scheduler._primary.get("C").evictable
+    assert not scheduler.has_pending_push_work()
 
 
 def test_cpu_full_is_feature_miss_but_submitted_read_stays_pending(

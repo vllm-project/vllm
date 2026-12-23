@@ -54,25 +54,11 @@ try:
 except ImportError as e:
     logger.warning("Failed to import from amdsmi with %r", e)
 
-try:
-    import vllm._C  # noqa: F401
-except ModuleNotFoundError:
-    # vllm._C only holds the Octave KV cache kernels on ROCm and is not built
-    # unless gfx942 or gfx1100 is targeted.
-    pass
-except ImportError as e:
-    logger.warning("Failed to import from vllm._C with %r", e)
-
 # import custom ops, trigger op registration
 try:
-    import vllm._C_stable_libtorch  # noqa: F401
+    import vllm._C  # noqa: F401
 except ImportError as e:
-    logger.warning("Failed to import from vllm._C_stable_libtorch with %r", e)
-
-try:
-    import vllm._rocm_C  # noqa: F401
-except ImportError as e:
-    logger.warning("Failed to import from vllm._rocm_C with %r", e)
+    logger.warning("Failed to import from vllm._C with %r", e)
 
 # Models not supported by ROCm.
 _ROCM_UNSUPPORTED_MODELS: list[str] = []
@@ -393,7 +379,7 @@ def get_cdna_version() -> int:
 
 
 def get_rdna_version() -> float:
-    """RDNA generation of the current GPU: 3.5 (gfx1151), 3.0 (other gfx11),
+    """RDNA generation of the current GPU: 3.5 (gfx115x), 3.0 (other gfx11),
     4.0 (gfx12) or 0.0 when the GPU is not RDNA.
 
     Compare against ranges, e.g. `3 <= get_rdna_version() < 4` for RDNA3 and
@@ -402,7 +388,7 @@ def get_rdna_version() -> float:
     """
     if on_rdna4():
         return 4.0
-    if on_gfx1151():
+    if on_gfx115x():
         return 3.5
     if on_gfx11():
         return 3.0
@@ -542,11 +528,15 @@ def _get_backend_priorities(
             ]
 
     backends = []
+    if on_gfx115x():
+        backends.append(AttentionBackendEnum.ROCM_RDNA_ATTN)
     # Keep ROCM_ATTN disabled for KV connectors until connector transfer
     # semantics are validated for its asymmetric native K/V cache views.
     if not use_kv_connector:
         backends.append(AttentionBackendEnum.ROCM_ATTN)
     if rocm_aiter_ops.is_mha_enabled():
+        if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+            backends.insert(0, AttentionBackendEnum.ROCM_AITER_FA_GLUON)
         backends.append(AttentionBackendEnum.ROCM_AITER_FA)
     if is_aiter_found_and_supported():
         backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
@@ -696,19 +686,6 @@ class RocmPlatform(Platform):
         from vllm.model_executor.amd_kernels_routes import serving_transient_bytes
 
         return serving_transient_bytes(vllm_config.kernel_config.amd_kernels)
-
-    @classmethod
-    def import_kernels(cls) -> None:
-        """Import ROCm-specific kernels."""
-        import contextlib
-
-        # vllm._C is imported at module load, where its absence is expected.
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C_stable_libtorch  # noqa: F401
-
-        # Import ROCm-specific extension
-        with contextlib.suppress(ImportError):
-            import vllm._rocm_C  # noqa: F401
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
@@ -1172,6 +1149,9 @@ class RocmPlatform(Platform):
         model_config = vllm_config.model_config
         if model_config is not None and model_config.quantization is None:
             compilation_config.enable_custom_op_by_default("rms_norm_gated")
+
+        if vllm_config.attention_config.sparse_mla_shard_q_min_avg_context is None:
+            vllm_config.attention_config.sparse_mla_shard_q_min_avg_context = 4096
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
