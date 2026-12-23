@@ -33,6 +33,21 @@ class StoreJobSink(Protocol):
     it.
     """
 
+    # The engine step this sink belongs to.
+    current_step: int
+
+    # The trigger whose jobs this sink takes.
+    @property
+    def trigger(self) -> StoreTrigger:
+        """The trigger of the handler that builds jobs through this sink."""
+        ...
+
+    @property
+    def bucketing_step(self) -> int:
+        """The engine step the worker submits this sink's jobs at, so the
+        step a store rule is evaluated against when splitting an offer."""
+        ...
+
     def get_cached_block_ids(
         self, block_hash: BlockHash, group_ids: list[int]
     ) -> list[int] | None:
@@ -92,8 +107,15 @@ class StoreJobSink(Protocol):
         *,
         fenced_block_ids: list[int] | None = None,
         deferred_fence_block_ids: list[int] | None = None,
+        record_step: int | None,
     ) -> None:
-        """Track the accepted keys and their positions in transfer order."""
+        """Track the accepted keys and their positions in transfer order.
+
+        `record_step` is the scheduler step that wrote the copied data, or
+        `None` when the data was written outside this engine (a completed
+        load). A guess there changes a fence, so it has no default.
+
+        """
         ...
 
 
@@ -111,6 +133,11 @@ class StoreTriggerHandler(ABC):
 
     # The trigger that this handler serves.
     trigger: ClassVar[StoreTrigger]
+
+    # Steps between this handler building a job and the worker submitting
+    # it. The default is the conservative same-step estimate: classifying
+    # a chunk younger than it is only keeps a fence it could have lost.
+    submission_offset: int = 0
 
     def __init__(
         self,

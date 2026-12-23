@@ -41,7 +41,8 @@ class JobSnapshot(NamedTuple):
 @dataclass(slots=True)
 class Job:
     requests: list[Request]
-    fence: ComputeFence
+    # None when the copy needs no order against the compute stream.
+    fence: ComputeFence | None
     submitted_at: float
     lock: threading.Lock = field(default_factory=threading.Lock)
     handles: list[_Handle] = field(default_factory=list)

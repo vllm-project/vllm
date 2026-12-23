@@ -88,7 +88,11 @@ def _allocate_kv_caches(
     )
 
 
-def _single_rank_vllm_config(total_kv_heads: int):
+def _single_rank_vllm_config(
+    total_kv_heads: int,
+    max_concurrent_batches: int = 1,
+    speculative_config=None,
+):
     """A one-rank (TP=1) parallel config, as canonical mappings are derived
     from it."""
     vllm_config = MagicMock()
@@ -100,6 +104,8 @@ def _single_rank_vllm_config(total_kv_heads: int):
     parallel_config.world_size = 1
     parallel_config.rank = 0
     vllm_config.model_config.get_total_num_kv_heads.return_value = total_kv_heads
+    vllm_config.max_concurrent_batches = max_concurrent_batches
+    vllm_config.speculative_config = speculative_config
     return vllm_config
 
 
@@ -110,6 +116,8 @@ def _make_worker(
     canonical_layout: bool = False,
     config_replicated_layout: bool = True,
     store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,),
+    max_concurrent_batches: int = 1,
+    speculative_config=None,
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -129,10 +137,14 @@ def _make_worker(
 
     worker = OffloadingConnectorWorker(
         spec=spec,
-        vllm_config=_single_rank_vllm_config(NUM_KV_HEADS),
+        vllm_config=_single_rank_vllm_config(
+            NUM_KV_HEADS, max_concurrent_batches, speculative_config
+        ),
         kv_cache_config=kv_cache_config,
     )
     worker.worker = MagicMock()
+    # The mock stands in for a worker that declares wait_for_compute.
+    worker._store_fence_optional = True
 
     page_size = 128
     tensor = torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=DEVICE_TYPE)
@@ -152,6 +164,8 @@ def _store_metadata(
     src_block_id: int = 0,
     dst_spec: LoadStoreSpec | None = None,
     jobs_to_flush: set[int] | None = None,
+    record_step: int | None = None,
+    step: int = 0,
 ) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={},
@@ -162,13 +176,17 @@ def _store_metadata(
                     [src_block_id], group_sizes=(1,), block_indices=(0,)
                 ),
                 dst_spec=dst_spec if dst_spec is not None else LoadStoreSpec(),
+                record_step=record_step,
             )
         },
         jobs_to_flush=jobs_to_flush,
+        current_step=step,
     )
 
 
-def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetadata:
+def _load_metadata(
+    job_id: int, sync: bool = False, step: int = 0
+) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={
             job_id: TransferJob(
@@ -176,14 +194,18 @@ def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetada
                 src_spec=LoadStoreSpec(),
                 dst_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
                 sync=sync,
+                record_step=None,
             )
         },
         store_jobs={},
+        current_step=step,
     )
 
 
-def _empty_metadata() -> OffloadingConnectorMetadata:
-    return OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
+def _empty_metadata(step: int = 0, jobs_to_flush: set[int] | None = None):
+    return OffloadingConnectorMetadata(
+        load_jobs={}, store_jobs={}, jobs_to_flush=jobs_to_flush, current_step=step
+    )
 
 
 def _offloading_config(rank: int = 0) -> OffloadingConfig:
@@ -1057,6 +1079,62 @@ def test_a_flush_makes_compute_wait_on_the_device_and_not_the_host():
     worker.worker.wait.assert_not_called()
 
 
+def test_a_preemption_spill_fences_only_the_warm_tail_on_the_stream():
+    """A flushed spill's cold prefix copies with no stream wait and its warm
+    tail waits on the compute stream, at the copy stream itself.
+
+    The assertion sits below the connector and below the CPU handler: the
+    handler plans real copy ops and only the device stream is a spy, so a
+    handler that dropped both waits fails here.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
+
+    class _Batch(SimpleNamespace):
+        @property
+        def capacity(self) -> int:
+            return len(self.src_ptrs)
+
+    def new_batch(num_ops: int):
+        return _Batch(
+            src_ptrs=np.zeros(num_ops, dtype=np.uint64),
+            dst_ptrs=np.zeros(num_ops, dtype=np.uint64),
+            sizes=np.zeros(num_ops, dtype=np.uint64),
+        )
+
+    engine = MagicMock()
+    engine.new_batch.side_effect = new_batch
+    engine.new_stream.side_effect = lambda: MagicMock()
+    runtime = MagicMock(spec=DeviceRuntime)
+    runtime.create_copy_engine.return_value = engine
+
+    connector_worker, _ = _make_worker(_kv_cache_config(1), max_concurrent_batches=2)
+    cpu_worker = _cpu_worker(connector_worker, runtime=runtime)
+    connector_worker.worker = cpu_worker
+
+    metadata = _store_metadata(90, record_step=2, step=5, jobs_to_flush={90, 91})
+    metadata.store_jobs[90].dst_spec = CPULoadStoreSpec([1])
+    metadata.store_jobs[91] = TransferJob(
+        req_id="req",
+        src_spec=GPULoadStoreSpec([1], group_sizes=(1,), block_indices=(0,)),
+        dst_spec=CPULoadStoreSpec([2]),
+        record_step=5,
+    )
+
+    connector_worker.handle_preemptions(metadata)
+
+    transfers = cpu_worker._store_handler._job_transfers
+    assert set(transfers) == {90, 91}
+    # Cold prefix: written three steps back, past the lag of two.
+    transfers[90].stream.wait_for_compute.assert_not_called()
+    # Warm tail: written by the step still in flight.
+    transfers[91].stream.wait_for_compute.assert_called_once()
+
+
 def test_the_flush_copy_goes_out_before_the_background_ones():
     """A flush copy must not queue behind work submitted earlier."""
     worker, _ = _make_worker(_kv_cache_config(1))
@@ -1102,6 +1180,62 @@ def test_a_flushed_load_job_makes_compute_wait():
     worker.worker.wait.assert_not_called()
 
 
+def test_a_store_waits_for_a_load_that_reads_its_cpu_chunk():
+    """Only a reset hands one CPU chunk to a store and an in-flight load."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+    worker, _ = _make_worker(_kv_cache_config(1))
+    load_metadata = _load_metadata(78)
+    load_metadata.load_jobs[78].src_spec = CPULoadStoreSpec([3])
+    worker.start_kv_transfers(load_metadata)
+    metadata = _store_metadata(79, dst_spec=CPULoadStoreSpec([3]), jobs_to_flush={79})
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.wait.assert_called_once_with({78})
+    # The store copy still goes out, after the wait.
+    assert [c.args[0] for c in worker.worker.submit_store.call_args_list] == [79]
+    names = [c[0] for c in worker.worker.mock_calls]
+    assert names.index("wait") < names.index("submit_store")
+
+
+def test_a_deferred_store_waits_for_a_load_that_reads_its_cpu_chunk():
+    """A cold deferred store takes the same wait as a flushed one."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+    worker, _ = _make_worker(_kv_cache_config(1))
+    load_metadata = _load_metadata(84)
+    load_metadata.load_jobs[84].src_spec = CPULoadStoreSpec([3])
+    worker.start_kv_transfers(load_metadata)
+    worker.prepare_store_kv(_store_metadata(85, dst_spec=CPULoadStoreSpec([3])))
+
+    worker.handle_preemptions(_empty_metadata())
+
+    assert worker.worker is not None
+    worker.worker.wait.assert_called_once_with({84})
+    assert [c.args[0] for c in worker.worker.submit_store.call_args_list] == [85]
+    names = [c[0] for c in worker.worker.mock_calls]
+    assert names.index("wait") < names.index("submit_store")
+
+
+def test_a_store_skips_the_wait_when_no_load_reads_its_cpu_chunk():
+    """Disjoint chunks keep the steady-state path free of host waits."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+    worker, _ = _make_worker(_kv_cache_config(1))
+    load_metadata = _load_metadata(86)
+    load_metadata.load_jobs[86].src_spec = CPULoadStoreSpec([4])
+    worker.start_kv_transfers(load_metadata)
+    metadata = _store_metadata(87, dst_spec=CPULoadStoreSpec([5]), jobs_to_flush={87})
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.wait.assert_not_called()
+    assert [c.args[0] for c in worker.worker.submit_store.call_args_list] == [87]
+
+
 def test_make_compute_wait_covers_only_the_flush_jobs():
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.prepare_store_kv(_store_metadata(50))
@@ -1117,9 +1251,9 @@ def test_make_compute_wait_covers_only_the_flush_jobs():
 @pytest.mark.parametrize(
     ("jobs_to_flush", "expected"),
     [
-        ({59, 60, 62}, [("wait", {59}), ("submit", 62), ("wait", {60, 62})]),
+        ({59, 60, 62}, [("submit", 62), ("wait", {59}), ("wait", {60, 62})]),
         ({60, 62}, [("submit", 62), ("wait", {60, 62})]),
-        ({58, 60, 62}, [("wait", {58}), ("submit", 62), ("wait", {60, 62})]),
+        ({58, 60, 62}, [("submit", 62), ("wait", {58}), ("wait", {60, 62})]),
     ],
     ids=["async-load", "stores-only", "sync-load"],
 )
@@ -1130,7 +1264,7 @@ def test_flushed_loads_are_fenced_before_current_stores(
     worker, _ = _make_worker(_kv_cache_config(1))
     events: list[tuple[str, object]] = []
     assert worker.worker is not None
-    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+    worker.worker.submit_store.side_effect = lambda job_id, *_, **__: (
         events.append(("submit", job_id)) or True
     )
     worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
@@ -1162,7 +1296,7 @@ def test_preemption_stores_submit_in_handle_preemptions(
     )
     events: list[tuple[str, object]] = []
     assert worker.worker is not None
-    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+    worker.worker.submit_store.side_effect = lambda job_id, *_, **__: (
         events.append(("submit_store", job_id)) or True
     )
     worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
@@ -1773,3 +1907,167 @@ def test_register_packed_canonical_layout_boundaries():
     assert (
         _validate_tiering_canonical(register(KVCacheLayout.LBNHC, mla, 1, [2])) is True
     )
+
+
+# ---------------------------------------------------------------------------
+# Store ordering: when a store copy may skip the compute stream
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "lag,record_step,step,skips",
+    [
+        # The step that built the job: the copy must wait for that forward.
+        (1, 5, 5, False),
+        # The engine already consumed step 4's output when it scheduled step 5.
+        (1, 4, 5, True),
+        (2, 4, 5, False),
+        (2, 3, 5, True),
+        # A chunk that a completed load brought in was written by no step.
+        (2, None, 5, True),
+    ],
+)
+def test_store_skips_the_compute_wait_once_the_lag_passed(
+    lag: int, record_step: int | None, step: int, skips: bool
+):
+    worker, _ = _make_worker(_kv_cache_config(1), max_concurrent_batches=lag)
+
+    worker.prepare_store_kv(_store_metadata(21, record_step=record_step, step=step))
+    worker.start_kv_transfers(_empty_metadata(step))
+
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_called_once()
+    # The fenced call is the legacy one: no keyword reaches the worker.
+    kwargs = worker.worker.submit_store.call_args.kwargs
+    assert kwargs.get("wait_for_compute", True) is not skips
+
+
+def test_a_drafter_adds_a_step_of_lag():
+    """The drafter of step K - N runs after the output the engine waited for."""
+    worker, _ = _make_worker(
+        _kv_cache_config(1), max_concurrent_batches=1, speculative_config=MagicMock()
+    )
+    assert worker._store_lag == 2
+
+    worker.prepare_store_kv(_store_metadata(22, record_step=4, step=5))
+    worker.start_kv_transfers(_empty_metadata(5))
+
+    assert worker.worker is not None
+    assert (
+        worker.worker.submit_store.call_args.kwargs.get("wait_for_compute", True)
+        is True
+    )
+
+
+@pytest.mark.parametrize(("record_step", "skips"), [(3, True), (4, False)])
+def test_cold_store_skips_the_compute_wait_at_the_default_lag(record_step, skips):
+    """At the default lag of two, data written two steps before the
+    submission needs no fence; one step before still does."""
+    worker, _ = _make_worker(_kv_cache_config(1), max_concurrent_batches=2)
+    assert worker._store_lag == 2
+
+    worker.prepare_store_kv(_store_metadata(21, record_step=record_step, step=5))
+    worker.start_kv_transfers(_empty_metadata(5))
+
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_called_once()
+    kwargs = worker.worker.submit_store.call_args.kwargs
+    assert kwargs.get("wait_for_compute", True) is not skips
+
+
+def test_store_submissions_put_no_tail_copies_first():
+    """Cold copies submit before fenced ones: the copies share one transfer
+    stream, so a fenced copy enqueued first delays the rest."""
+    worker, _ = _make_worker(_kv_cache_config(1), max_concurrent_batches=2)
+    events: list[int] = []
+    assert worker.worker is not None
+    worker.worker.submit_store.side_effect = lambda job_id, *_, **__: (
+        events.append(job_id) or True
+    )
+
+    # 60 is fenced at the submission step, 61 is not; 60 was queued first.
+    worker.prepare_store_kv(_store_metadata(60, record_step=4, step=5))
+    worker.prepare_store_kv(_store_metadata(61, record_step=2, step=5))
+    worker.handle_preemptions(_empty_metadata(5))
+
+    assert events == [61, 60]
+
+
+def test_a_drafter_fences_even_the_bulk_stamp():
+    """At lag 3 every stand-in stamp, including the preemption bulk's K-2,
+    still fences: the speculative lag bump is the safety net against a
+    horizon that over-reports."""
+    worker, _ = _make_worker(
+        _kv_cache_config(1), max_concurrent_batches=2, speculative_config=MagicMock()
+    )
+    assert worker._store_lag == 3
+
+    worker.prepare_store_kv(_store_metadata(22, record_step=3, step=5))
+    worker.start_kv_transfers(_empty_metadata(5))
+
+    assert worker.worker is not None
+    assert (
+        worker.worker.submit_store.call_args.kwargs.get("wait_for_compute", True)
+        is True
+    )
+
+
+def test_flushed_stores_submit_no_tail_copies_first():
+    """The flushed batch is one cold-first sort over deferred and metadata
+    jobs, so a warm flushed job queued first does not delay the cold ones."""
+    worker, _ = _make_worker(_kv_cache_config(1), max_concurrent_batches=2)
+    events: list[int] = []
+    assert worker.worker is not None
+    worker.worker.submit_store.side_effect = lambda job_id, *_, **__: (
+        events.append(job_id) or True
+    )
+
+    # 60 is fenced at the submission step; 61 and 62 are not. 60 and 61 are
+    # deferred-and-flushed, 62 is flushed straight from the metadata.
+    worker.prepare_store_kv(_store_metadata(60, record_step=4, step=5))
+    worker.prepare_store_kv(_store_metadata(61, record_step=2, step=5))
+    metadata = _store_metadata(62, record_step=2, step=5, jobs_to_flush={60, 61, 62})
+    worker.handle_preemptions(metadata)
+
+    assert events == [61, 62, 60]
+
+
+def test_the_fence_keyword_is_the_opt_in():
+    """A worker's submit_store declares wait_for_compute or it does not."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        _accepts_unfenced_stores,
+    )
+
+    class LegacyWorker:
+        def submit_store(self, job_id, device_ptrs, dst_spec) -> bool:
+            return True
+
+    class ModernWorker(LegacyWorker):
+        def submit_store(
+            self, job_id, device_ptrs, dst_spec, *, wait_for_compute=True
+        ) -> bool:
+            return True
+
+    class NativeWorker:
+        # A native callable without signature metadata: inspect.signature
+        # raises ValueError on it instead of describing a parameter list.
+        submit_store = dict
+
+    assert not _accepts_unfenced_stores(LegacyWorker())
+    assert _accepts_unfenced_stores(ModernWorker())
+    assert not _accepts_unfenced_stores(NativeWorker())
+
+
+def test_a_worker_without_the_keyword_keeps_the_legacy_call():
+    """A cold store to a legacy worker calls submit_store without the
+    keyword, so the old signature keeps working and the copy stays fenced."""
+    from unittest.mock import ANY
+
+    worker, _ = _make_worker(_kv_cache_config(1), max_concurrent_batches=2)
+    worker._store_fence_optional = False
+
+    worker.prepare_store_kv(_store_metadata(21, record_step=3, step=5))
+    worker.start_kv_transfers(_empty_metadata(5))
+
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_called_once_with(21, ANY, ANY)

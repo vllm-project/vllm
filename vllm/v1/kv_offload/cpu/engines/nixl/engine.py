@@ -82,7 +82,8 @@ class NixlCopyStream(CopyStream):
                 raise RuntimeError("stream already in flight")
             self._job = None
             self._state = None
-        assert self._fence is not None, "wait_for_compute must precede submit"
+        # A store whose data is old enough skips wait_for_compute(), so the
+        # fence may be None: the posting thread posts without a fence wait.
         self._job = Job(
             [] if num_ops == 0 else self._engine.plan(batch, num_ops),
             self._fence,
