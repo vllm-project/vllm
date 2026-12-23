@@ -743,6 +743,13 @@ vllm bench serve \
     --max-concurrency 512
 ```
 
+By default, `openai-audio` sends streaming requests. To measure the cost of
+timestamping, add `--audio-timestamp-granularities word` (or `segment`), which
+sends a non-streaming `verbose_json` request. Compare it against
+`--audio-response-format verbose_json`, the same non-streaming request without
+timestamps. TTFT and ITL are not meaningful for non-streaming requests; compare
+E2EL and RTFx instead.
+
 #### Responses API Benchmark
 
 The `openai-responses` backend benchmarks vLLM's

@@ -85,15 +85,11 @@ class RequestFuncInput:
     # uses this list directly and skips building messages from `prompt` and
     # `multi_modal_content`.
     chat_messages: list[dict[str, Any]] | None = None
-    # For the openai-audio backend: when set, request `verbose_json` timestamps
-    # at these granularities (e.g. ["word"]). Forces a non-streaming request
-    # because the server rejects streaming `verbose_json`.
+    # openai-audio only: timestamp granularities to request (implies a
+    # non-streaming `verbose_json` request).
     audio_timestamp_granularities: list[str] | None = None
-    # For the openai-audio backend: explicit `response_format` ("json" or
-    # "verbose_json"). "verbose_json" switches to the non-streaming request
-    # path; without timestamp granularities it is the no-timestamp baseline for
-    # isolating the cost of timestamping. Leave None for the default streaming
-    # behavior.
+    # openai-audio only: transcription `response_format`; `verbose_json` is
+    # sent non-streaming.
     audio_response_format: str | None = None
 
 
@@ -732,18 +728,8 @@ async def async_request_openai_audio(
     api_url = request_func_input.api_url
     _validate_api_url(api_url, "OpenAI Audio API", {"transcriptions", "translations"})
 
-    # Resolve response_format + streaming.
-    #   * --audio-timestamp-granularities: timestamps are only returned on the
-    #     non-streaming `verbose_json` path, so requesting them implies
-    #     verbose_json.
-    #   * --audio-response-format: pick the transcription format explicitly.
-    # Streaming is only forced OFF when the server cannot stream the request:
-    # `verbose_json` (server rejects streaming verbose_json) or when timestamps
-    # are requested (which imply verbose_json). `json`/`text` stream normally,
-    # matching the server. The non-streaming, no-timestamp baseline is therefore
-    # `--audio-response-format verbose_json` (without granularities): it holds
-    # the streaming variable fixed against the timestamp run while doing no
-    # timestamp work.
+    # Timestamps are only returned by `verbose_json`, which the server cannot
+    # stream, so requesting them implies a non-streaming `verbose_json` request.
     granularities = request_func_input.audio_timestamp_granularities or []
     want_timestamps = bool(granularities)
     response_format = request_func_input.audio_response_format
@@ -811,15 +797,12 @@ async def async_request_openai_audio(
                 url=api_url, data=form, headers=headers
             ) as response:
                 if response.status == 200 and not stream:
-                    # Non-streaming (`verbose_json`): a single JSON body, no SSE
-                    # deltas. TTFT/ITL are not meaningful here (there is only
-                    # one response), so set ttft == latency and leave itl empty.
+                    # A single JSON body without token usage: TTFT equals
+                    # latency, and output tokens are counted from the text.
                     body = await response.json()
                     output.generated_text = body.get("text", "") or ""
                     output.latency = time.perf_counter() - st
                     output.ttft = output.latency
-                    # No token usage on this path; serve.py falls back to
-                    # tokenizing `generated_text` for output-token counts.
                     output.success = True
                 elif response.status == 200:
                     first_chunk_received = False
