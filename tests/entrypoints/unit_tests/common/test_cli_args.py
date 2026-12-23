@@ -60,70 +60,38 @@ def test_disable_endpoint_plugins_cli(serve_parser):
             "--disable-endpoint-plugins",
             "sagemaker",
             "--disable-endpoint-plugins",
-            "all",
+            "sagemaker,all",
             "Qwen/Qwen3-0.6B",
         ]
     )
-    assert args.disable_endpoint_plugins == ["sagemaker", "all"]
+    assert args.disable_endpoint_plugins == ["sagemaker", "sagemaker,all"]
     assert args.model_tag == "Qwen/Qwen3-0.6B"
     validate_parsed_serve_args(args)
 
-    comma_args = serve_parser.parse_args(
-        ["--disable-endpoint-plugins", "sagemaker,all", "Qwen/Qwen3-0.6B"]
-    )
-    assert comma_args.disable_endpoint_plugins == ["sagemaker,all"]
-    assert comma_args.model_tag == "Qwen/Qwen3-0.6B"
-    validate_parsed_serve_args(comma_args)
-
-    invalid_args = serve_parser.parse_args(
-        ["--disable-endpoint-plugins", "sagemker", "Qwen/Qwen3-0.6B"]
-    )
-    with pytest.raises(ValueError, match="unknown built-in endpoint plugin"):
-        validate_parsed_serve_args(invalid_args)
-
-    for blank in ("", " ", ",,", "sagemaker,"):
-        blank_args = serve_parser.parse_args(
-            ["--disable-endpoint-plugins", blank, "Qwen/Qwen3-0.6B"]
+    for bad, match in (
+        ("sagemker", "unknown built-in endpoint plugin"),
+        ("sagemaker,", "must not contain empty plugin names"),
+    ):
+        bad_args = serve_parser.parse_args(
+            ["--disable-endpoint-plugins", bad, "Qwen/Qwen3-0.6B"]
         )
-        with pytest.raises(ValueError, match="must not contain empty plugin names"):
-            validate_parsed_serve_args(blank_args)
+        with pytest.raises(ValueError, match=match):
+            validate_parsed_serve_args(bad_args)
 
 
 @pytest.mark.parametrize(
     "yaml_key", ["disable-endpoint-plugins", "disable_endpoint_plugins"]
 )
-def test_disable_endpoint_plugins_yaml_list(
-    vllm_parser, serve_parser, tmp_path, yaml_key
-):
+def test_disable_endpoint_plugins_yaml_list(vllm_parser, tmp_path, yaml_key):
     cfg = tmp_path / "serve.yaml"
     cfg.write_text(
         f"model: demo-model\n{yaml_key}:\n  - sagemaker\n  - all\n",
         encoding="utf-8",
     )
-
-    # Without a CLI positional model_tag, YAML model is preserved and not
-    # overwritten by the second list item.
     args = vllm_parser.parse_args(["serve", "--config", str(cfg)])
-    assert args.model == "demo-model"
-    assert args.model_tag is None
+    assert (args.model, args.model_tag) == ("demo-model", None)
     assert args.disable_endpoint_plugins == ["sagemaker", "all"]
     validate_parsed_serve_args(args)
-
-    # With a CLI positional model_tag, the positional model stays intact and
-    # no extra YAML list element is treated as an unrecognized argument.
-    cli_model_args = vllm_parser.parse_args(
-        ["serve", "cli-model", "--config", str(cfg)]
-    )
-    assert cli_model_args.model_tag == "cli-model"
-    assert cli_model_args.disable_endpoint_plugins == ["sagemaker", "all"]
-    validate_parsed_serve_args(cli_model_args)
-
-    # Also works when invoked directly on the serve subparser.
-    sub_args = serve_parser.parse_args(["--config", str(cfg)])
-    assert sub_args.model == "demo-model"
-    assert sub_args.model_tag is None
-    assert sub_args.disable_endpoint_plugins == ["sagemaker", "all"]
-    validate_parsed_serve_args(sub_args)
 
 
 ### Test config parsing

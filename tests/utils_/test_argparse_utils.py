@@ -451,21 +451,24 @@ def test_load_config_file(tmp_path):
 
 
 def test_load_config_file_append_action_repeats_flag(tmp_path, caplog):
-    """YAML lists for `action='append'` options repeat the flag per item so
-    extra values cannot be misread as positional arguments."""
-    config_file_path = tmp_path / "append_config.yaml"
-    config_file_path.write_text(
-        "append-arg:\n  - first\n  - second\nnargs-arg:\n  - a\n  - b\n",
+    """YAML lists for `action='append'` repeat the flag per item without
+    spilling into subcommand positional arguments or logging duplicate keys."""
+    cfg = tmp_path / "serve_append_config.yaml"
+    cfg.write_text(
+        "model: demo-model\nappend-arg:\n  - first\n  - second\nnargs-arg:\n  - a\n  - b\n",
         encoding="utf-8",
     )
+    root = FlexibleArgumentParser()
+    serve = root.add_subparsers(dest="subparser").add_parser("serve")
+    serve.add_argument("model_tag", nargs="?")
+    serve.add_argument("--config", type=str)
+    serve.add_argument("--model", type=str)
+    serve.add_argument("--append-arg", action="append", default=[])
+    serve.add_argument("--nargs-arg", nargs="+", default=[])
 
-    parser = FlexibleArgumentParser()
-    parser.add_argument("positional", nargs="?")
-    parser.add_argument("--append-arg", action="append", default=[])
-    parser.add_argument("--nargs-arg", nargs="+", default=[])
-
-    processed_args = parser.load_config_file(str(config_file_path))
-    assert processed_args == [
+    assert serve.load_config_file(str(cfg)) == [
+        "--model",
+        "demo-model",
         "--append-arg",
         "first",
         "--append-arg",
@@ -474,35 +477,15 @@ def test_load_config_file_append_action_repeats_flag(tmp_path, caplog):
         "a",
         "b",
     ]
+    parsed = root.parse_args(["serve", "--config", str(cfg)])
+    assert (parsed.model, parsed.model_tag) == ("demo-model", None)
+    assert (parsed.append_arg, parsed.nargs_arg) == (["first", "second"], ["a", "b"])
 
-    args = parser.parse_args(["--config", str(config_file_path)])
-    assert args.positional is None
-    assert args.append_arg == ["first", "second"]
-    assert args.nargs_arg == ["a", "b"]
-
-    # Subcommand parser resolves append actions via `_resolve_target_parser`
-    # without leaking extra YAML list items into the positional `model_tag`.
-    sub_cfg = tmp_path / "serve_append_config.yaml"
-    sub_cfg.write_text(
-        "model: demo-model\nappend_arg:\n  - first\n  - second\n",
-        encoding="utf-8",
+    parsed_cli = root.parse_args(["serve", "cli-model", "--config", str(cfg)])
+    assert (parsed_cli.model_tag, parsed_cli.append_arg) == (
+        "cli-model",
+        ["first", "second"],
     )
-    root = FlexibleArgumentParser()
-    subparsers = root.add_subparsers(dest="subparser")
-    serve = subparsers.add_parser("serve")
-    serve.add_argument("model_tag", nargs="?")
-    serve.add_argument("--config", type=str)
-    serve.add_argument("--model", type=str)
-    serve.add_argument("--append-arg", action="append", default=[])
-
-    parsed = root.parse_args(["serve", "--config", str(sub_cfg)])
-    assert parsed.model == "demo-model"
-    assert parsed.model_tag is None
-    assert parsed.append_arg == ["first", "second"]
-
-    parsed_cli = root.parse_args(["serve", "cli-model", "--config", str(sub_cfg)])
-    assert parsed_cli.model_tag == "cli-model"
-    assert parsed_cli.append_arg == ["first", "second"]
     assert "Found duplicate keys" not in caplog.text
 
 

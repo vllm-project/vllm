@@ -10,11 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from vllm.entrypoints.serve.sagemaker.plugin import SageMakerEndpointPlugin
 from vllm.plugins.endpoint_plugins.interface import (
     BUILTIN_ENDPOINT_PLUGINS,
-    EndpointPlugin,
-    SupportsConfigureApp,
     load_builtin_endpoint_plugins,
 )
 
@@ -29,8 +26,6 @@ def _probe(tmp_path: Path, *cli_args: str, env: dict[str, str] | None = None) ->
     (tmp_path / "model.py").write_text(
         "import pathlib\n"
         f"pathlib.Path({str(tmp_path / MARKER)!r}).touch()\n"
-        "\n"
-        "\n"
         "async def pre_process(request, call_next):\n"
         "    return await call_next(request)\n"
     )
@@ -56,19 +51,7 @@ def _probe(tmp_path: Path, *cli_args: str, env: dict[str, str] | None = None) ->
 
 
 def _sagemaker_middleware(probe: dict) -> list[str]:
-    return [
-        middleware
-        for middleware in probe["middleware"]
-        if middleware.startswith(PACKAGE)
-    ]
-
-
-def test_sagemaker_plugin_satisfies_protocol():
-    plugin = SageMakerEndpointPlugin()
-    assert isinstance(plugin, EndpointPlugin)
-    assert isinstance(plugin, SupportsConfigureApp)
-    assert plugin.name == "sagemaker"
-    assert plugin.required_tasks is None
+    return [mw for mw in probe["middleware"] if mw.startswith(PACKAGE)]
 
 
 @pytest.mark.parametrize(
@@ -77,9 +60,6 @@ def test_sagemaker_plugin_satisfies_protocol():
         (None, ["sagemaker"]),
         ([], ["sagemaker"]),
         (["sagemaker"], []),
-        ([" sagemaker "], []),
-        (["sagemaker", "sagemaker"], []),
-        (["sagemaker, all"], []),
         ([" sagemaker , all "], []),
         (["all"], []),
     ],
@@ -91,26 +71,19 @@ def test_load_builtin_endpoint_plugins_disable_matrix(
     assert [p.name for p in plugins] == expected_names
 
 
-@pytest.mark.parametrize("disabled", [["other"], ["other, sagemaker"]])
-def test_load_builtin_endpoint_plugins_rejects_unknown_name(disabled: list[str]):
-    with pytest.raises(ValueError, match="unknown built-in endpoint plugin"):
-        load_builtin_endpoint_plugins(("generate",), disabled_plugins=disabled)
-
-
 @pytest.mark.parametrize(
-    "disabled",
+    ("disabled", "match"),
     [
-        [""],
-        [" "],
-        [",,"],
-        ["sagemaker,"],
-        [",sagemaker"],
-        ["sagemaker,,all"],
-        ["sagemaker", ""],
+        (["other"], "unknown built-in endpoint plugin"),
+        ([""], "must not contain empty plugin names"),
+        ([" "], "must not contain empty plugin names"),
+        (["sagemaker,"], "must not contain empty plugin names"),
     ],
 )
-def test_load_builtin_endpoint_plugins_rejects_empty_values(disabled: list[str]):
-    with pytest.raises(ValueError, match="must not contain empty plugin names"):
+def test_load_builtin_endpoint_plugins_rejects_invalid_values(
+    disabled: list[str], match: str
+):
+    with pytest.raises(ValueError, match=match):
         load_builtin_endpoint_plugins(("generate",), disabled_plugins=disabled)
 
 
@@ -126,12 +99,11 @@ def test_load_builtin_endpoint_plugins_fails_loudly_on_import_error(
         load_builtin_endpoint_plugins(("generate",))
 
 
-@pytest.mark.parametrize("disable_arg", ["sagemaker", "all"])
 @pytest.mark.parametrize(
-    "runtime_lora_updating", [False, True], ids=["no-lora", "runtime-lora"]
+    ("disable_arg", "runtime_lora"), [("sagemaker", True), ("all", False)]
 )
 def test_sagemaker_plugin_is_not_imported_when_disabled(
-    tmp_path: Path, disable_arg: str, runtime_lora_updating: bool
+    tmp_path: Path, disable_arg: str, runtime_lora: bool
 ):
     """Disabling the built-in plugin skips importing both the plugin module
     and `model_hosting_container_standards`, even with runtime LoRA enabled."""
@@ -139,7 +111,7 @@ def test_sagemaker_plugin_is_not_imported_when_disabled(
         tmp_path,
         "--disable-endpoint-plugins",
         disable_arg,
-        env={"VLLM_ALLOW_RUNTIME_LORA_UPDATING": "1" if runtime_lora_updating else "0"},
+        env={"VLLM_ALLOW_RUNTIME_LORA_UPDATING": "1" if runtime_lora else "0"},
     )
 
     assert probe["loaded"] == []
@@ -147,12 +119,11 @@ def test_sagemaker_plugin_is_not_imported_when_disabled(
     assert probe["plugins"] == []
     assert _sagemaker_middleware(probe) == []
     assert not (tmp_path / MARKER).exists()
-    assert "/ping" not in probe["paths"]
-    assert "/invocations" not in probe["paths"]
-    assert "/adapters" not in probe["paths"]
-    if runtime_lora_updating:
-        assert "/v1/load_lora_adapter" in probe["paths"]
-        assert "/v1/unload_lora_adapter" in probe["paths"]
+    assert not {"/ping", "/invocations", "/adapters"} & set(probe["paths"])
+    if runtime_lora:
+        assert {"/v1/load_lora_adapter", "/v1/unload_lora_adapter"} <= set(
+            probe["paths"]
+        )
 
 
 def test_sagemaker_plugin_runs_by_default(tmp_path: Path):

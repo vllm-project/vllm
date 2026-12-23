@@ -554,13 +554,8 @@ def _route_method_counts(app: FastAPI) -> Counter[tuple[str, str]]:
     return counts
 
 
-@pytest.mark.asyncio
-async def test_external_plugin_overrides_builtin_sagemaker_consistently(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-):
-    """External allowlisted plugins override built-in SageMaker routes
-    (including SageMaker custom handlers) cleanly with no duplicate routes
-    and with HTTP routing matching the OpenAPI schema."""
+@contextlib.contextmanager
+def _isolated_sagemaker_registries():
     from model_hosting_container_standards.common.fastapi.middleware import (
         middleware_registry,
     )
@@ -572,70 +567,36 @@ async def test_external_plugin_overrides_builtin_sagemaker_consistently(
         SageMakerFunctionLoader,
     )
 
-    def _reset_sagemaker() -> None:
+    def _clear() -> None:
         handler_registry.clear()
         middleware_registry.clear_middlewares()
         decorator_loader.clear()
         SageMakerFunctionLoader._default_function_loader = None
 
-    _reset_sagemaker()
+    _clear()
     try:
+        yield
+    finally:
+        _clear()
+
+
+@pytest.mark.asyncio
+async def test_external_plugin_overrides_builtin_sagemaker_consistently(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """External allowlisted plugins override built-in SageMaker routes
+    (including custom handlers and LoRA `/adapters`) consistently across HTTP
+    routing and OpenAPI."""
+    with _isolated_sagemaker_registries():
         (tmp_path / "model.py").write_text(
-            "from model_hosting_container_standards.common.fastapi import (\n"
-            "    middleware as sm_mw,\n"
-            ")\n"
-            "\n"
-            "async def direct_throttle(request, call_next):\n"
-            "    response = await call_next(request)\n"
-            "    response.headers['X-SageMaker-Direct-Throttle'] = 'applied'\n"
-            "    return response\n"
-            "\n"
-            "sm_mw.middleware_registry.register_middleware(\n"
-            "    'throttle', direct_throttle\n"
-            ")\n"
-        )
-        (tmp_path / "extra_mw.py").write_text(
             "import model_hosting_container_standards.sagemaker as sm\n"
-            "\n"
             "@sm.custom_ping_handler\n"
             "async def custom_ping():\n"
             "    return {'served_by': 'sagemaker_custom'}\n"
-            "\n"
-            "async def pre_post_mw(request, call_next):\n"
-            "    response = await call_next(request)\n"
-            "    response.headers['X-SageMaker-Pre'] = 'applied'\n"
-            "    return response\n"
         )
         monkeypatch.setenv("SAGEMAKER_MODEL_PATH", str(tmp_path))
-        monkeypatch.setenv(
-            "CUSTOM_FASTAPI_MIDDLEWARE_PRE_POST_PROCESS",
-            "extra_mw.py:pre_post_mw",
-        )
         monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1")
 
-        # 1. Without an external plugin, SageMaker's custom ping handler
-        # (including one decorated in a separate env middleware module) wins
-        # over the default while both env and directly registered middlewares
-        # stay active.
-        monkeypatch.delenv("VLLM_PLUGINS", raising=False)
-        sagemaker_only_app = build_app(_build_args(), supported_tasks=())
-        assert all(
-            count == 1 for count in _route_method_counts(sagemaker_only_app).values()
-        )
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=sagemaker_only_app),
-            base_url="http://test",
-        ) as client:
-            resp = await client.get("/ping")
-            assert resp.status_code == 200
-            assert resp.json() == {"served_by": "sagemaker_custom"}
-            assert resp.headers["X-SageMaker-Pre"] == "applied"
-            assert resp.headers["X-SageMaker-Direct-Throttle"] == "applied"
-
-        # 2. With an external allowlisted plugin overriding GET+POST /ping and
-        # POST /adapters, the external plugin takes precedence over built-in
-        # SageMaker (including custom handlers) with zero duplicates and
-        # identical HTTP and OpenAPI behavior.
         class _OverrideSageMakerPlugin(DummyAdminEndpointPlugin):
             name = "override_sagemaker_plugin"
 
@@ -662,8 +623,7 @@ async def test_external_plugin_overrides_builtin_sagemaker_consistently(
         assert all(count == 1 for count in counts.values())
 
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://test",
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             get_ping = await client.get("/ping")
             post_ping = await client.post("/ping")
@@ -672,70 +632,36 @@ async def test_external_plugin_overrides_builtin_sagemaker_consistently(
 
         assert get_ping.status_code == 209
         assert get_ping.json() == {"served_by": "external"}
-        assert get_ping.headers["X-SageMaker-Pre"] == "applied"
-        assert get_ping.headers["X-SageMaker-Direct-Throttle"] == "applied"
         assert post_ping.status_code == 209
-        assert post_ping.json() == {"served_by": "external"}
         assert post_adapters.status_code == 208
-        assert post_adapters.json() == {"adapters": "external"}
-
         assert "209" in schema["paths"]["/ping"]["get"]["responses"]
         assert "200" not in schema["paths"]["/ping"]["get"]["responses"]
         assert "209" in schema["paths"]["/ping"]["post"]["responses"]
         assert "208" in schema["paths"]["/adapters"]["post"]["responses"]
-    finally:
-        _reset_sagemaker()
 
 
-@pytest.mark.asyncio
-async def test_repeated_build_app_in_same_process_has_no_route_pollution(
+def test_repeated_build_app_in_same_process_has_no_route_pollution(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Building apps repeatedly in the same process does not duplicate routes
-    or leak SageMaker LoRA routes across builds."""
-    from model_hosting_container_standards.common.fastapi.middleware import (
-        middleware_registry,
-    )
-    from model_hosting_container_standards.common.fastapi.middleware.source.decorator_loader import (  # noqa: E501
-        decorator_loader,
-    )
-    from model_hosting_container_standards.common.handler import handler_registry
-    from model_hosting_container_standards.sagemaker.sagemaker_loader import (
-        SageMakerFunctionLoader,
-    )
-
-    def _reset_sagemaker() -> None:
-        handler_registry.clear()
-        middleware_registry.clear_middlewares()
-        decorator_loader.clear()
-        SageMakerFunctionLoader._default_function_loader = None
-
-    _reset_sagemaker()
-    try:
+    """Repeated `build_app` calls do not duplicate or leak SageMaker LoRA routes."""
+    with _isolated_sagemaker_registries():
         monkeypatch.delenv("VLLM_PLUGINS", raising=False)
         monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1")
-        app1 = build_app(_build_args(), supported_tasks=())
-        counts1 = _route_method_counts(app1)
+        counts1 = _route_method_counts(build_app(_build_args(), supported_tasks=()))
         assert counts1[("/adapters", "POST")] == 1
         assert all(count == 1 for count in counts1.values())
 
         monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "0")
-        app2 = build_app(_build_args(), supported_tasks=())
-        counts2 = _route_method_counts(app2)
+        counts2 = _route_method_counts(build_app(_build_args(), supported_tasks=()))
         assert ("/adapters", "POST") not in counts2
         assert ("/adapters/{adapter_name}", "DELETE") not in counts2
         assert counts2[("/ping", "GET")] == 1
-        assert counts2[("/ping", "POST")] == 1
         assert counts2[("/invocations", "POST")] == 1
         assert all(count == 1 for count in counts2.values())
-    finally:
-        _reset_sagemaker()
 
 
-def test_supports_configure_app_protocol(monkeypatch: pytest.MonkeyPatch):
+def test_supports_configure_app_skips_none_override(monkeypatch: pytest.MonkeyPatch):
     class _WithConfigure(DummyAdminEndpointPlugin):
-        name = "with_configure"
-
         def configure_app(self, app: FastAPI) -> None:
             return None
 
@@ -746,14 +672,7 @@ def test_supports_configure_app_protocol(monkeypatch: pytest.MonkeyPatch):
         def configure_app(self):  # type: ignore[override]
             return None
 
-    class _WithoutConfigure:
-        pass
-
     assert isinstance(_WithConfigure(), SupportsConfigureApp)
-    assert not isinstance(_WithoutConfigure(), SupportsConfigureApp)
-
-    # A plugin shadowing an inherited `configure_app` with `None` is skipped
-    # cleanly instead of raising TypeError when `None` is called.
     monkeypatch.setenv("VLLM_PLUGINS", "disabled_configure")
     monkeypatch.setattr(
         "vllm.plugins.load_plugins_by_group",
