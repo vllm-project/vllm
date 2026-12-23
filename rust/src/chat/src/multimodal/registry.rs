@@ -59,6 +59,9 @@ pub struct MultimodalRegistry {
     default_item_limits: HashMap<String, HashMap<MmModality, usize>>,
     /// Spec name → the factory of its image planner.
     image_planners: HashMap<&'static str, ImagePlannerFactory>,
+    /// Video metadata the model reads under another key than the processor
+    /// writes, by checkpoint `model_type`: processor key → model key.
+    renamed_video_metadata: HashMap<String, HashMap<String, String>>,
 }
 
 impl MultimodalRegistry {
@@ -109,6 +112,20 @@ impl MultimodalRegistry {
     /// The image planner factory of the spec named `spec_name`, if any.
     pub(crate) fn image_planner(&self, spec_name: &str) -> Option<ImagePlannerFactory> {
         self.image_planners.get(spec_name).copied()
+    }
+
+    /// Send the video metadata the processor writes as `key` under `model_key`,
+    /// kept on the CPU, to a checkpoint whose config `model_type` is
+    /// `model_type`.
+    pub fn rename_video_metadata(
+        &mut self,
+        model_type: &str,
+        key: &str,
+        model_key: &str,
+    ) -> &mut Self {
+        (self.renamed_video_metadata.entry(model_type.to_string()).or_default())
+            .insert(key.to_string(), model_key.to_string());
+        self
     }
 
     /// Resolve the model processor spec for one loaded model: a registered
@@ -182,6 +199,19 @@ impl MultimodalRegistry {
     #[cfg(test)]
     pub(crate) fn image_planner_spec_names(&self) -> Vec<&'static str> {
         self.image_planners.keys().copied().collect()
+    }
+
+    /// The model keys of the video metadata a loaded model reads under another
+    /// name, by processor key.
+    pub(crate) fn renamed_video_metadata(
+        &self,
+        metadata: &ModelMetadata<'_>,
+    ) -> HashMap<String, String> {
+        metadata
+            .config_model_type()
+            .and_then(|model_type| self.renamed_video_metadata.get(model_type))
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
