@@ -56,14 +56,9 @@ except ImportError as e:
 
 # import custom ops, trigger op registration
 try:
-    import vllm._C_stable_libtorch  # noqa: F401
+    import vllm._C  # noqa: F401
 except ImportError as e:
-    logger.warning("Failed to import from vllm._C_stable_libtorch with %r", e)
-
-try:
-    import vllm._rocm_C  # noqa: F401
-except ImportError as e:
-    logger.warning("Failed to import from vllm._rocm_C with %r", e)
+    logger.warning("Failed to import from vllm._C with %r", e)
 
 # Models not supported by ROCm.
 _ROCM_UNSUPPORTED_MODELS: list[str] = []
@@ -693,19 +688,6 @@ class RocmPlatform(Platform):
         return serving_transient_bytes(vllm_config.kernel_config.amd_kernels)
 
     @classmethod
-    def import_kernels(cls) -> None:
-        """Import ROCm-specific kernels."""
-        import contextlib
-
-        # Not super().import_kernels(): vllm._C isn't built on ROCm.
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C_stable_libtorch  # noqa: F401
-
-        # Import ROCm-specific extension
-        with contextlib.suppress(ImportError):
-            import vllm._rocm_C  # noqa: F401
-
-    @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
         pass
 
@@ -1167,6 +1149,9 @@ class RocmPlatform(Platform):
         model_config = vllm_config.model_config
         if model_config is not None and model_config.quantization is None:
             compilation_config.enable_custom_op_by_default("rms_norm_gated")
+
+        if vllm_config.attention_config.sparse_mla_shard_q_min_avg_context is None:
+            vllm_config.attention_config.sparse_mla_shard_q_min_avg_context = 4096
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
