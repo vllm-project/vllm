@@ -150,7 +150,7 @@ impl ErgoChatRenderer {
                     for block in content {
                         match block {
                             AssistantContentBlock::Reasoning { text } => reasoning.push_str(text),
-                            AssistantContentBlock::Text { text: part } => text.push_str(part),
+                            AssistantContentBlock::Text { text: part, .. } => text.push_str(part),
                             AssistantContentBlock::ToolCall(call) => tool_calls.push(call),
                         }
                     }

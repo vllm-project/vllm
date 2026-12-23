@@ -212,6 +212,7 @@ fn historical_assistant_reasoning_is_dropped_before_final_user_turn() {
             },
             AssistantContentBlock::Text {
                 text: "Visible answer.".to_string(),
+                phase: None,
             },
         ]),
         ChatMessage::user("What about the next one?"),
@@ -233,6 +234,7 @@ fn historical_assistant_reasoning_is_dropped_before_final_developer_turn() {
             },
             AssistantContentBlock::Text {
                 text: "Visible answer.".to_string(),
+                phase: None,
             },
         ]),
         ChatMessage::developer("Follow the rubric."),
@@ -431,6 +433,7 @@ fn continue_final_assistant_in_thinking_mode() {
     };
     let text = || AssistantContentBlock::Text {
         text: "The answer is ".to_string(),
+        phase: None,
     };
 
     expect!["<｜begin▁of▁sentence｜><｜User｜>Explain.<｜Assistant｜><think>Let me consider "]
@@ -481,9 +484,11 @@ fn text_parts_are_joined_with_newlines_like_python() {
             ChatMessage::assistant_blocks(vec![
                 AssistantContentBlock::Text {
                     text: "Answer one.".to_string(),
+                    phase: None,
                 },
                 AssistantContentBlock::Text {
                     text: "Answer two.".to_string(),
+                    phase: None,
                 },
                 AssistantContentBlock::ToolCall(AssistantToolCall {
                     id: "call-1".to_string(),
