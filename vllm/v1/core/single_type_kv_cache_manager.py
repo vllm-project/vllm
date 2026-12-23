@@ -445,6 +445,25 @@ class SingleTypeKVCacheManager(ABC):
         num_skipped_tokens = self.get_num_skipped_tokens(num_total_computed_tokens)
         num_skipped_blocks = num_skipped_tokens // self.block_size
         if num_skipped_blocks > 0:
+            if (
+                self.enable_caching
+                and num_external_computed_tokens > 0
+                and new_computed_blocks
+            ):
+                # External hits can slide past local hits. Refresh their LRU
+                # order without pinning them or scanning the null prefix.
+                local_skip = (
+                    self.get_num_skipped_tokens(num_local_computed_tokens)
+                    // self.block_size
+                )
+                skipped = [
+                    block
+                    for block in new_computed_blocks[local_skip:num_skipped_blocks]
+                    if block.ref_cnt == 0 and block.block_hash is not None
+                ]
+                if skipped:
+                    self.block_pool.touch(skipped)
+                    self.block_pool.free_blocks(reversed(skipped))
             # It is possible that all new computed blocks are skipped when
             # num_skipped_blocks > len(new_computed_blocks).
             new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
