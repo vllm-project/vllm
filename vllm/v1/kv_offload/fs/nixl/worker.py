@@ -124,8 +124,11 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
     extra_config_keys = frozenset(
         {"nixl_backend", "nixl_backend_params", "nixl_max_inflight_files"}
     )
-    # The KV cache stays registered with NIXL, so it cannot be remapped.
-    supports_sleep_mode = False
+
+    @classmethod
+    def supports_sleep_mode(cls, extra_config: Mapping[str, Any]) -> bool:
+        # The KV cache stays registered with NIXL, so it cannot be remapped.
+        return False
 
     @classmethod
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
@@ -159,6 +162,9 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 f"nixl_max_inflight_files must be at least {_FILES_PER_XFER}"
             )
         self._device = device
+        self._can_write = OffloadAccessMode.from_config(
+            extra_config.get("access_mode")
+        ).can_write
         self._queue: deque[_Xfer] = deque()
         self._cv = threading.Condition()
         self._closing = False
@@ -170,6 +176,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         self._file_ids = itertools.count(1 << 30)
         self._thread: threading.Thread | None = None
         self._vram_reg: Any = None
+        self._probe_kv: Any = None  # unref: ignore[unused-attribute]
         # A transfer was given up while it may still use the KV cache and NIXL.
         self._abandoned = False
         self._name = f"vllm-fs-{uuid.uuid4().hex}"
@@ -203,7 +210,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 target=self._run, name="nixl-fs-io", daemon=True
             )
             self._thread.start()
-            if OffloadAccessMode.from_config(extra_config.get("access_mode")).can_write:
+            if self._can_write:
                 self._probe(kv_caches.tensors[0], root_dir, backend)
         except Exception as e:
             if isinstance(e, _ProbeHung):
@@ -247,6 +254,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                         raise
                     # It may still end and publish the file.
                     completion.add_done_callback(cleanup)
+                    # Keep the KV cache alive while the probe may still use it.
+                    self._probe_kv = kv
                     raise _ProbeHung(
                         f"NIXL {backend} probe under root_dir={root_dir!r} did "
                         f"not finish in {_STUCK_S} s"
@@ -334,7 +343,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                     and pending[0].ready()
                 )
             ):
-                if self._post(pending[0]):
+                if not self._post(pending[0]):
                     self._inflight.append(pending[0])
                 pending.popleft()
                 poll_s = _MIN_POLL_S
@@ -349,8 +358,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             self._inflight = running
 
     def _post(self, x: _Xfer) -> bool:
-        """Register the transfer's files and post it. Returns whether it is in
-        flight; otherwise it is already finished."""
+        """Register the transfer's files and post it. Returns whether it is
+        finished; otherwise it is in flight."""
         dev = self._device.index
         regs: list[tuple[int, int, int, str]] = []
         mem: list[tuple[int, int, int]] = []
@@ -385,26 +394,36 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 )
                 state = agent.transfer(x.handle)
                 if state == "PROC":
-                    return True
+                    return False
                 if state != "DONE":
                     raise RuntimeError(f"NIXL transfer state {state}")
         except Exception as e:
             x.error = e
         self._finish(x)
-        return False
+        return True
 
     def _poll(self, x: _Xfer) -> bool:
-        """Returns whether the transfer is no longer in flight, in which case
-        it is finished."""
+        """Returns whether the transfer is finished or abandoned, so no longer
+        in flight."""
         try:
             state = self._agent.check_xfer_state(x.handle)
-            if state == "PROC":
-                return False
-            if state != "DONE":
-                raise RuntimeError(f"NIXL transfer state {state}")
         except Exception as e:
-            x.error = e
+            return self._abandon(x, f"NIXL transfer state unknown: {e}", e)
+        if state == "PROC":
+            return False
+        if state != "DONE":
+            x.error = RuntimeError(f"NIXL transfer state {state}")
         self._finish(x)
+        return True
+
+    def _abandon(self, x: _Xfer, msg: str, cause: Exception | None = None) -> bool:
+        """Keep a transfer that may still be in flight, with its handle and
+        files, and fail its future."""
+        logger.error("Abandoning a NIXL transfer: %s", msg)
+        self._abandoned = True
+        failure = AbandonedIOError(msg)
+        failure.__cause__ = cause
+        x.future.set_exception(failure)
         return True
 
     def _finish(self, x: _Xfer) -> None:
@@ -425,10 +444,14 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             msg = f"NIXL transfer could not be released, keeping its files: {e}"
             # With a handle, it may still be in flight.
             in_flight = x.handle is not None
-            self._abandoned |= in_flight
-            failure = AbandonedIOError(msg) if in_flight else RuntimeError(msg)
-            failure.__cause__ = e
-            x.future.set_exception(failure)
+            if in_flight:
+                self._abandon(x, msg, e)
+            else:
+                for tmp_path, _ in x.publish:
+                    remove_temp_file(tmp_path)
+                failure = RuntimeError(msg)
+                failure.__cause__ = e
+                x.future.set_exception(failure)
             return
         for tmp_path, path in x.publish:
             if error is None:
@@ -438,7 +461,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 except OSError as e:
                     error = e
             remove_temp_file(tmp_path)
-        if error is not None and not x.is_store:
+        if error is not None and not x.is_store and self._can_write:
             for path, ops in x.file_ops:
                 remove_if_short(path, ops)
         if error is None:

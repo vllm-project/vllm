@@ -115,8 +115,11 @@ class FSOffloadingWorker(OffloadingWorker):
     """
 
     extra_config_keys: ClassVar[frozenset[str]] = frozenset()
-    # Whether the backend can follow the KV cache remap of sleep mode.
-    supports_sleep_mode: ClassVar[bool] = True
+
+    @classmethod
+    def supports_sleep_mode(cls, extra_config: Mapping[str, Any]) -> bool:
+        """Whether the backend can follow the KV cache remap of sleep mode."""
+        return True
 
     @classmethod
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:

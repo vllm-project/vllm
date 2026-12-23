@@ -186,9 +186,7 @@ class FakeNixlAgent:
             self.on_check(xfer)
         if not xfer.done:
             return "PROC"
-        if xfer.error is not None:
-            raise RuntimeError(xfer.error)
-        return "DONE"
+        return "DONE" if xfer.error is None else "ERR"
 
     def release_xfer_handle(self, xfer: FakeXfer) -> None:
         if self.fail == "release":

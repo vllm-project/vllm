@@ -53,7 +53,9 @@ class FSOffloadingSpec(OffloadingSpec):
     @classmethod
     @override
     def supports_sleep_mode(cls, extra_config: Mapping[str, Any]) -> bool:
-        return FSWorkerFactory.get_worker_cls(extra_config).supports_sleep_mode
+        return FSWorkerFactory.get_worker_cls(extra_config).supports_sleep_mode(
+            extra_config
+        )
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)

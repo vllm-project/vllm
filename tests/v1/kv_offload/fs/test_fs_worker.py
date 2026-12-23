@@ -56,10 +56,14 @@ class RecordingFSWorker(FSOffloadingWorker):
         )
         super().__init__(file_mapper=mapper, blocks_per_file=blocks_per_file)
         self.recorded: list[tuple[str, list[FileOp]]] = []
+        self.error: Exception | None = None
 
     def submit_io(self, file_ops, is_store, ready_event):
         self.recorded.extend(file_ops)
-        return [_DoneCompletion() for _ in file_ops]
+        return [
+            _FailedCompletion(self.error) if self.error else _DoneCompletion()
+            for _ in file_ops
+        ]
 
 
 def _make_device_ptrs(
@@ -160,7 +164,7 @@ def test_only_abandoned_io_is_fatal(monkeypatch, abandoned, is_store):
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
     error = AbandonedIOError("gave up") if abandoned else OSError("failed")
     worker = RecordingFSWorker(blocks_per_file=1)
-    worker.submit_io = lambda file_ops, *_: [_FailedCompletion(error) for _ in file_ops]
+    worker.error = error
     device_ptrs = _make_device_ptrs(
         n_blocks=1, n_data_refs=1, block_size=64, block_indices=(0,)
     )
