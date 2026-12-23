@@ -15,6 +15,7 @@ it in vLLM comes down to two things, both exercised here:
 """
 
 import contextlib
+import dataclasses
 
 import pytest
 import torch
@@ -29,6 +30,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kNvfp4Dynamic,
 )
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
 
 # make_humming_moe_quant_config stores per-sublayer humming LayerConfigs but the
@@ -131,19 +133,29 @@ def test_default_activation_quant_config_defers_to_humming():
 
 @pytest.mark.skipif(not has_humming(), reason="humming is not installed")
 @pytest.mark.parametrize(
-    "capability,user_override,expected_group_size",
+    "capability,activation_key,override_is_set,expected_key,expected_group_size",
     [
-        (90, None, 128),
-        (90, kMxfp8Dynamic, 32),
-        (100, None, 32),
+        (90, kMxfp8Dynamic, False, kFp8Dynamic128Sym, 128),
+        (90, kMxfp8Dynamic, True, ValueError, None),
+        (100, kMxfp8Dynamic, False, kMxfp8Dynamic, 32),
+        (100, kMxfp8Dynamic, True, kMxfp8Dynamic, 32),
+        (90, None, True, None, None),
     ],
 )
-def test_checkpoint_mxfp8_runs_as_block_fp8_on_hopper(
-    monkeypatch, capability, user_override, expected_group_size
+def test_humming_activation_key_preserves_explicit_overrides(
+    monkeypatch,
+    capability,
+    activation_key,
+    override_is_set,
+    expected_key,
+    expected_group_size,
 ):
-    """A checkpoint's MXFP8 MoE activations (e.g. DeepSeek V4) run as block
-    FP8 on Humming's SM90 kernels; an explicit user request is honored."""
+    """Resolve checkpoint defaults before conversion, retain explicit formats,
+    and reject explicit MXFP8 that Hopper's FP32-scale kernels cannot run."""
     from vllm.model_executor.layers.fused_moe.oracle import mxfp4
+    from vllm.model_executor.layers.quantization.utils.humming import (
+        humming_moe_input_schema,
+    )
     from vllm.platforms import current_platform
 
     # Patch the class, not the instance: before pytest 9.2, undoing an instance
@@ -153,13 +165,86 @@ def test_checkpoint_mxfp8_runs_as_block_fp8_on_hopper(
         "is_device_capability_family",
         classmethod(lambda cls, cap: cap == capability),
     )
-    monkeypatch.setattr(mxfp4, "_user_moe_activation_override", lambda: user_override)
     monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
 
-    schema = mxfp4._humming_input_schema(kMxfp8Dynamic)
+    if expected_key is ValueError:
+        with pytest.raises(ValueError, match="does not support activation="):
+            mxfp4._resolve_humming_activation_key(
+                activation_key, activation_override_is_set=override_is_set
+            )
+        return
+    resolved_key = mxfp4._resolve_humming_activation_key(
+        activation_key, activation_override_is_set=override_is_set
+    )
+    assert resolved_key == expected_key
+    schema = humming_moe_input_schema(resolved_key)
+    if expected_key is None:
+        assert schema is None
+        return
 
+    assert schema is not None
     assert str(schema.a_dtype) == "float8e4m3"
     assert schema.input_scale_group_size == expected_group_size
+
+
+@pytest.mark.skipif(
+    not has_humming() or not current_platform.is_device_capability_family(90),
+    reason="needs humming on Hopper",
+)
+@pytest.mark.parametrize(
+    "qat_activation_key,expected_group_size",
+    [(kMxfp8Dynamic, 128), (None, None)],
+)
+def test_humming_mxfp4_moe_honors_qat_activation_key(
+    monkeypatch, default_vllm_config, qat_activation_key, expected_group_size
+):
+    """MXFP4 experts trained against MXFP8 activations (e.g. Ergo) run them
+    as block FP8 on Hopper; experts without a QAT key keep BF16."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.oracle import mxfp4
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    num_experts, hidden, inter = 4, 512, 256
+    moe_config = dataclasses.replace(
+        make_dummy_moe_config(
+            num_experts=num_experts, hidden_dim=hidden, intermediate_size=inter
+        ),
+        qat_activation_key=qat_activation_key,
+    )
+    method = Mxfp4MoEMethod(moe_config)
+    assert method.mxfp4_backend == mxfp4.Mxfp4MoeBackend.HUMMING
+
+    layer = torch.nn.Module()
+    layer.layer_name = "experts"
+    layer.params_dtype = torch.bfloat16
+    layer.moe_config = moe_config
+    weights = {}
+    for name, n, k in (("w13", 2 * inter, hidden), ("w2", hidden, inter)):
+        for suffix, shape in (("weight", k // 2), ("weight_scale", k // 32)):
+            t = torch.full((num_experts, n, shape), 127, dtype=torch.uint8)
+            weights[f"{name}_{suffix}"] = torch.nn.Parameter(
+                t.cuda(), requires_grad=False
+            )
+            layer.register_parameter(f"{name}_{suffix}", weights[f"{name}_{suffix}"])
+
+    mxfp4.convert_weight_to_mxfp4_moe_kernel_format(
+        method.mxfp4_backend,
+        method.experts_cls,
+        layer,
+        weights["w13_weight"],
+        weights["w2_weight"],
+        weights["w13_weight_scale"],
+        weights["w2_weight_scale"],
+        activation_quant_key=method.activation_key,
+    )
+
+    for schema in layer.input_schemas.values():
+        if expected_group_size is None:
+            assert schema.a_dtype is None or schema.a_dtype.num_bits == 16
+        else:
+            assert str(schema.a_dtype) == "float8e4m3"
+            assert schema.input_scale_group_size == expected_group_size
 
 
 @pytest.mark.skipif(not has_humming(), reason="humming is not installed")

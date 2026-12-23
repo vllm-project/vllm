@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Vendor-neutral HYV4 Flash Engram setup and checkpoint loading."""
 
+from collections import defaultdict
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from typing import Any
@@ -10,6 +11,7 @@ import regex as re
 import torch
 from torch import nn
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -24,7 +26,7 @@ from .engram import FlashEngram, FlashNgramHashState, loads_dummy_weights
 
 _EXPERT_WEIGHT = re.compile(
     r"(.*)\.experts\.(?:(\d+)\.)?(gate_proj|up_proj|down_proj|gate_up_proj)"
-    r"(\.weight(?:_packed|_scale(?:_inv|_2)?)?|\.input_scale|_scale(?:_inv)?)?"
+    r"(\.weight(?:_packed|_scale(?:_inv|_2)?|_shape)?|\.input_scale|_scale(?:_inv)?)?"
 )
 
 
@@ -42,14 +44,24 @@ class HYV4FlashModelMixin(nn.Module):
     def init_engram(self, vllm_config: VllmConfig, prefix: str) -> None:
         self.loaded_parts: dict[str, set[Any]] = {}
         self.engram_hash: FlashNgramHashState | None = None
+        self.engram_prefetch_stream: torch.cuda.Stream | None = None
         self.local_engram_layer_ids = [
             layer_id
             for layer_id in self.config.engram_layer_ids or ()
             if self.start_layer <= layer_id - 1 < self.end_layer
         ]
         if self.local_engram_layer_ids:
+            engram_config = vllm_config.engram_config
+            if engram_config is None:
+                raise ValueError("HYV4 Flash Engram requires an EngramConfig")
             self.engram_hash = FlashNgramHashState(
                 self.config, dummy=loads_dummy_weights(vllm_config)
+            )
+            # A shared stream serializes host-table reads across Engram layers.
+            self.engram_prefetch_stream = (
+                torch.cuda.Stream(device=vllm_config.device_config.device)
+                if engram_config.cpu_offload
+                else None
             )
             for layer_id in self.local_engram_layer_ids:
                 self.layers[layer_id - 1].engram_layer = FlashEngram(
@@ -57,10 +69,25 @@ class HYV4FlashModelMixin(nn.Module):
                     self.engram_hash.layout,
                     layer_id,
                     f"{prefix}.layers.{layer_id - 1}.engram_layer",
+                    prefetch_stream=self.engram_prefetch_stream,
                 )
         self.token_lookback_depth = (
-            self.config.engram_max_ngram_size - 1 if self.config.engram_layer_ids else 0
+            self.config.engram_max_ngram_size - 1
+            if self.config.engram_layer_ids is not None
+            else 0
         )
+
+    @eager_break_during_capture
+    def prepare_engram_lookups(self, hashes: torch.Tensor, dtype: torch.dtype) -> None:
+        stream = self.engram_prefetch_stream
+        assert stream is not None
+        stream.wait_stream(torch.cuda.current_stream(hashes.device))
+        for hash_index, layer_id in enumerate(self.config.engram_layer_ids):
+            if layer_id not in self.local_engram_layer_ids:
+                continue
+            self.layers[layer_id - 1].engram_layer.prepare_lookup(
+                hashes[hash_index], dtype
+            )
 
     def _record_part(self, name: str, part: Any) -> None:
         parts = self.loaded_parts.setdefault(name, set())
@@ -70,10 +97,9 @@ class HYV4FlashModelMixin(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         parameters = dict(self.named_parameters())
-        expert_mapping = {
-            weight_name: (param_name, expert_id, shard)
-            for param_name, weight_name, expert_id, shard in self.get_expert_mapping()
-        }
+        expert_mapping: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
+        for param_name, weight_name, expert_id, shard in self.get_expert_mapping():
+            expert_mapping[weight_name].append((param_name, expert_id, shard))
         loaded: set[str] = set()
         for name, value in HYV4_WEIGHTS_MAPPER.apply(weights):
             if is_pp_missing_parameter(name, self):
@@ -104,6 +130,17 @@ class HYV4FlashModelMixin(nn.Module):
                     else (projection,)
                 )
                 suffix = (suffix or "").removeprefix(".weight")
+                is_shape = suffix == "_shape"
+                if is_shape and (
+                    expert_id is None
+                    or len(projections) != 1
+                    or value.shape != (2,)
+                    or value.dtype not in (torch.int32, torch.int64)
+                ):
+                    raise ValueError(
+                        f"Flash expert weight_shape requires a per-expert, "
+                        f"unfused projection with two integers: {name}"
+                    )
                 if expert_id is None:
                     if value.ndim != 3 or value.shape[0] != self.config.num_experts:
                         raise ValueError(
@@ -116,37 +153,42 @@ class HYV4FlashModelMixin(nn.Module):
                     if not 0 <= index < self.config.num_experts:
                         raise ValueError(f"Expert index out of range: {name}")
                     tensor = value[index] if expert_id is None else value
-                    # A per-tensor NVFP4 scale is a scalar: one projection takes it all
+                    # A per-tensor NVFP4 scale is a scalar and a compressed-tensors
+                    # weight_shape is an [N, K] vector. Neither is split.
                     pieces = (
                         (tensor,)
-                        if len(projections) == 1
+                        if is_shape or len(projections) == 1
                         else tensor.chunk(len(projections), dim=-2)
                     )
                     for projection, piece in zip(projections, pieces):
-                        param_name, mapped_expert, shard = expert_mapping[
-                            f"experts.{index}.{projection}."
-                        ]
+                        mapping = expert_mapping.get(f"experts.{index}.{projection}.")
+                        if not mapping:
+                            raise ValueError(f"Unknown Flash expert weight: {name}")
                         # ModelOpt NVFP4: weight_scale_2 and input_scale per expert
                         leaf = (
                             "input_scale"
                             if suffix == ".input_scale"
                             else f"weight{suffix}"
                         )
-                        target = f"{prefix}.{param_name}{leaf}"
-                        if target not in parameters:
-                            raise ValueError(f"Unknown Flash expert weight: {name}")
-                        parameter = parameters[target]
-                        success = parameter.weight_loader(
-                            parameter,
-                            piece,
-                            target,
-                            shard_id=shard,
-                            expert_id=mapped_expert,
-                            return_success=True,
-                        )
-                        if success:
-                            self._record_part(target, (mapped_expert, shard))
-                            loaded.add(target)
+                        for param_name, mapped_expert, shard in mapping:
+                            target = f"{prefix}.{param_name}{leaf}"
+                            if target not in parameters:
+                                raise ValueError(
+                                    f"Missing Flash expert parameter {target} "
+                                    f"for checkpoint weight {name}"
+                                )
+                            parameter = parameters[target]
+                            success = parameter.weight_loader(
+                                parameter,
+                                piece,
+                                target,
+                                shard_id=shard,
+                                expert_id=mapped_expert,
+                                return_success=True,
+                            )
+                            if success:
+                                self._record_part(target, (mapped_expert, shard))
+                                loaded.add(target)
                 continue
             if name not in parameters:
                 raise ValueError(f"Unknown Flash checkpoint weight: {name}")
@@ -206,7 +248,9 @@ class HYV4FlashModelMixin(nn.Module):
             ):
                 # Global input scales: every expert's row feeds one amax reduction.
                 expected = {
-                    (i, s) for i in range(self.config.num_experts) for s in shards
+                    (i, s)
+                    for i in range(module.expert_map_manager.global_num_experts)
+                    for s in shards
                 }
             if not (expected <= parts if per_tensor else parts == expected):
                 raise ValueError(f"Incomplete Flash checkpoint shards: {name}")

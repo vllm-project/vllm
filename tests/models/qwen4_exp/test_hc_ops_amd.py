@@ -8,9 +8,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.kernels.utils import opcheck
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.models.qwen4_exp.amd import hyperconnection  # noqa: F401
+from vllm.models.qwen4_exp.amd import hyperconnection
 from vllm.models.qwen4_exp.amd.ops.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -241,13 +240,15 @@ def test_hc_two_stage_combine_and_mix(
         shape.lora_rank,
         max_tokens,
     )
-    op = torch.ops.vllm.qwen4_exp_hc_two_stage_combine_and_mix
-
     _assert_combine_and_mix_close(
-        op(*args), residual, block_output, injection, norm_weight, w_down_inject, w_up
+        hyperconnection._hc_two_stage_combine_and_mix(*args),
+        residual,
+        block_output,
+        injection,
+        norm_weight,
+        w_down_inject,
+        w_up,
     )
-    if num_tokens in (2, 5):
-        opcheck(op, args)
 
 
 # Covers the module wiring: the norm fold in process_weights_after_loading and

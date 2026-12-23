@@ -1,16 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import pytest
 import regex as re
 import torch
 
-from vllm.config import CacheConfig, ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    HiSparseConfig,
+    ModelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.models.hy_v4_flash.nvidia.attention import HYV4FlashMLAAttention
-from vllm.models.hy_v4_flash.nvidia.swa import FlashSWABackend
+from vllm.models.hy_v4_flash.nvidia.swa import (
+    FlashSparseImpl,
+    FlashSparseMetadataBuilder,
+    FlashSWABackend,
+)
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
+from vllm.v1.attention.backends.mla.flashmla_sparse import (
+    FlashMLASparseMetadataBuilder,
+)
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -57,7 +72,7 @@ def test_flash_swa_layer_serves_fp8_ds_mla(
         num_key_value_heads=NUM_HEADS,
         q_lora_rank=128,
         max_position_embeddings=8192,
-        layer_types=["deepseek_sparse_attention"],
+        layer_types=["indexed_attention"],
     )
     hf_config.architectures = ["HYV4ForCausalLM"]
     hf_config.save_pretrained(tmp_path)
@@ -84,3 +99,62 @@ def test_flash_swa_layer_rejects_nvfp4_ds_mla(dist_init, default_vllm_config):
         ),
     ):
         _flash_swa_layer(CacheConfig(cache_dtype="nvfp4_ds_mla"))
+
+
+def _hisparse_config(
+    use_hisparse, kv_cache_dtype="bfloat16", num_speculative_tokens=0, mixed=False
+):
+    return SimpleNamespace(
+        attention_config=SimpleNamespace(
+            hisparse_config=HiSparseConfig() if use_hisparse else None
+        ),
+        num_speculative_tokens=num_speculative_tokens,
+        compilation_config=SimpleNamespace(
+            static_forward_context={
+                "layer": SimpleNamespace(
+                    topk_buffer_width=2048,
+                    impl=SimpleNamespace(
+                        kv_cache_dtype=kv_cache_dtype, fp8_use_mixed_batch=mixed
+                    ),
+                )
+            }
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "use_hisparse, sliding_window, expected",
+    [(True, None, False), (False, None, True), (True, SLIDING_WINDOW, True)],
+)
+def test_flash_fp8_route(use_hisparse, sliding_window, expected):
+    """Only host-backed full-attention layers take the separate fp8 route."""
+    impl = object.__new__(FlashSparseImpl)
+    impl.pcp_dcp_kv_gather = False
+    # 32 heads: the base rule alone would take the separate route.
+    config = _hisparse_config(use_hisparse)
+    assert impl._compute_fp8_mixed_batch(32, config, sliding_window) is expected
+
+
+@pytest.mark.parametrize(
+    "kv_cache_dtype, num_speculative_tokens, mixed, raises",
+    [
+        ("fp8_ds_mla", 3, False, True),
+        ("fp8_ds_mla", 0, False, False),
+        ("bfloat16", 3, False, False),
+        # SWA keeps the mixed-batch kernel, which needs no uniform decode.
+        ("fp8_ds_mla", 3, True, False),
+    ],
+)
+def test_flash_hisparse_fp8_rejects_spec_decode(
+    monkeypatch, kv_cache_dtype, num_speculative_tokens, mixed, raises
+):
+    def base_init(self, kv_cache_spec, layer_names, vllm_config, device):
+        self.topk_tokens_tensor = torch.zeros(1, dtype=torch.int32)
+
+    monkeypatch.setattr(FlashMLASparseMetadataBuilder, "__init__", base_init)
+    config = _hisparse_config(True, kv_cache_dtype, num_speculative_tokens, mixed)
+    if raises:
+        with pytest.raises(NotImplementedError, match="speculative decoding"):
+            FlashSparseMetadataBuilder(None, ["layer"], config, "cpu")
+    else:
+        FlashSparseMetadataBuilder(None, ["layer"], config, "cpu")

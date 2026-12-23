@@ -178,6 +178,7 @@ class TinyDraft:
     lm: Any
     vllm_config: Any
     spec: Any
+    kv_fp8: bool
 
     @property
     def model(self):
@@ -188,6 +189,26 @@ class TinyDraft:
         return [layer.self_attn.attn.layer_name for layer in self.model.layers]
 
 
+def load_draft(vllm_config, device: torch.device, seed: int = 0):
+    """The DSpark draft model of `vllm_config` with random weights (matrices at
+    1 / sqrt(fan-in), so activations stay O(1) through the layers), loaded."""
+    from vllm.models.muse_spark.amd.dspark import MuseSparkDSparkForCausalLM
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    with set_default_torch_dtype(torch.bfloat16), device:
+        lm = MuseSparkDSparkForCausalLM(vllm_config=vllm_config)
+    generator = torch.Generator(device=device).manual_seed(seed)
+    with torch.no_grad():
+        for _name, p in lm.named_parameters():
+            if p.dtype.is_floating_point:
+                scale = 0.05 if p.dim() == 1 else p.shape[-1] ** -0.5
+                p.copy_(
+                    torch.randn(p.shape, generator=generator, device=device) * scale
+                )
+    lm.process_weights_after_loading()
+    return lm
+
+
 @pytest.fixture(scope="module")
 def tiny_draft(tmp_path_factory):
     from vllm.distributed import (
@@ -195,8 +216,6 @@ def tiny_draft(tmp_path_factory):
         ensure_model_parallel_initialized,
         init_distributed_environment,
     )
-    from vllm.models.muse_spark.amd.dspark import MuseSparkDSparkForCausalLM
-    from vllm.utils.torch_utils import set_default_torch_dtype
     from vllm.v1.kv_cache_interface import AttentionSpec
     from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -215,7 +234,7 @@ def tiny_draft(tmp_path_factory):
         rocm_aiter_ops.refresh_env_variables()
         device = torch.device("cuda", 0)
         torch.accelerator.set_device_index(device)
-        vllm_config = _vllm_config(root / "tiny", root / "dspark")
+        vllm_config = _vllm_config(root / "tiny", root / "dspark", cache_dtype="auto")
         with set_current_vllm_config(vllm_config):
             init_distributed_environment(
                 world_size=1,
@@ -226,26 +245,17 @@ def tiny_draft(tmp_path_factory):
             )
             ensure_model_parallel_initialized(1, 1)
             init_workspace_manager(device)
-            with set_default_torch_dtype(torch.bfloat16), device:
-                lm = MuseSparkDSparkForCausalLM(vllm_config=vllm_config)
-            generator = torch.Generator(device=device).manual_seed(0)
-            with torch.no_grad():
-                for _name, p in lm.named_parameters():
-                    if p.dtype.is_floating_point:
-                        scale = 0.5 if p.dim() == 1 else 0.04
-                        p.copy_(
-                            torch.randn(p.shape, generator=generator, device=device)
-                            * scale
-                        )
-            lm.process_weights_after_loading()
+            lm = load_draft(vllm_config, device)
             assert lm.mono is None  # --monokernel off in this config
+            kv_fp8 = False
             spec = AttentionSpec(
                 block_size=16,
                 num_kv_heads=TINY_DSPARK["num_key_value_heads"],
                 head_size=64,
-                dtype=torch.bfloat16,
+                # vLLM allocates an fp8 cache as uint8
+                dtype=torch.uint8 if kv_fp8 else torch.bfloat16,
             )
-            yield TinyDraft(lm, vllm_config, spec)
+            yield TinyDraft(lm, vllm_config, spec, kv_fp8)
         cleanup_dist_env_and_memory()
 
 
@@ -272,7 +282,7 @@ class DraftStep:
         from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
         from vllm.v1.kv_cache_layout import KVCacheLayout
 
-        device = torch.device("cuda", 0)
+        device = torch.device("cuda", torch.accelerator.current_device_index())
         generator = torch.Generator().manual_seed(seed)
         num_reqs = len(query_lens)
         # contexts below and past the 2048-key window
@@ -322,9 +332,10 @@ class DraftStep:
                 raw, tiny.spec, num_blocks, 1, KVCacheLayout.LBHNC
             )
             self.kv_caches[name] = view
-            self.kv_init[name] = torch.randn(view.shape, generator=generator).to(
-                device, torch.bfloat16
-            )
+            init = torch.randn(view.shape, generator=generator)
+            if tiny.kv_fp8:
+                init = init.to(torch.float8_e4m3fn).view(torch.uint8)
+            self.kv_init[name] = init.to(device, view.dtype)
         self.tokens = sum(query_lens)
         self.input_ids = torch.randint(
             0, TINY_DSPARK["vocab_size"], (self.tokens,), generator=generator
@@ -356,7 +367,6 @@ class DraftStep:
 
 
 _DRAFT_PARAMS = "x_in out wtab dtab pos slot_tab scratch epoch health rank"
-_DESC_WORDS = 10
 
 
 class _StockDraftKernel:
@@ -378,7 +388,7 @@ class _StockDraftKernel:
     def scratch_layout(self, S, world=8):
         return {}, 4096
 
-    def build_vllm(self, S, W):
+    def build_vllm(self, S, W, kv_fp8=False):
         return S
 
     def build(self, S):
@@ -404,7 +414,10 @@ class _StockDraftKernel:
         h = model.config.hidden_size
         tab = _device_view(a["wtab"], (self.TAB_ROWS, self.TAB_WORDS), torch.int64)
         tab = tab.tolist()
-        desc = _device_view(a["dtab"], (64, _DESC_WORDS), torch.int64).tolist()
+        from vllm.models.muse_spark.amd.mono.kernels import attn_frag
+
+        words = attn_frag.DESC_WORDS
+        desc = _device_view(a["dtab"], (64, words), torch.int64).tolist()
 
         def f32(ptr: int) -> torch.Tensor:
             return _device_view(ptr, (h,), torch.float32)
@@ -479,6 +492,7 @@ def _run_drafter(tiny: TinyDraft, step: DraftStep, **kw):
         group=get_tp_group().cpu_group,
         device=torch.device("cuda", 0),
         dims=draft_dims(tiny.lm.config, 1),
+        kv_fp8=tiny.kv_fp8,
     )
     try:
         return kernel, step.run(tiny, **kw)
@@ -527,6 +541,7 @@ def test_second_step_reuses_the_descriptor_table(tiny_draft) -> None:
         group=get_tp_group().cpu_group,
         device=torch.device("cuda", 0),
         dims=draft_dims(tiny_draft.lm.config, 1),
+        kv_fp8=tiny_draft.kv_fp8,
     )
     try:
         first, second = step.run(tiny_draft), step.run(tiny_draft)

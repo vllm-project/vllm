@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, RawQuery, State};
 use serde::{Deserialize, Serialize};
@@ -12,7 +11,7 @@ use vllm_metrics::METRICS;
 
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::utils::{deserialize_query_bool, utility_call_error};
+use crate::utils::{Json, deserialize_query_bool, utility_call_error};
 
 #[derive(Serialize)]
 pub(crate) struct IsSleepingResponse {

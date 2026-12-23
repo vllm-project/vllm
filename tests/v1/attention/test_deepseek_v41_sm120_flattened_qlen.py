@@ -28,6 +28,7 @@ def _mock_cuda_platform(monkeypatch: pytest.MonkeyPatch, family: int) -> None:
     """CUDA host whose only capability family is *family* (90, 100 or 120)."""
     monkeypatch.setattr(indexer.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(indexer.current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(indexer.current_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(
         indexer.current_platform,
         "is_device_capability_family",

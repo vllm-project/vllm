@@ -83,6 +83,8 @@ pub enum Error {
     RustFrontendUnsupportedModality { modality: &'static str },
     #[error("At most {limit} {modality}(s) may be provided in one prompt.")]
     MmLimitExceeded { modality: String, limit: usize },
+    #[error("{message}")]
+    MmUuidReference { message: String },
     #[error("invalid inline multimodal features: {message}")]
     InvalidPreprocessedMultimodal { message: String },
     /// The prompt has no placeholder left for some media items: the request's
@@ -96,6 +98,10 @@ pub enum Error {
         remaining: usize,
         modality: llm_multimodal::Modality,
     },
+    #[error(
+        "`{modality}` features without encoder inputs require an engine that consumes encoder outputs from an EC or KV transfer"
+    )]
+    MissingEncoderInput { modality: String },
     #[error(
         "failed to prepare media after the last preprocessed feature range, ending at offset {offset}"
     )]
@@ -188,6 +194,12 @@ pub enum Error {
         #[source]
         error: BoxedError,
     },
+    #[error(
+        "Tool calling that constrains output is not supported with beam search: \
+         `tool_choice` `required` or a named function, strict tools or \
+         `--tool-strict-level`, or a tool parser that always constrains output."
+    )]
+    OutputGrammarWithBeamSearch { param: Option<&'static str> },
     #[error(transparent)]
     Text(#[from] vllm_text::Error),
     #[error(transparent)]
@@ -214,6 +226,9 @@ impl Error {
                 ErrorKind::invalid_param("continue_final_message")
             }
             Self::InvalidReasoningEffort(_) => ErrorKind::invalid_param("reasoning_effort"),
+            Self::OutputGrammarWithBeamSearch { param } => {
+                ErrorKind::InvalidRequest { param: *param }
+            }
             Self::DuplicateToolName { .. } | Self::AllToolsDeferred => {
                 ErrorKind::invalid_param("tools")
             }
@@ -237,8 +252,10 @@ impl Error {
             | Self::UnsupportedModality { .. }
             | Self::RustFrontendUnsupportedModality { .. }
             | Self::MmLimitExceeded { .. }
+            | Self::MmUuidReference { .. }
             | Self::MissingMultimodalPlaceholder { .. }
             | Self::InvalidPreprocessedMultimodal { .. }
+            | Self::MissingEncoderInput { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Unavailable) => {
                 ErrorKind::invalid_request()
             }
@@ -315,7 +332,9 @@ fn transform_error_kind(error: &llm_multimodal::TransformError) -> ErrorKind {
         TransformError::InvalidShape { .. }
         | TransformError::EmptyBatch
         | TransformError::InconsistentShapes
-        | TransformError::ShapeError(_) => ErrorKind::Internal,
+        | TransformError::ShapeError(_)
+        | TransformError::ReserveRefused(_)
+        | TransformError::CpuBudgetExhausted(_) => ErrorKind::Internal,
     }
 }
 
@@ -379,6 +398,7 @@ mod tests {
                 "image slot refers to a slot that was never fetched".to_string(),
             )),
             Error::from(TransformError::DecodedTooLarge {
+                stage: "decoded",
                 bytes: 2048,
                 limit: 1024,
                 knob: "SMG_AUDIO_MAX_DECODED_BYTES",

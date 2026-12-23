@@ -27,8 +27,12 @@ ROCm gfx950.
 
 import functools
 from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.config.kernel import AmdKernelsConfig
 
 logger = init_logger(__name__)
 
@@ -61,8 +65,12 @@ class AmdKernelsRoutes:
         model: str,
         routes: Iterable[str],
         needs: Mapping[str, Iterable[str]] | None = None,
+        serving_transient_gib: float = 0.0,
     ) -> None:
         self.model = model
+        # Torch memory growth (GiB) serving with this model's routes on needs
+        # beyond what the profile-based KV cache sizing measures.
+        self.serving_transient_gib = serving_transient_gib
         self.names: tuple[str, ...] = tuple(routes)
         self.needs = {r: tuple(n) for r, n in (needs or {}).items()}
         unknown = {x for r, n in self.needs.items() for x in (r, *n)} - set(self.names)
@@ -134,6 +142,22 @@ class AmdKernelsRoutes:
         return route in self._failed or any(
             self._failed_with_needs(n) for n in self.needs.get(route, ())
         )
+
+
+def serving_transient_bytes(config: "AmdKernelsConfig") -> int:
+    """Torch memory growth the KV cache sizing keeps free for the routes on in
+    this process: `config.serving_transient_gib` if set, else the largest a
+    model built with routes on declares. 0 without `amd_kernels` on ROCm gfx950
+    or with no route on."""
+    if not available():
+        return 0
+    # Only models built in this process: KV cache sizing runs without a current
+    # vLLM config, under which `routes()` would resolve to all on.
+    declared = [r.serving_transient_gib for r in _REGISTRY.values() if r._on]
+    if not declared:
+        return 0
+    gib = config.serving_transient_gib
+    return int((max(declared) if gib is None else gib) * (1 << 30))
 
 
 def covered(op: str, reason: str | None) -> bool:

@@ -5,7 +5,7 @@
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
@@ -80,6 +80,7 @@ class TieringOffloadingMetrics:
     PROMOTION_LATENCY = "vllm:kv_offload_tiering_promotion_latency_seconds"
     DEFERRED_RELEASE_CHUNKS = "vllm:kv_offload_tiering_deferred_release_chunks"
     DEFERRED_RELEASE_HOLD = "vllm:kv_offload_tiering_deferred_release_hold_seconds"
+    TIER_READY = "vllm:kv_offload_tiering_tier_ready"
 
 
 class TransferJob(ABC):
@@ -87,10 +88,19 @@ class TransferJob(ABC):
     tier.
     """
 
-    def __init__(self, job_id: JobId, req_context: ReqContext, is_promotion: bool):
+    def __init__(
+        self,
+        job_id: JobId,
+        req_context: ReqContext,
+        is_promotion: bool,
+        positions: Mapping[OffloadKey, int],
+    ):
         self.job_id = job_id
         self.req_context = req_context
         self.is_promotion = is_promotion
+        # End-token positions may include extra keys or omit some job keys.
+        # Look up each of the job's keys with positions.get(key).
+        self.positions = positions
         self.submit_time = time.monotonic()
 
     @abstractmethod
@@ -162,6 +172,8 @@ class JobResult:
     successful_keys: Collection[OffloadKey] | None = None
     transfer_time: float | None = None
     transfer_bytes: int | None = None
+    # `time.monotonic()` when the job finished; None means when it was polled.
+    finished_at: float | None = None
     # Only applicable to failed promotion jobs. Set when the tier's I/O may
     # still write into the primary chunks of the failed keys: the manager fails
     # those keys now but defers releasing their chunks to the free pool until
@@ -198,8 +210,9 @@ class ParentManager(ABC):
 
     Steps 2-3 may be interleaved. Step 4 must be called even if no
     chunks were found, to avoid leaking async lookup state (e.g. in
-    the fs tier's AsyncLookupManager). A caller that wants a secondary
-    copy promoted claims it through `claim_hits()`.
+    the fs tier's AsyncLookupManager). `lookup()` never promotes, so a
+    caller that wants a secondary copy promoted claims it through
+    `claim_hits()`.
     """
 
     @abstractmethod
@@ -221,9 +234,9 @@ class ParentManager(ABC):
         `HIT` keys are pinned and included in the job. `HIT_PENDING` keys are
         reported pending. With `promote`, a key held only by a secondary tier
         is queued for promotion and reported pending (its primary slot is
-        claimed when the promotion materializes), or rejected once the
-        request's promotion budget is spent; without `promote`, such a key is
-        missing. A `RETRY` key is reported pending for a later claim.
+        claimed when the promotion materializes), or rejected when the primary
+        tier has no room for it; without `promote`, such a key is missing. A
+        `RETRY` key is reported pending for a later claim.
 
         A caller does not claim again a key its earlier claim still pins.
 
@@ -240,6 +253,13 @@ class ParentManager(ABC):
         ...
 
     @abstractmethod
+    def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
+        """Whether `key` is on its way into the primary tier: a promotion of
+        it is queued or running, or a write into the primary is in flight. A
+        `HIT_PENDING` key that is not landing needs another claim."""
+        ...
+
+    @abstractmethod
     def on_request_finished(self, req_context: ReqContext) -> None: ...
 
     @abstractmethod
@@ -248,6 +268,15 @@ class ParentManager(ABC):
 
         Call it while the keys are pinned: when the demand arrives, or from
         report_demand().
+        """
+
+    @abstractmethod
+    def refresh_request(self, req_id: str) -> None:
+        """Enqueue a refresh request for this request.
+
+        Called under the manager's lock. Enqueue-only: it runs no connector
+        code on the caller's thread; the manager decides when to ask the
+        connector to refresh the lookup.
         """
 
 
@@ -307,6 +336,8 @@ class SecondaryTierManager(ABC):
     # instance built without __init__ (a stub, a test double) readable as
     # readwrite instead of raising; __init__ overrides it from config.
     access_mode: OffloadAccessMode = OffloadAccessMode.READWRITE
+    # None when the tier emits no events, also for an instance without __init__.
+    events: list[OffloadingEvent] | None = None
 
     def __init__(
         self,
@@ -315,6 +346,8 @@ class SecondaryTierManager(ABC):
         tier_type: str,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        enable_kv_events: bool = False,
+        locality: Locality | str | None = None,
     ) -> None:
         """Args:
         offloading_spec: Offloading configuration.
@@ -325,6 +358,10 @@ class SecondaryTierManager(ABC):
         access_mode: Direction(s) in which this tier may transfer data. The
             tiering manager skips stores to a tier whose access_mode cannot
             write, and lookups of a tier whose access_mode cannot read.
+        enable_kv_events: Emit BlockStored KV events for blocks
+            successfully stored to this tier.
+        locality: Whether this tier's storage is LOCAL or REMOTE relative
+            to the publishing vLLM instance.
 
         """
         self._offloading_spec = offloading_spec
@@ -334,7 +371,10 @@ class SecondaryTierManager(ABC):
         )
         self._block_size_bytes: int = self._primary_kv_view.strides[0]
         self.tier_type = tier_type
-        self.locality: Locality | None = None
+        self.locality = Locality(locality) if locality is not None else None
+        if enable_kv_events:
+            assert self.medium is not None
+            self.events = []
         self._bp_detector = backpressure_detector
         self.access_mode: OffloadAccessMode = OffloadAccessMode.from_config(access_mode)
         # Held while calling back into the manager, e.g. when a tier worker
@@ -356,6 +396,9 @@ class SecondaryTierManager(ABC):
         Args:
             key: Offload key to look up.
             req_context: per-request context (e.g. kv_transfer_params).
+
+        May run on the tier-poll thread under the manager's lock; it must not
+        block.
 
         Returns:
             HIT if the chunk is present and ready,
@@ -388,6 +431,9 @@ class SecondaryTierManager(ABC):
 
         Report completion via `get_finished_jobs()`.
 
+        A store that cannot be submitted is reported as a failed `JobResult`,
+        not raised.
+
         Args:
             job_metadata: Job metadata including job_id, keys, and chunk_ids
                           identifying the primary-tier slots to read from.
@@ -415,6 +461,10 @@ class SecondaryTierManager(ABC):
         primary-tier slots identified by `chunk_ids`.
 
         Report completion via `get_finished_jobs()`.
+
+        If this method raises, it must not retain the job or write into the
+        materialized primary slots: the framework fails the primary write and
+        releases those slots.
 
         Args:
             job_metadata: Job metadata including job_id, keys, and chunk_ids
@@ -447,7 +497,28 @@ class SecondaryTierManager(ABC):
 
     def take_events(self) -> Iterable[OffloadingEvent]:
         """Take KV events for storage state owned by this tier."""
-        return ()
+        if self.events is None:
+            return ()
+        events, self.events = self.events, []
+        return events
+
+    def _add_stored_event(
+        self,
+        keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
+        req_context: ReqContext,
+    ) -> None:
+        if self.events is not None and keys:
+            assert self.medium is not None
+            self.events.append(
+                OffloadingEvent.stored(
+                    keys,
+                    [positions.get(key) for key in keys],
+                    req_context,
+                    self.medium,
+                    self.locality,
+                )
+            )
 
     def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         """Called when a new request is first seen by the scheduler.
@@ -460,6 +531,19 @@ class SecondaryTierManager(ABC):
 
         """
         return SecondaryTierRequestContext()
+
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        """Called with the keys a request gained since the previous call,
+        including keys that no job of this tier transfers.
+
+        See OffloadingManager.on_request_keys().
+        """
+        return
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         """Called when a request has finished.
@@ -543,11 +627,19 @@ class SecondaryTierManager(ABC):
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
-        """Return Prometheus metric definitions emitted by this tier."""
+        """Return Prometheus metric definitions emitted by this tier.
+
+        TieringOffloadingSpec adds TIER_LABEL as the first label name of each
+        metric, so a tier must not declare it.
+        """
         return {}
 
     def get_stats(self) -> "OffloadingConnectorStats | None":
-        """Return and reset metric observations collected by this tier."""
+        """Return and reset metric observations collected by this tier.
+
+        TieringOffloadingManager adds the TIER_LABEL value as the first label
+        value of each observation.
+        """
         return None
 
     @classmethod

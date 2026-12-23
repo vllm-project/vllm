@@ -7,8 +7,9 @@ use itertools::Itertools as _;
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart,
     ChatMessage as VllmChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice,
-    GenerationPromptMode, ResolvedToolContext, SamplingParams,
+    GenerationPromptMode, OperatorRole, ResolvedToolContext, SamplingParams,
 };
+use vllm_text::BeamSearchParams;
 
 use super::types::{ChatCompletionRequest, ThinkingMode};
 use super::validate;
@@ -19,10 +20,12 @@ use crate::routes::openai::utils::types::{
     ChatMessage, ContentPart, MessageContent, Tool, ToolChoice, ToolChoiceObject, ToolChoiceValue,
     VllmXargs,
 };
-use crate::routes::openai::utils::{resolve_generation_prompt_truncation, resolve_n};
+use crate::routes::openai::utils::{
+    resolve_beam_search, resolve_generation_prompt_truncation, resolve_n,
+};
 use crate::utils::{
     ResolvedRequestContext, convert_logit_bias, merge_ec_transfer_params, merge_kv_transfer_params,
-    resolve_session_id,
+    resolve_session_id, strip_system_billing_headers,
 };
 
 /// Lowered chat request plus the public response metadata carried by every SSE
@@ -37,6 +40,8 @@ pub(super) struct PreparedRequest {
     pub n: NonZeroU32,
     /// Public response rendering options for route-layer helpers.
     pub options: ResponseOptions,
+    /// Set when the request uses beam search.
+    pub beam_search: Option<BeamSearchParams>,
     /// Lowered chat request for `vllm-chat`.
     pub chat_request: ChatRequest,
 }
@@ -81,6 +86,7 @@ pub(super) fn prepare_chat_request(
     lora_resolution.model_names.check(request.model.as_deref())?;
     validate::validate_request(&request)?;
     let n = resolve_n(request.n)?;
+    let beam_search = resolve_beam_search(request.use_beam_search, n, request.length_penalty);
 
     let prompt_truncation = resolve_generation_prompt_truncation(
         request.truncate_prompt_tokens,
@@ -91,11 +97,8 @@ pub(super) fn prepare_chat_request(
     let request_id = ctx.request_id.clone();
     let response_model = lora_resolution.response_model();
     let include_reasoning = request.include_reasoning;
-    let echo = request
-        .echo
-        .then(|| extract_last_assistant_content(&request.messages))
-        .flatten();
     let messages: Vec<_> = request.messages.into_iter().map(convert_message).try_collect()?;
+    let echo = request.echo.then(|| extract_last_assistant_content(&messages)).flatten();
     let generation_prompt_mode = normalize_generation_prompt_mode(
         request.add_generation_prompt,
         request.continue_final_message,
@@ -140,11 +143,11 @@ pub(super) fn prepare_chat_request(
     );
 
     // Auto-enable prompt logprobs for non-streaming echo, matching Python vLLM's
-    // behavior.
+    // behavior. Python's beam search computes none, so echo does not ask for them.
     let top_logprobs = request.top_logprobs.unwrap_or(0);
     let prompt_logprobs = request
         .prompt_logprobs
-        .or((request.echo && !request.stream).then_some(top_logprobs));
+        .or((request.echo && !request.stream && !request.use_beam_search).then_some(top_logprobs));
     let include_prompt_logprobs = prompt_logprobs.is_some();
     let logprob_token_ids = request.logprob_token_ids.filter(|ids| !ids.is_empty());
     let logprobs = (request.logprobs && logprob_token_ids.is_none()).then_some(top_logprobs);
@@ -241,12 +244,15 @@ pub(super) fn prepare_chat_request(
         session_id,
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: request.return_prompt_text.unwrap_or(false),
+        attach_logprobs_to_blocks: false,
+        label_commentary: false,
     };
 
     Ok(PreparedRequest {
         request_id,
         response_model,
         n,
+        beam_search,
         options: ResponseOptions {
             include_usage,
             include_continuous_usage,
@@ -291,36 +297,69 @@ pub(crate) fn normalize_generation_prompt_mode(
     }
 }
 
-/// Extract the text content of the last message if it has the assistant role.
-fn extract_last_assistant_content(messages: &[ChatMessage]) -> Option<String> {
-    let ChatMessage::Assistant { content, .. } = messages.last()? else {
+/// Extract the text of the last message if it has the assistant role: its text
+/// blocks, joined by newlines like the content parts they were lowered from.
+fn extract_last_assistant_content(messages: &[VllmChatMessage]) -> Option<String> {
+    let VllmChatMessage::Assistant { content } = messages.last()? else {
         return None;
     };
-    let text = match content.as_ref()? {
-        MessageContent::Text(text) => text.clone(),
-        MessageContent::Parts(parts) => parts
-            .iter()
-            .filter_map(|p| match p {
-                ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
-                    Some(text.as_str())
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    };
+    let text = content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     (!text.is_empty()).then_some(text)
+}
+
+/// The content an assistant message gives the prompt: `content`, or `refusal`
+/// as a refusal part when `content` is absent or empty. Like Python's
+/// `parse_chat_message_content`, non-empty content wins and an empty refusal
+/// adds nothing.
+fn assistant_content(
+    content: Option<MessageContent>,
+    refusal: Option<String>,
+) -> Option<MessageContent> {
+    match refusal {
+        Some(refusal)
+            if !refusal.is_empty() && content.as_ref().is_none_or(MessageContent::is_empty) =>
+        {
+            Some(MessageContent::Parts(vec![ContentPart::Refusal {
+                refusal,
+            }]))
+        }
+        _ => content,
+    }
 }
 
 /// Lower one OpenAI chat message into the `vllm-chat` message shape.
 pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, ApiError> {
     match message {
-        ChatMessage::System { content, .. } => {
-            Ok(VllmChatMessage::system(convert_content(content)?))
+        ChatMessage::System {
+            content,
+            tools,
+            name: _,
+        } => {
+            let mut content = match content {
+                Some(content) => convert_content(content)?,
+                None => ChatContent::Text(String::new()),
+            };
+            strip_system_billing_headers(&mut content);
+            Ok(match convert_message_tools(tools)? {
+                Some(tools) => VllmChatMessage::tool_declaration_with_text(
+                    tools,
+                    OperatorRole::System,
+                    content,
+                ),
+                None => VllmChatMessage::system(content),
+            })
         }
         ChatMessage::User { content, .. } => Ok(VllmChatMessage::user(convert_content(content)?)),
         ChatMessage::Assistant {
             content,
+            refusal,
             tool_calls,
             reasoning,
             name: _,
@@ -329,7 +368,7 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
             if let Some(reasoning) = reasoning {
                 blocks.push(AssistantContentBlock::Reasoning { text: reasoning });
             }
-            if let Some(content) = content {
+            if let Some(content) = assistant_content(content, refusal) {
                 blocks.extend(convert_assistant_text_blocks(content)?);
             }
             if let Some(tool_calls) = tool_calls {
@@ -345,17 +384,21 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
             convert_content(content)?,
             tool_call_id,
         )),
-        ChatMessage::Function { .. } => {
-            bail_invalid_request!("Function messages are not supported.")
-        }
         ChatMessage::Developer {
             content,
             tools,
             name: _,
-        } => Ok(VllmChatMessage::developer(
-            convert_content(content)?,
-            convert_message_tools(tools)?,
-        )),
+        } => {
+            let content = convert_content(content)?;
+            Ok(match convert_message_tools(tools)? {
+                Some(tools) => VllmChatMessage::tool_declaration_with_text(
+                    tools,
+                    OperatorRole::Developer,
+                    content,
+                ),
+                None => VllmChatMessage::developer(content),
+            })
+        }
         ChatMessage::Custom { role, content } => {
             Ok(VllmChatMessage::custom(role, convert_content(content)?))
         }
@@ -405,12 +448,12 @@ fn convert_assistant_text_blocks(
     content: MessageContent,
 ) -> Result<Vec<AssistantContentBlock>, ApiError> {
     match content {
-        MessageContent::Text(text) => Ok(vec![AssistantContentBlock::Text { text }]),
+        MessageContent::Text(text) => Ok(vec![AssistantContentBlock::Text { text, phase: None }]),
         MessageContent::Parts(parts) => parts
             .into_iter()
             .map(|part| match part {
                 ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
-                    Ok(AssistantContentBlock::Text { text })
+                    Ok(AssistantContentBlock::Text { text, phase: None })
                 }
                 _ => bail_invalid_request!(
                     "Only text content parts are supported for assistant messages."
@@ -518,7 +561,7 @@ mod tests {
     use vllm_chat::{
         AllowedToolsMode, AssistantContentBlock, AssistantToolCall, ChatContentPart,
         ChatMessage as VllmChatMessage, ChatRenderer, ChatTool as VllmChatTool, ChatToolChoice,
-        GenerationPromptMode, InputAudioFormat, KimiK3ChatRenderer, KimiK3Variant,
+        GenerationPromptMode, InputAudioFormat, KimiK3ChatRenderer, KimiK3Variant, OperatorRole,
         SamplingParams as VllmSamplingParams,
     };
     use vllm_text::{
@@ -848,7 +891,7 @@ mod tests {
         .expect("prepare tool defaults");
 
         assert_eq!(
-            prepared.chat_request.tools(),
+            prepared.chat_request.listed_tools(),
             &[VllmChatTool {
                 name: "lookup".to_string(),
                 description: None,
@@ -884,7 +927,7 @@ mod tests {
 
         let defer_loading = prepared
             .chat_request
-            .tools()
+            .listed_tools()
             .iter()
             .map(|tool| (tool.name.as_str(), tool.defer_loading))
             .collect::<Vec<_>>();
@@ -1053,6 +1096,7 @@ mod tests {
             content: Some(MessageContent::Parts(vec![ContentPart::Text {
                 text: "hello".to_string(),
             }])),
+            refusal: None,
             name: None,
             tool_calls: None,
             reasoning: None,
@@ -1283,9 +1327,8 @@ mod tests {
 
         assert_eq!(
             prepared.chat_request.messages,
-            vec![VllmChatMessage::developer(
-                "hello",
-                Some(vec![VllmChatTool {
+            vec![VllmChatMessage::tool_declaration_with_text(
+                vec![VllmChatTool {
                     name: "get_weather".to_string(),
                     description: Some("Get weather".to_string()),
                     parameters: json!({
@@ -1294,7 +1337,9 @@ mod tests {
                     }),
                     strict: Some(true),
                     defer_loading: None,
-                }]),
+                }],
+                OperatorRole::Developer,
+                "hello"
             )]
         );
     }
@@ -1323,6 +1368,104 @@ mod tests {
                 VllmChatMessage::user("hello"),
             ]
         );
+    }
+
+    /// A system message that declares tools is a tool declaration, as a
+    /// developer message that does is. Its text keeps the system role, and
+    /// absent, null or empty `content` is no text.
+    #[test]
+    fn prepare_chat_request_lowers_system_tools_to_tool_declaration() {
+        let prepare = |role: &str, content: Option<Value>| {
+            let mut declaration = json!({
+                "role": role,
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": "lookup", "parameters": {"type": "object"}},
+                }],
+            });
+            if let Some(content) = content {
+                declaration["content"] = content;
+            }
+            let request: ChatCompletionRequest = serde_json::from_value(json!({
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    declaration,
+                ],
+                "tool_choice": "required",
+            }))
+            .expect("parse request");
+            prepare_chat_request(
+                request,
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+            )
+            .expect("request is valid")
+            .chat_request
+        };
+
+        let tools = || {
+            vec![VllmChatTool {
+                name: "lookup".to_string(),
+                description: None,
+                parameters: json!({"type": "object"}),
+                strict: None,
+                defer_loading: None,
+            }]
+        };
+        let declared = prepare("developer", Some(json!("")));
+        assert_eq!(
+            declared.messages[1],
+            VllmChatMessage::tool_declaration(tools())
+        );
+        // The declared tool is callable without request-level `tools`.
+        assert_eq!(declared.tool_choice(), &ChatToolChoice::Required);
+        for content in [None, Some(Value::Null), Some(json!(""))] {
+            assert_eq!(prepare("system", content.clone()), declared, "{content:?}");
+        }
+        for (role, text_role) in [
+            ("system", OperatorRole::System),
+            ("developer", OperatorRole::Developer),
+        ] {
+            assert_eq!(
+                prepare(role, Some(json!("policy"))).messages[1],
+                VllmChatMessage::tool_declaration_with_text(tools(), text_role, "policy")
+            );
+        }
+
+        // Kimi K3 renders the declaration where the message stands.
+        let tokenizer = Arc::new(TestTokenizer::new());
+        let prompt =
+            KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), KimiK3Variant::K3)
+                .render(&prepare("system", None))
+                .expect("Kimi K3 rendering succeeds")
+                .prompt;
+        let Prompt::TokenIds(prompt_token_ids) = prompt else {
+            panic!("Kimi K3 renders token IDs");
+        };
+        expect![[r#"
+            <|open|>message role="system" type="thinking-effort"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.
+            Now the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role="user"<|sep|>hello<|close|>message<|sep|><|end_of_msg|><|open|>message role="system" type="tool-declare"<|sep|>## New Tools Available
+            The system dynamically extends the toolset via lazy-loading.
+            You have access to all existing and extended tools.
+            Here are the specs for the extended tools.
+
+            ```json
+            [{"function":{"name":"lookup","parameters":{"type":"object"}},"type":"function"}]
+            ```<|close|>message<|sep|><|end_of_msg|><|open|>message role="system" type="tool-choice"<|sep|>The system is invoked with `tool_choice=required`.
+            You MUST call tools in the next message.<|close|>message<|sep|><|end_of_msg|><|open|>message role="assistant"<|sep|><|open|>think<|sep|>"#]].assert_eq(&tokenizer.decode(&prompt_token_ids, false).unwrap());
+    }
+
+    #[test]
+    fn chat_http_system_message_requires_content_without_tools() {
+        for message in [
+            json!({"role": "system"}),
+            json!({"role": "system", "content": null}),
+            json!({"role": "system", "tools": []}),
+        ] {
+            let error = serde_json::from_value::<ChatMessage>(message).unwrap_err();
+            expect!["a system message requires `content` unless it declares `tools`"]
+                .assert_eq(&error.to_report_string());
+        }
     }
 
     #[test]
@@ -1407,10 +1550,9 @@ mod tests {
 
         assert_eq!(
             prepared.chat_request.messages,
-            vec![VllmChatMessage::developer(
-                vec![ChatContentPart::image_url("https://example.com/image.png")],
-                None,
-            )]
+            vec![VllmChatMessage::developer(vec![
+                ChatContentPart::image_url("https://example.com/image.png")
+            ])]
         );
     }
 
@@ -1501,6 +1643,7 @@ mod tests {
                     },
                     uuid: None,
                 }])),
+                refusal: None,
                 name: None,
                 tool_calls: None,
                 reasoning: None,
@@ -1544,12 +1687,61 @@ mod tests {
             prepared.chat_request.messages[1],
             VllmChatMessage::assistant_blocks(vec![AssistantContentBlock::Text {
                 text: "I can't help with that.".to_string(),
+                phase: None,
             }])
         );
         assert_eq!(
             prepared.options.echo.as_deref(),
             Some("I can't help with that.")
         );
+    }
+
+    #[test]
+    fn prepare_chat_request_replays_assistant_refusal_field_like_refusal_parts() {
+        let lower = |assistant: serde_json::Value| {
+            let request: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": "hello"}, assistant],
+                "echo": true,
+            }))
+            .expect("request parses");
+            let prepared = prepare_chat_request(
+                request,
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+            )
+            .expect("request is valid");
+            (
+                prepared.chat_request.messages[1].clone(),
+                prepared.options.echo,
+            )
+        };
+        let refusal = "I can't help with that.";
+        let explicit_part = lower(json!({"role": "assistant", "content": [
+            {"type": "refusal", "refusal": refusal},
+        ]}));
+        let existing_answer = lower(json!({"role": "assistant", "content": "Here is the answer."}));
+
+        // The OpenAI SDK replays a refused turn without `content`.
+        for empty_content in [None, Some(json!(null)), Some(json!("")), Some(json!([]))] {
+            let mut assistant = json!({"role": "assistant", "refusal": refusal});
+            if let Some(content) = &empty_content {
+                assistant["content"] = content.clone();
+            }
+            assert_eq!(
+                lower(assistant),
+                explicit_part,
+                "content: {empty_content:?}"
+            );
+        }
+        for content in [
+            json!("Here is the answer."),
+            json!([{"type": "text", "text": "Here is the answer."}]),
+        ] {
+            let assistant =
+                json!({"role": "assistant", "content": content, "refusal": "Do not append me."});
+            assert_eq!(lower(assistant), existing_answer, "content: {content}");
+        }
     }
 
     #[test]
@@ -1655,6 +1847,7 @@ mod tests {
                 },
                 AssistantContentBlock::Text {
                     text: "answer".to_string(),
+                    phase: None,
                 },
             ])]
         );
@@ -1692,6 +1885,7 @@ mod tests {
                     },
                     AssistantContentBlock::Text {
                         text: "answer".to_string(),
+                        phase: None,
                     },
                 ])]
             );
@@ -1704,6 +1898,7 @@ mod tests {
             messages: vec![
                 ChatMessage::Assistant {
                     content: None,
+                    refusal: None,
                     name: None,
                     tool_calls: Some(vec![ToolCall {
                         id: "call_1".to_string(),
@@ -1999,7 +2194,7 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{mode}: {error:?}"));
 
-            let tool_names = prepared.chat_request.tool_context.initial_tools.iter();
+            let tool_names = prepared.chat_request.initial_tools().iter();
             assert_eq!(
                 tool_names.map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
                 ["get_weather", "get_time"]
@@ -2260,6 +2455,7 @@ mod tests {
         let mut request = base_request();
         request.messages = vec![ChatMessage::Assistant {
             content: Some(MessageContent::Text("hello".to_string())),
+            refusal: None,
             name: None,
             tool_calls: None,
             reasoning: None,
@@ -2300,6 +2496,7 @@ mod tests {
         let request = ChatCompletionRequest {
             messages: vec![ChatMessage::Assistant {
                 content: Some(MessageContent::Text("hello".to_string())),
+                refusal: None,
                 name: None,
                 tool_calls: None,
                 reasoning: None,

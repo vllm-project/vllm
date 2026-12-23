@@ -21,6 +21,7 @@
 #   CONCURRENCY / REPEAT        concurrent requests / rounds (defaults 3 / 2)
 #   MAX_MODEL_LEN               context length (default 16384)
 #   E_CUDAGRAPH_MM_ENCODER       enable encoder CUDA graphs (default 0)
+#   E_MAX_TOKEN_BUDGET           largest encoder graph budget (default 12288)
 #   E_MM_ENCODER_ATTN_BACKEND    optional encoder attention backend override
 
 set -euo pipefail
@@ -41,9 +42,14 @@ E_ATTN_ARGS=()
 if [[ -n "${E_MM_ENCODER_ATTN_BACKEND:-}" ]]; then
   E_ATTN_ARGS+=(--mm-encoder-attn-backend "$E_MM_ENCODER_ATTN_BACKEND")
 fi
+# The concurrent prompts put up to 10422 output tokens (all test images) in one
+# encoder batch, and a batch above the largest captured budget runs eagerly, so
+# capture far enough up for every batch the test can form to replay.
+E_MAX_TOKEN_BUDGET="${E_MAX_TOKEN_BUDGET:-12288}"
 case "${E_CUDAGRAPH_MM_ENCODER:-0}" in
   0) E_COMPILATION_CONFIG='{"cudagraph_mm_encoder":false}' ;;
-  1) E_COMPILATION_CONFIG='{"cudagraph_mm_encoder":true}' ;;
+  1) E_COMPILATION_CONFIG="{\"cudagraph_mm_encoder\":true,\
+\"encoder_cudagraph_max_token_budget\":${E_MAX_TOKEN_BUDGET}}" ;;
   *) echo "E_CUDAGRAPH_MM_ENCODER must be 0 or 1"; exit 1 ;;
 esac
 
@@ -295,6 +301,7 @@ for stats in results:
     if sys.argv[2] == "1":
         assert stats["is_captured"], stats
         assert stats["graph_hits"] > 0, stats
+        assert stats["graph_misses"] == 0, stats
     else:
         assert stats["graph_hits"] == 0, stats
 print("Encoder graph statistics:", results)
