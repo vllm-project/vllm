@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import contextlib
 import os
 from datetime import timedelta
 from pathlib import Path
@@ -148,10 +147,13 @@ class XPUPlatformBase(Platform):
     ]
 
     @classmethod
+    def get_hisparse_backend_cls(cls) -> str | None:
+        return "vllm.v1.hisparse.backend.XPUHiSparseBackend"
+
+    @classmethod
     def import_kernels(cls) -> None:
-        # Do not import vllm._C
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C  # noqa: F401
+        # vllm_xpu_kernels registers XPU ops at module import.
+        pass
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
@@ -232,6 +234,9 @@ class XPUPlatformBase(Platform):
         elif selected_backend == AttentionBackendEnum.XPU_ATTN:
             logger.debug_once("Using XPU_ATTN backend.")
             return AttentionBackendEnum.XPU_ATTN.get_path()
+        elif selected_backend == AttentionBackendEnum.FLEX_ATTENTION:
+            logger.debug_once("Using FlexAttention backend.")
+            return AttentionBackendEnum.FLEX_ATTENTION.get_path()
         elif attn_selector_config.use_batch_invariant:
             # Flash Attention on XPU has not been validated for batch
             # invariance. Honor an explicit Flash Attention request;
@@ -765,26 +770,6 @@ class XPUPlatformBase(Platform):
     def get_accelerator_view_from_cpu_tensor(
         cls, cpu_tensor: torch.Tensor
     ) -> torch.Tensor:
-        # TODO: Remove once vllm-xpu-kernels#513
-        # is available in a released package.
-        if cpu_tensor.numel() == 0:
-            return torch.empty(
-                cpu_tensor.shape,
-                dtype=cpu_tensor.dtype,
-                device="xpu",
-            )
-
-        if not cpu_tensor.is_pinned():
-            pinned = torch.empty_strided(
-                cpu_tensor.size(),
-                cpu_tensor.stride(),
-                dtype=cpu_tensor.dtype,
-                device="cpu",
-                pin_memory=True,
-            )
-            pinned.copy_(cpu_tensor)
-            cpu_tensor = pinned
-
         return torch.ops._C.get_xpu_view_from_cpu_tensor(cpu_tensor)
 
 

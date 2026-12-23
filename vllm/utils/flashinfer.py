@@ -129,17 +129,18 @@ def has_flashinfer_jit_cache_wheels() -> bool:
 
 
 def warn_if_flashinfer_kernels_missing() -> None:
-    """Warn on Hopper and newer GPUs when FlashInfer's precompiled kernels are
+    """Warn on Ampere and newer GPUs when FlashInfer's precompiled kernels are
     missing or were installed for another FlashInfer version."""
     if not (
         current_platform.is_cuda()
-        and current_platform.has_device_capability(90)
+        and current_platform.has_device_capability(80)
         and has_flashinfer()
     ):
         return
     flashinfer_version = _installed_version("flashinfer-python")
     packages = []
-    if not envs.VLLM_HAS_FLASHINFER_CUBIN:
+    cubin_supports_gpu = current_platform.has_device_capability(90)
+    if cubin_supports_gpu and not envs.VLLM_HAS_FLASHINFER_CUBIN:
         packages.append("flashinfer-cubin")
     if has_flashinfer_jit_cache_wheels():
         packages.append("flashinfer-jit-cache")
@@ -151,9 +152,8 @@ def warn_if_flashinfer_kernels_missing() -> None:
     logger.warning_once(
         "FlashInfer's precompiled kernels are missing or do not match "
         "flashinfer-python %s (%s). FlashInfer then downloads and compiles "
-        "kernels at startup, which can take several minutes, or fails to import "
-        "mismatched ones. Run `vllm download-kernels` in this Python environment "
-        "to install them.",
+        "kernels at startup, which can take several minutes. Run "
+        "`vllm download-kernels` in this Python environment to install them.",
         flashinfer_version,
         ", ".join(
             f"{name} {version or 'not installed'}"

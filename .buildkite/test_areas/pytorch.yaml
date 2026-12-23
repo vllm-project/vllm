@@ -169,7 +169,7 @@ steps:
       dind: false
       automatic_shard: true
       device: mi300_1
-      timeout_in_minutes: 80
+      timeout_in_minutes: 45
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
