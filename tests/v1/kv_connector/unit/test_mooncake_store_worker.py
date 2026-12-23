@@ -5866,6 +5866,16 @@ def test_register_kv_caches_uses_committed_block_count():
     )
 
 
+def test_register_kv_caches_fails_when_device_registration_fails():
+    # e.g. RDMA without GPUDirect: continuing would fail every PUT and GET.
+    worker = _make_bare_worker(num_gpu_blocks=2)
+    worker.store.register_buffer.return_value = -600
+    with pytest.raises(RuntimeError, match="register_buffer failed"):
+        _register_with_mocked_threads(
+            worker, {"layer0": torch.zeros(2, 4, dtype=torch.float16)}
+        )
+
+
 def test_register_kv_caches_separate_head_groups():
     # LHBNC gives each head group its own region; the K/V split doubles heads.
     layout = KVCacheLayout.LHBNC

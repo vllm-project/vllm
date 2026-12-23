@@ -30,7 +30,7 @@ pub enum RendererSelection {
     Inkling,
     /// Force the Kimi K3 XTML renderer.
     KimiK3,
-    /// Force the native GLM-5.3 / GLM-5.3-Flash renderer.
+    /// Force the native GLM-5.3 / GLM-5.3-Flash / GLM-5.4 renderer.
     Glm5Next,
 }
 
@@ -49,6 +49,7 @@ impl RendererSelection {
     pub const KIMI_K3_LITERAL: &str = "kimi_k3";
     pub const KIMI_K31_MODEL_TYPE: &str = "kimi_k31";
     pub const GLM5_NEXT_LITERAL: &str = "glm5_next";
+    pub const GLM_LOOP_MODEL_TYPE: &str = "glm_loop";
 
     /// Resolve the renderer selection using the given model type string, if
     /// it's `Auto`.
@@ -63,7 +64,7 @@ impl RendererSelection {
                 | Self::INKLING2_MODEL_TYPE
                 | Self::INKLING2_LOOP_MODEL_TYPE => Self::Inkling,
                 Self::KIMI_K3_LITERAL | Self::KIMI_K31_MODEL_TYPE => Self::KimiK3,
-                Self::GLM5_NEXT_LITERAL => Self::Glm5Next,
+                Self::GLM5_NEXT_LITERAL | Self::GLM_LOOP_MODEL_TYPE => Self::Glm5Next,
                 _ => Self::Hf,
             },
             selection => selection,

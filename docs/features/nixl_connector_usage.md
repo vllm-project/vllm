@@ -92,6 +92,22 @@ mknod /dev/nvidia-caps-imex-channels/channel0 c "$major" 0
 
 Check the transport with `UCX_PROTO_INFO=y`: KV reads should show `cuda_ipc`, not `tcp`. Transfers across hosts use RDMA and need no channel: pass `--enable-extensible-kv-cache` to keep the feature on.
 
+#### Multi-node NVLink (GB200/GB300 NVL72)
+
+When the GPU supports fabric memory handles, NixlConnector allocates the KV
+cache through vLLM's cuMem allocator with fabric handles, so UCX's `cuda_ipc`
+transport reads KV from prefill instances on other nodes of the same NVLink
+domain over NVLink instead of through the NIC. This needs IMEX running on the
+nodes (`/dev/nvidia-caps-imex-channels`); without it the allocation falls back
+to ordinary handles and transfers go over the network. Set
+`kv_connector_extra_config.kv_cache_fabric_memory` to `false` to opt out, or
+to `true` to force it. It does not apply with `kv_buffer_device: "cpu"`.
+
+Only one KV connector can provide the KV cache allocation, so set
+`kv_cache_fabric_memory: false` when a `MultiConnector` also includes a
+connector with its own pool, such as `MooncakeStoreConnector` with
+`custom_mem_pool`.
+
 ## Basic Usage (on the same host)
 
 ### Producer (Prefiller) Configuration

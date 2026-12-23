@@ -221,6 +221,29 @@ class _RemoteStage:
     region_group_ids: list[int]
     # Remote TP rank -> prepped descriptor list of that rank's paired regions.
     xfer_side_handles: dict[int, int] = field(default_factory=dict)
+    # Pairs merged into runs that are contiguous on both sides, if any merge:
+    # within each cache group, and across groups for requests whose groups
+    # all hold the same block ids.
+    runs: "_CoalescedRuns | None" = None
+    wide_runs: "_CoalescedRuns | None" = None
+
+
+@dataclass(slots=True)
+class _CoalescedRuns:
+    """Consecutive pairs whose pages sit back to back on both sides, merged.
+
+    A PP push stage registers each layer's page of a packed row apart; the
+    stage's layers usually follow each other in the peer's packed row too, so
+    each run of them moves as one descriptor per block instead of one per
+    layer. Run `i` reads its blocks from cache group `group[i]`.
+    """
+
+    group: list[int]
+    local_num_blocks: list[int]
+    remote_num_blocks: list[int]
+    local_handle: int
+    # Remote TP rank -> prepped descriptor list of that rank's runs.
+    remote_handles: dict[int, int] = field(default_factory=dict)
 
 
 class NixlBaseConnectorWorker:
@@ -970,7 +993,9 @@ class NixlBaseConnectorWorker:
         self.tp_rank = get_tensor_model_parallel_rank()
         self.world_size = get_tensor_model_parallel_world_size()
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        from vllm.v1.worker.gpu.generic_kvp import get_kv_cache_dcp_size
+
+        self.dcp_size = get_kv_cache_dcp_size(vllm_config.parallel_config)
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
 
         # TP1 PCP+DCP owns distinct KV shards; replicated PCP uses rank zero.
@@ -2875,11 +2900,152 @@ class NixlBaseConnectorWorker:
             raise NotImplementedError(
                 "NIXL pull does not yet support a mixed-memory producer"
             )
+        remote_mem_type = remote_mem_types.pop()
         stage.xfer_side_handles[remote_tp_rank] = self.nixl_wrapper.prep_xfer_dlist(
-            remote_agent_name, blocks_data, mem_type=remote_mem_types.pop()
+            remote_agent_name, blocks_data, mem_type=remote_mem_type
         )
+        if self._coalesces_packed_pp_pairs(block_size_ratio):
+            self._coalesce_stage_runs(
+                stage,
+                nixl_agent_meta,
+                remote_agent_name,
+                remote_tp_rank,
+                remote_mem_type,
+            )
 
         return remote_agent_name
+
+    def _coalesces_packed_pp_pairs(self, block_size_ratio: int) -> bool:
+        """Whether a PP push stage merges its per-layer pairs into runs."""
+        return (
+            self._TRANSFER_MODE == "push"
+            and self.pp_size > 1
+            and self._has_packed_cache
+            and self.use_mla
+            and not self._has_mamba
+            and not self._mixed_mem_types
+            and not self._head_sharded_draft_regions
+            and block_size_ratio == 1
+        )
+
+    def _coalesce_stage_runs(
+        self,
+        stage: _RemoteStage,
+        nixl_agent_meta: NixlAgentMetadata,
+        remote_agent_name: str,
+        remote_tp_rank: int,
+        remote_mem_type: str,
+    ) -> None:
+        """Merge the stage's pairs that are contiguous on both sides into runs
+        and prepare one descriptor list of them per side."""
+        for wide in (False, True):
+            merged = self._merge_contiguous_pairs(stage, nixl_agent_meta, wide)
+            if merged is None:
+                continue
+            groups, local_rows, remote_rows = merged
+            # Use cross-group runs only where they beat the per-group ones.
+            per_group = stage.runs.group if stage.runs else stage.pairs.local
+            if wide and len(groups) >= len(per_group):
+                continue
+            runs = stage.wide_runs if wide else stage.runs
+            if runs is None:
+                runs = _CoalescedRuns(
+                    group=groups,
+                    local_num_blocks=[row[4] for row in local_rows],
+                    remote_num_blocks=[row[4] for row in remote_rows],
+                    local_handle=self.nixl_wrapper.prep_xfer_dlist(
+                        "NIXL_INIT_AGENT",
+                        np.asarray(local_rows, dtype=np.uint64),
+                        mem_type=self.nixl_memory_type,
+                    ),
+                )
+                if wide:
+                    stage.wide_runs = runs
+                else:
+                    stage.runs = runs
+            elif runs.local_num_blocks != [row[4] for row in local_rows]:
+                raise RuntimeError(
+                    f"The TP ranks of engine {nixl_agent_meta.engine_id} lay "
+                    "out their packed KV rows differently."
+                )
+            runs.remote_handles[remote_tp_rank] = self.nixl_wrapper.prep_xfer_dlist(
+                remote_agent_name,
+                np.asarray(remote_rows, dtype=np.uint64),
+                mem_type=remote_mem_type,
+            )
+            logger.info(
+                "NIXL push: merged %d KV region pairs into %d contiguous runs "
+                "(%s) for engine %s rank %s",
+                len(stage.pairs.local),
+                len(groups),
+                "across cache groups" if wide else "per cache group",
+                nixl_agent_meta.engine_id,
+                remote_tp_rank,
+            )
+
+    def _merge_contiguous_pairs(
+        self, stage: _RemoteStage, nixl_agent_meta: NixlAgentMetadata, wide: bool
+    ) -> tuple[list[int], list[list[int]], list[list[int]]] | None:
+        """Runs of pairs that are contiguous on both sides, as
+        `(groups, local_rows, remote_rows)` strided desc rows; None when no
+        pair merges. `wide` lets a run cross cache groups and drops repeats
+        of a region that several groups share, which is valid only for
+        requests whose groups hold the same block ids."""
+        pairs = stage.pairs
+        local_addrs = self.kv_caches_base_addr[self.engine_id][self.tp_rank]
+        remote_addrs = nixl_agent_meta.kv_caches_base_addr
+        groups: list[int] = []
+        local_rows: list[list[int]] = []
+        remote_rows: list[list[int]] = []
+        seen: set[tuple[int, int]] = set()
+        end = (-1, -1)
+        prev_key: tuple[int, ...] | None = None
+        # Walk the pairs in local memory order: a packed row groups pages by
+        # kind (e.g. indexer pages, then latent pages), not by layer.
+        ordered = sorted(
+            zip(pairs.remote, pairs.local, pairs.group),
+            key=lambda p: (0 if wide else p[2], local_addrs[p[1]]),
+        )
+        for remote, local, group in ordered:
+            if not self._is_region_replicated(local):
+                return None
+            if wide:
+                if (local, remote) in seen:
+                    continue
+                seen.add((local, remote))
+            length = self.block_len_per_layer[local]
+            key = (
+                -1 if wide else group,
+                self.block_stride_per_layer[local],
+                self.region_num_blocks[local],
+                nixl_agent_meta.block_strides[remote],
+                stage.region_num_blocks[remote],
+            )
+            if key == prev_key and end == (local_addrs[local], remote_addrs[remote]):
+                local_rows[-1][1] += length
+                remote_rows[-1][1] += length
+            else:
+                groups.append(group)
+                local_rows.append(
+                    [local_addrs[local], length, self.device_id, key[1], key[2]]
+                )
+                remote_rows.append(
+                    [
+                        remote_addrs[remote],
+                        length,
+                        nixl_agent_meta.device_id,
+                        key[3],
+                        key[4],
+                    ]
+                )
+            prev_key = key
+            end = (local_addrs[local] + length, remote_addrs[remote] + length)
+        if len(groups) == len(pairs.local):
+            return None
+        # A run never spans more than one block row.
+        if any(row[1] > row[3] for row in local_rows + remote_rows):
+            return None
+        return groups, local_rows, remote_rows
 
     def _add_remote_stage(
         self,
@@ -4471,6 +4637,12 @@ class NixlBaseConnectorWorker:
         for stage in self._remote_stages.pop(engine_id, {}).values():
             for handle in stage.xfer_side_handles.values():
                 self.nixl_wrapper.release_dlist_handle(handle)
+            for runs in (stage.runs, stage.wide_runs):
+                if runs is None:
+                    continue
+                self.nixl_wrapper.release_dlist_handle(runs.local_handle)
+                for handle in runs.remote_handles.values():
+                    self.nixl_wrapper.release_dlist_handle(handle)
         # Pop under the handshake lock; NIXL teardown stays outside it.
         with self._handshake_lock:
             agents = self._remote_agents.pop(engine_id)

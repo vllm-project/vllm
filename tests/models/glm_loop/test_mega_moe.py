@@ -1,0 +1,427 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The loop's routed-expert kernel against PyTorch and the stock TRTLLM-Gen MoE,
+on weights prepared like the TRTLLM-Gen FP8 MoE path prepares them."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from vllm.platforms import current_platform
+
+EXPERTS, HIDDEN, INTER, TOP_K, SCALE = 256, 6144, 512, 8, 2.5
+LIMIT = float("inf")
+FP8 = torch.float8_e4m3fn
+
+pytestmark = pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100), reason="Requires SM100"
+)
+
+
+def _quant(x, reciprocal=False, ue8m0=False):
+    """FP8 per 128 along the last dim with scale amax / 448; `reciprocal`
+    multiplies by 1 / scale and `ue8m0` rounds the scale up to a power of
+    two, like per_token_group_quant_fp8."""
+    blocks = x.float().unflatten(-1, (-1, 128))
+    amax = blocks.abs().amax(-1).clamp_min(1e-10)
+    scale = amax / torch.full_like(amax, 448.0)
+    if ue8m0:
+        scale = torch.exp2(torch.ceil(torch.log2(scale.clamp_min(1e-10))))
+    scaled = (
+        blocks * (1 / scale[..., None]) if reciprocal else blocks / scale[..., None]
+    )
+    return scaled.to(FP8).flatten(-2), scale
+
+
+def _dequant(q, scale):
+    return (q.float().unflatten(-1, (-1, 128)) * scale[..., None]).flatten(-2)
+
+
+def _weight(w, s):
+    """[N, K] FP8 with [N / 128, K / 128] block scales."""
+    return w.float() * s.repeat_interleave(128, 0).repeat_interleave(128, 1)
+
+
+def _route(logits, bias):
+    scores = logits.float().sigmoid()
+    ids = (scores + bias).topk(TOP_K, dim=-1).indices
+    weights = scores.gather(1, ids)
+    return ids, weights / weights.sum(-1, keepdim=True) * SCALE
+
+
+def _weights(g):
+    """Routed experts ([up; gate] w31 and w2 with FP32 block scales) and their
+    TRTLLM-Gen copies."""
+    from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+        _shuffle_deepseek_fp8_moe_weights,
+        swap_w13_to_w31,
+    )
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=g, device="cuda")
+
+    def scales(*shape):
+        return torch.rand(*shape, generator=g, device="cuda") * 0.02
+
+    w13 = (randn(EXPERTS, 2 * INTER, HIDDEN) * 0.5).to(FP8)  # [gate; up]
+    w13_s = scales(EXPERTS, 2 * INTER // 128, HIDDEN // 128)
+    w2 = (randn(EXPERTS, HIDDEN, INTER) * 0.5).to(FP8)
+    w2_s = scales(EXPERTS, HIDDEN // 128, INTER // 128)
+    w31, w31_s = swap_w13_to_w31(w13), swap_w13_to_w31(w13_s)
+    w31_trtllm, w2_trtllm = _shuffle_deepseek_fp8_moe_weights(w31, w2)
+    return {
+        "routed": (w31, w31_s, w2, w2_s),
+        "trtllm": (w31_trtllm, w31_s, w2_trtllm, w2_s),
+    }
+
+
+@pytest.mark.parametrize("tokens", [1, 2])
+def test_loop_mega_moe_matches_reference(tokens):
+    """Routing, activation quant and both expert GEMMs against PyTorch."""
+    from vllm.models.glm_loop.nvidia.ops.mega_moe import MegaExperts
+
+    g = torch.Generator(device="cuda").manual_seed(tokens)
+    w = _weights(g)
+    mega = MegaExperts(*w["trtllm"], TOP_K, LIMIT, SCALE, True)
+    x = torch.randn(tokens, HIDDEN, generator=g, device="cuda").bfloat16()
+    logits = torch.randn(tokens, EXPERTS, generator=g, device="cuda")
+    bias = torch.randn(EXPERTS, generator=g, device="cuda") * 0.1
+    out, ids, weights = mega(x, logits, bias)
+
+    ref_ids, ref_weights = _route(logits, bias)
+    order, ref_order = ids.long().sort(-1), ref_ids.sort(-1)
+    assert torch.equal(order.values, ref_order.values)
+    torch.testing.assert_close(
+        weights.gather(1, order.indices),
+        ref_weights.gather(1, ref_order.indices),
+        atol=0,
+        rtol=1e-5,
+    )
+
+    xq = _dequant(*_quant(x, reciprocal=True, ue8m0=True))
+
+    def expert(w31, w31_s, w2, w2_s, token: int):
+        up, gate = (_weight(w31, w31_s) @ xq[token]).split(INTER)
+        act = F.silu(gate.clamp(max=LIMIT)) * up.clamp(-LIMIT, LIMIT)
+        return _weight(w2, w2_s) @ _dequant(*_quant(act))
+
+    w31, w31_s, w2, w2_s = w["routed"]
+    ref = torch.stack(
+        [
+            expert(w31[e], w31_s[e], w2[e], w2_s[e], t)
+            for t in range(tokens)
+            for e in ids[t].tolist()
+        ]
+    )
+    # BF16 outputs; rare FP8 rounding flips of the hidden move a few elements.
+    torch.testing.assert_close(out.float(), ref, atol=5e-3 * ref.abs().max(), rtol=0)
+
+
+@pytest.mark.parametrize("tokens", [1, 2])
+def test_loop_moe_finalize_sums_routes_in_fp32(tokens):
+    """The routes weighted and summed with the shared expert in FP32, rounded
+    once to BF16."""
+    from vllm.models.glm_loop.nvidia.ops.mega_moe import finalize
+
+    g = torch.Generator(device="cuda").manual_seed(tokens)
+    rows = torch.randn(tokens * TOP_K, HIDDEN, generator=g, device="cuda").bfloat16()
+    weights = torch.rand(tokens, TOP_K, generator=g, device="cuda")
+    shared = torch.randn(tokens, HIDDEN, generator=g, device="cuda").bfloat16()
+    out = finalize(rows, weights, shared)
+    routes = rows.double().view(tokens, TOP_K, HIDDEN) * weights.double()[..., None]
+    expected = routes.sum(1) + shared.double()
+    # FP32 sums rounded once: within half a BF16 ulp plus FP32 noise.
+    torch.testing.assert_close(out.double(), expected, rtol=2**-8, atol=1e-6)
+
+
+def _errors(value, ref):
+    """Median, p99 and max absolute error."""
+    err = (value.double() - ref).abs().flatten()
+    return [err.median().item(), err.quantile(0.99).item(), err.max().item()]
+
+
+def _mlp(w31, w31_s, w2, w2_s, x):
+    """FP64 expert MLP of FP8 (UE8M0) tokens with the hidden rounded to FP8 per
+    128, as TRTLLM-Gen does."""
+    x = _dequant(*_quant(x, ue8m0=True)).double()
+    up, gate = (x @ _weight(w31, w31_s).double().t()).split(INTER, dim=-1)
+    act = F.silu(gate) * up
+    act = _dequant(*_quant(act)).double()
+    return act @ _weight(w2, w2_s).double().t()
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_loop_mega_moe_error_within_stock(seed):
+    """Routed experts of two tokens: the kernel's error against FP64 (median,
+    p99, max) is no larger than TRTLLM-Gen's, both summed over routes in FP32."""
+    from flashinfer.fused_moe import (
+        Fp8QuantizationType,
+        WeightLayout,
+        trtllm_fp8_block_scale_moe,
+    )
+    from flashinfer.fused_moe.core import RoutingMethodType
+
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8,
+    )
+    from vllm.models.glm_loop.nvidia.ops.mega_moe import MegaExperts
+
+    tokens = 2
+    g = torch.Generator(device="cuda").manual_seed(100 + seed)
+    w = _weights(g)
+    x = torch.randn(tokens, HIDDEN, generator=g, device="cuda").bfloat16()
+    logits = torch.randn(tokens, EXPERTS, generator=g, device="cuda")
+    bias = torch.randn(EXPERTS, generator=g, device="cuda") * 0.1
+
+    mega = MegaExperts(*w["trtllm"], TOP_K, LIMIT, SCALE, True)
+    rows, _, weights = mega(x, logits, bias)
+    ours = (rows.float().view(tokens, TOP_K, HIDDEN) * weights[..., None]).sum(1)
+
+    q, q_scale = per_token_group_quant_fp8(
+        x, 128, column_major_scales=False, use_ue8m0=True
+    )
+    w31, w31_s, w2, w2_s = w["trtllm"]
+    stock_rows, stock_weights, permute = trtllm_fp8_block_scale_moe(
+        routing_logits=logits, routing_bias=bias, hidden_states=q,
+        hidden_states_scale=q_scale.t().contiguous(), gemm1_weights=w31,
+        gemm1_weights_scale=w31_s, gemm2_weights=w2, gemm2_weights_scale=w2_s,
+        num_experts=EXPERTS, top_k=TOP_K, n_group=1, topk_group=1,
+        intermediate_size=INTER, local_expert_offset=0, local_num_experts=EXPERTS,
+        routed_scaling_factor=SCALE,
+        routing_method_type=RoutingMethodType.DeepSeekV3, use_shuffled_weight=True,
+        weight_layout=WeightLayout.BlockMajorK,
+        fp8_quantization_type=Fp8QuantizationType.DeepSeekFp8, do_finalize=False,
+    )  # fmt: skip
+    stock_rows = stock_rows.float()[permute.long().view(tokens, TOP_K)]
+    stock = (stock_rows * stock_weights.float().view(tokens, TOP_K, 1)).sum(1)
+
+    ids, ref_weights = _route(logits, bias)
+    ref = torch.zeros(tokens, HIDDEN, dtype=torch.float64, device="cuda")
+    w31, w31_s, w2, w2_s = w["routed"]
+    for t in range(tokens):
+        for k, e in enumerate(ids[t].tolist()):
+            row = _mlp(w31[e], w31_s[e], w2[e], w2_s[e], x[t : t + 1])[0]
+            ref[t] += ref_weights[t, k].double() * row
+    ours_error, stock_error = _errors(ours, ref), _errors(stock, ref)
+    assert all(o <= s for o, s in zip(ours_error, stock_error)), (
+        ours_error,
+        stock_error,
+    )
+
+
+@pytest.mark.parametrize("tokens", [1, 37, 300])
+def test_loop_quant_moe_input_matches_both_stock_quants(tokens):
+    """One quantization of the MoE input gives the codes and scales of both
+    stock quantizers: the TRTLLM-Gen input's and the shared expert's."""
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8,
+        per_token_group_quant_fp8_packed_for_deepgemm,
+    )
+    from vllm.models.glm_loop.common.ops.kernels import quant_moe_input
+
+    g = torch.Generator(device="cuda").manual_seed(tokens)
+    x = torch.randn(tokens, HIDDEN, generator=g, device="cuda") * 3
+    x[0, :128] *= 1e-6  # a tiny group
+    x = x.bfloat16()
+    codes, scale, words = quant_moe_input(x)
+    ref_codes, ref_scale = per_token_group_quant_fp8(
+        x, 128, column_major_scales=True, use_ue8m0=True
+    )
+    packed_codes, packed_words = per_token_group_quant_fp8_packed_for_deepgemm(
+        x, 128, use_ue8m0=True
+    )
+    assert torch.equal(codes.view(torch.uint8), ref_codes.view(torch.uint8))
+    assert torch.equal(codes.view(torch.uint8), packed_codes.view(torch.uint8))
+    assert torch.equal(scale, ref_scale.t())
+    assert words.stride() == packed_words.stride()
+    assert torch.equal(words, packed_words)
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_loop_finalize_routes_within_stock(seed):
+    """Routes finalized with the shared output in FP32 and rounded once err
+    against FP64 no more than TRTLLM-Gen's finalize followed by a BF16 add."""
+    from flashinfer.fused_moe import (
+        Fp8QuantizationType,
+        WeightLayout,
+        trtllm_fp8_block_scale_moe,
+    )
+    from flashinfer.fused_moe.core import RoutingMethodType
+
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8,
+    )
+    from vllm.models.glm_loop.common.ops.kernels import finalize_routes
+
+    tokens = 64
+    g = torch.Generator(device="cuda").manual_seed(200 + seed)
+    w = _weights(g)
+    x = torch.randn(tokens, HIDDEN, generator=g, device="cuda").bfloat16()
+    logits = torch.randn(tokens, EXPERTS, generator=g, device="cuda")
+    bias = torch.randn(EXPERTS, generator=g, device="cuda") * 0.1
+    shared = torch.randn(tokens, HIDDEN, generator=g, device="cuda").bfloat16()
+    q, q_scale = per_token_group_quant_fp8(
+        x, 128, column_major_scales=True, use_ue8m0=True
+    )
+    w31, w31_s, w2, w2_s = w["trtllm"]
+
+    def moe(do_finalize):
+        # The unfinalized call gets a finalized-shape output, as the loop's MoE
+        # passes it (the autotuner keys tactics on its shape).
+        output = torch.empty(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
+        return trtllm_fp8_block_scale_moe(output=output,
+            routing_logits=logits, routing_bias=bias, hidden_states=q,
+            hidden_states_scale=q_scale.t(), gemm1_weights=w31,
+            gemm1_weights_scale=w31_s, gemm2_weights=w2, gemm2_weights_scale=w2_s,
+            num_experts=EXPERTS, top_k=TOP_K, n_group=1, topk_group=1,
+            intermediate_size=INTER, local_expert_offset=0,
+            local_num_experts=EXPERTS, routed_scaling_factor=SCALE,
+            routing_method_type=RoutingMethodType.DeepSeekV3,
+            use_shuffled_weight=True, weight_layout=WeightLayout.BlockMajorK,
+            fp8_quantization_type=Fp8QuantizationType.DeepSeekFp8,
+            do_finalize=do_finalize,
+        )  # fmt: skip
+
+    rows, weights, permute = moe(False)
+    weights, permute = weights.view(tokens, TOP_K), permute.view(tokens, TOP_K)
+    ours = finalize_routes(rows, permute, weights, shared)
+    stock = moe(True)
+    stock = (stock[0] if isinstance(stock, (list, tuple)) else stock) + shared
+    picked = rows.double()[permute.long()]
+    exact = (picked * weights.double()[..., None]).sum(1) + shared.double()
+    ours_error, stock_error = _errors(ours, exact), _errors(stock, exact)
+    assert all(o <= s for o, s in zip(ours_error, stock_error)), (
+        ours_error,
+        stock_error,
+    )
+
+
+@pytest.mark.parametrize(
+    "ranks,real",
+    # 64 ranks: 192 rows, several 16-row chunks.
+    [(4, [0, 1, 2]), (4, [7]), (2, [0, 1, 5]), (4, []), (64, [0, 5, 100, 191])],
+)
+def test_loop_padding_rows_route_to_real_rows_experts(ranks, real):
+    """Under expert parallelism every rank's experts run on all ranks' gathered
+    rows, so a padding row (an idle rank's dummy batch, CUDA-graph padding)
+    must not pick experts of its own: each costs its full weights. After the
+    gather, padding rows (marked by the gate's constant logit) take real rows'
+    logits in turn, so they only add rows to experts real rows load; real
+    rows are untouched, and with no real row nothing changes."""
+    from vllm.models.glm_loop.common.ops.kernels import route_padding_like_real_rows
+    from vllm.models.glm_loop.nvidia.moe import PADDING_LOGIT
+
+    torch.manual_seed(0)
+    rows = ranks * 3
+    logits = torch.randn(rows, EXPERTS, device="cuda")
+    padding = torch.ones(rows, dtype=torch.bool, device="cuda")
+    padding[real] = False
+    logits[padding] = PADDING_LOGIT
+    before = logits.clone()
+    route_padding_like_real_rows(logits, PADDING_LOGIT)
+
+    torch.testing.assert_close(logits[~padding], before[~padding], rtol=0, atol=0)
+    if not real:
+        torch.testing.assert_close(logits, before, rtol=0, atol=0)
+        return
+    sources = [real[i % len(real)] for i in range(int(padding.sum()))]
+    torch.testing.assert_close(logits[padding], before[sources], rtol=0, atol=0)
+
+
+def test_loop_gate_marks_padding_rows(monkeypatch):
+    """The gate gives padding rows one constant logit (the marker the
+    post-gather rerouting looks for) and leaves real rows exact."""
+    from vllm.models.glm_loop.nvidia import moe
+
+    torch.manual_seed(0)
+    weight = torch.randn(EXPERTS, 64, device="cuda")
+
+    class Gate(torch.nn.Module):
+        def forward(self, x):
+            return x @ weight.T, None
+
+    class Moe:
+        gate = Gate()
+        experts = None
+
+    is_padding = torch.tensor([False, False, True, True, True], device="cuda")
+    monkeypatch.setattr(moe, "get_moe_padding_mask", lambda n: is_padding[:n])
+    monkeypatch.setattr(moe, "_wrap_prepare", lambda m: True)
+    moe.route_padding_rows(Moe)
+    x = torch.randn(5, 64, device="cuda")
+    logits, _ = Moe.gate(x)
+    torch.testing.assert_close(logits[:2], x[:2] @ weight.T, rtol=0, atol=0)
+    assert torch.all(logits[2:] == moe.PADDING_LOGIT)
+
+
+@pytest.mark.parametrize("tokens", [1, 3, 8])
+def test_loop_decode_moe_prologue_matches_stock(tokens):
+    """The decode MoE prologue gives FlashInfer's MXFP8 codes and linear UE8M0
+    scales bit for bit, router logits no less accurate against FP64 than the
+    stock router kernel, and padding rows the padding logit."""
+    from flashinfer import mxfp8_quantize
+
+    from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import ll_bf16_gemm
+    from vllm.models.glm_loop.nvidia.moe import PADDING_LOGIT
+    from vllm.models.glm_loop.nvidia.ops.moe_decode import prologue
+
+    torch.manual_seed(tokens)
+    hidden = 6144
+    x = (torch.randn(tokens, hidden, device="cuda") * 3).bfloat16()
+    x[0, :64] = 0  # an all-zero 32-value group
+    w = (torch.randn(EXPERTS, hidden, device="cuda") * 0.02).bfloat16()
+    padding = torch.zeros(tokens, dtype=torch.uint8, device="cuda")
+    padding[tokens // 2 :] = 1 if tokens > 1 else 0
+    logits, codes, scales = prologue(x, w, padding, PADDING_LOGIT)
+
+    ref_codes, ref_scales = mxfp8_quantize(x, is_sf_swizzled_layout=False)
+    assert torch.equal(codes.view(torch.uint8), ref_codes.view(torch.uint8))
+    assert torch.equal(scales.view(-1), ref_scales.view(torch.uint8).view(-1))
+
+    real = padding == 0
+    exact = x.double() @ w.double().t()
+    stock = ll_bf16_gemm(x, w)
+    ours_err = (logits[real].double() - exact[real]).abs()
+    stock_err = (stock[real].double() - exact[real]).abs()
+    assert ours_err.max() <= stock_err.max() * 1.5 + 1e-6
+    assert torch.all(logits[~real] == PADDING_LOGIT)
+
+
+@pytest.mark.parametrize("tokens", [1, 3, 8])
+def test_loop_decode_moe_norm_prologue_matches_stock(tokens, default_vllm_config):
+    """The prologue with the fused add + RMSNorm in front: the new residual is
+    the stock one bit for bit, the normed x no less accurate against FP64 than
+    the stock RMSNorm (its sum of squares runs in another order), and the
+    router logits and MXFP8 codes are those of that x."""
+    from flashinfer import mxfp8_quantize
+
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.models.glm_loop.nvidia.moe import PADDING_LOGIT
+    from vllm.models.glm_loop.nvidia.ops.moe_decode import norm_prologue
+
+    torch.manual_seed(tokens)
+    hidden = 6144
+    attn = (torch.randn(tokens, hidden, device="cuda") * 2).bfloat16()
+    residual = (torch.randn(tokens, hidden, device="cuda") * 4).bfloat16()
+    norm = RMSNorm(hidden, eps=1e-5).cuda().to(torch.bfloat16)
+    norm.weight.data.uniform_(0.5, 1.5)
+    w = (torch.randn(EXPERTS, hidden, device="cuda") * 0.02).bfloat16()
+    padding = torch.zeros(tokens, dtype=torch.uint8, device="cuda")
+
+    z, x, logits, codes, scales = norm_prologue(
+        attn, residual, norm.weight.data, 1e-5, w, padding, PADDING_LOGIT
+    )
+    ref_x, ref_z = norm(attn.clone(), residual.clone())
+    assert torch.equal(z, ref_z)
+    z64 = z.double()
+    exact = z64 * torch.rsqrt(z64.pow(2).mean(-1, keepdim=True) + 1e-5)
+    exact = exact * norm.weight.double()
+    ours, stock = (x.double() - exact).abs(), (ref_x.double() - exact).abs()
+    assert ours.mean() <= stock.mean() * 1.05 and ours.max() <= stock.max() * 1.5
+    ref_codes, ref_scales = mxfp8_quantize(x, is_sf_swizzled_layout=False)
+    assert torch.equal(codes.view(torch.uint8), ref_codes.view(torch.uint8))
+    assert torch.equal(scales.view(-1), ref_scales.view(torch.uint8).view(-1))
+    exact_logits = x.double() @ w.double().t()
+    assert (
+        logits.double() - exact_logits
+    ).abs().max() < 1e-3 * exact_logits.abs().max()

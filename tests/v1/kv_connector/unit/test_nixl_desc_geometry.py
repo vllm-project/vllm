@@ -172,6 +172,7 @@ def _make_packed_mla_view_worker(
     backend_names=("FLASHMLA",),
     indexer_layer=None,
     worker_cls=NixlPushConnectorWorker,
+    one_group=False,
 ):
     """Register real strided views; only NIXL and distributed runtime are fake."""
     block_size = 16
@@ -200,6 +201,9 @@ def _make_packed_mla_view_worker(
             raw, spec, num_blocks, KVCacheLayout.BLHNC, tensor
         )
 
+    if one_group:
+        # Equal pages: every layer in one cache group, sharing block ids.
+        groups = [make_kv_cache_group(list(layouts), spec)]
     config = create_vllm_config(block_size=block_size)
     config.parallel_config.pipeline_parallel_size = pp_size
     assert config.kv_transfer_config is not None
@@ -405,6 +409,98 @@ def test_packed_mla_pp_pairs_asymmetric_strides_and_overlapping_layers(
             [d_raw.data_ptr() + 256, 64, 0],
             [d_raw.data_ptr() + 64 + 2 * 256, 64, 0],
         ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "d_layouts, merges",
+    [
+        # The stage's layers follow each other in D's row: one run per block.
+        ({"L0": (0, 64), "L2": (64, 128), "L3": (192, 128)}, True),
+        # D orders them differently: keep one descriptor per layer.
+        ({"L0": (0, 64), "L3": (64, 128), "L2": (192, 128)}, False),
+        # Both sides hold L3 before L2: merged in memory order, not layer order.
+        ("swapped", True),
+    ],
+)
+def test_packed_mla_pp_push_merges_contiguous_layers(d_layouts, merges):
+    p_layouts = {"L2": (0, 128), "L3": (128, 128)}
+    if d_layouts == "swapped":
+        p_layouts = {"L2": (128, 128), "L3": (0, 128)}
+        d_layouts = {"L0": (0, 64), "L2": (192, 128), "L3": (64, 128)}
+    producer, p_raw = _make_packed_mla_view_worker(
+        p_layouts, 256, pp_size=2, one_group=True
+    )
+    consumer, d_raw = _make_packed_mla_view_worker(d_layouts, 320, one_group=True)
+    assert producer.region_members == [["L2"], ["L3"]]
+    metadata = msgspec.msgpack.decode(
+        consumer.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    producer.add_remote_agent(metadata, remote_tp_rank=0, remote_tp_size=2)
+    runs = producer._single_remote_stage(consumer.engine_id).runs
+    if not merges:
+        assert runs is None
+        return
+    assert runs.group == [0]
+    local_ids = producer._compute_desc_ids(
+        [[1, 3]],
+        producer.num_blocks,
+        None,
+        1,
+        region_num_blocks=runs.local_num_blocks,
+        pairs=([0], runs.group),
+    )
+    remote_ids = producer._compute_desc_ids(
+        [[2, 0]],
+        metadata.num_blocks,
+        None,
+        1,
+        region_num_blocks=runs.remote_num_blocks,
+        pairs=([0], runs.group),
+    )
+    wrapper = producer.nixl_wrapper
+    local_descs = wrapper.dlists[runs.local_handle]
+    remote_descs = wrapper.dlists[runs.remote_handles[0]]
+    # L2 and L3 move together: 256 bytes from each P row into D's row at L2.
+    assert local_descs[local_ids].tolist() == [
+        [p_raw.data_ptr() + 256, 256, 0],
+        [p_raw.data_ptr() + 3 * 256, 256, 0],
+    ]
+    assert remote_descs[remote_ids].tolist() == [
+        [d_raw.data_ptr() + 64 + 2 * 320, 256, 0],
+        [d_raw.data_ptr() + 64, 256, 0],
+    ]
+
+
+@pytest.mark.cpu_test
+def test_packed_mla_pp_push_merges_across_groups_only_when_wide():
+    # One layer per cache group: only the wide runs, used when every group
+    # holds the same block ids, may merge them.
+    producer, p_raw = _make_packed_mla_view_worker(
+        {"L2": (0, 128), "L3": (128, 64)}, 192, pp_size=2
+    )
+    consumer, d_raw = _make_packed_mla_view_worker(
+        {"L0": (0, 64), "L2": (64, 128), "L3": (192, 64)}, 256
+    )
+    metadata = msgspec.msgpack.decode(
+        consumer.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    producer.add_remote_agent(metadata, remote_tp_rank=0, remote_tp_size=2)
+    stage = producer._single_remote_stage(consumer.engine_id)
+    assert stage.runs is None
+    wide = stage.wide_runs
+    assert wide is not None and len(wide.group) == 1
+    wrapper = producer.nixl_wrapper
+    assert wrapper.dlists[wide.local_handle][1].tolist() == [
+        p_raw.data_ptr() + 192,
+        192,
+        0,
+    ]
+    assert wrapper.dlists[wide.remote_handles[0]][1].tolist() == [
+        d_raw.data_ptr() + 64 + 256,
+        192,
+        0,
+    ]
 
 
 @pytest.mark.cpu_test

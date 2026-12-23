@@ -376,6 +376,23 @@ def resolve_kv_cache_layout(
         and lc.spec.uses_slot_mapping
     }
     page_sizes = {spec.page_size_bytes for spec in kv_cache_specs}
+    if (
+        vllm_config.model_config is not None
+        and vllm_config.model_config.hf_text_config.model_type == "glm_loop_text"
+    ):
+        from vllm.models.glm_loop.common.kv_config import GlmLoopKVCacheOptions
+        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+        if (
+            any(
+                issubclass(lc.manager_cls, SlidingWindowManager) for lc in layer_configs
+            )
+            or GlmLoopKVCacheOptions.from_vllm_config(vllm_config).layer_sharding
+        ):
+            # Full and SWA groups mix MLA and indexer page sizes.
+            candidates = [layout for layout in candidates if layout.is_block_outermost]
+            if not candidates:
+                raise ValueError("GLM Loop KV requires a block-outer KV cache layout")
     is_hybrid = any(isinstance(spec, MambaSpec) for spec in kv_cache_specs)
     if len(dcp_sharding) > 1 and len(page_sizes) > 1 and not is_hybrid:
         # Sharded target and replicated draft caches need independent groups.

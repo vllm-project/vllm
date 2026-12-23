@@ -47,6 +47,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
+    _CoalescedRuns,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
@@ -220,6 +221,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Pre-process metadata; defer NIXL ops to the writer thread."""
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
+            # Replicated-KV PCP: rank 0 pushes. Report this rank's sends as
+            # done, as the pull worker does, so the aggregation completes.
+            self._replicated_pcp_done_sending.update(metadata.reqs_to_send)
             return
 
         # D-side: track reqs waiting for P to push.
@@ -704,10 +708,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 # the attention descriptors and chunk only the SSM state.
                 split_key = (tp_ratio, remote_block_size)
                 local_xfer_side_handle = self.src_xfer_handles_by_tp_ratio[split_key][i]
+                use_runs = False
             else:
                 local_xfer_side_handle = self.src_xfer_handles_by_block_size[
                     remote_block_size
                 ]
+                use_runs = True
 
             remote_xfer_side_handle = self._single_remote_stage(
                 meta.remote.engine_id
@@ -720,6 +726,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 remote_request_id=meta.remote.request_id,
                 local_xfer_side_handle=local_xfer_side_handle,
                 remote_xfer_side_handle=remote_xfer_side_handle,
+                use_runs=use_runs,
             )
             if handle is not None:
                 handles.append(handle)
@@ -739,6 +746,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         remote_request_id: str,
         local_xfer_side_handle: int,
         remote_xfer_side_handle: int,
+        use_runs: bool = False,
     ) -> int | None:
         """Post a WRITE point-to-point xfer request.
 
@@ -785,13 +793,30 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # region pairs.remote[k] at its cache group's blocks.
         stage = self._single_remote_stage(dst_engine_id)
         pairs = stage.pairs
+        remote_regions, local_regions, groups = pairs.remote, pairs.local, pairs.group
+        runs: _CoalescedRuns | None = None
+        if use_runs:
+            same_blocks = all(
+                ids == local_block_ids[0] for ids in local_block_ids
+            ) and all(ids == remote_block_ids[0] for ids in remote_block_ids)
+            runs = stage.wide_runs if same_blocks and stage.wide_runs else stage.runs
+            if runs is None or remote_rank not in runs.remote_handles:
+                runs = None
+        if runs is not None:
+            local_xfer_side_handle = runs.local_handle
+            remote_xfer_side_handle = runs.remote_handles[remote_rank]
+            # Run i writes its local pages into its remote ones as one unit.
+            remote_regions = local_regions = list(range(len(runs.group)))
+            groups = runs.group
         remote_block_descs_ids = self._compute_desc_ids(
             block_ids=remote_block_ids,
             dst_num_blocks=self.dst_num_blocks[dst_engine_id],
             block_size_ratio=None,
             physical_blocks_per_logical=remote_info.remote_physical_blocks_per_logical,
-            region_num_blocks=stage.region_num_blocks,
-            pairs=(pairs.remote, pairs.group),
+            region_num_blocks=runs.remote_num_blocks
+            if runs is not None
+            else stage.region_num_blocks,
+            pairs=(remote_regions, groups),
             ssm_regions=pairs.remote_ssm_regions,
         )
         local_block_descs_ids = self._compute_desc_ids(
@@ -799,8 +824,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             dst_num_blocks=self.dst_num_blocks[self.engine_id],
             block_size_ratio=None,
             physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
-            region_num_blocks=self.region_num_blocks,
-            pairs=(pairs.local, pairs.group),
+            region_num_blocks=runs.local_num_blocks
+            if runs is not None
+            else self.region_num_blocks,
+            pairs=(local_regions, groups),
         )
 
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)
