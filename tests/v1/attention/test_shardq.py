@@ -579,6 +579,7 @@ def test_indexer_build_survives_next_build(monkeypatch):
         torch.testing.assert_close(got.cpu(), want)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("layer_floor,split", [(4096, True), (8192, False)])
 def test_indexer_build_applies_layer_min_avg_context(monkeypatch, layer_floor, split):
     """A layer's shardq_min_avg_context raises the builder's mean-context floor."""
