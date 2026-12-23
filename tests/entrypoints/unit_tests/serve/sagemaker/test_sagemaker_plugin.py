@@ -34,7 +34,12 @@ def _probe(tmp_path: Path, *cli_args: str, env: dict[str, str] | None = None) ->
         "async def pre_process(request, call_next):\n"
         "    return await call_next(request)\n"
     )
-    probe_env = os.environ | {
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "VLLM_PLUGINS" and not k.startswith(("SAGEMAKER_", "CUSTOM_"))
+    }
+    probe_env = base_env | {
         "SAGEMAKER_MODEL_PATH": str(tmp_path),
         "CUSTOM_PRE_PROCESS": "model:pre_process",
     }

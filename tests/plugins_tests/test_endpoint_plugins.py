@@ -462,10 +462,14 @@ async def test_endpoint_plugin_end_to_end(monkeypatch: pytest.MonkeyPatch):
     assert ping_response.status_code == 404
 
 
-def test_endpoint_plugin_configure_app_runs_after_middleware(
+@pytest.mark.asyncio
+async def test_endpoint_plugin_configure_app_composes_with_default_sagemaker(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """`configure_app` runs in load order after core middleware is installed."""
+    """External `configure_app` middlewares compose cleanly with default-enabled
+    built-in SageMaker and wrap core `AuthenticationMiddleware` in LIFO order."""
+    from starlette.middleware.base import BaseHTTPMiddleware
+
     observed: list[tuple[str, int]] = []
 
     class _FirstPlugin(DummyAdminEndpointPlugin):
@@ -473,149 +477,57 @@ def test_endpoint_plugin_configure_app_runs_after_middleware(
 
         def configure_app(self, app: FastAPI) -> None:
             observed.append(("first", len(app.user_middleware)))
-            app.state.configure_first_called = True
+
+            async def _tag(request, call_next):
+                resp = await call_next(request)
+                resp.headers["X-External-Configure"] = "first"
+                return resp
+
+            app.add_middleware(BaseHTTPMiddleware, dispatch=_tag)
 
     class _SecondPlugin(DummyAdminEndpointPlugin):
         name = "second_configure_plugin"
 
         def configure_app(self, app: FastAPI) -> None:
             observed.append(("second", len(app.user_middleware)))
-            app.state.configure_second_called = True
 
     monkeypatch.setenv("VLLM_PLUGINS", "first_plugin,second_plugin")
     monkeypatch.setattr(
         "vllm.plugins.load_plugins_by_group",
-        _fake_loader(
-            {
-                "first_plugin": _FirstPlugin,
-                "second_plugin": _SecondPlugin,
-            }
-        ),
+        _fake_loader({"first_plugin": _FirstPlugin, "second_plugin": _SecondPlugin}),
     )
 
-    args = _build_args("--disable-endpoint-plugins", "all")
-    app = build_app(args, supported_tasks=())
-
-    assert isinstance(app, FastAPI)
-    assert app.state.configure_first_called is True
-    assert app.state.configure_second_called is True
+    # Default args keep built-in `sagemaker` enabled; external `add_middleware`
+    # must succeed without hitting Starlette's sealed `middleware_stack` error
+    # and must wrap `AuthenticationMiddleware` on protected `/v1/*` routes.
+    app = build_app(_build_args("--api-key", "secret-token"), supported_tasks=())
+    app.state.engine_client = None
     assert [name for name, _ in observed] == ["first", "second"]
-    assert all(middleware_count > 0 for _, middleware_count in observed)
+    assert observed[1][1] == observed[0][1] + 1 > 1
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        unauth = await client.get("/v1/models")
+        ping = await client.get("/ping")
+
+    assert unauth.status_code == 401
+    assert unauth.headers["X-External-Configure"] == "first"
+    assert ping.status_code == 200
+    assert ping.headers["X-External-Configure"] == "first"
 
 
-@pytest.mark.parametrize("return_mode", ["same_app", "new_app"])
-def test_endpoint_plugin_configure_app_rejects_non_none_return(
-    monkeypatch: pytest.MonkeyPatch, return_mode: str
-):
-    """`configure_app` must mutate `app` in place and return `None`."""
-
-    class _ReturningPlugin(DummyAdminEndpointPlugin):
-        name = "returning_configure_plugin"
-
-        def configure_app(self, app: FastAPI) -> Any:
-            return app if return_mode == "same_app" else FastAPI()
-
-    monkeypatch.setenv("VLLM_PLUGINS", "returning_plugin")
-    monkeypatch.setattr(
-        "vllm.plugins.load_plugins_by_group",
-        _fake_loader({"returning_plugin": _ReturningPlugin}),
-    )
-
-    args = _build_args("--disable-endpoint-plugins", "all")
-    with pytest.raises(
-        TypeError, match="configure the FastAPI app in place and return None"
-    ):
-        build_app(args, supported_tasks=())
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "add_route",
-        "delete_route",
-        "mutate_methods",
-        "replace_endpoint",
-        "replace_app",
-    ],
-)
-def test_endpoint_plugin_configure_app_rejects_route_mutations(
-    monkeypatch: pytest.MonkeyPatch, mutation: str
-):
-    """`configure_app` is scoped to non-route configuration; adding, deleting,
-    or mutating route dispatch targets fails fast."""
-
-    class _RouteMutatingPlugin(DummyAdminEndpointPlugin):
-        name = "route_mutating_configure_plugin"
-
-        def configure_app(self, app: FastAPI) -> None:
-            if mutation == "add_route":
-
-                @app.get("/late-route")
-                async def late_route():
-                    return {"late": True}
-
-                return
-
-            target_route = next(
-                route
-                for route in app.router.routes
-                if isinstance(route, APIRoute) and route.path == "/version"
-            )
-            if mutation == "delete_route":
-                app.router.routes.remove(target_route)
-            elif mutation == "mutate_methods":
-                target_route.methods.add("DELETE")
-            elif mutation == "replace_endpoint":
-
-                async def fake_endpoint():
-                    return {"hijacked": True}
-
-                target_route.endpoint = fake_endpoint
-            elif mutation == "replace_app":
-
-                async def fake_asgi(scope, receive, send):
-                    pass
-
-                target_route.app = fake_asgi
-
-    monkeypatch.setenv("VLLM_PLUGINS", "route_mutating_plugin")
-    monkeypatch.setattr(
-        "vllm.plugins.load_plugins_by_group",
-        _fake_loader({"route_mutating_plugin": _RouteMutatingPlugin}),
-    )
-
-    args = _build_args("--disable-endpoint-plugins", "all")
-    with pytest.raises(RuntimeError, match="must not modify app routes"):
-        build_app(args, supported_tasks=())
-
-
-@pytest.mark.parametrize(
-    "bad_configure_app",
-    [
-        "not-callable",
-        123,
-        "async_def",
-        "async_callable_obj",
-    ],
-)
+@pytest.mark.parametrize("bad_configure_app", ["not-callable", 123, "async_def"])
 def test_endpoint_plugin_rejects_invalid_configure_app_hook(
     monkeypatch: pytest.MonkeyPatch, bad_configure_app: Any
 ):
-    """`configure_app` must be a synchronous callable; async functions and
-    non-callable attributes fail loudly when loading the plugin."""
+    """Non-callable or `async def` `configure_app` attributes fail loudly."""
     if bad_configure_app == "async_def":
 
         async def _async_configure(self, app: FastAPI) -> None:
             return None
 
         hook: Any = _async_configure
-    elif bad_configure_app == "async_callable_obj":
-
-        class _AsyncCallable:
-            async def __call__(self, app: FastAPI) -> None:
-                return None
-
-        hook = _AsyncCallable()
     else:
         hook = bad_configure_app
 
@@ -629,9 +541,8 @@ def test_endpoint_plugin_rejects_invalid_configure_app_hook(
         _fake_loader({"bad_configure_plugin": _BadConfigurePlugin}),
     )
 
-    args = _build_args("--disable-endpoint-plugins", "all")
     with pytest.raises(TypeError, match="configure_app.*synchronous callable"):
-        build_app(args, supported_tasks=())
+        build_app(_build_args("--disable-endpoint-plugins", "all"), supported_tasks=())
 
 
 def _route_method_counts(app: FastAPI) -> Counter[tuple[str, str]]:

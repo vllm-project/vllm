@@ -448,20 +448,13 @@ class FrontendArgs(BaseFrontendArgs):
         del frontend_kwargs["allowed_methods"]["nargs"]
         del frontend_kwargs["allowed_headers"]["nargs"]
 
-        # Special case: Middleware needs to append action
-        frontend_kwargs["middleware"]["action"] = "append"
-        frontend_kwargs["middleware"]["type"] = str
-        if "nargs" in frontend_kwargs["middleware"]:
-            del frontend_kwargs["middleware"]["nargs"]
-        frontend_kwargs["middleware"]["default"] = []
-
-        # Special case: disable_endpoint_plugins uses append so it does not
-        # greedily consume a following positional model_tag argument.
-        frontend_kwargs["disable_endpoint_plugins"]["action"] = "append"
-        frontend_kwargs["disable_endpoint_plugins"]["type"] = str
-        if "nargs" in frontend_kwargs["disable_endpoint_plugins"]:
-            del frontend_kwargs["disable_endpoint_plugins"]["nargs"]
-        frontend_kwargs["disable_endpoint_plugins"]["default"] = []
+        # Use `append` without `nargs` so values can repeat without greedily
+        # consuming a following positional `model_tag` argument.
+        for key in ("middleware", "disable_endpoint_plugins"):
+            frontend_kwargs[key]["action"] = "append"
+            frontend_kwargs[key]["type"] = str
+            frontend_kwargs[key].pop("nargs", None)
+            frontend_kwargs[key]["default"] = []
 
         # Special case: disable_access_log_for_endpoints is a single
         # comma-separated string, not a list

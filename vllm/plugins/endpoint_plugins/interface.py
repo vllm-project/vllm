@@ -63,12 +63,7 @@ BUILTIN_ENDPOINT_PLUGINS: dict[str, str] = {
 def parse_disabled_builtin_endpoint_plugins(
     disabled_plugins: Iterable[str] | None,
 ) -> set[str]:
-    """Parse and validate `--disable-endpoint-plugins` entries.
-
-    Raises `ValueError` on empty or unknown built-in plugin names so typos and
-    blank values fail closed instead of silently leaving built-in routes
-    enabled.
-    """
+    """Parse and validate `--disable-endpoint-plugins` entries."""
     if disabled_plugins is None:
         return set()
     valid_names = set(BUILTIN_ENDPOINT_PLUGINS) | {"all"}
@@ -88,6 +83,14 @@ def parse_disabled_builtin_endpoint_plugins(
             f"plugin(s) {unknown}; valid values are {sorted(valid_names)}."
         )
     return normalized
+
+
+def is_builtin_endpoint_plugin_disabled(
+    name: str,
+    disabled_plugins: Iterable[str] | None,
+) -> bool:
+    disabled = parse_disabled_builtin_endpoint_plugins(disabled_plugins)
+    return "all" in disabled or name in disabled
 
 
 def filter_and_validate_endpoint_plugin(
@@ -205,10 +208,8 @@ class SupportsConfigureApp(Protocol):
     def configure_app(self, app: FastAPI) -> None:
         """Configure `app` in place after core middleware is installed.
 
-        Intended for middleware or non-route app configuration. Must modify
-        `app` in place, return `None`, and not add, remove, or modify routes
-        (register routes in `attach_router` instead). Middleware registered
-        via `app.add_middleware()` wraps core middleware (including CORS and
+        Register routes in `attach_router` instead. Middleware added via
+        `app.add_middleware()` wraps core middleware (including CORS and
         `AuthenticationMiddleware`) and runs before it on incoming requests.
         """
         ...
@@ -293,19 +294,6 @@ def reconcile_endpoint_routes(
     return routes
 
 
-def _route_snapshot(app: FastAPI) -> list[tuple[object, ...]]:
-    return [
-        (
-            id(route),
-            getattr(route, "path", None),
-            frozenset(getattr(route, "methods", None) or ()),
-            getattr(route, "endpoint", None),
-            getattr(route, "app", None),
-        )
-        for route in app.router.routes
-    ]
-
-
 def attach_endpoint_plugins(
     app: FastAPI,
     supported_tasks: tuple["SupportedTask", ...],
@@ -323,14 +311,15 @@ def attach_endpoint_plugins(
     """
     from vllm.plugins import load_endpoint_plugins
 
-    endpoint_plugins: list[EndpointPlugin] = []
+    builtin_plugins: list[EndpointPlugin] = []
     if include_builtins:
         args = getattr(app.state, "args", None)
         disabled = getattr(args, "disable_endpoint_plugins", None)
-        endpoint_plugins.extend(
-            load_builtin_endpoint_plugins(supported_tasks, disabled_plugins=disabled)
+        builtin_plugins = load_builtin_endpoint_plugins(
+            supported_tasks, disabled_plugins=disabled
         )
-    endpoint_plugins.extend(load_endpoint_plugins(supported_tasks))
+    external_plugins = load_endpoint_plugins(supported_tasks)
+    endpoint_plugins = [*builtin_plugins, *external_plugins]
     existing_routes = {id(route) for route in app.routes}
     for plugin in endpoint_plugins:
         plugin.attach_router(app)
@@ -339,36 +328,25 @@ def attach_endpoint_plugins(
     if endpoint_plugins:
         app.openapi_schema = None
     app.state.endpoint_plugins = endpoint_plugins
+    app.state.builtin_endpoint_plugin_ids = {id(p) for p in builtin_plugins}
 
 
 def configure_endpoint_plugins_app(app: FastAPI) -> None:
-    """Run optional post-middleware `configure_app(app)` hooks in place on
-    attached endpoint plugins.
-
-    `configure_app` is scoped to non-route app configuration (such as
-    middleware). Returning a non-`None` value raises `TypeError` and mutating
-    `app.router.routes` raises `RuntimeError`.
-    """
-    for plugin in getattr(app.state, "endpoint_plugins", []):
-        if not isinstance(plugin, SupportsConfigureApp):
-            continue
-        configure_app = getattr(plugin, "configure_app", None)
-        if configure_app is None:
-            continue
-        routes_before = _route_snapshot(app)
-        configured = configure_app(app)
-        if configured is not None:
-            if inspect.iscoroutine(configured):
-                configured.close()
-            raise TypeError(
-                f"Endpoint plugin {plugin.name!r} configure_app() must "
-                "configure the FastAPI app in place and return None."
-            )
-        if _route_snapshot(app) != routes_before:
-            raise RuntimeError(
-                f"Endpoint plugin {plugin.name!r} configure_app() must not "
-                "modify app routes; register routes in attach_router() instead."
-            )
+    """Run optional post-middleware `configure_app(app)` hooks on plugins."""
+    plugins = getattr(app.state, "endpoint_plugins", ())
+    builtin_ids = getattr(app.state, "builtin_endpoint_plugin_ids", set())
+    # Run external plugins before built-ins so external `app.add_middleware()`
+    # calls complete before SageMaker's container-standards stack build.
+    ordered = [
+        *(p for p in plugins if id(p) not in builtin_ids),
+        *(p for p in plugins if id(p) in builtin_ids),
+    ]
+    for plugin in ordered:
+        if (
+            isinstance(plugin, SupportsConfigureApp)
+            and plugin.configure_app is not None
+        ):
+            plugin.configure_app(app)
 
 
 async def init_endpoint_plugins_state(
@@ -401,17 +379,11 @@ def validate_endpoint_plugin_hooks(plugin: EndpointPlugin) -> None:
 
     configure_app = getattr(plugin, "configure_app", None)
     if configure_app is not None and (
-        not callable(configure_app)
-        or inspect.iscoroutinefunction(configure_app)
-        or (
-            not inspect.isclass(configure_app)
-            and inspect.iscoroutinefunction(type(configure_app).__call__)
-        )
+        not callable(configure_app) or inspect.iscoroutinefunction(configure_app)
     ):
         raise TypeError(
             f"Endpoint plugin {plugin.name}: `configure_app` must be a synchronous "
-            "callable; async functions and non-callable attributes are not "
-            "supported. Rename the attribute if it is not a lifecycle hook."
+            "callable. Rename the attribute if it is not a lifecycle hook."
         )
 
 

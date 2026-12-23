@@ -17,21 +17,17 @@ from vllm.entrypoints.serve.sagemaker.api_router import (
 
 
 class SageMakerEndpointPlugin:
-    """Built-in endpoint plugin for AWS SageMaker hosting contracts.
-
-    Registers `/ping`, `/invocations`, resolved SageMaker custom handler
-    overrides, and runtime LoRA `/adapters` aliases in `attach_router`, and
-    installs SageMaker container-standards middlewares in `configure_app`
-    after core middleware has been installed.
-    """
+    """Built-in endpoint plugin for AWS SageMaker hosting contracts."""
 
     name = "sagemaker"
     required_tasks = None
 
     def attach_router(self, app: FastAPI) -> None:
-        supported_tasks = getattr(app.state, "supported_tasks", ())
-        model_config = getattr(app.state, "model_config", None)
-        attach_sagemaker_router(app, supported_tasks, model_config)
+        attach_sagemaker_router(
+            app,
+            getattr(app.state, "supported_tasks", ()),
+            getattr(app.state, "model_config", None),
+        )
 
     def configure_app(self, app: FastAPI) -> None:
         configure_sagemaker_middlewares(app)

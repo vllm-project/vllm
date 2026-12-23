@@ -450,7 +450,7 @@ def test_load_config_file(tmp_path):
     os.remove(str(config_file_path))
 
 
-def test_load_config_file_append_action_repeats_flag(tmp_path):
+def test_load_config_file_append_action_repeats_flag(tmp_path, caplog):
     """YAML lists for `action='append'` options repeat the flag per item so
     extra values cannot be misread as positional arguments."""
     config_file_path = tmp_path / "append_config.yaml"
@@ -503,6 +503,7 @@ def test_load_config_file_append_action_repeats_flag(tmp_path):
     parsed_cli = root.parse_args(["serve", "cli-model", "--config", str(sub_cfg)])
     assert parsed_cli.model_tag == "cli-model"
     assert parsed_cli.append_arg == ["first", "second"]
+    assert "Found duplicate keys" not in caplog.text
 
 
 def test_load_config_file_false_store_true_dropped(tmp_path):

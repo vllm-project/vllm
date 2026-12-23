@@ -441,6 +441,9 @@ class FlexibleArgumentParser(ArgumentParser):
         delete = set[int]()
         dict_args = defaultdict[str, dict[str, Any]](dict)
         duplicates = set[str]()
+        option_actions = self._resolve_target_parser(
+            processed_args
+        )._option_string_actions
         # Track regular arguments (non-dict args) for duplicate detection
         regular_args_seen = set[str]()
         for i, processed_arg in enumerate(processed_args):
@@ -448,15 +451,19 @@ class FlexibleArgumentParser(ArgumentParser):
                 continue
 
             if processed_arg.startswith("--") and "." not in processed_arg:
-                if "=" in processed_arg:
-                    arg_name = processed_arg.split("=", 1)[0]
-                else:
-                    arg_name = processed_arg
-
-                if arg_name in regular_args_seen:
-                    duplicates.add(arg_name)
-                else:
-                    regular_args_seen.add(arg_name)
+                arg_name = processed_arg.split("=", 1)[0]
+                if not isinstance(
+                    option_actions.get(arg_name),
+                    (
+                        argparse._AppendAction,
+                        argparse._AppendConstAction,
+                        argparse._CountAction,
+                    ),
+                ):
+                    if arg_name in regular_args_seen:
+                        duplicates.add(arg_name)
+                    else:
+                        regular_args_seen.add(arg_name)
                 continue
 
             if processed_arg.startswith("-") and "." in processed_arg:
@@ -516,21 +523,21 @@ class FlexibleArgumentParser(ArgumentParser):
     def _resolve_target_parser(self, args: list[str]) -> ArgumentParser:
         """Resolve the subcommand parser that owns the options in `args`."""
         parser: ArgumentParser = self
-        idx = 0
-        while idx < len(args) and parser._subparsers is not None:
-            token = args[idx]
-            if token.startswith("-"):
+        for token in args:
+            if token.startswith("-") or parser._subparsers is None:
                 break
-            next_parser: ArgumentParser | None = None
-            for action in parser._subparsers._group_actions:
-                choices = getattr(action, "choices", None)
-                if isinstance(choices, dict) and token in choices:
-                    next_parser = choices[token]
-                    break
+            next_parser = next(
+                (
+                    choices[token]
+                    for a in parser._subparsers._group_actions
+                    if isinstance(choices := getattr(a, "choices", None), dict)
+                    and token in choices
+                ),
+                None,
+            )
             if next_parser is None:
                 break
             parser = next_parser
-            idx += 1
         return parser
 
     def _pull_args_from_config(self, args: list[str]) -> list[str]:
@@ -694,12 +701,9 @@ class FlexibleArgumentParser(ArgumentParser):
                         and action.nargs is None
                     ):
                         for item in value:
-                            processed_args.append(flag)
-                            processed_args.append(str(item))
+                            processed_args.extend((flag, str(item)))
                     else:
-                        processed_args.append(flag)
-                        for item in value:
-                            processed_args.append(str(item))
+                        processed_args.extend((flag, *map(str, value)))
             elif isinstance(value, dict):
                 # Convert nested dicts to JSON strings so they can be parsed
                 # by the existing JSON argument parsing machinery.

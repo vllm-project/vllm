@@ -35,12 +35,6 @@ RequestType = Any
 GetHandlerFn = Callable[[Request], BaseServing | None]
 EndpointFn = Callable[[RequestType, Request], Awaitable[Any]]
 
-# Tracks `(name -> MiddlewareInfo)` entries added to `middleware_registry` by
-# vLLM's `configure_sagemaker_middlewares` call so repeated `build_app()` calls
-# only evict entries they themselves installed (by identity) and preserve
-# middlewares registered directly by customer scripts.
-_VLLM_LOADED_SAGEMAKER_MIDDLEWARES: dict[str, object] = {}
-
 
 def _required_fields(request_type: RequestType) -> list[frozenset[str]]:
     """The required top-level fields of each model that `request_type`
@@ -256,16 +250,16 @@ def _attach_router(
             },
         )(unload_lora_adapter)
 
-    # Preload any customer SageMaker script, CLI --middleware modules, and
-    # env-configured SageMaker middleware modules before resolving handler
-    # overrides so @custom_*_handler decorators in any of them register before
-    # routes are finalized.
-    sagemaker_function_loader = SageMakerFunctionLoader.get_function_loader()
+    # Preload CLI --middleware modules before `get_function_loader()` loads the
+    # customer SageMaker script (matching core middleware -> bootstrap order),
+    # then preload env-configured SageMaker middlewares before resolving
+    # `@custom_*_handler` overrides.
     args = getattr(app.state, "args", None)
     for middleware in getattr(args, "middleware", None) or ():
         if "." in middleware:
             module_path, _ = middleware.rsplit(".", 1)
             importlib.import_module(module_path)
+    sagemaker_function_loader = SageMakerFunctionLoader.get_function_loader()
     MiddlewareEnvironmentLoader().load(sagemaker_function_loader)
     register_sagemaker_overrides()
     sagemaker_router = create_sagemaker_router()
@@ -277,42 +271,16 @@ def _attach_router(
 
 
 def configure_sagemaker_middlewares(app: FastAPI) -> None:
-    """Install SageMaker container-standards middlewares on `app` in place
-    without modifying `app.router.routes`.
-
-    Handler levels are snapshotted and restored because importing
-    `model_hosting_container_standards` may reconfigure root logging.
-    """
+    """Install SageMaker container-standards middlewares on `app` in place."""
     snapshot = _snapshot_handler_levels()
     try:
         from model_hosting_container_standards.common.fastapi.middleware.core import (
             load_middlewares as core_load_middlewares,
         )
-        from model_hosting_container_standards.common.fastapi.middleware.registry import (  # noqa: E501
-            middleware_registry,
-        )
         from model_hosting_container_standards.sagemaker.sagemaker_loader import (
             SageMakerFunctionLoader,
         )
 
-        # Only evict middleware entries whose exact object identity was added
-        # by a previous vLLM build_app() call, preserving any middleware
-        # registered or replaced directly by customer scripts.
-        reg_middlewares = getattr(middleware_registry, "_middlewares", None)
-        if isinstance(reg_middlewares, dict):
-            for name, prev_info in list(_VLLM_LOADED_SAGEMAKER_MIDDLEWARES.items()):
-                if reg_middlewares.get(name) is prev_info:
-                    reg_middlewares.pop(name, None)
-            _VLLM_LOADED_SAGEMAKER_MIDDLEWARES.clear()
-            pre_existing = dict(reg_middlewares)
-        else:
-            pre_existing = None
-
-        sagemaker_function_loader = SageMakerFunctionLoader.get_function_loader()
-        core_load_middlewares(app, sagemaker_function_loader)
-        if isinstance(reg_middlewares, dict) and pre_existing is not None:
-            for name, info in reg_middlewares.items():
-                if pre_existing.get(name) is not info:
-                    _VLLM_LOADED_SAGEMAKER_MIDDLEWARES[name] = info
+        core_load_middlewares(app, SageMakerFunctionLoader.get_function_loader())
     finally:
         _restore_handler_levels(snapshot)

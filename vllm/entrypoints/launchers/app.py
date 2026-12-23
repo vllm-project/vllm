@@ -57,7 +57,5 @@ def build_app(
 
     init_exception_handler(app)
     init_entrypoints_middleware(args, app, supported_tasks)
-    # Post-middleware app configuration (middleware/app hooks only; routes are
-    # immutable after attach_endpoint_plugins).
     configure_endpoint_plugins_app(app)
     return app
