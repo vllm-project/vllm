@@ -456,6 +456,8 @@ def _indexer_builder(monkeypatch, sequence_parallel=False, rank=0):
     config.model_config.hf_text_config.index_topk = 2048
     config.attention_config.sparse_mla_shard_q_min_tokens = 1024
     config.attention_config.sparse_mla_shard_q_min_avg_context = None
+    # Captured prefills keep the TP layout, up to a limit that varies by GPU.
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     config.compilation_config.static_forward_context = {
         "indexer": SimpleNamespace(use_shardq=True, use_sp_shardq=sequence_parallel),
     }
