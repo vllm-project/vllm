@@ -724,7 +724,7 @@ class Scheduler(SchedulerInterface):
             if self.mamba_partial_cache_hit and not use_internal_checkpoint
             else 0
         )
-        junction = request.shared_prefix_boundary
+        junction = request.shared_prefix_boundary or request.extra_prefill_boundary
         # Floored to the block grid: a sub-block junction's state is not
         # separately cacheable, and a chunk starting mid-block must still stop
         # at the block boundary.
@@ -3746,6 +3746,9 @@ class Scheduler(SchedulerInterface):
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
+        if request.handoff_refs:
+            self.kv_cache_manager.free_blocks(request.handoff_refs)
+            request.handoff_refs.clear()
         self._free_request_blocks(request)
         del self.requests[request.request_id]
         self._kv_transfer_req_ids.discard(request.request_id)

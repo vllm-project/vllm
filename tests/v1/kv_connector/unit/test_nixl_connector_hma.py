@@ -1898,3 +1898,83 @@ def test_logical_to_kernel_block_ids_expands_each_group_by_its_pages():
         [0, 1, 2, 6, 7, 8],
         [3],
     ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("unit", [16, 64])
+@pytest.mark.parametrize(
+    "mode,backoff,tail,slots,expected_extra",
+    [
+        ("default", True, 3, 1, False),
+        ("retain", False, 3, 1, False),
+        ("retain", True, 1, 1, False),
+        ("retain", True, 2, 0, False),
+        ("retain", True, 2, 1, True),
+    ],
+)
+def test_pull_handoff_boundary(unit, mode, backoff, tail, slots, expected_extra):
+    """Only split an exportable checkpoint with a real token left for D."""
+    from tests.config_utils import create_test_vllm_config
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        NixlPullConnectorScheduler,
+    )
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
+    from vllm.v1.request import Request
+
+    config = create_test_vllm_config(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_both",
+            kv_buffer_device="cuda",
+            kv_connector_extra_config=dict(
+                mamba_checkpoint_backoff=backoff, mamba_handoff=mode
+            ),
+        ),
+    )
+    attn = AttentionSpec(
+        block_size=unit, num_kv_heads=1, head_size=16, dtype=torch.float16
+    )
+    ssm = MambaSpec(block_size=unit, shapes=((16,),), dtypes=(torch.float16,))
+    policy = MambaManager.config(
+        enable_prefix_caching=True,
+        num_prefill_checkpoint_blocks=slots,
+        prefill_checkpoint_alignment=unit,
+    )
+    layout = KVCacheConfig(
+        num_blocks=128,
+        kv_cache_tensors=[],
+        hash_block_size=unit,
+        prefix_cache_retention_interval=0,
+        cache_hit_alignment_tokens=unit,
+        kv_cache_groups=[
+            KVCacheGroup({"a": attn}, FullAttentionManager.config(), unit),
+            KVCacheGroup({"m": ssm}, policy, unit),
+        ],
+    )
+    scheduler = NixlPullConnectorScheduler(config, "producer", layout)
+    manager = KVCacheManager(layout, 2048, unit, unit)
+    scheduler.bind_kv_cache_manager(manager)
+    n = 3 * unit + tail
+    req = Request(
+        "producer",
+        list(range(n)),
+        SamplingParams(
+            max_tokens=1, extra_args={"kv_transfer_params": {"do_remote_decode": True}}
+        ),
+        None,
+    )
+    scheduler.on_new_request(req)
+    scheduler.on_new_request(req)
+    cut = 3 * unit if backoff else n - 1
+    assert req.num_prompt_tokens == cut + int(expected_extra)
+    if expected_extra:
+        assert req.prefill_handoff is not None
+        assert req.prefill_handoff.exchange_end == cut
+        assert req.extra_prefill_boundary == cut - unit
+        assert req.get_max_cache_hit_length() == cut
+        assert manager.acquire_handoff(req, ([1, 2, 3], [4])) is None
+        assert not req.handoff_refs
+    else:
+        assert req.get_max_cache_hit_length() == cut - 1

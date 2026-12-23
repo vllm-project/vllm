@@ -23,6 +23,7 @@ from vllm.v1.core.kv_cache_utils import (
     trim_null_head,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     CrossAttentionManager,
     FullAttentionManager,
     MambaManager,
@@ -682,6 +683,7 @@ class KVCacheManager:
             *replay_boundaries(
                 request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
             ),
+            request.extra_prefill_boundary,
             request.shared_prefix_boundary,
         )
 
@@ -1123,6 +1125,72 @@ class KVCacheManager:
         ]
         retained_blocks = [block for pair in pending_copies for block in pair]
         return copies, retained_blocks
+
+    def supports_handoff(self, cut: int, ratio: int) -> bool:
+        """Only layouts that can export an independent aligned state."""
+        unit = self.state_checkpoint_alignment
+        config = self.kv_cache_config
+        if (
+            not unit
+            or not self.enable_caching
+            or cut <= 0
+            or cut % unit
+            or self.block_pool.hash_block_size != unit
+            or self.block_pool.num_hash_lookahead_tokens not in (0, 1)
+            or config.transfer_group_ids != tuple(range(self.num_kv_cache_groups))
+            or any(config.block_pool_ids)
+        ):
+            return False
+        for group in self.coordinator.single_type_managers:
+            if type(group) is CircularBufferManager:
+                # A closed compression group needs no history from the scratch ring.
+                if not ratio or cut % ratio or cut % group.block_size:
+                    return False
+                continue
+            if group.block_size != unit:
+                return False
+            if type(group) is MambaManager:
+                align = group.prefill_checkpoint_alignment
+                if (
+                    not group.has_prefill_checkpoint_blocks
+                    or not align
+                    or unit % align
+                    or group.cache_hit_alignment_tokens != unit
+                ):
+                    return False
+            elif type(group) is not FullAttentionManager:
+                return False
+        return True
+
+    def acquire_handoff(
+        self, request: Request, running: Sequence[list[int]]
+    ) -> tuple[list[int], ...] | None:
+        """Reference the checkpoint pages until the transfer lease is released."""
+        plan = request.prefill_handoff
+        assert plan is not None
+        saved, hit, _ = self.get_computed_blocks(request, plan.exchange_end)
+        if hit != plan.exchange_end:
+            return None
+        groups = self.coordinator.single_type_managers
+        ids: list[list[int]] = []
+        refs: list[KVCacheBlock] = []
+        for group, pages, current in zip(groups, saved.blocks, running, strict=True):
+            if type(group) is CircularBufferManager:
+                if len(current) != 1:
+                    return None
+                ids.append(current)
+                continue
+            if len(pages) * group.block_size != hit:
+                return None
+            if type(group) is MambaManager:
+                pages = pages[-1:]
+            if any(b.is_null or b.block_hash is None for b in pages):
+                return None
+            refs.extend(pages)
+            ids.append([b.block_id for b in pages])
+        self.block_pool.touch(refs)
+        request.handoff_refs = refs
+        return tuple(ids)
 
     def get_state_checkpoint_tokens(self, num_tokens: int) -> int:
         """Prompt position whose Mamba state a prefill of `num_tokens`

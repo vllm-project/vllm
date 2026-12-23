@@ -555,6 +555,9 @@ class NixlBaseConnectorScheduler:
         )
         return 0
 
+    def _producer_backoff(self, request: "Request") -> int:
+        return self._num_prefill_backoff_tokens(request.num_prompt_tokens)
+
     def _truncate_request_for_prefill(self, request: "Request") -> None:
         """P-side only: drop the trailing `_num_prefill_backoff_tokens()`
         prompt tokens so the prefiller stops short of what the decoder
@@ -564,7 +567,7 @@ class NixlBaseConnectorScheduler:
 
         Guarded by `_p_side_truncated` to avoid repeated truncation if the
         request is preempted and rescheduled."""
-        backoff = self._num_prefill_backoff_tokens(request.num_prompt_tokens)
+        backoff = self._producer_backoff(request)
         params = request.kv_transfer_params
         if (
             backoff
