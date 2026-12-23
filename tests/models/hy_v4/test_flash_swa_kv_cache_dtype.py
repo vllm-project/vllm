@@ -109,6 +109,7 @@ def _hisparse_config(
             hisparse_config=HiSparseConfig() if use_hisparse else None
         ),
         num_speculative_tokens=num_speculative_tokens,
+        speculative_config=None,
         compilation_config=SimpleNamespace(
             static_forward_context={
                 "layer": SimpleNamespace(
