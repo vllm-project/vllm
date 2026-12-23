@@ -748,6 +748,8 @@ def test_sizing_warmup_fills_token_budget_beyond_max_model_len(
         # A DFlash/DSpark draft pass of 4 rows per request admits 512 of the
         # 1024 slots, which the step must not exceed.
         (1024, 512, MAX_MODEL_LEN, 0, ([1023, 515] + [1] * 510, 0)),
+        # Nor an explicit --max-num-active-seqs below what the draft pass fits.
+        (1024, 300, MAX_MODEL_LEN, 0, ([1023, 727] + [1] * 298, 0)),
         # The full-budget step already holds a prompt in every slot.
         (4, None, 514, 0, None),
     ],
