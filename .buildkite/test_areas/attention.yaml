@@ -106,6 +106,7 @@ steps:
   device: b200-k8s
   source_file_dependencies:
     - vllm/config/attention.py
+    - vllm/platforms/cuda.py
     - vllm/model_executor/layers/attention
     - vllm/model_executor/layers/sparse_attn_indexer.py
     - vllm/v1/attention
