@@ -22,7 +22,6 @@ amd_run_all_patterns:
   - "csrc/"
   - "CMakeLists.txt"
   - "cmake/hipify.py"
-  - "cmake/kernels/common.cmake"
   - "cmake/kernels/rocm/"
   - "docker/Dockerfile.rocm$"
   - "docker/docker-bake-rocm.hcl"

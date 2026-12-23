@@ -21,6 +21,7 @@ run_all_exclude_patterns:
   - "csrc/rocm/"
   - "cmake/hipify.py"
   - "cmake/cpu_extension.cmake"
+  - "cmake/kernels/"
 registries: public.ecr.aws/q9t5s3a7
 repositories:
   main: "vllm-ci-test-repo"
