@@ -80,6 +80,18 @@ def test_registry_imports(model_arch):
     ):
         pytest.skip("Deepseek V4 vision is only supported on CUDA and ROCm")
 
+    if current_platform.is_xpu() and model_arch in (
+        "MistralLarge4ForCausalLM",
+        "MistralLarge4DSparkModel",
+        "HYV4DFlyModel",
+    ):
+        with pytest.raises(
+            NotImplementedError,
+            match="only supported on NVIDIA and AMD GPUs|does not yet support XPU",
+        ):
+            ModelRegistry.models[model_arch].load_model_cls()
+        return
+
     # Ensure all model classes can be imported successfully
     model_cls = ModelRegistry._try_load_model_cls(model_arch)
     assert model_cls is not None
@@ -187,10 +199,15 @@ def test_registry_inspect_does_not_init_cuda(model_arch):
             not (current_platform.is_rocm() or current_platform.is_xpu()),
         ),
         ("KimiK3ForConditionalGeneration", not current_platform.is_rocm()),
-        ("Qwen3_5ForCausalLM", True),
-        ("Qwen3_5MoeForCausalLM", True),
-        ("Qwen3_5ForConditionalGeneration", True),
-        ("Qwen3_5MoeForConditionalGeneration", True),
+        *(
+            (arch, not current_platform.is_xpu())
+            for arch in (
+                "Qwen3_5ForCausalLM",
+                "Qwen3_5MoeForCausalLM",
+                "Qwen3_5ForConditionalGeneration",
+                "Qwen3_5MoeForConditionalGeneration",
+            )
+        ),
         *(
             pytest.param(
                 arch,
