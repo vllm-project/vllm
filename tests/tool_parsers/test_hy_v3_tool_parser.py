@@ -55,6 +55,20 @@ def mock_request() -> ChatCompletionRequest:
     return request
 
 
+@pytest.fixture
+def nullable_request() -> ChatCompletionRequest:
+    city = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+    function = FunctionDefinition(
+        name="get_weather",
+        parameters={"type": "object", "properties": {"city": city}},
+    )
+    return ChatCompletionRequest(
+        model=MODEL,
+        messages=[],
+        tools=[ChatCompletionToolsParam(function=function)],
+    )
+
+
 class TestHYV3ExtractToolCalls:
     def test_no_tool_call(self, hy_v3_tool_parser, mock_request):
         out = "This is a plain response."
@@ -122,6 +136,23 @@ class TestHYV3ExtractToolCalls:
         out = "<tool_calls>\n<tool_call>get_current_date<tool_sep>\n</tool_call>\n</tool_calls>"
         r = hy_v3_tool_parser.extract_tool_calls(out, request=mock_request)
         assert r.content is None
+
+    @pytest.mark.parametrize(("raw", "expected"), [("null", None), ("7", "7")])
+    def test_nullable_string(self, hy_v3_tool_parser, nullable_request, raw, expected):
+        out = (
+            "<tool_calls><tool_call>get_weather<tool_sep><arg_key>city</arg_key>"
+            f"<arg_value>{raw}</arg_value></tool_call></tool_calls>"
+        )
+        r = hy_v3_tool_parser.extract_tool_calls(out, request=nullable_request)
+        assert json.loads(r.tool_calls[0].function.arguments) == {"city": expected}
+
+    def test_plain_string_keeps_null_text(self, hy_v3_tool_parser, mock_request):
+        out = (
+            "<tool_calls><tool_call>get_weather<tool_sep><arg_key>city</arg_key>"
+            "<arg_value>null</arg_value></tool_call></tool_calls>"
+        )
+        r = hy_v3_tool_parser.extract_tool_calls(out, request=mock_request)
+        assert json.loads(r.tool_calls[0].function.arguments) == {"city": "null"}
 
 
 def _simulate_streaming(
@@ -273,6 +304,31 @@ class TestHYV3ExtractToolCallsStreaming:
         tc = _collect_streaming_tool_calls(results)
         assert len(tc) == 1 and tc[0]["name"] == "get_current_date"
         assert json.loads(tc[0]["arguments"]) == {}
+
+    @pytest.mark.parametrize(
+        ("pieces", "before_close", "expected"),
+        [
+            (["nu", "ll"], "{", None),
+            (["null", "able"], '{"city": "nullable', "nullable"),
+        ],
+        ids=["null", "null_prefix"],
+    )
+    def test_nullable_string_streaming(
+        self, hy_v3_tool_parser, nullable_request, pieces, before_close, expected
+    ):
+        """Only a value that can still be null waits for its closing tag."""
+        deltas = [
+            "<tool_calls>",
+            "<tool_call>get_weather<tool_sep>",
+            "<arg_key>city</arg_key><arg_value>",
+            *pieces,
+            "</arg_value></tool_call></tool_calls>",
+        ]
+        results = _simulate_streaming(hy_v3_tool_parser, deltas, nullable_request)
+        [tc] = _collect_streaming_tool_calls(results)
+        assert json.loads(tc["arguments"]) == {"city": expected}
+        [partial] = _collect_streaming_tool_calls(results[:-1])
+        assert partial["arguments"] == before_close
 
 
 def _malformed_properties_request(properties) -> ChatCompletionRequest:
