@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Sized
+from collections.abc import Callable, Sized
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from multiprocessing import shared_memory
@@ -136,6 +136,33 @@ class SpinCondition:
     implemented with an in-process socket to allow this interruption.
     """
 
+    _wait_hooks: list[Callable[["SpinCondition"], None]] = []
+    _read_hooks: list[Callable[["SpinCondition"], None]] = []
+
+    @classmethod
+    def register_wait_hooks(
+        cls,
+        on_wait: Callable[["SpinCondition"], None] | None = None,
+        on_read: Callable[["SpinCondition"], None] | None = None,
+    ) -> None:
+        """Register hooks invoked on wait iterations and completed reads."""
+        if on_wait is not None and on_wait not in cls._wait_hooks:
+            cls._wait_hooks.append(on_wait)
+        if on_read is not None and on_read not in cls._read_hooks:
+            cls._read_hooks.append(on_read)
+
+    @classmethod
+    def unregister_wait_hooks(
+        cls,
+        on_wait: Callable[["SpinCondition"], None] | None = None,
+        on_read: Callable[["SpinCondition"], None] | None = None,
+    ) -> None:
+        """Unregister previously registered wait/read hooks."""
+        if on_wait is not None and on_wait in cls._wait_hooks:
+            cls._wait_hooks.remove(on_wait)
+        if on_read is not None and on_read in cls._read_hooks:
+            cls._read_hooks.remove(on_read)
+
     def __init__(
         self,
         is_reader: bool,
@@ -191,6 +218,8 @@ class SpinCondition:
             self.poller = None
 
     def record_read(self):
+        for hook in self._read_hooks:
+            hook(self)
         self.last_read = time.monotonic()
         if self.last_read - self.last_notify_poll >= SHM_NOTIFY_POLL_INTERVAL_S:
             self.last_notify_poll = self.last_read
@@ -216,6 +245,9 @@ class SpinCondition:
         `timeout_ms` milliseconds, or indefinitely if timeout_ms is None.
         """
         assert self.is_reader, "Only readers can wait"
+
+        for hook in self._wait_hooks:
+            hook(self)
 
         current_time = time.monotonic()
         if current_time <= self.last_read + self.busy_loop_s:
@@ -917,6 +949,14 @@ class MessageQueue:
         read_flag_idx = self.local_reader_rank + 1
         monotonic = time.monotonic
         with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
+            if SpinCondition._wait_hooks:
+                cond = self._spin_condition
+                while not pending and monotonic() < deadline:
+                    memory_fence()
+                    if metadata_buffer[0] and not metadata_buffer[read_flag_idx]:
+                        return
+                    cond.wait(timeout_ms=REMOTE_POLL_WAIT_MS)
+                return
             while not pending and monotonic() < deadline:
                 memory_fence()
                 if metadata_buffer[0] and not metadata_buffer[read_flag_idx]:
