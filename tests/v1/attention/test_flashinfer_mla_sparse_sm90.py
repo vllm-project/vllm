@@ -732,7 +732,7 @@ def test_plan_admits_cache_smaller_than_stale_indices(monkeypatch):
     assert not out.isnan().any()
 
 
-def test_supports_combination_gates(monkeypatch, default_vllm_config):
+def test_supports_combination_gates(monkeypatch):
     monkeypatch.setattr(sm90_mod, "has_flashinfer_sm90_nope_mla", lambda: True)
     call = lambda **kw: FlashInferMLASparseSM90Backend.supports_combination(
         head_size=576,

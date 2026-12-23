@@ -23,8 +23,12 @@ import torch.nn.functional as F
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from vllm.model_executor.layers.attention import MLAAttention
-from vllm.model_executor.models.transformers.base import VLLM_ATTN_ATTR
 from vllm.model_executor.models.transformers.causal import CausalMixin
+from vllm.model_executor.models.transformers.fusers.attention import (
+    VLLM_ATTN_ATTR,
+    VLLM_ATTN_IMPL,
+    VLLM_MM_ENCODER_ATTN_IMPL,
+)
 from vllm.model_executor.models.transformers.legacy import LegacyMixin
 from vllm.model_executor.models.transformers.moe import MoEMixin
 from vllm.model_executor.models.transformers.mtp import MTPMixin
@@ -135,7 +139,33 @@ def vllm_mla_attention_forward(
     return attn_output, None
 
 
-ALL_ATTENTION_FUNCTIONS.register("vllm", vllm_attention_forward)
+def vllm_mm_encoder_attention_forward(
+    # Transformers args
+    module: "torch.nn.Module",
+    query: "torch.Tensor",
+    key: "torch.Tensor",
+    value: "torch.Tensor",
+    attention_mask: "torch.Tensor",
+    cu_seq_lens_q: "torch.Tensor",
+    max_length_q: int,
+    **kwargs,
+):
+    """Variable-length attention for encoders that batch images by `cu_seqlens`."""
+    query, key, value = (x.transpose(1, 2) for x in (query, key, value))
+    attn_output = getattr(module, VLLM_ATTN_ATTR)(
+        query,
+        key,
+        value,
+        cu_seqlens=cu_seq_lens_q,
+        max_seqlen=torch.tensor(max_length_q, dtype=torch.int32),
+    )
+    return attn_output, None
+
+
+ALL_ATTENTION_FUNCTIONS.register(VLLM_ATTN_IMPL, vllm_attention_forward)
+ALL_ATTENTION_FUNCTIONS.register(
+    VLLM_MM_ENCODER_ATTN_IMPL, vllm_mm_encoder_attention_forward
+)
 
 
 # Text only models
