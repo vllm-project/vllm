@@ -261,7 +261,7 @@ impl HfChatRenderer {
             &lowered,
             &request.tool_context,
             content_format,
-            effective_template.renders_tool_references(content_format),
+            effective_template,
             self.multimodal.as_ref(),
         )?;
 
@@ -424,19 +424,13 @@ fn to_template_messages<'a>(
     messages: &'a [ChatMessage],
     tool_context: &ResolvedToolContext,
     content_format: ChatTemplateContentFormat,
-    renders_tool_references: bool,
+    template: &CompiledChatTemplate,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<Vec<TemplateMessage<'a>>> {
     messages
         .iter()
         .map(|message| {
-            to_template_message(
-                message,
-                tool_context,
-                content_format,
-                renders_tool_references,
-                multimodal,
-            )
+            to_template_message(message, tool_context, content_format, template, multimodal)
         })
         .collect()
 }
@@ -445,7 +439,7 @@ fn to_template_message<'a>(
     message: &'a ChatMessage,
     tool_context: &ResolvedToolContext,
     content_format: ChatTemplateContentFormat,
-    renders_tool_references: bool,
+    template: &CompiledChatTemplate,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateMessage<'a>> {
     Ok(match message {
@@ -488,9 +482,16 @@ fn to_template_message<'a>(
                     AssistantContentBlock::Reasoning { .. }
                     | AssistantContentBlock::ToolCall(_) => None,
                 })
-                .collect();
-            let content =
-                format_content(&ChatContent::Parts(text_parts), content_format, multimodal)?;
+                .collect::<Vec<_>>();
+            let content = if tool_calls.is_some()
+                && template.renders_tool_calls
+                && let [ChatContentPart::Text { text }] = text_parts.as_slice()
+                && text.is_empty()
+            {
+                TemplateContent::String(String::new())
+            } else {
+                format_content(&ChatContent::Parts(text_parts), content_format, multimodal)?
+            };
             TemplateMessage {
                 role: "assistant",
                 content,
@@ -511,7 +512,7 @@ fn to_template_message<'a>(
                 content,
                 tool_context,
                 content_format,
-                renders_tool_references,
+                template.renders_tool_references(content_format),
                 multimodal,
             )?,
             tools: None,
@@ -1359,6 +1360,38 @@ mod tests {
             )]);
             let rendered = render(Some("{{ messages[0].content }}"), &request).unwrap();
             assert_eq!(rendered, expected);
+        }
+    }
+
+    #[test]
+    fn empty_assistant_content_with_tool_calls() {
+        let request = sample_request(vec![
+            ChatMessage::assistant_text(""),
+            ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::Text {
+                    text: String::new(),
+                },
+                AssistantContentBlock::ToolCall(crate::AssistantToolCall {
+                    id: "call_1".to_string(),
+                    name: "click".to_string(),
+                    arguments: "{}".to_string(),
+                }),
+            ]),
+        ]);
+        let with_calls = "{% for m in messages %}\
+            {% if m.tool_calls %}{{ m.tool_calls[0].function.name }}:{{ m.content | tojson }}\
+            {% else %}{{ m.content | length }}:{{ m.content[0].type }}:{{ m.content[0].text }}{% endif %}\
+            {% endfor %}";
+        for (template, expected) in [
+            (with_calls, r#"1:text:click:"""#),
+            ("{{ messages[1].content[0].type }}", "text"),
+        ] {
+            let prompt = render_mm(template, &request, ChatTemplateContentFormatOption::OpenAi)
+                .unwrap()
+                .prompt
+                .into_text()
+                .unwrap();
+            assert_eq!(prompt, expected);
         }
     }
 
