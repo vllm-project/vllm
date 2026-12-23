@@ -1,44 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Bounded-chunk eager forward tests for MiniMaxVLVisionModel.
-
-Multi-video batches (including startup encoder profiling with multiple dummy
-videos) and high-resolution inputs can exceed MiniMaxVLVisionModel's per-chunk
-patch cap. Because `_apply_max_frames_limit` segments have independent
-attention and 3D RoPE, and the projector + patch merger act independently per
-`spatial_merge_size**2` patch group, eager chunking must preserve outputs while
-bounding transient activation memory.
-"""
-
-from __future__ import annotations
+"""The MiniMax-M3 vision tower encodes large batches a group of segments at a
+time; the result must match encoding everything in one pass, with less memory."""
 
 import pytest
 import torch
 from transformers import MiniMaxM3VLConfig
 
-from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.models.minimax_m3.common.vision_tower import MiniMaxVLVisionModel
+from vllm.models.minimax_m3.common import vision_tower
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA/ROCm GPU not available"
+    not torch.cuda.is_available(), reason="CUDA/ROCm GPU required"
 )
 
-_PATCH_DIM = 3 * 2 * 4 * 4  # num_channels * temporal_patch_size * patch_size**2
 
-
-def _make_vision_model(
-    *,
-    text_hidden_size: int = 128,
-    projector_hidden_size: int = 128,
-) -> MiniMaxVLVisionModel:
-    vision_config = MiniMaxM3VLConfig(
+@pytest.fixture
+def model(default_vllm_config, dist_init):
+    # Checkpoint widths; depth only repeats blocks.
+    config = MiniMaxM3VLConfig(
         vision_config={
-            "hidden_size": 128,
-            "intermediate_size": 128,
-            "num_attention_heads": 2,
+            "hidden_size": 1280,
+            "intermediate_size": 5120,
+            "num_attention_heads": 16,
             "num_hidden_layers": 1,
-            "patch_size": 4,
+            "patch_size": 14,
             "temporal_patch_size": 2,
             "spatial_merge_size": 2,
             "num_channels": 3,
@@ -47,102 +33,78 @@ def _make_vision_model(
             "layer_norm_eps": 1e-5,
         }
     ).vision_config
-    with (
-        set_current_vllm_config(VllmConfig()),
-        torch.device("cuda"),
-        set_default_torch_dtype(torch.bfloat16),
-    ):
-        model = MiniMaxVLVisionModel(
-            config=vision_config,
-            text_hidden_size=text_hidden_size,
-            projector_hidden_size=projector_hidden_size,
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        model = vision_tower.MiniMaxVLVisionModel(
+            config, text_hidden_size=6144, projector_hidden_size=6144
         )
-    for name, param in model.named_parameters():
-        if "norm" in name and name.endswith("weight"):
-            param.data.fill_(1.0)
-        elif name.endswith("bias"):
-            param.data.zero_()
-        else:
-            param.data.normal_(std=0.02)
-    return model.eval()
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    for param in model.parameters():
+        param.data.normal_(0, 0.02, generator=gen)
+    return model
 
 
-def _unchunked_forward(
-    model: MiniMaxVLVisionModel,
-    pixel_values: torch.Tensor,
-    grid_thw: list[list[int]],
-) -> torch.Tensor:
-    metadata = model.vision_model.prepare_encoder_metadata(
-        grid_thw, device=pixel_values.device
+def _random_pixels(grid: list[list[int]]) -> torch.Tensor:
+    return torch.randn(
+        sum(t * h * w for t, h, w in grid),
+        3 * 2 * 14 * 14,
+        generator=torch.Generator(device="cuda").manual_seed(1),
+        device="cuda",
+        dtype=torch.bfloat16,
     )
-    return model(pixel_values, grid_thw=None, encoder_metadata=metadata)
+
+
+def _one_pass(model, pixels: torch.Tensor, grid: list[list[int]]) -> torch.Tensor:
+    metadata = model.vision_model.prepare_encoder_metadata(grid, device=pixels.device)
+    return model(pixels, encoder_metadata=metadata)
+
+
+@torch.inference_mode()
+def test_chunked_forward_matches_one_pass(monkeypatch, model):
+    # A video split into an oversized and a short segment, an image sharing a
+    # pass with the short one, and an image that needs a new pass.
+    grid = [[6, 8, 8], [1, 8, 8], [1, 10, 12]]
+    pixels = _random_pixels(grid)
+    expected = _one_pass(model, pixels, grid)
+
+    monkeypatch.setattr(vision_tower, "VIT_CHUNK_PATCHES", 200)
+    vit_passes: list[int] = []
+    projector_passes: list[int] = []
+    model.vision_model.register_forward_hook(
+        lambda m, args, out: vit_passes.append(len(out))
+    )
+    model.multi_modal_projector.register_forward_hook(
+        lambda m, args, out: projector_passes.append(len(out))
+    )
+    actual = model(pixels, grid)
+
+    assert vit_passes == [256, 192, 120]
+    assert projector_passes == [200, 56, 192, 120]
+    assert actual.shape == (len(pixels) // 4, 6144)
+    # GEMMs over different row counts may round differently.
+    scale = expected.abs().max().item()
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2 * scale)
 
 
 @pytest.mark.parametrize(
-    "grid_thw",
+    ("grid", "max_ratio"),
     [
-        # Fast path below _MAX_PATCHES_PER_CHUNK (512 patches).
-        [[2, 16, 16]],
-        # Multi-video batch exceeding _MAX_PATCHES_PER_CHUNK (48,000 patches;
-        # each video splits into 4+4+2 frame segments across multiple ViT chunks).
-        [[10, 40, 40]] * 3,
-        # Multi-segment input with an oversized 4-frame segment (36,864 + 18,432
-        # patches), exercising both ViT chunking and projector sub-chunking.
-        [[6, 96, 96]],
-        # Single oversized image segment (33,856 patches > 32,768), exercising
-        # projector + patch-merger sub-chunking when len(limited) == 1.
-        [[1, 184, 184]],
+        # The startup profiling batch: 10 default-detail videos.
+        pytest.param([[10, 48, 48]] * 10, 0.5, id="profiling_batch"),
+        # A segment above the cap can't be split, but must not cost more.
+        pytest.param([[4, 130, 130]], 1.01, id="segment_just_over_cap"),
+        pytest.param([[4, 156, 156]], 1.01, id="high_detail_segment"),
     ],
-    ids=["small_fast_path", "multi_video", "oversized_multi_seg", "single_oversized"],
 )
-def test_chunked_forward_matches_unchunked(dist_init, grid_thw: list[list[int]]):
-    torch.manual_seed(0)
-    model = _make_vision_model()
-    total_patches = sum(t * h * w for t, h, w in grid_thw)
-    pixel_values = torch.randn(
-        total_patches, _PATCH_DIM, device="cuda", dtype=torch.bfloat16
-    )
+@torch.inference_mode()
+def test_chunked_forward_peak_memory(model, grid, max_ratio):
+    pixels = _random_pixels(grid)
+    model(pixels, grid)  # Warm up, so one-time allocations aren't measured.
 
-    with torch.inference_mode():
-        expected = _unchunked_forward(model, pixel_values, grid_thw)
-        actual = model(pixel_values, grid_thw)
-
-    assert actual.shape == (total_patches // 4, 128)
-    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
-
-
-def test_chunked_multi_video_bounds_peak_memory(dist_init):
-    """Startup profiling geometry (10 videos x [10, 48, 48] = 230,400 patches)
-    must use substantially less transient peak GPU memory when chunked."""
-    torch.manual_seed(1)
-    model = _make_vision_model(text_hidden_size=1024, projector_hidden_size=1024)
-    grid_thw = [[10, 48, 48]] * 10
-    total_patches = sum(t * h * w for t, h, w in grid_thw)
-    pixel_values = torch.randn(
-        total_patches, _PATCH_DIM, device="cuda", dtype=torch.bfloat16
-    )
-
-    with torch.inference_mode():
-        # Warm up kernels/allocators before measuring peak tensor allocations.
-        _ = model(pixel_values[:1024], [[4, 16, 16]])
-        torch.accelerator.synchronize()
-
-        base_mem = torch.accelerator.memory_allocated()
+    def peak(forward) -> int:
+        base = torch.accelerator.memory_allocated()
         torch.accelerator.reset_peak_memory_stats()
-        out_unchunked = _unchunked_forward(model, pixel_values, grid_thw)
-        torch.accelerator.synchronize()
-        unchunked_peak = torch.accelerator.max_memory_allocated() - base_mem
-        del out_unchunked
-        torch.accelerator.synchronize()
+        forward()
+        return torch.accelerator.max_memory_allocated() - base
 
-        base_mem = torch.accelerator.memory_allocated()
-        torch.accelerator.reset_peak_memory_stats()
-        out_chunked = model(pixel_values, grid_thw)
-        torch.accelerator.synchronize()
-        chunked_peak = torch.accelerator.max_memory_allocated() - base_mem
-        del out_chunked
-
-    assert chunked_peak < unchunked_peak * 0.5, (
-        f"Expected chunked peak ({chunked_peak / 1e6:.1f} MB) < 50% of "
-        f"unchunked peak ({unchunked_peak / 1e6:.1f} MB)"
-    )
+    one_pass = peak(lambda: _one_pass(model, pixels, grid))
+    assert peak(lambda: model(pixels, grid)) <= max_ratio * one_pass
