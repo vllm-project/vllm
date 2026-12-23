@@ -21,24 +21,29 @@ use llm_multimodal::registry::ModelRegistryError;
 use llm_multimodal::{AudioClip, VideoClip};
 use llm_multimodal::{
     AudioPreProcessor, EncoderFieldLayouts, FieldLayout, FrameSampling, MediaConnector,
-    MediaConnectorConfig, MediaContentPart, MediaItemInfo, Modality, ModelMetadata,
-    ModelProcessorSpec, PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement,
-    Tokenizer as TokenResolver, TransparencyPolicy, VisionPreProcessor, VisionPreprocessingContext,
+    MediaConnectorConfig, MediaContentPart, MediaFetchRetryConfig, MediaItemInfo, Modality,
+    ModelMetadata, ModelProcessorSpec, PreProcessorConfig, PreprocessedEncoderInputs,
+    PromptReplacement, Tokenizer as TokenResolver, TransparencyPolicy, VisionPreProcessor,
+    VisionPreprocessingContext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, warn};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
-use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmFeatures, MmKwargsItem};
+use vllm_engine_core_client::protocol::multimodal::{
+    MmFeatureSpec, MmFeatures, MmKwargsItem, PlaceholderRange,
+};
 use vllm_mm_cache::{MmCacheEntry, MmProcessorShmCache};
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 use vllm_tokenizer::read_checkpoint_json;
 
-use crate::error::{Error, Result, bail_multimodal, multimodal};
+use crate::error::{
+    Error, Result, bail_invalid_preprocessed_multimodal, bail_multimodal, multimodal,
+};
 use crate::renderer::{MediaPartSource, RenderedPrompt};
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
+use crate::request::{ChatContent, ChatContentPart, ChatRequest};
 
 mod audio;
 mod cache;
@@ -54,8 +59,8 @@ mod timing;
 mod tracker;
 mod video;
 
-use self::expand::expand_prompt_token_ids;
-pub use self::input::MultimodalInput;
+use self::expand::{expand_prompt_token_ids, replacement_range};
+pub use self::input::{MultimodalInput, RawMedia, RawMediaAtPlaceholder};
 pub(crate) use self::models::register_builtin;
 pub use self::registry::MultimodalRegistry;
 use self::timing::MM_STAGE_TARGET;
@@ -123,7 +128,7 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
     }
 }
 
-/// Which media sources a request may name besides inline data.
+/// How a request may access media besides inline data.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct MediaAccess {
     /// Hosts media URLs may name, every redirect hop included, private or
@@ -132,6 +137,8 @@ pub struct MediaAccess {
     /// Directory whose files `file:` URLs may name; `None` refuses every
     /// `file:` URL.
     pub allowed_local_media_path: Option<PathBuf>,
+    /// Additional attempts after a transient HTTP fetch failure.
+    pub fetch_max_retries: u32,
 }
 
 /// Resolved multimodal support for one loaded model.
@@ -262,6 +269,10 @@ struct ResolvedMultimodalSpec {
     /// differs from the per-modality default (e.g. `"patches"` for
     /// DeepSeek-V4.1 images).
     encoder_input_key: Option<String>,
+    /// Metadata sent under another key than the processor's, on the CPU.
+    renamed_metadata: HashMap<String, String>,
+    /// Whether each item is preprocessed on its own rather than in one batch.
+    separate_items: bool,
 }
 
 impl ResolvedMultimodalSpec {
@@ -272,6 +283,8 @@ impl ResolvedMultimodalSpec {
             field_layouts: raw.encoder_field_layouts_for(modality),
             keep_on_cpu_keys: raw.keep_on_cpu_keys_for(modality).into_iter().collect(),
             encoder_input_key: raw.encoder_input_key_for(modality),
+            renamed_metadata: HashMap::new(),
+            separate_items: false,
         }
     }
 
@@ -359,6 +372,9 @@ struct ResolvedPlaceholder {
     token: String,
     /// The token IDs emitted for `token` in the rendered prompt.
     marker_token_ids: Vec<u32>,
+    /// `marker_token_ids` with the template's tokens around them that the
+    /// replacement takes the place of too, where the prompt has them.
+    wrapped_marker_token_ids: Option<Vec<u32>>,
     /// The model-declared embed token ID marked in `is_embed` masks.
     embed_token_id: u32,
 }
@@ -386,6 +402,7 @@ impl ResolvedPlaceholder {
         Ok(Self {
             token,
             marker_token_ids,
+            wrapped_marker_token_ids: None,
             embed_token_id,
         })
     }
@@ -515,12 +532,14 @@ fn limited_to_zero(limit_mm_per_prompt: &MmLimitPerPrompt, modality: MmModality)
     limit_mm_per_prompt.get(&modality).and_then(MmLimitSpec::count) == Some(0)
 }
 
-/// One modality's preprocessed output, ready for the shared expansion and
-/// feature-assembly tail.
+/// One modality's preprocessed output, ready to be placed in the prompt and
+/// turned into features.
 struct PreparedMedia {
     modality: Modality,
     placeholder: ResolvedPlaceholder,
-    /// One replacement per media item, in request order.
+    /// Per media item in request order, the tokens that stand for it in the
+    /// final prompt: marker expansion writes them in place of the item's
+    /// marker, and the placeholder check compares a caller's span to them.
     replacements: Vec<Arc<PromptReplacement>>,
     /// One entry per media item, aligned with `replacements`.
     items: Vec<PreparedItem>,
@@ -539,6 +558,34 @@ impl PreparedMedia {
             replacements: replacements.into_iter().map(Arc::new).collect(),
             items,
         }
+    }
+
+    /// One feature per item, at the range the item occupies in the final
+    /// prompt, whether expansion produced the range or a caller declared it.
+    fn into_features(self, ranges: Vec<PlaceholderRange>) -> Result<Vec<MmFeatureSpec>> {
+        if ranges.len() != self.items.len() {
+            bail_multimodal!(
+                "number of expanded `{}` placeholders {} does not match number of media items {}",
+                self.modality,
+                ranges.len(),
+                self.items.len()
+            );
+        }
+        let modality = match self.modality {
+            Modality::Image | Modality::ImageEmbeds => MmModality::Image,
+            Modality::Video => MmModality::Video,
+            Modality::Audio => MmModality::Audio,
+        };
+        Ok(izip!(self.items, ranges)
+            .map(|(item, range)| MmFeatureSpec {
+                data: Some(item.data),
+                modality,
+                identifier: item.mm_hash.clone(),
+                mm_position: range,
+                mm_hash: Some(item.mm_hash),
+                is_metadata_only: false,
+            })
+            .collect())
     }
 }
 
@@ -663,6 +710,7 @@ impl MultimodalModelInfo {
             model_spec,
             preprocessor_config,
             video_preprocessor_config,
+            registry,
         )?;
         let audio = Self::resolve_audio_lane(&context, model_spec, &audio_preprocessor_config)?;
 
@@ -727,6 +775,10 @@ impl MultimodalModelInfo {
             allow_private_hosts: allowed_domains.is_some(),
             allowed_domains,
             allowed_local_media_path: media_access.allowed_local_media_path.clone(),
+            fetch_retry: MediaFetchRetryConfig {
+                max_retries: media_access.fetch_max_retries,
+                ..Default::default()
+            },
             ..MediaConnectorConfig::default()
         })?);
 
@@ -787,6 +839,7 @@ impl MultimodalModelInfo {
         raw_spec: &'static dyn ModelProcessorSpec,
         preprocessor_config: PreProcessorConfig,
         video_preprocessor_config: PreProcessorConfig,
+        registry: &MultimodalRegistry,
     ) -> Result<(Option<VisionModalitySupport>, Option<VisionModalitySupport>)> {
         // Warn and disable the modality if the placeholder resolution fails.
         let resolve_placeholder =
@@ -807,7 +860,11 @@ impl MultimodalModelInfo {
             context
                 .resolve_vision_processor(raw_spec, &preprocessor_config, Modality::Image)?
                 .map(|processor| VisionModalitySupport {
-                    spec: ResolvedMultimodalSpec::new(raw_spec, Modality::Image),
+                    spec: ResolvedMultimodalSpec {
+                        separate_items: registry
+                            .preprocesses_images_separately(&context.metadata()),
+                        ..ResolvedMultimodalSpec::new(raw_spec, Modality::Image)
+                    },
                     placeholder,
                     processor,
                     config: preprocessor_config,
@@ -816,7 +873,11 @@ impl MultimodalModelInfo {
             None
         };
 
-        let video = if let Some(placeholder) = resolve_placeholder(Modality::Video) {
+        let video = if let Some(mut placeholder) = resolve_placeholder(Modality::Video) {
+            placeholder.wrapped_marker_token_ids =
+                registry.video_wrapper(&context.metadata()).map(|(start, end)| {
+                    [&[start], placeholder.marker_token_ids.as_slice(), &[end]].concat()
+                });
             // Placeholder expansion attributes marker sequences to modalities,
             // so a marker shared with the image modality is ambiguous.
             let image_marker = image.as_ref().map(|image| &image.placeholder.marker_token_ids);
@@ -835,7 +896,10 @@ impl MultimodalModelInfo {
                         Modality::Video,
                     )?
                     .map(|processor| VisionModalitySupport {
-                        spec: ResolvedMultimodalSpec::new(raw_spec, Modality::Video),
+                        spec: ResolvedMultimodalSpec {
+                            renamed_metadata: registry.renamed_video_metadata(&context.metadata()),
+                            ..ResolvedMultimodalSpec::new(raw_spec, Modality::Video)
+                        },
                         placeholder,
                         processor,
                         config: video_preprocessor_config,
@@ -1028,15 +1092,11 @@ fn extract_media_parts(
                     source.message_index
                 )
             })?;
-            let content = match message {
-                ChatMessage::System { content }
-                | ChatMessage::Developer { content, .. }
-                | ChatMessage::User { content }
-                | ChatMessage::ToolResponse { content, .. }
-                | ChatMessage::Custom { content, .. } => content,
-                ChatMessage::Assistant { .. } => {
-                    bail_multimodal!("renderer reported multimodal assistant content")
-                }
+            let Some(content) = message.content() else {
+                bail_multimodal!(
+                    "renderer reported multimodal content in chat message {}, which has none",
+                    source.message_index
+                )
             };
             let ChatContent::Parts(parts) = content else {
                 bail_multimodal!("renderer reported multimodal content in a text-only chat message")
@@ -1052,15 +1112,7 @@ fn extract_media_parts(
         })),
         // Fall back to all media in request message and content-part order (e.g. Jinja).
         None => Either::Right(request.messages.iter().flat_map(|message| {
-            let content = match message {
-                ChatMessage::System { content }
-                | ChatMessage::Developer { content, .. }
-                | ChatMessage::User { content }
-                | ChatMessage::ToolResponse { content, .. }
-                | ChatMessage::Custom { content, .. } => Some(content),
-                ChatMessage::Assistant { .. } => None,
-            };
-            match content {
+            match message.content() {
                 Some(ChatContent::Parts(parts)) => parts.as_slice(),
                 _ => &[],
             }
@@ -1284,6 +1336,141 @@ impl MultimodalModelInfo {
         Ok(())
     }
 
+    /// Preprocess raw images whose prompt tokens the caller has already
+    /// expanded at the placeholder ranges it declares, check each against the
+    /// worker's own expansion, and merge the resulting features into
+    /// `features`.
+    ///
+    /// A caller sends a placeholder when it renders and expands the prompt
+    /// itself, typically to route the request by its final token ids, but
+    /// leaves pixel preprocessing to the worker. Every image may come this
+    /// way, or only those the target engine's encoder cache misses, next to
+    /// metadata-only `features` for the hits.
+    ///
+    /// Unlike [`Self::append_multimodal`], nothing in `prompt_token_ids` is
+    /// rewritten, so these items may sit anywhere relative to `features`.
+    pub(crate) async fn append_raw_at_placeholders(
+        &self,
+        features: &mut MmFeatures,
+        raw_at_placeholders: Vec<RawMediaAtPlaceholder>,
+        prompt_token_ids: &[u32],
+        model_dtype: ModelDtype,
+        max_model_len: Option<usize>,
+        mm_cache: Option<&MmCachePins>,
+    ) -> Result<()> {
+        if raw_at_placeholders.is_empty() {
+            return Ok(());
+        }
+
+        let mut parts = Vec::with_capacity(raw_at_placeholders.len());
+        let mut expectations = Vec::with_capacity(raw_at_placeholders.len());
+        let mut total_media_tokens: usize =
+            features.iter().map(|feature| feature.mm_position.length).sum();
+
+        for (index, item) in raw_at_placeholders.into_iter().enumerate() {
+            let modality = media_part_limit_modality(&item.part).ok_or_else(|| {
+                Error::InvalidPreprocessedMultimodal {
+                    message: "media item with a placeholder must carry a media payload".to_owned(),
+                }
+            })?;
+            if modality != MmModality::Image {
+                bail_invalid_preprocessed_multimodal!(
+                    "media placeholder is only supported for image media, got `{}`",
+                    modality.as_str()
+                );
+            }
+            // A uuid keys the item as `uuid:<uuid>`, so a warm cache would
+            // serve it without the bytes the hash claims to identify. Only a
+            // uuid-less item gets the `content:` key `mm_hash` is checked
+            // against.
+            let has_uuid = matches!(
+                &item.part,
+                MediaContentPart::ImageUrl { uuid: Some(_), .. }
+                    | MediaContentPart::ImageBase64 { uuid: Some(_), .. }
+                    | MediaContentPart::ImageData { uuid: Some(_), .. }
+            );
+            if item.expected_mm_hash.is_some() && has_uuid {
+                bail_invalid_preprocessed_multimodal!(
+                    "image placeholder[{index}] cannot carry both mm_hash and uuid"
+                );
+            }
+            preprocessed::validate_placeholder_span(
+                modality,
+                item.offset,
+                item.length,
+                prompt_token_ids.len(),
+            )?;
+            total_media_tokens = total_media_tokens.saturating_add(item.length);
+            parts.push(item.part);
+            expectations.push((item.offset, item.length, item.expected_mm_hash));
+        }
+
+        self.validate_modality_limits(
+            features
+                .iter()
+                .map(|feature| feature.modality)
+                .chain(std::iter::repeat_n(MmModality::Image, parts.len())),
+        )?;
+
+        let text_prompt_length = prompt_token_ids.len().saturating_sub(total_media_tokens);
+        let vision_context = VisionPreprocessingContext {
+            token_budget: max_model_len.map(|limit| limit.saturating_sub(text_prompt_length)),
+        };
+
+        let fetched = self.fetch_raw_media(parts, mm_cache).await?;
+        // Check hashes before preprocessing, so a mismatched item writes
+        // nothing to the processor cache. An item with `mm_hash` carries no
+        // uuid, so the tracker keyed it by the `content:` hash of its bytes.
+        for (index, ((_, key), (_, _, expected_mm_hash))) in
+            fetched.images.iter().zip(&expectations).enumerate()
+        {
+            if let Some(expected) = expected_mm_hash
+                && key != expected
+            {
+                bail_invalid_preprocessed_multimodal!(
+                    "image placeholder[{index}] mm_hash mismatch: wire declared `{expected}`, worker computed `{key}`"
+                );
+            }
+        }
+
+        // Every part is an image, so preprocessing yields one image batch.
+        let prepared = self.prepare_fetched(fetched, model_dtype, vision_context, mm_cache).await?;
+        let Ok([images]) = <[PreparedMedia; 1]>::try_from(prepared) else {
+            bail_multimodal!("images at placeholders did not preprocess to one image batch");
+        };
+        if images.replacements.len() != expectations.len() {
+            bail_multimodal!(
+                "number of prepared images {} does not match number of image placeholders {}",
+                images.replacements.len(),
+                expectations.len()
+            );
+        }
+
+        let ranges = images
+            .replacements
+            .iter()
+            .zip(expectations)
+            .enumerate()
+            .map(|(index, (expansion, (offset, length, _)))| {
+                verify_placeholder_tokens(
+                    index,
+                    offset,
+                    length,
+                    expansion,
+                    images.placeholder.embed_token_id,
+                    prompt_token_ids,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let appended = images.into_features(ranges)?;
+
+        preprocessed::validate_batching(features.iter().chain(&appended))?;
+        features.extend(appended);
+        features.sort_by_key(|feature| feature.mm_position.offset);
+        preprocessed::validate_overlaps(features)?;
+        Ok(())
+    }
+
     /// Run media fetch, per-modality preprocessing, prompt expansion, and
     /// feature build.
     ///
@@ -1340,48 +1527,14 @@ impl MultimodalModelInfo {
         self.validate_mm_limits(&media_parts)?;
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
         let fetched = self.fetch_raw_media(media_parts, mm_cache).await?;
-
-        let mut prepared = Vec::new();
-        if !fetched.images.is_empty() {
-            prepared.push(
-                self.prepare_images(fetched.images, model_dtype, vision_context, mm_cache)
-                    .await?,
-            );
-        }
-        if !fetched.videos.is_empty() {
-            prepared.push(self.prepare_videos(fetched.videos, model_dtype, mm_cache).await?);
-        }
-        if !fetched.audios.is_empty() {
-            prepared.push(self.prepare_audios(fetched.audios, mm_cache).await?);
-        }
+        let prepared = self.prepare_fetched(fetched, model_dtype, vision_context, mm_cache).await?;
 
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
 
         let mut features = Vec::with_capacity(media_parts_len);
         for media in prepared {
             let media_ranges = ranges.remove(&media.modality).unwrap_or_default();
-            if media_ranges.len() != media.items.len() {
-                bail_multimodal!(
-                    "number of expanded `{}` placeholders {} does not match number of media items {}",
-                    media.modality,
-                    media_ranges.len(),
-                    media.items.len()
-                );
-            }
-            for (item, range) in izip!(media.items, media_ranges) {
-                features.push(MmFeatureSpec {
-                    data: Some(item.data),
-                    modality: match media.modality {
-                        Modality::Image | Modality::ImageEmbeds => MmModality::Image,
-                        Modality::Video => MmModality::Video,
-                        Modality::Audio => MmModality::Audio,
-                    },
-                    identifier: item.mm_hash.clone(),
-                    mm_position: range,
-                    mm_hash: Some(item.mm_hash),
-                    is_metadata_only: false,
-                });
-            }
+            features.extend(media.into_features(media_ranges)?);
         }
         // Mirror the Python frontend (`argsort_mm_positions`): features are
         // ordered by their placeholder position in the prompt.
@@ -1395,6 +1548,36 @@ impl MultimodalModelInfo {
             );
         }
         Ok(features)
+    }
+
+    /// Preprocess fetched media: one [`PreparedMedia`] per modality present
+    /// (images, then videos, then audios), each in request order.
+    ///
+    /// Both ways media meets the prompt run this: marker expansion
+    /// ([`Self::prepare_multimodal`]) and caller-declared placeholders
+    /// ([`Self::append_raw_at_placeholders`]). They differ only in how each
+    /// item's range in the prompt is found.
+    async fn prepare_fetched(
+        &self,
+        fetched: TrackedRawMedia,
+        model_dtype: ModelDtype,
+        vision_context: VisionPreprocessingContext,
+        mm_cache: Option<&MmCachePins>,
+    ) -> Result<Vec<PreparedMedia>> {
+        let mut prepared = Vec::new();
+        if !fetched.images.is_empty() {
+            prepared.push(
+                self.prepare_images(fetched.images, model_dtype, vision_context, mm_cache)
+                    .await?,
+            );
+        }
+        if !fetched.videos.is_empty() {
+            prepared.push(self.prepare_videos(fetched.videos, model_dtype, mm_cache).await?);
+        }
+        if !fetched.audios.is_empty() {
+            prepared.push(self.prepare_audios(fetched.audios, mm_cache).await?);
+        }
+        Ok(prepared)
     }
 
     /// The resolved video spec's sampling policy for the media tracker: how
@@ -1463,6 +1646,46 @@ impl MultimodalModelInfo {
     }
 }
 
+/// Check one image the caller expanded itself against the worker's own
+/// expansion of it, and return the image's placeholder range.
+///
+/// Nothing is replaced here. Marker expansion writes `expansion.tokens` in
+/// place of the image's marker; a caller that sends a placeholder has already
+/// written its own tokens at `[offset, offset + length)`, so the length and
+/// the prompt tokens in the span must be exactly what that expansion would
+/// have produced. The range's `is_embed` mask follows from those tokens.
+fn verify_placeholder_tokens(
+    index: usize,
+    offset: usize,
+    length: usize,
+    expansion: &PromptReplacement,
+    embed_token_id: u32,
+    prompt_token_ids: &[u32],
+) -> Result<PlaceholderRange> {
+    let expected = replacement_range(offset, expansion, embed_token_id)?;
+    if length != expected.length {
+        bail_invalid_preprocessed_multimodal!(
+            "image placeholder[{index}] length {length} does not match expected {}",
+            expected.length
+        );
+    }
+
+    // The structural prefix is the caller's own template output; only the
+    // expansion tokens after it are the model's to check.
+    let token_start = offset + expansion.structural_prefix;
+    let token_end = offset + length;
+    if prompt_token_ids[token_start..token_end]
+        .iter()
+        .zip(&expansion.tokens)
+        .any(|(&actual, &expected)| actual != expected as u32)
+    {
+        bail_invalid_preprocessed_multimodal!(
+            "image placeholder[{index}] prompt token_ids at [{token_start}..{token_end}) do not match the model's expansion"
+        );
+    }
+    Ok(expected)
+}
+
 /// Check a video part's requested sampling rate against the model's frame
 /// sampling, and scope a client uuid by the rate: as in Python, the uuid alone
 /// does not identify frames sampled at a per-request rate.
@@ -1515,10 +1738,10 @@ mod tests {
     use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::*;
-    use crate::ChatRequestProcessor;
     use crate::backend::{ChatBackend, NewChatOutputProcessorOptions};
     use crate::output::DynChatOutputProcessor;
     use crate::renderer::{ChatRenderer, DynChatRenderer};
+    use crate::{ChatMessage, ChatRequestProcessor};
 
     pub(super) const LLAMA4_IMAGE_START_ID: u32 = 200088;
     pub(super) const LLAMA4_IMAGE_END_ID: u32 = 200089;
@@ -1780,6 +2003,47 @@ mod tests {
             text_request.mm_features.map(|features| features.len()),
             Some(1)
         );
+    }
+
+    /// Raw media at caller-expanded placeholders takes a media permit too.
+    #[tokio::test]
+    async fn media_at_placeholder_waits_for_a_media_permit() {
+        let info = qwen3_vl_info();
+        let mut token_ids = vec![QWEN3_IMAGE_PAD_ID];
+        let expanded = info
+            .prepare_multimodal(
+                vec![png_640x480()],
+                &mut token_ids,
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let processor = ChatRequestProcessor::new(
+            Arc::new(MmTestBackend { info }),
+            Some(ModelDtype::Float32),
+            Some(4096),
+        )
+        .with_media_concurrency(std::num::NonZeroUsize::MIN);
+        let media = MultimodalInput {
+            raw: RawMedia::AtPlaceholders(vec![RawMediaAtPlaceholder {
+                part: png_640x480(),
+                offset: expanded[0].mm_position.offset,
+                length: expanded[0].mm_position.length,
+                expected_mm_hash: None,
+            }]),
+            ..Default::default()
+        };
+
+        let held = processor.media_permits.acquire().await.unwrap();
+        let mut prepare = std::pin::pin!(processor.prepare_media(media, &mut token_ids, None));
+        // As above, a bounded wait stands in for a completion signal.
+        let wait = tokio::time::timeout(std::time::Duration::from_millis(200), &mut prepare);
+        assert!(wait.await.is_err(), "media prepared without a permit");
+        drop(held);
+        let features = prepare.await.expect("media preparation should succeed");
+        assert_eq!(features, Some(expanded));
     }
 
     pub(super) const GLM53_IMAGE_ID: u32 = 154854;
@@ -2146,6 +2410,69 @@ mod tests {
         assert!(!prepared[0].has_encoder_input());
     }
 
+    /// The structural tokens of a caller-expanded Llama 4 image
+    /// (`<|image_start|>`, the tile separators, `<|image|>`, `<|image_end|>`)
+    /// take no embedding. The caller declares only the span: the worker masks
+    /// them as its own expansion does, and rejects a span where one is wrong.
+    #[tokio::test]
+    async fn llama4_image_at_placeholder_gets_the_structural_mask() {
+        let info = llama4_info();
+        let mut expanded = vec![11; 100];
+        expanded.push(LLAMA4_IMAGE_ID);
+        let baseline = info
+            .prepare_multimodal(
+                vec![png_640x480()],
+                &mut expanded,
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let span = baseline[0].mm_position.clone();
+        let structural = (0..span.length)
+            .find(|&i| !preprocessed::embeds(&span, i))
+            .expect("the Llama 4 replacement should mask its structural tokens");
+        let at_placeholder = || {
+            vec![RawMediaAtPlaceholder {
+                part: png_640x480(),
+                offset: span.offset,
+                length: span.length,
+                expected_mm_hash: Some(baseline[0].identifier.clone()),
+            }]
+        };
+
+        let mut features = MmFeatures::new();
+        info.append_raw_at_placeholders(
+            &mut features,
+            at_placeholder(),
+            &expanded,
+            ModelDtype::Float32,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(features, baseline);
+
+        expanded[span.offset + structural] = 11;
+        let error = info
+            .append_raw_at_placeholders(
+                &mut MmFeatures::new(),
+                at_placeholder(),
+                &expanded,
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_report_string().contains("prompt token_ids"),
+            "{error:?}"
+        );
+    }
+
     /// A 640x480 image, which keeps a 30x40 patch grid (300 tokens inside
     /// `<img>`) on Nemotron-H Omni when the token budget allows.
     fn png_640x480() -> MediaContentPart {
@@ -2204,6 +2531,62 @@ mod tests {
         assert_eq!(prepare(&info, &cache, Some(100)).await, (254, 1008));
     }
 
+    /// The worker sizes images at caller-expanded placeholders by the budget the
+    /// caller expanded them with, here a budget that shrinks a Nemotron grid; a
+    /// worker counting one more free token grows the grid and rejects the span.
+    #[tokio::test]
+    async fn worker_budget_matches_the_caller_budget() {
+        let info = nemotron_omni_info();
+        let mut tokens = vec![11; 100];
+        tokens.push(1018);
+        let expanded = info
+            .prepare_multimodal(
+                vec![png_640x480()],
+                &mut tokens,
+                ModelDtype::Float32,
+                Some(403),
+                None,
+            )
+            .await
+            .unwrap();
+        // 287 rather than the 302 tokens of the unshrunk grid.
+        assert_eq!(expanded[0].mm_position.length, 287);
+        let at_placeholder = || {
+            vec![RawMediaAtPlaceholder {
+                part: png_640x480(),
+                offset: expanded[0].mm_position.offset,
+                length: expanded[0].mm_position.length,
+                expected_mm_hash: None,
+            }]
+        };
+
+        let mut features = MmFeatures::new();
+        info.append_raw_at_placeholders(
+            &mut features,
+            at_placeholder(),
+            &tokens,
+            ModelDtype::Float32,
+            Some(403),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(features, expanded);
+
+        let error = info
+            .append_raw_at_placeholders(
+                &mut MmFeatures::new(),
+                at_placeholder(),
+                &tokens,
+                ModelDtype::Float32,
+                Some(404),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.kind().is_invalid_request(), "{error:?}");
+    }
+
     /// One flat preprocessing batch is split into per-image engine items,
     /// preserving each image's patch count and identifier.
     #[tokio::test]
@@ -2252,6 +2635,73 @@ mod tests {
                 (true, 0, 258, vec![1024, 3 * 16 * 16]),
                 (false, 259, 302, vec![1200, 3 * 16 * 16]),
             ]
+        );
+    }
+
+    /// The Pixtral processor pads a batch to its largest image; each image
+    /// still reaches the model at the size its placeholders count.
+    #[tokio::test]
+    async fn mistral3_images_of_different_sizes_are_not_padded() {
+        use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
+
+        let tokenizer = TestTokenizer::new()
+            .with_regular_token("[IMG]", 1010)
+            .with_regular_token("[IMG_BREAK]", 1012)
+            .with_regular_token("[IMG_END]", 1013);
+        let config = serde_json::json!({
+            "model_type": "mistral3",
+            "image_token_index": 1010,
+            "spatial_merge_size": 2,
+            "vision_config": {"model_type": "pixtral", "patch_size": 14}
+        });
+        let context = MultimodalModelContext {
+            model_id: "mistral3-test".to_string(),
+            model_type: Some("mistral3".to_string()),
+            config,
+            tokenizer: TokenizerResolver(Arc::new(tokenizer)),
+        };
+        let info = from_context(
+            context,
+            PreProcessorConfig::from_json(r#"{"patch_size": 14}"#).unwrap(),
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .expect("Mistral 3 multimodal support");
+        let small = MediaContentPart::ImageUrl {
+            url: ONE_PIXEL_PNG.to_string().into(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: None,
+        };
+
+        let features = info
+            .prepare_multimodal(
+                vec![small, png_640x480()],
+                &mut vec![1010, 11, 1010],
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let summary = features
+            .iter()
+            .map(|feature| {
+                let Some(MmKwargValue::Tensor(pixel_values)) =
+                    feature.data.as_ref().unwrap()["pixel_values"].data.as_ref()
+                else {
+                    panic!("pixel_values should be a tensor");
+                };
+                (feature.mm_position.length, pixel_values.shape.clone())
+            })
+            .collect::<Vec<_>>();
+        // One merged patch, then 18 rows of 23, each row with its break token.
+        assert_eq!(
+            summary,
+            [(2, vec![3, 28, 28]), (18 * 24, vec![3, 504, 644])]
         );
     }
 

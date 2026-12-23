@@ -320,7 +320,7 @@ pub(crate) async fn structured_chat_event_stream(
                     y.yield_ok(next).await;
                 }
                 y.yield_ok(ChatEvent::Done {
-                    message: state.message.clone(),
+                    message: std::mem::take(&mut state.message),
                     usage,
                     timestamps,
                     first_content_token_ts,
