@@ -1002,6 +1002,7 @@ def _reservation_manager(
 
 def _worker_with_pool(pool: ConsumerMemoryPool) -> ECMooncakeWorker:
     worker = ECMooncakeWorker.__new__(ECMooncakeWorker)
+    worker._kept = {}
     worker._consumer_memory = pool
     return worker
 

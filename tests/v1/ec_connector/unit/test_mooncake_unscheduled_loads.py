@@ -326,7 +326,7 @@ def _full(value):
     return torch.full(SHAPE, value, dtype=torch.bfloat16)
 
 
-def _schedule_and_finish(ec, request_id, *images):
+def _schedule(ec, request_id, *images):
     req = _request(request_id, *((h, f"t-{h}") for h, _ in images))
     for mm_hash, value in images:
         ec.push(f"t-{mm_hash}", mm_hash, value)
@@ -335,6 +335,16 @@ def _schedule_and_finish(ec, request_id, *images):
     assert ec.sched.ensure_cache_available(req, 0)
     for index in range(len(images)):
         ec.sched.update_state_after_alloc(req, index)
+    return req
+
+
+def _schedule_and_finish(ec, request_id, *images):
+    ec.sched.request_finished(_schedule(ec, request_id, *images))
+
+
+def _finish_cache_hit(ec, request_id, mm_hash):
+    req = _request(request_id, (mm_hash, f"t-{request_id}"))
+    assert ec.sched.ensure_cache_available(req, 0)
     ec.sched.request_finished(req)
 
 
@@ -345,9 +355,168 @@ def test_images_the_engine_keeps_give_back_their_slots(ec):
 
     ec.push("t3", "h3", 3)
     ec.push("t4", "h4", 4)
+    assert ec.step().kept == []
     assert ec.encoder_cache.keys() == {"h1", "h2"}
     for i in (1, 2):
         assert torch.equal(ec.encoder_cache[f"h{i}"], _full(i))
+
+
+@pytest.mark.parametrize("waits_first", [False, True])
+def test_waiting_requests_do_not_hold_slots_of_images_the_engine_keeps(ec, waits_first):
+    waiting = [
+        _request("r3", ("h1", "t31"), ("h3", "t33")),
+        _request("r4", ("h2", "t42"), ("h4", "t44")),
+    ]
+    if waits_first:
+        for req in waiting:
+            assert not ec.sched.ensure_cache_available(req, 0)
+    running = [_schedule(ec, "r1", ("h1", 1)), _schedule(ec, "r2", ("h2", 2))]
+    for req in waiting:
+        assert not ec.sched.ensure_cache_available(req, 0)
+    for req in running:
+        ec.sched.request_finished(req)
+    ec.step()
+
+    ec.push("t33", "h3", 3)
+    ec.push("t44", "h4", 4)
+    for req in waiting:
+        assert not ec.sched.ensure_cache_available(req, 0)
+    ec.step()
+    for req in waiting:
+        assert ec.sched.ensure_cache_available(req, 0)
+    for i in (1, 2, 3, 4):
+        assert torch.equal(ec.encoder_cache[f"h{i}"], _full(i))
+
+
+@pytest.mark.parametrize("arrives", ["before_finish", "after_finish"])
+@pytest.mark.parametrize("again", [(), (("h1", "t13"),)])
+def test_waiting_request_can_reload_an_image_its_own_push_delivered(ec, arrives, again):
+    waiting = _request("r1", ("h1", "t11"), ("h2", "t12"), *again)
+    other = _request("r2", ("h1", "t21"))
+    ec.push("t11", "h1", 1)
+    first = waiting if arrives == "before_finish" else other
+    assert not ec.sched.ensure_cache_available(first, 0)
+    ec.step()
+
+    assert ec.sched.ensure_cache_available(other, 0)
+    ec.sched.update_state_after_alloc(other, 0)
+    ec.sched.request_finished(other)
+    assert not ec.sched.ensure_cache_available(waiting, 0)
+    ec.step()
+    ec.push("t3", "h3", 3)
+    ec.reserve("t4", "h4")
+
+    ec.step(freed=["h1"])
+    assert not ec.sched.ensure_cache_available(waiting, 0)
+    ec.step()
+    assert not ec.sched.take_unavailable_requests()
+    assert torch.equal(ec.encoder_cache["h1"], _full(1))
+
+
+def test_slot_is_released_once_the_last_request_has_used_the_image(ec):
+    decoding = _schedule(ec, "r1", ("h1", 1), ("h2", 2))
+    for mm_hash in ("h1", "h2"):
+        _finish_cache_hit(ec, f"short-{mm_hash}", mm_hash)
+    ec.step()
+    assert ec.reserve("t3", "h3") is None
+
+    for index in (0, 1):
+        ec.sched.update_state_after_free(decoding, index)
+    ec.step()
+    ec.push("t4", "h4", 4)
+    ec.push("t5", "h5", 5)
+    for i in (1, 2):
+        assert torch.equal(ec.encoder_cache[f"h{i}"], _full(i))
+
+
+@pytest.mark.parametrize("own_push_loaded", [True, False])
+def test_decoding_request_does_not_hold_the_slots_of_images_it_used(
+    ec, own_push_loaded
+):
+    decoding = _schedule(ec, "r1", ("h1", 1), ("h2", 2))
+    short = _request("r2", ("h1", "t21"), ("h2", "t22"))
+    ec.push("t21", "h1")
+    ec.push("t22", "h2")
+    assert ec.sched.ensure_cache_available(short, 0)
+    if not own_push_loaded:
+        decoding, short = short, decoding
+        ec.sched.request_finished(short)
+    for index in (0, 1):
+        ec.sched.update_state_after_free(decoding, index)
+    if own_push_loaded:
+        ec.sched.request_finished(short)
+    for cancel in ec.sched._pending_cancels.values():
+        cancel.result()
+    ec.step()
+
+    ec.push("t3", "h3", 3)
+    ec.push("t4", "h4", 4)
+    for i in (1, 2):
+        assert torch.equal(ec.encoder_cache[f"h{i}"], _full(i))
+
+
+@pytest.fixture
+def no_memory(monkeypatch):
+    """Copying an embedding filled with one of `values` runs out of memory."""
+    limit = SimpleNamespace(values={1, 2}, failures=0)
+    clone = torch.Tensor.clone
+
+    def limited(tensor, *args, **kwargs):
+        if tensor[0, 0].item() in limit.values:
+            limit.failures += 1
+            raise torch.OutOfMemoryError("CUDA out of memory.")
+        return clone(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "clone", limited)
+    return limit
+
+
+def test_image_stays_in_its_slot_until_there_is_memory_to_copy_it(ec, no_memory):
+    _schedule_and_finish(ec, "r1", ("h1", 1), ("h2", 2))
+    ec.step()
+    assert ec.reserve("t3", "h3") is None
+    assert torch.equal(ec.encoder_cache["h1"], _full(1))
+
+    failures = no_memory.failures
+    ec.step()
+    assert no_memory.failures == failures
+
+    no_memory.values = set()
+    _finish_cache_hit(ec, "r2", "h1")
+    ec.step()
+    ec.push("t4", "h4", 4)
+    ec.push("t5", "h5", 5)
+    for i in (1, 2):
+        assert torch.equal(ec.encoder_cache[f"h{i}"], _full(i))
+
+
+def test_image_too_large_to_copy_does_not_block_the_others(ec, no_memory):
+    no_memory.values = {1}
+    _schedule_and_finish(ec, "r1", ("h1", 1), ("h2", 2))
+    ec.step()
+
+    ec.push("t3", "h3", 3)
+    for i in (1, 2):
+        assert torch.equal(ec.encoder_cache[f"h{i}"], _full(i))
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_uncopied_image_is_forgotten_once_the_engine_lets_go(ec, no_memory, reset):
+    _schedule_and_finish(ec, "r1", ("h1", 1), ("h2", 2))
+    ec.step()
+    if reset:
+        ec.sched.reset()
+        ec.worker.reset()
+        ec.encoder_cache.clear()
+    else:
+        ec.step(freed=["h1"])
+    no_memory.values = set()
+
+    ec.push("t3", "h1")
+    assert not ec.sched.ensure_cache_available(_request("r2", ("h1", "t3")), 0)
+    ec.step(freed=["other"])
+    resident = ec.worker._consumer_memory.resident_tensor("h1")
+    assert ec.encoder_cache["h1"] is resident
 
 
 def test_image_whose_slot_was_reused_is_pushed_again(ec):

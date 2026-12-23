@@ -115,10 +115,10 @@ class ECMooncakeScheduler:
         # frees only what it scheduled. These map live requests to the
         # embeddings they need, so a request finishing unscheduled can drop
         # its loads instead of pinning their slots until restart.
-        self._needed_by: dict[str, set[str]] = {}
+        self._needed_by: dict[str, dict[str, set[str]]] = {}
         self._needs: dict[str, set[str]] = {}
         self._dropped: list[str] = []
-        self._kept: list[str] = []
+        self._kept: dict[str, None] = {}
 
     def _cancel_remote(self, consumer_zmq: str, transfer_id: str) -> bool:
         pending = None
@@ -399,10 +399,12 @@ class ECMooncakeScheduler:
             ):
                 continue
             mm_hash = feature.identifier
-            self._needed_by.setdefault(mm_hash, set()).add(request.request_id)
-            self._needs.setdefault(request.request_id, set()).add(mm_hash)
             transfer_id = self._request_transfer_id(request, index)
+            users = self._needed_by.setdefault(mm_hash, {})
+            pushes = users.setdefault(request.request_id, set())
+            self._needs.setdefault(request.request_id, set()).add(mm_hash)
             if transfer_id is not None:
+                pushes.add(transfer_id)
                 self._transfers.touch_available(
                     transfer_id, now + _RESERVATION_TTL_SECONDS
                 )
@@ -489,9 +491,12 @@ class ECMooncakeScheduler:
         if transfer_id is None:
             self._warn_unresolved_transfer_id(request, index, "encoder-cache free")
             return
+        mm_hash = request.mm_features[index].identifier
+        users = self._needed_by.get(mm_hash, {})
+        users.get(request.request_id, set()).discard(transfer_id)
         self._queue_cancel(
             transfer_id,
-            mm_hash=request.mm_features[index].identifier,
+            mm_hash=mm_hash,
             request_id=request.request_id,
         )
 
@@ -504,10 +509,14 @@ class ECMooncakeScheduler:
         for transfer_id in self._transfers.drain_orphaned():
             self._queue_cancel(transfer_id)
         meta = ECMooncakeConnectorMetadata(
-            freed=scheduler_output.free_encoder_mm_hashes,
-            kept=[mm_hash for mm_hash in self._kept if mm_hash in self._local_cache],
+            freed=scheduler_output.free_encoder_mm_hashes
         )
-        self._kept.clear()
+        for mm_hash in list(self._kept):
+            if mm_hash in self._local_cache:
+                if self._delivered_to_live_request(mm_hash):
+                    continue
+                meta.kept.append(mm_hash)
+            del self._kept[mm_hash]
         # Held while a live request needs the hash again.
         held: dict[str, None] = {}
         for mm_hash in self._dropped:
@@ -550,7 +559,7 @@ class ECMooncakeScheduler:
         return self._scheduler_pending_work
 
     def _unneeded_loads(self, request: Any) -> list[str]:
-        """Its images no live request needs.
+        """Its images no live request needs and the engine never allocated.
 
         Not filtered by transfer state: a cancel or timeout can end a record
         while its load still lands. The worker drops only entries its receive
@@ -560,12 +569,23 @@ class ECMooncakeScheduler:
         for mm_hash in self._needs.pop(request.request_id, ()):
             users = self._needed_by.get(mm_hash)
             if users is not None:
-                users.discard(request.request_id)
+                users.pop(request.request_id, None)
                 if users:
                     continue
                 del self._needed_by[mm_hash]
+            if mm_hash in self._local_cache:
+                continue
             unneeded.append(mm_hash)
         return unneeded
+
+    def _delivered_to_live_request(self, mm_hash: str) -> bool:
+        """Whether a request yet to use this image had its own push loaded."""
+        return any(
+            (record := self._transfers.get(transfer_id)) is not None
+            and record.state is SchedulerTransferState.READY
+            for pushes in self._needed_by.get(mm_hash, {}).values()
+            for transfer_id in pushes
+        )
 
     def request_finished(self, request: Any) -> tuple[bool, dict[str, Any] | None]:
         unneeded = self._unneeded_loads(request) if self._is_consumer else []
@@ -582,11 +602,8 @@ class ECMooncakeScheduler:
                 )
         now = time.monotonic()
         for mm_hash in unneeded:
-            if mm_hash not in self._local_cache:
-                self._transfers.expire_loaded(mm_hash, now)
-                self._dropped.append(mm_hash)
-            elif not self._is_producer:
-                self._kept.append(mm_hash)
+            self._transfers.expire_loaded(mm_hash, now)
+        self._dropped.extend(unneeded)
         if self._is_producer and self._prepared_push_transfer_ids:
             for index in range(len(request.mm_features)):
                 transfer_id = self._request_transfer_id(request, index)
@@ -594,6 +611,9 @@ class ECMooncakeScheduler:
                     transfer_id = f"{request.request_id}:{index}"
                 self._prepared_push_transfer_ids.discard(transfer_id)
         if not self._is_producer:
+            self._kept.update(
+                (feature.identifier, None) for feature in request.mm_features
+            )
             return False, None
 
         items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
