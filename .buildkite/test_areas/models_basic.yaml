@@ -15,6 +15,8 @@ steps:
   - tests/models/test_beam_construction.py
   - tests/models/test_beam_numerics.py
   - tests/models/test_beam_weight_mapping.py
+  - tests/models/test_nemotron_decision.py
+  - tests/config_utils.py
   - tests/v1/spec_decode/test_dflash2.py
   working_dir: "/vllm-workspace/"
   commands:
@@ -22,6 +24,7 @@ steps:
     - pytest -v -s tests/models/test_initialization.py::test_can_initialize_small_subset
     # Exercise the active Beam backend without downloading a checkpoint.
     - pytest -v -s tests/models/test_beam_construction.py tests/models/test_beam_weight_mapping.py tests/models/test_beam_numerics.py
+    - pytest -v -s tests/models/test_nemotron_decision.py
     - pytest -v -s tests/v1/spec_decode/test_dflash2.py -k "beam_conv_residual_norm or grouped_conv_triton_matches_reference or beam_fused_candidate_edges"
   mirror:
     amd:
@@ -65,6 +68,7 @@ steps:
       - tests/models/registry.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
+      - vllm/models/ergo/
       - vllm/models/hy_v4/
       - vllm/models/hy_v4_flash/
 
@@ -100,6 +104,10 @@ steps:
   - tests/models/hy_v4/test_dfly_config.py
   - tests/models/hy_v4/test_hy_v4_mrope.py
   - tests/models/hy_v4_flash/
+  - tests/models/ergo/test_strict_thinking.py
+  - tests/models/ergo/test_compressed_tensors_naming.py
+  - tests/models/ergo/nvidia/test_moe.py
+  - tests/kernels/moe/test_moe_weight_loading_padded.py
   working_dir: "/vllm-workspace/"
   commands:
     - >-
@@ -129,6 +137,9 @@ steps:
       tests/models/hy_v4/test_hy_v4_mrope.py
       tests/models/hy_v4_flash/test_sm120_sink.py
       tests/models/hy_v4_flash/test_sm120_sink_gpu.py
+      tests/models/ergo/test_strict_thinking.py
+      tests/models/ergo/test_compressed_tensors_naming.py
+      tests/models/ergo/nvidia/test_moe.py
   mirror:
     amd:
       label: ":amd: (MI355) Basic Models (Other)"
@@ -160,6 +171,7 @@ steps:
       - tests/models/test_deepseek_v4_rocm_wo_a.py
       - tests/models/test_deepseek_v4_rocm_compressor_gemm_fusion.py
       - tests/models/test_dsv41_mono_decode.py
+      - tests/models/muse_glimmer/test_decoder.py
       - tests/models/test_muse_spark_rocm_loading.py
       - tests/models/test_muse_spark_nvidia_shared_rope.py
       - tests/models/test_dsv4_mono_decode.py
@@ -175,11 +187,13 @@ steps:
       - tests/kernels/test_hy_v4_flash_kernels.py
       - tests/models/hy_v4/test_flash_decode_bench_config.py
       - tests/models/hy_v4/test_flash_dp_config.py
+      - vllm/models/muse_glimmer/
       - vllm/models/muse_spark/
       - vllm/model_executor/layers/quantization/online/fp8.py
       - vllm/model_executor/layers/quantization/online/lm_head.py
       - vllm/model_executor/kernels/linear/__init__.py
-      - vllm/model_executor/kernels/linear/scaled_mm/
+      - vllm/model_executor/kernels/linear/fp8/
+      - vllm/model_executor/kernels/linear/int8/
       - vllm/model_executor/layers/vocab_parallel_embedding.py
       - vllm/model_executor/model_loader/utils.py
       - vllm/model_executor/models/qwen3_dflash.py
@@ -202,6 +216,11 @@ steps:
       - tests/models/test_muse_spark_rocm_ulysses_sp.py
       - tests/models/test_muse_spark_rocm_fp8_dense.py
       - tests/models/test_muse_spark_rocm_draft_fp8.py
+      - vllm/models/ergo/
+      - vllm/model_executor/amd_kernels_routes.py
+      - tests/models/ergo/test_amd_moe.py
+      - tests/models/ergo/test_mega_moe.py
+      - tests/models/ergo/test_amd_kernels_routes.py
       commands:
       - >-
         pytest -v -s
@@ -222,6 +241,7 @@ steps:
         tests/models/test_deepseek_v4_rocm_wo_a.py
         tests/models/test_deepseek_v4_rocm_compressor_gemm_fusion.py
         tests/models/test_dsv41_mono_decode.py
+        tests/models/muse_glimmer/test_decoder.py
         tests/models/test_muse_spark_rocm_loading.py
         tests/models/test_muse_spark_nvidia_shared_rope.py
         tests/models/test_muse_spark_logits_local.py
@@ -245,6 +265,8 @@ steps:
       - pytest -v -s tests/models/hy_v4/test_flash_decode_bench_config.py
       - pytest -v -s tests/models/hy_v4/test_flash_dp_config.py
       - pytest -v -s tests/models/test_dsv4_mono_decode.py
+      - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
+      - pytest -v -s tests/models/ergo/test_amd_kernels_routes.py
 
 - label: ":nvidia: (B200) Inkling"
   key: inkling-unit-tests-b200
@@ -407,6 +429,29 @@ steps:
         --ignore=tests/models/kimi_k3/test_prefix_cache.py
         --ignore=tests/models/kimi_k3/amd_specialized_decode
 
+- label: ":nvidia: (B200) ZAYA1"
+  key: zaya-unit-tests-b200
+  timeout_in_minutes: 40
+  device: b200-k8s
+  source_file_dependencies:
+  - vllm/models/zaya/
+  - vllm/v1/worker/gpu/spec_decode/single_forward/
+  - tests/models/zaya/
+  working_dir: "/vllm-workspace/"
+  commands:
+    # The FA4, MegaMoE, CuTe low-row and router-fold kernels require SM100; those cases skip elsewhere.
+    - pytest -v -s tests/models/zaya
+  mirror:
+    amd:
+      # The gfx950 HIP kernels' tests; the CUDA-only cases skip
+      label: ":amd: (MI355) ZAYA1"
+      dind: false
+      device: mi355_1
+      timeout_in_minutes: 40
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+
 - label: ":nvidia: (4xB200) [Nightly] Kimi K3 Prefix Cache"
   key: kimi-k3-prefix-cache-4xb200
   # Nightly only: 4-GPU B200 pods wait hours behind smaller jobs on per-PR runs.
@@ -423,7 +468,8 @@ steps:
   - vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/
   - vllm/distributed/mooncake_store.py
   - vllm/v1/simple_kv_offload/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/model_executor/layers/mamba/
   - tests/models/kimi_k3/test_prefix_cache.py
   - .buildkite/scripts/check-kv-connectors.sh
@@ -494,19 +540,41 @@ steps:
         - pytest -v -s tests/models/step5
         - pytest -v -s tests/models/test_initialization.py -k Step5ForConditionalGeneration
 
+# gfx942 is the only fnuz GPU, so only MI300 compiles the fnuz branch of this
+# kernel. The MI355 Step5 mirror above runs the same test on e4m3fn.
+- label: ":amd: (MI300 DPX) Step5 CSA Indexer"
+  key: amd-step5-csa-indexer-mi300
+  dind: false
+  device: mi300_dpx
+  num_devices: 1
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/step5/amd/ops/indexer_scores.py
+  - vllm/platforms/rocm.py
+  - tests/models/step5/test_amd_csa_indexer_scores.py
+  commands:
+  - pytest -v -s models/step5/test_amd_csa_indexer_scores.py
+
 - label: ":nvidia: (H200) GLM5Next"
   key: glm5next-unit-tests
   automatic_shard: true
   timeout_in_minutes: 20
   device: h200_35gb
   source_file_dependencies:
+  - vllm/models/deepseek_v32/nvidia/glm53_decode/
   - vllm/models/glm5next/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+  - vllm/model_executor/model_loader/reload/
+  - tests/models/deepseek_v32/test_glm53_decode_kernels.py
   - tests/models/glm5next/
   - vllm/model_executor/layers/mamba/checkpoint.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/glm5next
+    - pytest -v -s tests/models/deepseek_v32/test_glm53_decode_kernels.py -m 'not distributed'
   mirror:
     amd:
       automatic_shard: true
@@ -654,6 +722,22 @@ steps:
       tests/models/qwen4_exp/test_config.py
       tests/models/qwen4_exp/test_ple.py
 
+- label: ":cpu: Ergo ROCm MonoKernel (host)"
+  key: ergo-monokernel-host-cpu
+  automatic_shard: true
+  depends_on:
+  - image-build-cpu
+  timeout_in_minutes: 20
+  device: cpu-small
+  source_file_dependencies:
+  - vllm/models/ergo/amd/
+  - vllm/config/kernel.py
+  - vllm/model_executor/model_loader/reload/
+  - tests/models/ergo/amd/test_mono_host.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/ergo/amd/test_mono_host.py
+
 - label: ":nvidia: (B200) Qwen3.5"
   key: qwen3-5-unit-tests-b200
   automatic_shard: true
@@ -710,6 +794,21 @@ steps:
   commands:
   - pytest -v -s tests/models/nemotron_shortcut/
 
+- label: ":nvidia: (H100) Nemotron Shortcut BF16 Expert Graph Replay"
+  key: nemotron-shortcut-bf16-expert-graph-replay-h100
+  timeout_in_minutes: 20
+  device: h100
+  num_devices: 1
+  source_file_dependencies:
+  - vllm/models/nemotron_shortcut/nvidia/moe/kernels.py
+  - vllm/model_executor/layers/fused_moe/moe_align_block_size.py
+  - tests/models/nemotron_shortcut/moe/test_kernels.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  - >-
+    pytest -v -s
+    tests/models/nemotron_shortcut/moe/test_kernels.py::test_bf16_experts_preserve_route_order_on_graph_replay
+
 - label: ":computer: (CPU) Basic Models Other"
   key: basic-models-test-other-cpu
   automatic_shard: true
@@ -738,11 +837,15 @@ steps:
   - tests/models/test_language_model_cache_is_weak.py
   - tests/models/deepseek_v32/test_sequence_parallel.py
   - tests/models/deepseek_v32/test_pp_topk.py
+  - tests/models/deepseek_v32/test_indexer_skip.py
   - tests/models/test_deepseek_v4_fi_moe_ep.py
   - tests/models/test_deepseek_dspark_packed_mapping.py
   - tests/models/test_dspark_mla.py
   - tests/models/transformers/test_layer_registry.py
+  - tests/models/test_cohere2_moe.py
   - tests/models/test_cohere2_moe_parallel_block.py
+  - tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
+  - tests/models/deepseek_v41/test_quant_config.py
   device: cpu-small
   working_dir: "/vllm-workspace/"
   commands:
@@ -759,6 +862,7 @@ steps:
       tests/models/test_language_model_cache_is_weak.py
       tests/models/deepseek_v32/test_sequence_parallel.py
       tests/models/deepseek_v32/test_pp_topk.py
+      tests/models/deepseek_v32/test_indexer_skip.py
       tests/models/test_deepseek_v4_fi_moe_ep.py
       tests/models/test_deepseek_dspark_packed_mapping.py
       tests/models/test_dspark_mla.py
@@ -771,7 +875,10 @@ steps:
       tests/models/test_gemma4_slot.py
       tests/models/test_beam_weight_mapping.py
       tests/models/test_beam_numerics.py
+      tests/models/test_cohere2_moe.py
       tests/models/test_cohere2_moe_parallel_block.py
+      tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
+      tests/models/deepseek_v41/test_quant_config.py
 
 - label: ":nvidia: (4xB200) DeepSeek-V4.1 NVIDIA Kernels"
   key: dsv41-nvidia-kernels-4xb200
@@ -797,6 +904,7 @@ steps:
   - tests/models/deepseek_v41/nvidia/specialized_decode/test_all_gather.py
   - tests/distributed/test_custom_all_reduce.py
   - tests/kernels/test_engram.py
+  - tests/kernels/core/test_fused_q_kv_rmsnorm.py
   - tests/single_rank_group.py
   working_dir: "/vllm-workspace/"
   commands:
@@ -813,6 +921,7 @@ steps:
   - pytest -v -s tests/models/deepseek_v41/nvidia/specialized_decode/test_all_gather.py
   - pytest -v -s tests/distributed/test_custom_all_reduce.py -k all_reduce_mhc
   - pytest -v -s tests/kernels/test_engram.py
+  - pytest -v -s tests/kernels/core/test_fused_q_kv_rmsnorm.py
 
 - label: ":nvidia: (4xH100) GLM-5.3-Flash Specialized Decode"
   key: glm5next-mhc-boundary-4xh100
@@ -821,16 +930,20 @@ steps:
   device: h100
   num_devices: 4
   source_file_dependencies:
+  - vllm/models/deepseek_v32/nvidia/glm53_decode/
   - vllm/models/glm5next/nvidia/specialized_decode/
   - vllm/models/glm5next/common/mtp.py
   - vllm/models/glm5next/nvidia/sparse_indexer.py
   - vllm/models/common/ops/moe_tail_fusion/
   - vllm/model_executor/layers/fused_moe/experts/triton_moe.py
   - vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py
+  - tests/models/deepseek_v32/test_glm53_decode_kernels.py
   - tests/models/glm5next/
   working_dir: "/vllm-workspace/"
   commands:
-  - pytest -v -s tests/models/glm5next -k specialized_decode
+  # Single-GPU specialized_decode tests already run in glm5next-unit-tests on h200_35gb.
+  - pytest -v -s tests/models/glm5next -k specialized_decode -m distributed
+  - pytest -v -s tests/models/deepseek_v32/test_glm53_decode_kernels.py -m distributed
 
 - label: ":nvidia: (4xB200) GLM-5.3-Flash Specialized Decode"
   key: glm5next-nvidia-specialized-decode-4xb200
@@ -850,14 +963,21 @@ steps:
   # B200 runs the kernels and the TP4 boundary, draft norm and logits gather tests.
   - pytest -v -s tests/models/glm5next -k specialized_decode
 
-- label: ":nvidia: (8xH100) DeepSeek-V4.1 SM80 and SM90 Decode"
-  key: dsv41-nvidia-sm80-sm90-decode-8xh100
-  # Nightly only
+# Single-GPU SM80/SM90 DeepSeek-V4.1 decode & quant kernel tests (including
+# persistent CTA kernels sized by SM count) plus host tests importing
+# cuda.bindings run on 1x H100 instead of idling 7 of 8 H100s; cuda-free CPU
+# files run in basic-models-test-other-cpu.
+# No AMD mirror: tests/models/deepseek_v41/nvidia/ is NVIDIA SM80/SM90-only.
+- label: ":nvidia: (H100) [Nightly] DeepSeek-V4.1 SM80 and SM90 Decode (1 GPU)"
+  key: dsv41-nvidia-sm80-sm90-decode-1gpu
   optional: true
-  timeout_in_minutes: 40
+  automatic_shard: true
+  timeout_in_minutes: 30
   device: h100
-  num_devices: 8
+  num_devices: 1
   source_file_dependencies:
+  - cmake/external_projects/flashmla.cmake
+  - vllm/v1/attention/ops/flashmla.py
   - vllm/models/deepseek_v41/nvidia/
   - vllm/models/deepseek_v41/attention.py
   - vllm/models/deepseek_v41/common/
@@ -865,10 +985,15 @@ steps:
   - tests/models/deepseek_v41/
   working_dir: "/vllm-workspace/"
   commands:
-  # The SM80 kernels need SM80 or newer and run here; the eight-GPU all-reduce
-  # and rank-major all-gather tests are SM80-only and skip.
-  - pytest -v -s tests/models/deepseek_v41/nvidia/specialized_decode/ampere tests/models/deepseek_v41/nvidia/specialized_decode/hopper tests/models/deepseek_v41/nvidia/specialized_decode/test_metadata_graph_state.py
-  - pytest -v -s tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py tests/models/deepseek_v41/nvidia/test_mxfp4_marlin_padding.py tests/models/deepseek_v41/nvidia/test_quantization.py tests/models/deepseek_v41/test_quant_config.py
+  - >-
+    pytest -v -s
+    tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer.py
+    tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_selection.py
+    tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_sparse_mla.py
+    tests/models/deepseek_v41/nvidia/specialized_decode/test_metadata_graph_state.py
+    tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py
+    tests/models/deepseek_v41/nvidia/test_mxfp4_marlin_padding.py
+    tests/models/deepseek_v41/nvidia/test_quantization.py
 
 - label: ":nvidia: (B200) Mistral Large 4"
   key: mistral-large-4-unit-tests-b200
@@ -878,11 +1003,14 @@ steps:
   source_file_dependencies:
   - vllm/models/mistral/
   - tests/models/mistral/
+  - tests/models/test_initialization.py
+  - tests/models/registry.py
   working_dir: "/vllm-workspace/"
   commands:
   - >-
     pytest -v -s tests/models/mistral
     --ignore=tests/models/mistral/mistral_large4/amd_specialized_decode
+  - pytest -v -s tests/models/test_initialization.py -k Mistral5
   mirror:
     amd:
       automatic_shard: true

@@ -10,7 +10,7 @@ from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import validate_cache_salt
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
-from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import RawChatParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.tasks import check_removed_pooling_task
 from vllm.utils import random_uuid
@@ -93,9 +93,12 @@ class PoolingBasicRequestMixin(MultimodalRequestMixin):
     truncation_side: Literal["left", "right"] | None = Field(
         default=None,
         description=(
-            "Which side to truncate from when truncate_prompt_tokens is active. "
-            "'right' keeps the first N tokens. "
-            "'left' keeps the last N tokens."
+            "'left' truncates from the start. 'right' truncates from the end. "
+            "Special tokens that the tokenizer adds to a text prompt (such as BOS, "
+            "CLS or SEP) are kept and take slots within the truncate_prompt_tokens "
+            "limit, unless there are more of them than the limit. Token-ID "
+            "prompts, multimodal prompts and cross-encoder query/document pairs "
+            "are sliced without this exception."
         ),
     )
     request_id: str = Field(
@@ -337,8 +340,8 @@ class ChatRequestOptionsMixin(OpenAIBaseModel):
             self.add_special_tokens = False
         return self
 
-    def build_chat_params(self) -> ChatParams:
-        return ChatParams(
+    def build_chat_params(self) -> RawChatParams:
+        return RawChatParams(
             chat_template=self.chat_template,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
