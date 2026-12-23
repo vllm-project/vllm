@@ -3,7 +3,8 @@
 """Free device memory corrected by amdgpu's exact VRAM count.
 
 hipMemGetInfo counts each allocation as at least 2 MB, so small allocations
-hide free memory; amdgpu's sysfs mem_info_vram_used counts exact sizes.
+hide free memory, and it leaves out page tables, which grow with the host memory
+mapped to the GPU. amdgpu's sysfs mem_info_vram_used counts both exactly.
 """
 
 import os
@@ -93,7 +94,7 @@ def find_vram_used_file(
     return os.path.join(device_dir, "mem_info_vram_used"), ""
 
 
-# A reading is settled once the memory hidden from free memory has not risen
+# A reading is settled once the difference between the two counts has not risen
 # for this long. Freed memory stays in the exact count until the driver has
 # erased it (about 10 ms per GB on an R9700) while free memory shows it free at
 # once, which lowers what appears hidden.
@@ -138,8 +139,9 @@ def _read_used(path: str) -> int | None:
 def exact_free_memory(device: torch.device | None = None) -> int | None:
     """Free bytes by the exact VRAM count, or None where there is none.
 
-    At least free memory as HIP reports it, plus what that hides: the total less
-    the exact count less HIP's free memory, sampled until it stops rising. An
+    Free memory as HIP reports it, corrected by the total less the exact count
+    less HIP's free memory, sampled until that stops rising. The correction is
+    negative when page tables take more than HIP's count sets aside for them. An
     erase still pending afterwards only makes the result smaller. Other
     processes' allocations lower both counts alike. The exact count leaves out
     KFD's page-table reserve and RAS pages (about 80 MB on an R9700), which
@@ -155,7 +157,7 @@ def exact_free_memory(device: torch.device | None = None) -> int | None:
         return None
     torch.cuda.synchronize(index)
     start = last_rise = time.monotonic()
-    hidden = 0
+    hidden: int | None = None
     while True:
         used = _read_used(path)
         free, total = torch.cuda.mem_get_info(index)
@@ -163,18 +165,17 @@ def exact_free_memory(device: torch.device | None = None) -> int | None:
         if used is None or used_after is None:
             return None
         now = time.monotonic()
-        # Skip a sample when another process allocated between the two
-        # counts: free memory would already show it and too much seem hidden.
-        if used_after <= used and total - used - free > hidden:
-            hidden, last_rise = total - used - free, now
+        # When another process allocated between the two counts, free memory may
+        # already show it: the later count then never makes too much seem hidden.
+        sample = total - max(used, used_after) - free
+        if hidden is None or sample > hidden:
+            hidden, last_rise = sample, now
         if now - last_rise >= SETTLE_SECONDS or now - start >= MAX_SAMPLING_SECONDS:
             break
         time.sleep(SAMPLE_INTERVAL_SECONDS)
-    if hidden > 0:
-        logger.info(
-            "Free device memory: %.2f GiB reported, %.2f GiB more by the exact "
-            "VRAM count.",
-            free / (1 << 30),
-            hidden / (1 << 30),
-        )
+    logger.info(
+        "Free device memory: %.2f GiB reported, %+.2f GiB by the exact VRAM count.",
+        free / (1 << 30),
+        hidden / (1 << 30),
+    )
     return free + hidden

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Finding amdgpu's exact VRAM counter from KFD topology and DRM sysfs. Plain
-files in a temporary directory, so this runs without a GPU."""
+"""Finding amdgpu's exact VRAM counter from KFD topology and DRM sysfs, and free
+memory by it. Plain files in a temporary directory, so this runs without a GPU."""
 
 import pytest
+import torch
 
+from vllm.platforms import rocm_device_memory
 from vllm.platforms.rocm_device_memory import find_vram_used_file
 
 GB = 1 << 30
@@ -131,3 +133,23 @@ def test_vram_total_must_match_hip(root, vram_total, found):
 def test_no_kfd_topology(tmp_path):
     path, reason = _find(tmp_path)
     assert path is None and "no KFD topology" in reason
+
+
+@pytest.mark.parametrize(
+    "reported_free",
+    [
+        pytest.param(20 * GB, id="small-allocations-rounded-up"),
+        pytest.param(24 * GB, id="page-tables-left-out"),
+    ],
+)
+def test_free_memory_follows_the_exact_count(root, monkeypatch, reported_free):
+    """22 of 32 GB are free by the exact count, whichever way HIP's free memory
+    is off."""
+    path = _vram(root, used=10 * GB)
+    monkeypatch.setitem(rocm_device_memory._vram_used_files, 0, path)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda index: None)
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda index: (reported_free, 32 * GB)
+    )
+    device = torch.device("cuda:0")
+    assert rocm_device_memory.exact_free_memory(device) == 22 * GB
