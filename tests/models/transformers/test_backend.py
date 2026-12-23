@@ -11,7 +11,6 @@ from collections.abc import Container
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -147,8 +146,6 @@ def check_implementation(
             assert {name: counts.get(name, 0) for name in expected} == expected
 
         tp_size = kwargs_test.get("tensor_parallel_size", 1)
-        from vllm.model_executor.layers.attention import Attention
-
         counts = model_test.apply_model(partial(count_modules, cls=Attention))
         assert counts == [num_layers] * tp_size
 
@@ -422,8 +419,6 @@ def test_mla(vllm_runner: type[VllmRunner], example_prompts: list[str]) -> None:
         model_config = model_test.llm.llm_engine.model_config
         assert model_config.using_transformers_backend()
         num_layers = model_config.hf_config.get_text_config().num_hidden_layers
-        from vllm.model_executor.layers.attention import MLAAttention
-
         counts = model_test.apply_model(partial(count_modules, cls=MLAAttention))
         assert counts == [num_layers]
         outputs_test = model_test.generate_greedy_logprobs(*args)
@@ -1143,21 +1138,26 @@ def test_mla_layers_use_their_own_dims(monkeypatch, kv_lora_ranks, windows):
     ("layer_type", "limit"),
     [("indexed_attention", 32), ("chunked_attention", 64), ("hybrid", 0)],
 )
-def test_unsupported_layer_type_is_rejected(layer_type: str, limit: int, caplog_vllm):
+def test_unsupported_layer_type_is_rejected(
+    layer_type: str, limit: int, monkeypatch, caplog_vllm
+):
     """Such a layer is only accepted up to the length where it equals full attention."""
-    model = MagicMock(attention_fusers={0: ("self_attn", MagicMock())})
-    model._pp_indices.return_value = (0, 1)
-    model._get_attn_cls.return_value = SimpleNamespace
-    model.text_config = SimpleNamespace(
-        layer_types=[layer_type], index_topk=32, attention_chunk_size=64
-    )
-    model.model_config.max_model_len = limit
-    Base._create_attention_instances(model)
-
-    model.model_config.max_model_len += 1
+    monkeypatch.setattr(base, "Attention", RecordedAttention)
+    monkeypatch.setattr(base, "MLAAttention", RecordedMLAAttention)
+    backend = build_mla_backend([512] * NUM_LAYERS, unfused=[1])
+    config, model_config = backend.text_config, backend.model_config
+    config.index_topk, config.attention_chunk_size = 32, 64
     hint = f"--max-model-len {limit}" if limit else "support.$"
-    with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`.*{hint}"):
-        Base._create_attention_instances(model)
+    # Layer 0 uses MLA, layer 1 full attention
+    for i in range(2):
+        config.layer_types = ["full_attention"] * NUM_LAYERS
+        config.layer_types[i] = layer_type
+        model_config.max_model_len = limit
+        backend._create_attention_instances()
+
+        model_config.max_model_len += 1
+        with pytest.raises(ValueError, match=f"Layer {i} uses `{layer_type}`.*{hint}"):
+            backend._create_attention_instances()
     assert f"`{layer_type}` layers as full attention" in caplog_vllm.text
 
 
