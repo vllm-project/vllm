@@ -404,6 +404,7 @@ class BlockPool:
         block_size: int,
         kv_cache_group_id: int,
         cached_blocks: Sequence[KVCacheBlock] | None = None,
+        num_cached_tokens: int | None = None,
     ) -> None:
         """Generate BlockStored events for blocks reused from prefix cache.
 
@@ -417,10 +418,13 @@ class BlockPool:
             block_size: Number of tokens per block.
             kv_cache_group_id: The KV cache group ID.
             cached_blocks: Optional sequence of hit blocks; when provided,
-                null blocks are skipped and a partial tail block (where
-                ``block_hash_num_tokens < num_cached_blocks * block_size``)
-                is emitted at its actual partial token boundary instead of
-                indexing a full ``block_size`` hash.
+                null blocks are skipped.
+            num_cached_tokens: Actual hit length in tokens (from
+                ``find_longest_cache_hit``). When smaller than
+                ``num_cached_blocks * block_size`` (including hits via a
+                secondary partial hash on a full block), full blocks are
+                bounded by ``num_cached_tokens // block_size`` and any
+                trailing partial hit is emitted at ``num_cached_tokens``.
 
         """
         if not self.enable_kv_cache_events or num_cached_blocks == 0:
@@ -428,7 +432,21 @@ class BlockPool:
 
         full_block_count = num_cached_blocks
         partial_num_tokens: int | None = None
-        if cached_blocks is not None:
+        if (
+            num_cached_tokens is not None
+            and num_cached_tokens < num_cached_blocks * block_size
+        ):
+            full_block_count = num_cached_tokens // block_size
+            if num_cached_tokens % block_size != 0:
+                last_blk = (
+                    cached_blocks[full_block_count]
+                    if cached_blocks is not None
+                    and full_block_count < len(cached_blocks)
+                    else None
+                )
+                if last_blk is None or not last_blk.is_null:
+                    partial_num_tokens = num_cached_tokens
+        elif cached_blocks is not None:
             last_blk = cached_blocks[num_cached_blocks - 1]
             if (
                 not last_blk.is_null
