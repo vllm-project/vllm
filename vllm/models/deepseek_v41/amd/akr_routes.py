@@ -8,7 +8,8 @@ call site names its route and entry and runs the stock code where the route is
 off or the entry's blocker declines the call (logged once). The entries hold
 the row counts where each kernel beats the stock path; on top of that a route
 serves only decode-sized steps, up to `MAX_ROWS` rows (the captured CUDA graph
-sizes it was measured at). `amd_kernels` imports are lazy.
+sizes it was measured at), except `norm_dual` and `wq_b_rope`, which also win on
+prefill steps. `amd_kernels` imports are lazy.
 """
 
 from typing import Any

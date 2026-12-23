@@ -175,7 +175,6 @@ def norm_dual(layer, qr_kv: torch.Tensor):
         or qr_kv.dim() != 2
         or qr_kv.dtype != torch.bfloat16
         or qr_kv.stride(1) != 1
-        or not decode_rows(m)
     ):
         return None
     qr, kv = qr_kv.split([layer.q_lora_rank, layer.head_dim], dim=-1)
@@ -355,11 +354,7 @@ def wq_b_rope_insert(layer, qr, kv, positions, attn_metadata) -> torch.Tensor | 
     """fp8 q `[T, H, D]` from `norm_dual`'s MXFP8 rows, having inserted the fp8
     KV rows; None for the stock wq_b + `_fused_qnorm_rope_kv_insert`."""
     handle = layer.akr.wq_b_rope
-    if (
-        handle is None
-        or not isinstance(qr, ShuffledScaleActivation)
-        or not decode_rows(qr.data.shape[0])
-    ):
+    if handle is None or not isinstance(qr, ShuffledScaleActivation):
         return None
     m = qr.data.shape[0]
     swa_md = attn_metadata.get(layer.swa_cache_layer.prefix)

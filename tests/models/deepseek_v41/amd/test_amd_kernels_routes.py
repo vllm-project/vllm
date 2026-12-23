@@ -314,7 +314,7 @@ def _e4m3_steps(a: torch.Tensor, b: torch.Tensor) -> int:
     return int((a - b).abs().max())
 
 
-@pytest.mark.parametrize("m", [79, 80, 260, 666])
+@pytest.mark.parametrize("m", [79, 80, 260, 666, 4096])
 def test_wq_b_rope_matches_stock(vllm_config, m):
     """`wq_b_rope` on `norm_dual`'s rows against the stock wq_b on them, then
     the stock q RoPE + fp8 cast and KV insert: with amd_kernels on (route
@@ -369,10 +369,11 @@ def test_wq_b_rope_matches_stock(vllm_config, m):
         return
     q = layer.wq_b(qr)[0].view(m, 64, 512)
     got = (q_fp8, cache.clone())
-    cache.zero_()
-    ref = (akr_attn.rope_insert(layer, q, kv, positions, md), cache.clone())
-    for a, b in zip(got, ref):
-        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    if akr_routes.decode_rows(m):  # where route `rope_insert` serves
+        cache.zero_()
+        ref = (akr_attn.rope_insert(layer, q, kv, positions, md), cache.clone())
+        for a, b in zip(got, ref):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
     cache.zero_()
     ref = (
         DeepseekV4Attention._fused_qnorm_rope_kv_insert(layer, q, kv, positions, md),
@@ -389,6 +390,40 @@ def test_wq_b_rope_matches_stock(vllm_config, m):
         ).view(torch.uint8),
         x.normal_,
     )
+
+
+@pytest.mark.parametrize("m", [1, 4096])
+def test_norm_dual_matches_stock(vllm_config, m):
+    """`norm_dual` equals the stock q / kv RMSNorm and the MXFP8 quant of q the
+    stock wq_b runs, byte for byte, on decode and prefill steps."""
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+    from vllm.models.common.ops import fused_q_kv_rmsnorm
+    from vllm.models.deepseek_v41.amd import akr_attn
+
+    gen = torch.Generator(device="cuda").manual_seed(m)
+    q_w, kv_w = (
+        (1 + 0.1 * torch.randn(n, device="cuda", generator=gen)).bfloat16()
+        for n in (1280, 512)
+    )
+    layer = types.SimpleNamespace(
+        wq_b=_mxfp8_linear(vllm_config, 32768, 1280, "model.layers.0.attn.wq_b", 3),
+        indexer=None,
+        q_lora_rank=1280,
+        head_dim=512,
+        eps=1e-6,
+        q_norm=types.SimpleNamespace(weight=q_w),
+        kv_norm=types.SimpleNamespace(weight=kv_w),
+        akr=types.SimpleNamespace(norm_dual=None, wq_b_rope=None),
+    )
+    x = torch.randn(m, 1280 + 512, device="cuda", generator=gen).bfloat16()
+    qr, kv = akr_attn.norm_dual(layer, x)
+    q_ref, kv_ref = fused_q_kv_rmsnorm(*x.split([1280, 512], -1), q_w, kv_w, 1e-6)
+    codes, scale = mxfp8_e4m3_quantize(q_ref)
+    assert torch.equal(qr.data.view(torch.uint8), codes.view(torch.uint8))
+    assert torch.equal(qr.scale.view(torch.uint8), scale.view(torch.uint8))
+    assert torch.equal(kv, kv_ref)
 
 
 def _attn(vllm_config, seed):

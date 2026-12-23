@@ -51,12 +51,12 @@ route and amd-kernels entry.
 | Route | Replaces | Rows `m` | Needs |
 | --- | --- | --- | --- |
 | `rope_insert` | q RoPE + fp8 cast, KV RoPE + fp8 sliding-window insert | 1-1024 | |
-| `norm_dual` | q and kv RMSNorm, q as MXFP8 for both `wq_b` linears | 1-1024 | |
+| `norm_dual` | q and kv RMSNorm, q as MXFP8 for both `wq_b` linears | all | |
 | `compressor` | compressor pool, norm, RoPE, cache insert, indexer key store | 1-1024 | |
 | `kv_score` | compressor `kv_score` + indexer `weights_proj` in one GEMM | 1-1024 | |
 | `dense_gemm` | fused `wq_a` + `wkv`, indexer `wq_b` (MXFP8) | 1-768 | |
 | `wq_b` | attention `wq_b` on `norm_dual`'s MXFP8 rows | 769-1024 | `norm_dual` |
-| `wq_b_rope` | attention `wq_b` + `rope_insert`: the GEMM writes the fp8 q (RoPE + fp8 cast in its epilogue), then the KV RoPE + fp8 insert; bitwise `wq_b` + `rope_insert` | 80-256, 288-1024 | `norm_dual` |
+| `wq_b_rope` | attention `wq_b` + `rope_insert`: the GEMM writes the fp8 q (RoPE + fp8 cast in its epilogue), then the KV RoPE + fp8 insert; bitwise `wq_b` + `rope_insert` | 80-256, 288-32768 | `norm_dual` |
 | `indexer` | decode rows of the MXFP4 top-512 indexer | 1-768 | |
 | `sparse_mla` | decode rows of the AITER sparse MLA, MXFP8 epilogue | 1-768 | |
 | `wo_a` | grouped `wo_a` GEMM with an MXFP8 epilogue | 1-1024 | |
