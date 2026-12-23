@@ -24,9 +24,11 @@ the hashes of the blocks after the last null page, without tokens. A chunk with
 no captured store keeps the placeholder payload.
 """
 
+import hashlib
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import msgspec
@@ -61,12 +63,14 @@ from vllm.v1.kv_offload.base import (
     get_offload_group_idx,
 )
 from vllm.v1.request import Request
+from vllm.v1.utils import tensor_data
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
         GroupOffloadConfig,
     )
     from vllm.lora.request import LoRARequest
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
 
 logger = init_logger(__name__)
 
@@ -132,9 +136,8 @@ class _RequestEventContext:
     all_token_ids: Sequence[int]
     lora_request: "LoRARequest | None"
     cache_salt: str | None
-    mm_features: list[Any]
-    prompt_embeds: Any
-    _prompt_embeds_per_block_hashes: dict[tuple[int, int], bytes]
+    mm_features: list["MultiModalFeatureSpec"]
+    prompt_embeds_block_hashes: dict[tuple[int, int], bytes]
     resumable: bool
     kv_transfer_params: dict[str, Any] | None
     group_configs: dict[int, "GroupOffloadConfig"]
@@ -161,6 +164,53 @@ def _is_recurrent_group(group_config: "GroupOffloadConfig") -> bool:
     return issubclass(group_config.manager_cls, MambaManager)
 
 
+def _strip_mm_feature_data(
+    mm_features: Sequence["MultiModalFeatureSpec"],
+) -> list["MultiModalFeatureSpec"]:
+    """Keep only placement metadata so retired contexts never pin MM tensors."""
+    if not mm_features:
+        return []
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
+
+    return [
+        MultiModalFeatureSpec(
+            data=None,
+            modality=feat.modality,
+            identifier=feat.identifier,
+            mm_position=feat.mm_position,
+            mm_hash=feat.mm_hash,
+            skip_mm_cache=feat.skip_mm_cache,
+        )
+        for feat in mm_features
+    ]
+
+
+def _digest_prompt_embeds(
+    request: Request,
+    group_configs: tuple["GroupOffloadConfig", ...],
+    num_hash_lookahead_tokens: int,
+) -> dict[tuple[int, int], bytes]:
+    """Snapshot per-block prompt_embeds digests so contexts never pin the tensor."""
+    embeds = request.prompt_embeds
+    if embeds is None:
+        return {}
+    num_embeds = embeds.shape[0]
+    digests: dict[tuple[int, int], bytes] = {}
+    for block_size in {cfg.tokens_per_block for cfg in group_configs}:
+        for start in range(0, num_embeds, block_size):
+            hash_end = start + block_size + num_hash_lookahead_tokens
+            if hash_end > num_embeds:
+                break
+            block_range = (start, hash_end)
+            if block_range in digests:
+                continue
+            digest = request._prompt_embeds_per_block_hashes.get(block_range)
+            if digest is None:
+                digest = hashlib.sha256(tensor_data(embeds[start:hash_end])).digest()
+            digests[block_range] = digest
+    return digests
+
+
 def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
     """Reduce a chunk payload to the recurrent state checkpoint it holds.
 
@@ -175,6 +225,8 @@ def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
         meta.parent_block_hash = meta.block_hashes[-2]
     meta.block_hashes = meta.block_hashes[-1:]
     meta.token_ids = ()
+    if meta.lookahead_token_ids is not None:
+        meta.lookahead_token_ids = meta.lookahead_token_ids[-1:]
     if meta.extra_keys is not None:
         sliced = meta.extra_keys[-1:]
         meta.extra_keys = sliced if any(k is not None for k in sliced) else None
@@ -252,9 +304,10 @@ class OffloadingEventsTracker:
             all_token_ids=request.all_token_ids,
             lora_request=request.lora_request,
             cache_salt=request.cache_salt,
-            mm_features=request.mm_features,
-            prompt_embeds=request.prompt_embeds,
-            _prompt_embeds_per_block_hashes=request._prompt_embeds_per_block_hashes,
+            mm_features=_strip_mm_feature_data(request.mm_features),
+            prompt_embeds_block_hashes=_digest_prompt_embeds(
+                request, group_configs, self.num_hash_lookahead_tokens
+            ),
             resumable=request.resumable,
             kv_transfer_params=request.kv_transfer_params,
             group_configs={config.group_idx: config for config in group_configs},
@@ -497,32 +550,41 @@ class OffloadingEventsTracker:
         end: int,
         block_size: int,
     ) -> tuple[tuple[Any, ...] | None, ...] | None:
-        if (
-            req.lora_request is None
-            and not req.cache_salt
-            and not req.mm_features
-            and req.prompt_embeds is None
-        ):
-            return None
+        is_ctx = isinstance(req, _RequestEventContext)
+        source = (
+            SimpleNamespace(
+                lora_request=req.lora_request,
+                cache_salt=req.cache_salt,
+                mm_features=req.mm_features,
+                prompt_embeds=None,
+            )
+            if is_ctx
+            else req
+        )
         entries: list[tuple[Any, ...] | None] = []
         curr_mm_idx = 0
         for blk_start in range(start, end, block_size):
             blk_end = blk_start + block_size
+            hash_end = blk_end + self.num_hash_lookahead_tokens
             if self.num_hash_lookahead_tokens:
                 keys, curr_mm_idx = generate_lookahead_block_hash_extra_keys(
-                    req,  # type: ignore[arg-type]
+                    source,  # type: ignore[arg-type]
                     blk_start,
                     blk_end,
-                    blk_end + self.num_hash_lookahead_tokens,
+                    hash_end,
                     curr_mm_idx,
                 )
             else:
                 keys, curr_mm_idx = generate_block_hash_extra_keys(
-                    req,  # type: ignore[arg-type]
+                    source,  # type: ignore[arg-type]
                     blk_start,
                     blk_end,
                     curr_mm_idx,
                 )
+            if is_ctx:
+                digest = req.prompt_embeds_block_hashes.get((blk_start, hash_end))
+                if digest is not None:
+                    keys = (*(keys or ()), ("prompt_embeds", digest))
             entries.append(keys)
         return tuple(entries) if any(entry is not None for entry in entries) else None
 
