@@ -9,18 +9,14 @@ the FlashInfer `cute_dsl_fused_moe` tactic. A call takes the smallest bucket
 holding its token count, or the largest. A shape without a table runs
 FlashInfer's default tactic.
 
-Leave out the tactics that can hang FlashInfer < 0.7.8
-([flashinfer#10950](https://github.com/flashinfer-ai/flashinfer/issues/10950)): route
+Leave out the tactics that can hang FlashInfer < 0.7.8 when other kernels compete for
+SMs ([flashinfer#10950](https://github.com/flashinfer-ai/flashinfer/issues/10950)): route
 tile 16 with a `[2, 1]` FC1 cluster and FC1 `k_steps` 4, for example
 `[16, [[256, 16], [2, 1], false], ..., [4, 4], false]`.
 
 The B300 tables were tuned on GB300, before those tactics were known: such picks have
 FC1 `k_steps` 8 here instead of the tuned 4. Where ranks tuned different picks, the
 table holds rank 0's.
-
-FlashInfer 0.7.7's FC1 can hang when other kernels compete for SMs if the route tile
-is 16, the FC1 cluster is `[2, 1]` and the FC1 `k_steps` is 4 (flashinfer#10950).
-The B200 table of Flash has no such tactic.
 
 | Table | Model / Shape | Quantization | GPU |
 | --- | --- | --- | --- |

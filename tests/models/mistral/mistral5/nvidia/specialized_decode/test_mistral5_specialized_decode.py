@@ -36,11 +36,13 @@ from vllm.models.mistral.mistral5.nvidia.specialized_decode.policy import (
     IMPLEMENTATIONS,
     Policy,
     Stages,
+    _load,
     rows_table,
 )
 from vllm.models.mistral.mistral5.nvidia.specialized_decode.runtime.decode import (
     captured_step,
 )
+from vllm.models.mistral.mistral5.nvidia.specialized_decode.stages import STAGES
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.mistral import adapt_config_dict
 from vllm.utils.network_utils import get_open_port
@@ -73,6 +75,12 @@ def test_rows_table_later_items_win():
 def test_policy_rejects_bad_entries(entries: dict[str, str], error: str):
     with pytest.raises(ValueError, match=error):
         Policy(entries)
+
+
+def test_registered_implementations_exist():
+    for stage in STAGES:
+        for choice in IMPLEMENTATIONS[stage.name]:
+            assert issubclass(_load(stage.name, choice), stage)
 
 
 class _EvenRowsMoe(stock.Moe):
