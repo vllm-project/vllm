@@ -327,7 +327,7 @@ and therefore where the watermark signal lives. On sharply-peaked,
 constrained decoding both effects are small: at delta 2.0 only 2-3% of
 the watermarked translations detect at p <= 0.01 (mean z ~ +0.4,
 against a 0.6% false-positive rate on stock text), while open-ended
-generation embeds the same setting strongly (91-97% detection; see the
+generation embeds the same setting strongly (92-97% detection; see the
 calibration notes in Limitations). Evaluate quality and detection on
 the served task before choosing a delta.
 
@@ -414,8 +414,8 @@ deployed key before relying on `is_watermarked` for decisions. For the `selfhash
 scheme this calibration is mandatory rather than advisory: its anchor-minhash
 seeding concentrates fixed per-key verdicts on frequent tokens, so some keys
 over-flag unwatermarked text (see Limitations for the measured per-key spread).
-The `lefthash` default stayed within 2.6% worst-key at the 1% level across the
-reference measurement.
+The highest observed `lefthash` false-positive rate was 2.34% at the nominal
+1% level across the 32 reference keys.
 
 A minimal HTTP detector is available in
 `examples/basic/online_serving/watermark_detection_server.py`:
@@ -448,18 +448,14 @@ watermarked output or to modify watermarked text so it is no longer detected.
 - SBW `selfhash` carries a per-key false-positive lottery: wherever the
   anchor term wins the minhash, a token's green/red verdict is one fixed
   value per key, and a key whose frequent-token verdicts skew green
-  over-flags unwatermarked text (measured on Qwen3-4B CNN/DailyMail
-  continuations: mean false-positive rate 1.1% over 32 keys after
-  draw-level deduplication, but with a heavy per-key tail - the worst key
-  flagged 40% of stock documents before deduplication, 2% after; lefthash
-  stayed within 2.6% worst-key across the same measurement). Before using
-  `selfhash` in a deployment, assess the key on held-out unwatermarked
-  traffic and pick one whose false-positive rate is acceptable; the
-  detection-power cost of the assessment is negligible (97% detection at
-  the default delta on the same corpus). The `lefthash` default needs no
-  such assessment but is less robust to substitution attacks and detects
-  somewhat less at the same delta (91% vs 97% at delta 2.0 on the same
-  corpus).
+  over-flags unwatermarked text (measured on Qwen3-8B CNN/DailyMail
+  continuations: mean false-positive rate 1.14% over 32 keys after
+  draw-level deduplication; highest observed rate 4.69% versus 2.34%
+  for `lefthash`). One `selfhash` key flagged 41% of stock documents before
+  draw-level deduplication and 2.5% after. Before deploying `selfhash`, assess
+  the key on held-out unwatermarked traffic. In the same corpus, `lefthash`
+  detected somewhat less at delta 2.0 (92.4% versus 97.1% across eight keys)
+  and is less robust to substitution attacks.
 - The Rust frontend does not yet apply the watermark to beam search: its
   per-step requests force the watermark off, so a watermarked beam request
   emits a server-side warning and runs without the watermark. The Python
