@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode};
 use expect_test::expect;
 use serde_json::json;
 use tower::Service as _;
-use vllm_chat::ChatMessage;
+use vllm_chat::{ChatContent, ChatContentPart};
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
 };
@@ -37,7 +37,7 @@ use crate::routes::tests::sse_json_payloads;
 /// as its engine, which reports `ready`, serving `vllm.Control` only with
 /// `serve_control`, and a `GrpcLlm` that generates on it.
 async fn remote_llm<F>(
-    worker: FakeTextBackend,
+    worker: impl ChatTextBackend + 'static,
     ready: EngineCoreReadyResponse,
     serve_control: bool,
     script: F,
@@ -51,7 +51,7 @@ where
 /// [`remote_llm`] with the worker's engine at `engine_id`.
 async fn remote_llm_on_engine<F>(
     engine_id: impl Into<EngineId>,
-    worker: FakeTextBackend,
+    worker: impl ChatTextBackend + 'static,
     ready: EngineCoreReadyResponse,
     serve_control: bool,
     script: F,
@@ -130,6 +130,7 @@ fn frontend_app(llm: impl vllm_llm::Llm) -> axum::Router {
     let state = AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
         ApiServerOptions {
             enable_prompt_tokens_details: true,
+            enable_scale_out: true,
             ..Default::default()
         },
     );
@@ -202,7 +203,7 @@ where
 /// The worker's gRPC server, with `worker` as its text backend and `script`
 /// as its engine, and an HTTP frontend that generates on it through `GrpcLlm`.
 async fn remote_llm_app<F>(
-    worker: FakeTextBackend,
+    worker: impl ChatTextBackend + 'static,
     script: F,
 ) -> (axum::Router, tokio::task::JoinHandle<()>, MockEngineTask)
 where
@@ -248,12 +249,12 @@ where
     }
 }
 
-/// The frontend's text and chat backend. Unlike `FakeTextBackend`, whose chat
-/// renderer returns an empty prompt, it renders the messages' text, so that
-/// chat-style requests have prompt tokens. The worker keeps `FakeTextBackend`:
-/// it receives token IDs.
+/// The frontend's text and chat backend. Unlike `FakeMultimodalBackend`, whose
+/// chat renderer returns an empty prompt, it renders the messages' text and
+/// images, so that chat-style requests have prompt tokens. The worker needs no
+/// such renderer: it receives token IDs.
 #[derive(Default)]
-struct FrontendBackend(FakeTextBackend);
+struct FrontendBackend(FakeMultimodalBackend);
 
 impl TextBackend for FrontendBackend {
     fn tokenizer(&self) -> DynTokenizer {
@@ -274,6 +275,10 @@ impl ChatBackend for FrontendBackend {
         Arc::new(JoinedTextRenderer)
     }
 
+    fn multimodal_model_info(&self) -> Option<&vllm_chat::multimodal::MultimodalModelInfo> {
+        self.0.multimodal_model_info()
+    }
+
     fn new_chat_output_processor(
         &self,
         request: &mut ChatRequest,
@@ -290,7 +295,16 @@ impl ChatRenderer for JoinedTextRenderer {
         let text = request
             .messages
             .iter()
-            .map(ChatMessage::text_content)
+            .map(|message| match message.content() {
+                Some(ChatContent::Parts(parts)) => parts
+                    .iter()
+                    .map(|part| match part {
+                        ChatContentPart::ImageUrl { .. } => Ok("<|image_pad|>".to_string()),
+                        part => ChatContent::Parts(vec![part.clone()]).try_flatten_to_text(),
+                    })
+                    .collect(),
+                _ => message.text_content(),
+            })
             .collect::<vllm_chat::Result<Vec<_>>>()?
             .join("\n");
         Ok(RenderedPrompt {
@@ -498,7 +512,7 @@ async fn post_matching_local(
 ) -> serde_json::Value {
     let (remote_tx, remote_request) = tokio::sync::oneshot::channel();
     let (app, server_task, engine_task) = remote_llm_app(
-        FakeTextBackend::default(),
+        FakeMultimodalBackend::default(),
         serve_request(script, |request| remote_tx.send(request).unwrap()),
     )
     .await;
@@ -1614,317 +1628,89 @@ async fn remote_llm_worker_rejection_is_a_bad_request() {
         ]"#]].assert_eq(&pretty(&json!(responses)));
 }
 
+/// A 112x56 PNG, which takes more tokens than `TINY_PNG_DATA_URI`.
 const WIDE_PNG_DATA_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHAAAAA4CAIAAACqiesdAAAAgElEQVR4nO3QAQkAIADAMOMY0YjGsoTgkcEDnI25ti42nh98FlCg7YACbQcUaDugQNsBBdoOKNB2QIG2Awq0HVCg7YACbQcUaDugQNsBBdoOKNB2QIG2Awq0HVCg7YACbQcUaDugQNsBBdoOKNB2QIG2Awq0HVCg7YACbQcUaLsDFgF1/yNNcDUAAAAASUVORK5CYII=";
 
-struct MultimodalChatRenderer;
-
-impl ChatRenderer for MultimodalChatRenderer {
-    fn render(&self, request: &ChatRequest) -> vllm_chat::Result<RenderedPrompt> {
-        let mut rendered = String::new();
-        for message in &request.messages {
-            let content = match message {
-                vllm_chat::ChatMessage::System { content }
-                | vllm_chat::ChatMessage::Developer { content, .. }
-                | vllm_chat::ChatMessage::User { content }
-                | vllm_chat::ChatMessage::ToolResponse { content, .. }
-                | vllm_chat::ChatMessage::Custom { content, .. } => content,
-                vllm_chat::ChatMessage::Assistant { .. } => continue,
-            };
-            match content {
-                vllm_chat::ChatContent::Text(text) => rendered.push_str(text),
-                vllm_chat::ChatContent::Parts(parts) => {
-                    for part in parts {
-                        match part {
-                            vllm_chat::ChatContentPart::Text { text } => rendered.push_str(text),
-                            vllm_chat::ChatContentPart::ImageUrl { .. } => {
-                                rendered.push_str("<|image_pad|>");
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-        Ok(RenderedPrompt {
-            prompt: Prompt::Text(rendered),
-            media_order: None,
-            effective_template_kwargs: Default::default(),
-        })
-    }
-}
-
-struct MultimodalChatBackend {
-    model_info: vllm_chat::multimodal::MultimodalModelInfo,
-}
-
-impl TextBackend for MultimodalChatBackend {
-    fn tokenizer(&self) -> DynTokenizer {
-        Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID))
-    }
-
-    fn model_id(&self) -> &str {
-        "test-model"
-    }
-}
-
-impl ChatBackend for MultimodalChatBackend {
-    fn chat_renderer(&self) -> DynChatRenderer {
-        Arc::new(MultimodalChatRenderer)
-    }
-
-    fn multimodal_model_info(&self) -> Option<&vllm_chat::multimodal::MultimodalModelInfo> {
-        Some(&self.model_info)
-    }
-
-    fn new_chat_output_processor(
-        &self,
-        request: &mut ChatRequest,
-        options: NewChatOutputProcessorOptions,
-    ) -> vllm_chat::Result<DynChatOutputProcessor> {
-        let parsers = ResolvedParsers::new(
-            self.model_id(),
-            self.tokenizer(),
-            &ParserSelection::Auto,
-            &ParserSelection::Auto,
-            &crate::builtin_registry(),
-        )?;
-        Ok(Box::new(DefaultChatOutputProcessor::new(
-            request,
-            &parsers,
-            options.tool_strict_level,
-        )?))
-    }
-}
-
-fn multimodal_chat_backend() -> Arc<dyn ChatTextBackend> {
-    Arc::new(MultimodalChatBackend {
-        model_info: qwen_multimodal_model_info(Default::default()),
-    })
-}
-
-async fn remote_llm_with_backend<F>(
-    worker: Arc<dyn ChatTextBackend>,
-    serve_control: bool,
-    script: F,
-) -> (GrpcLlm, tokio::task::JoinHandle<()>, MockEngineTask)
-where
-    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
-{
-    let (inference, control, engine_health, engine_task) = setup_grpc_service_with_engine_script(
-        b"engine-remote-mm",
-        default_ready_response(),
-        worker,
-        None,
-        script,
-    )
-    .await;
-    let (channel, server_task) = start_grpc_test_server(
-        inference,
-        serve_control.then_some(control),
-        engine_health,
-        tokio_util::sync::CancellationToken::new(),
-    )
-    .await;
-    let llm = GrpcLlm::new(channel, NonZeroU32::new(1024).unwrap());
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        llm.subscribe_readiness().wait_for(|r| *r),
-    )
-    .await
-    .expect("the worker turns serving")
-    .expect("readiness channel");
-    (llm, server_task, engine_task)
-}
-
-async fn post_chat(
-    mut app: axum::Router,
-    body: serde_json::Value,
-) -> (StatusCode, serde_json::Value) {
-    let response = app
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .expect("build chat request"),
-        )
-        .await
-        .expect("call chat app");
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read chat response");
-    let json = serde_json::from_slice(&bytes).expect("decode chat json");
-    (status, json)
-}
-
-/// A multimodal chat request routed through `GrpcLlm` expands placeholders on
-/// the frontend without decoding pixel tensors, forwards compact raw image
-/// bytes + placeholder metadata over gRPC, and produces the exact same
-/// `EngineCoreRequest` (`prompt_token_ids` and `mm_features`) and HTTP response
-/// as a local `EngineCoreLlm` frontend.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn remote_llm_multimodal_chat_matches_local() {
-    let request_body = json!({
-        "model": "test-model",
-        "max_tokens": 8,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "first:"},
-                    {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI, "detail": "high"}},
-                    {"type": "text", "text": " second:"},
-                    {"type": "image_url", "image_url": {"url": WIDE_PNG_DATA_URI, "detail": "low"}, "uuid": "wide-image"},
-                    {"type": "text", "text": " done"}
-                ]
-            }
-        ]
-    });
-
-    // Local `EngineCoreLlm` baseline.
-    let (local_tx, mut local_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (local_state, _local_health, local_engine) = setup_app_state_with_engine_script(
-        b"engine-local-mm",
-        default_ready_response(),
-        multimodal_chat_backend(),
-        move |dealer, push| {
-            boxed_test_future(async move {
-                let request = decode_add_request(&recv_engine_message(dealer).await);
-                send_outputs(
-                    push,
-                    engine_outputs_for_request(&request.request_id, default_stream_output_specs()),
-                )
-                .await;
-                local_tx.send(request).expect("send local engine request");
-            })
-        },
-    )
-    .await;
-    let (local_status, local_json) =
-        post_chat(build_router(local_state), request_body.clone()).await;
-    assert_eq!(
-        local_status,
-        StatusCode::OK,
-        "local chat failed: {local_json}"
-    );
-    let local_request = local_rx.recv().await.expect("local engine request");
-    local_engine.await.expect("local mock engine");
-
-    // Remote `GrpcLlm` frontend -> gRPC worker -> mock engine.
-    let (remote_tx, mut remote_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (llm, server_task, remote_engine) =
-        remote_llm_with_backend(multimodal_chat_backend(), true, move |dealer, push| {
-            boxed_test_future(async move {
-                let request = decode_add_request(&recv_engine_message(dealer).await);
-                send_outputs(
-                    push,
-                    engine_outputs_for_request(&request.request_id, default_stream_output_specs()),
-                )
-                .await;
-                remote_tx.send(request).expect("send remote engine request");
-            })
-        })
-        .await;
-    let chat = ChatLlm::from_shared_backend(llm, multimodal_chat_backend());
-    let state = AppState::new(vec!["test-model".to_string()], chat);
-    let (remote_status, remote_json) = post_chat(build_router(Arc::new(state)), request_body).await;
-    assert_eq!(
-        remote_status,
-        StatusCode::OK,
-        "remote chat failed: {remote_json}"
-    );
-    let remote_request = remote_rx.recv().await.expect("remote engine request");
-    remote_engine.await.expect("remote mock engine");
-    server_task.abort();
-
-    assert_eq!(
-        remote_json["choices"][0]["message"]["content"],
-        local_json["choices"][0]["message"]["content"]
-    );
-    assert_eq!(
-        remote_json["choices"][0]["finish_reason"],
-        local_json["choices"][0]["finish_reason"]
-    );
-    assert_eq!(remote_json["usage"], local_json["usage"]);
-
-    assert_eq!(
-        remote_request.prompt_token_ids,
-        local_request.prompt_token_ids
-    );
-    let local_features = local_request.mm_features.expect("local mm_features");
-    let remote_features = remote_request.mm_features.expect("remote mm_features");
-    assert_eq!(local_features.len(), 2);
-    assert_ne!(
-        local_features[0].mm_position.length, local_features[1].mm_position.length,
-        "test images should exercise distinct placeholder lengths"
-    );
-    assert_eq!(remote_features, local_features);
-}
-
-/// `vllm.Control` is optional for multimodal requests: whether media at
-/// expanded placeholders can be served is for the worker to answer on the
-/// request itself.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn remote_llm_multimodal_chat_without_control_service() {
-    let (llm, server_task, engine_task) =
-        remote_llm_with_backend(multimodal_chat_backend(), false, |dealer, push| {
-            boxed_test_future(async move {
-                let request = decode_add_request(&recv_engine_message(dealer).await);
-                assert_eq!(request.mm_features.as_ref().map(Vec::len), Some(1));
-                send_outputs(
-                    push,
-                    engine_outputs_for_request(&request.request_id, default_stream_output_specs()),
-                )
-                .await;
-            })
-        })
-        .await;
-    let chat = ChatLlm::from_shared_backend(llm, multimodal_chat_backend());
-    let state = AppState::new(vec!["test-model".to_string()], chat);
-    let (status, json) = post_chat(build_router(Arc::new(state)), one_image_chat_body()).await;
-    assert_eq!(status, StatusCode::OK, "{json}");
-    engine_task.await.expect("mock engine");
-    server_task.abort();
-}
-
-/// A text-only worker rejects the media itself, and the caller sees a 400
-/// without anything reaching the engine.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn remote_llm_reports_text_only_worker_rejecting_multimodal() {
-    let (llm, server_task, engine_task) = remote_llm_with_backend(
-        Arc::new(FakeTextBackend::default()),
-        true,
-        |_dealer, _push| boxed_test_future(async {}),
-    )
-    .await;
-    let chat = ChatLlm::from_shared_backend(llm, multimodal_chat_backend());
-    let state = AppState::new(vec!["test-model".to_string()], chat);
-    let (status, json) = post_chat(build_router(Arc::new(state)), one_image_chat_body()).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
-    let message = json["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("multimodal input is not supported"),
-        "unexpected error message: {message}"
-    );
-    engine_task.await.expect("mock engine receives no request");
-    server_task.abort();
-}
-
-fn one_image_chat_body() -> serde_json::Value {
+fn chat_with_content(content: serde_json::Value) -> serde_json::Value {
     json!({
         "model": "test-model",
         "max_tokens": 8,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "describe "},
-                    {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}}
-                ]
-            }
-        ]
+        "messages": [{"role": "user", "content": content}],
     })
+}
+
+/// The frontend expands the images' placeholders and the worker preprocesses
+/// the images, for the engine request a local frontend sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_chat_with_images_matches_local() {
+    post_matching_local(
+        "/v1/chat/completions",
+        chat_with_content(json!([
+            {"type": "text", "text": "first:"},
+            {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI, "detail": "high"}},
+            {"type": "text", "text": " second:"},
+            {"type": "image_url", "image_url": {"url": WIDE_PNG_DATA_URI}, "uuid": "wide-image"},
+        ])),
+        hel_until_length,
+    )
+    .await;
+}
+
+/// Only the worker knows that it cannot serve images, and its rejection
+/// reaches the caller as its error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_reports_a_text_only_worker_rejecting_images() {
+    let (app, server_task, _engine_task) = remote_llm_app(FakeTextBackend::default(), |_, _| {
+        boxed_test_future(async {})
+    })
+    .await;
+    let (status, response) = post_json(
+        app,
+        "/v1/chat/completions",
+        &chat_with_content(json!([{"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}}])),
+    )
+    .await;
+    server_task.abort();
+
+    expect![[r#"
+        400 Bad Request {
+          "error": {
+            "message": "code: 'Client specified an invalid argument', message: \"multimodal input is not supported by this chat renderer\"",
+            "type": "BadRequestError",
+            "param": null,
+            "code": 400
+          }
+        }"#]].assert_eq(&format!("{status} {}", pretty(&response)));
+}
+
+/// A rendered request cannot carry encoded images, so rendering one is refused
+/// rather than answered without its images.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_refuses_to_render_images() {
+    let (app, server_task, _engine_task) =
+        remote_llm_app(FakeMultimodalBackend::default(), |_, _| {
+            boxed_test_future(async {})
+        })
+        .await;
+    let (status, response) = post_json(
+        app,
+        "/v1/chat/completions/render",
+        &chat_with_content(json!([{"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}}])),
+    )
+    .await;
+    server_task.abort();
+
+    expect![[r#"
+        400 Bad Request {
+          "error": {
+            "message": "multimodal input is not supported by this chat renderer",
+            "type": "BadRequestError",
+            "param": null,
+            "code": 400
+          }
+        }"#]]
+    .assert_eq(&format!("{status} {}", pretty(&response)));
 }

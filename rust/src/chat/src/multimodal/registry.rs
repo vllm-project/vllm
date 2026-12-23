@@ -10,7 +10,6 @@ use llm_multimodal::{
 };
 
 use super::MmModality;
-use super::plan::ImagePlannerFactory;
 
 /// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
 /// for its own specs.
@@ -57,8 +56,6 @@ pub struct MultimodalRegistry {
     /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
     /// count, by checkpoint `model_type`.
     default_item_limits: HashMap<String, HashMap<MmModality, usize>>,
-    /// Spec name → the factory of its image planner.
-    image_planners: HashMap<&'static str, ImagePlannerFactory>,
     /// Video metadata the model reads under another key than the processor
     /// writes, by checkpoint `model_type`: processor key → model key.
     renamed_video_metadata: HashMap<String, HashMap<String, String>>,
@@ -67,6 +64,8 @@ pub struct MultimodalRegistry {
     video_wrappers: HashMap<String, (String, String)>,
     /// Checkpoint `model_type`s whose images are preprocessed one by one.
     separate_images: HashSet<String>,
+    /// Names of the specs whose image placeholders expand by image size alone.
+    pub(super) image_expansion_by_size: HashSet<&'static str>,
 }
 
 impl MultimodalRegistry {
@@ -102,23 +101,6 @@ impl MultimodalRegistry {
         self
     }
 
-    /// Plan the images of models resolving to the spec named `spec_name` with
-    /// planners `factory` builds, which lets the frontend expand their
-    /// placeholders without decoding pixels.
-    pub(crate) fn register_image_planner(
-        &mut self,
-        spec_name: &'static str,
-        factory: ImagePlannerFactory,
-    ) -> &mut Self {
-        self.image_planners.insert(spec_name, factory);
-        self
-    }
-
-    /// The image planner factory of the spec named `spec_name`, if any.
-    pub(crate) fn image_planner(&self, spec_name: &str) -> Option<ImagePlannerFactory> {
-        self.image_planners.get(spec_name).copied()
-    }
-
     /// Send the video metadata the processor writes as `key` under `model_key`,
     /// kept on the CPU, to a checkpoint whose config `model_type` is
     /// `model_type`.
@@ -147,6 +129,17 @@ impl MultimodalRegistry {
     /// largest image, and the model takes each image at its own size.
     pub fn preprocess_images_separately(&mut self, model_type: &str) -> &mut Self {
         self.separate_images.insert(model_type.to_string());
+        self
+    }
+
+    /// Declare that the spec named `spec_name` expands an image's placeholder
+    /// by the image's size alone: its replacements read nothing of a
+    /// preprocessed batch but `feature_token_counts` and `item_sizes`, and its
+    /// processor's token count does not depend on the request's token budget.
+    /// A frontend that leaves preprocessing to a remote worker serves the
+    /// images of only these specs.
+    pub fn expand_images_by_size(&mut self, spec_name: &'static str) -> &mut Self {
+        self.image_expansion_by_size.insert(spec_name);
         self
     }
 
@@ -196,31 +189,6 @@ impl MultimodalRegistry {
     ) -> Option<usize> {
         let model_type = metadata.config_model_type()?;
         self.default_item_limits.get(model_type)?.get(&modality).copied()
-    }
-
-    /// Names of every multimodal spec reachable through this registry (both
-    /// in-repo overrides and `llm-multimodal`'s `Reference` registry), in
-    /// deduplicated lookup order.
-    #[cfg(test)]
-    pub(crate) fn all_spec_names(&self) -> Vec<&'static str> {
-        let mut names = Vec::new();
-        for name in self
-            .specs
-            .iter()
-            .map(|spec| spec.name())
-            .chain(ModelRegistry::for_format(EncoderInputFormat::Reference).spec_names())
-        {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        names
-    }
-
-    /// Names of every spec with a registered image planner.
-    #[cfg(test)]
-    pub(crate) fn image_planner_spec_names(&self) -> Vec<&'static str> {
-        self.image_planners.keys().copied().collect()
     }
 
     /// The model keys of the video metadata a loaded model reads under another

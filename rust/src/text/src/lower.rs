@@ -74,7 +74,7 @@ pub fn lower_text_request(
     let prompt_len = prompt_token_ids.len() as u32;
     validate_prompt_token_ids(
         &prompt_token_ids,
-        request.mm_features.is_some() || request.mm_raw.is_some(),
+        request.mm_inputs.is_some(),
         &sampling_limits,
     )?;
     let skip_special_tokens = &mut request.decode_options.skip_special_tokens;
@@ -84,10 +84,9 @@ pub fn lower_text_request(
         request_id: request.request_id.clone(),
         prompt_token_ids,
         // Align with Python's response path: decoded output state does not retain
-        // `mm_features`; move them to the engine request to avoid cloning large
+        // `mm_inputs`; move them to the engine request to avoid cloning large
         // multimodal tensor payloads.
-        mm_features: request.mm_features.take(),
-        mm_raw: request.mm_raw.take(),
+        mm_inputs: request.mm_inputs.take(),
         sampling_params: lower_sampling_params(
             SamplingParams {
                 // Move the candidate table rather than cloning it; only lowering reads it.
@@ -471,6 +470,7 @@ mod tests {
     };
     use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
     use vllm_engine_core_client::protocol::tensor::WireNdArray;
+    use vllm_llm::MmInputs;
     use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::*;
@@ -967,7 +967,7 @@ mod tests {
             is_metadata_only: false,
         }];
         let mut request = sample_request();
-        request.mm_features = Some(features.clone());
+        request.mm_inputs = Some(MmInputs::Features(features.clone()));
 
         let prepared = lower_text_request(
             request,
@@ -979,8 +979,11 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(prepared.generate_request.mm_features, Some(features));
-        assert_eq!(prepared.text_request.mm_features, None);
+        assert_eq!(
+            prepared.generate_request.mm_inputs,
+            Some(MmInputs::Features(features))
+        );
+        assert_eq!(prepared.text_request.mm_inputs, None);
     }
 
     #[test]
@@ -993,7 +996,7 @@ mod tests {
         ) -> Result<PreparedTextRequest> {
             let mut request = sample_request();
             if has_multimodal_inputs {
-                request.mm_features = Some(vec![MmFeatureSpec {
+                request.mm_inputs = Some(MmInputs::Features(vec![MmFeatureSpec {
                     data: None,
                     modality: MmModality::Image,
                     identifier: "image-1".to_string(),
@@ -1004,7 +1007,7 @@ mod tests {
                     },
                     mm_hash: Some("hash-1".to_string()),
                     is_metadata_only: false,
-                }]);
+                }]));
             }
             lower_text_request(
                 request,

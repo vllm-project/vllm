@@ -43,7 +43,6 @@ impl ChatLlm {
                 params.beam_width,
                 self.text.request_processor(),
                 None,
-                self.processor.prefers_pre_expanded_raw_media,
             )
             .await?;
         // The engine cannot resume a tool output grammar from a beam's

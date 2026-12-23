@@ -34,7 +34,7 @@ use vllm_engine_core_client::test_utils::{
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId};
 use vllm_llm::{
     AdmissionLimits, EngineCoreLlm, Error, FinishReason, GenerateOutputStreamExt as _,
-    GeneratePromptInfo, GenerateRequest, WeightVersionSpan, WeightVersions,
+    GeneratePromptInfo, GenerateRequest, MmInputs, WeightVersionSpan, WeightVersions,
 };
 use vllm_metrics::METRICS;
 use zeromq::prelude::{SocketRecv, SocketSend};
@@ -171,8 +171,7 @@ fn sample_generate_request(request_id: &str, max_tokens: u32) -> GenerateRequest
             max_tokens,
             ..EngineCoreSamplingParams::for_test()
         },
-        mm_features: None,
-        mm_raw: None,
+        mm_inputs: None,
         arrival_time: Some(42.5),
         cache_salt: None,
         trace_headers: None,
@@ -838,7 +837,7 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
     let mm_request = |request_id: &str, identifiers: [&str; 2]| {
         let mut request = sample_generate_request(request_id, 1);
         request.prompt_token_ids = vec![11; 1300];
-        request.mm_features = Some(
+        request.mm_inputs = Some(MmInputs::Features(
             identifiers
                 .iter()
                 .zip([0, 650])
@@ -855,7 +854,7 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
                     is_metadata_only: false,
                 })
                 .collect(),
-        );
+        ));
         request
     };
 

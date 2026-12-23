@@ -9,7 +9,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
-use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmModality, PlaceholderRange};
+use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::{EngineCoreRequest, ReasoningParserKwargs};
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 
@@ -33,15 +33,8 @@ pub struct GenerateRequest {
     pub prompt_token_ids: Vec<u32>,
     /// Sampling parameters forwarded to engine-core.
     pub sampling_params: EngineCoreSamplingParams,
-    /// Optional multimodal features already prepared by `vllm-chat`.
-    pub mm_features: Option<MmFeatures>,
-    /// Optional raw media items whose prompt placeholder tokens were expanded
-    /// by `vllm-chat` without decoding pixels.
-    ///
-    /// [`crate::EngineCoreLlm`] rejects them; a remote [`crate::Llm`] forwards
-    /// the compact raw bytes alongside each item's declared placeholder span
-    /// and content hash so the remote worker preprocesses and validates them.
-    pub mm_raw: Option<Vec<PreExpandedMediaItem>>,
+    /// Optional multimodal inputs already prepared by `vllm-chat`.
+    pub mm_inputs: Option<MmInputs>,
     /// Unix timestamp, in seconds, when this request arrived at the frontend.
     ///
     /// Stamped at the frontend entry, before render and tokenization, to match
@@ -80,18 +73,27 @@ pub struct GenerateRequest {
     pub stop_strings: Option<StopStrings>,
 }
 
-/// One raw media item whose prompt placeholder tokens were expanded by the
-/// frontend without decoding pixels, forwarded by a remote [`crate::Llm`].
+/// The multimodal inputs of a request, whose placeholders are already expanded
+/// in the prompt, in the form its [`crate::Llm`] takes.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PreExpandedMediaItem {
-    pub modality: MmModality,
+pub enum MmInputs {
+    /// Preprocessed features, for an engine this process talks to.
+    Features(MmFeatures),
+    /// Encoded images, for a remote worker that preprocesses them itself.
+    Images(Vec<EncodedImage>),
+}
+
+/// An encoded image whose placeholder takes up `[offset, offset + length)` of
+/// the prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncodedImage {
     pub bytes: Bytes,
-    pub mime_type: Option<String>,
+    /// The caller's own key for the image, which replaces `mm_hash`.
     pub uuid: Option<String>,
-    /// Content hash (`content:<blake3>`) computed from `bytes` under the
-    /// model's image fetch policy, verified by the worker rather than trusted.
+    /// The `content:` key the worker is to derive from `bytes`.
     pub mm_hash: String,
-    pub placeholder: PlaceholderRange,
+    pub offset: usize,
+    pub length: usize,
 }
 
 /// Nonempty stop strings, with the decode option their matching depends on.
@@ -135,8 +137,7 @@ impl GenerateRequest {
             request_id,
             prompt_token_ids,
             sampling_params,
-            mm_features,
-            mm_raw,
+            mm_inputs,
             arrival_time,
             cache_salt,
             trace_headers,
@@ -151,11 +152,15 @@ impl GenerateRequest {
             stop_strings: _,
         } = self;
 
-        if mm_raw.is_some() {
-            return Err(Error::Unsupported {
-                field: "pre-expanded raw media",
-            });
-        }
+        let mm_features = match mm_inputs {
+            None => None,
+            Some(MmInputs::Features(features)) => Some(features),
+            Some(MmInputs::Images(_)) => {
+                return Err(Error::Unsupported {
+                    field: "encoded images",
+                });
+            }
+        };
 
         let external_request_id = request_id;
         let engine_request_id = engine_request_id(&external_request_id, randomize_request_id);
@@ -230,7 +235,7 @@ mod tests {
     use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
     use vllm_engine_core_client::test_utils::decode_prompt_token_ids;
 
-    use super::GenerateRequest;
+    use super::{GenerateRequest, MmInputs};
     use crate::error::Error;
 
     fn sample_request() -> GenerateRequest {
@@ -238,8 +243,7 @@ mod tests {
             request_id: "req-1".to_string(),
             prompt_token_ids: vec![11, 22, 33],
             sampling_params: EngineCoreSamplingParams::for_test(),
-            mm_features: None,
-            mm_raw: None,
+            mm_inputs: None,
             arrival_time: Some(42.5),
             cache_salt: Some("salt".to_string()),
             trace_headers: Some(BTreeMap::from([(
@@ -339,7 +343,7 @@ mod tests {
     #[test]
     fn prepare_forwards_multimodal_features() {
         let mut request = sample_request();
-        request.mm_features = Some(Vec::new());
+        request.mm_inputs = Some(MmInputs::Features(Vec::new()));
 
         let prepared = request.prepare(false).unwrap();
 

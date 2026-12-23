@@ -6,19 +6,22 @@
 
 use std::sync::Arc;
 
+use itertools::izip;
+use llm_multimodal::registry::ModelRegistryError;
 use llm_multimodal::{
-    ImageFetchConfig, ImageFrame, ImageSource, MediaConnector, Modality, PreprocessedEncoderInputs,
-    VisionPreprocessingContext,
+    ImageFetchConfig, ImageFrame, ImageSource, MediaConnector, MediaContentPart, Modality,
+    PreprocessedEncoderInputs, PromptReplacement, VisionPreprocessingContext,
 };
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
+use vllm_llm::EncodedImage;
 
-use super::plan::{ImagePlanner, MediaInfo};
+use super::expand::expand_prompt_token_ids;
 use super::timing::MM_STAGE_TARGET;
 use super::{
     MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia, RawMediaInput,
     VisionModalitySupport,
 };
-use crate::error::{Result, multimodal};
+use crate::error::{Error, Result, bail_multimodal, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
@@ -56,7 +59,7 @@ impl MultimodalModelInfo {
                     inputs
                         .into_iter()
                         .zip(&hashes)
-                        .map(|(input, key)| self.decode_image_input(input, key)),
+                        .map(|(input, key)| self.decode_image_input(input, Some(key))),
                 )
                 .await?;
                 let batch_size = if support.spec.separate_items {
@@ -86,7 +89,7 @@ impl MultimodalModelInfo {
     pub(super) async fn decode_image_input(
         &self,
         input: RawMediaInput<ImageSource, ImageFetchConfig>,
-        key: &str,
+        key: Option<&str>,
     ) -> Result<Arc<ImageFrame>> {
         let (raw, cfg) = input
             .resolve_bytes(Modality::Image, |s| {
@@ -100,7 +103,9 @@ impl MultimodalModelInfo {
             cfg.transparency,
             raw.source,
         )?;
-        debug_assert!(key.strip_prefix("content:").is_none_or(|h| frame.hash == h));
+        debug_assert!(
+            key.and_then(|key| key.strip_prefix("content:")).is_none_or(|h| frame.hash == h)
+        );
         Ok(frame)
     }
 
@@ -131,63 +136,117 @@ impl MultimodalModelInfo {
         .map_err(|error| multimodal!("image preprocessing task failed: {error}"))?
     }
 
-    /// Read the headers of fetched images (no pixel decoding or tensor
-    /// allocation), plan their prompt replacements with `planner`, and return
-    /// the prepared media alongside each image's encoded bytes and
-    /// `content:<blake3>` hash.
-    #[tracing::instrument(
-        name = "mm_stage",
-        target = MM_STAGE_TARGET,
-        skip_all,
-        fields(stage = "plan_image_placeholders")
-    )]
-    pub(super) async fn plan_pre_expanded_images(
+    /// Expand the image placeholders of a prompt whose images a remote worker
+    /// preprocesses, reading only each image's header. Returns the encoded
+    /// images in prompt order.
+    pub(super) async fn expand_encoded_images(
         &self,
-        planner: &dyn ImagePlanner,
-        sources: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
-        budget: Option<usize>,
-    ) -> Result<(PreparedMedia, Vec<(bytes::Bytes, String)>)> {
+        media_parts: Vec<MediaContentPart>,
+        prompt_token_ids: &mut Vec<u32>,
+    ) -> Result<Vec<EncodedImage>> {
+        self.validate_mm_limits(&media_parts)?;
+        let uuids = media_parts.iter().map(encoded_image_uuid).collect::<Result<Vec<_>>>()?;
         let support = self
             .image
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Image))?;
-
-        let frames = futures::future::try_join_all(
-            sources
-                .into_iter()
-                .map(|(input, key)| async move { self.decode_image_input(input, &key).await }),
-        )
-        .await?;
-
-        let images: Vec<MediaInfo> = frames
-            .iter()
-            .map(|frame| {
-                let size = frame.size();
-                MediaInfo {
-                    width: size.width,
-                    height: size.height,
-                }
-            })
-            .collect();
-        let plans = planner.plan(&images, budget)?;
-        if plans.len() != frames.len() {
-            return Err(multimodal!(
-                "number of image plans {} does not match number of media items {}",
-                plans.len(),
-                frames.len()
-            ));
+        if !support.spec.expands_by_size {
+            return Err(unsupported_expansion());
         }
 
-        let raw_and_hashes = frames
-            .iter()
-            .map(|frame| (frame.raw_bytes.clone(), format!("content:{}", frame.hash)))
-            .collect();
+        let mut frames = Vec::with_capacity(media_parts.len());
+        for input in self.media_tracker().fetch_images(media_parts).await? {
+            frames.push(self.decode_image_input(input, None).await?);
+        }
         let prepared = PreparedMedia::from_preprocessed(
             Modality::Image,
             support.placeholder.clone(),
-            plans.into_iter().map(|plan| plan.replacement).collect(),
+            self.image_replacements_by_size(support, &frames)?,
             Vec::new(),
         );
-        Ok((prepared, raw_and_hashes))
+        let ranges = expand_prompt_token_ids(prompt_token_ids, &[prepared])?
+            .remove(&Modality::Image)
+            .unwrap_or_default();
+        if ranges.len() != frames.len() {
+            bail_multimodal!(
+                "number of expanded image placeholders {} does not match number of images {}",
+                ranges.len(),
+                frames.len()
+            );
+        }
+        Ok(izip!(frames, uuids, ranges)
+            .map(|(frame, uuid, range)| EncodedImage {
+                bytes: frame.raw_bytes.clone(),
+                uuid,
+                mm_hash: format!("content:{}", frame.hash),
+                offset: range.offset,
+                length: range.length,
+            })
+            .collect())
     }
+
+    /// The replacements the spec would make from the images' preprocessed
+    /// batch, made from a batch that has their sizes but no tensors.
+    fn image_replacements_by_size(
+        &self,
+        support: &VisionModalitySupport,
+        frames: &[Arc<ImageFrame>],
+    ) -> Result<Vec<PromptReplacement>> {
+        let sizes: Vec<_> =
+            frames.iter().map(|frame| (frame.size().width, frame.size().height)).collect();
+        let token_counts = sizes
+            .iter()
+            .map(|&(width, height)| support.processor.calculate_num_tokens(width, height))
+            .collect::<std::result::Result<_, _>>()?;
+        let batch = PreprocessedEncoderInputs::new(
+            ndarray::ArrayD::<f32>::zeros(vec![0]),
+            token_counts,
+            sizes,
+        );
+        support
+            .spec
+            .prompt_replacements_for(&self.context, &batch)
+            .map_err(|error| match error {
+                // Some checkpoints of the spec need a field only preprocessing
+                // fills, such as LLaVA with a Pixtral tower.
+                Error::MultimodalSpec(ModelRegistryError::InvalidPreprocessedField { .. }) => {
+                    unsupported_expansion()
+                }
+                error => error,
+            })
+    }
+}
+
+/// The error for an image whose placeholder only preprocessing can expand.
+fn unsupported_expansion() -> Error {
+    Error::UnsupportedMultimodalContent("images of this model with a remote worker")
+}
+
+/// The caller's uuid for an image a remote worker preprocesses, which must need
+/// no more than its encoded bytes.
+fn encoded_image_uuid(part: &MediaContentPart) -> Result<Option<String>> {
+    let (uuid, max_long_side_pixel) = match part {
+        MediaContentPart::ImageUrl {
+            uuid,
+            max_long_side_pixel,
+            ..
+        }
+        | MediaContentPart::ImageBase64 {
+            uuid,
+            max_long_side_pixel,
+            ..
+        } => (uuid, *max_long_side_pixel),
+        MediaContentPart::ImageData { uuid, .. } => (uuid, None),
+        _ => {
+            return Err(Error::UnsupportedMultimodalContent(
+                "media other than images with a remote worker",
+            ));
+        }
+    };
+    if max_long_side_pixel.is_some() {
+        return Err(Error::UnsupportedMultimodalContent(
+            "max_long_side_pixel with a remote worker",
+        ));
+    }
+    Ok(uuid.clone())
 }

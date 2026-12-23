@@ -4,6 +4,7 @@
 use std::num::NonZeroU32;
 
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
+use vllm_llm::MmInputs;
 use vllm_text::{Prompt, TextDecodeOptions, TextRequest};
 
 use super::types::{GenerateOutputMode, GenerateRequest};
@@ -104,8 +105,7 @@ pub(super) fn prepare_generate_request(
     let text_request = TextRequest {
         request_id: ctx.request_id.clone(),
         prompt: Prompt::TokenIds(request.token_ids),
-        mm_features,
-        mm_raw: None,
+        mm_inputs: mm_features.map(MmInputs::Features),
         sampling_params,
         decode_options,
         intermediate: stream,

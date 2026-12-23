@@ -9,11 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
-use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
-use vllm_llm::PreExpandedMediaItem;
+use vllm_llm::MmInputs;
 
 use crate::error::{Error, Result};
 use crate::output::TextDecodeOptions;
@@ -255,20 +254,16 @@ impl SamplingParams {
 
 /// One raw text-generation request ready to be tokenized or sent directly to
 /// the engine.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TextRequest {
     /// Stable caller-supplied request ID.
     pub request_id: String,
     /// Prompt text or prompt token IDs for this request.
     pub prompt: Prompt,
-    /// Multimodal features prepared by a higher-level frontend. Raw text
+    /// Multimodal inputs prepared by a higher-level frontend. Raw text
     /// requests keep this empty; multimodal chat uses it with pre-tokenized
     /// prompt IDs.
-    pub mm_features: Option<MmFeatures>,
-    /// Pre-expanded raw media items prepared without pixel decoding for a
-    /// remote `Llm` implementation.
-    #[serde(skip)]
-    pub mm_raw: Option<Vec<PreExpandedMediaItem>>,
+    pub mm_inputs: Option<MmInputs>,
     /// User-facing sampling parameters accepted by `vllm-text`.
     pub sampling_params: SamplingParams,
     /// Incremental detokenization options for the response path.
@@ -285,23 +280,18 @@ pub struct TextRequest {
     /// Salt for prefix cache isolation in multi-user environments.
     pub cache_salt: Option<String>,
     /// Prompt-truncation policy resolved by the caller.
-    #[serde(default)]
     pub prompt_truncation: Option<PromptTruncation>,
     /// Whether to add special tokens (e.g. BOS) during prompt tokenization.
     pub add_special_tokens: bool,
     /// Override data parallel rank.
-    #[serde(default)]
     pub data_parallel_rank: Option<u32>,
     /// Stable session identity shared by related requests.
-    #[serde(default)]
     pub session_id: Option<String>,
     /// Optional orchestrator-originated KV hints.
-    #[serde(default)]
     pub kv_hints: Option<KvHintsEnvelope>,
     /// Reasoning-parser kwargs forwarded to engine-side structured output
     /// logic. The engine consults them only when it owns grammar activation;
     /// see [`Self::reasoning_ended`].
-    #[serde(default)]
     pub reasoning_parser_kwargs: ReasoningParserKwargs,
     /// Optional engine reasoning-gate override selected by a higher-level frontend.
     ///
@@ -309,16 +299,13 @@ pub struct TextRequest {
     /// the first generated token, so the engine masks and advances immediately
     /// instead of waiting for its reasoning parser. Unset for final-output-only
     /// grammars and for requests without a grammar.
-    #[serde(default)]
     pub reasoning_ended: Option<bool>,
     /// LoRA adapter selected for this request.
-    #[serde(default)]
     pub lora_request: Option<LoraRequest>,
     /// Wall-clock unix timestamp (seconds) when this request arrived at the
     /// frontend, stamped before render/tokenize to match Python's
     /// renderer-entry arrival_time. When unset, it is stamped before
     /// tokenization.
-    #[serde(default)]
     pub arrival_time: Option<f64>,
 }
 
@@ -328,8 +315,7 @@ impl TextRequest {
         Self {
             request_id: "test-request".to_string(),
             prompt: Prompt::Text("test".to_string()),
-            mm_features: None,
-            mm_raw: None,
+            mm_inputs: None,
             sampling_params: SamplingParams::default(),
             decode_options: TextDecodeOptions::default(),
             intermediate: true,
@@ -362,8 +348,7 @@ impl TextRequest {
         if let Some(salt) = self.cache_salt.as_deref() {
             validate_cache_salt(salt)?;
         }
-        if (self.mm_features.is_some() || self.mm_raw.is_some()) && self.prompt_truncation.is_some()
-        {
+        if self.mm_inputs.is_some() && self.prompt_truncation.is_some() {
             return Err(Error::TruncateUnsupportedWithMultimodal);
         }
         Ok(())

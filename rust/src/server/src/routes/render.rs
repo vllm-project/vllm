@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use vllm_chat::ChatRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
+use vllm_llm::MmInputs;
 use vllm_metrics::RenderRequestType;
 use vllm_text::{PreparedTextRequest, TextRequest};
 
@@ -129,10 +130,19 @@ fn lower_render_request(
     mm_payload: MmPayload,
 ) -> Result<GenerateRequest, ApiError> {
     let token_ids = prepared.generate_request.prompt_token_ids;
-    let features = (prepared.generate_request.mm_features)
-        .filter(|features| !features.is_empty())
-        .map(|features| MultiModalFeatures::from_prepared(features, mm_payload))
-        .transpose()?;
+    let features = match prepared.generate_request.mm_inputs {
+        Some(MmInputs::Features(features)) if !features.is_empty() => {
+            Some(MultiModalFeatures::from_prepared(features, mm_payload)?)
+        }
+        None | Some(MmInputs::Features(_)) => None,
+        // The rendered request has no field for them.
+        Some(MmInputs::Images(_)) => {
+            return Err(chat_request_error(
+                "failed to prepare render request",
+                vllm_chat::Error::UnsupportedMultimodalRenderer,
+            ));
+        }
+    };
     let mut text_request = prepared.text_request;
     let xargs = &mut text_request.sampling_params.vllm_xargs;
     let kv_transfer_params = hoist_transfer_params(xargs, "kv_transfer_params");

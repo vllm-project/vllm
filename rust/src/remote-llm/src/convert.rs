@@ -7,10 +7,9 @@ use std::num::NonZeroU32;
 
 use serde_json::Value;
 use uuid::Uuid;
-use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
 use vllm_llm::{
-    Error as LlmError, GenerateRequest, Logprobs, PositionLogprobs, PreExpandedMediaItem,
+    EncodedImage, Error as LlmError, GenerateRequest, Logprobs, MmInputs, PositionLogprobs,
     TokenLogprob,
 };
 use vllm_proto as pb;
@@ -39,12 +38,15 @@ pub(crate) fn to_grpc_request(
             )
         });
     let logprob_token_ids = sampling_params.logprob_token_ids.filter(|ids| !ids.is_empty());
-    let media = request
-        .mm_raw
-        .unwrap_or_default()
-        .into_iter()
-        .map(pre_expanded_media_to_proto)
-        .collect();
+    let media = match request.mm_inputs {
+        None => Vec::new(),
+        Some(MmInputs::Images(images)) => images.into_iter().map(image_to_proto).collect(),
+        Some(MmInputs::Features(_)) => {
+            return Err(LlmError::Unsupported {
+                field: "preprocessed multimodal features",
+            });
+        }
+    };
     let mut extra_args = sampling_params.extra_args.unwrap_or_default();
     let kv = pb::KvCacheParameters {
         cache_salt: request.cache_salt.unwrap_or_default(),
@@ -202,24 +204,20 @@ pub(crate) fn logprobs_from_proto(
     Ok(Some(Logprobs { positions }))
 }
 
-fn pre_expanded_media_to_proto(item: PreExpandedMediaItem) -> pb::MediaItem {
-    let modality = match item.modality {
-        MmModality::Image => pb::Modality::Image,
-        MmModality::Video => pb::Modality::Video,
-        MmModality::Audio => pb::Modality::Audio,
-    } as i32;
+fn image_to_proto(image: EncodedImage) -> pb::MediaItem {
+    // An empty wire uuid is no uuid.
+    let uuid = image.uuid.unwrap_or_default();
     pb::MediaItem {
-        modality,
+        modality: pb::Modality::Image as i32,
         source: Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
-            source: Some(pb::expanded_media::Source::RawBytes(item.bytes.to_vec())),
-            offset: item.placeholder.offset as u64,
-            length: item.placeholder.length as u64,
-            // A uuid keys the item instead of its bytes, and the worker rejects
-            // an item that carries both keys.
-            mm_hash: item.uuid.is_none().then_some(item.mm_hash),
+            source: Some(pb::expanded_media::Source::RawBytes(image.bytes.into())),
+            offset: image.offset as u64,
+            length: image.length as u64,
+            // The worker takes one key per item.
+            mm_hash: uuid.is_empty().then_some(image.mm_hash),
         })),
-        mime_type: item.mime_type.unwrap_or_default(),
-        uuid: item.uuid.unwrap_or_default(),
+        uuid,
+        ..Default::default()
     }
 }
 
@@ -258,8 +256,7 @@ mod tests {
             request_id: String::new(),
             prompt_token_ids: vec![1],
             sampling_params: Default::default(),
-            mm_features: None,
-            mm_raw: None,
+            mm_inputs: None,
             arrival_time: None,
             cache_salt: None,
             trace_headers: None,
@@ -406,70 +403,36 @@ mod tests {
     }
 
     #[test]
-    fn pre_expanded_media_encodes_raw_bytes_placeholder_and_content_hash() {
-        use vllm_engine_core_client::protocol::multimodal::PlaceholderRange;
-
-        let request = GenerateRequest {
-            mm_raw: Some(vec![
-                PreExpandedMediaItem {
-                    modality: MmModality::Image,
-                    bytes: vec![0x89, 0x50, 0x4e, 0x47].into(),
-                    mime_type: Some("image/png".to_owned()),
-                    uuid: None,
-                    mm_hash: "content:abc123".to_owned(),
-                    placeholder: PlaceholderRange {
-                        offset: 2,
-                        length: 4,
-                        is_embed: None,
-                    },
-                },
-                PreExpandedMediaItem {
-                    modality: MmModality::Image,
+    fn encoded_image_carries_one_key() {
+        let encode = |uuid: Option<&str>| {
+            let request = GenerateRequest {
+                mm_inputs: Some(MmInputs::Images(vec![EncodedImage {
                     bytes: vec![0xff, 0xd8].into(),
-                    mime_type: None,
-                    uuid: Some("caller-id".to_owned()),
-                    mm_hash: "content:def456".to_owned(),
-                    placeholder: PlaceholderRange {
-                        offset: 8,
-                        length: 3,
-                        is_embed: None,
-                    },
-                },
-            ]),
-            ..base_request()
+                    uuid: uuid.map(str::to_owned),
+                    mm_hash: "content:abc123".to_owned(),
+                    offset: 2,
+                    length: 4,
+                }])),
+                ..base_request()
+            };
+            to_grpc_request(Uuid::nil(), request).expect("encode request").media
+        };
+        let expected = |uuid: &str, mm_hash: Option<&str>| {
+            vec![pb::MediaItem {
+                modality: pb::Modality::Image as i32,
+                source: Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
+                    source: Some(pb::expanded_media::Source::RawBytes(vec![0xff, 0xd8])),
+                    offset: 2,
+                    length: 4,
+                    mm_hash: mm_hash.map(str::to_owned),
+                })),
+                uuid: uuid.to_owned(),
+                ..Default::default()
+            }]
         };
 
-        let grpc = to_grpc_request(Uuid::nil(), request).expect("encode request");
-        assert_eq!(grpc.media.len(), 2);
-
-        let first = &grpc.media[0];
-        assert_eq!(first.modality(), pb::Modality::Image);
-        assert_eq!(first.mime_type, "image/png");
-        // Content hash must never be placed in `uuid`.
-        assert!(first.uuid.is_empty());
-        assert_eq!(
-            first.source,
-            Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
-                source: Some(pb::expanded_media::Source::RawBytes(vec![
-                    0x89, 0x50, 0x4e, 0x47
-                ])),
-                offset: 2,
-                length: 4,
-                mm_hash: Some("content:abc123".to_owned()),
-            }))
-        );
-
-        let second = &grpc.media[1];
-        assert_eq!(second.uuid, "caller-id");
-        assert_eq!(
-            second.source,
-            Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
-                source: Some(pb::expanded_media::Source::RawBytes(vec![0xff, 0xd8])),
-                offset: 8,
-                length: 3,
-                // The uuid keys the item, and the worker takes only one key.
-                mm_hash: None,
-            }))
-        );
+        assert_eq!(encode(None), expected("", Some("content:abc123")));
+        assert_eq!(encode(Some("")), expected("", Some("content:abc123")));
+        assert_eq!(encode(Some("caller-id")), expected("caller-id", None));
     }
 }

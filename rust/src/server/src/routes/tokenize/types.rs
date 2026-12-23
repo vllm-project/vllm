@@ -59,8 +59,7 @@ impl TokenizeCompletionRequest {
         TextRequest {
             request_id,
             prompt: Prompt::Text(self.prompt),
-            mm_features: None,
-            mm_raw: None,
+            mm_inputs: None,
             sampling_params: SamplingParams::default(),
             decode_options: TextDecodeOptions::default(),
             intermediate: false,
