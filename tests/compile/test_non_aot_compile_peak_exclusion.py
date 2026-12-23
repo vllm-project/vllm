@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 
 from vllm.compilation.decorators import support_torch_compile
+from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config import (
     CompilationConfig,
     CompilationMode,
@@ -24,10 +25,8 @@ class _ToyCompiledMod(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         self.linear = nn.Linear(64, 64, bias=False)
-        self.forward_calls = 0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        self.forward_calls += 1
         # Allocate a 96 MiB activation temporary (> 64 MiB prior peak,
         # < 256 MiB compile spike) so the test verifies both halves:
         # compile spike excluded AND second profiling forward measured.
@@ -75,6 +74,20 @@ def test_non_aot_compile_excludes_compile_peak_and_preserves_forward_peak(
 
     monkeypatch.setattr(VllmBackend, "__call__", _spiking_backend_call)
 
+    # Count at the wrapper: a counter inside forward() is constant-folded by the
+    # guard-free compiled code and reads 1 however often the forward runs.
+    orig_wrapper_call = TorchCompileWithNoGuardsWrapper.__call__
+    wrapper_calls = 0
+
+    def _counting_wrapper_call(self, *args, **kwargs):
+        nonlocal wrapper_calls
+        wrapper_calls += 1
+        return orig_wrapper_call(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        TorchCompileWithNoGuardsWrapper, "__call__", _counting_wrapper_call
+    )
+
     with set_current_vllm_config(vllm_config):
         mod = _ToyCompiledMod(vllm_config=vllm_config).to("cuda")
         x = torch.randn((8, 64), device="cuda")
@@ -93,6 +106,7 @@ def test_non_aot_compile_excludes_compile_peak_and_preserves_forward_peak(
             assert out.shape == (8, 64)
 
         assert compile_calls >= 1
+        assert wrapper_calls == 2
         # Must reflect the 96 MiB forward peak (> 80 MiB, proving the second
         # forward ran after discard_peak) and exclude the 256 MiB compile spike.
         assert result.torch_peak_increase >= 80 * 1024 * 1024
@@ -100,6 +114,7 @@ def test_non_aot_compile_excludes_compile_peak_and_preserves_forward_peak(
 
         # Outside memory_profiling(), first call runs forward only once.
         mod_outside = _ToyCompiledMod(vllm_config=vllm_config).to("cuda")
+        wrapper_calls = 0
         out2 = mod_outside(x)
         assert out2.shape == (8, 64)
-        assert mod_outside.forward_calls == 1
+        assert wrapper_calls == 1
