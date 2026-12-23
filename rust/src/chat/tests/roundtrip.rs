@@ -9,8 +9,8 @@
 //!
 //! The tool-call fixture also snapshots the output grammars built by the initialized parser, one
 //! entry per distinct grammar with the rendered completion of every variant that builds it as a
-//! generation, as one file per model under `tests/grammar_replay/`. `grammar_replay.rs` replays
-//! these generations through the real XGrammar.
+//! generation, as one JSON Lines file per model under `tests/grammar_replay/`.
+//! `grammar_replay.rs` replays these generations through the real XGrammar.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -21,8 +21,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::{Stream, StreamExt as _, stream};
-use serde::ser::Error as _;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use serde_json_fmt::JsonFormat as JsonFmt;
 use vllm_chat::{
     AssistantContentBlock, AssistantMessage, AssistantMessageExt as _, AssistantToolCall,
@@ -1424,19 +1423,17 @@ fn incremental_decode_chunks(
     Ok(chunks)
 }
 
-/// Grammar replay cases of one model, replayed through the real XGrammar by
-/// `grammar_replay.py`.
+/// The model whose grammar replay cases `grammar_replay.py` replays through
+/// the real XGrammar: the first line of its grammar replay file, followed by
+/// one [`GrammarReplayCase`] per line.
 #[derive(Serialize)]
-struct GrammarReplayFile {
+struct GrammarReplayModel {
     /// Hugging Face model id whose tokenizer the replay loads.
     model_id: &'static str,
     /// Model vocabulary size, which sizes the XGrammar token mask.
     vocab_size: usize,
     /// Request stop set, passed to the matcher as `override_stop_tokens`.
-    #[serde(serialize_with = "serialize_one_line")]
     all_stop_token_ids: BTreeSet<u32>,
-    /// Distinct output grammars, in the order of the first variant building each.
-    grammars: Vec<GrammarReplayCase>,
 }
 
 /// One parser-built output grammar with the generations it must accept.
@@ -1455,19 +1452,7 @@ struct GrammarReplayGeneration {
     /// Generated completion text, without the stop token.
     completion: String,
     /// Generated token IDs presented to the matcher, ending with a stop token.
-    #[serde(serialize_with = "serialize_one_line")]
     generation_token_ids: Vec<u32>,
-}
-
-/// Serialize a token ID list on one line inside the pretty-printed file.
-fn serialize_one_line<S: Serializer>(
-    token_ids: &impl Serialize,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    let json = spaced_json_fmt().format_to_string(token_ids).map_err(S::Error::custom)?;
-    serde_json::value::RawValue::from_string(json)
-        .map_err(S::Error::custom)?
-        .serialize(serializer)
 }
 
 /// Directory of checked-in grammar replay files.
@@ -1484,7 +1469,7 @@ fn check_grammar_replay_file(
     results: Vec<(ToolCallMixVariant, RoundtripResult)>,
 ) -> Result<()> {
     let model_name = case.model_id.rsplit_once('/').map_or(case.model_id, |(_, name)| name);
-    let path = grammar_replay_dir().join(format!("{model_name}.json"));
+    let path = grammar_replay_dir().join(format!("{model_name}.jsonl"));
     let outline_path = path.with_extension("txt");
     let results = results
         .into_iter()
@@ -1588,15 +1573,19 @@ fn check_grammar_replay_file(
     }
     expect_test::expect_file![outline_path].assert_eq(&outline);
 
-    let file = GrammarReplayFile {
+    let model = GrammarReplayModel {
         model_id: case.model_id,
         vocab_size: backends.text_backend.model_vocab_size(),
         all_stop_token_ids,
-        grammars,
     };
-    let mut json = serde_json::to_string_pretty(&file)?;
-    json.push('\n');
-    expect_test::expect_file![path].assert_eq(&json);
+    // The model, then the distinct output grammars, in the order of the first
+    // variant building each, one JSON value per line.
+    let mut json_lines = serde_json::to_string(&model)? + "\n";
+    for case in &grammars {
+        json_lines += &serde_json::to_string(case)?;
+        json_lines.push('\n');
+    }
+    expect_test::expect_file![path].assert_eq(&json_lines);
 
     Ok(())
 }
