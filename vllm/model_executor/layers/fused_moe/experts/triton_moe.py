@@ -590,8 +590,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     topk_ids=topk_ids,
                     topk_weights=topk_weights,
                     expert_map=expert_map,
-                    w1=w1,
-                    w2=w2,
                     num_tokens=num_tokens,
                     top_k_num=top_k_num,
                     add_inputs=False,
@@ -627,8 +625,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     topk_ids=topk_ids,
                     topk_weights=topk_weights,
                     expert_map=expert_map,
-                    w1=w1,
-                    w2=w2,
                     num_tokens=num_tokens,
                     top_k_num=top_k_num,
                 )
@@ -777,8 +773,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     num_tokens_post_padded_lora=num_tokens_post_padded_lora,
                     token_lora_mapping=token_lora_mapping,
                     num_tokens=num_tokens,
-                    w1=w1,
-                    w2=w2,
                     top_k_num=top_k_num,
                     add_inputs=False,
                 )
@@ -805,8 +799,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     num_tokens_post_padded_lora=num_tokens_post_padded_lora,
                     token_lora_mapping=token_lora_mapping,
                     num_tokens=num_tokens,
-                    w1=w1,
-                    w2=w2,
                     top_k_num=top_k_num,
                 )
 
@@ -998,6 +990,19 @@ class TritonWNA16Experts(TritonExperts):
             block_shape=self.block_shape,
         )
 
+        lora_context = self._lora_context
+        if lora_context is not None:
+            lora_meta = self.apply_w13_lora(
+                lora_context,
+                y=intermediate_cache1,
+                x=hidden_states,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                expert_map=expert_map,
+                num_tokens=num_tokens,
+                top_k_num=top_k_num,
+            )
+
         self.activation(
             activation, intermediate_cache2, intermediate_cache1.view(-1, N)
         )
@@ -1032,5 +1037,18 @@ class TritonWNA16Experts(TritonExperts):
             num_input_tokens=num_tokens,
         )
 
-        # separate function is required for MoE + LoRA
+        if lora_context is not None:
+            self.apply_w2_lora(
+                lora_context,
+                y=intermediate_cache3,
+                x=intermediate_cache2,
+                topk_weights=topk_weights,
+                sorted_token_ids_lora=lora_meta[0],
+                expert_ids_lora=lora_meta[1],
+                num_tokens_post_padded_lora=lora_meta[2],
+                token_lora_mapping=lora_meta[3],
+                num_tokens=num_tokens,
+                top_k_num=top_k_num,
+            )
+
         self.moe_sum(intermediate_cache3, output)
