@@ -84,6 +84,24 @@ def transform_context_kv(
     keys = torch.empty((layers, rows, heads, dim), dtype=kv.dtype, device=kv.device)
     values = torch.empty_like(keys)
     if rows:
+        # The kernel reads all three tensors through flat contiguous offsets.
+        # A non-unit stride (e.g. a packed-cache view) would read the wrong
+        # elements, so materialize contiguous inputs first; no-op when already
+        # contiguous.
+        kv = kv.contiguous()
+        weight = weight.contiguous()
+        positions = positions.contiguous()
+        rope = rope.contiguous()
+        # `position` indexes the RoPE table without a bounds mask, so an
+        # out-of-range value would read past the table and feed garbage into
+        # the draft keys.
+        position_min = positions.min().item()
+        position_max = positions.max().item()
+        if position_min < 0 or position_max >= rope.shape[0]:
+            raise ValueError(
+                f'context positions must be in [0, {rope.shape[0]}), '
+                f'got [{position_min}, {position_max}]'
+            )
         _transform_context_kv_kernel[(triton.cdiv(rows, 4), layers * heads)](
             kv,
             weight,
