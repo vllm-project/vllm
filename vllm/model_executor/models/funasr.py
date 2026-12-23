@@ -3,7 +3,7 @@
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, cast
+from typing import TYPE_CHECKING, Annotated, cast
 
 import torch
 import torch.nn.functional as F
@@ -54,7 +54,6 @@ from vllm.multimodal.processing.processor import (
     MultiModalProcessingResult,
 )
 from vllm.transformers_utils.processor import cached_processor_from_config
-from vllm.transformers_utils.processors.funasr import FunASRFeatureExtractor
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
@@ -70,6 +69,9 @@ from .utils import (
     _merge_multimodal_embeddings,
     maybe_prefix,
 )
+
+if TYPE_CHECKING:
+    from vllm.transformers_utils.processors.funasr import FunASRFeatureExtractor
 
 logger = init_logger(__name__)
 
@@ -444,10 +446,15 @@ class EncoderLayer(nn.Module):
         self.norm1 = LayerNorm(size)
         self.norm2 = LayerNorm(size)
 
-    def forward(self, hidden_states: torch.Tensor):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: torch.Tensor | None = None,
+    ):
         residual = hidden_states
         hidden_states = self.norm1(hidden_states)
-        hidden_states = residual + self.self_attn(hidden_states, None, None)
+        hidden_states = residual + self.self_attn(hidden_states, cu_seqlens, max_seqlen)
         residual = hidden_states
         hidden_states = self.norm2(hidden_states)
         hidden_states = residual + self.feed_forward(hidden_states)
@@ -573,7 +580,15 @@ class Transformer(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, ilens: torch.Tensor):
         max_len = ilens.max()
-        hidden_states = hidden_states[:, :max_len, :]
+        hidden_states = self.downsample(hidden_states[:, :max_len, :])
+        olens = (ilens - 1) // self.k + 1
+
+        if self.blocks is not None:
+            for block in self.blocks:
+                hidden_states = block(hidden_states)
+        return hidden_states, olens
+
+    def downsample(self, hidden_states: torch.Tensor) -> torch.Tensor:
         batch_size, seq_len, dim = hidden_states.size()
         chunk_num = (seq_len - 1) // self.k + 1
         pad_num = chunk_num * self.k - seq_len
@@ -585,14 +600,7 @@ class Transformer(nn.Module):
         hidden_states, _ = self.linear1(hidden_states)
         hidden_states = self.relu(hidden_states)
         hidden_states, _ = self.linear2(hidden_states)
-
-        olens = None
-        olens = (ilens - 1) // self.k + 1
-
-        if self.blocks is not None:
-            for block in self.blocks:
-                hidden_states = block(hidden_states)
-        return hidden_states, olens
+        return hidden_states
 
 
 class FunASRAudioInputs(TensorSchema):
@@ -702,7 +710,10 @@ class FunASRProcessingInfo(BaseProcessingInfo):
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"audio": 1}
 
-    def get_feature_extractor(self, **kwargs: object) -> FunASRFeatureExtractor:
+    def get_feature_extractor(self, **kwargs: object) -> "FunASRFeatureExtractor":
+        # Imports torchaudio, which models reusing these layers should not need.
+        from vllm.transformers_utils.processors.funasr import FunASRFeatureExtractor
+
         hf_processor = self.get_hf_processor(**kwargs)
         feature_extractor = hf_processor.feature_extractor
         assert isinstance(feature_extractor, FunASRFeatureExtractor)
