@@ -1513,7 +1513,9 @@ def test_timeout_release_does_not_bypass_other_connector_deferral():
     assert output.finished_sending is None
 
     # Once the deferred save is released, the request may be freed.
-    scheduler.sub_connectors[1].options["hold_sends"] = []
+    deferred_connector = scheduler.sub_connectors[1]
+    assert isinstance(deferred_connector, RangeTransport)
+    deferred_connector.options["hold_sends"] = []
     output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=metadata)
     scheduler.update_connector_output(output)
     assert output.finished_sending == {"shared-req"}
