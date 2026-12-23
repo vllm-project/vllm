@@ -499,9 +499,11 @@ _register_fused_ep_loader()
 
 class FusedEpProbe:
     """Worker extension: whether every MoE layer has the fused-EP route, and
-    how many fused-EP launches this rank ran since the last check."""
+    how many fused-EP launches this rank ran since the last check, without and
+    with the shared expert's up projection."""
 
     _calls: int = 0
+    _with_up: int = 0
     _counted: bool = False
 
     def fused_ep_layers(self) -> bool:
@@ -510,35 +512,79 @@ class FusedEpProbe:
 
         model = self.model_runner.model  # ty: ignore[missing-attribute]
         if not FusedEpProbe._counted:
-            call = AkrFusedEp.__call__
+            call, with_up = AkrFusedEp.__call__, AkrFusedEp.with_shared_up
 
             def counted(self, *args, **kwargs):
                 FusedEpProbe._calls += 1
                 return call(self, *args, **kwargs)
 
+            def counted_with_up(self, *args, **kwargs):
+                FusedEpProbe._with_up += 1
+                return with_up(self, *args, **kwargs)
+
             AkrFusedEp.__call__ = counted
+            AkrFusedEp.with_shared_up = counted_with_up
             FusedEpProbe._counted = True
-        FusedEpProbe._calls = 0
+        FusedEpProbe._calls = FusedEpProbe._with_up = 0
         layers = [m for m in model.modules() if isinstance(m, ErgoMoE)]
         return bool(layers) and all(m.akr_fused_ep is not None for m in layers)
 
-    def fused_ep_calls(self) -> int:
-        return FusedEpProbe._calls
+    def fused_ep_calls(self) -> tuple[int, int]:
+        return FusedEpProbe._calls, FusedEpProbe._with_up
+
+
+def _shared_up_kernel() -> bool:
+    """Whether the installed amd_kernels' fused-EP launch takes the shared
+    expert's up projection."""
+    try:
+        from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import (  # noqa: E501
+            ExpertParallel,
+        )
+    except ImportError:
+        return False
+    return hasattr(ExpertParallel, "shared_up_weights")
+
+
+_MXFP8_REPLICA = {"ergo_fused_ep_prefill": True, "ergo_fused_ep_shared_mxfp8": True}
 
 
 # Ergo's released layout (MXFP4 experts, 256 experts: 32 a rank at EP8, the
 # shape amd_kernels' fused EP kernel is built for), one dense and one MoE
 # layer. Prompts of 515 tokens (65 rows a rank, not a multiple of 8) and 8201
-# (1026 rows a rank: past MAX_TOKENS = 1024, so chunked).
-_FUSED_EP_PROMPT_LENS = (515, 8201)
-
-
+# (1026 rows a rank: past MAX_TOKENS = 1024, so chunked); for the up projection
+# inside the launch 2397 (300 rows) and 8003 (1001).
 @gfx950_only
+@pytest.mark.parametrize(
+    "arms, prompt_lens, mean_gap",
+    [
+        (
+            [{"ergo_fused_ep_prefill": False}, {"ergo_fused_ep_prefill": True}],
+            [515, 8201],
+            MEAN_GAP,
+        ),
+        pytest.param(
+            [
+                _MXFP8_REPLICA | {"disabled_routes": ["moe_fused_ep_shared_up"]},
+                _MXFP8_REPLICA,
+            ],
+            [2397, 8003],
+            0.02,
+            marks=pytest.mark.skipif(
+                not _shared_up_kernel(),
+                reason="needs amd_kernels with the shared up projection in the launch",
+            ),
+        ),
+    ],
+    ids=["staged", "shared_up"],
+)
 @_spawned_multi_gpu_test(num_gpus=8)
-def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatch):
+def test_fused_ep_prefill_matches_staged(
+    vllm_runner, tmp_path: Path, monkeypatch, arms, prompt_lens, mean_gap
+):
     """TP8 + EP on Ergo's MoE shape: sharded prefill with `amd_kernels` fused
     EP (BF16 replicated shared expert) scores prompts as the staged path
-    (all-gather, experts, reduce-scatter) does."""
+    (all-gather, experts, reduce-scatter) does; and with an MXFP8 replica whose
+    up projection runs inside the fused launch, as with its own launches."""
     import json
 
     from tests.models.ergo.amd import mono_reference as M
@@ -555,13 +601,14 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
                 2, config["vocab_size"], (n,), generator=g
             ).tolist()
         )
-        for n in _FUSED_EP_PROMPT_LENS
+        for n in prompt_lens
     ]
     params = SamplingParams(
         max_tokens=1, temperature=0.0, prompt_logprobs=0, detokenize=False
     )
-    outputs = {}
-    for fused in (False, True):
+    outputs = []
+    for options in arms:
+        fused = options["ergo_fused_ep_prefill"]
         with vllm_runner(
             str(tmp_path),
             tensor_parallel_size=8,
@@ -570,7 +617,7 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
             worker_extension_cls=f"{__name__}.FusedEpProbe",
             skip_tokenizer_init=True,
             moe_backend="aiter",
-            kernel_config={"amd_kernels": {"ergo_fused_ep_prefill": fused}},
+            kernel_config={"amd_kernels": options},
             max_model_len=8320,
             max_num_batched_tokens=8320,
             enable_prefix_caching=False,
@@ -582,9 +629,12 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
             # One prompt a step: each step's rows a rank are its own case.
             outs = [llm.llm.generate([p], params)[0] for p in prompts]
             calls = llm.llm.collective_rpc("fused_ep_calls")
-            assert all((n > 0) is fused for n in calls), calls
-            outputs[fused] = _prompt_logprobs(outs)
-    _assert_close(outputs[False], outputs[True])
+            assert all((n + up > 0) is fused for n, up in calls), calls
+            # the one MoE layer's launch of each prompt
+            inside = len(prompts) if options == _MXFP8_REPLICA else 0
+            assert [up for _, up in calls] == [inside] * 8, calls
+            outputs.append(_prompt_logprobs(outs))
+    _assert_close(*outputs, mean_gap=mean_gap)
 
 
 class SharedPushProbe:

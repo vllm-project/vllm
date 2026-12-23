@@ -554,14 +554,16 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             and reason is None
             and isinstance(experts, ErgoAiterMxfp4Experts)
         ):
+            # before the route, whose launch can run its up projection
+            self.replicated_shared = ReplicatedSharedExpert.prepare(
+                self.shared_up_proj,
+                self.shared_down_proj,
+                self.shared_act_fn,
+                prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
+            )
             self.akr_fused_ep = AkrFusedEp.prepare(self, experts)
-            if self.akr_fused_ep is not None:
-                self.replicated_shared = ReplicatedSharedExpert.prepare(
-                    self.shared_up_proj,
-                    self.shared_down_proj,
-                    self.shared_act_fn,
-                    prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
-                )
+            if self.akr_fused_ep is None:
+                self.replicated_shared = None
 
     @property
     def _expert_slot_map(self) -> torch.Tensor | None:
@@ -710,6 +712,12 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             router_logits=router_logits,
             topk_indices_dtype=torch.int32,
         )
+        if self.akr_fused_ep.serves_shared_up(x.shape[0]):
+            assert self.replicated_shared is not None
+            routed, up = self.akr_fused_ep.with_shared_up(
+                x, topk_weights, topk_ids, self.eps
+            )
+            return routed, self.replicated_shared.down_rows(*up)
         routed = self.akr_fused_ep(x, topk_weights, topk_ids, self.eps)
         if self.replicated_shared is not None:
             shared = self.replicated_shared(x, self.shared_act_fn)

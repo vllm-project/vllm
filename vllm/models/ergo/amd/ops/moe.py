@@ -18,6 +18,10 @@ so one all-reduce yields whole rows for the per-expert norm; and the
   fused expert-parallel MoE (`moe.relu2_norm_expert_parallel`, BF16 combine)
   with replicated shared-expert weights (MXFP8 on CDNA4+ or BF16), removing
   both the TP all-gather and reduce-scatter around the MoE block.
+- `moe_fused_ep_shared_up`: at the row counts the entry names, that launch also
+  runs the up projection of an MXFP8 shared-expert replica, on the workgroups
+  that wait for the ranks' rows, in place of its quantize, GEMM and ReLU²
+  launches (+2 MiB per layer: the weight's scales in the launch's order).
 - `shared_ffn` / `dense_ffn`: the shared expert's and the layer-0 dense FFN's
   ReLU² MLP shard at decode sizes (`decoder/bf16_relu2_mlp_h8192`), on a copy
   of their weights in the kernel layout, in the linears' own format (BF16 or
@@ -55,6 +59,7 @@ ROUTES = AmdKernelsRoutes(
         "moe_experts",
         "moe_router",
         "moe_fused_ep",
+        "moe_fused_ep_shared_up",
         "shared_ffn",
         "dense_ffn",
         "shared_overlap",
@@ -62,6 +67,7 @@ ROUTES = AmdKernelsRoutes(
     ),
     needs={
         "moe_router": ("moe_experts",),
+        "moe_fused_ep_shared_up": ("moe_fused_ep",),
         "shared_overlap": ("moe_experts",),
         "shared_push": ("shared_overlap",),
     },
@@ -526,11 +532,14 @@ class AkrFusedEp:
         weights: Any,
         norm_scale: torch.Tensor,
         max_tokens: int,
+        shared_up: Any = None,
     ) -> None:
         self.runtime = runtime
         self.weights = weights
         self.norm_scale = norm_scale
         self.max_tokens = max_tokens
+        # the shared expert's up weight for `with_shared_up`, or None
+        self.shared_up = shared_up
 
     @classmethod
     def prepare(cls, moe, experts) -> "AkrFusedEp | None":
@@ -584,15 +593,39 @@ class AkrFusedEp:
         norm_scale = ep.all_gather(
             routed.expert_output_norm_scale.data.contiguous(), dim=0
         ).contiguous()
+        shared_up = cls._shared_up_weights(rt, moe, max_tokens)
         if first:
-            rt.warm_up(weights, fp8_return=False)
+            extra = {} if shared_up is None else {"shared_up": shared_up}
+            rt.warm_up(weights, fp8_return=False, **extra)
             logger.info_once(
                 "Ergo moe_fused_ep: ON (world=%d, epr=%d, max_chunk=%d, BF16 combine)",
                 ep.world_size,
                 epr,
                 max_tokens,
             )
-        return cls(rt, weights, norm_scale, max_tokens)
+        return cls(rt, weights, norm_scale, max_tokens, shared_up)
+
+    @staticmethod
+    def _shared_up_weights(rt: Any, moe, max_tokens: int) -> Any:
+        """The up weight of `moe`'s shared-expert replica in the launch's layout
+        (route `moe_fused_ep_shared_up`), or None."""
+        if not ROUTES.on("moe_fused_ep_shared_up"):
+            return None
+        shared, h = moe.replicated_shared, moe.hidden_size
+        # a method of the runtime, so not among `akr_glue`'s module entries
+        if not hasattr(rt, "shared_up_weights"):
+            reason = "not in this amd_kernels"
+        elif not rt.serves_shared_up(max_tokens):
+            reason = "not at this number of ranks"
+        elif shared is None or shared.up_mxfp8 is None:
+            reason = "no MXFP8 replica of the shared expert"
+        elif tuple(shared.up_mxfp8[0].shape) != (h, h):
+            reason = f"up weight {tuple(shared.up_mxfp8[0].shape)}"
+        else:
+            reason = None
+        if not covered("moe.relu2_norm_expert_parallel shared_up", reason):
+            return None
+        return rt.shared_up_weights(*shared.up_mxfp8)
 
     def serves(self, num_rows: int) -> bool:
         return num_rows >= FUSED_EP_MIN_ROWS_PER_RANK
@@ -633,6 +666,31 @@ class AkrFusedEp:
                 fp8_return=False,
             )
         return out
+
+    def serves_shared_up(self, m: int) -> bool:
+        return self.shared_up is not None and self.runtime.serves_shared_up(m)
+
+    def with_shared_up(
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """The routed output, and the shared expert's ReLU² rows as MXFP8
+        `(codes, scales)`, of one launch (`serves_shared_up`)."""
+        return self.runtime(
+            x,
+            None,
+            self.weights,
+            topk_weights,
+            topk_ids,
+            self.norm_scale,
+            eps,
+            rows_hint=x.shape[0],
+            fp8_return=False,
+            shared_up=self.shared_up,
+        )
 
 
 class ReplicatedSharedExpert:
@@ -743,7 +801,6 @@ class ReplicatedSharedExpert:
         act_fn: Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
         if self.up_mxfp8 is not None:
-            assert self.down_mxfp8 is not None
             from vllm._aiter_ops import rocm_aiter_ops
             from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
                 mxfp8_e4m3_quantize,
@@ -758,14 +815,20 @@ class ReplicatedSharedExpert:
                 torch.bfloat16,
             )
             act = act_fn(up)
-            aq, as_ = mxfp8_e4m3_quantize(act.contiguous())
-            return rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
-                aq,
-                self.down_mxfp8[0],
-                as_.view(torch.float8_e8m0fnu),
-                self.down_mxfp8[1],
-                torch.bfloat16,
-            )
+            return self.down_rows(*mxfp8_e4m3_quantize(act.contiguous()))
         assert self.up_bf16 is not None and self.down_bf16 is not None
         up = torch.ops.vllm.rocm_unquantized_gemm(x, self.up_bf16, None)
         return torch.ops.vllm.rocm_unquantized_gemm(act_fn(up), self.down_bf16, None)
+
+    def down_rows(self, codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+        """The MXFP8 down projection of ReLU² rows in MXFP8."""
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        assert self.down_mxfp8 is not None
+        return rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
+            codes,
+            self.down_mxfp8[0],
+            scales.view(torch.float8_e8m0fnu),
+            self.down_mxfp8[1],
+            torch.bfloat16,
+        )
