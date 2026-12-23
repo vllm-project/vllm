@@ -24,8 +24,6 @@ from vllm.v1.worker.utils import AttentionGroup
 
 
 class DefaultModelState(ModelState):
-    mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = None
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -47,15 +45,18 @@ class DefaultModelState(ModelState):
             self.model_config, model, self.rope_state, encoder_cache
         )
         self.mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = None
-        self.mm_prefix_clamp_sliding_window = any(
-            layer.mm_prefix_clamp_sliding_window
-            for layer in get_layers_from_vllm_config(vllm_config, Attention).values()
-        )
+        self.mm_prefix_clamp_sliding_window: bool | None = None
         if (
             self.model_config.supports_multimodal_inputs
             and self.model_config.is_mm_prefix_lm
         ):
             self.mm_prefix_ranges = {}
+            self.mm_prefix_clamp_sliding_window = any(
+                layer.mm_prefix_clamp_sliding_window
+                for layer in get_layers_from_vllm_config(
+                    vllm_config, Attention
+                ).values()
+            )
 
     def compute_mm_prefix_ranges(
         self, new_req_data: NewRequestData
