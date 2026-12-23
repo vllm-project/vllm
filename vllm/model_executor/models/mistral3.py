@@ -3,10 +3,12 @@
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Any, Literal, TypeAlias, cast
+from typing import Annotated, Any, Literal, TypeAlias, TypeGuard, cast
 
+import regex as re
 import torch
 import torch.nn as nn
+from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
 from transformers import BatchFeature, Mistral3Config, PixtralVisionConfig
 from transformers.models.pixtral import PixtralProcessor
 
@@ -43,6 +45,8 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.tokenizers.mistral import MistralTokenizer
+from vllm.transformers_utils.processor import cached_processor_from_config
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
@@ -243,6 +247,19 @@ class Mistral3HFEncoderInfo(PixtralHFEncoderInfo):
         return ncols, nrows
 
 
+# Tekken v15+ keeps image control tokens outside the ordinary BPE vocabulary.
+_TEKKEN_VERSION_WITH_PROTOCOL_CONTROL_TOKENS = 15
+
+
+def _uses_tekken_image_control_tokens(
+    tokenizer: object,
+) -> TypeGuard[MistralTokenizer]:
+    return (
+        isinstance(tokenizer, MistralTokenizer)
+        and tokenizer.version >= _TEKKEN_VERSION_WITH_PROTOCOL_CONTROL_TOKENS
+    )
+
+
 class Mistral3ProcessingInfo(BaseProcessingInfo):
     def get_hf_config(self) -> Mistral3Config:
         return self.ctx.get_hf_config(Mistral3Config)
@@ -267,6 +284,15 @@ class Mistral3ProcessingInfo(BaseProcessingInfo):
         return Mistral3HFEncoderInfo(self.get_hf_config(), image_size)
 
     def get_hf_processor(self, **kwargs: object) -> PixtralProcessor:
+        tokenizer = self.ctx.get_tokenizer()
+        if _uses_tekken_image_control_tokens(tokenizer):
+            merged_kwargs = self.ctx.get_merged_mm_kwargs(kwargs)
+            merged_kwargs.pop("tokenizer", None)
+            return cached_processor_from_config(
+                self.ctx.model_config,
+                processor_cls=PixtralProcessor,
+                **merged_kwargs,
+            )
         return self.ctx.get_hf_processor(PixtralProcessor, **kwargs)
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
@@ -318,6 +344,68 @@ class Mistral3DummyInputsBuilder(BaseDummyInputsBuilder):
 
 
 class Mistral3MultiModalProcessor(BaseMultiModalProcessor[Mistral3ProcessingInfo]):
+    def _postprocess_prompt(self, prompt: list[int]) -> list[int]:
+        """Restore raw image placeholders for Tekken v15+ prompts."""
+        tokenizer = self.info.get_tokenizer()
+        if not _uses_tekken_image_control_tokens(tokenizer):
+            return prompt
+
+        processor = self.info.get_hf_processor()
+        vocab = tokenizer.get_vocab()
+        image_token = getattr(processor, "image_token", None)
+        if not isinstance(image_token, str) or image_token not in vocab:
+            return prompt
+        if vocab[image_token] in prompt:
+            return prompt
+
+        raw_control_tokens = (
+            getattr(processor, "image_end_token", None),
+            getattr(processor, "image_break_token", None),
+            image_token,
+        )
+        control_token_strs = sorted(
+            (t for t in raw_control_tokens if isinstance(t, str) and t in vocab),
+            key=len,
+            reverse=True,
+        )
+        if not control_token_strs:
+            return prompt
+
+        tekken = tokenizer.tokenizer
+        num_special_tokens = tekken.num_special_tokens
+        control_ids = {token: vocab[token] for token in control_token_strs}
+        control_pattern = re.compile(
+            "(" + "|".join(re.escape(token) for token in control_token_strs) + ")"
+        )
+
+        def restore(run: list[int]) -> list[int]:
+            if not run:
+                return []
+            text = tekken.decode(run, special_token_policy=SpecialTokenPolicy.KEEP)
+            if not control_pattern.search(text):
+                return run
+            restored: list[int] = []
+            for segment in control_pattern.split(text):
+                if not segment:
+                    continue
+                if segment in control_ids:
+                    restored.append(control_ids[segment])
+                else:
+                    restored.extend(tekken.encode(segment, bos=False, eos=False))
+            return restored
+
+        restored_prompt: list[int] = []
+        run: list[int] = []
+        for token_id in prompt:
+            if token_id < num_special_tokens:
+                restored_prompt.extend(restore(run))
+                run = []
+                restored_prompt.append(token_id)
+            else:
+                run.append(token_id)
+        restored_prompt.extend(restore(run))
+        return restored_prompt
+
     def _postprocess_hf_mm_data(
         self,
         mm_data: Mapping[str, object],
@@ -524,10 +612,16 @@ class Mistral3ForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "multi_modal_projector"),
             )
 
+        text_architectures = (
+            ["Mistral4ForCausalLM"]
+            if getattr(config.text_config, "model_type", None) == "mistral4"
+            else None
+        )
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(
                 vllm_config=vllm_config,
                 hf_config=config.text_config,
+                architectures=text_architectures,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
 

@@ -1002,6 +1002,8 @@ steps:
   device: b200-k8s
   source_file_dependencies:
   - vllm/models/mistral/
+  - vllm/model_executor/models/mistral3.py
+  - vllm/model_executor/models/mistral4.py
   - tests/models/mistral/
   - tests/models/test_initialization.py
   - tests/models/registry.py
@@ -1024,6 +1026,8 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/models/mistral/
+      - vllm/model_executor/models/mistral3.py
+      - vllm/model_executor/models/mistral4.py
       - tests/models/mistral/
       - vllm/platforms/rocm.py
       commands:

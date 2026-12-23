@@ -172,6 +172,7 @@ _TEXT_GENERATION_MODELS = {
     ),
     "Ministral3ForCausalLM": ("mistral", "MistralForCausalLM"),
     "MistralForCausalLM": ("mistral", "MistralForCausalLM"),
+    "Mistral4ForCausalLM": ("mistral4", "Mistral4ForCausalLM"),
     "MistralLarge3ForCausalLM": ("mistral_large_3", "MistralLarge3ForCausalLM"),
     "MistralLarge4ForCausalLM": (
         "vllm.models.mistral.mistral_large4",
