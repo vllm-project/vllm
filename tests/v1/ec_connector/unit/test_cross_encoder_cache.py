@@ -3,18 +3,29 @@
 
 import ctypes
 import gc
+import struct
 import threading
 import time
 import weakref
-from unittest.mock import MagicMock
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+from vllm.config import MultiModalConfig
+from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+from vllm.distributed.ec_transfer.ec_connector.mooncake.config import MooncakeECConfig
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakeConnectorMetadata,
+    ECMooncakePushSpec,
     ECMooncakeWorkerMetadata,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake_ec_connector import (
+    ECMooncakeConnector,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
     backend as store_backend,
@@ -24,8 +35,10 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
     TensorSpec,
+    build_embedding_namespace,
     make_embedding_key,
 )
+from vllm.v1.core.sched.output import SchedulerOutput
 
 pytestmark = pytest.mark.cpu_test
 KEY = (
@@ -35,12 +48,65 @@ KEY = (
 SPEC = TensorSpec((2, 2), "torch.float32", 16)
 
 
+def test_push_shapes_follow_each_modality(monkeypatch):
+    """Each push is sized at its modality's measured encoder output width."""
+    from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler
+
+    monkeypatch.setattr(scheduler, "ensure_mooncake_available", lambda: None)
+    widths = {"image": 8192, "audio": 2048}
+    config = create_ec_vllm_config(ec_role="ec_producer", encoder_output_widths=widths)
+    request = SimpleNamespace(
+        request_id="mixed",
+        mm_features=[SimpleNamespace(identifier=m, modality=m) for m in widths],
+        get_num_encoder_embeds=lambda index: 2,
+        ec_transfer_params={
+            "consumer_zmq": "tcp://consumer:1234",
+            "ec_items": [{"mm_hash": m, "transfer_id": m} for m in widths],
+        },
+    )
+    instance = scheduler.ECMooncakeScheduler(config)
+    try:
+        for index in range(len(widths)):
+            instance.update_state_after_alloc(request, index)
+        metadata = instance.build_connector_meta(
+            SimpleNamespace(free_encoder_mm_hashes=[], preempted_req_ids=set())
+        )
+        assert isinstance(metadata, ECMooncakeConnectorMetadata)
+        assert [spec.shape for spec in metadata.pushes] == [(2, 8192), (2, 2048)]
+    finally:
+        instance.close()
+
+
+def test_embedding_key_combines_namespace_and_identifier():
+    config = create_ec_vllm_config(ec_role="ec_producer")
+    config.ec_transfer_config.ec_connector_extra_config.update(
+        embedding_cache_prefix="team@cache", embedding_model_identity="shared/model"
+    )
+    config.model_config.revision = "rev:1"
+    config.model_config.dtype = torch.float32
+    config.model_config.multimodal_config = None
+    assert make_embedding_key(build_embedding_namespace(config), "image@1") == (
+        "team@cache@embedding@model:shared/model@revision:rev:1"
+        "@encoder:encoder:default@dtype:torch.float32@protocol:v3@id:image@1"
+    )
+
+
+def test_shared_reuse_requires_content_stable_identifiers():
+    """Encoder-only cache-off rendering uses process-local counter identifiers."""
+    config = create_ec_vllm_config(ec_role="ec_producer")
+    config.ec_transfer_config.ec_connector = "ECMooncakeConnector"
+    config.ec_transfer_config.ec_connector_extra_config["cross_encoder_cache"] = True
+    config.model_config.multimodal_config = MultiModalConfig(mm_processor_cache_gb=0)
+    config.lora_config = None
+    with pytest.raises(ValueError, match="mm_processor_cache_gb"):
+        MooncakeECConfig.from_vllm_config(config)
+
+
 class MemoryStore:
     """Only the native boundary is faked; codec, resolver and publisher are real."""
 
     def __init__(self):
         self.objects: dict[str, bytes] = {}
-        self.read_keys: list[str] = []
         self.registered: dict[int, int] = {}
 
     def close(self):
@@ -65,7 +131,6 @@ class MemoryStore:
         return [0]
 
     def batch_get_into(self, keys, pointers, sizes):
-        self.read_keys.extend(keys)
         results = []
         for key, ptr, size in zip(keys, pointers, sizes, strict=True):
             assert any(
@@ -83,70 +148,14 @@ class MemoryStore:
         return results
 
 
-@pytest.mark.parametrize("mode", ["embedded", "standalone-store"])
-@pytest.mark.parametrize("offload", [False, True])
-def test_embedding_ssd_setup_is_local_to_ec(monkeypatch, mode, offload):
-    """EC retains SSD setup without changing the shared KV setup helper."""
-    import sys
-    from types import ModuleType
-
-    from vllm.distributed.mooncake_store import (
-        MooncakeStoreConfig,
-        setup_mooncake_store,
-    )
-
-    class NativeStore(MemoryStore):
-        def setup(self, *args, **kwargs):
-            self.setup_kwargs = kwargs
-            return 0
-
-    class ReplicateConfig:
-        pass
-
-    class ObjectDataType:
-        TENSOR = 1
-
-    native = NativeStore()
-    binding = ModuleType("mooncake.store")
-    monkeypatch.setattr(
-        binding, "MooncakeDistributedStore", lambda: native, raising=False
-    )
-    monkeypatch.setattr(binding, "ReplicateConfig", ReplicateConfig, raising=False)
-    monkeypatch.setattr(binding, "ObjectDataType", ObjectDataType, raising=False)
-    monkeypatch.setitem(sys.modules, "mooncake.store", binding)
-    config = MooncakeStoreConfig(
-        metadata_server="metadata",
-        master_server_address="master:50051",
-        protocol="tcp",
-        device_name="",
-        mode=mode,
-        enable_offload=offload,
-        tenant_id="ec-test",
-        global_segment_size=1024 if mode == "embedded" else 0,
-    )
-    monkeypatch.setattr(MooncakeStoreConfig, "load_from_config", lambda: config)
-    monkeypatch.setattr(store_client, "get_ip", lambda: "127.0.0.1")
-    client = store_client.create_mooncake_embedding_store_client()
-    try:
-        assert native.setup_kwargs.get("enable_ssd_offload", False) == (
-            mode == "embedded" and offload
-        )
-        assert native.setup_kwargs["tenant_id"] == "ec-test"
-        kv_native = NativeStore()
-        setup_mooncake_store(kv_native, config, "127.0.0.1")
-        assert "enable_ssd_offload" not in kv_native.setup_kwargs
-        assert kv_native.setup_kwargs["tenant_id"] == "ec-test"
-    finally:
-        client.close()
-
-
 @pytest.fixture
-def backend(request):
+def backend():
     instance = store_backend.MooncakeEmbeddingStoreBackend(
         store_client.MooncakeEmbeddingStoreClient(
-            MemoryStore(), read_buffer_bytes=1024, **getattr(request, "param", {})
+            MemoryStore(), read_buffer_bytes=1024
         ),
         KEY,
+        max_pending_items=32,
         max_pending_bytes=2 * 1024**3,
     )
     yield instance
@@ -182,9 +191,375 @@ def test_tensor_round_trip(backend):
     assert len(native.registered) == 2
 
 
+@pytest.mark.parametrize("capacity", [80, 120])
+def test_batch_reads_reuse_registration_without_aliasing_outputs(backend, capacity):
+    client, native = backend.store_client, backend.store_client.store
+    client._read_buffer_bytes = capacity
+    tensors = {key: torch.full((2, 2), float(i)) for i, key in enumerate("abc")}
+    for key, tensor in tensors.items():
+        client.put_tensor(key, tensor)
+    native.register_buffer = MagicMock(wraps=native.register_buffer)
+    native.unregister_buffer = MagicMock(wraps=native.unregister_buffer)
+    native.batch_get_into = MagicMock(wraps=native.batch_get_into)
+    expected = dict.fromkeys(tensors, SPEC)
+    first = client.load_tensors(expected, "cpu")
+    for key, tensor in tensors.items():
+        native.objects[key] = native.objects[key][:24] + struct.pack(
+            "<4f", *[tensor[0, 0].item() + 10] * 4
+        )
+    second = client.load_tensors(expected, "cpu")
+    assert all(torch.equal(first[key], tensor) for key, tensor in tensors.items())
+    assert all(torch.equal(second[key], tensor + 10) for key, tensor in tensors.items())
+    assert native.batch_get_into.call_count == (4 if capacity == 80 else 2)
+    native.register_buffer.assert_called_once()
+    native.unregister_buffer.assert_not_called()
+    client.close()
+    assert native.unregister_buffer.call_count == 2
+    assert not native.registered
+
+
+@pytest.mark.parametrize("mode", ["miss", "oversized"])
+def test_unloadable_inputs_do_not_allocate_staging(backend, mode):
+    client, native = backend.store_client, backend.store_client.store
+    client._read_buffer_bytes = 39
+    if mode == "oversized":
+        client.put_tensor(make_embedding_key(KEY, "a"), torch.ones(2, 2))
+    native.register_buffer = MagicMock(wraps=native.register_buffer)
+    assert not backend.resolve_inputs({"a": SPEC}, {}, "cpu")
+    assert client._read_buffer is None
+    if mode == "miss":
+        assert client._put_header is None
+        client.close()
+    native.register_buffer.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "results", [[40, -800], [40], [40, True], [[40], [40]], None, [40, 41]]
+)
+def test_unsafe_batch_result_retains_whole_staging(backend, results):
+    client, native = backend.store_client, backend.store_client.store
+    native.batch_get_into = MagicMock(return_value=results)
+    native.unregister_buffer = MagicMock(wraps=native.unregister_buffer)
+    for _ in range(2):
+        with pytest.raises(store_client.EmbeddingStoreError, match="unconfirmed"):
+            client.load_tensors(dict.fromkeys("ab", SPEC), "cpu")
+    native.batch_get_into.assert_called_once()
+    with pytest.raises(store_client.EmbeddingStoreError, match="unconfirmed"):
+        client.close()
+    native.unregister_buffer.assert_not_called()
+    assert client._read_buffer is client._unsafe_owners[0]
+
+
+@pytest.mark.parametrize("failure", ["allocation", "copy", "record", "completion"])
+def test_copy_failure_preserves_staging_lifetime(backend, failure):
+    """Emulate CUDA allocation/event boundaries without requiring a GPU."""
+    client = backend.store_client
+    for key in "ab":
+        client.put_tensor(key, torch.ones(2, 2))
+    allocate, copy = torch.empty, torch.Tensor.copy_
+    targets: list[torch.Tensor] = []
+    copies: list[torch.Tensor] = []
+    ready = MagicMock()
+    if failure == "record":
+        ready.record.side_effect = RuntimeError("record failure")
+    elif failure == "completion":
+        ready.synchronize.side_effect = RuntimeError("copy failure")
+
+    def allocate_on_cpu(*args, **kwargs):
+        is_target = kwargs.get("device") == torch.device("cuda")
+        if is_target and targets and failure == "allocation":
+            raise torch.OutOfMemoryError("allocation failure")
+        kwargs.update(device="cpu", pin_memory=False)
+        tensor = allocate(*args, **kwargs)
+        if is_target:
+            targets.append(tensor)
+        return tensor
+
+    def record_copy(target, source, **kwargs):
+        if copies and failure == "copy":
+            raise RuntimeError("copy failure")
+        copies.append(target)
+        return copy(target, source, **kwargs)
+
+    with (
+        patch.object(torch, "empty", side_effect=allocate_on_cpu),
+        patch.object(torch, "Event", return_value=ready),
+        patch.object(torch.accelerator, "current_stream"),
+        patch.object(torch.Tensor, "copy_", new=record_copy),
+        pytest.raises(RuntimeError, match="allocation failure|unconfirmed"),
+    ):
+        client.load_tensors(dict.fromkeys("ab", SPEC), "cuda")
+    if failure == "allocation":
+        assert not copies and not client._poisoned
+    else:
+        assert len(copies) == (1 if failure == "copy" else 2)
+        assert client._poisoned
+        assert any(owner is client._read_buffer for owner in client._unsafe_owners)
+        assert any(owner is ready for owner in client._unsafe_owners)
+        assert all(
+            any(owner is target for owner in client._unsafe_owners)
+            for target in targets
+        )
+        with pytest.raises(store_client.EmbeddingStoreError, match="unconfirmed"):
+            client.close()
+
+
+def test_non_matrix_output_is_rejected_before_registration(backend):
+    client = backend.store_client
+    client.store.register_buffer = MagicMock()
+    with pytest.raises(store_client.EmbeddingStoreOperationError, match="2D"):
+        client.put_tensor(make_embedding_key(KEY, "a"), torch.ones(2, 2, 2))
+    client.store.register_buffer.assert_not_called()
+
+
+def make_worker(backend, monkeypatch):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import (
+        ECMooncakeWorker,
+    )
+
+    worker = object.__new__(ECMooncakeWorker)
+    worker.is_producer = True
+    worker.is_consumer = False
+    worker._output_store = backend
+    worker._store_loader = None
+    worker._store_read_results = {}
+    worker._store_copy_done = set()
+    worker._buffer_device = "cpu"
+    worker._producer_pushes = MagicMock()
+    worker._producer_pushes.reserve.return_value = (MagicMock(), True)
+    worker._producer_pushes.poll.return_value = []
+    worker._producer_pushes.cancel_requests.return_value = []
+    worker._producer_pushes.pending = False
+    worker._producer_pushes.needs_source.return_value = False
+    worker._control_executor = MagicMock()
+    worker._consumer_memory = MagicMock()
+    worker._consumer_memory.drain_reclaimed.return_value = set()
+    worker._completed_loads = set()
+    worker._failed_loads = set()
+    worker._failed_saves = set()
+    worker._push_ready = threading.Event()
+    monkeypatch.setattr(worker, "_flush_pending_pushes", MagicMock())
+    monkeypatch.setattr(worker, "_bind_push_source", MagicMock())
+    connector = object.__new__(ECMooncakeConnector)
+    connector._worker = worker
+    connector._role = ECConnectorRole.WORKER
+    connector._is_producer = True
+    connector._is_consumer = False
+    connector._connector_metadata = None
+    return connector
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "miss",
+        "legacy",
+        "hit",
+        "partial",
+        "get-failure",
+        "short-data",
+        "lease-expired",
+        "registration-failure",
+    ],
+)
+def test_reuse_pipeline(backend, mode, monkeypatch):
+    from vllm.multimodal.inputs import (
+        MultiModalFeatureSpec,
+        MultiModalKwargsItem,
+        PlaceholderRange,
+    )
+    from vllm.v1.worker.gpu.ec_connector import ActiveECConnector
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+    from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
+    from vllm.v1.worker.gpu.model_states.interface import ModelState
+
+    native = backend.store_client.store
+    values = {"a": 1.0, "b": 2.0, "c": 3.0}
+    if mode == "legacy":
+        old_namespace = KEY.replace("@protocol:v3", "@protocol:v2")
+        for key in "abc":
+            native.objects[make_embedding_key(old_namespace, key)] = b"old format"
+    if mode == "partial":
+        hits = {"a", "c"}
+    elif mode not in ("miss", "legacy"):
+        hits = set("abc")
+    else:
+        hits = set()
+    for key in hits:
+        backend.store_client.put_tensor(
+            make_embedding_key(KEY, key), torch.full((2, 2), values[key])
+        )
+    if mode == "short-data":
+        key = make_embedding_key(KEY, "b")
+        native.objects[key] = native.objects[key][:-1]
+        hits.remove("b")
+    if mode in ("get-failure", "lease-expired"):
+        read = native.batch_get_into
+
+        def failed_read(keys, pointers, sizes):
+            results = read(keys, pointers, sizes)
+            results[keys.index(make_embedding_key(KEY, "b"))] = (
+                -707 if mode == "lease-expired" else -704
+            )
+            return results
+
+        native.batch_get_into = failed_read
+        hits.remove("b")
+    if mode == "registration-failure":
+        native.register_buffer = MagicMock(return_value=-500)
+        hits.clear()
+    connector = make_worker(backend, monkeypatch)
+    metadata = ECMooncakeConnectorMetadata(
+        store_candidates=dict.fromkeys("abc", SPEC),
+        pushes=[
+            ECMooncakePushSpec(
+                mm_hash=k,
+                shape=(2, 2),
+                dtype="float32",
+                nbytes=16,
+                consumer_zmq="ipc:///tmp/test",
+                transfer_id=k,
+                request_id="req",
+            )
+            for k in "abc"
+        ],
+    )
+    cache = EncoderCache()
+    cache.mm_features["req"] = [
+        MultiModalFeatureSpec(
+            data=MultiModalKwargsItem({}),
+            modality="image",
+            identifier=k,
+            mm_position=PlaceholderRange(offset=i * 2, length=2),
+        )
+        for i, k in enumerate("abc")
+    ]
+    runner = EncoderRunner(
+        model=None,
+        max_num_tokens=8,
+        hidden_size=2,
+        encoder_cache=cache,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    runner.enable_timing = False
+    missing = [k for k in "abc" if k not in hits]
+    runner.execute_mm_encoder = MagicMock(
+        return_value=[torch.full((2, 2), values[k] + 10) for k in missing]
+    )
+    state = SimpleNamespace(encoder_runner=runner, encoder_cache=cache)
+    with patch(
+        "vllm.v1.worker.gpu.ec_connector.get_ec_transfer", return_value=connector
+    ):
+        adapter = ActiveECConnector(SimpleNamespace(), cache.encoder_outputs)
+    with adapter.maybe_get_output(
+        SimpleNamespace(ec_connector_metadata=metadata, finished_req_ids=set())
+    ) as output:
+        assert runner.prepare_mm_inputs({"req": [0, 1, 2]})[0] == missing
+        ModelState.execute_mm_encoder(state, {"req": [0, 1, 2]})
+    assert runner.execute_mm_encoder.call_count == bool(missing)
+    assert output is not None
+    assert isinstance(output.ec_connector_worker_meta, ECMooncakeWorkerMetadata)
+    assert output.ec_connector_worker_meta.pending_saves is False
+    assert all(
+        torch.equal(
+            cache.encoder_outputs[k],
+            torch.full((2, 2), values[k] + (0 if k in hits else 10)),
+        )
+        for k in "abc"
+    )
+    assert {
+        c.args[1] for c in connector._worker._bind_push_source.call_args_list
+    } == set("abc")
+    backend.shutdown()
+    assert not native.registered
+    if mode in ("miss", "legacy"):
+        other = store_backend.MooncakeEmbeddingStoreBackend(
+            store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=1024),
+            KEY,
+            max_pending_items=32,
+            max_pending_bytes=2 * 1024**3,
+        )
+        try:
+            loaded: dict[str, torch.Tensor] = {}
+            assert other.resolve_inputs(
+                dict.fromkeys("abc", SPEC),
+                loaded,
+                "cpu",
+            ) == set("abc")
+            assert all(torch.equal(loaded[k], cache.encoder_outputs[k]) for k in "abc")
+        finally:
+            other.shutdown()
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    ["revision", "shape", "dtype", "magic", "short-header", "short-data", "long-data"],
+)
+def test_incompatible_output_is_a_miss(backend, mismatch):
+    key = make_embedding_key(KEY, "a")
+    dtype = torch.float16 if mismatch == "dtype" else torch.float32
+    backend.store_client.put_tensor(key, torch.ones(2, 2, dtype=dtype))
+    if mismatch == "revision":
+        backend.namespace = KEY.replace("@revision:revision", "@revision:other")
+    objects = backend.store_client.store.objects
+    if mismatch == "magic":
+        objects[key] = b"\0" * 4 + objects[key][4:]
+    elif mismatch == "short-header":
+        objects[key] = objects[key][:23]
+    elif mismatch == "short-data":
+        objects[key] = objects[key][:-1]
+    elif mismatch == "long-data":
+        objects[key] += b"extra"
+    expected = replace(SPEC, shape=(4, 1)) if mismatch == "shape" else SPEC
+    outputs: dict[str, torch.Tensor] = {}
+    assert not backend.resolve_inputs({"a": expected}, outputs, "cpu")
+    assert not outputs
+    tensor = torch.ones(2, 2)
+    backend.store_client.put_tensor(
+        make_embedding_key(backend.namespace, "valid"), tensor
+    )
+    assert backend.resolve_inputs({"valid": SPEC}, outputs, "cpu") == {"valid"}
+    assert torch.equal(outputs["valid"], tensor)
+    assert len(backend.store_client.store.registered) == 2
+
+
+def test_partial_registration_rejection_releases_publication(backend):
+    """A rejected header registration must not prevent a later publication."""
+    native = backend.store_client.store
+    register = native.register_buffer
+    put = native.batch_put_from_multi_buffers
+    native.register_buffer = lambda addr, size: (
+        -500 if size == 24 else register(addr, size)
+    )
+    native.batch_put_from_multi_buffers = MagicMock()
+    tensor = torch.ones(2, 2)
+    owner = weakref.ref(tensor)
+    assert backend._enqueue_save("a", tensor)
+    storage_owner = weakref.ref(tensor.untyped_storage())
+    future = backend._pending["a"][0]
+    backend.submit_deferred(["a"])
+    with pytest.raises(store_client.EmbeddingStoreOperationError, match="register"):
+        future.result(timeout=5)
+    del tensor
+    gc.collect()
+    assert owner() is None and not native.registered
+    native.batch_put_from_multi_buffers.assert_not_called()
+    backend.prepare_saves({})
+    backend.resolve_inputs({}, {}, "cpu")
+    assert backend._pending_bytes == 0
+    gc.collect()
+    assert storage_owner() is None  # The failed Future is still alive.
+    assert backend.store_client._put_header is None
+    native.register_buffer = register
+    native.batch_put_from_multi_buffers = put
+    backend.store_client.put_tensor("retry", torch.ones(2, 2))
+    assert len(native.registered) == 1
+
+
 @pytest.mark.parametrize(
     "operation",
-    ["put", "rejected-put"],
+    ["read-unregister", "header-unregister", "put", "rejected-put", "unregister"],
 )
 def test_native_io_owners(backend, operation):
     """Uncertain I/O retains owners; completed rejection frees them even via Future."""
@@ -194,14 +569,31 @@ def test_native_io_owners(backend, operation):
     tensor = torch.ones(2, 2)
     owner = weakref.ref(tensor)
     rejected = operation == "rejected-put"
-    native.batch_put_from_multi_buffers = MagicMock(
-        return_value=[-1700 if rejected else -800]
-    )
-    assert backend._enqueue_save("a", tensor)
-    future = backend._pending["a"][0]
-    backend.submit_deferred(["a"])
-    with pytest.raises(store_client.EmbeddingStoreError):
-        future.result(timeout=5)
+    if operation in ("read-unregister", "header-unregister"):
+        key = make_embedding_key(KEY, "a")
+        client.put_tensor(key, tensor)
+        if operation == "read-unregister":
+            client.load_tensors({key: SPEC}, "cpu")
+        native.unregister_buffer = MagicMock(return_value=-500)
+        with pytest.raises(store_client.EmbeddingStoreError, match="unregister"):
+            client.close()
+        owner = weakref.ref(
+            client._read_buffer
+            if operation == "read-unregister"
+            else client._put_header
+        )
+    else:
+        if operation == "unregister":
+            native.unregister_buffer = MagicMock(return_value=-500)
+        else:
+            native.batch_put_from_multi_buffers = MagicMock(
+                return_value=[-1700 if rejected else -800]
+            )
+        assert backend._enqueue_save("a", tensor)
+        future = backend._pending["a"][0]
+        backend.submit_deferred(["a"])
+        with pytest.raises(store_client.EmbeddingStoreError):
+            future.result(timeout=5)
     del tensor
     gc.collect()
     if rejected:
@@ -228,9 +620,39 @@ def test_native_io_owners(backend, operation):
             client.close()
 
 
+def test_publication_budget_charges_and_releases_backing_storage(backend):
+    tensor = torch.arange(16, dtype=torch.float32)[:4].view(2, 2)
+    owner = weakref.ref(tensor)
+    backend.max_pending_items = 1
+    backend.max_pending_bytes = tensor.nbytes
+    assert not backend._enqueue_save("a", tensor)
+    backend.max_pending_bytes = 64
+    assert backend._enqueue_save("a", tensor)
+    future = backend._pending["a"][0]
+    storage_owner = weakref.ref(tensor.untyped_storage())
+    assert not backend._enqueue_save("b", tensor)
+    del tensor
+    gc.collect()
+    backend.reap()  # The final step-end poll precedes publication completion.
+    assert owner() is not None
+    backend.submit_deferred(["a"])
+    future.result(timeout=5)
+    assert owner() is None and storage_owner() is not None
+
+    def load_after_reaping(*args):
+        assert not backend._pending and backend._pending_bytes == 0
+        assert storage_owner() is None
+        return {}
+
+    backend.prepare_saves({"b": SPEC})
+    with patch.object(backend.store_client, "load_tensors", load_after_reaping):
+        assert not backend.resolve_inputs({"b": SPEC}, {}, "cpu")
+
+
 @pytest.mark.parametrize("rejected", [False, True])
 def test_shared_storage_budget_is_released_after_last_publication(backend, rejected):
     batch = torch.arange(16, dtype=torch.float32).view(4, 4)
+    backend.max_pending_items = 2
     backend.max_pending_bytes = batch.nbytes
     assert backend._enqueue_save("a", batch[:2])
     assert backend._enqueue_save("b", batch[2:])
@@ -238,6 +660,7 @@ def test_shared_storage_budget_is_released_after_last_publication(backend, rejec
     last = backend._pending["b"][0]
     assert backend._pending_bytes == batch.nbytes
     assert not backend._enqueue_save("a", batch[:2])
+    assert not backend._enqueue_save("extra", batch[:1])
     if rejected:
         first.set_exception(store_client.EmbeddingStoreOperationError("rejected"))
     else:
@@ -256,30 +679,90 @@ def test_shared_storage_budget_is_released_after_last_publication(backend, rejec
     assert backend._pending_bytes == 0
 
 
-def _store_request(request_id, expected):
-    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
-    from vllm.sampling_params import SamplingParams
-    from vllm.v1.request import Request
+@pytest.mark.parametrize("shared_storage", [False, True])
+def test_completion_race_preserves_failure_and_reclaims_other_items(
+    backend, shared_storage
+):
+    class RacingFuture(Future[None]):
+        def done(self):
+            observed = super().done()
+            if not observed:
+                self.set_exception(store_client.EmbeddingStoreError("uncertain"))
+            return observed
 
-    offset = 0
-    features = []
-    for identifier, spec in expected.items():
-        features.append(
-            MultiModalFeatureSpec(
-                data=None,
-                modality="image",
-                identifier=identifier,
-                mm_position=PlaceholderRange(offset=offset, length=spec.shape[0]),
-            )
-        )
-        offset += spec.shape[0]
-    return Request(
-        request_id,
-        [1] * max(offset, 1),
-        SamplingParams(max_tokens=1),
-        None,
-        mm_features=features,
+    racing = RacingFuture()
+    other: Future[None] = Future()
+    tensor = torch.ones(2, 2)
+    other_tensor = tensor[:1] if shared_storage else torch.ones(2, 2)
+    with patch.object(store_backend, "Future", side_effect=[racing, other]):
+        assert backend._enqueue_save("race", tensor)
+        assert backend._enqueue_save("other", other_tensor)
+    backend.reap()
+    assert backend._pending_bytes == (16 if shared_storage else 32)
+    other.set_result(None)
+    with pytest.raises(store_client.EmbeddingStoreError):
+        backend.reap()
+    assert backend._pending_bytes == 16
+    with pytest.raises(store_client.EmbeddingStoreError):
+        backend._enqueue_save("later", torch.ones(2, 2))
+
+
+def test_readiness_and_shutdown_do_not_block_p2p_completion(backend, monkeypatch):
+    ready, waiting, entered = [threading.Event() for _ in range(3)]
+
+    original = backend._executor.shutdown
+
+    def closing(*args, **kwargs):
+        entered.set()
+        return original(*args, **kwargs)
+
+    native = backend.store_client.store
+
+    def close_store():
+        assert ready.is_set() and not native.registered
+        assert backend._pending_bytes == 0
+        return 0
+
+    native.close = MagicMock(side_effect=close_store)
+    put = native.batch_put_from_multi_buffers
+
+    def waiting_put(*args):
+        waiting.set()
+        assert ready.wait(5)
+        assert backend.store_client._put_header is not None and native.registered
+        return put(*args)
+
+    native.batch_put_from_multi_buffers = waiting_put
+    connector = make_worker(backend, monkeypatch)
+    connector.bind_connector_metadata(
+        ECMooncakeConnectorMetadata(store_candidates={"a": SPEC})
     )
+    cache: dict[str, torch.Tensor] = {}
+    with (
+        patch.object(
+            store_backend, "_record_tensor_ready_event", return_value=MagicMock()
+        ),
+        patch.object(backend._executor, "shutdown", side_effect=closing),
+        ThreadPoolExecutor(max_workers=1) as closer,
+    ):
+        connector.start_save_caches(encoder_cache=cache)
+        cache["a"] = torch.arange(4, dtype=torch.float32).view(2, 2)
+        connector.save_caches(cache, "a")
+        assert connector.build_connector_worker_meta().pending_saves is False
+        assert waiting.wait(5) and not backend.store_client.store.objects
+        close = closer.submit(backend.shutdown)
+        try:
+            assert entered.wait(5) and not close.done()
+            assert not backend._enqueue_save("late", torch.ones(2, 2))
+        finally:
+            ready.set()
+        close.result(timeout=5)
+    native.close.assert_called_once_with()
+    assert not backend.store_client.store.registered and backend._pending_bytes == 0
+
+    assert backend.store_client.store.objects[make_embedding_key(KEY, "a")][
+        24:
+    ] == struct.pack("<4f", 0, 1, 2, 3)
 
 
 @pytest.fixture
@@ -291,7 +774,8 @@ def store_admission_scheduler(monkeypatch, request):
 
     class ExistingStore(MemoryStore):
         def batch_is_exist(self, keys):
-            return [1] * len(keys)
+            hit = request.node.callspec.params["outcome"] != "lookup-miss"
+            return [int(hit)] * len(keys)
 
     monkeypatch.setattr(
         scheduler,
@@ -317,28 +801,7 @@ def store_admission_scheduler(monkeypatch, request):
         instance.close()
 
 
-def _empty_store_step():
-    from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-
-    return SchedulerOutput(
-        scheduled_new_reqs=[],
-        scheduled_cached_reqs=CachedRequestData.make_empty(),
-        num_scheduled_tokens={},
-        total_num_scheduled_tokens=0,
-        scheduled_spec_decode_tokens={},
-        scheduled_encoder_inputs={},
-        finished_req_ids=set(),
-        free_encoder_mm_hashes=[],
-    )
-
-
-@pytest.mark.parametrize(
-    "disable_chunking,a_offset,warm_cache",
-    [(False, 576, False), (True, 574, False), (False, 576, True)],
-)
-def test_core_scheduler_loads_only_this_steps_images(
-    monkeypatch, disable_chunking, a_offset, warm_cache
-):
+def test_core_scheduler_loads_only_this_steps_images(monkeypatch):
     """Text-only steps do no Store I/O; an A load never reserves future B."""
     from tests.v1.core.utils import create_requests, create_scheduler
     from vllm.config import ECTransferConfig
@@ -377,7 +840,6 @@ def test_core_scheduler_loads_only_this_steps_images(
         max_num_seqs=8,
         max_num_batched_tokens=576,
         max_model_len=4096,
-        disable_chunked_mm_input=disable_chunking,
         use_ec_connector=config,
         ec_role="ec_producer",
     )
@@ -387,8 +849,8 @@ def test_core_scheduler_loads_only_this_steps_images(
         mm_hashes_list=[["a", "b"]],
         mm_positions=[
             [
-                PlaceholderRange(offset=a_offset, length=4),
-                PlaceholderRange(offset=a_offset + 1152, length=4),
+                PlaceholderRange(offset=576, length=4),
+                PlaceholderRange(offset=1728, length=4),
             ]
         ],
     )
@@ -396,42 +858,23 @@ def test_core_scheduler_loads_only_this_steps_images(
     manager = scheduler.encoder_cache_manager
     try:
         first = scheduler.schedule()
-        assert first.num_scheduled_tokens[request.request_id] == a_offset
+        assert first.num_scheduled_tokens[request.request_id] == 576
         assert isinstance(first.ec_connector_metadata, ECMooncakeConnectorMetadata)
         assert not first.ec_connector_metadata.store_loads
         assert not native.queries
         assert not manager.num_embeds_by_hash
 
-        if warm_cache:
-            image = TensorSpec(
-                (manager.cache_size, 2), "torch.float16", 4 * manager.cache_size
-            )
-            seed = _store_request("seed", {"old": image})
-            assert manager.can_allocate(seed, 0, manager.cache_size, 0)
-            manager.allocate(seed, 0)
-            manager.free(seed)
-
-        (sharer,) = create_requests(
-            num_requests=1,
-            num_tokens=32,
-            mm_hashes_list=[["a"]],
-            mm_positions=[[PlaceholderRange(offset=0, length=4)]],
-            req_ids=["sharer"],
-        )
         (other,) = create_requests(num_requests=1, num_tokens=8, req_ids=["other"])
-        scheduler.add_request(sharer)
         scheduler.add_request(other)
         second = scheduler.schedule()
         assert isinstance(second.ec_connector_metadata, ECMooncakeConnectorMetadata)
         loads = second.ec_connector_metadata.store_loads
         assert [spec.identifier for spec in loads.values()] == ["a"]
         assert request.request_id not in second.num_scheduled_tokens
-        assert sharer.request_id not in second.num_scheduled_tokens
         assert second.num_scheduled_tokens[other.request_id] == 8
         assert set(manager.num_embeds_by_hash) == {"a"}
         assert manager.num_free_slots == manager.cache_size - 4
         assert [len(query) for query in native.queries] == [1]
-        scheduler.finish_requests(sharer.request_id, RequestStatus.FINISHED_ABORTED)
         scheduler.finish_requests(other.request_id, RequestStatus.FINISHED_ABORTED)
 
         scheduler.ec_connector.update_connector_output(
@@ -458,14 +901,18 @@ def test_core_scheduler_loads_only_this_steps_images(
         scheduler.shutdown()
 
 
-@pytest.mark.parametrize("outcome", ["hit", "miss", "cancel", "unsafe"])
+@pytest.mark.parametrize(
+    "outcome", ["hit", "lookup-miss", "miss", "cancel", "shared-cancel", "unsafe"]
+)
 def test_demand_read_preserves_reservations_until_completion(
     store_admission_scheduler, outcome
 ):
     """Pending GET holds capacity; completion copies bytes or safely refunds."""
+    from tests.v1.core.utils import create_requests
     from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (  # noqa: E501
         StoreLoadWorker,
     )
+    from vllm.multimodal.inputs import PlaceholderRange
     from vllm.v1.outputs import ECConnectorOutput
 
     entered, finish = threading.Event(), threading.Event()
@@ -486,23 +933,45 @@ def test_demand_read_preserves_reservations_until_completion(
     client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=80)
     loader = StoreLoadWorker(client, KEY)
     scheduler, manager = store_admission_scheduler
-    request = _store_request("R", {"a": SPEC})
+    request, shared_request = create_requests(
+        num_requests=2,
+        num_tokens=4,
+        mm_hashes_list=[["a"], ["a"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=2)] for _ in range(2)],
+        req_ids=["R", "S"],
+    )
     value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    survivor = None
     try:
-        if outcome in {"hit", "cancel"}:
+        if outcome == "lookup-miss":
+            assert scheduler.prepare_encoder_inputs(request, [0])
+            assert not scheduler.build_connector_meta(
+                SchedulerOutput.make_empty()
+            ).store_loads
+            assert manager.num_free_slots == 16
+            manager.allocate(request, 0)
+            assert manager.get_cached_num_encoder_embeds(request, 0) == 2
+            scheduler.request_finished(request)
+            manager.free(request)
+            return
+        if outcome in {"hit", "cancel", "shared-cancel"}:
             client.put_tensor(make_embedding_key(KEY, "a"), value)
         assert not scheduler.prepare_encoder_inputs(
             request, list(range(len(request.mm_features)))
         )
         assert manager.num_free_slots == 14
-        loads = scheduler.build_connector_meta(_empty_store_step()).store_loads
+        if outcome == "shared-cancel":
+            survivor = shared_request
+            assert not scheduler.prepare_encoder_inputs(survivor, [0])
+            assert manager.num_free_slots == 14
+        loads = scheduler.build_connector_meta(SchedulerOutput.make_empty()).store_loads
         for load_id, spec in loads.items():
             loader.submit(load_id, spec, "cpu")
         assert entered.wait(5)
         cache = {}
         assert loader.progress(cache, "cpu", lambda *args: None) == ({}, set())
         assert not cache
-        if outcome == "cancel":
+        if outcome in {"cancel", "shared-cancel"}:
             scheduler.request_finished(request)
             manager.free(request)
             assert manager.num_freeable_slots == 14
@@ -531,12 +1000,18 @@ def test_demand_read_preserves_reservations_until_completion(
                 )
             )
         )
-        if outcome in {"hit", "cancel"}:
+        if outcome in {"hit", "cancel", "shared-cancel"}:
             assert torch.equal(cache["a"], value)
         else:
             assert not cache
             assert manager.num_free_slots == 16
-        if outcome != "cancel":
+        if survivor is not None:
+            assert scheduler.prepare_encoder_inputs(survivor, [0])
+            assert manager.get_cached_num_encoder_embeds(survivor, 0) == 2
+            assert not manager.get_cached_input_ids(request)
+            scheduler.request_finished(survivor)
+            manager.free(survivor)
+        elif outcome != "cancel":
             assert scheduler.prepare_encoder_inputs(
                 request, list(range(len(request.mm_features)))
             )
@@ -554,404 +1029,18 @@ def test_demand_read_preserves_reservations_until_completion(
             client.close()
 
 
-@pytest.mark.parametrize("outcome", ["hit", "miss", "mixed", "error", "evicted"])
-def test_scheduler_lookup_selects_get_or_local_encode(monkeypatch, outcome):
-    """Miss reaches local allocation immediately; only hits reserve restoration."""
-    from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler as sched
-    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
-        loading,
-    )
-    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (  # noqa: E501
-        build_embedding_namespace,
-    )
-    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
-    from vllm.v1.outputs import ECConnectorOutput
-
-    class LookupStore(MemoryStore):
-        def __init__(self):
-            super().__init__()
-            self.queries = []
-
-        def batch_is_exist(self, keys):
-            self.queries.append((threading.get_ident(), list(keys)))
-            if outcome == "error":
-                raise OSError("lookup failed")
-            results = super().batch_is_exist(keys)
-            if outcome == "evicted":
-                self.objects.clear()
-            return results
-
-    native = LookupStore()
-    lookup = store_client.MooncakeEmbeddingStoreClient(native)
-    monkeypatch.setattr(sched, "ensure_mooncake_available", lambda: None)
-    monkeypatch.setattr(
-        sched, "create_mooncake_embedding_lookup_client", lambda: lookup
-    )
-    config = create_ec_vllm_config(
-        ec_role="ec_producer", dtype=torch.float32, encoder_output_widths={"image": 2}
-    )
-    config.model_config.multimodal_config = None
-    config.lora_config = None
-    config.ec_transfer_config.ec_connector_extra_config.update(
-        cross_encoder_cache=True,
-        store_read_buffer_bytes=80,
-    )
-    scheduler = sched.ECMooncakeScheduler(config)
-    manager = EncoderCacheManager(16)
-    scheduler.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
-    scheduler.bind_store_load_reservation(manager)
-    namespace = build_embedding_namespace(config)
-    client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=80)
-    loader = loading.StoreLoadWorker(client, namespace)
-    expected = {"a": SPEC, "b": SPEC} if outcome == "mixed" else {"a": SPEC}
-    request = _store_request("R", expected)
-    value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
-    hit = outcome in {"hit", "mixed", "evicted"}
-    try:
-        if hit:
-            client.put_tensor(make_embedding_key(namespace, "a"), value)
-        assert scheduler.prepare_encoder_inputs(
-            request, list(range(len(request.mm_features)))
-        ) == (not hit)
-        assert native.queries == [
-            (
-                threading.get_ident(),
-                [make_embedding_key(namespace, key) for key in expected],
-            )
-        ]
-        assert manager.num_free_slots == (14 if hit else 16)
-        metadata = scheduler.build_connector_meta(_empty_store_step())
-        assert isinstance(metadata, ECMooncakeConnectorMetadata)
-        loads = metadata.store_loads
-        assert [spec.identifier for spec in loads.values()] == (["a"] if hit else [])
-        if hit:
-            for load_id, spec in loads.items():
-                loader.submit(load_id, spec, "cpu")
-            cache = {}
-            deadline = time.monotonic() + 5
-            while True:
-                results, copied = loader.progress(cache, "cpu", lambda *args: None)
-                if results or copied:
-                    break
-                assert time.monotonic() < deadline
-                time.sleep(0.001)
-            scheduler.update_connector_output(
-                ECConnectorOutput(
-                    ec_connector_worker_meta=ECMooncakeWorkerMetadata(
-                        store_read_results=results, store_copy_done=copied
-                    )
-                )
-            )
-            assert scheduler.prepare_encoder_inputs(
-                request, list(range(len(request.mm_features)))
-            )
-            assert len(native.queries) == 1  # No Worker query or repeated query.
-            if outcome != "evicted":
-                assert torch.equal(cache["a"], value)
-        local_ids = (
-            [1]
-            if outcome == "mixed"
-            else ([0] if outcome in {"miss", "error", "evicted"} else [])
-        )
-        for i in local_ids:
-            assert manager.can_allocate(request, i, 8, 0)
-            manager.allocate(request, i)
-        scheduler.request_finished(request)
-        manager.free(request)
-        assert manager.num_freeable_slots == 16
-        # Negative results belong to a request, not a global TTL cache.
-        scheduler.reset()
-    finally:
-        loader.shutdown()
-        scheduler.close()
-        client.close()
-
-
 @pytest.mark.parametrize(
-    "option",
-    ["store_prefetch", "store_prefetch_buffer_bytes", "store_prefetch_workers"],
-)
-def test_removed_prefetch_options_are_rejected(option):
-    from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
-        MooncakeECConfig,
-    )
-
-    config = create_ec_vllm_config(ec_role="ec_producer")
-    config.ec_transfer_config.ec_connector_extra_config[option] = 1
-    with pytest.raises(ValueError, match="prefetch was removed"):
-        MooncakeECConfig.from_vllm_config(config)
-
-
-@pytest.mark.parametrize("first_result", ["hit", "miss", "cancel"])
-@pytest.mark.parametrize("store_admission_scheduler", [96], indirect=True)
-def test_store_loads_capacity_prefix_then_retries_deferred_picture(
-    store_admission_scheduler, first_result
-):
-    """ABC fits over two steps; deferring C must not turn it into a Store miss."""
-    from vllm.v1.outputs import ECConnectorOutput
-
-    scheduler, manager = store_admission_scheduler
-    image = TensorSpec((8, 2), "torch.float32", 64)
-    request = _store_request("abc", dict.fromkeys("abc", image))
-
-    assert not scheduler.prepare_encoder_inputs(request, [0, 1])
-    assert manager.num_free_slots == 0
-    first = scheduler.build_connector_meta(_empty_store_step()).store_loads
-    # The CPU range holds one image, but both device reservations exist.
-    assert [spec.identifier for spec in first.values()] == ["a"]
-
-    def complete(loads, success=True):
-        scheduler.update_connector_output(
-            ECConnectorOutput(
-                ec_connector_worker_meta=ECMooncakeWorkerMetadata(
-                    store_read_results={} if success else dict.fromkeys(loads, False),
-                    store_copy_done=set(loads) if success else set(),
-                )
-            )
-        )
-
-    if first_result == "cancel":
-        scheduler.request_finished(request)
-        manager.free(request)
-        complete(first)
-        assert manager.num_freeable_slots == 16
-        assert not scheduler.build_connector_meta(_empty_store_step()).store_loads
-        return
-
-    complete(first, success=first_result == "hit")
-    second = scheduler.build_connector_meta(_empty_store_step()).store_loads
-    assert [spec.identifier for spec in second.values()] == ["b"]
-    complete(second)
-    assert scheduler.prepare_encoder_inputs(request, [0, 1])
-    assert not scheduler.build_connector_meta(_empty_store_step()).store_loads
-    assert manager.get_freed_mm_hashes() == (["a"] if first_result == "miss" else [])
-
-    # Follow the core scheduler's normal hit/allocate and consumption sequence.
-    for i in (0, 1):
-        if not manager.check_and_update_cache(request, i):
-            assert first_result == "miss" and i == 0
-            assert manager.can_allocate(request, i, 8, 0)
-            manager.allocate(request, i)
-    assert not manager.can_allocate(request, 2, 8, 0)
-    assert manager.num_freeable_slots == 0
-    for i in (0, 1):
-        manager.free_encoder_input(request, i)
-
-    # Only advancing past AB makes their slots available to C.
-    assert manager.can_allocate(request, 2, 8, 0)
-    assert not scheduler.prepare_encoder_inputs(request, [2])
-    assert len(manager.get_freed_mm_hashes()) == 1
-    third = scheduler.build_connector_meta(_empty_store_step()).store_loads
-    assert [spec.identifier for spec in third.values()] == ["c"]
-    complete(third)
-    assert scheduler.prepare_encoder_inputs(request, [2])
-    assert manager.get_cached_num_encoder_embeds(request, 2) == 8
-    assert manager.num_freeable_slots == 8
-    manager.free_encoder_input(request, 2)  # Model consumes C.
-    assert manager.num_freeable_slots == 16
-
-
-@pytest.mark.parametrize("outcome", ["hit", "miss", "cancel"])
-@pytest.mark.parametrize("store_admission_scheduler", [96], indirect=True)
-def test_store_group_keeps_existing_cache_until_load_finishes(
-    store_admission_scheduler, outcome
-):
-    """Group cleanup preserves live request references and releases every I/O pin."""
-    from vllm.v1.outputs import ECConnectorOutput
-
-    scheduler, manager = store_admission_scheduler
-    image = TensorSpec((8, 2), "torch.float32", 64)
-    seed = _store_request("seed", {"a": image})
-    assert manager.can_allocate(seed, 0, 8, 0)
-    manager.allocate(seed, 0)
-    manager.free(seed)
-    request = _store_request("ab", dict.fromkeys("ab", image))
-
-    assert manager.check_and_update_cache(request, 0)
-    assert manager.can_allocate(request, 1, 8, 0)
-    assert not scheduler.prepare_encoder_inputs(request, [1])
-    loads = scheduler.build_connector_meta(_empty_store_step()).store_loads
-    assert [spec.identifier for spec in loads.values()] == ["b"]
-    assert manager.num_freeable_slots == 0
-    if outcome == "cancel":
-        scheduler.request_finished(request)
-        manager.free(request)
-        assert manager.num_freeable_slots == 8
-    scheduler.update_connector_output(
-        ECConnectorOutput(
-            ec_connector_worker_meta=ECMooncakeWorkerMetadata(
-                store_read_results=dict.fromkeys(loads, False)
-                if outcome == "miss"
-                else {},
-                store_copy_done=set() if outcome == "miss" else set(loads),
-            )
-        )
-    )
-    assert manager.cached["a"] == (set() if outcome == "cancel" else {"ab"})
-    assert manager.get_cached_input_ids(request) == (
-        set() if outcome == "cancel" else ({0} if outcome == "miss" else {0, 1})
-    )
-    scheduler.request_finished(request)
-    manager.free(request)
-    assert manager.num_freeable_slots == 16
-
-
-@pytest.mark.parametrize("cancel_owner", [False, True])
-@pytest.mark.parametrize("hit", [False, True])
-def test_shared_store_load_survives_one_request_cancellation(
-    store_admission_scheduler, cancel_owner, hit
-):
-    """One reservation covers both waiters and remains safe across cancellation."""
-    from vllm.v1.outputs import ECConnectorOutput
-
-    scheduler, manager = store_admission_scheduler
-    owner = _store_request("owner", {"a": SPEC})
-    sharer = _store_request("sharer", {"a": SPEC})
-    assert not scheduler.prepare_encoder_inputs(owner, [0])
-    loads = scheduler.build_connector_meta(_empty_store_step()).store_loads
-    assert len(loads) == 1
-    assert not scheduler.prepare_encoder_inputs(sharer, [], blocked_input_id=0)
-    assert not scheduler.build_connector_meta(_empty_store_step()).store_loads
-    assert manager.num_free_slots == 14  # Not charged twice.
-    assert manager.get_cached_num_encoder_embeds(sharer, 0) is None
-    cancelled, survivor = (owner, sharer) if cancel_owner else (sharer, owner)
-    scheduler.request_finished(cancelled)
-    manager.free(cancelled)
-    assert manager.num_freeable_slots == 14
-    scheduler.update_connector_output(
-        ECConnectorOutput(
-            ec_connector_worker_meta=ECMooncakeWorkerMetadata(
-                store_read_results={} if hit else dict.fromkeys(loads, False),
-                store_copy_done=set(loads) if hit else set(),
-            )
-        )
-    )
-    assert scheduler.prepare_encoder_inputs(survivor, [0])
-    assert manager.get_cached_num_encoder_embeds(survivor, 0) == (2 if hit else None)
-    assert not manager.get_cached_input_ids(cancelled)
-    scheduler.request_finished(survivor)
-    manager.free(survivor)
-    assert manager.num_freeable_slots == 16
-
-
-@pytest.mark.parametrize("result", [0, -1700, -800])
-@pytest.mark.parametrize("partial", [False, True])
-def test_shared_put_pool_keeps_bytes_until_both_readers_finish(result, partial):
-    """P2P completion cannot recycle a slab still being read by Store."""
-    import threading
-
-    from vllm.distributed.ec_transfer.ec_connector.mooncake.memory import (
-        ProducerMemoryPool,
-    )
-
-    class Transfer:
-        def register_memory(self, tensor):
-            return 0
-
-        def unregister_memory(self, tensor):
-            return True
-
-    class SharedStore(MemoryStore):
-        def __init__(self):
-            super().__init__()
-            self.entered, self.finish = threading.Event(), threading.Event()
-            self.observed = {}
-
-        def batch_put_from_multi_buffers(self, keys, pointers, sizes, config):
-            self.entered.set()
-            assert self.finish.wait(5)
-            for key, ptrs, lengths in zip(keys, pointers, sizes, strict=True):
-                for pointer, length in zip(ptrs, lengths, strict=True):
-                    assert any(
-                        base <= pointer and pointer + length <= base + n
-                        for base, n in self.registered.items()
-                    )
-                self.observed[key] = b"".join(
-                    ctypes.string_at(p, n) for p, n in zip(ptrs, lengths, strict=True)
-                )
-            return [result] * len(keys)
-
-    native = SharedStore()
-    client = store_client.MooncakeEmbeddingStoreClient(native)
-    publisher = store_backend.MooncakeEmbeddingStoreBackend(
-        client, KEY, max_pending_bytes=1024
-    )
-    pool = ProducerMemoryPool(512, Transfer())
-    values = [
-        torch.arange(4, dtype=torch.float32).reshape(2, 2),
-        torch.arange(4, dtype=torch.float16).reshape(1, 4),
-    ]
-    publisher.prepare_saves({key: SPEC for key in ("a", "b")})
-    keys = ["a"] if partial else ["a", "b"]
-    for key, value in zip(keys, values[: len(keys)], strict=True):
-        publisher.save_output(key, value)
-    staged = pool.stage(values)
-    assert staged is not None
-    client.register_put_pool(pool.tensor)
-    client.register_put_pool(pool.tensor)  # Same pool must not be registered twice.
-    released = threading.Event()
-
-    def retain(indices):
-        lease = pool.retain(staged, indices)
-
-        def complete(safe):
-            if safe:
-                pool.release(lease)
-            else:
-                pool.poison(lease)
-            released.set()
-
-        return complete
-
-    try:
-        publisher.submit_deferred(["a", "b"], staged.tensors, retain=retain)
-        assert native.entered.wait(5)
-        pool.release(staged)  # P2P is done, PUT still has a reader.
-        assert pool.stage(values) is None
-        if partial:
-            reused = pool.stage([values[1]])
-            assert reused is not None
-            assert reused.tensors[0].data_ptr() == staged.tensors[1].data_ptr()
-            # Overwrite the released sibling while native PUT still reads A.
-            reused.tensors[0].fill_(99)
-            pool.release(reused)
-        native.finish.set()
-        assert released.wait(5)
-        if result == -800:
-            with pytest.raises(store_client.EmbeddingStoreError):
-                publisher.reap()
-            assert client._poisoned and len(native.registered) == 2
-            with pytest.raises(RuntimeError, match="unconfirmed"):
-                pool.close()
-        else:
-            publisher.reap()
-            again = pool.stage(values)
-            assert again is not None
-            pool.release(again)
-            assert publisher._pending_bytes == 0
-            publisher.shutdown()
-            pool.close()
-            assert not native.registered
-        for key, value in zip(keys, values[: len(keys)], strict=True):
-            blob = native.observed[make_embedding_key(KEY, key)]
-            store_client._validate_mooncake_tensor_metadata(
-                key,
-                blob[:24],
-                TensorSpec(tuple(value.shape), str(value.dtype), value.nbytes),
-            )
-            assert blob[24:] == bytes(value.view(torch.uint8).view(-1))
-    finally:
-        native.finish.set()
-        publisher._executor.shutdown(wait=True)
-
-
-@pytest.mark.parametrize(
-    "capacity,poisoned",
-    [(512, False), (1, False), (512, True), (512, "exception")],
-    ids=["pool", "full", "poisoned", "poisoned-with-exception"],
+    "capacity,outcome",
+    [
+        (256, "pool"),
+        (1, "full"),
+        (512, "poisoned"),
+        (512, "poisoned-with-exception"),
+        (256, "unsafe-put"),
+    ],
 )
 def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
-    monkeypatch, caplog, capacity, poisoned
+    monkeypatch, caplog, capacity, outcome
 ):
     """Exercise real Worker submission, native boundaries only are replaced."""
     import threading
@@ -1020,7 +1109,8 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
             entered.set()
             assert finish.wait(5)
             assert pointers[0][1] == observed[0]
-            return super().batch_put_from_multi_buffers(keys, pointers, sizes, config)
+            result = super().batch_put_from_multi_buffers(keys, pointers, sizes, config)
+            return [-800] if outcome == "unsafe-put" else result
 
     native = Native()
     client = store_client.MooncakeEmbeddingStoreClient(native)
@@ -1039,11 +1129,12 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     instance = worker.ECMooncakeWorker(config)
     instance.start_services()
     value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    poisoned = outcome.startswith("poisoned")
     quarantined = None
     if poisoned:
         quarantined = instance._producer_memory.stage([torch.full_like(value, 99)])
         assert quarantined is not None
-        if poisoned == "exception":
+        if outcome == "poisoned-with-exception":
             try:
                 raise RuntimeError("unconfirmed test I/O")
             except RuntimeError:
@@ -1061,6 +1152,8 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         instance.build_connector_worker_meta()
         assert completed.wait(5)  # PD is notified even while PUT is blocked.
         assert entered.wait(5)
+        if outcome in {"pool", "unsafe-put"}:
+            assert instance._producer_memory.stage([value]) is None
         assert torch.equal(destination, value)
         assert (
             observed[0] != value.data_ptr()
@@ -1070,13 +1163,20 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         finish.set()
     finally:
         finish.set()
-        if poisoned:
+        if outcome == "unsafe-put":
+            with pytest.raises(store_client.EmbeddingStoreError, match="unconfirmed"):
+                instance.close()
+        elif poisoned:
             with pytest.raises(RuntimeError, match="unconfirmed"):
                 instance.close()
         else:
             instance.close()
     blob = next(iter(native.objects.values()))
     assert blob[24:] == bytes(value.view(torch.uint8).view(-1))
+    if outcome == "unsafe-put":
+        assert native.registered and registered
+        assert instance._producer_memory.stage([value]) is None
+        return
     assert not native.registered
     if quarantined is not None:
         instance._producer_memory.release(quarantined)
@@ -1090,175 +1190,7 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         ]
         assert len(records) == 1
         assert records[0].levelname == "ERROR" and records[0].stack_info
-        if poisoned == "exception":
+        if outcome == "poisoned-with-exception":
             assert records[0].exc_info[0] is RuntimeError
     else:
         assert not registered
-
-
-@pytest.mark.parametrize("result", [0, -200, -800])
-def test_put_pool_quota_preserves_p2p_and_releases_only_safe_puts(result):
-    """A slow PUT can pin one aligned range, while excess saves still publish."""
-    import threading
-
-    from vllm.distributed.ec_transfer.ec_connector.mooncake.memory import (
-        ProducerMemoryPool,
-    )
-
-    class Transfer:
-        def register_memory(self, tensor):
-            return 0
-
-        def unregister_memory(self, tensor):
-            return True
-
-    class Store(MemoryStore):
-        def __init__(self):
-            super().__init__()
-            self.entered = threading.Event()
-            self.finish = threading.Event()
-
-        def batch_put_from_multi_buffers(self, keys, pointers, sizes, config):
-            self.entered.set()
-            assert self.finish.wait(5)
-            if result == 0:
-                return super().batch_put_from_multi_buffers(
-                    keys, pointers, sizes, config
-                )
-            return [result] * len(keys)
-
-    native = Store()
-    client = store_client.MooncakeEmbeddingStoreClient(native)
-    publisher = store_backend.MooncakeEmbeddingStoreBackend(
-        client,
-        KEY,
-        max_pending_bytes=1024,
-        max_put_pool_bytes=256,
-    )
-    pool = ProducerMemoryPool(512, Transfer())
-    values = [torch.arange(4, dtype=torch.float32).reshape(2, 2) for _ in range(2)]
-    publisher.prepare_saves({key: SPEC for key in ("a", "b")})
-    for key, value in zip(("a", "b"), values):
-        publisher.save_output(key, value)
-    staged = pool.stage(values)
-    assert staged is not None
-    client.register_put_pool(pool.tensor)
-    settled = threading.Event()
-
-    def retain(indices):
-        lease = pool.retain(staged, indices)
-
-        def release(safe):
-            if safe:
-                pool.release(lease)
-            else:
-                pool.poison(lease)
-            settled.set()
-
-        return release
-
-    try:
-        publisher.submit_deferred(
-            ["a", "b"],
-            staged.tensors,
-            retain=retain,
-            pool_region_bytes=[size for _, size in staged.regions],
-        )
-        assert native.entered.wait(5)
-        assert publisher._put_pool_bytes == 256
-        assert publisher._deferred == {"b"}
-        pool.release(staged)
-        reused = pool.stage([values[1]])
-        assert reused is not None  # P2P-only sibling is not pinned by PUT.
-        reused.tensors[0].fill_(99)
-        pool.release(reused)
-        publisher.submit_deferred(["a", "b"])  # Existing original-tensor fallback.
-        native.finish.set()
-        assert settled.wait(5)
-        publisher._executor.shutdown(wait=True)
-        if result == -800:
-            with pytest.raises(store_client.EmbeddingStoreError):
-                publisher.reap()
-            assert publisher._put_pool_bytes == 256
-        else:
-            publisher.reap()
-            assert publisher._put_pool_bytes == 0
-            assert not publisher._deferred
-            if result == 0:
-                assert len(native.objects) == 2
-                assert all(
-                    obj.endswith(values[0].numpy().tobytes())
-                    for obj in native.objects.values()
-                )
-    finally:
-        native.finish.set()
-        publisher._executor.shutdown(wait=True)
-        if not client._poisoned:
-            client.close()
-            pool.close()
-
-
-@pytest.mark.parametrize("limit", [1, 256, 1024])
-def test_put_pool_limit_config_is_independent_of_pending_storage(limit):
-    from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
-        MooncakeECConfig,
-    )
-
-    config = create_ec_vllm_config(ec_role="ec_producer")
-    config.ec_transfer_config.ec_connector_extra_config.update(
-        store_max_put_pool_bytes=limit,
-        store_max_pending_bytes=4096,
-    )
-    parsed = MooncakeECConfig.from_vllm_config(config)
-    assert parsed.store_max_put_pool_bytes == limit
-    assert parsed.store_max_pending_bytes == 4096
-
-
-@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
-@pytest.mark.parametrize(
-    "option", ["store_max_put_pool_bytes", "store_max_pending_items"]
-)
-def test_store_limit_rejects_invalid_configuration(limit, option):
-    from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
-        MooncakeECConfig,
-    )
-
-    config = create_ec_vllm_config(ec_role="ec_producer")
-    config.ec_transfer_config.ec_connector_extra_config[option] = limit
-    with pytest.raises(ValueError, match=option):
-        MooncakeECConfig.from_vllm_config(config)
-
-
-@pytest.mark.parametrize("limit", [None, 1, 32])
-def test_pending_item_limit_is_opt_in(limit):
-    """The default admits more than 32 outputs; configured limits bound PUTs."""
-    from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
-        MooncakeECConfig,
-    )
-
-    config = create_ec_vllm_config(ec_role="ec_producer")
-    if limit is not None:
-        config.ec_transfer_config.ec_connector_extra_config[
-            "store_max_pending_items"
-        ] = limit
-    parsed = MooncakeECConfig.from_vllm_config(config)
-    assert parsed.store_max_pending_items == limit
-    native = MemoryStore()
-    client = store_client.MooncakeEmbeddingStoreClient(native)
-    publisher = store_backend.MooncakeEmbeddingStoreBackend(
-        client,
-        KEY,
-        max_pending_bytes=1024,
-        max_pending_items=parsed.store_max_pending_items,
-    )
-    outputs = {str(i): SPEC for i in range(33)}
-    try:
-        publisher.prepare_saves(outputs)
-        for identifier in outputs:
-            publisher.save_output(identifier, torch.ones(2, 2))
-        publisher.submit_deferred(list(outputs))
-        publisher.shutdown()
-        assert len(native.objects) == (33 if limit is None else limit)
-        assert publisher._pending_bytes == 0
-    finally:
-        publisher.shutdown()
