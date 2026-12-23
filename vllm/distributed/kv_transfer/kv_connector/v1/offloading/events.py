@@ -41,6 +41,8 @@ from vllm.distributed.kv_events import (
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    generate_block_hash_extra_keys,
+    generate_lookahead_block_hash_extra_keys,
     maybe_convert_block_hash,
     resolve_block_hashes,
     to_event_extra_keys,
@@ -115,7 +117,6 @@ class _OffloadEventMetadata(
     block_size: int
     lora_id: int | None
     lora_name: str | None
-    # Deferred: needs the same incremental curr_mm_idx handling as GPU events.
     extra_keys: tuple[tuple[Any, ...] | None, ...] | None
     group_idx: int
     kv_cache_spec: OffloadingEventGroupSpec
@@ -130,6 +131,10 @@ class _RequestEventContext:
     block_hashes: list[BlockHash]
     all_token_ids: Sequence[int]
     lora_request: "LoRARequest | None"
+    cache_salt: str | None
+    mm_features: list[Any]
+    prompt_embeds: Any
+    _prompt_embeds_per_block_hashes: dict[tuple[int, int], bytes]
     resumable: bool
     kv_transfer_params: dict[str, Any] | None
     group_configs: dict[int, "GroupOffloadConfig"]
@@ -170,6 +175,9 @@ def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
         meta.parent_block_hash = meta.block_hashes[-2]
     meta.block_hashes = meta.block_hashes[-1:]
     meta.token_ids = ()
+    if meta.extra_keys is not None:
+        sliced = meta.extra_keys[-1:]
+        meta.extra_keys = sliced if any(k is not None for k in sliced) else None
     return meta
 
 
@@ -188,6 +196,9 @@ def _as_window_blocks(
     if live_suffix_start:
         meta.parent_block_hash = meta.block_hashes[live_suffix_start - 1]
         meta.block_hashes = meta.block_hashes[live_suffix_start:]
+        if meta.extra_keys is not None:
+            sliced = meta.extra_keys[live_suffix_start:]
+            meta.extra_keys = sliced if any(k is not None for k in sliced) else None
     return meta
 
 
@@ -240,6 +251,10 @@ class OffloadingEventsTracker:
             block_hashes=request.block_hashes,
             all_token_ids=request.all_token_ids,
             lora_request=request.lora_request,
+            cache_salt=request.cache_salt,
+            mm_features=request.mm_features,
+            prompt_embeds=request.prompt_embeds,
+            _prompt_embeds_per_block_hashes=request._prompt_embeds_per_block_hashes,
             resumable=request.resumable,
             kv_transfer_params=request.kv_transfer_params,
             group_configs={config.group_idx: config for config in group_configs},
@@ -422,7 +437,9 @@ class OffloadingEventsTracker:
             block_size=tokens_per_hash,
             lora_id=lora_id,
             lora_name=lora_name,
-            extra_keys=None,
+            extra_keys=self._extra_keys(
+                req, chunk_start, boundary_tokens, tokens_per_hash
+            ),
             group_idx=group_config.group_idx,
             kv_cache_spec=group_config.kv_event_group_spec,
             active_residencies=_PRIMARY_RESIDENCY_BIT,
@@ -472,6 +489,42 @@ class OffloadingEventsTracker:
         self._pending_event_metadata.clear()
         for state in self._request_contexts.values():
             state.pending_stores.clear()
+
+    def _extra_keys(
+        self,
+        req: Request | _RequestEventContext,
+        start: int,
+        end: int,
+        block_size: int,
+    ) -> tuple[tuple[Any, ...] | None, ...] | None:
+        if (
+            req.lora_request is None
+            and not req.cache_salt
+            and not req.mm_features
+            and req.prompt_embeds is None
+        ):
+            return None
+        entries: list[tuple[Any, ...] | None] = []
+        curr_mm_idx = 0
+        for blk_start in range(start, end, block_size):
+            blk_end = blk_start + block_size
+            if self.num_hash_lookahead_tokens:
+                keys, curr_mm_idx = generate_lookahead_block_hash_extra_keys(
+                    req,  # type: ignore[arg-type]
+                    blk_start,
+                    blk_end,
+                    blk_end + self.num_hash_lookahead_tokens,
+                    curr_mm_idx,
+                )
+            else:
+                keys, curr_mm_idx = generate_block_hash_extra_keys(
+                    req,  # type: ignore[arg-type]
+                    blk_start,
+                    blk_end,
+                    curr_mm_idx,
+                )
+            entries.append(keys)
+        return tuple(entries) if any(entry is not None for entry in entries) else None
 
     def _lookahead_tokens(
         self, all_token_ids: Sequence[int], start: int, end: int, block_size: int
@@ -555,7 +608,9 @@ class OffloadingEventsTracker:
             block_size=group_config.tokens_per_block,
             lora_id=lora_id,
             lora_name=lora_name,
-            extra_keys=None,
+            extra_keys=self._extra_keys(
+                req, tok_start, tok_end, group_config.tokens_per_block
+            ),
             group_idx=group_config.group_idx,
             kv_cache_spec=group_config.kv_event_group_spec,
             active_residencies=_PRIMARY_RESIDENCY_BIT,

@@ -100,6 +100,10 @@ def _request(*, block_hashes: list[BlockHash], token_count: int, req_id: str = "
     req.block_hashes = block_hashes
     req.all_token_ids = list(range(1, token_count + 1))
     req.lora_request = None
+    req.cache_salt = None
+    req.mm_features = []
+    req.prompt_embeds = None
+    req._prompt_embeds_per_block_hashes = {}
     return req
 
 
@@ -1842,3 +1846,179 @@ def test_events_preserve_lookahead_tokens(partial):
     assert event.lookahead_token_ids == [
         list(range(i, i + 5)) for i in range(step, end + 1, step)
     ]
+
+
+@pytest.mark.cpu_test
+def test_events_match_gpu_block_pool_extra_keys_for_cache_salt():
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    hash_fn = get_hash_fn_by_name("sha256_cbor")
+    init_none_hash(hash_fn)
+    block_size = 16
+    req = Request(
+        request_id="req-salted-1",
+        prompt_token_ids=list(range(100, 132)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        cache_salt="tenant-alpha-salt",
+        block_hasher=get_request_block_hasher(block_size, hash_fn),
+    )
+
+    pool = BlockPool(
+        num_gpu_blocks=16,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    [gpu_ev] = pool.take_events()
+
+    spec = _FULL_ATTENTION_EVENT_SPEC
+    group = _group_config(block_size=block_size, blocks_per_chunk=2)
+    tracker = OffloadingEventsTracker(
+        OffloadingKVEventsConfig(
+            enable_kv_cache_events=True,
+            self_describing_kv_events=True,
+        ),
+        group_specs={0: spec},
+    )
+    tracker.on_new_request(req, (group,))
+    key = make_offload_key(req.block_hashes[1], 0)
+    tracker.record_store(req, group, chunk_idx=0, offload_key=key)
+    [offload_ev] = tracker.take_events(
+        [
+            OffloadingEvent(
+                keys=[key],
+                medium=Medium.STORAGE,
+                removed=False,
+                req_id=req.request_id,
+                positions=[32],
+            )
+        ]
+    )
+    assert offload_ev.extra_keys == gpu_ev.extra_keys == [("tenant-alpha-salt",), None]
+
+
+@pytest.mark.cpu_test
+def test_events_preserve_extra_keys_from_request_context():
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    hash_fn = get_hash_fn_by_name("sha256_cbor")
+    init_none_hash(hash_fn)
+    block_size = 16
+    req = Request(
+        request_id="req-ctx-salt",
+        prompt_token_ids=list(range(10, 42)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        cache_salt="tenant-beta-salt",
+        block_hasher=get_request_block_hasher(block_size, hash_fn),
+    )
+    group = _group_config(block_size=block_size, blocks_per_chunk=2)
+    tracker = _tracker()
+    tracker.on_new_request(req, (group,))
+    key = make_offload_key(req.block_hashes[1], 0)
+    [ev] = tracker.take_events(
+        [
+            OffloadingEvent(
+                keys=[key],
+                medium=Medium.STORAGE,
+                removed=False,
+                req_id=req.request_id,
+                positions=[32],
+            )
+        ]
+    )
+    assert ev.extra_keys == [("tenant-beta-salt",), None]
+
+
+@pytest.mark.cpu_test
+def test_events_preserve_extra_keys_for_partial_tail_and_slices():
+    from vllm.lora.request import LoRARequest
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+
+    # Partial tail keeps cache_salt on block 0 and None on block 1.
+    partial_req = Request(
+        "partial-salt",
+        list(range(12)),
+        SamplingParams(max_tokens=1),
+        None,
+        cache_salt="tenant-gamma",
+        block_hasher=hasher,
+    )
+    partial_group = _group_config(block_size=8, blocks_per_chunk=2, tokens_per_hash=4)
+    tracker = _tracker()
+    partial_key = make_offload_key(partial_req.block_hashes[1], 0)
+    tracker.record_partial_store(partial_req, partial_group, 8, partial_key)
+    [partial_ev] = tracker.take_events([_stored_event([partial_key])])
+    assert partial_ev.extra_keys == [("tenant-gamma",), None]
+
+    # Recurrent checkpoint drops block 0's cache_salt when keeping only block 1.
+    mamba_group = _group_config(
+        block_size=4, blocks_per_chunk=2, mamba=True, sliding_window_size_in_chunks=1
+    )
+    salted_mamba = Request(
+        "mamba-salt",
+        list(range(8)),
+        SamplingParams(max_tokens=1),
+        None,
+        cache_salt="tenant-delta",
+        block_hasher=hasher,
+    )
+    tracker.on_new_request(salted_mamba, (mamba_group,))
+    mamba_key = make_offload_key(salted_mamba.block_hashes[1], 0)
+    tracker.record_store(salted_mamba, mamba_group, 0, mamba_key)
+    [mamba_ev] = tracker.take_events([_stored_event([mamba_key])])
+    assert mamba_ev.extra_keys is None
+
+    # Recurrent checkpoint keeps LoRA extra key present on the last block.
+    lora_mamba = Request(
+        "mamba-lora",
+        list(range(8)),
+        SamplingParams(max_tokens=1),
+        None,
+        lora_request=LoRARequest("adapter-a", 1, "/tmp/adapter-a"),
+        block_hasher=hasher,
+    )
+    tracker.on_new_request(lora_mamba, (mamba_group,))
+    lora_key = make_offload_key(lora_mamba.block_hashes[1], 0)
+    tracker.record_store(lora_mamba, mamba_group, 0, lora_key)
+    [lora_ev] = tracker.take_events([_stored_event([lora_key])])
+    assert lora_ev.extra_keys == [("adapter-a",)]
+
+    # Windowed attention drops sliced-off leading salt keys.
+    window_group = _group_config(
+        block_size=4, blocks_per_chunk=2, sliding_window_size_in_chunks=1
+    )
+    window_req = Request(
+        "window-salt",
+        list(range(8)),
+        SamplingParams(max_tokens=1),
+        None,
+        cache_salt="tenant-eps",
+        block_hasher=hasher,
+    )
+    tracker.on_new_request(window_req, (window_group,))
+    window_key = make_offload_key(window_req.block_hashes[1], 0)
+    tracker.record_store(
+        window_req, window_group, 0, window_key, live_suffix_start=1
+    )
+    [window_ev] = tracker.take_events(
+        [_stored_event([window_key], req_id=window_req.request_id)]
+    )
+    assert window_ev.extra_keys is None
