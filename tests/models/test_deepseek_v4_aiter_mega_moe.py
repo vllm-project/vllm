@@ -278,20 +278,19 @@ def test_forward_selects_layer_slot_and_passes_hint(monkeypatch):
     assert runtime.forward_max_tokens == 256
 
 
-def _finalize_on_cpu(monkeypatch, experts):
-    """Run finalize_weights() on CPU: stub the AITER weight shuffles and the
-    fixed-slot config it imports, so only the capacity/runtime bookkeeping
-    under test runs."""
+def _finalize_on_cpu(monkeypatch, experts, shuffle=lambda data, *a, **k: data):
+    """Run finalize_weights() on CPU: stub the AITER weight shuffles (with
+    `shuffle`) and the fixed-slot config it imports."""
     monkeypatch.setattr(
         mega_moe_module.rocm_aiter_ops,
         "shuffle_weight_a16w4",
-        lambda data, *a, **k: data,
+        shuffle,
         raising=False,
     )
     monkeypatch.setattr(
         mega_moe_module.rocm_aiter_ops,
         "shuffle_scale_a16w4",
-        lambda data, *a, **k: data,
+        shuffle,
         raising=False,
     )
     monkeypatch.setattr(
@@ -311,6 +310,26 @@ def _finalize_on_cpu(monkeypatch, experts):
         sys.modules, "aiter.ops.flydsl.kernels.mega_moe.mega_moe_config", cfg
     )
     experts.finalize_weights()
+
+
+@pytest.mark.cpu_test
+def test_finalize_weights_shuffles_every_update_in_place(monkeypatch):
+    """A weight update writes checkpoint-layout bytes back into the parameters,
+    so each finalize_weights() must shuffle them, at the cold-start addresses
+    that captured CUDA graphs read."""
+    experts = _make_experts(monkeypatch)
+    params = dict(experts.named_parameters())
+    shapes = {name: p.shape for name, p in params.items()}
+    addresses = {name: p.data_ptr() for name, p in params.items()}
+    for _ in range(2):
+        expected = {}
+        for name, p in params.items():
+            p.data = p.data.view(shapes[name]).random_(256)
+            expected[name] = p.data.flip(-1).flatten()
+        _finalize_on_cpu(monkeypatch, experts, lambda data, *a, **k: data.flip(-1))
+        for name, p in experts.named_parameters():
+            assert torch.equal(p.data.flatten(), expected[name]), name
+            assert p.data_ptr() == addresses[name], name
 
 
 @pytest.mark.cpu_test
