@@ -44,9 +44,10 @@ from .warmup import warm_up
 def padded_decode_batch(
     key: GraphKey, input_buffers: InputBuffers, max_model_len: int
 ) -> InputBatch:
-    """A dummy uniform decode batch padded like a runtime step of `key`. Like
-    a capture, it takes worst-case sequence lengths, which bound host values
-    only, so its recorded build serves every step of the key."""
+    """A dummy decode batch, its tokens spread evenly over its requests, padded
+    like a runtime step of `key`. Like a capture, it takes worst-case sequence
+    lengths, which bound host values only, so its recorded build serves every
+    step of the key."""
     num_reqs, num_reqs_padded, num_tokens, num_tokens_padded = key
     input_batch = InputBatch.make_dummy(num_reqs, num_tokens, input_buffers)
     # The padded requests are empty.

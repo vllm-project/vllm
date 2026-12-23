@@ -9,13 +9,16 @@ much as the replay. `AttnMetadataCudaGraphs` records, during CUDA graph
 capture, the build of every uniform decode batch shape that a FULL decode graph
 serves, and replays it on the steps of that shape, returning the metadata
 objects captured with it. A step of a shape without a recording builds its
-metadata eagerly.
+metadata eagerly. Under adaptive verification the requests of a step verify
+different numbers of drafts, split on the device: the shapes are then the
+steps' token counts.
 
 The specialized decode records the builds of its FlashInfer backends; SM80 and
 SM90 record those of their own SWA and indexer backends and of the stock
 FlashMLA and indexer builders they keep (`DeepseekV41MetadataGraphModelState`).
 """
 
+from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from functools import cache
 from typing import Any
@@ -46,6 +49,17 @@ from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
+# The recordable builders (see below) of the specialized decode, whose build() reads
+# how a varlen decode batch splits its tokens over its requests only from the device.
+_VARLEN_RECORDABLE_BUILDERS: frozenset[type] = frozenset(
+    {
+        CompressorMetadataBuilder,
+        DeepseekSparseSWAFlashInferMetadataBuilder,
+        DeepseekV41SparseIndexerMetadataBuilder,
+        DeepseekV4FlashInferSparseMLAMetadataBuilder,
+    }
+)
+
 
 @cache
 def _recordable_builders() -> frozenset[type]:
@@ -61,20 +75,14 @@ def _recordable_builders() -> frozenset[type]:
     from ..hopper.attention import HopperSWAMetadataBuilder
     from ..hopper.indexer_metadata import HopperIndexerMetadataBuilder
 
-    return frozenset(
-        {
-            AmpereIndexerMetadataBuilder,
-            AmpereSWAMetadataBuilder,
-            CompressorMetadataBuilder,
-            DeepseekSparseSWAFlashInferMetadataBuilder,
-            DeepseekV32IndexerMetadataBuilder,
-            DeepseekV41SparseIndexerMetadataBuilder,
-            DeepseekV4FlashInferSparseMLAMetadataBuilder,
-            DeepseekV4FlashMLAMetadataBuilder,
-            HopperIndexerMetadataBuilder,
-            HopperSWAMetadataBuilder,
-        }
-    )
+    return _VARLEN_RECORDABLE_BUILDERS | {
+        AmpereIndexerMetadataBuilder,
+        AmpereSWAMetadataBuilder,
+        DeepseekV32IndexerMetadataBuilder,
+        DeepseekV4FlashMLAMetadataBuilder,
+        HopperIndexerMetadataBuilder,
+        HopperSWAMetadataBuilder,
+    }
 
 
 # Recordable builders that only read their block table: on a table that other
@@ -101,25 +109,26 @@ class AttnMetadataCudaGraphs:
     def __init__(self, vllm_config: VllmConfig, decode_query_len: int) -> None:
         self._vllm_config = vllm_config
         self._decode_query_len = decode_query_len
+        spec_config = vllm_config.speculative_config
+        self._varlen = bool(spec_config and spec_config.enable_adaptive_verification)
         self._graphs: dict[GraphKey, tuple[torch.cuda.CUDAGraph, dict[str, Any]]] = {}
         self._side_streams: list[torch.cuda.Stream] = []
         self._recordable: bool | None = None
 
-    @staticmethod
-    def key(input_batch: InputBatch, cudagraph_mode: CUDAGraphMode) -> GraphKey | None:
+    def key(
+        self, input_batch: InputBatch, cudagraph_mode: CUDAGraphMode
+    ) -> GraphKey | None:
         """The graph key of a step whose metadata build can be recorded, or None.
 
-        Only FULL steps of uniform decodes qualify; their key fixes every host
-        value the build reads. Under adaptive verification (`max_query_len`
-        set) the device splits the drafts, so the host query lengths are only
-        bounds.
+        Only FULL steps of decodes qualify, and without adaptive verification
+        only uniform ones; their key fixes every host value the build reads.
         """
-        if (
-            cudagraph_mode != CUDAGraphMode.FULL
-            or input_batch.has_prefill
-            or input_batch.max_query_len is not None
-        ):
+        if cudagraph_mode != CUDAGraphMode.FULL or input_batch.has_prefill:
             return None
+        if self._varlen:
+            return self._varlen_key(
+                input_batch.num_tokens, input_batch.num_tokens_after_padding
+            )
         query_lens = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
         if not (query_lens == query_lens[0]).all():
             return None
@@ -130,6 +139,18 @@ class AttnMetadataCudaGraphs:
             input_batch.num_tokens_after_padding,
         )
 
+    def _varlen_key(self, num_tokens: int, num_tokens_padded: int) -> GraphKey:
+        """The key of adaptive verification's steps of `num_tokens` tokens. The
+        device splits them over the requests, so it names the most requests that
+        they, and the graph's tokens, can fill, whatever the step's."""
+        max_reqs = self._vllm_config.scheduler_config.max_num_seqs
+        return (
+            min(num_tokens, max_reqs),
+            min(num_tokens_padded, max_reqs),
+            num_tokens,
+            num_tokens_padded,
+        )
+
     def capture_keys(self) -> list[GraphKey]:
         """The keys of the decode steps the FULL decode graphs serve, largest
         first.
@@ -138,9 +159,21 @@ class AttnMetadataCudaGraphs:
         the smallest graph that holds its requests. Under dynamic speculative
         decoding only the widest query length is recorded; steps of the
         narrower tiers build their metadata eagerly.
+
+        Under adaptive verification the graphs are sized by tokens. Padding up
+        to a graph's size costs nothing, so a step's budget either fills a graph
+        or verifies every draft: only these token counts are recorded, and the
+        rare other steps build eagerly.
         """
         config = self._vllm_config.compilation_config
         query_len = self._decode_query_len
+        if self._varlen:
+            sizes = self._vllm_config.get_varlen_decode_cudagraph_token_sizes(query_len)
+            all_drafts = range(query_len, max(sizes, default=0) + 1, query_len)
+            return [
+                self._varlen_key(n, sizes[bisect_left(sizes, n)])
+                for n in sorted({*sizes, *all_drafts}, reverse=True)
+            ]
         max_reqs = self._vllm_config.get_decode_cudagraph_query_lens(query_len).get(
             query_len, 0
         )
@@ -165,8 +198,11 @@ class AttnMetadataCudaGraphs:
     def can_record(self, attn_groups: list[list[AttentionGroup]]) -> bool:
         """Whether every metadata builder of `attn_groups` is recordable."""
         if self._recordable is None:
+            builders = (
+                _VARLEN_RECORDABLE_BUILDERS if self._varlen else _recordable_builders()
+            )
             self._recordable = all(
-                type(group.get_metadata_builder()) in _recordable_builders()
+                type(group.get_metadata_builder()) in builders
                 for groups in attn_groups
                 for group in groups
             )

@@ -1315,7 +1315,8 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
         return {(name, k): v for name, m in metadata.items() for k, v in m.items()}
 
     graphs = AttnMetadataCudaGraphs(
-        SimpleNamespace(use_cumem_cudagraph_pool=False), query_len
+        SimpleNamespace(use_cumem_cudagraph_pool=False, speculative_config=None),
+        query_len,
     )
     key = (num_reqs, num_reqs, tokens, tokens)
     graphs.capture(key, attn_groups, block_tables, build)

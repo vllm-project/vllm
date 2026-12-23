@@ -135,7 +135,7 @@ graph.
 | A compressed run's first layer attends on the indexer's request-local top-k (`LocalIndices`); the run's sparse-index tables build on the side stream | the same |
 | A layer whose table an earlier layer built prefetches its KV rows into L2 on a side stream (`SparseMlaPrefetch`) | the same |
 | Engram WKV chain on a side stream right after each layer's lookup | all executor steps, with host-offloaded TP-only tables and a CuTe DSL MXFP8 `wkv` |
-| Attention metadata builds recorded at CUDA graph capture, one per batch shape the FULL decode graphs serve, and replayed | FULL-graph uniform decode without adaptive verification |
+| Attention metadata builds recorded at CUDA graph capture, one per batch shape the FULL decode graphs serve, and replayed | FULL-graph uniform decode; under adaptive verification, steps that fill their graph or verify every draft |
 | LM head on FlashInfer's CuTe DSL BF16 GEMM | 1-16 rows |
 | Logits gathered with the executor's Lamport all-gather | up to 4 MiB a rank (at TP4, 32 FP32 or 64 BF16 rows) |
 

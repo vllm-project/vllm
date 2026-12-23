@@ -322,7 +322,7 @@ class StepRecorder:
             return
         self._prompt_lens = prompt_lens
         self._steps: list[dict] = []
-        self._full = False
+        self._full = self._replayed_metadata = False
         manager = runner.cudagraph_manager
         assert manager is not None
         run_fullgraph = manager.run_fullgraph
@@ -332,10 +332,20 @@ class StepRecorder:
             return run_fullgraph(desc)
 
         manager.run_fullgraph = run_and_flag  # type: ignore[method-assign]
+        graphs = getattr(runner.model_state, "graphs", None)
+        if graphs is not None:
+            replay = graphs.replay
+
+            def replay_and_flag(key):
+                metadata = replay(key)
+                self._replayed_metadata = metadata is not None
+                return metadata
+
+            graphs.replay = replay_and_flag
         execute_model = runner.execute_model
 
         def execute_and_record(*args, **kwargs):
-            self._full = False
+            self._full = self._replayed_metadata = False
             output = execute_model(*args, **kwargs)
             state = runner.execute_model_state
             if not kwargs.get("dummy_run") and state is not None:
@@ -357,6 +367,7 @@ class StepRecorder:
             "padded_rows": padded,
             "requests": batch.num_reqs,
             "full": self._full,
+            "replayed_metadata": self._replayed_metadata,
             "has_prefill": batch.has_prefill,
         }
         kept = []
@@ -571,7 +582,7 @@ def test_specialized_decode_matches_the_model(vllm_runner, tmp_path, stock, adap
     assert {s["requests"] for s in full} >= {1, 12}, full
     if adaptive:
         # How many drafts a step verifies follows from measured step times.
-        assert any(s["rows"] % s["requests"] for s in full), "no uneven FULL step"
+        assert any(s["rows"] % s["requests"] and s["replayed_metadata"] for s in full)
     else:
         # 5 to 8 requests replay the 48-row graph, the largest whose next mHC
         # coefficients run on the side stream.
