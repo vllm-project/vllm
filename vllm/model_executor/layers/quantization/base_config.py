@@ -3,7 +3,7 @@
 
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Hashable, Iterator
+from collections.abc import Callable, Hashable, Iterator
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +14,7 @@ from transformers import PreTrainedConfig
 
 if TYPE_CHECKING:
     from vllm.config.cache import CacheDType
+    from vllm.model_executor.layers.linear import LinearBase
     from vllm.model_executor.layers.quantization import QuantizationMethods
     from vllm.model_executor.layers.quantization.online.base import (
         OnlineQuantizationConfig,
@@ -227,6 +228,12 @@ class QuantizationConfig(ABC):
 
         """
         raise NotImplementedError
+
+    def get_stacked_weight_loader(
+        self, layer: "LinearBase", weight_loader: Callable
+    ) -> Callable:
+        """Adapt the loader for a fused projection, including ignored layers."""
+        return weight_loader
 
     def get_linear_format(self, prefix: str) -> Hashable:
         """A key for the weight format of the linear layer `prefix`; layers with
