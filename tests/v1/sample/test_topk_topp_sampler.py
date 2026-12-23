@@ -2103,13 +2103,15 @@ class TestTritonToppRoute:
             ("flood_cut", 131072, 0.5),
             ("equal", 65536, 0.3),
             ("bf16", 262144, 0.95),
+            ("bf16_ties", 262144, 0.9),
             ("tail", 131072, 0.9995),
         ],
     )
     def test_dense_and_tied_cuts(self, kind, vocab, p):
         """Cut bins holding more logits than are ranked at once, or one value: a
         dense normal row, near-equal logits, floods of equal logits at or across the
-        cut, an all-equal row, bf16-rounded logits and a cut 16.7 nats down."""
+        cut, an all-equal row, bf16-rounded logits (also of a height where the format
+        leaves one value a bin) and a cut 16.7 nats down."""
         gen = self.generator
         source = torch.randn(2, vocab, generator=gen)
         if kind == "flat":
@@ -2125,6 +2127,8 @@ class TestTritonToppRoute:
             source.zero_()
         elif kind == "bf16":
             source = source.bfloat16().float()
+        elif kind == "bf16_ties":
+            source = (source + 20.0).bfloat16().float()
         elif kind == "tail":
             source[:, :4] = 18.0
         p = torch.full((2,), p)
@@ -2181,37 +2185,42 @@ class TestTritonToppRoute:
         assert routed
         _assert_exact_filter(source, actual, None, p)
 
-    def test_repeats_are_bitwise_equal(self):
-        """The same call gives the same output (integer sums, ordered resolves)."""
-        source = torch.randn(14, 131072, generator=self.generator)
+    @pytest.mark.parametrize("rows", [14, 72])
+    def test_repeats_are_bitwise_equal(self, rows):
+        """The same call gives the same output (integer sums, ordered resolves), in
+        whatever order the rows past the tier are queued."""
+        source = torch.randn(rows, 131072, generator=self.generator)
         source[1::2] *= 0.05
-        p = torch.full((14,), 0.99)
+        p = torch.full((rows,), 0.99)
         first, routed = self._apply(source.clone(), p)
         assert routed
         for _ in range(3):
             again, _ = self._apply(source.clone(), p)
             assert torch.equal(again.view(torch.int32), first.view(torch.int32))
 
-    def test_cuda_graph_replay(self):
-        """Top-p values are read at replay time; the arrival counters reset per call."""
+    @pytest.mark.parametrize("rows", [7, 40])
+    def test_cuda_graph_replay(self, rows):
+        """Logits and top-p values are read at replay time; the arrival counters, and
+        the count and queue of the rows past the tier, are set anew by each call."""
         from vllm.v1.worker.gpu.sample import topp_gfx950
         from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
-        source = torch.randn(7, 65536, generator=self.generator)
-        source[1::2] *= 0.05
-        p = torch.tensor([0.5, 0.9, 0.99, 1.0, 0.3, 0.95, 0.8])
-        logits = source.clone()
+        normal = torch.randn(rows, 65536, generator=self.generator)
+        p = torch.tensor([0.5, 0.9, 0.99, 1.0, 0.3, 0.95, 0.8]).repeat(6)[:rows]
+        logits = normal.clone()
         apply_top_k_top_p_triton(logits, None, p)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             apply_top_k_top_p_triton(logits, None, p)
         arrive = topp_gfx950.buffers(logits.device)["tarrive"]
-        for _ in range(4):
+        for wide in (rows, 3, 0, rows - 2):  # rows with a large nucleus, others peaked
             p.copy_(p.roll(1))
+            source = normal.roll(1, 0) * 16
+            source[:wide] *= 0.05 / 16
             logits.copy_(source)
             arrive.zero_()
             graph.replay()
-            assert arrive.any()
+            assert arrive.any() or (rows > 32 and wide == 0)
             _assert_exact_filter(source, logits, None, p)
 
     @pytest.mark.parametrize("copies", [1, 8])

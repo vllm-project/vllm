@@ -8,7 +8,8 @@ programs after the filter's levels launch, instead of its persistent kernel:
       bins of 1/128 nat below the row max, in integer fixed point, published per slice.
    b. Cut (_topp_cut): each program finds the cut's bin from the published sums,
       collects its slice's logits in that bin and masks those below it; the row's
-      last program to arrive masks the bin's logits past the cut.
+      last program to arrive masks the bin's logits past the cut. A bin of more than
+      TOPP_CAP logits is cut by all the row's programs (_topp_select).
 Calls of more than TOPP_ALL_ROWS rows first try the filter's tier for small nuclei on
 every row (_topp_tier); the two launches then cut only the rows that missed it, so that
 the programs spread over those.
@@ -63,7 +64,7 @@ TOPP_BIN_SCALE = tl.constexpr(128.0)
 TOPP_GROUPS = tl.constexpr(64)  # sums of TOPP_NBIN // TOPP_GROUPS bins
 TOPP_GROUP_BINS = tl.constexpr(TOPP_NBIN // TOPP_GROUPS)
 TOPP_MASS_SCALE = tl.constexpr(2.0**42)  # vocabs below 2^20 sum to less than 2^62
-TOPP_CAP = tl.constexpr(1024)  # cut-bin logits ranked at once; more take a radix select
+TOPP_CAP = tl.constexpr(4096)  # cut-bin logits ranked at once by one program
 TOPP_BLOCK = tl.constexpr(8192)
 TOPP_ARRIVE_STRIDE = tl.constexpr(32)  # arrival counters a 128 B line apart
 TIER_WORKSPACE = ["level1", "level2", "state", "kept", "scratch", "sync"]
@@ -437,12 +438,16 @@ def _topp_cut(
     per_slice = tl.sum(tl.where(j[None, :] == b, counts, 0), 1)
     n = tl.sum(per_slice, 0)
     counter = arrive_ptr + slot * TOPP_ARRIVE_STRIDE
+    # the rank of the slice's first logit in the bin, by index
+    rank = tl.sum(tl.where(sl < s, per_slice, 0), 0)
     if n > TOPP_CAP:
-        buckets = bucket_ptr + slot.to(tl.int64) * 1024  # 13 rounds of 64
+        buckets = bucket_ptr + slot.to(tl.int64) * 1024  # 14 rounds of 64
         need = target - above
-        _topp_select(row_ptr, lo, hi, row_max, cut_bin, need, buckets, counter, slices)
+        _topp_select(
+            row_ptr, lo, hi, row_max, cut_bin, need, buckets, counter, slices, rank
+        )
         return
-    at = slot.to(tl.int64) * TOPP_CAP + tl.sum(tl.where(sl < s, per_slice, 0), 0)
+    at = slot.to(tl.int64) * TOPP_CAP + rank
     collect = tl.sum(tl.where(sl == s, per_slice, 0), 0) > 0
     bin0 = _bin(x0, row_max, TOPP_BIN_SCALE, TOPP_NBIN + 1)
     if collect:
@@ -475,6 +480,8 @@ def _topp_cut(
             _topp_rank(row_ptr, vocab, values, indices, n, row_max, need, 64, False)
         elif n <= 256:
             _topp_rank(row_ptr, vocab, values, indices, n, row_max, need, 256, True)
+        elif n <= 1024:
+            _topp_rank(row_ptr, vocab, values, indices, n, row_max, need, 1024, True)
         else:
             _topp_rank(
                 row_ptr, vocab, values, indices, n, row_max, need, TOPP_CAP, True
@@ -503,7 +510,7 @@ def _topp_mass(x, row_max):
     return (tl.exp(x - row_max) * TOPP_MASS_SCALE + 0.5).to(tl.int64)
 
 
-@triton.jit
+@triton.jit(noinline=True)  # one sort per size
 def _topp_rank(
     row_ptr,
     vocab,
@@ -535,27 +542,76 @@ def _topp_rank(
 
 
 @triton.jit
-def _topp_select(row_ptr, lo, hi, row_max, cut_bin, need, buckets, counter, slices):
-    """Cut bins with more logits than are ranked at once: a radix select over the cut
-    bin by all the row's programs, on the key value << 20 | (2^20 - 1 - index). Each
-    round adds the slice's mass and count per 4-bit digit, and its key range, to the
-    row's buckets (integer atomics, in any order), waits for the row, and picks the
-    digit where the mass from the top reaches the need; digits that all the round's keys
-    share are skipped. Then each program masks its slice."""
+def _topp_wait(counter, target):
+    """Arrive at the row's counter and wait for the row's other programs."""
+    # every wave's atomics are done before the arrival (the barrier orders only LDS)
+    tl.inline_asm_elementwise(
+        "s_waitcnt vmcnt(0)", "=v,v", [target], dtype=tl.int32, is_pure=False, pack=1
+    )
+    tl.debug_barrier()
+    tl.atomic_add(counter, 1, sem="relaxed", scope="gpu")
+    while tl.atomic_add(counter, 0, sem="relaxed", scope="gpu") < target:
+        pass
+
+
+@triton.jit
+def _topp_select(
+    row_ptr, lo, hi, row_max, cut_bin, need, buckets, counter, slices, rank
+):
+    """Cut bins with more logits than are ranked at once, by all the row's programs, on
+    the key value << 20 | (2^20 - 1 - index). A first pass finds the bin's key range. A
+    bin of one value (logits rounded to a short format) is cut by index: the slice's
+    logits rank from rank on. Else a radix select: each round adds the slice's mass and
+    count per 4-bit digit, and its key range, to the row's buckets (integer atomics, in
+    any order), waits for the row, and picks the digit where the mass from the top
+    reaches the need; digits that all the round's keys share are skipped. Then each
+    program masks its slice."""
+    wide = tl.arange(0, TOPP_BLOCK)
+    low = need * 0  # max of 2^52 - key: the min key
+    high = low  # max of key + 1
+    for start in range(lo, hi, TOPP_BLOCK):
+        idx = start + wide
+        x = tl.load(row_ptr + idx, mask=idx < hi, other=-float("inf"))
+        key = (_ordered(x) << 20) | (0xFFFFF - idx.to(tl.int64))
+        match = x > -float("inf")
+        match &= _bin(x, row_max, TOPP_BIN_SCALE, TOPP_NBIN + 1) == cut_bin
+        low = tl.maximum(low, tl.max(tl.where(match, (1 << 52) - key, 0), 0))
+        high = tl.maximum(high, tl.max(tl.where(match, key + 1, 0), 0))
+    tl.atomic_max(buckets + 32, low, sem="relaxed", scope="gpu")
+    tl.atomic_max(buckets + 33, high, sem="relaxed", scope="gpu")
+    _topp_wait(counter, slices)
+    key_min = (1 << 52) - tl.atomic_add(buckets + 32, 0, sem="relaxed", scope="gpu")
+    key_max = tl.atomic_add(buckets + 33, 0, sem="relaxed", scope="gpu") - 1
+    if (key_min >> 20) == (key_max >> 20):
+        value = _key_value((0x7FFFFFFF - (key_min >> 20)) << 32)
+        keep = tl.cdiv(need, _topp_mass(value, row_max)).to(tl.int32)
+        for start in range(lo, hi, TOPP_BLOCK):
+            idx = start + wide
+            x = tl.load(row_ptr + idx, mask=idx < hi, other=-float("inf"))
+            x_bin = _bin(x, row_max, TOPP_BIN_SCALE, TOPP_NBIN + 1)
+            finite = x > -float("inf")
+            hit = (finite & (x_bin == cut_bin)).to(tl.int32)
+            past = (hit == 1) & (rank + tl.cumsum(hit, 0) > keep)
+            dead = (x != x) | (finite & (x_bin > cut_bin)) | past
+            tl.store(row_ptr + idx, -float("inf"), mask=(idx < hi) & dead)
+            rank += tl.sum(hit, 0)
+        return
     offs = tl.arange(0, TOPP_BLOCK // 8)
     digits = tl.arange(0, 16)
-    prefix = need * 0
-    bound = prefix
+    bound = need * 0
     remaining = need
-    d = 0
-    r = 0
+    d = 0  # past the digits that every key shares
+    while (d < 12) & ((key_min >> (48 - 4 * d)) == (key_max >> (48 - 4 * d))):
+        d += 1
+    prefix = key_min >> (52 - 4 * d)
+    r = 1
     done = 0
     while done == 0:
         shift = 48 - 4 * d
         mass = tl.zeros([16], tl.int64)
         count = tl.zeros([16], tl.int64)
-        low = prefix * 0  # max of 2^52 - key: the min key
-        high = prefix * 0  # max of key + 1
+        low = prefix * 0
+        high = prefix * 0
         for start in range(lo, hi, TOPP_BLOCK // 8):
             idx = start + offs
             x = tl.load(row_ptr + idx, mask=idx < hi, other=-float("inf"))
@@ -572,14 +628,7 @@ def _topp_select(row_ptr, lo, hi, row_max, cut_bin, need, buckets, counter, slic
         tl.atomic_add(round_ + 16 + digits, count, sem="relaxed", scope="gpu")
         tl.atomic_max(round_ + 32, low, sem="relaxed", scope="gpu")
         tl.atomic_max(round_ + 33, high, sem="relaxed", scope="gpu")
-        # every wave's atomics are done before the arrival (the barrier orders only LDS)
-        tl.inline_asm_elementwise(
-            "s_waitcnt vmcnt(0)", "=v,v", [r], dtype=tl.int32, is_pure=False, pack=1
-        )
-        tl.debug_barrier()
-        tl.atomic_add(counter, 1, sem="relaxed", scope="gpu")
-        while tl.atomic_add(counter, 0, sem="relaxed", scope="gpu") < slices * (r + 1):
-            pass
+        _topp_wait(counter, slices * (r + 1))
         mass = tl.atomic_add(round_ + digits, 0, sem="relaxed", scope="gpu")
         count = tl.atomic_add(round_ + 16 + digits, 0, sem="relaxed", scope="gpu")
         key_min = (1 << 52) - tl.atomic_add(round_ + 32, 0, sem="relaxed", scope="gpu")
@@ -604,8 +653,8 @@ def _topp_select(row_ptr, lo, hi, row_max, cut_bin, need, buckets, counter, slic
             else:
                 d += 1
         r += 1
-    for start in range(lo, hi, TOPP_BLOCK // 8):
-        idx = start + offs
+    for start in range(lo, hi, TOPP_BLOCK):
+        idx = start + wide
         x = tl.load(row_ptr + idx, mask=idx < hi, other=-float("inf"))
         key = (_ordered(x) << 20) | (0xFFFFF - idx.to(tl.int64))
         x_bin = _bin(x, row_max, TOPP_BIN_SCALE, TOPP_NBIN + 1)
@@ -618,7 +667,7 @@ def _warmup_inputs(vllm_config: Any) -> list[dict[str, Any]]:
     vocab = vllm_config.model_config.get_vocab_size()
     return [
         dict(
-            logits=TritonWarmupTensor(torch.float32, shape=(TOPP_ROWS, vocab)),
+            logits=TritonWarmupTensor(torch.float32, shape=(1, vocab)),
             p=TritonWarmupTensor(torch.float32),
         )
     ]
