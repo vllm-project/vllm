@@ -802,7 +802,6 @@ impl KVCacheCoordinator {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_free_context<'a>(
         &self,
         req_id: ReqId,
@@ -914,7 +913,6 @@ impl KVCacheCoordinator {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn free(
         &mut self,
         outputs: &mut StepOutputs,
@@ -937,7 +935,6 @@ impl KVCacheCoordinator {
         self.pool.release(ordered.into_iter())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn pop_blocks_for_free(
         &mut self,
         outputs: &mut StepOutputs,

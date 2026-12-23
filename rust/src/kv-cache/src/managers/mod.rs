@@ -386,7 +386,6 @@ pub(crate) fn num_recyclable_blocks(pool: &BlockPool, blocks: &[u32]) -> usize {
 /// Standard `blocks_to_allocate` formula shared by `FullAttention`, `Rswa`,
 /// `SlidingWindow`, `DFlashSlidingWindow` (non-capped), `ChunkedLocal`, and
 /// non-cached `Mamba`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn standard_blocks_to_allocate(
     pool: &BlockPool,
     block_size: usize,

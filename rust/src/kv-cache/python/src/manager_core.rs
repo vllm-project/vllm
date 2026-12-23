@@ -587,7 +587,6 @@ impl KVCacheManagerCore {
         skip_zeroing_group_ids=None,
         num_decode_step_tokens=0,
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn allocate_slots(
         &mut self,
         py: Python<'_>,

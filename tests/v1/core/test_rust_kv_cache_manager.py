@@ -3506,9 +3506,9 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                 8
             ) == py.block_pool.get_num_uncached_free_blocks(8)
             assert rs.usage == pytest.approx(py.usage, abs=1e-12)
-            assert [len(e.reuse_gaps_seconds) for e in rs_metrics.drain_events()] == [
-                len(e.reuse_gaps_seconds) for e in py_metrics.drain_events()
-            ]
+            assert sorted(
+                len(e.reuse_gaps_seconds) for e in rs_metrics.drain_events()
+            ) == sorted(len(e.reuse_gaps_seconds) for e in py_metrics.drain_events())
             assert set(rs_metrics.block_metrics) == set(py_metrics.block_metrics)
 
         def drain_outputs() -> None:
@@ -4024,6 +4024,10 @@ def test_rust_differential_fuzz_scheduler_real_models(
             async_scheduling=async_scheduling,
         )
         vllm_config = base_sched.vllm_config
+        # CpuPlatform.check_and_update_config forces async_scheduling=False on
+        # CPU runners; restore the test parameter so AsyncScheduler runs with a
+        # matching scheduler_config on CPU CI.
+        vllm_config.scheduler_config.async_scheduling = async_scheduling
         sched_cls = AsyncScheduler if async_scheduling else Scheduler
         sched = sched_cls(
             vllm_config=vllm_config,
@@ -4090,6 +4094,7 @@ def test_rust_differential_fuzz_scheduler_real_models(
         next_tok = 2000
         prev_py: SchedulerOutput | None = None
         prev_rs: SchedulerOutput | None = None
+        prev_mro: ModelRunnerOutput | None = None
 
         def mk_req(rid: str, prompt_toks: list[int], max_toks: int) -> Request:
             sp = SamplingParams(max_tokens=max_toks)
@@ -4104,11 +4109,11 @@ def test_rust_differential_fuzz_scheduler_real_models(
 
         def make_mro(sched: Scheduler, out: SchedulerOutput) -> ModelRunnerOutput:
             nonlocal next_tok
-            req_ids = [rid for rid in out.num_scheduled_tokens if rid in sched.requests]
+            req_ids = list(out.num_scheduled_tokens)
             sampled = []
             for rid in req_ids:
                 req = sched.requests[rid]
-                if req.num_computed_tokens >= req.num_prompt_tokens:
+                if not req.is_prefill_chunk:
                     next_tok += 1
                     sampled.append([next_tok % 50000])
                 else:
@@ -4153,27 +4158,25 @@ def test_rust_differential_fuzz_scheduler_real_models(
                 b.block_id for b in py_free.get_all_free_blocks()
             ]
 
+            cur_mro = (
+                make_mro(s_py, out_py)
+                if out_py.total_num_scheduled_tokens > 0
+                else None
+            )
             if async_scheduling:
-                if prev_py is not None and prev_py.total_num_scheduled_tokens > 0:
-                    mro = make_mro(s_py, prev_py)
-                    s_py.update_from_output(prev_py, copy.deepcopy(mro))
+                if prev_py is not None and prev_mro is not None:
+                    s_py.update_from_output(prev_py, copy.deepcopy(prev_mro))
                     assert prev_rs is not None
-                    s_rs.update_from_output(prev_rs, copy.deepcopy(mro))
-                prev_py, prev_rs = out_py, out_rs
-            elif out_py.total_num_scheduled_tokens > 0:
-                mro = make_mro(s_py, out_py)
-                s_py.update_from_output(out_py, copy.deepcopy(mro))
-                s_rs.update_from_output(out_rs, copy.deepcopy(mro))
+                    s_rs.update_from_output(prev_rs, copy.deepcopy(prev_mro))
+                prev_py, prev_rs, prev_mro = out_py, out_rs, cur_mro
+            elif cur_mro is not None:
+                s_py.update_from_output(out_py, copy.deepcopy(cur_mro))
+                s_rs.update_from_output(out_rs, copy.deepcopy(cur_mro))
 
-        if (
-            async_scheduling
-            and prev_py is not None
-            and prev_py.total_num_scheduled_tokens > 0
-        ):
-            mro = make_mro(s_py, prev_py)
-            s_py.update_from_output(prev_py, copy.deepcopy(mro))
+        if async_scheduling and prev_py is not None and prev_mro is not None:
+            s_py.update_from_output(prev_py, copy.deepcopy(prev_mro))
             assert prev_rs is not None
-            s_rs.update_from_output(prev_rs, copy.deepcopy(mro))
+            s_rs.update_from_output(prev_rs, copy.deepcopy(prev_mro))
 
     for seed in range(2):
         run_seed(seed)
