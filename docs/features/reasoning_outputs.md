@@ -452,6 +452,10 @@ onto its own controls:
 | `"adaptive"` | Pins nothing: the model chooses depth beneath the `output_config.effort` ceiling. |
 | `"between_tools"` | Maps to `"disabled"`; thinking is off up front, and on models that cannot turn it off a low effort is used instead. |
 
+When a reasoning parser is active, `usage.output_tokens_details.thinking_tokens`
+reports the number of reasoning tokens, the same count as
+`usage.completion_tokens_details.reasoning_tokens` on `/v1/chat/completions`.
+
 ### `thinking.type=between_tools`
 
 The type is accepted and mapped to `thinking.type="disabled"`, using the same
