@@ -1121,6 +1121,16 @@ def test_read_leases_rejects_expired_renew_and_report():
     assert leases.report("xfer-live", reader, timeout=1.0, now=10.5)
 
 
+def test_read_leases_keep_expired_reader_during_drain():
+    leases = ReadLeases()
+    reader = ("d-engine", 0, 0)
+    assert leases.hand_out("xfer", reader, now=10.0)
+    assert not leases.renew("xfer", reader, timeout=1.0, now=12.0, keep_expired=True)
+    assert leases.has_readers()
+    assert not leases.report("xfer", reader, timeout=1.0, now=12.1)
+    assert not leases.has_readers()
+
+
 @pytest.mark.parametrize("producer_lease", [0.2], indirect=True)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kv_checksums", [None, b"cs-stale"])
@@ -1238,6 +1248,76 @@ async def test_decoder_sleep_rejects_new_pull(pair):
     assert decoder.get_block_ids_with_load_errors() == {10}
     assert pair.engine.reads == []
     assert torch.equal(pair.decoder_kv[10], before)
+
+
+@pytest.mark.asyncio
+async def test_producer_sleep_rejects_new_pull_and_restores(pair):
+    """Reject reads while asleep, then admit them after registration on wake."""
+    producer, decoder = pair.producer, pair.decoder
+    pair.fill()
+    pair.ready("xfer-sleep", "p-req-sleep", [[2]])
+    producer.unregister_kv_caches()
+    pair.read({"d-req-sleep": ("xfer-sleep", [[10]])})
+    assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-sleep"}
+    assert decoder.get_block_ids_with_load_errors() == {10}
+    assert pair.engine.reads == []
+
+    producer.restore_kv_caches()
+    pair.ready("xfer-wake", "p-req-wake", [[3]])
+    pair.read({"d-req-wake": ("xfer-wake", [[11]])})
+    assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-wake"}
+    assert pair.decoder_kv[11].tolist() == [4] * pair.decoder_block_bytes
+
+
+@pytest.mark.asyncio
+async def test_pending_pull_cannot_cross_sleep_and_wake(pair):
+    producer, decoder = pair.producer, pair.decoder
+    pair.fill()
+    pair.read({"d-req-pending": ("xfer-pending", [[10]])})
+    await wait_for(lambda: "xfer-pending" in producer.reqs_need_send)
+
+    producer.unregister_kv_caches()
+    producer.restore_kv_caches()
+    await run_on(
+        producer.sender_loop,
+        producer.record_send_reqs(
+            send_metadata("p-req-pending", "xfer-pending", [[2]])
+        ),
+    )
+    assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-pending"}
+    assert decoder.get_block_ids_with_load_errors() == {10}
+    assert pair.engine.reads == []
+
+
+@pytest.mark.asyncio
+async def test_producer_unregister_waits_for_remote_read(pair):
+    """The prefiller must keep its registration until the remote reader finishes."""
+    producer, decoder = pair.producer, pair.decoder
+    gate = threading.Event()
+    pair.engine.read_gates = [gate]
+    pair.fill()
+    pair.ready("xfer-drain", "p-req-drain", [[2]])
+    pair.read({"d-req-drain": ("xfer-drain", [[10]])})
+    await wait_read_start(pair.engine, 0)
+
+    sleep = asyncio.create_task(asyncio.to_thread(producer.unregister_kv_caches))
+    try:
+        await wait_for(lambda: producer._kv_xfers_blocked)
+        pair.ready("xfer-late", "p-req-late", [[3]])
+        pair.read({"d-req-late": ("xfer-late", [[11]])})
+        assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-late"}
+        assert decoder.get_block_ids_with_load_errors() == {11}
+        assert len(pair.engine.reads) == 1
+        assert transfer_engine(producer).registered
+        assert not sleep.done()
+    finally:
+        gate.set()
+        await asyncio.wait_for(sleep, timeout=10)
+
+    assert not transfer_engine(producer).registered
+    assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-drain"}
+    assert decoder.get_block_ids_with_load_errors() == set()
+    assert pair.decoder_kv[10].tolist() == [3] * pair.decoder_block_bytes
 
 
 @pytest.mark.asyncio

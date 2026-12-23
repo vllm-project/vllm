@@ -12,6 +12,7 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from functools import partial
 from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, cast
 
@@ -568,6 +569,7 @@ class Destination:
     meta: MooncakeXferMetadata
     layout: "PeerLayout"
     required_layers: tuple[str, ...]
+    kv_epoch: int
 
 
 @dataclass
@@ -727,16 +729,10 @@ class MooncakeLayerwiseRequestHandler:
         identity: bytes,
         sock: zmq.asyncio.Socket,
         meta: MooncakeXferMetadata,
+        kv_epoch: int,
     ) -> None:
         """Register D-ready and release the listener worker immediately."""
         worker = self._worker
-        if worker._kv_unregistered:
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR,
-                err_msg=worker._KV_SLEEP_ERR,
-            )
-            await sock.send_multipart((identity, worker._encoder.encode(response)))
-            return
         if meta.logical_block_size != worker.logical_block_size:
             raise ValueError("Layerwise peers require equal logical block sizes")
         if meta.remote_tp_rank not in worker.transfer_topo.handshake_target_ranks(
@@ -805,7 +801,7 @@ class MooncakeLayerwiseRequestHandler:
                 )
                 continue
             self.send_ready_queue.put(
-                Destination(req_id, meta, layout, required_layers)
+                Destination(req_id, meta, layout, required_layers, kv_epoch)
             )
 
     async def _send_completion_ack(
@@ -2177,7 +2173,8 @@ class MooncakeConnectorWorker:
     async def send_kv_to_decode(
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
     ):
-        if self._kv_unregistered:
+        kv_epoch = self._kv_xfer_epoch
+        if self._kv_xfer_blocked(kv_epoch):
             response = MooncakeXferResponse(
                 status=MooncakeXferResponseStatus.ERROR,
                 err_msg=self._KV_SLEEP_ERR,
@@ -2188,7 +2185,7 @@ class MooncakeConnectorWorker:
             raise ValueError("Mooncake peers must use the same transfer_mode")
         if self._layerwise:
             await self._layerwise_request_handler.receive_decode_ready(
-                identity, sock, meta
+                identity, sock, meta, kv_epoch
             )
             return
         if meta.remote_pcp_size < 1 or not (
@@ -2313,6 +2310,15 @@ class MooncakeConnectorWorker:
                     done_reqs.append((d_req_id, send_meta))
 
                 async with self._sender_transfer_semaphore:
+                    if self._kv_xfer_blocked(kv_epoch):
+                        response = MooncakeXferResponse(
+                            status=MooncakeXferResponseStatus.ERROR,
+                            err_msg=self._KV_SLEEP_ERR,
+                        )
+                        await sock.send_multipart(
+                            (identity, self._encoder.encode(response))
+                        )
+                        return
                     ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
                     try:
                         for d_req_id, send_meta in done_reqs:
@@ -2362,11 +2368,14 @@ class MooncakeConnectorWorker:
                             )
                             transfer_err_msg = await self.sender_loop.run_in_executor(
                                 self._sender_executor,
-                                self._send_blocks,
-                                remote_session,
-                                src_ptrs,
-                                dst_ptrs,
-                                lengths,
+                                partial(
+                                    self._send_blocks,
+                                    remote_session,
+                                    src_ptrs,
+                                    dst_ptrs,
+                                    lengths,
+                                    kv_epoch=kv_epoch,
+                                ),
                             )
                             if transfer_err_msg is not None:
                                 err_msg = (
@@ -2534,8 +2543,10 @@ class MooncakeConnectorWorker:
         src_ptrs: NDArray[np.uint64],
         dst_ptrs: NDArray[np.uint64],
         lengths: NDArray[np.uint64],
+        *,
+        kv_epoch: int | None = None,
     ) -> str | None:
-        if not self._try_begin_kv_xfer():
+        if not self._try_begin_kv_xfer(kv_epoch):
             return self._KV_SLEEP_ERR
         try:
             return self._transfer_blocks(
@@ -2702,16 +2713,23 @@ class MooncakeConnectorWorker:
                     f"{ready_timeout:.0f}s."
                 )
 
-    _KV_SLEEP_ERR: ClassVar[str] = "Mooncake KV cache is unregistered."
+    _KV_SLEEP_ERR: ClassVar[str] = "Mooncake KV cache is unavailable for this transfer."
 
     def _init_kv_sleep_state(self) -> None:
         self._kv_unregistered = False
+        self._kv_xfers_blocked = False
+        self._kv_xfer_epoch = 0
         self._kv_sleep_cv = threading.Condition()
         self._active_kv_xfers = 0
 
-    def _try_begin_kv_xfer(self) -> bool:
+    def _kv_xfer_blocked(self, kv_epoch: int | None = None) -> bool:
+        return self._kv_xfers_blocked or (
+            kv_epoch is not None and kv_epoch != self._kv_xfer_epoch
+        )
+
+    def _try_begin_kv_xfer(self, kv_epoch: int | None = None) -> bool:
         with self._kv_sleep_cv:
-            if self._kv_unregistered:
+            if self._kv_xfer_blocked(kv_epoch):
                 return False
             self._active_kv_xfers += 1
             return True
@@ -2722,42 +2740,50 @@ class MooncakeConnectorWorker:
             if self._active_kv_xfers == 0:
                 self._kv_sleep_cv.notify_all()
 
+    def _has_active_kv_xfers(self) -> bool:
+        return bool(self._active_kv_xfers)
+
     def _kv_xfer_drain_timeout_s(self) -> float:
-        timeout = float(self.worker_config.abort_request_timeout) + 60.0
-        transfer_timeout = self.worker_config.transfer_timeout_s
-        if transfer_timeout is not None:
-            timeout = max(timeout, transfer_timeout)
-        return timeout
+        return max(
+            self.worker_config.abort_request_timeout + 60.0,
+            self.worker_config.transfer_timeout_s or 0.0,
+        )
 
     def unregister_kv_caches(self) -> None:
         if not self.seen_base_addresses:
             return
-        deadline = time.monotonic() + self._kv_xfer_drain_timeout_s()
         with self._kv_sleep_cv:
             if self._kv_unregistered:
                 return
-            self._kv_unregistered = True
-            while self._active_kv_xfers:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    self._kv_unregistered = False
-                    raise TimeoutError(
-                        "Timed out waiting for Mooncake KV transfers to finish "
-                        "before unregistering the KV cache."
-                    )
-                self._kv_sleep_cv.wait(timeout=remaining)
+            self._kv_xfers_blocked = True
+            if not self._kv_sleep_cv.wait_for(
+                lambda: not self._has_active_kv_xfers(),
+                timeout=self._kv_xfer_drain_timeout_s(),
+            ):
+                self._kv_xfers_blocked = False
+                raise TimeoutError(
+                    "Timed out waiting for Mooncake KV transfers to finish "
+                    "before unregistering the KV cache."
+                )
+        # Keep admission closed if the backend only partially unregisters.
         self.transfer_backend.unregister_regions(
             self._memory_regions(self.seen_base_addresses, self._kv_data_lens)
         )
+        with self._kv_sleep_cv:
+            self._kv_unregistered = True
+            self._kv_xfer_epoch += 1
 
     def restore_kv_caches(self) -> None:
         if not self._kv_unregistered:
+            if self._kv_xfers_blocked:
+                raise RuntimeError("Mooncake KV cache unregistration did not finish.")
             return
         self.transfer_backend.register_regions(
             self._memory_regions(self.seen_base_addresses, self._kv_data_lens)
         )
         with self._kv_sleep_cv:
             self._kv_unregistered = False
+            self._kv_xfers_blocked = False
 
     def _drop_transfer(
         self, transfer_id: TransferId, *, abort: bool = False
@@ -3847,6 +3873,9 @@ class MooncakeConnectorWorker:
         self, session: str, tasks: tuple[SendTask, ...], event: torch.Event
     ) -> SendResult:
         """Executor: prepare and send one destination's batch."""
+        kv_epoch = tasks[0].destination.kv_epoch
+        if self._kv_xfer_blocked(kv_epoch):
+            raise RuntimeError(self._KV_SLEEP_ERR)
         result = SendResult()
         batches: dict[tuple, list[BlockCopy]] = defaultdict(list)
         for task in tasks:
@@ -3872,7 +3901,9 @@ class MooncakeConnectorWorker:
         sources, targets, sizes = _concat_descriptors(chunks)
         event.synchronize()
         if len(sources):
-            error = self._send_blocks(session, sources, targets, sizes)
+            error = self._send_blocks(
+                session, sources, targets, sizes, kv_epoch=kv_epoch
+            )
             if error is not None:
                 raise RuntimeError(error)
         return result
@@ -4005,6 +4036,9 @@ class MooncakeConnectorWorker:
                     or not destination.required_layers
                 ):
                     continue
+                if self._kv_xfer_blocked(destination.kv_epoch):
+                    state.error = self._KV_SLEEP_ERR
+                    break
                 remote_kv_cache_names = destination.layout.remote_kv_cache_names
                 session = f"{meta.remote_hostname}:{meta.remote_port}"
                 try:

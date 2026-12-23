@@ -1697,6 +1697,7 @@ async def test_kv_producer(monkeypatch):
                 src,
                 dst,
                 lens,
+                kv_epoch=0,
             )
             mock_socket.send_multipart.assert_called_once()
 
@@ -1731,6 +1732,7 @@ async def test_kv_producer(monkeypatch):
                 src,
                 dst,
                 lens,
+                kv_epoch=0,
             )
             mock_socket.send_multipart.assert_called_once()
 
@@ -3775,6 +3777,26 @@ def test_sleep_unregisters_and_restores_kv_caches():
         reg.assert_called_once_with([raw.data_ptr()], [raw.nbytes])
 
 
+def test_sleep_retries_failed_unregistration():
+    kv_cache_config, kv_caches = _sleep_kv_fixture()
+    with mooncake_register_worker(kv_cache_config) as (worker, reg):
+        worker.register_kv_caches(kv_caches)
+        reg.reset_mock()
+        with patch.object(
+            FakeMooncakeWrapper, "batch_unregister_memory", side_effect=[-1, 0]
+        ) as unreg:
+            with pytest.raises(RuntimeError, match="unregistration failed"):
+                worker.unregister_kv_caches()
+            with pytest.raises(RuntimeError, match="unregistration did not finish"):
+                worker.restore_kv_caches()
+            reg.assert_not_called()
+            worker.unregister_kv_caches()
+            worker.unregister_kv_caches()
+        assert unreg.call_count == 2
+        worker.restore_kv_caches()
+        reg.assert_called_once()
+
+
 def _sleep_kv_fixture():
     spec = AttentionSpec(
         block_size=maybe_update_block_size(16),
@@ -3987,6 +4009,55 @@ async def test_restore_kv_caches_allows_send_again():
         response = worker._xfer_resp_decoder.decode(payload)
         assert response.status == MooncakeXferResponseStatus.FINISH
         assert response.ok_reqs == ["d-req-sleep"]
+
+
+@pytest.mark.asyncio
+async def test_pending_push_cannot_cross_sleep_and_wake():
+    kv_cache_config, kv_caches = _sleep_kv_fixture()
+    with mooncake_register_worker(kv_cache_config, kv_role="kv_producer") as (
+        worker,
+        _,
+    ):
+        worker.register_kv_caches(kv_caches)
+        meta = _xfer_meta(
+            _remote_regions_for(worker), {"d-req-sleep": ("xfer-sleep", [[1]])}
+        )
+        sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+
+        async def wait_until_pending():
+            while "xfer-sleep" not in worker.reqs_need_send:
+                await asyncio.sleep(0)
+
+        with (
+            patch.object(
+                worker.sender_loop,
+                "run_in_executor",
+                new=AsyncMock(side_effect=lambda _executor, fn, *args: fn(*args)),
+            ),
+            patch.object(
+                worker.transfer_backend,
+                "transfer_sync_arrays",
+                side_effect=lambda _peer, _op, local, _remote, _lengths: (
+                    BatchTransferResult(len(local), TransferState.COMPLETED)
+                ),
+            ) as transfer,
+        ):
+            send = asyncio.create_task(worker.send_kv_to_decode(b"d", sock, meta))
+            try:
+                await asyncio.wait_for(wait_until_pending(), timeout=5)
+                worker.unregister_kv_caches()
+                worker.restore_kv_caches()
+                metadata = MooncakeConnectorMetadata()
+                metadata.reqs_to_send["p-req-sleep"] = ("xfer-sleep", [[1]])
+                await worker.record_send_reqs(metadata)
+                await asyncio.wait_for(send, timeout=5)
+                transfer.assert_not_called()
+                _, payload = sock.send_multipart.call_args[0][0]
+                response = worker._xfer_resp_decoder.decode(payload)
+                assert response.status == MooncakeXferResponseStatus.ERROR
+            finally:
+                send.cancel()
+                await asyncio.gather(send, return_exceptions=True)
 
 
 def test_shutdown_waits_for_in_flight_send_before_backend_teardown():
