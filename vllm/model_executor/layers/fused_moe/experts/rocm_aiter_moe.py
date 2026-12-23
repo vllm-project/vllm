@@ -683,11 +683,6 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             apply_router_weight_on_input
         ), f"{type(self).__name__} does not support apply_router_weight_on_input"
 
-        if expert_tokens_meta is not None:
-            num_local_tokens = expert_tokens_meta.expert_num_tokens
-        else:
-            num_local_tokens = None
-
         result = rocm_aiter_fused_experts(
             hidden_states=hidden_states,
             w1=w1,
@@ -701,7 +696,10 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             moe_config=self.moe_config,
             quant_type=self._AITER_QUANT_TYPE,
             a1q_scale=a1q_scale,
-            num_local_tokens=num_local_tokens,
+            # AITER reads this as one row count for the whole rank, which
+            # ExpertTokensMetadata (one count per local expert) does not hold.
+            # None makes AITER process every row of topk_ids.
+            num_local_tokens=None,
             output_dtype=output.dtype,
             moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
             **self._extra_fused_moe_kwargs(),

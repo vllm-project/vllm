@@ -34,6 +34,7 @@ from tests.kernels.moe.utils import _interleave_gate_up_rows
 from tests.kernels.utils import _assert_deterministic
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import is_aiter_found_and_supported
+from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version, on_gfx942, on_gfx950, on_gfx1250
 from vllm.utils.torch_utils import set_random_seed
@@ -2351,3 +2352,52 @@ def test_aiter_moe_alignment_rule_holds_across_block_m(intermediate, num_tokens)
         intermediate % alignment == 0
     )
     assert _aiter_accepts_intermediate(padded, num_tokens)
+
+
+@pytest.mark.parametrize("counts", [None, [3, 0, 5, 2]])
+def test_aiter_experts_withholds_per_expert_counts(monkeypatch, counts):
+    """AITER's `num_local_tokens` is a row count, not a per-expert vector."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
+
+    seen = {}
+
+    def fake_fused_experts(**kwargs):
+        seen.update(kwargs)
+        return torch.zeros_like(kwargs["hidden_states"])
+
+    monkeypatch.setattr(rocm_aiter_moe, "rocm_aiter_fused_experts", fake_fused_experts)
+    experts = SimpleNamespace(
+        _SUPPORTS_ROUTER_WEIGHT_ON_INPUT=False,
+        _AITER_QUANT_TYPE=None,
+        _extra_fused_moe_kwargs=dict,
+        quant_config=None,
+        moe_config=None,
+    )
+    meta = mk.ExpertTokensMetadata(
+        expert_num_tokens=None if counts is None else torch.tensor(counts),
+        expert_num_tokens_cpu=None,
+    )
+    hidden_states = torch.ones(6, 8)
+
+    rocm_aiter_moe.AiterExperts.apply(
+        experts,
+        output=torch.empty_like(hidden_states),
+        hidden_states=hidden_states,
+        w1=None,
+        w2=None,
+        topk_weights=None,
+        topk_ids=None,
+        activation=None,
+        global_num_experts=4,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=None,
+        workspace2=None,
+        expert_tokens_meta=meta,
+        apply_router_weight_on_input=False,
+    )
+
+    assert seen["num_local_tokens"] is None
