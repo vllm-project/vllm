@@ -152,7 +152,11 @@ class Launcher:
         mlp = layer.mlp
         ex = mlp.experts.routed_experts
         shares = expert_slices(mlp)
-        assert shares is not None  # model_reasons refused the other layouts
+        if shares is None:  # model_reasons refuses these layouts first
+            raise ValueError(
+                f"layer {layer.layer_idx}: the kernels read neither TP{L.TP} "
+                "shards nor whole experts of this layer (runtime.guards)"
+            )
         share = shares[self.rank]
         a |= _hc_args(layer.attn_hyper_connection, "a")
         a |= _hc_args(layer.mlp_hyper_connection, "m")
