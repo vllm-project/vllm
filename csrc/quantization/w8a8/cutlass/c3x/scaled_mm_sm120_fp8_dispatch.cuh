@@ -153,6 +153,131 @@ struct sm120_fp8_config_M16 {
 };
 
 template <typename InType, typename OutType,
+          template <typename, typename, typename> typename Epilogue>
+struct sm120_fp8_config_M16_N32 {
+  static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
+  using KernelSchedule = cutlass::gemm::KernelTmaWarpSpecializedPingpong;
+  using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
+  using TileShape = Shape<_16, _32, _128>;
+  using ClusterShape = Shape<_1, _1, _1>;
+  using Cutlass3xGemm =
+      cutlass_3x_gemm_sm120_custom<InType, OutType, Epilogue, TileShape,
+                                   ClusterShape, KernelSchedule,
+                                   EpilogueSchedule, Shape<_16, _32>>;
+};
+
+template <typename InType, typename OutType,
+          template <typename, typename, typename> typename Epilogue>
+struct sm120_fp8_config_M32_N32 {
+  static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
+  using KernelSchedule = cutlass::gemm::KernelTmaWarpSpecializedPingpong;
+  using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
+  using TileShape = Shape<_32, _32, _128>;
+  using ClusterShape = Shape<_1, _1, _1>;
+  using Cutlass3xGemm =
+      cutlass_3x_gemm_sm120_custom<InType, OutType, Epilogue, TileShape,
+                                   ClusterShape, KernelSchedule,
+                                   EpilogueSchedule, Shape<_32, _32>>;
+};
+
+template <typename InType, typename OutType,
+          template <typename, typename, typename> typename Epilogue>
+struct sm120_fp8_config_M64_N128 {
+  static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
+  using KernelSchedule = cutlass::gemm::KernelTmaWarpSpecializedPingpong;
+  using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
+  using TileShape = Shape<_64, _128, _128>;
+  using ClusterShape = Shape<_1, _1, _1>;
+  using Cutlass3xGemm =
+      cutlass_3x_gemm_sm120<InType, OutType, Epilogue, TileShape, ClusterShape,
+                            KernelSchedule, EpilogueSchedule>;
+};
+
+inline int sm120_fp8_ceil_div(int a, int b) { return (a + b - 1) / b; }
+
+// Tile choice for M <= 256 (decode and small batches). These GEMMs are
+// memory-bound, so what matters is enough CTAs to keep the SMs streaming B
+// without a nearly empty last wave. Every config here runs the same K loop, so
+// the output does not depend on which one is picked.
+template <typename InType, typename OutType,
+          template <typename, typename, typename> typename Epilogue,
+          typename... EpilogueArgs>
+inline void cutlass_gemm_sm120_fp8_dispatch_small_m(
+    torch::stable::Tensor& out, torch::stable::Tensor const& a,
+    torch::stable::Tensor const& b, EpilogueArgs&&... args) {
+  using GemmM16N32 = typename sm120_fp8_config_M16_N32<InType, OutType,
+                                                       Epilogue>::Cutlass3xGemm;
+  using GemmM16 =
+      typename sm120_fp8_config_M16<InType, OutType, Epilogue>::Cutlass3xGemm;
+  using GemmM32N32 = typename sm120_fp8_config_M32_N32<InType, OutType,
+                                                       Epilogue>::Cutlass3xGemm;
+  using GemmM32 =
+      typename sm120_fp8_config_M32<InType, OutType, Epilogue>::Cutlass3xGemm;
+  using GemmM64 =
+      typename sm120_fp8_config_M64<InType, OutType, Epilogue>::Cutlass3xGemm;
+  using GemmM64N128 =
+      typename sm120_fp8_config_M64_N128<InType, OutType,
+                                         Epilogue>::Cutlass3xGemm;
+
+  int const M = a.size(0);
+  int const N = b.size(1);
+  int sms;
+  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, a.get_device());
+  auto ctas = [&](int tile_m, int tile_n) {
+    return sm120_fp8_ceil_div(M, tile_m) * sm120_fp8_ceil_div(N, tile_n);
+  };
+  auto waves = [&](int tile_m, int tile_n) {
+    return sm120_fp8_ceil_div(ctas(tile_m, tile_n), sms);
+  };
+  // True if the grid fits in one wave or fills its last wave at least halfway.
+  auto dense_tail = [&](int n_ctas) {
+    return n_ctas <= sms || n_ctas % sms == 0 || 2 * (n_ctas % sms) >= sms;
+  };
+
+  if (M <= 16) {
+    // 16x32 doubles the CTAs streaming B. That helps when 16x64 leaves most SMs
+    // idle, or across several waves unless a few CTAs end up alone in the last
+    // one; in between it measured neutral to slightly slower.
+    int const ctas_16x32 = ctas(16, 32);
+    if (2 * ctas_16x32 <= sms || (ctas_16x32 > sms && dense_tail(ctas_16x32))) {
+      return cutlass_gemm_caller<GemmM16N32>(
+          out, a, b, std::forward<EpilogueArgs>(args)...);
+    }
+    return cutlass_gemm_caller<GemmM16>(out, a, b,
+                                        std::forward<EpilogueArgs>(args)...);
+  }
+  // Small N gives too few 64-wide column blocks to occupy the SMs; 32-wide
+  // tiles help as long as the grid still fits in one wave.
+  if (4 * sm120_fp8_ceil_div(N, 64) <= sms && ctas(32, 32) <= sms) {
+    return cutlass_gemm_caller<GemmM32N32>(out, a, b,
+                                           std::forward<EpilogueArgs>(args)...);
+  }
+  if (M <= 32) {
+    return cutlass_gemm_caller<GemmM32>(out, a, b,
+                                        std::forward<EpilogueArgs>(args)...);
+  }
+  if (M <= 64) {
+    // 32x64 has twice the CTAs of 64x64; use it unless it adds a wave.
+    if (waves(32, 64) <= waves(64, 64)) {
+      return cutlass_gemm_caller<GemmM32>(out, a, b,
+                                          std::forward<EpilogueArgs>(args)...);
+    }
+    return cutlass_gemm_caller<GemmM64>(out, a, b,
+                                        std::forward<EpilogueArgs>(args)...);
+  }
+  // 64x128 halves the CTAs and reads A half as often, so it needs the wave
+  // count to drop below 6/11 of 64x64. With only two M tiles (M <= 128) it
+  // measured slower unless 64x64 also leaves a mostly empty last wave.
+  if (11 * waves(64, 128) < 6 * waves(64, 64) &&
+      (M > 128 || !dense_tail(ctas(64, 64)))) {
+    return cutlass_gemm_caller<GemmM64N128>(
+        out, a, b, std::forward<EpilogueArgs>(args)...);
+  }
+  return cutlass_gemm_caller<GemmM64>(out, a, b,
+                                      std::forward<EpilogueArgs>(args)...);
+}
+
+template <typename InType, typename OutType,
           template <typename, typename, typename> typename Epilogue,
           typename... EpilogueArgs>
 inline void cutlass_gemm_sm120_fp8_dispatch(torch::stable::Tensor& out,
@@ -168,23 +293,8 @@ inline void cutlass_gemm_sm120_fp8_dispatch(torch::stable::Tensor& out,
   int M = a.size(0);
   int N = b.size(1);
 
-  if (M <= 16) {
-    using Cutlass3xGemmM16 =
-        typename sm120_fp8_config_M16<InType, OutType, Epilogue>::Cutlass3xGemm;
-    return cutlass_gemm_caller<Cutlass3xGemmM16>(
-        out, a, b, std::forward<EpilogueArgs>(args)...);
-  }
-  if (M <= 32) {
-    using Cutlass3xGemmM32 =
-        typename sm120_fp8_config_M32<InType, OutType, Epilogue>::Cutlass3xGemm;
-    return cutlass_gemm_caller<Cutlass3xGemmM32>(
-        out, a, b, std::forward<EpilogueArgs>(args)...);
-  }
-
   if (M <= 256) {
-    using Cutlass3xGemmM64 =
-        typename sm120_fp8_config_M64<InType, OutType, Epilogue>::Cutlass3xGemm;
-    return cutlass_gemm_caller<Cutlass3xGemmM64>(
+    return cutlass_gemm_sm120_fp8_dispatch_small_m<InType, OutType, Epilogue>(
         out, a, b, std::forward<EpilogueArgs>(args)...);
   }
 
