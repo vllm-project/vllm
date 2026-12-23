@@ -992,6 +992,9 @@ async def test_layerwise_preemption_drains_sends_and_resends_on_retry():
         worker.start_load_kv(metadata)
         worker.save_kv_layer(name)
         worker.wait_for_save()
+        # A step that preempts nothing does not wait for the send.
+        connector.handle_preemptions(MooncakeConnectorMetadata())
+        assert worker._pending_sends
         preempted = MooncakeConnectorMetadata()
         preempted.preempted_req_ids = {"a"}
 

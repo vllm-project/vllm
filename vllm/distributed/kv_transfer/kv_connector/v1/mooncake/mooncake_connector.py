@@ -4722,7 +4722,11 @@ class MooncakeConnectorWorker:
         }
 
     def handle_preemptions(self, metadata: MooncakeConnectorMetadata) -> None:
-        if not self._layerwise or not self.is_kv_producer:
+        if (
+            not metadata.preempted_req_ids
+            or not self._layerwise
+            or not self.is_kv_producer
+        ):
             return
         preempted = {
             transfer_id
@@ -4753,9 +4757,10 @@ class MooncakeConnectorWorker:
         ids = tuple(request.transfer_id for request in metadata.requests)
         cached_prefix_available = False
         # Reset preempted progress before applying this step's prefill metadata.
-        for existing_state in self.requests_to_send.values():
-            if existing_state.req_id in metadata.preempted_req_ids:
-                existing_state.mark_preempted()
+        if metadata.preempted_req_ids:
+            for existing_state in self.requests_to_send.values():
+                if existing_state.req_id in metadata.preempted_req_ids:
+                    existing_state.mark_preempted()
         for request in metadata.requests:
             state = self.requests_to_send.get(request.transfer_id)
             if state is None:
