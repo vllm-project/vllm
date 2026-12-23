@@ -2814,17 +2814,55 @@ class MambaManager(SingleTypeKVCacheManager):
         # blocks it pairs with are not evicted before it.
         protected = self._protected_checkpoints.pop(request_id, None)
         if protected is not None and self.block_pool.unprotect_block(
-            protected[1], request_id, take=True
+            protected[1], (request_id, self.kv_cache_group_id), take=True
         ):
             return [protected]
         return []
+
+    def _shared_checkpoint_copy(self, block: KVCacheBlock) -> KVCacheBlock:
+        """The copy of checkpoint `block` to protect: the one a prefix lookup
+        returns, so duplicates share one protected block, if that copy is
+        durable; else `block` itself."""
+        key = block.block_hash
+        num_tokens = block.block_hash_num_tokens
+        # A state inside a block may be a running table block's partial tail,
+        # which a CoW later moves to a copy before overwriting it.
+        if key is None or num_tokens is None or num_tokens % self.block_size:
+            return block
+        shared = self.block_pool.cached_block_hash_to_block.get_one_block(key)
+        if (
+            shared is None
+            or shared.block_hash_num_tokens != num_tokens
+            # Cached this step by another request, which may still be
+            # preempted before the step runs and never compute it.
+            or self.block_pool.is_block_unmaterialized(shared)
+        ):
+            return block
+        return shared
+
+    def _share_protected_checkpoint(self, request_id: str) -> None:
+        """Move the request's protection to the shared copy of its state, once
+        that copy is materialized (a copy cached in the same step as the
+        request's own is not usable before the next step)."""
+        current = self._protected_checkpoints.get(request_id)
+        if current is None:
+            return
+        owner = (request_id, self.kv_cache_group_id)
+        if not self.block_pool.is_protected_by(current[1], owner):
+            return
+        shared = self._shared_checkpoint_copy(current[1])
+        if shared is current[1]:
+            return
+        self.block_pool.protect_block(shared, owner)
+        self._protected_checkpoints[request_id] = (current[0], shared)
+        self.block_pool.unprotect_block(current[1], owner)
 
     def _protect_checkpoint(
         self, request_id: str, block: KVCacheBlock, num_prompt_tokens: int
     ) -> bool:
         """Protect `block`, a cached state of the request, in place of the
-        state it supersedes. Duplicate copies share one protected block: the
-        copy a prefix lookup returns.
+        state it supersedes. Duplicate copies share one protected block (see
+        `_shared_checkpoint_copy`).
 
         Returns:
             False, protecting nothing, unless `block` is a prompt state at a
@@ -2838,18 +2876,20 @@ class MambaManager(SingleTypeKVCacheManager):
             or num_tokens % self.cache_hit_alignment_tokens != 0
         ):
             return False
+        owner = (request_id, self.kv_cache_group_id)
         current = self._protected_checkpoints.get(request_id)
+        if current is not None and not self.block_pool.is_protected_by(
+            current[1], owner
+        ):
+            # Evicted since: protect this state instead.
+            current = None
         if current is not None and current[0] >= num_tokens:
             return True
-        lookup = self.block_pool.cached_block_hash_to_block.get_one_block(
-            block.block_hash
-        )
-        if lookup is not None and lookup.block_hash_num_tokens == num_tokens:
-            block = lookup
-        self.block_pool.protect_block(block, request_id)
+        block = self._shared_checkpoint_copy(block)
+        self.block_pool.protect_block(block, owner)
         self._protected_checkpoints[request_id] = (num_tokens, block)
         if current is not None and current[1] is not block:
-            self.block_pool.unprotect_block(current[1], request_id)
+            self.block_pool.unprotect_block(current[1], owner)
         return True
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
@@ -2913,6 +2953,7 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
+            self._share_protected_checkpoint(request.request_id)
             self._cache_partial_tail_block(request, num_tokens)
             if num_cached_blocks_after > num_cached_blocks_before:
                 blocks = self.req_to_blocks[request.request_id]

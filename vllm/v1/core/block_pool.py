@@ -34,6 +34,11 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+# Owner of a block's protection: a request and one of its KV cache groups. All
+# groups share the pool, so a request's groups can protect the same physical
+# block in turn (after an eviction recycles it).
+ProtectionOwner = tuple[str, int]
 _GET_BLOCK_ID = attrgetter("block_id")
 
 
@@ -181,7 +186,7 @@ class BlockPool:
         # is free once no request references it, but sits in the protected
         # region of the free queue, evicted after every other free block.
         # Eviction drops its protection.
-        self._protected: dict[int, set[str]] = {}
+        self._protected: dict[int, set[ProtectionOwner]] = {}
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -700,6 +705,8 @@ class BlockPool:
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
         moved_hashes = self._remove_cached_block_hashes(src_block)
+        # The owners' state now lives in `dst_block`; `src_block` is rewritten.
+        self._drop_protection(src_block)
         for block_hash in moved_hashes:
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
@@ -799,7 +806,7 @@ class BlockPool:
                 moved.append(block)
         self.free_block_queue.insert_before_cached(moved)
 
-    def protect_block(self, block: KVCacheBlock, owner: str) -> None:
+    def protect_block(self, block: KVCacheBlock, owner: ProtectionOwner) -> None:
         """Protect a cached block for `owner` until `unprotect_block`.
 
         Once free, the block sits in the protected region: after every other free
@@ -816,7 +823,7 @@ class BlockPool:
         owners.add(owner)
 
     def unprotect_block(
-        self, block: KVCacheBlock, owner: str, *, take: bool = False
+        self, block: KVCacheBlock, owner: ProtectionOwner, *, take: bool = False
     ) -> bool:
         """Drop `owner`'s protection of `block`, if it still holds one.
 
@@ -848,6 +855,20 @@ class BlockPool:
     def is_block_protected(self, block: KVCacheBlock) -> bool:
         return block.block_id in self._protected
 
+    def is_protected_by(self, block: KVCacheBlock, owner: ProtectionOwner) -> bool:
+        """Whether `owner` still protects `block`; eviction ends it."""
+        owners = self._protected.get(block.block_id)
+        return owners is not None and owner in owners
+
+    def _drop_protection(self, block: KVCacheBlock) -> None:
+        """End every owner's protection of `block`, which lost its cache
+        entries. If free, it moves to the evict-first end of the queue."""
+        if self._protected.pop(block.block_id, None) is not None and (
+            block.ref_cnt == 0 and block.prev_free_block is not None
+        ):
+            self.free_block_queue.remove(block)
+            self.free_block_queue.prepend_n([block])
+
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """If a block is cached in `cached_block_hash_to_block`, we reset its hash
         metadata and evict it from the cache.
@@ -864,12 +885,8 @@ class BlockPool:
             self.metrics_collector.on_block_evicted(block)
 
         evicted_hashes = self._remove_cached_block_hashes(block)
-        if self._protected.pop(block.block_id, None) is not None and (
-            block.ref_cnt == 0 and block.prev_free_block is not None
-        ):
-            # Evicted in place (e.g. by a connector): no longer worth keeping.
-            self.free_block_queue.remove(block)
-            self.free_block_queue.prepend_n([block])
+        # Evicted in place (e.g. by a connector): no longer worth keeping.
+        self._drop_protection(block)
         if not evicted_hashes:
             # The block doesn't have hash, eviction is not needed
             return False

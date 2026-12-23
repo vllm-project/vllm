@@ -8512,3 +8512,115 @@ def test_mamba_identical_requests_share_protected_state(detached):
         last = i == len(reqs) - 1
         assert all(pool.is_block_protected(block) != last for block in shared)
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
+def _recurrent_managers(manager: KVCacheManager) -> list[MambaManager]:
+    mgrs = [manager.coordinator.single_type_managers[g] for g in _RECURRENT_GROUPS]
+    assert all(isinstance(mgr, MambaManager) for mgr in mgrs)
+    return mgrs
+
+
+def _cache_state(
+    pool: BlockPool, block: KVCacheBlock, gid: int, name: bytes, num_tokens: int
+) -> None:
+    """Cache `block` as group `gid`'s state `name` at `num_tokens`."""
+    key = make_block_hash_with_group_id(BlockHash(name), gid)
+    pool._insert_block_hash(key, block, num_tokens=num_tokens)
+
+
+def test_mamba_protected_checkpoint_not_shared_inside_a_block():
+    """A state inside a block is never shared: the cached copy may be a running
+    table block's partial tail, which is overwritten after a CoW."""
+    manager = _make_checkpoint_manager(detached=False)
+    mgr = _recurrent_managers(manager)[0]
+    pool = manager.block_pool
+    own, other = pool.get_new_blocks(2)
+    key = make_block_hash_with_group_id(BlockHash(b"state"), _RECURRENT_GROUPS[0])
+    for block, num_tokens in ((other, 8), (own, 8)):
+        block.block_hash = key
+        block.block_hash_num_tokens = num_tokens
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.new_step_starts()
+    assert mgr._shared_checkpoint_copy(own) is own
+    # At a block end the materialized cached copy is shared.
+    for block in (own, other):
+        block.block_hash_num_tokens = _CKPT_BLOCK
+    assert mgr._shared_checkpoint_copy(own) is other
+
+
+def test_mamba_protected_checkpoint_not_shared_before_materialized():
+    """A copy another request cached this step is not shared: that request
+    may be preempted before the step runs, leaving the copy uncomputed."""
+    manager = _make_checkpoint_manager(detached=False)
+    mgr = _recurrent_managers(manager)[0]
+    pool = manager.block_pool
+    other, own = pool.get_new_blocks(2)
+    gid = _RECURRENT_GROUPS[0]
+    _cache_state(pool, other, gid, b"state", _CKPT_BLOCK)
+    pool._unmaterialized_block_ids.add(other.block_id)
+    _cache_state(pool, own, gid, b"state", _CKPT_BLOCK)
+    assert mgr._protect_checkpoint("B", own, 100)
+    assert pool.is_protected_by(own, ("B", gid))
+    assert not pool.is_block_protected(other)
+
+
+def test_mamba_protection_owned_per_group():
+    """A request's groups own their protection separately: after an eviction
+    recycles one group's protected block into another group's state, the first
+    group replacing its own state does not unprotect the other's."""
+    manager = _make_checkpoint_manager(detached=False)
+    g1, g2 = _recurrent_managers(manager)
+    gid1, gid2 = _RECURRENT_GROUPS
+    pool = manager.block_pool
+    b1, b2, b5 = pool.get_new_blocks(3)
+    _cache_state(pool, b1, gid1, b"g1@16", _CKPT_BLOCK)
+    _cache_state(pool, b2, gid2, b"g2@16", _CKPT_BLOCK)
+    assert g1._protect_checkpoint("R", b1, 100)
+    assert g2._protect_checkpoint("R", b2, 100)
+    # Memory pressure evicts both states.
+    for block in (b1, b2):
+        pool._maybe_evict_cached_block(block)
+    assert _num_protected(manager) == 0
+    # G1's next state lands in b2, G2's in b5.
+    _cache_state(pool, b2, gid1, b"g1@32", 2 * _CKPT_BLOCK)
+    assert g1._protect_checkpoint("R", b2, 100)
+    _cache_state(pool, b5, gid2, b"g2@32", 2 * _CKPT_BLOCK)
+    assert g2._protect_checkpoint("R", b5, 100)
+    assert pool._protected == {
+        b2.block_id: {("R", gid1)},
+        b5.block_id: {("R", gid2)},
+    }
+
+
+def test_mamba_evicted_protection_is_not_stale():
+    """Once its protected state is evicted, the request protects another copy
+    of that state, at the same token position."""
+    manager = _make_checkpoint_manager(detached=False)
+    mgr = _recurrent_managers(manager)[0]
+    gid = _RECURRENT_GROUPS[0]
+    pool = manager.block_pool
+    first, second = pool.get_new_blocks(2)
+    _cache_state(pool, first, gid, b"state", _CKPT_BLOCK)
+    assert mgr._protect_checkpoint("R", first, 100)
+    pool._maybe_evict_cached_block(first)
+    _cache_state(pool, second, gid, b"state", _CKPT_BLOCK)
+    assert mgr._protect_checkpoint("R", second, 100)
+    assert pool.is_protected_by(second, ("R", gid))
+    assert mgr._protected_checkpoints["R"] == (_CKPT_BLOCK, second)
+
+
+def test_mamba_cow_moves_hash_off_protected_block():
+    """A block whose cache entries a CoW moves to a copy is rewritten, so it
+    loses its protection; the request can then protect a durable copy."""
+    manager = _make_checkpoint_manager(detached=False)
+    mgr = _recurrent_managers(manager)[0]
+    gid = _RECURRENT_GROUPS[0]
+    pool = manager.block_pool
+    src, dst = pool.get_new_blocks(2)
+    _cache_state(pool, src, gid, b"state", _CKPT_BLOCK)
+    assert mgr._protect_checkpoint("R", src, 100)
+    pool.move_block_hashes(src, dst)
+    assert not pool.is_block_protected(src)
+    pool.new_step_starts()
+    assert mgr._protect_checkpoint("R", dst, 100)
+    assert pool.is_protected_by(dst, ("R", gid))
