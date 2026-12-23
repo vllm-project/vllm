@@ -34,7 +34,7 @@ class CPULoadStoreSpec(BlockIDsLoadStoreSpec):
     The inherited block_ids field holds chunk indices into the
     CPU cache (not GPU block IDs). The chunk_ids alias exposes
     the same array under the name used by the tiering layer.
-    ``source_tps`` aligns with those chunks: 0 means this worker's own
+    `source_tps` aligns with those chunks: 0 means this worker's own
     canonical layout, and a positive value names the TP that wrote the
     canonical page into the chunk (cross-TP canonical load).
     """
