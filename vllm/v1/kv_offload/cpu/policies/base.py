@@ -112,15 +112,13 @@ class CachePolicy(ABC):
     def on_request_finished(
         self,
         keys: Sequence[OffloadKey],
-        insertion_only_keys: set[OffloadKey],
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:
         """Apply one request-scoped cache access in prefix order.
 
         `keys` contains the keys the request observed, in head-to-tail order
-        across all KV cache groups. `insertion_only_keys` and `reused_keys`
-        distinguish chunks only created by this request from ready chunks it
+        across all KV cache groups. `reused_keys` holds the ready chunks it
         actually reused, which matters for policies such as ARC where reuse
         changes frequency but insertion and pending observations do not.
         """
