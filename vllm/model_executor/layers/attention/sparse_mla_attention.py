@@ -62,7 +62,10 @@ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.cp_common import direct_cp_enabled
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
-from vllm.v1.attention.ops.shardq import make_prefill_planner
+from vllm.v1.attention.ops.shardq import (
+    build_attention_pcp_batch,
+    shared_pcp_groups,
+)
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     build_hisparse_prefill_staging_plan,
@@ -319,7 +322,6 @@ def prefill_batch_metadata(
         slot_mapping=cam.slot_mapping,
         pcp_partitioned=cam.pcp_partitioned,
         dcp_local_seq_lens=prefill_slice(cam.dcp_local_seq_lens),
-        request_seq_lens_cpu=prefill_slice(cam.request_seq_lens_cpu),
         positions=None if cam.positions is None else cam.positions[num_decode_tokens:],
         is_prefilling=prefill_slice(cam.is_prefilling),
         seq_lens_cpu_upper_bound=prefill_slice(cam.seq_lens_cpu_upper_bound),
@@ -446,19 +448,19 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self._prefill_backend = (
             layer_prefill_backend.clone() if layer_prefill_backend is not None else None
         )
-        self.plan_rank_local = make_prefill_planner(self)
+        self.token_sharded_groups = shared_pcp_groups(self)
         self.plan_context = None
-        if self.plan_rank_local and self.dcp_world_size > 1:
+        if self.token_sharded_groups and self.dcp_world_size > 1:
             from vllm.v1.attention.ops.dcp_shardq.context import make_dcp_shardq_planner
 
             self.plan_context = make_dcp_shardq_planner(
                 kv_cache_spec, attention_layer, device
             )
             if self.plan_context is None:
-                self.plan_rank_local = None
+                self.token_sharded_groups = frozenset()
         self.prefill_req_id_per_token_buffer = (
             torch.empty_like(self.req_id_per_token_buffer)
-            if self.plan_rank_local
+            if self.token_sharded_groups
             else None
         )
 
@@ -548,7 +550,11 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         fast_build: bool = False,
     ) -> T:
         cam = common_attn_metadata
-        batch = self.plan_rank_local(cam) if self.plan_rank_local else None
+        batch = None
+        if self.token_sharded_groups:
+            batch = build_attention_pcp_batch(
+                cam, self.vllm_config, self.token_sharded_groups
+            )
         if batch is None:
             return self._build_batch(common_prefix_len, cam, fast_build)
         num_decodes, num_decode_tokens = batch.num_decodes, batch.num_decode_tokens

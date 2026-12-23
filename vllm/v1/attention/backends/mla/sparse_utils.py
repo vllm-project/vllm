@@ -66,14 +66,13 @@ def pcp_shard_rows(
     req_idx = metadata.req_idx
     if req_idx is None:
         req_idx = np.arange(metadata.num_reqs)
-    # Dummy batches bypass the PCP manager and have one row per request.
-    lengths = metadata.seq_lens_cpu_upper_bound
-    if metadata.request_seq_lens_cpu is not None:
-        lengths = torch.from_numpy(metadata.request_seq_lens_cpu)
-    assert lengths is not None
-    return req_idx, get_dcp_local_seq_lens(
-        lengths, dcp_world_size, 0, interleave
-    ).numpy()
+    shard_rows = metadata.dcp_local_seq_lens_cpu_upper_bound
+    if shard_rows is None:
+        # Dummy batches bypass the PCP manager and have one row per request.
+        lengths = metadata.seq_lens_cpu_upper_bound
+        assert lengths is not None
+        shard_rows = get_dcp_local_seq_lens(lengths, dcp_world_size, 0, interleave)
+    return req_idx, shard_rows.numpy()
 
 
 def gathered_prefill_shards(
@@ -84,7 +83,8 @@ def gathered_prefill_shards(
 
     PCP gives a rank two adjacent chunk rows of a split prefill; they share
     one context, so the workspace holds it once. `row_shard_rows` is
-    the largest DCP shard of the whole request on every row, identical on every
+    `CommonAttentionMetadata.dcp_local_seq_lens_cpu_upper_bound`: the
+    largest DCP shard of the whole request on every row, identical on every
     PCP rank, so the all-gather is shaped the same everywhere.
 
     Returns the request row bounds and, per request, its shard rows.

@@ -1708,10 +1708,10 @@ def test_v41_pcp_ring_links_match_request_positions(
     )
     manager = PCPManager(pcp_size, 0, torch.device("cpu"), shard_decode_requests=True)
     query_start = np.array([0, *np.cumsum(lengths)], dtype=np.int32)
-    layout = manager._build_batch_layout(
+    partition = manager._build_batch_partition(
         np.array(lengths), np.array(prefilling), query_start
     )
-    width = int(layout.token_counts.max())
+    width = int(partition.token_counts.max())
     capacity = 8
     blocks = [1, (1 << 20) + 2]
     max_num_segments = max(map(len, segments)) if use_active_segments else None
@@ -1728,7 +1728,7 @@ def test_v41_pcp_ring_links_match_request_positions(
         slots = torch.full((width,), -1, dtype=torch.int64)
         local_query_start = [0]
         keys = [-1] * num_rows
-        reqs, offsets, sizes = layout.rows(rank)
+        reqs, offsets, sizes = partition.rank_segments(rank)
         for row, (req, offset, size) in enumerate(zip(reqs, offsets, sizes)):
             begin = starts[req] + offset
             local = slice(local_query_start[-1], local_query_start[-1] + size)
@@ -1916,16 +1916,16 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
         ranks = []
         for rank in range(pcp_size):
             manager = PCPManager(pcp_size, rank, device, shard_decode_requests=True)
-            layout = manager._build_batch_layout(
+            partition = manager._build_batch_partition(
                 lengths, np.array(prefilling), query_start
             )
-            counts = layout.token_counts
+            counts = partition.token_counts
             width = int(counts.max())
             assert manager._padded_gather_idx is not None
             local_indices = manager._padded_gather_idx[
                 rank * width : (rank + 1) * width
             ]
-            reqs, _, sizes = layout.rows(rank)
+            reqs, _, sizes = partition.rank_segments(rank)
             local_lengths = sizes.tolist() or [0]
             local_qsl = torch.tensor([0, *np.cumsum(local_lengths)], dtype=torch.int32)
             local_reqs = reqs.tolist() or [0]

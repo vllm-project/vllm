@@ -144,6 +144,7 @@ def get_kv_cache_layer_configs(
     layer_type = cast(type[Any], AttentionLayerBase)
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
     parallel_config = vllm_config.parallel_config
+    use_dcp = parallel_config.max_dcp_size > 1
     for layer_name, attn_module in attn_layers.items():
         if attn_module.kv_sharing_target_layer_name:
             # This layer will use KV cache of the sharing target layer.
@@ -153,16 +154,10 @@ def get_kv_cache_layer_configs(
             layer_config = customize_layer_config(
                 attn_module.get_attn_backend(), layer_config, layer_name
             )
-            # A layer running without DCP beside layers with it keeps a
-            # replicated cache.
             layer_parallel = parallel_config.for_group(attn_module.parallel_group)
-            if (
-                layer_parallel.decode_context_parallel_size
-                != parallel_config.max_dcp_size
-            ):
-                layer_config = replace(
-                    layer_config, spec=replace(layer_config.spec, dcp_sharded=False)
-                )
+            if use_dcp and layer_parallel.decode_context_parallel_size == 1:
+                spec = replace(layer_config.spec, dcp_sharded=False)
+                layer_config = replace(layer_config, spec=spec)
             if attn_module.is_draft_layer:
                 layer_config = replace(layer_config, is_draft=True)
             layer_configs[layer_name] = layer_config
@@ -512,7 +507,7 @@ def build_attn_metadata(
     kv_cache_config: KVCacheConfig,
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     dcp_local_seq_lens: torch.Tensor | None = None,
-    request_seq_lens_cpu: np.ndarray | None = None,
+    dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
     is_prefilling: torch.Tensor | None = None,
     mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None,
@@ -534,8 +529,10 @@ def build_attn_metadata(
         )
     if dcp_local_seq_lens is not None:
         dcp_local_seq_lens = dcp_local_seq_lens[:num_reqs]
-    if request_seq_lens_cpu is not None:
-        request_seq_lens_cpu = request_seq_lens_cpu[:num_reqs]
+    if dcp_local_seq_lens_cpu_upper_bound is not None:
+        dcp_local_seq_lens_cpu_upper_bound = dcp_local_seq_lens_cpu_upper_bound[
+            :num_reqs
+        ]
     if seq_lens_cpu_upper_bound is not None:
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
@@ -588,7 +585,7 @@ def build_attn_metadata(
             causal=group_causal,
             pcp_partitioned=pcp_partitioned,
             dcp_local_seq_lens=dcp_local_seq_lens,
-            request_seq_lens_cpu=request_seq_lens_cpu,
+            dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
             positions=positions,
             is_prefilling=group_is_prefilling,
             mm_req_doc_ranges=mm_req_doc_ranges,

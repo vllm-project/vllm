@@ -18,7 +18,6 @@ one Triton kernel, or fall back to NCCL when that group has no symmetric
 memory.
 """
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -37,7 +36,7 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.attention.ops.cp_common import DirectCPWorkspace, direct_cp_enabled
-from vllm.v1.attention.ops.pcp import zigzag_layout
+from vllm.v1.attention.ops.pcp import contiguous_partition, zigzag_partition
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 if TYPE_CHECKING:
@@ -49,10 +48,10 @@ ATTENTION_ONLY = frozenset({ParallelGroup.ATTENTION})
 
 @dataclass(slots=True)
 class AttentionPCPBatch:
-    """This rank's batch of a step whose attention core splits by token: the
-    step's leading `num_decodes` requests (`num_decode_tokens` tokens) stay
-    whole and head-sharded, and this rank attends its zigzag segments of the
-    rest, one row per contiguous run of a request's tokens.
+    """This rank's queries, one row per contiguous segment of a request.
+
+    Zigzag keeps leading decodes head-sharded. Contiguous shards include
+    decodes in the token split to match the query projection.
     """
 
     token_sharded_groups: frozenset[ParallelGroup]
@@ -72,16 +71,6 @@ class AttentionPCPBatch:
     # (None when the query arrives split, under sequence parallelism).
     row_requests: torch.Tensor
     query_rows: torch.Tensor | None
-
-
-def sequence_parallel_split(
-    num_tokens: int, world: int
-) -> tuple[np.ndarray, np.ndarray]:
-    """Match the contiguous, equally padded shards produced by `sp_shard`."""
-    chunk = -(-num_tokens // world)
-    return np.arange(num_tokens), np.clip(
-        num_tokens - np.arange(world) * chunk, 0, chunk
-    )
 
 
 def can_use_sequence_parallel(
@@ -109,81 +98,37 @@ def can_use_sequence_parallel(
     return -(-input_tokens // world_size) == -(-num_tokens // world_size)
 
 
-def _rank_local_metadata(
-    cam: CommonAttentionMetadata,
-    num_decodes: int,
-    num_decode_tokens: int,
-    rows: tuple[np.ndarray, np.ndarray, np.ndarray],
-    query_rows: torch.Tensor,
-    cp_interleave: int,
-) -> tuple[CommonAttentionMetadata, torch.Tensor]:
-    """Keep the decode rows and end each local row at its last query token."""
-    device = cam.query_start_loc.device
-    qsl = cam.query_start_loc_cpu[: cam.num_reqs + 1].numpy()
-    requests, offsets, seg_lens = rows
-    seg_reqs = requests + num_decodes
-    row_requests = np.r_[np.arange(num_decodes), seg_reqs]
-    row_requests_gpu = async_tensor_h2d(row_requests, device=device)
-
-    # Decode rows keep their full length. Each prefill row omits the query
-    # tokens after its segment, both on device and in the CPU upper bound.
-    assert cam.seq_lens_cpu_upper_bound is not None
-    full_seq_lens = cam.seq_lens_cpu_upper_bound.numpy()[row_requests]
-    tail = np.zeros_like(full_seq_lens)
-    tail[num_decodes:] = qsl[seg_reqs + 1] - qsl[seg_reqs] - offsets - seg_lens
-    seq_lens = cam.seq_lens[row_requests_gpu] - async_tensor_h2d(
-        tail, device=device, dtype=cam.seq_lens.dtype
+def _attention_pcp_split(
+    cam: CommonAttentionMetadata, vllm_config: "VllmConfig"
+) -> tuple[int, int, np.ndarray] | None:
+    """Return the decode counts and query lengths if this step can shard prefill."""
+    attention = vllm_config.attention_config
+    decode_threshold = max_decode_query_len(vllm_config)
+    if cam.max_query_len <= decode_threshold:
+        return None
+    num_decodes, _, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
+        cam,
+        decode_threshold=decode_threshold,
+        require_uniform=attention.hisparse_config is not None,
     )
-    seq_lens_cpu = torch.from_numpy(full_seq_lens - tail)
-
-    seg_qsl = num_decode_tokens + np.cumsum(seg_lens, dtype=qsl.dtype)
-    query_start_loc_cpu = torch.from_numpy(
-        np.concatenate((qsl[: num_decodes + 1], seg_qsl))
-    )
-    query_start_loc = torch.cat(
-        (
-            cam.query_start_loc[: num_decodes + 1],
-            async_tensor_h2d(seg_qsl, device=device, dtype=cam.query_start_loc.dtype),
-        )
-    )
-    dcp_local_seq_lens = None
-    if cam.dcp_local_seq_lens is not None:
-        dcp = get_dcp_group()
-        dcp_local_seq_lens = get_dcp_local_seq_lens(
-            seq_lens, dcp.world_size, dcp.rank_in_group, cp_interleave
-        )
-
-    # Every row after the decodes is a prefill's.
-    is_prefilling = torch.ones(row_requests.size, dtype=torch.bool)
-    if cam.is_prefilling is not None:
-        is_prefilling[:num_decodes] = cam.is_prefilling[:num_decodes]
-    else:
-        is_prefilling[:num_decodes] = False
-
-    def select_rows(x):
-        return None if x is None else x[row_requests_gpu]
-
-    local = CommonAttentionMetadata(
-        query_start_loc=query_start_loc,
-        query_start_loc_cpu=query_start_loc_cpu,
-        seq_lens=seq_lens,
-        num_reqs=row_requests.size,
-        num_actual_tokens=query_rows.numel(),
-        max_query_len=int(
-            max(seg_lens.max(), np.diff(qsl[: num_decodes + 1]).max(initial=0))
-        ),
-        max_seq_len=int(seq_lens_cpu.max()),
-        block_table_tensor=cam.block_table_tensor[row_requests_gpu],
-        slot_mapping=cam.slot_mapping,
-        dcp_local_seq_lens=dcp_local_seq_lens,
-        request_seq_lens_cpu=full_seq_lens,
-        positions=None if cam.positions is None else cam.positions[query_rows],
-        is_prefilling=is_prefilling,
-        seq_lens_cpu_upper_bound=seq_lens_cpu,
-        req_idx=row_requests if cam.req_idx is None else cam.req_idx[row_requests],
-        rswa_prefix_lens=select_rows(cam.rswa_prefix_lens),
-    )
-    return local, row_requests_gpu
+    if num_prefill_tokens < attention.sparse_mla_shard_q_min_tokens:
+        return None
+    seq_lens = cam.seq_lens_cpu_upper_bound
+    assert seq_lens is not None
+    prefill_seq_lens = seq_lens[num_decodes : cam.num_reqs].numpy()
+    if prefill_seq_lens.max() <= vllm_config.model_config.hf_text_config.index_topk:
+        return None
+    query_lens = np.diff(cam.query_start_loc_cpu.numpy()[: cam.num_reqs + 1])
+    prefill_lens = query_lens[num_decodes:]
+    # HiSparse can split at a change in decode length before the first prefill.
+    if prefill_lens[0] <= decode_threshold or prefill_lens.sum() != num_prefill_tokens:
+        return None
+    min_avg_context = attention.sparse_mla_shard_q_min_avg_context
+    if min_avg_context is not None:
+        context = (prefill_lens.astype(np.int64) * prefill_seq_lens).sum()
+        if context <= min_avg_context * num_prefill_tokens:
+            return None
+    return num_decodes, num_decode_tokens, query_lens
 
 
 def build_attention_pcp_batch(
@@ -193,73 +138,35 @@ def build_attention_pcp_batch(
     *,
     exchange_tokens: bool = True,
 ) -> AttentionPCPBatch | None:
-    """This step's rank-local batch over the attention PCP group, splitting
-    the tokens after the decodes (requests of at most `max_decode_query_len`
-    tokens) zigzag. None when too few tokens follow the decodes, none of
-    their requests is longer than the top-k, or a rank would own no tokens.
-    """
+    """Build this rank's query rows and optional token exchange indices."""
     cam = common_attn_metadata
-    decode_threshold = max_decode_query_len(vllm_config)
-    num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-        split_decodes_and_prefills(cam, decode_threshold=decode_threshold)
-    )
-    if vllm_config.attention_config.hisparse_config is not None:
-        hs_num_decodes, _, hs_num_decode_tokens, _ = split_decodes_and_prefills(
-            cam,
-            decode_threshold=decode_threshold,
-            require_uniform=True,
-        )
-        if (hs_num_decodes, hs_num_decode_tokens) != (
-            num_decodes,
-            num_decode_tokens,
-        ):
-            return None
-    min_tokens = vllm_config.attention_config.sparse_mla_shard_q_min_tokens
-    if num_prefills == 0 or num_prefill_tokens < min_tokens:
+    split = _attention_pcp_split(cam, vllm_config)
+    if split is None:
         return None
-    num_reqs = cam.num_reqs
-    seq_lens = cam.seq_lens_cpu_upper_bound
-    assert seq_lens is not None
-    prefill_seq_lens = seq_lens[num_decodes:num_reqs].numpy()
-    topk_tokens = vllm_config.model_config.hf_text_config.index_topk
-    if int(prefill_seq_lens.max()) <= topk_tokens:
-        return None
+    num_decodes, num_decode_tokens, query_lens = split
     qsl = cam.query_start_loc_cpu.numpy()
-    prefill_starts = qsl[num_decodes : num_reqs + 1]
-    prefill_lens = np.diff(prefill_starts)
-    if prefill_lens.sum() != num_prefill_tokens:
-        return None
-    min_avg_context = vllm_config.attention_config.sparse_mla_shard_q_min_avg_context
-    if min_avg_context is not None:
-        context = int((prefill_lens.astype(np.int64) * prefill_seq_lens).sum())
-        if context <= min_avg_context * num_prefill_tokens:
-            return None
     group = get_pcp_group(ParallelGroup.ATTENTION)
     world, rank = group.world_size, group.rank_in_group
-    sequence_parallel = (
+    shard_q_proj = (
         ParallelGroup.Q_PROJ in token_sharded_groups
         and can_use_sequence_parallel(cam, vllm_config.compilation_config, world)
     )
-    if sequence_parallel:
-        # Match sp_shard's contiguous, equally padded input shards. Include
-        # decode rows so the local projections never need remote hidden states.
+    if shard_q_proj:
+        # Local projections include the decode tokens in the contiguous split.
         if qsl[-1] - qsl[0] != cam.num_actual_tokens:
             return None
         num_decodes = num_decode_tokens = 0
-        token_ids, num_tokens_per_rank = sequence_parallel_split(
-            cam.num_actual_tokens, world
-        )
+        partition = contiguous_partition(query_lens, world)
     else:
         token_sharded_groups = ATTENTION_ONLY
-        layout = zigzag_layout(prefill_lens, world)
-        token_ids = layout.token_ids(prefill_starts[:-1] - prefill_starts[0])
-        num_tokens_per_rank = layout.token_counts
-    # A rank without tokens would run FlashMLA's kernel on an empty batch,
-    # which it rejects. That takes every request here being shorter than
-    # 2 * world tokens; steps large enough for the minimum token count
-    # virtually never look like that.
+        partition = zigzag_partition(query_lens[num_decodes:], world)
+
+    # FlashMLA rejects empty batches.
+    num_tokens_per_rank = partition.token_counts
     if num_tokens_per_rank.min() == 0:
         return None
+    query_starts = qsl[num_decodes : cam.num_reqs] - qsl[num_decodes]
+    token_ids = partition.token_ids(query_starts)
     rank_offsets = np.r_[0, np.cumsum(num_tokens_per_rank)]
     local_slice = slice(rank_offsets[rank], rank_offsets[rank + 1])
     device = cam.query_start_loc.device
@@ -274,22 +181,67 @@ def build_attention_pcp_batch(
             ],
             device=device,
         )
-    if sequence_parallel:
-        # Intersect this contiguous shard with the step's request boundaries.
-        qsl = qsl[: num_reqs + 1]
-        starts = np.maximum(qsl[:-1], rank_offsets[rank])
-        ends = np.minimum(qsl[1:], rank_offsets[rank + 1])
-        requests = np.flatnonzero(ends > starts)
-        rows = requests, (starts - qsl[:-1])[requests], (ends - starts)[requests]
+
+    segments = partition.rank_segments(rank, merge_adjacent=True)
+    if num_decodes:
+        segments = segments.prepend_requests(query_lens[:num_decodes])
+    row_requests = segments.request_indices
+    row_requests_gpu = async_tensor_h2d(row_requests, device=device)
+
+    # Each segment attends up to its last query token.
+    tail = query_lens[row_requests] - segments.offsets - segments.lengths
+    assert cam.seq_lens_cpu_upper_bound is not None
+    seq_lens_cpu = cam.seq_lens_cpu_upper_bound.numpy()[row_requests]
+    seq_lens_cpu -= tail
+    seq_lens = cam.seq_lens[row_requests_gpu] - async_tensor_h2d(
+        tail, device=device, dtype=cam.seq_lens.dtype
+    )
+
+    local_qsl = np.empty(row_requests.size + 1, dtype=qsl.dtype)
+    segments.fill_query_start_loc(local_qsl)
+    query_start_loc = cam.query_start_loc.new_empty(local_qsl.shape)
+    prefix = 0
+    if num_decodes:
+        # Speculative decode offsets can differ on device.
+        prefix = num_decodes + 1
+        query_start_loc[:prefix].copy_(cam.query_start_loc[:prefix])
+    async_tensor_h2d(local_qsl[prefix:], out=query_start_loc[prefix:])
+
+    dcp_local_seq_lens = None
+    if cam.dcp_local_seq_lens is not None:
+        dcp = get_dcp_group()
+        dcp_local_seq_lens = get_dcp_local_seq_lens(
+            seq_lens,
+            dcp.world_size,
+            dcp.rank_in_group,
+            vllm_config.parallel_config.cp_kv_cache_interleave_size,
+        )
+
+    # Every row after the decodes is a prefill's.
+    is_prefilling = torch.ones(row_requests.size, dtype=torch.bool)
+    if cam.is_prefilling is not None:
+        is_prefilling[:num_decodes] = cam.is_prefilling[:num_decodes]
     else:
-        rows = layout.rows(rank, merge_adjacent=True)
-    local, row_requests = _rank_local_metadata(
-        cam,
-        num_decodes,
-        num_decode_tokens,
-        rows,
-        query_rows,
-        vllm_config.parallel_config.cp_kv_cache_interleave_size,
+        is_prefilling[:num_decodes] = False
+
+    local = CommonAttentionMetadata(
+        query_start_loc=query_start_loc,
+        query_start_loc_cpu=torch.from_numpy(local_qsl),
+        seq_lens=seq_lens,
+        num_reqs=row_requests.size,
+        num_actual_tokens=query_rows.numel(),
+        max_query_len=int(segments.lengths.max()),
+        max_seq_len=int(seq_lens_cpu.max()),
+        block_table_tensor=cam.block_table_tensor[row_requests_gpu],
+        slot_mapping=cam.slot_mapping,
+        dcp_local_seq_lens=dcp_local_seq_lens,
+        positions=None if cam.positions is None else cam.positions[query_rows],
+        is_prefilling=is_prefilling,
+        seq_lens_cpu_upper_bound=torch.from_numpy(seq_lens_cpu),
+        req_idx=row_requests if cam.req_idx is None else cam.req_idx[row_requests],
+        rswa_prefix_lens=None
+        if cam.rswa_prefix_lens is None
+        else cam.rswa_prefix_lens[row_requests_gpu],
     )
     return AttentionPCPBatch(
         token_sharded_groups=token_sharded_groups,
@@ -303,48 +255,25 @@ def build_attention_pcp_batch(
         local_token_ids=local_ids,
         local_token_ids_cpu=token_ids[local_slice],
         common_attn_metadata=local,
-        row_requests=row_requests,
-        query_rows=None if sequence_parallel else query_rows,
+        row_requests=row_requests_gpu,
+        query_rows=None if shard_q_proj else query_rows,
     )
 
 
-def token_sharded_groups(layer: object) -> frozenset[ParallelGroup]:
-    # Drafts reuse each token slot's top-k across their steps.
-    if getattr(layer, "is_draft_layer", False):
+def shared_pcp_groups(builder: "AttentionMetadataBuilder") -> frozenset[ParallelGroup]:
+    """Any layer can enable attention PCP, but all must project Q locally."""
+    layers = builder.vllm_config.compilation_config.static_forward_context
+    groups = []
+    for name in builder.layer_names:
+        layer = layers.get(name)
+        # Drafts reuse each token slot's top-k across their steps.
+        draft = getattr(layer, "is_draft_layer", False)
+        groups.append(() if draft else getattr(layer, "token_sharded_groups", ()))
+    if not any(groups):
         return frozenset()
-    if getattr(layer, "gather_shardq_topk", False):
-        return ATTENTION_ONLY
-    return getattr(layer, "token_sharded_groups", frozenset())
-
-
-def make_prefill_planner(
-    builder: "AttentionMetadataBuilder",
-) -> Callable[[CommonAttentionMetadata], AttentionPCPBatch | None] | None:
-    """Plan this builder's rank-local prefill rows."""
-    vllm_config = builder.vllm_config
-    layers = vllm_config.compilation_config.static_forward_context
-    own = [layers.get(name) for name in builder.layer_names]
-    groups = (
-        frozenset.intersection(*map(token_sharded_groups, own)) if own else frozenset()
-    )
-
-    if not groups:
-        return None
-
-    # Indexers normally score local rows in place, but some gather the top-k
-    # back into token order.
-    exchange_tokens = any(
-        getattr(layer, "parallel_group", None) is ParallelGroup.ATTENTION
-        or getattr(layer, "gather_shardq_topk", False)
-        for layer in own
-    )
-
-    def plan(cam: CommonAttentionMetadata) -> AttentionPCPBatch | None:
-        return build_attention_pcp_batch(
-            cam, vllm_config, groups, exchange_tokens=exchange_tokens
-        )
-
-    return plan
+    if all(ParallelGroup.Q_PROJ in group for group in groups):
+        return ATTENTION_ONLY | {ParallelGroup.Q_PROJ}
+    return ATTENTION_ONLY
 
 
 @triton.jit

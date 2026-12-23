@@ -821,7 +821,7 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
     select what the replicated run selects for them, and the exchange puts
     every row back in token order. Rows compare as sets: the top-k order
     within a row depends on the batch shape."""
-    from vllm.v1.attention.ops.pcp import zigzag_layout
+    from vllm.v1.attention.ops.pcp import zigzag_partition
 
     set_random_seed(0)
     # The first request is too short to reach every rank.
@@ -837,9 +837,9 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
     query_start_loc = [0, *itertools.accumulate(new_tokens)]
     q, q_scale, weights, _ = _queries(num_rows)
     hidden = torch.empty(num_rows, 1, device=DEVICE)
-    layout = zigzag_layout(np.array(new_tokens), world)
-    token_ids = layout.token_ids(np.asarray(query_start_loc))
-    counts = layout.token_counts
+    partition = zigzag_partition(np.array(new_tokens), world)
+    token_ids = partition.token_ids(np.asarray(query_start_loc))
+    counts = partition.token_counts
 
     def layers(tokens, pool):
         """The three layers over `tokens` (all rows when None)."""

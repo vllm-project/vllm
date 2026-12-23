@@ -58,6 +58,7 @@ def _make_capture_manager(block_table: torch.Tensor):
         input_block_tables=(block_table,),
         num_kv_cache_groups=1,
         block_sizes=(2,),
+        cp_interleave=1,
     )
     manager = _manager(block_tables=block_tables)
     return manager, block_tables
@@ -103,8 +104,8 @@ def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
     PCPManager.validate_config(config, supports_mm_inputs=False)
 
 
-def _decode_layout(manager, padded_num_tokens=None):
-    return manager._build_batch_layout(
+def _decode_partition(manager, padded_num_tokens=None):
+    return manager._build_batch_partition(
         num_scheduled_tokens=np.ones(3, dtype=np.int32),
         is_prefilling=np.zeros(3, dtype=np.bool_),
         query_start_loc_np=np.arange(4, dtype=np.int32),
@@ -114,10 +115,10 @@ def _decode_layout(manager, padded_num_tokens=None):
 
 def test_sharded_decode_piecewise_graph_padding():
     manager = PCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
-    layout = _decode_layout(manager, padded_num_tokens=4)
-    assert layout.token_counts.tolist() == [2, 1]
-    assert layout.rows(0)[0].tolist() == [0, 2]
-    assert layout.rows(1)[0].tolist() == [1]
+    partition = _decode_partition(manager, padded_num_tokens=4)
+    assert partition.token_counts.tolist() == [2, 1]
+    assert partition.rank_segments(0).request_indices.tolist() == [0, 2]
+    assert partition.rank_segments(1).request_indices.tolist() == [1]
     assert torch.equal(manager._hidden_restore_idx, torch.tensor([0, 4, 1]))
     assert torch.equal(
         manager._padded_gather_idx,
@@ -180,7 +181,7 @@ def test_graph_padding_cannot_be_smaller_than_largest_pcp_rank():
     manager = PCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
 
     with pytest.raises(ValueError, match="smaller than the largest rank-local batch"):
-        _decode_layout(manager, padded_num_tokens=1)
+        _decode_partition(manager, padded_num_tokens=1)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU kernels")
@@ -431,7 +432,9 @@ def test_dummy_context_updates_pcp_local_block_tables():
     manager, initial = _make_capture_manager(global_block_table[:, :1])
     block_tables = SimpleNamespace(**vars(initial))
     block_tables.input_block_tables = (global_block_table,)
+    block_tables.cp_interleave = 2
     manager.set_block_tables(block_tables)
+    assert manager.cp_interleave == 2
     input_batch = InputBatch.make_dummy(2, 2, manager.input_buffers, max_query_len=1)
     input_batch, _ = manager.prepare_inputs_for_capture_or_profile(input_batch)
     local_block_tables = manager.get_dummy_block_tables(input_batch.num_reqs)
@@ -488,6 +491,8 @@ def _partition(batch: InputBatch, world: int, dcp: int):
             pcp_rank=rank,
             device=torch.device("cpu"),
             shard_decode_requests=dcp == 1,
+            dcp_world_size=dcp,
+            cp_interleave=4,
             max_num_reqs=batch.num_reqs,
             max_num_tokens=batch.num_tokens,
         )
@@ -512,21 +517,21 @@ def test_decode_ownership_follows_batch_order(world, dcp, num_reqs):
 
 def test_prefill_partitioning_is_preserved_with_sharded_decode():
     manager = PCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
-    layout = manager._layout(
+    partition = manager._partition_queries(
         np.array([8, 1, 0, 1], dtype=np.int32),
         np.array([True, False, False, False]),
     )
     # The empty request consumes no decode turn. Each rank gets its decode
     # first, followed by the two zigzag chunks of request zero.
-    assert layout.rows(0)[0].tolist() == [1, 0, 0]
-    assert layout.rows(1)[0].tolist() == [3, 0, 0]
-    tokens = layout.token_ids(np.array([0, 8, 9, 9, 10], dtype=np.int32))
+    assert partition.rank_segments(0).request_indices.tolist() == [1, 0, 0]
+    assert partition.rank_segments(1).request_indices.tolist() == [3, 0, 0]
+    tokens = partition.token_ids(np.array([0, 8, 9, 9, 10], dtype=np.int32))
     assert tokens.tolist() == [8, 0, 1, 6, 7, 9, 2, 3, 4, 5]
 
 
-def test_sharded_decode_layout_selects_owner_kv_for_replication(monkeypatch):
+def test_sharded_decode_partition_selects_owner_kv_for_replication(monkeypatch):
     manager = PCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
-    _decode_layout(manager)
+    _decode_partition(manager)
     gathered_slot_mapping = manager._convert_to_gathered_slot_mappings(
         torch.tensor([[123, 456, 789]], dtype=torch.int64)
     )
@@ -594,6 +599,7 @@ def test_dcp_ranks_publish_same_requests_and_full_extents(lens, computed, rows, 
     batch = _make_global_batch(
         InputBuffers(len(lens), sum(lens), torch.device("cpu")), computed, lens
     )
+    shards = get_dcp_local_seq_lens(batch.seq_lens, 2, None, 4)
     for local in _partition(batch, world, dcp=2):
         assert local.idx_mapping_np.tolist() == rows
         assert local.pcp is not None
@@ -603,15 +609,18 @@ def test_dcp_ranks_publish_same_requests_and_full_extents(lens, computed, rows, 
         np.testing.assert_array_equal(
             local.pcp.global_seq_lens_cpu_upper_bound_np, np.add(lens, computed)[rows]
         )
+        torch.testing.assert_close(
+            local.pcp.dcp_local_seq_lens_cpu_upper_bound, shards.amax(dim=1)[rows]
+        )
 
 
 @pytest.mark.parametrize("query_len", [1, 2, 3, 5, 6, 9])
 def test_dcp_replicates_prefills_too_short_to_split(query_len):
     """A prefill that cannot fill 2*pcp chunks is replicated, not split."""
     manager = PCPManager(2, 0, torch.device("cpu"), shard_decode_requests=False)
-    layout = manager._layout(np.array([query_len]), np.array([True]))
+    partition = manager._partition_queries(np.array([query_len]), np.array([True]))
     for rank in range(2):
-        assert list(zip(*layout.rows(rank))) == [(0, 0, query_len)]
+        assert list(zip(*partition.rank_segments(rank))) == [(0, 0, query_len)]
 
 
 @pytest.mark.parametrize("pcp_world_size", [2, 4, 8])
@@ -622,10 +631,10 @@ def test_pcp_first_chunk_row_is_never_short(pcp_world_size, query_len):
     manager = PCPManager(
         pcp_world_size, 0, torch.device("cpu"), shard_decode_requests=False
     )
-    layout = manager._layout(np.array([query_len]), np.array([True]))
+    partition = manager._partition_queries(np.array([query_len]), np.array([True]))
     charged_per_rank = []
     for rank in range(pcp_world_size):
-        chunk_lens = layout.rows(rank)[2].tolist()
+        chunk_lens = partition.rank_segments(rank).lengths.tolist()
         assert chunk_lens, f"rank {rank} got no rows for {query_len=}"
         assert chunk_lens[0] == max(chunk_lens), (
             f"rank {rank} emitted a short first chunk for {query_len=}: {chunk_lens}"
@@ -645,7 +654,7 @@ def test_partition_defers_dcp_metadata_to_post_partition_batch():
     the field afterwards from the PCP-owned buffers.
     """
     device = torch.device("cuda:0")
-    manager = _manager(device=device)
+    manager = _manager(device=device, dcp_world_size=2)
 
     global_buffers = InputBuffers(4, 8, device)
     global_batch = _make_global_batch(global_buffers, [16, 24])
@@ -675,6 +684,9 @@ def test_partition_defers_dcp_metadata_to_post_partition_batch():
     )
     expected = get_dcp_local_seq_lens(
         torch.tensor([17, 25, 0, 0], dtype=torch.int32), 2, 0, 1
+    )
+    torch.testing.assert_close(
+        local_batch.pcp.dcp_local_seq_lens_cpu_upper_bound, expected
     )
     assert local_batch.dcp_local_seq_lens is not None
     assert torch.equal(local_batch.dcp_local_seq_lens.cpu(), expected)

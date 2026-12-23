@@ -280,9 +280,11 @@ class DefaultModelState(ModelState):
                 i: self.mm_prefix_ranges.get(req_id, [])
                 for i, req_id in enumerate(input_batch.req_ids)
             }
-        request_seq_lens_cpu = None
+        dcp_local_seq_lens_cpu_upper_bound = None
         if input_batch.pcp is not None:
-            request_seq_lens_cpu = input_batch.pcp.global_seq_lens_cpu_upper_bound_np
+            dcp_local_seq_lens_cpu_upper_bound = (
+                input_batch.pcp.dcp_local_seq_lens_cpu_upper_bound
+            )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -297,7 +299,7 @@ class DefaultModelState(ModelState):
             kv_cache_config=kv_cache_config,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
-            request_seq_lens_cpu=request_seq_lens_cpu,
+            dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
             positions=input_batch.positions,
             is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
             mm_req_doc_ranges=req_doc_ranges,

@@ -170,7 +170,7 @@ def _run(monkeypatch, cache, batch=None, tokens=None, cand=None, write=False):
 @pytest.mark.parametrize("world", [2, 4])
 def test_shardq_split_matches_replicated(monkeypatch, world):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
-    from vllm.v1.attention.ops.pcp import zigzag_layout
+    from vllm.v1.attention.ops.pcp import zigzag_partition
 
     def sets(t):
         return t.sort(dim=-1).values
@@ -183,8 +183,8 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
         _run(monkeypatch, one, cand=ref_cand, write=True),
         _run(monkeypatch, one, cand=ref_cand),
     )
-    layout = zigzag_layout(QUERY_LENS, world)
-    token_ids, counts = layout.token_ids(STARTS), layout.token_counts
+    partition = zigzag_partition(QUERY_LENS, world)
+    token_ids, counts = partition.token_ids(STARTS), partition.token_counts
     for rank in range(world):
         start = counts[:rank].sum()
         tokens = token_ids[start : start + counts[rank]]

@@ -11,8 +11,8 @@ from vllm.distributed.parallel_state import get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backends.utils import PAD_SLOT_ID
-from vllm.v1.attention.ops.pcp import PCPLayout, zigzag_layout
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
+from vllm.v1.attention.ops.pcp import QueryPartition, RankSegments, zigzag_partition
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -43,6 +43,8 @@ class PCPBatchMetadata:
     # [num_reqs], aligned with local request segments; requests may repeat.
     global_query_lens_np: np.ndarray | None = None
     global_seq_lens_cpu_upper_bound_np: np.ndarray | None = None
+    # [num_reqs_after_padding], set only under PCP+DCP.
+    dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
     # Maximum number of request segments over all PCP ranks, at least one.
     max_num_segments: int | None = None
 
@@ -65,11 +67,15 @@ class PCPManager:
         max_num_reqs: int | None = None,
         max_num_tokens: int | None = None,
         block_tables: BlockTables | None = None,
+        dcp_world_size: int = 1,
+        cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
         self.device = device
+        self.dcp_world_size = dcp_world_size
+        self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
         self.moe_gathers_tokens = moe_gathers_tokens
 
@@ -101,6 +107,8 @@ class PCPManager:
     def set_block_tables(self, block_tables: BlockTables | None) -> None:
         """Attach the KV block tables, which only exist after KV cache init."""
         self._block_tables = block_tables
+        if block_tables is not None:
+            self.cp_interleave = block_tables.cp_interleave
         max_num_local_reqs = self._max_num_local_reqs
         max_num_tokens = self._max_num_tokens
         device, pcp_world_size = self.device, self.pcp_world_size
@@ -209,39 +217,39 @@ class PCPManager:
                 f"'{parallel_config.dcp_comm_backend}'."
             )
 
-    def _layout(
+    def _partition_queries(
         self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
-    ) -> PCPLayout:
+    ) -> QueryPartition:
         # Keep decodes first and each split prefill's first chunk full-sized.
         order = np.argsort(is_prefilling, kind="stable")
         world = self.pcp_world_size
-        layout = zigzag_layout(
+        partition = zigzag_partition(
             num_scheduled_tokens, world, request_order=order, pad=True
         )
         whole = ~is_prefilling[order]
         if not self.shard_decode_requests:
             # DCP peers need identical rows. Replicate a prefill if the last
             # chunk (rank zero's late chunk) would be empty.
-            whole |= layout.lengths[0, :, 1] == 0
+            whole |= partition.lengths[0, :, 1] == 0
         lens = num_scheduled_tokens[order[whole]]
-        layout.offsets[:, whole, 0] = 0
-        layout.lengths[:, whole, 1] = 0
-        layout.lengths[:, whole, 0] = lens
+        partition.offsets[:, whole, 0] = 0
+        partition.lengths[:, whole, 1] = 0
+        partition.lengths[:, whole, 0] = lens
         if self.shard_decode_requests:
             # Zero-token requests consume no round-robin ownership slot.
             owners = (np.cumsum(lens > 0) - 1) % world
-            layout.lengths[:, whole, 0] *= np.arange(world)[:, None] == owners
-        return layout
+            partition.lengths[:, whole, 0] *= np.arange(world)[:, None] == owners
+        return partition
 
-    def _build_batch_layout(
+    def _build_batch_partition(
         self,
         num_scheduled_tokens: np.ndarray,
         is_prefilling: np.ndarray,
         query_start_loc_np: np.ndarray,
         padded_num_tokens: int | None = None,
-    ) -> PCPLayout:
-        layout = self._layout(num_scheduled_tokens, is_prefilling)
-        counts = layout.token_counts
+    ) -> QueryPartition:
+        partition = self._partition_queries(num_scheduled_tokens, is_prefilling)
+        counts = partition.token_counts
         largest = int(counts.max())
         if padded_num_tokens is None:
             padded_num_tokens = largest
@@ -253,7 +261,7 @@ class PCPManager:
 
         # Rank-major gather includes graph padding. Restore from the first
         # occurrence of each token, so only rank zero writes replicated KV.
-        tokens = layout.token_ids(query_start_loc_np)
+        tokens = partition.token_ids(query_start_loc_np)
         size = padded_num_tokens * self.pcp_world_size
         valid = np.arange(padded_num_tokens) < counts[:, None]
         slots = np.flatnonzero(valid)
@@ -273,7 +281,7 @@ class PCPManager:
         self._gathered_kv_write_mask = async_tensor_h2d(
             gathered_kv_write_mask, device=self.device
         )
-        return layout
+        return partition
 
     def get_num_tokens_for_dispatch(
         self,
@@ -281,7 +289,8 @@ class PCPManager:
         is_prefilling: np.ndarray,
     ) -> int:
         """Return the largest real rank-local batch before graph padding."""
-        return int(self._layout(num_scheduled_tokens, is_prefilling).token_counts.max())
+        partition = self._partition_queries(num_scheduled_tokens, is_prefilling)
+        return int(partition.token_counts.max())
 
     @staticmethod
     def _resolve_num_reqs_after_padding(
@@ -329,21 +338,19 @@ class PCPManager:
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 padded_num_reqs = batch_desc.num_reqs
 
-        layout = self._build_batch_layout(
+        partition = self._build_batch_partition(
             num_scheduled_tokens,
             is_prefilling,
             global_batch.query_start_loc_np,
             padded_num_tokens=padded_num_tokens,
         )
-        per_rank_num_tokens = layout.token_counts.tolist()
-        local_to_global_batch_req_idx_np, offsets, local_num_scheduled_tokens = (
-            layout.rows(self.pcp_rank)
-        )
-        if not local_num_scheduled_tokens.size:
-            local_to_global_batch_req_idx_np = np.zeros(1, dtype=np.intp)
-            offsets = local_num_scheduled_tokens = np.zeros(1, dtype=np.int32)
+        per_rank_num_tokens = partition.token_counts.tolist()
+        segments = partition.rank_segments(self.pcp_rank)
+        if not segments.lengths.size:
+            zero = np.zeros(1, dtype=np.int32)
+            segments = RankSegments(np.zeros(1, dtype=np.intp), zero, zero)
 
-        num_local_reqs = len(local_num_scheduled_tokens)
+        num_local_reqs = len(segments.lengths)
         num_reqs_after_padding = self._resolve_num_reqs_after_padding(
             global_batch, padded_num_reqs, num_local_reqs
         )
@@ -354,17 +361,14 @@ class PCPManager:
             )
 
         local_start_pos_np = (
-            num_computed_tokens[local_to_global_batch_req_idx_np] + offsets
+            num_computed_tokens[segments.request_indices] + segments.offsets
         ).astype(np.int32, copy=False)
         local_to_global_req_idx_np = global_batch.idx_mapping_np[
-            local_to_global_batch_req_idx_np
+            segments.request_indices
         ]
-        local_req_ids = [
-            global_batch.req_ids[global_batch_req_idx]
-            for global_batch_req_idx in local_to_global_batch_req_idx_np
-        ]
+        local_req_ids = [global_batch.req_ids[i] for i in segments.request_indices]
 
-        num_local_tokens = int(local_num_scheduled_tokens.sum())
+        num_local_tokens = int(segments.lengths.sum())
         num_local_tokens_padded = (
             max(per_rank_num_tokens) if padded_num_tokens is None else padded_num_tokens
         )
@@ -416,10 +420,7 @@ class PCPManager:
         local_query_start_loc_np = np.empty(
             input_buffers.max_num_reqs + 1, dtype=np.int32
         )
-        local_query_start_loc_np[0] = 0
-        local_query_start_loc_out = local_query_start_loc_np[1 : num_local_reqs + 1]
-        np.cumsum(local_num_scheduled_tokens, out=local_query_start_loc_out)
-        local_query_start_loc_np[num_local_reqs + 1 :] = num_local_tokens
+        segments.fill_query_start_loc(local_query_start_loc_np)
         async_tensor_h2d(local_query_start_loc_np, out=input_buffers.query_start_loc)
         local_query_start_loc = input_buffers.query_start_loc[
             : num_reqs_after_padding + 1
@@ -457,9 +458,7 @@ class PCPManager:
                 gathered.ravel(), out=self._moe_is_padding[: gathered.size]
             )
 
-        local_prefill_len_np = global_batch.prefill_len_np[
-            local_to_global_batch_req_idx_np
-        ]
+        local_prefill_len_np = global_batch.prefill_len_np[segments.request_indices]
         local_num_computed_prefill_tokens_np = np.minimum(
             local_start_pos_np, local_prefill_len_np
         )
@@ -471,8 +470,24 @@ class PCPManager:
         local_has_prefill = bool(local_is_prefilling_np.any())
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_after_padding, dtype=np.int32)
         seq_lens_cpu_upper_bound_np[:num_local_reqs] = (
-            local_start_pos_np + local_num_scheduled_tokens
+            local_start_pos_np + segments.lengths
         )
+        request_seq_lens = global_batch.seq_lens_cpu_upper_bound.numpy()[
+            segments.request_indices
+        ]
+        shard_rows = None
+        if self.dcp_world_size > 1:
+            # Rank 0 holds the largest shard of each whole request.
+            shard_rows = get_dcp_local_seq_lens(
+                torch.from_numpy(request_seq_lens),
+                self.dcp_world_size,
+                0,
+                self.cp_interleave,
+            )
+            padding = num_reqs_after_padding - num_local_reqs
+            if padding:
+                shard_rows = torch.nn.functional.pad(shard_rows, (0, padding))
+
         # Sampling uses the global batch after the hidden states are restored.
         self._local_batch = replace(
             input_batch,
@@ -481,7 +496,7 @@ class PCPManager:
             num_reqs_after_padding=num_reqs_after_padding,
             idx_mapping=local_to_global_req_idx,
             idx_mapping_np=local_to_global_req_idx_np,
-            num_scheduled_tokens=local_num_scheduled_tokens,
+            num_scheduled_tokens=segments.lengths,
             num_tokens=num_local_tokens,
             num_tokens_after_padding=num_local_tokens_padded,
             query_start_loc=local_query_start_loc,
@@ -491,12 +506,9 @@ class PCPManager:
             dcp_local_seq_lens=None,
             pcp=PCPBatchMetadata(
                 global_num_tokens=global_batch.num_tokens,
-                global_query_lens_np=num_scheduled_tokens[
-                    local_to_global_batch_req_idx_np
-                ],
-                global_seq_lens_cpu_upper_bound_np=global_batch.seq_lens_cpu_upper_bound.numpy()[
-                    local_to_global_batch_req_idx_np
-                ],
+                global_query_lens_np=num_scheduled_tokens[segments.request_indices],
+                global_seq_lens_cpu_upper_bound_np=request_seq_lens,
+                dcp_local_seq_lens_cpu_upper_bound=shard_rows,
                 max_num_segments=max(1, max(map(len, segments_by_rank))),
             ),
             num_computed_tokens_np=local_start_pos_np,
@@ -745,6 +757,8 @@ def maybe_build_pcp_manager(
         max_num_reqs=vllm_config.scheduler_config.max_num_seqs,
         max_num_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
         block_tables=block_tables,
+        dcp_world_size=parallel_config.max_dcp_size,
+        cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
     )

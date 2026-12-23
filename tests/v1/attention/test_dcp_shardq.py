@@ -176,17 +176,17 @@ def _common_metadata(lens, block_table=None, dcp=None):
 
 def _build_context(lens, mla_bytes, world, rank, max_pages=None, num_decodes=0):
     from vllm.v1.attention.ops.dcp_shardq.context import build_dcp_shardq_context
-    from vllm.v1.attention.ops.pcp import zigzag_layout
+    from vllm.v1.attention.ops.pcp import zigzag_partition
 
     new = np.array([n for _, n in lens])
     prefill = new[num_decodes:]
-    layout = zigzag_layout(prefill, world)
-    ids = layout.token_ids(np.cumsum(prefill) - prefill)
-    start = layout.token_counts[:rank].sum()
+    partition = zigzag_partition(prefill, world)
+    ids = partition.token_ids(np.cumsum(prefill) - prefill)
+    start = partition.token_counts[:rank].sum()
     return build_dcp_shardq_context(
         _common_metadata(lens),
         int(new[:num_decodes].sum()),
-        ids[start : start + layout.token_counts[rank]],
+        ids[start : start + partition.token_counts[rank]],
         mla_token_bytes=mla_bytes,
         index_token_bytes=INDEX_ENTRY,
         max_pages=_num_pages(lens) if max_pages is None else max_pages,

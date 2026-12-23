@@ -88,6 +88,7 @@ from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_indexer_q_projects_weights,
     rocm_mxfp4_indexer_q_quant,
 )
+from vllm.v1.attention.ops.shardq import ATTENTION_ONLY
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -830,8 +831,11 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         if self._plain_fp8_kv:
             _register_plain_fp8_kv_scales(self, self._use_aiter_sparse_mla)
         if self.indexer is not None and _indexer_shardq_enabled(vllm_config):
-            # Gather top-k in token order for head-sharded attention.
-            self.indexer.k_cache.gather_shardq_topk = True
+            # The indexer scores this rank's ShardQ tokens, then gathers the
+            # top-k back into token order: attention stays head-sharded.
+            k_cache = self.indexer.k_cache
+            k_cache.token_sharded_groups = ATTENTION_ONLY
+            k_cache.gather_shardq_topk = True
         if self.compressor is None and self.indexer is None:
             # Dense layers have nothing to overlap; keep the base serial path.
             self.aux_stream_list = None
