@@ -349,6 +349,11 @@ impl ChatRenderer for HarmonyChatRenderer {
             effective_template_kwargs: reasoning.template_kwargs(request),
         })
     }
+
+    /// Harmony has no `none` effort; `low` is its lowest.
+    fn none_effort_fallback(&self) -> Option<&'static str> {
+        Some("low")
+    }
 }
 
 /// Facts about the whole conversation that individual messages depend on.
