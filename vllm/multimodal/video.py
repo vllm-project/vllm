@@ -1526,11 +1526,10 @@ class NemotronVLVideoBackend(VideoBackend):
 
 @VIDEO_LOADER_REGISTRY.register("clef_omni")
 class ClefOmniVideoBackend(VideoBackend):
-    """Clef-Omni's reference sampling: the first frame at or after each
-    `1/fps` boundary (frame i sits at `i / original_fps` seconds, so the
-    k-th boundary is crossed by frame `ceil(k * original_fps / fps)`),
-    capped at 768 frames and padded to an even count by repeating the last
-    frame."""
+    """Clef-Omni's reference sampling: walk source frames in timestamp
+    order and keep a frame when its timestamp reaches the next `1/fps`
+    slot, capped at 768 frames and padded to an even count by repeating
+    the last frame."""
 
     MAX_FRAMES = 768
 
@@ -1545,16 +1544,23 @@ class ClefOmniVideoBackend(VideoBackend):
             raise ValueError("video has an unknown frame rate")
         if not is_positive_number(target.fps):
             raise ValueError(f"fps must be positive, got {target.fps}")
-        step = source.original_fps / target.fps
-        indices = []
-        k = 0
-        while (index := math.ceil(k * step - 1e-6)) < source.total_frames_num:
-            indices.append(index)
-            if len(indices) > cls.MAX_FRAMES:
-                raise ValueError(
-                    f"video is longer than {cls.MAX_FRAMES / target.fps:.0f} seconds"
-                )
-            k += 1
+        if source.original_fps < target.fps:
+            # Every source frame passes the reference timestamp check when
+            # the source rate is below the target rate.
+            indices = list(range(min(source.total_frames_num, cls.MAX_FRAMES + 1)))
+        else:
+            step = source.original_fps / target.fps
+            indices = []
+            k = 0
+            while (index := math.ceil(k * step - 1e-6)) < source.total_frames_num:
+                indices.append(index)
+                if len(indices) > cls.MAX_FRAMES:
+                    break
+                k += 1
+        if len(indices) > cls.MAX_FRAMES:
+            raise ValueError(
+                f"video is longer than {cls.MAX_FRAMES / target.fps:.0f} seconds"
+            )
         if not indices:
             raise ValueError("video has no decodable frames")
         return indices
@@ -1589,3 +1595,18 @@ class ClefOmniVideoBackend(VideoBackend):
                 frames = np.concatenate([frames, last])
             metadata["frames_indices"].append(metadata["frames_indices"][-1])
         return frames, metadata
+
+    @classmethod
+    def create_hf_metadata(
+        cls,
+        source: VideoSourceMetadata,
+        valid_frame_indices: list[int],
+        video_backend: str,
+    ) -> dict[str, Any]:
+        meta = super().create_hf_metadata(
+            source=source,
+            valid_frame_indices=valid_frame_indices,
+            video_backend=video_backend,
+        )
+        meta["do_sample_frames"] = False
+        return meta

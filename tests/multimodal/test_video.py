@@ -15,7 +15,11 @@ import numpy.typing as npt
 import pytest
 import torch
 from PIL import Image
-from transformers import AutoVideoProcessor, Qwen3VLVideoProcessor
+from transformers import (
+    AutoVideoProcessor,
+    Qwen2VLVideoProcessor,
+    Qwen3VLVideoProcessor,
+)
 from transformers.video_utils import VideoMetadata
 
 from vllm.assets.base import get_vllm_public_assets
@@ -2606,16 +2610,46 @@ def test_glm5next_read_frames_dense_walk_matches_stock(tmp_path):
     assert cap.seeks == 1
 
 
-def test_clef_omni_backend_samples_reference_frames(tmp_path):
-    """Clef-Omni samples the first frame at or after each 0.5 s boundary
-    (the reference's 2 fps timestamp sampling), not uniform strides."""
+def _clef_omni_reference_frames(
+    total_frames: int, fps: float, target_fps: float = 2.0
+) -> list[int]:
+    """Frame indices selected by Cloudflare/clef-omni's `load_video`."""
+    indices = []
+    for index in range(total_frames):
+        if index / fps + 1e-6 < len(indices) / target_fps:
+            continue
+        indices.append(index)
+    return indices
+
+
+@pytest.mark.parametrize("total_frames,fps", [(60, 30), (3, 1)])
+def test_clef_omni_backend_samples_reference_frames(tmp_path, total_frames, fps):
+    """Clef-Omni matches the checkpoint's 2 fps timestamp sampling and padding."""
     pytest.importorskip("cv2")
 
-    # 2 s at 30 fps: the reference reads frames 0, 15, 30 and 45, where
-    # uniform sampling would read 0, 19, 39 and 59.
-    path = _write_gray_video(tmp_path, total_frames=60, fps=30)
+    sampled = _clef_omni_reference_frames(total_frames, fps)
+    if fps >= 2:
+        # Qwen2VL's sampler matches the reference for source rates at or above
+        # the target rate. Below 2 FPS the reference keeps each source frame
+        # once instead of rounding to an even temporal patch.
+        hf_metadata = VideoMetadata(total_num_frames=total_frames, fps=float(fps))
+        hf_indices = Qwen2VLVideoProcessor().sample_frames(hf_metadata, fps=2).tolist()
+        assert sampled == hf_indices
+    expected = [*sampled, sampled[-1]] if len(sampled) % 2 else sampled
+    source = VideoSourceMetadata(
+        total_frames_num=total_frames,
+        original_fps=float(fps),
+        duration=total_frames / fps,
+    )
+    target = VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
+    assert (
+        ClefOmniVideoBackend.compute_frames_index_to_sample(source, target) == sampled
+    )
+
+    path = _write_gray_video(tmp_path, total_frames=total_frames, fps=fps)
     frames, metadata = ClefOmniVideoBackend.load_bytes(path.read_bytes())
-    assert metadata["frames_indices"] == [0, 15, 30, 45]
+    assert metadata["frames_indices"] == expected
     assert metadata["do_sample_frames"] is False
-    for frame, idx in zip(frames, [0, 15, 30, 45]):
+    assert len(frames) == len(expected)
+    for frame, idx in zip(frames, expected):
         assert abs(round(float(np.asarray(frame).mean())) - idx) <= 1
