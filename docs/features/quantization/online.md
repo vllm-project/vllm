@@ -53,9 +53,9 @@ vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
     `--cpu-offload-gb` does not offload the weights that online quantization
     creates: they stay in GPU memory. Only layers that are not quantized online
     are offloaded. When `--cpu-offload-gb` offloads the MoE experts
-    (`--cpu-offload-params` empty or matching them), `nvfp4_per_token` stages
-    the full-precision experts on the CPU and moves them to the GPU one expert
-    at a time to quantize them.
+    (`--cpu-offload-params` empty or matching them), `nvfp4_per_token` and
+    `nvfp4_per_token_moe` stage the full-precision experts on the CPU and move
+    them to the GPU one expert at a time to quantize them.
 
 ## Supported Schemes
 
@@ -67,7 +67,7 @@ vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
 | `mxfp4` | fp4_e2m1 data, e8m0 per-1x32-block scale ([OCP MX specs](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)) | - linear: fp4_e2m1 data, e8m0 per-1x32-block scale in some backends, or BF16. <br> - MOE: fp4_e2m1 data, e8m0 per-1x32-block scale. | Linear MXFP4 backend is auto-selected per platform, not enforcing activation dtype. Some use BF16 activation. Use `--linear-backend` to pin one (e.g. `--linear-backend flashinfer`). |
 | `lut_b_moe` | MoE only: 3-bit indices into an E4M3 codebook per 8x64 tile, with an e8m0 scale per 1x32 block | MoE only: fp8_e4m3 data, e8m0 per-1x32-block scale | Native on Rubin (SM 10.7) via the tensor core LUT decode. Other GPUs emulate the same numerics for accuracy checks with dequantized weights. Dense layers stay unquantized. |
 | `mxfp4_hadamard32` | `mxfp4`, with the weight rotated along its input dimension by a 32-wide block Hadamard matrix before quantization | `mxfp4`, with activations rotated by the same matrix before quantization | Linear only. The rotation is orthogonal, so the GEMM is unchanged up to quantization error, which it shrinks by spreading outliers across each 32-element block. The activation rotation runs in PyTorch before the selected MXFP4 linear backend. |
-| `nvfp4_per_token` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 global scale per weight matrix (per expert for MoE) | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, dynamic fp32 global scale per token (per routed row at the MoE FC2) | Linear and MoE. Native on Blackwell. The linear backend is auto-selected; pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a4":"flashinfer_cutlass"}}'`. Where no native kernel is available, such as on ROCm, emulation runs the GEMMs in the model dtype, which is slow for linear layers: prefer `nvfp4_per_token_moe` there. |
+| `nvfp4_per_token` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 global scale per weight matrix (per expert for MoE) | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, dynamic fp32 global scale per token (per routed row at the MoE FC2) | Linear: native on Blackwell, with an auto-selected backend; pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a4":"flashinfer_cutlass"}}'`. Other GPUs emulate it with GEMMs in the model dtype, which is slow. MoE: native on SM 10.x and emulated on ROCm, where `nvfp4_per_token_moe` avoids the slow linear layers; other GPUs raise an error. The linear layers do not support `VLLM_BATCH_INVARIANT=1` on Blackwell; `nvfp4_per_token_moe` leaves them unquantized. |
 | `nvfp4_per_token_moe` | `nvfp4_per_token` | `nvfp4_per_token` | MoE only; dense layers stay unquantized. |
 | `nvfp4_weight_only` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 per-tensor global scale | None (activations stay in the model dtype) | Linear only; MoE stays unquantized. The W4A16 linear backend is auto-selected per platform (e.g. FlashInfer CuTe-DSL on SM 10.0/10.3, Marlin on SM 12.x); pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"marlin"}}'`. Also accepted as `quantization` in `--speculative-config` to quantize a BF16 drafter at load time. |
 

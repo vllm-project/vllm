@@ -41,7 +41,11 @@ from vllm.config.vllm import VllmConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels import linear as linear_kernels
-from vllm.model_executor.kernels.linear import LinearKernelOracle
+from vllm.model_executor.kernels.linear import (
+    LinearKernelOracle,
+    NvFp4LinearLayerConfig,
+    init_nvfp4_linear_kernel,
+)
 from vllm.model_executor.kernels.linear.fp8 import (
     MarlinFp8LinearKernel,
 )
@@ -51,6 +55,15 @@ from vllm.model_executor.kernels.linear.mxfp8.emulation import (
 from vllm.model_executor.kernels.linear.mxfp8.humming import HummingMxfp8LinearKernel
 from vllm.model_executor.kernels.linear.mxfp8.marlin import (
     MarlinMxfp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.nvfp4.emulation import (
+    EmulationNvFp4LinearKernel,
+)
+from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
+    FlashInferB12xNvFp4LinearKernel,
+    FlashInferCudnnNvFp4LinearKernel,
+    FlashInferCuteDslNvFp4LinearKernel,
+    FlashInferCutlassNvFp4LinearKernel,
 )
 from vllm.model_executor.kernels.linear.requantization_source import (
     FakeFp8LinearKernel,
@@ -494,33 +507,51 @@ def _online_nvfp4_linear(
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("output_size,input_size", [(256, 512), (250, 528)])
 @pytest.mark.parametrize(
-    "linear_backend",
-    ["auto", "flashinfer_cutedsl", "flashinfer_cutlass", "flashinfer_b12x"]
-    + ["flashinfer_cudnn", "emulation"],
+    "kernel_cls",
+    [
+        None,
+        FlashInferCuteDslNvFp4LinearKernel,
+        FlashInferCutlassNvFp4LinearKernel,
+        FlashInferB12xNvFp4LinearKernel,
+        FlashInferCudnnNvFp4LinearKernel,
+        EmulationNvFp4LinearKernel,
+    ],
 )
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_online_nvfp4_per_token_linear_matches_reference(
-    default_vllm_config, linear_backend, output_size, input_size, dtype
+    default_vllm_config, kernel_cls, output_size, input_size, dtype
 ) -> None:
     """Every kernel computes `q(x) @ dequant(W).T`, with `q` the per-token
     NVFP4 reference quantizer: a large row must not change the scale of the
-    others, as CUDA-graph padding would with a per-tensor scale."""
+    others, as CUDA-graph padding would with a per-tensor scale. Without
+    `kernel_cls`, a native kernel is selected where there is one."""
+    if kernel_cls is not None:
+        config = NvFp4LinearLayerConfig(activation_quant_key=kNvfp4DynamicToken)
+        for supported, reason in (
+            kernel_cls.is_supported(),
+            kernel_cls.can_implement(config),
+        ):
+            if not supported:
+                pytest.skip(reason)
     default_vllm_config.model_config = SimpleNamespace(
         quantization_config=None, dtype=dtype
     )
-    default_vllm_config.kernel_config.linear_backend = linear_backend
+    default_vllm_config.kernel_config.linear_backend = (
+        kernel_cls.backend if kernel_cls else "auto"
+    )
     torch.manual_seed(0)
     weight = torch.randn(output_size, input_size, device="cuda", dtype=dtype)
     x = torch.randn(2, 4, input_size, device="cuda", dtype=dtype)
     x[0, 0] *= 100
-    try:
-        layer = _online_nvfp4_linear("nvfp4_per_token", weight, dtype)
-    except ValueError as e:
-        if linear_backend in ("auto", "emulation"):
-            raise
-        pytest.skip(str(e))
-    assert layer.quant_method.kernel.input_quant_key() is None
+    layer = _online_nvfp4_linear("nvfp4_per_token", weight, dtype)
+    kernel = layer.quant_method.kernel
+    if kernel_cls is not None:
+        assert type(kernel) is kernel_cls
+    else:
+        native = not isinstance(kernel, EmulationNvFp4LinearKernel)
+        assert native == cutlass_fp4_supported()
+    assert kernel.input_quant_key() is None
 
     packed, scales, global_scale = _quantize_nvfp4(weight, weight_amax(weight))
     dequantized = dequantize_to_dtype(
@@ -540,6 +571,16 @@ def test_online_nvfp4_per_token_linear_matches_reference(
     rel_err = (out - ref).norm(dim=-1) / ref.norm(dim=-1)
     # One element that rounds the other way on a tie moves its row by about 1e-2.
     assert rel_err.max().item() < 2e-2, rel_err
+
+
+def test_nvfp4_checkpoint_per_token_activation_override(default_vllm_config) -> None:
+    """`linear.activation` replaces a checkpoint's static activation scales."""
+    default_vllm_config.model_config = SimpleNamespace(
+        quantization_config=quant_config_args(linear={"activation": "nvfp4_per_token"}),
+        dtype=torch.bfloat16,
+    )
+    kernel = init_nvfp4_linear_kernel(kNvfp4Dynamic)
+    assert kernel.config.activation_quant_key == kNvfp4DynamicToken
 
 
 @pytest.mark.skipif(

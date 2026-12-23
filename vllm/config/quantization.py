@@ -468,15 +468,34 @@ def layer_target_spec_scope(spec: QuantSpec | None) -> Generator[None]:
         _layer_target_spec.reset(token)
 
 
+# `quantization_config` of the model being initialized. The current `VllmConfig`
+# stays the target's while a speculative drafter is built.
+_model_quantization_args: ContextVar[Any] = ContextVar(
+    "model_quantization_args", default=None
+)
+
+
+@contextmanager
+def model_quantization_args_scope(args: Any) -> Generator[None]:
+    """Apply a model's own `quantization_config` to `user_activation_override`."""
+    token = _model_quantization_args.set(args or QuantizationConfigArgs())
+    try:
+        yield
+    finally:
+        _model_quantization_args.reset(token)
+
+
 def user_activation_override(kind: str, config: Any) -> tuple[QuantKey | None, bool]:
     """The user's activation override for the layer being built, and whether it
     was set (explicit `null` included): the layer's `targets` spec if any, else
-    `quantization_config.<kind>` in `config` (a `VllmConfig` or None; `kind` is
-    `linear` or `moe`)."""
+    `quantization_config.<kind>` of the model being initialized, by default the
+    one in `config` (a `VllmConfig` or None; `kind` is `linear` or `moe`)."""
     spec = _layer_target_spec.get()
     if spec is None:
-        model_config = config.model_config if config else None
-        args = model_config.quantization_config if model_config else None
+        args = _model_quantization_args.get()
+        if args is None:
+            model_config = config.model_config if config else None
+            args = model_config.quantization_config if model_config else None
         is_args = isinstance(args, QuantizationConfigArgs)
         spec = getattr(args, kind) if is_args else None
     if spec is None:

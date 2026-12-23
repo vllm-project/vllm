@@ -20,6 +20,7 @@ from vllm.config import (
     replace,
     set_current_vllm_config,
 )
+from vllm.config.quantization import model_quantization_args_scope
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -88,7 +89,13 @@ def initialize_model(
 ) -> nn.Module:
     """Initialize a model with the given configurations."""
     if model_config is None:
+        # An inner model keeps the scope of the model that contains it.
+        quantization_scope = nullcontext()
         model_config = vllm_config.model_config
+    else:
+        quantization_scope = model_quantization_args_scope(
+            model_config.quantization_config
+        )
     if model_class is None:
         model_class, _ = get_model_architecture(model_config)
 
@@ -106,7 +113,10 @@ def initialize_model(
     all_params = [param.name for param in signatures.parameters.values()]
     if "vllm_config" in all_params and "prefix" in all_params:
         # new-style model class
-        with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
+        with (
+            quantization_scope,
+            set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix),
+        ):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
             build_target_embed_for_drafter(model, vllm_config, prefix)
             maybe_offload_embeddings(model, prefix)
@@ -140,7 +150,10 @@ def initialize_model(
         kwargs["lora_config"] = vllm_config.lora_config
     if "scheduler_config" in all_params:
         kwargs["scheduler_config"] = vllm_config.scheduler_config
-    with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
+    with (
+        quantization_scope,
+        set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix),
+    ):
         model = model_class(**kwargs)
         maybe_offload_embeddings(model, prefix)
         record_metadata_for_reloading(model)

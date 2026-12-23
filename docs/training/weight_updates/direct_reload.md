@@ -159,7 +159,6 @@ VLLM_RELOAD_MODE=direct vllm serve Qwen/Qwen3-30B-A3B --quantization fp8_per_blo
 | - | - | - |
 | `fp8_per_tensor`, `fp8_per_block`, `fp8_per_channel`, `mxfp8` | Supported | Supported |
 | `mxfp4` (`--quantization-config.moe mxfp4`) | Refused | Supported |
-| `nvfp4_per_token` | Refused | Supported |
 | `nvfp4_per_token_moe` | Stay BF16 | Supported |
 
 Every other online configuration is an error at model load under

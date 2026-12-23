@@ -268,8 +268,9 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
             or current_platform.is_rocm()
         ):
             raise ValueError(
-                "nvfp4_per_token online quantization requires a Blackwell (SM100) "
-                "or ROCm GPU."
+                "Online NVFP4 MoE quantization requires an SM10x Blackwell or ROCm "
+                "GPU. To quantize only the linear layers, use --quantization online "
+                "--quantization-config.linear nvfp4_per_token."
             )
         super().__init__(moe)
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(

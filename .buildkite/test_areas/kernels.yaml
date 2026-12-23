@@ -1071,8 +1071,9 @@ steps:
   - tests/kernels/moe/test_deepgemm.py
   - tests/kernels/moe/test_ocp_mx_moe.py
   - tests/models/quantization/test_nvfp4.py
-  - tests/models/quantization/test_nvfp4_per_token.py
+  - vllm/config/quantization.py
   - vllm/model_executor/layers/quantization/online/nvfp4.py
+  - vllm/utils/flashinfer.py
   - vllm/model_executor/kernels/linear/nvfp4/
   - vllm/model_executor/layers/quantization/compressed_tensors/transform/
   - vllm/models/muse_spark/nvidia/muse_moe_runner.py
@@ -1103,7 +1104,6 @@ steps:
     - pytest -v -s tests/kernels/moe/test_muse_spark_trtllm_moe.py
     - pytest -v -s tests/kernels/moe/test_cutedsl_moe.py
     - pytest -v -s tests/models/quantization/test_nvfp4.py
-    - pytest -v -s tests/models/quantization/test_nvfp4_per_token.py
     - pytest -v -s tests/kernels/attention/test_flashinfer.py -k 'not num_heads2'
     - pytest -v -s tests/kernels/attention/test_cutlass_mla_decode.py
     - pytest -v -s tests/kernels/quantization/test_cutlass_scaled_mm.py -k 'fp8 or cutlass_subset'

@@ -150,11 +150,10 @@ class _FlashInferNvFp4LinearKernel(NvFp4LinearKernel):
     def _supports_quant_scheme(
         cls, weight_key: QuantKey | None, activation_key: QuantKey | None
     ) -> bool:
-        return weight_key == kNvfp4Static and activation_key in (
-            None,
-            kNvfp4Dynamic,
+        return (weight_key, activation_key) == (
+            kNvfp4Static,
             kNvfp4DynamicToken,
-        )
+        ) or super()._supports_quant_scheme(weight_key, activation_key)
 
     @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
