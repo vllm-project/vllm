@@ -36,7 +36,7 @@ use self::types::{
 pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams};
 pub(crate) use self::validate::validate_request;
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, engine_error, server_error, text_request_error};
+use crate::error::{ApiError, chat_request_error, engine_error, server_error, text_request_error};
 use crate::routes::openai::utils::choices::{
     ChoiceChunk, ChoiceResponse, merge_choice_chunk_streams, merge_choice_responses,
 };
@@ -88,7 +88,11 @@ pub async fn generate(
             } else {
                 ("invalid features", "features")
             };
-            ApiError::invalid_request(format!("{context}: {}", e.as_report()), Some(param))
+            if e.kind().is_invalid_request() {
+                ApiError::invalid_request(format!("{context}: {}", e.as_report()), Some(param))
+            } else {
+                chat_request_error(context, e)
+            }
         })?;
     let mm_info = body
         .return_token_ids

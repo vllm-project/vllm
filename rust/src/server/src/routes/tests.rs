@@ -8027,6 +8027,34 @@ async fn generate_rejects_content_parts_before_features() {
     assert!(message.contains("was not found"), "{message}");
 }
 
+/// A media failure that is not an invalid request keeps its own status, as on
+/// the chat routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_classifies_content_parts_failures() {
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-generate-content-parts-failure",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        json!({
+            "token_ids": [151655],
+            "content_parts": [{"type": "image_url", "url": "not a URL"}],
+            "sampling_params": {},
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+}
+
 /// `--limit-mm-per-prompt` counts the `features` and `content_parts` items of
 /// one prompt together.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
