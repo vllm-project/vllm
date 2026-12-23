@@ -349,6 +349,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+        self._kv_cache_manager = kv_cache_manager
         assert self.connector_scheduler is not None
         self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
 

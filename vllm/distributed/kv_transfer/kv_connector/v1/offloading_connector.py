@@ -270,18 +270,26 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return "LBHNC"
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
-        super().bind_kv_cache_manager(kv_cache_manager)
+        self._kv_cache_manager = kv_cache_manager
         if self.connector_scheduler is not None:
             self.connector_scheduler.bind_core_block_ids(kv_cache_manager.get_block_ids)
-            pool = kv_cache_manager.block_pool
 
             def cached_block_ids(
                 block_hash: BlockHash, group_ids: list[int]
             ) -> list[int] | None:
-                blocks = pool.get_cached_block(block_hash, group_ids)
-                if not blocks or any(map(pool.is_block_unmaterialized, blocks)):
+                if not group_ids:
                     return None
-                return [block.block_id for block in blocks]
+                block_ids: list[int] = []
+                for group_id in group_ids:
+                    block_id = kv_cache_manager.get_cached_block_id(
+                        block_hash, group_id
+                    )
+                    if block_id is None or kv_cache_manager.is_block_unmaterialized(
+                        block_id
+                    ):
+                        return None
+                    block_ids.append(block_id)
+                return block_ids
 
             self.connector_scheduler.bind_cached_block_ids(cached_block_ids)
 

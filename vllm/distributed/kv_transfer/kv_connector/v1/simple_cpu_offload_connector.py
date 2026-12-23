@@ -300,6 +300,7 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     # --- Scheduler-side methods ---
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        self._kv_cache_manager = kv_cache_manager
         if self.scheduler_manager is not None:
             self.scheduler_manager.bind_kv_cache_manager(kv_cache_manager)
 
