@@ -143,11 +143,13 @@ with the following intentional differences vs stock `main`:
 
 ### Failure
 
-Every in-kernel wait (grid barrier, TP exchange line) gives up after 10 s:
-the CTA records it in the rank's health words, raises the rank's flag on the
-output rank and sets FAILED, so the launch runs to its end.
-`runtime/guards.FailStop` reads FAILED after every step and the ranks raise
-together every 16 steps.
+Every in-kernel wait (grid barrier, TP exchange line, split-K fold) gives up
+after 10 s: the CTA records it in the rank's health words (site, value seen
+and waited for, layer, launch kind and width, a grid barrier's stripes still
+behind, clock; `wide/abi.py`), raises the rank's flag on the output rank and
+sets FAILED, so the launch runs to its end. `runtime/guards.FailStop` reads
+FAILED after every step and the ranks raise together every 16 steps; the
+error names the earliest records of the rank's CTAs.
 
 ### Code
 

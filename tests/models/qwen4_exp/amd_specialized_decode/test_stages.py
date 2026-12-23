@@ -2011,6 +2011,125 @@ def test_tp2_is_refused():
     assert "no CUDA graph capture size" not in message
 
 
+def test_give_up_records_decode():
+    """`decode_records` reads back the records `grid.give_up` writes, the
+    earliest first, and `describe_records` names each wait."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
+        RECORD_WORDS,
+        SITE_FOLD,
+        SITE_GRID,
+        decode_records,
+        describe_records,
+        launch_id,
+    )
+
+    words = [0] * (4 * RECORD_WORDS)
+    words[0] = 1
+    words[2 * RECORD_WORDS : 3 * RECORD_WORDS] = [
+        *(1, SITE_GRID, 8, 12, 1, 900, 7, launch_id("gdn", 16)),
+        *(1 << 3, 1 << 8, 0, 0),
+    ]
+    words[3 * RECORD_WORDS : 4 * RECORD_WORDS] = [
+        *(1, SITE_FOLD, 3, 5, 2, 800, 7, launch_id("qsa_back", 1)),
+        *(0, 0, 0, 0),
+    ]
+    records = decode_records(words)
+    assert [r["cta"] for r in records] == [2, 1]
+    assert (records[0]["site"], records[0]["launch"]) == ("fold", "qsa_back s1")
+    assert records[1]["stripes_behind"] == [3, 40]
+    text = describe_records(records)
+    assert "CTA 2 at fold, layer 7 (qsa_back s1): seen 3, waited for 5" in text
+    assert "CTA 1 at grid barrier, layer 7 (gdn s16)" in text
+    assert "stripes behind [3, 40]" in text
+
+
+def test_grid_barrier_give_up_records_the_wait():
+    """A CTA that skips a grid barrier: every other CTA gives up after
+    `WAIT_SECONDS`, sets FAILED and records the barrier with the layer and
+    launch it was built with and the skipping CTA's stripe behind."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from flydsl.expr.typing import Int32, Int64
+
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
+        FAILED,
+        decode_records,
+        health_words,
+        launch_id,
+    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
+        FOLD_BASE,
+        PER_STRIPE,
+        SLOT_WORDS,
+        Grid,
+        grid_sync,
+        prologue,
+        sync_words,
+    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, THREADS
+
+    skip = 5
+    default_stream = fx.Stream(None)
+
+    @fx.struct
+    class Smem:
+        word: fx.Array[fx.Int32, 4, 16]
+
+    @flyc.kernel(name="t_give_up", known_block_size=[THREADS, 1, 1])
+    def kern(s0: Int64, s1: Int64, folds: Int64, health: Int64, layer: Int32):
+        tid, bid = fx.thread_idx.x, fx.block_idx.x
+        sm = fx.SharedAllocator().allocate(Smem).peek()
+        g = Grid(
+            tid,
+            bid,
+            s0,
+            s1,
+            folds,
+            health,
+            fx.Int64(0),
+            sm.word.ptr,
+            layer,
+            launch_id("gdn", 4),
+        )
+        prologue(g)
+        if fx.Int32(bid) != fx.Int32(skip):
+            grid_sync(g)
+
+    @flyc.jit
+    def launch(
+        s0: Int64,
+        s1: Int64,
+        folds: Int64,
+        health: Int64,
+        layer: Int32,
+        stream: fx.Stream = default_stream,
+    ):
+        kern(s0, s1, folds, health, layer).launch(
+            grid=(BLOCKS,), block=(THREADS,), stream=stream
+        )
+
+    sync = torch.zeros(sync_words(), dtype=torch.int32, device="cuda")
+    health = torch.zeros(health_words(BLOCKS), dtype=torch.int32, device="cuda")
+    base = sync.data_ptr()
+    launch(
+        base,
+        base + 4 * SLOT_WORDS,
+        base + 4 * FOLD_BASE,
+        health.data_ptr(),
+        7,
+        torch.cuda.current_stream(),
+    )
+    torch.accelerator.synchronize()
+    assert health[FAILED].item() == 1
+    records = decode_records(health.tolist())
+    assert sorted(r["cta"] for r in records) == [b for b in range(BLOCKS) if b != skip]
+    stripe = (skip % 8) * 8 + (skip // 8) % 8
+    for r in records:
+        assert (r["site"], r["layer"], r["launch"]) == ("grid barrier", 7, "gdn s4")
+        assert r["target"] == PER_STRIPE
+        assert r["stripes_behind"] == [stripe]
+
+
 @pytest.mark.parametrize(
     "tp, level, min_mb, min_kb, rows, codec",
     tp_cases(

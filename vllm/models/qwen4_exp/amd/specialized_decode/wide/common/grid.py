@@ -23,7 +23,7 @@ once and the launch runs to its end. The host reads FAILED after the step.
 from __future__ import annotations
 
 import flydsl.expr as fx
-from flydsl.expr import rocdl
+from flydsl.expr import const_expr, rocdl
 from flydsl.expr.typing import T
 
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
@@ -80,9 +80,23 @@ class Grid(TraceInvariant):
     `sync` / `sync_next`: this launch's barrier slot and the next launch's
     (byte addresses); `folds`: the fold counters; `health`: the rank's
     health words; `alarm`: this rank's flag word on the output rank (0:
-    none); `scratch`: an LDS word the CTA's threads share verdicts in."""
+    none); `scratch`: an LDS word the CTA's threads share verdicts in;
+    `layer` and `launch` (`abi.launch_id`, a trace-time int) go into a
+    record."""
 
-    def __init__(self, tid, bid, sync, sync_next, folds, health, alarm, scratch):
+    def __init__(
+        self,
+        tid,
+        bid,
+        sync,
+        sync_next,
+        folds,
+        health,
+        alarm,
+        scratch,
+        layer=0,
+        launch=0,
+    ):
         self.tid = fx.Int32(tid)
         self.bid = fx.Int32(bid)
         self.lane = self.tid % fx.Int32(64)
@@ -93,6 +107,8 @@ class Grid(TraceInvariant):
         self.health = fx.Int64(health)
         self.alarm = fx.Int64(alarm)
         self.scratch = scratch
+        self.layer = fx.Int32(layer)
+        self.launch = launch
         self.barriers = 0  # trace-time count of the launch's grid barriers
         # the arrival stripe: the XCD the CTA runs on (CTAs are dispatched
         # round-robin over the 8 XCDs), then its rank there
@@ -112,15 +128,22 @@ class Grid(TraceInvariant):
 
 
 @traced
-def give_up(g, site, seen, target):
-    """A wait that timed out: this CTA's record (once), the alarm, FAILED."""
+def give_up(g, site, seen, target, behind=None):
+    """A wait that timed out: this CTA's record (once, `abi.RECORD_FIELDS`),
+    the alarm, FAILED. `behind`: a grid barrier's ballot of stripes behind."""
     rec = (g.bid + 1) * RECORD_WORDS
+    lo = hi = fx.Int32(0)
+    if const_expr(behind is not None):
+        lo = fx.Int32(behind & fx.Int64(0xFFFFFFFF))
+        hi = fx.Int32(behind >> fx.Int64(32))
     if ld(g.health, rec, fx.Int32, cm=CM_SYS) == 0:
         at = fx.Int32(memrealtime() & fx.Int64(0x7FFFFFFF))
         words = [fx.Int32(1), fx.Int32(site), fx.Int32(seen), fx.Int32(target)]
         st(g.health, rec, fx.Vector.from_elements(words, fx.Int32), cm=CM_SYS)
-        tail = [g.bid, at, fx.Int32(0), fx.Int32(0)]
+        tail = [g.bid, at, g.layer, fx.Int32(g.launch)]
         st(g.health, rec + 4, fx.Vector.from_elements(tail, fx.Int32), cm=CM_SYS)
+        mask = [lo, hi, fx.Int32(0), fx.Int32(0)]
+        st(g.health, rec + 8, fx.Vector.from_elements(mask, fx.Int32), cm=CM_SYS)
     if g.alarm != fx.Int64(0):
         st(g.alarm, 0, fx.Int32(1), cm=CM_SYS)
     rocdl.s_waitcnt(vmcnt=0)
@@ -154,7 +177,7 @@ def _poll_stripes(g, target):
         late = memrealtime() - t0 > fx.Int64(WAIT_TICKS)
         why = late.select(fx.Int32(1), fx.Int32(0))
     if (why == 1) & (g.lane == 0):
-        give_up(g, SITE_GRID, seen, target)
+        give_up(g, SITE_GRID, seen, target, behind)
 
 
 def grid_sync(g, between=None):

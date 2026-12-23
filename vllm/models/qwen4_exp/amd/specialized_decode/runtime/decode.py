@@ -49,7 +49,6 @@ from vllm.models.qwen4_exp.amd.specialized_decode.runtime.layers import (
 from vllm.models.qwen4_exp.amd.specialized_decode.runtime.routing import step_reason
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import FAILED
 
 logger = init_logger(__name__)
 
@@ -95,7 +94,7 @@ class SpecializedDecode:
         for key in builds:
             K.compile_only(key)
         self.failstop = FailStop(
-            self.launch.health[FAILED : FAILED + 1],
+            self.launch.health,
             tp.rank_in_group,
             tp.world_size,
             tp.cpu_group,

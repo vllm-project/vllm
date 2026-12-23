@@ -10,6 +10,11 @@ import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.qwen4_exp.amd.specialized_decode.runtime import NAME
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
+    FAILED,
+    decode_records,
+    describe_records,
+)
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa
 
 FP4 = (torch.uint8, torch.float4_e2m1fn_x2)
@@ -256,12 +261,14 @@ class FailStop:
     this rank's word and keeps the newest copy that has landed, without blocking;
     every CHECK_EVERY steps the ranks agree on those over the TP CPU group and all
     raise together. A rank that raised alone would leave the others in the next
-    collective for ever. A failure is seen within about CHECK_EVERY steps."""
+    collective for ever. A failure is seen within about CHECK_EVERY steps; the
+    error names the waits this rank's CTAs gave up on (`wide.abi` records)."""
 
     CHECK_EVERY = 16
 
-    def __init__(self, failed: torch.Tensor, rank: int, world: int, group):
-        self.failed, self.rank, self.world, self.group = failed, rank, world, group
+    def __init__(self, health: torch.Tensor, rank: int, world: int, group):
+        self.health, self.failed = health, health[FAILED : FAILED + 1]
+        self.rank, self.world, self.group = rank, world, group
         self.host = torch.zeros(1, dtype=torch.int32, pin_memory=True)
         self.copied: torch.cuda.Event | None = None
         self.seen = False
@@ -285,7 +292,11 @@ class FailStop:
         torch.distributed.all_reduce(votes, group=self.group)
         if votes.any():
             ranks = [r for r, v in enumerate(votes.tolist()) if v]
+            records = decode_records(self.health.tolist()) if self.seen else []
+            where = (
+                f" (rank {self.rank}: {describe_records(records)})" if records else ""
+            )
             raise RuntimeError(
-                f"{NAME}: TP ranks {ranks} gave up an in-kernel wait; stopping the "
-                "engine (without --monokernel, vLLM's decode runs)"
+                f"{NAME}: TP ranks {ranks} gave up an in-kernel wait{where}; "
+                "stopping the engine (without --monokernel, vLLM's decode runs)"
             )

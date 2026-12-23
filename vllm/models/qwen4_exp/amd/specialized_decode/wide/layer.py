@@ -30,6 +30,10 @@ import torch
 from flydsl.expr import const_expr
 from flydsl.expr.typing import Int32, Int64
 
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
+    LAUNCH_KINDS,
+    launch_id,
+)
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
     Grid,
     TraceInvariant,
@@ -66,7 +70,7 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import (
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa as qsa_
 
-KINDS = ("gdn", "qsa_front", "qsa_back")
+KINDS = LAUNCH_KINDS
 ATTN, MLP = 0, 1  # a layer's two exchanges
 
 
@@ -356,7 +360,18 @@ def build(key: LayerBuild):
         sm = alloc.allocate(Smem).peek()
         ph = alloc.allocate(PhaseLds)
         gl, ml = ph.gemm.peek(), ph.moe.peek()
-        g = Grid(tid, bid, sync, sync_next, folds, health, alarm, sm.word.ptr)
+        g = Grid(
+            tid,
+            bid,
+            sync,
+            sync_next,
+            folds,
+            health,
+            alarm,
+            sm.word.ptr,
+            layer,
+            launch_id(key.kind, S),
+        )
         prologue(g)
         scr = Scratch(scratch, sh, S)
         aux_f32 = fx.recast_iter(fx.Float32, gl.aux.ptr)
