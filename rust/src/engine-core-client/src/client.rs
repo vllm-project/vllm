@@ -19,7 +19,7 @@ use crate::client::readiness::{RecheckGuard, run_readiness_loop};
 use crate::coordinator::CoordinatorHandle;
 use crate::error::{Error, Result, bail_invalid_client_config};
 use crate::kv_events::{KvEventRelays, SequencedKvEventBatch};
-use crate::metrics::EngineSleepState;
+use crate::metrics::{EngineLoadReport, EngineSleepState};
 use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::EngineCoreReadyResponse;
@@ -709,6 +709,13 @@ impl EngineCoreClient {
     /// Return whether the connected engines record stats.
     pub fn engine_stats_enabled(&self) -> bool {
         self.config.engine_stats_enabled
+    }
+
+    /// Return the latest load of the connected engines, combined across
+    /// data-parallel engines. `None` when the engines do not record stats
+    /// (`--disable-log-stats`) or none has sent them yet.
+    pub fn load_report(&self) -> Option<EngineLoadReport> {
+        self.inner.load_report()
     }
 
     /// Return whether the client still considers the engine healthy.
