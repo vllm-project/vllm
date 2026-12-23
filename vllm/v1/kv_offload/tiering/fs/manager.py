@@ -305,7 +305,9 @@ class FileSystemTierManager(SecondaryTierManager):
         """Source TP per promoted key that was written at another TP."""
         if not record.job.is_promotion or not record.source_tps:
             return None
-        promoted = {key: record.source_tps[key] for key in keys if key in record.source_tps}
+        promoted = {
+            key: record.source_tps[key] for key in keys if key in record.source_tps
+        }
         return promoted or None
 
     @override
