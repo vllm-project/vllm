@@ -161,6 +161,7 @@ _MAX_LOCAL_MAMBA_TAIL_BLOCKS = 1
 # A WRITE failure is broadcast to every decode DP rank, so ranks that never
 # see the request would otherwise keep its transfer id forever.
 _MAX_UNMATCHED_WRITE_FAILURES = 4096
+_MAX_FINISHED_TRANSFER_IDS = 4096
 
 
 try:
@@ -431,7 +432,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(
             request, num_computed_tokens
@@ -704,12 +705,36 @@ def _validate_mamba_specs(specs: Collection[MambaSpec]) -> MambaSpec | None:
     return reference
 
 
+_PREFILL_ADMISSION_MODES = ("immediate", "after_decode_alloc")
+
+
+def _prefill_waits_for_decode_alloc(
+    kv_transfer_config: KVTransferConfig, mode: MoRIIOMode
+) -> bool:
+    """Read `kv_connector_extra_config["prefill_admission"]`.
+
+    "immediate" (default): the prefill computes a request as soon as it is
+    scheduled. "after_decode_alloc": in WRITE mode the prefill computes a
+    request only after the decode has allocated its blocks. READ mode ignores
+    the option, since the decode allocates before it reads.
+    """
+    extra = kv_transfer_config.kv_connector_extra_config
+    policy = extra.get("prefill_admission", "immediate")
+    if policy not in _PREFILL_ADMISSION_MODES:
+        raise ValueError(
+            f"Unknown prefill_admission {policy!r}; expected one of "
+            f"{_PREFILL_ADMISSION_MODES}"
+        )
+    return mode == MoRIIOMode.WRITE and policy == "after_decode_alloc"
+
+
 class MoRIIOConnectorScheduler:
     """Implementation of Scheduler side methods."""
 
     # Prompt tokens the decode computes itself instead of loading in non-Mamba
     # WRITE mode (0 or 1); set in __init__, see the comment there.
     _write_load_backoff: int = 0
+    _wait_for_decode_alloc = False
 
     def __init__(
         self,
@@ -936,6 +961,18 @@ class MoRIIOConnectorScheduler:
                 "defer_timeout", MoRIIOConstants.DEFAULT_DEFER_TIMEOUT
             )
         )
+        # WRITE: P prefills a request only once D has allocated its blocks, so
+        # computed KV never waits on P for D blocks (and times out).
+        self._wait_for_decode_alloc = _prefill_waits_for_decode_alloc(
+            self.kv_transfer_config, self.mode
+        )
+        self._allocated_transfer_ids: set[TransferId] = set()
+        # Transfers whose request finished. The decode allocation or release
+        # can still arrive, and nothing would clear it once recorded.
+        self._finished_transfer_ids: OrderedDict[TransferId, None] = OrderedDict()
+        # Held transfers: the time after which the prefill stops waiting for
+        # the decode allocation (first hold + defer_timeout).
+        self._admission_deadlines: dict[TransferId, float] = {}
         # Buffer for early ACKs that arrive before request_finished.
         self._pending_sent_acks: dict[ReqId, float] = {}
         self._unfinished_write_sends: set[ReqId] = set()
@@ -1024,7 +1061,7 @@ class MoRIIOConnectorScheduler:
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """For remote prefill, pull all prompt blocks from remote
         asynchronously relative to engine execution.
 
@@ -1043,6 +1080,32 @@ class MoRIIOConnectorScheduler:
             # The P-side prompt truncation for hybrid models happens in
             # on_new_request, before the scheduler looks the request up in the
             # prefix cache.
+            params = request.kv_transfer_params or {}
+            transfer_id = cast(TransferId, params.get("transfer_id"))
+            if (
+                self._wait_for_decode_alloc
+                and params.get("do_remote_decode")
+                and transfer_id not in self._allocated_transfer_ids
+            ):
+                now = time.monotonic()
+                deadline = self._admission_deadlines.setdefault(
+                    transfer_id, now + self._defer_timeout
+                )
+                if now < deadline:
+                    return None, False
+                # The decode never allocated (it rejected the request before
+                # scheduling it, or it is gone). Prefill anyway so the request
+                # is not held forever; the write then fails after
+                # defer_timeout unless the allocation arrives meanwhile.
+                logger.warning(
+                    "Decode did not allocate blocks for transfer %s within "
+                    "%.0f s; prefilling request %s without waiting further.",
+                    transfer_id,
+                    self._defer_timeout,
+                    request.request_id,
+                )
+                # Stay admitted if this step cannot schedule the request.
+                self._allocated_transfer_ids.add(transfer_id)
             return 0, False
 
         num_prompt_tokens = request.num_prompt_tokens
@@ -2048,6 +2111,13 @@ class MoRIIOConnectorScheduler:
         """
         request_id = request.request_id
         params = request.kv_transfer_params
+        if self._wait_for_decode_alloc and params:
+            transfer_id = cast(TransferId, params.get("transfer_id"))
+            self._allocated_transfer_ids.discard(transfer_id)
+            self._admission_deadlines.pop(transfer_id, None)
+            self._finished_transfer_ids[transfer_id] = None
+            if len(self._finished_transfer_ids) > _MAX_FINISHED_TRANSFER_IDS:
+                self._finished_transfer_ids.popitem(last=False)
         if (
             self.is_producer
             and request.status == RequestStatus.FINISHED_ABORTED
@@ -2281,6 +2351,13 @@ class MoRIIOConnectorScheduler:
                 self._failed_read_block_ids_to_zero |= worker_meta.blocks_to_zero
             return
 
+        if self._wait_for_decode_alloc:
+            worker_meta = connector_output.kv_connector_worker_meta
+            if isinstance(worker_meta, MoRIIOConnectorWorkerMetadata):
+                self._allocated_transfer_ids |= (
+                    worker_meta.allocated_transfer_ids
+                    - self._finished_transfer_ids.keys()
+                )
         incoming = set(connector_output.finished_sending or ())
         now = time.monotonic()
 
@@ -2336,6 +2413,8 @@ class MoRIIOConnectorScheduler:
 
 class MoRIIOConnectorWorker:
     """Implementation of Worker side methods."""
+
+    _wait_for_decode_alloc = False
 
     def __init__(
         self,
@@ -2497,6 +2576,11 @@ class MoRIIOConnectorWorker:
             num_workers=self.moriio_config.num_workers,
         )
         self.moriio_wrapper.notify_port = self.moriio_config.notify_port
+        self._wait_for_decode_alloc = _prefill_waits_for_decode_alloc(
+            self.kv_transfer_config, self.mode
+        )
+        if self._wait_for_decode_alloc:
+            self.moriio_wrapper.new_allocated_transfer_ids = []
         # The decode notifies the first stage only, as it would a pipeline-free
         # producer, and the first stage hands each message to the later ones.
         self.moriio_wrapper.stage_notify_ports = (
@@ -3810,11 +3894,17 @@ class MoRIIOConnectorWorker:
         return invalid
 
     def build_connector_worker_meta(self) -> MoRIIOConnectorWorkerMetadata | None:
-        if not self._failed_read_block_ids_to_zero:
+        allocated: set[TransferId] = set()
+        if self._wait_for_decode_alloc:
+            wrapper = self.moriio_wrapper
+            with wrapper.lock:
+                allocated = set(wrapper.new_allocated_transfer_ids or ())
+                wrapper.new_allocated_transfer_ids = []
+        if not self._failed_read_block_ids_to_zero and not allocated:
             return None
         blocks_to_zero = self._failed_read_block_ids_to_zero
         self._failed_read_block_ids_to_zero = set()
-        return MoRIIOConnectorWorkerMetadata(blocks_to_zero)
+        return MoRIIOConnectorWorkerMetadata(blocks_to_zero, allocated)
 
     def save_kv_layer(
         self,
