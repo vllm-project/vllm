@@ -288,6 +288,16 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.cache_policy_module_path: str | None = self.extra_config.get(
             "cache_policy_module_path"
         )
+        # How many times a chunk must be offered before it is eligible
+        # for offloading. Values < 2 disable filtering (0 is the default).
+        self.store_threshold = int(self.extra_config.get("store_threshold", 0))
+        # Maximum entries in the internal tracker's LRU table.
+        self.max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
+        if self.store_threshold >= 2 and self.max_tracker_size < 1:
+            raise ValueError(
+                f"max_tracker_size must be >= 1 when store_threshold >= 2, "
+                f"got {self.max_tracker_size}"
+            )
 
     @classmethod
     @override
@@ -301,11 +311,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             "cache_policy": self.eviction_policy,
             "cache_policy_module_path": self.cache_policy_module_path,
             "enable_events": self.kv_events_config.enable_kv_cache_events,
-            # How many times a chunk must be offered before it is eligible
-            # for offloading. Values < 2 disable filtering (0 is the default).
-            "store_threshold": int(self.extra_config.get("store_threshold", 0)),
-            # Maximum entries in the internal tracker's LRU table.
-            "max_tracker_size": int(self.extra_config.get("max_tracker_size", 64_000)),
+            "store_threshold": self.store_threshold,
+            "max_tracker_size": self.max_tracker_size,
             "info": self.cpu_info,
         }
 

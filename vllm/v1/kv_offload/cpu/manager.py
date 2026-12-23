@@ -118,11 +118,6 @@ class CPUOffloadingManager(OffloadingManager):
         # never reused; a cache reset must not recycle their ids.
         self._quarantined_chunk_ids: set[int] = set()
 
-        if store_threshold >= 2 and max_tracker_size < 1:
-            raise ValueError(
-                f"max_tracker_size must be >= 1 when store_threshold >= 2, "
-                f"got {max_tracker_size}"
-            )
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
         self.stores_skipped_in_current_batch: int = 0

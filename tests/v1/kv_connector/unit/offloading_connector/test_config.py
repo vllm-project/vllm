@@ -1451,12 +1451,12 @@ def test_boolean_option_rejects_a_string(option):
 
 
 def test_fs_spec_boolean_option_rejects_a_string(tmp_path):
-    spec = _create_connector_spec(
-        spec_name="FSOffloadingSpec", root_dir=str(tmp_path), enable_kv_events="false"
-    )
-
     with pytest.raises(ValueError, match="enable_kv_events must be a boolean"):
-        spec.get_manager(None)
+        _create_connector_spec(
+            spec_name="FSOffloadingSpec",
+            root_dir=str(tmp_path),
+            enable_kv_events="false",
+        )
 
 
 def test_cpu_bytes_to_use_must_not_be_negative():
@@ -1465,12 +1465,10 @@ def test_cpu_bytes_to_use_must_not_be_negative():
 
 
 def test_store_threshold_needs_a_tracker():
-    spec = _create_connector_spec(
-        cpu_bytes_to_use=1 << 20, store_threshold=2, max_tracker_size=0
-    )
-
     with pytest.raises(ValueError, match="max_tracker_size must be >= 1"):
-        spec.get_manager(None)
+        _create_connector_spec(
+            cpu_bytes_to_use=1 << 20, store_threshold=2, max_tracker_size=0
+        )
 
 
 @pytest.mark.parametrize(
