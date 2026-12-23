@@ -10,6 +10,7 @@ from collections import Counter
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -29,6 +30,7 @@ from transformers.conversion_mapping import WeightConverter, WeightRenaming
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
+    SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
     set_current_vllm_config,
@@ -76,6 +78,7 @@ from vllm.model_executor.parameter import (
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from ...conftest import HfRunner, VllmRunner
+from ...single_rank_group import SingleRankGroup, override_parallel_groups
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
 from ..registry import HF_EXAMPLE_MODELS
 from ..utils import check_embeddings_close, check_logprobs_close
@@ -967,6 +970,27 @@ def test_attention_dispatch_is_required():
         Base._create_attention_instances(model)
 
 
+@pytest.mark.parametrize(
+    ("layer_type", "limit"),
+    [("indexed_attention", 32), ("chunked_attention", 64), ("hybrid", 0)],
+)
+def test_unsupported_layer_type_is_rejected(layer_type: str, limit: int, caplog_vllm):
+    """Such a layer is only accepted up to the length where it equals full attention."""
+    model = MagicMock(attention_fusers={0: ("self_attn", MagicMock())})
+    model._pp_indices.return_value = (0, 1)
+    model.text_config = SimpleNamespace(
+        layer_types=[layer_type], index_topk=32, attention_chunk_size=64
+    )
+    model.model_config.max_model_len = limit
+    Base._create_attention_instances(model)
+
+    model.model_config.max_model_len += 1
+    hint = f"--max-model-len {limit}" if limit else "support.$"
+    with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`.*{hint}"):
+        Base._create_attention_instances(model)
+    assert f"`{layer_type}` layers as full attention" in caplog_vllm.text
+
+
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)
 def test_attention_scale_is_the_declared_one(model_type: str):
     """The scale comes off the module, not from the `head_size**-0.5` default.
@@ -1792,3 +1816,40 @@ def test_convert_weights_rejects_quantized_tensors_that_dont_split(
 
     with pytest.raises(ValueError, match=f"Cannot split '{module}.weight_scale'"):
         list(convert([(f"{module}.weight_scale", torch.rand(5, 1))]))
+
+
+@create_new_process_for_each_test("spawn")
+@override_parallel_groups(SingleRankGroup())
+def test_forward_keeps_mrope_channels(tmp_path):
+    """Fill the position buffer to catch both undersizing and dropped channels."""
+    for model_type, arch, sections in (
+        ("qwen2_vl_text", "Qwen2VLTextModel", [16, 24, 24]),
+        ("hunyuan_vl_text", "HunYuanVLTextModel", [16, 16, 16, 16]),
+    ):
+        AutoConfig.for_model(
+            model_type,
+            architectures=[arch],
+            num_hidden_layers=0,
+            hidden_size=128,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+            vocab_size=128,
+            pad_token_id=0,
+            rope_parameters={"rope_type": "default", "mrope_section": sections},
+        ).save_pretrained(tmp_path / model_type)
+        config = VllmConfig(
+            model_config=ModelConfig(
+                str(tmp_path / model_type),
+                model_impl="transformers",
+                dtype="float32",
+                enforce_eager=True,
+            ),
+            scheduler_config=SchedulerConfig.default_factory(
+                max_num_batched_tokens=6, max_num_seqs=1
+            ),
+        )
+        with set_current_vllm_config(config), torch.device(config.device_config.device):
+            model = Base(vllm_config=config)
+            positions = torch.arange(len(sections) * 6).view(len(sections), 6)
+            model(None, positions, inputs_embeds=torch.ones(6, 128))
+            assert torch.equal(model.mrope_positions, positions.flatten()), model_type
