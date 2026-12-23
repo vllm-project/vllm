@@ -60,6 +60,12 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     // temporal M-RoPE positions. Qwen2-VL, EXAONE 4.5 and Qwen-Omni read the key
     // too but keep their default: Python sends them none, or that value.
     registry.rename_video_metadata("qwen2_5_vl", "video_second_per_grid", "second_per_grid_ts");
+
+    // A Pixtral tower counts an image's tokens from the size of its tensor. LLaVA
+    // has one in some checkpoints; the others resize every image to one size.
+    registry
+        .preprocess_images_separately("mistral3")
+        .preprocess_images_separately("llava");
 }
 
 /// OpenAI CLIP normalization stats, the default of HF image processors.
