@@ -72,7 +72,6 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.skip_topk = self.external_topk = False
         self.topk_snapshot = None
         self.gated_mla = config.gated_mla
-        self.learnable_sink = config.learnable_sink
         from vllm.platforms.rocm import on_gfx950
 
         if not on_gfx950():
