@@ -6826,12 +6826,13 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
 
 
 def test_data_parallel_lb_mode_validation_and_hash():
-    assert hash_config(
-        _parallel_config(data_parallel_size=2, data_parallel_lb_mode="prefill_tokens")
-    ) == hash_config(_parallel_config(data_parallel_size=2))
-    with pytest.raises(ValueError, match="data_parallel_external_lb"):
-        _parallel_config(
-            data_parallel_size=2,
-            data_parallel_external_lb=True,
-            data_parallel_lb_mode="prefill_tokens",
+    def config(**kwargs):
+        return _parallel_config(
+            data_parallel_size=2, _data_parallel_master_port_list=[12345], **kwargs
         )
+
+    assert hash_config(config(data_parallel_lb_mode="prefill_tokens")) == hash_config(
+        config()
+    )
+    with pytest.raises(ValueError, match="data_parallel_external_lb"):
+        config(data_parallel_external_lb=True, data_parallel_lb_mode="prefill_tokens")

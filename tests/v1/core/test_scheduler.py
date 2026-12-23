@@ -82,6 +82,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.engine import CheckpointState, FinishReason
 from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine.dplb_prefill_stats import (
+    PrefillCoordinator,
+    PrefillStatsPublisher,
+    uncomputed_prompt_tokens,
+)
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
@@ -94,7 +99,7 @@ from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
     ScheduledWorkload,
 )
-from vllm.v1.metrics.stats import SchedulerIterationDetails
+from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     DraftTokenIds,
@@ -2258,7 +2263,7 @@ def test_schedule_concurrent_partial_requests(enable_prefix_caching: bool):
     assert output.num_scheduled_tokens[requests[1].request_id] == 400
     # The third request is also scheduled partially - 1024 - 400 - 400 = 224.
     assert output.num_scheduled_tokens[requests[2].request_id] == 224
-    assert scheduler.get_num_uncomputed_prompt_tokens() == 3 * 800 - 1024
+    assert uncomputed_prompt_tokens(scheduler) == 3 * 800 - 1024
     model_runner_output = ModelRunnerOutput(
         req_ids=[request.request_id for request in requests],
         sampled_token_ids=[[] for _ in range(len(requests))],
@@ -3136,7 +3141,7 @@ def test_prefix_cache_stats_counted_once_for_retried_then_scheduled_request():
         req_ids=["retried"],
     )[0]
     scheduler.add_request(retried)
-    assert scheduler.get_num_uncomputed_prompt_tokens() == block_size
+    assert uncomputed_prompt_tokens(scheduler) == block_size
 
     # Reject the first allocation attempt, then delegate to the real one.
     orig_allocate_slots = scheduler.kv_cache_manager.allocate_slots
@@ -11401,15 +11406,42 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert manager.num_free_slots == cache_size
 
 
-def test_get_num_uncomputed_prompt_tokens_bounds_waiting_scan():
-    """Waiting-queue scan is bounded to `_DP_LB_MAX_WAITING_SCAN` requests."""
-    from vllm.v1.core.sched.scheduler import _DP_LB_MAX_WAITING_SCAN
+def test_prefill_tokens_bound_waiting_scan_and_count_new_admissions():
+    from queue import Queue
+
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
     scheduler = create_scheduler(max_num_seqs=1, enable_prefix_caching=False)
-    for req in create_requests(_DP_LB_MAX_WAITING_SCAN + 40, num_tokens=16):
+    assert type(scheduler.requests) is dict
+    outputs = Queue()
+    clock = SchedulerStats(current_wave=2, step_counter=17)
+    publish = PrefillStatsPublisher(scheduler, outputs, clock)
+    requests = create_requests(296, num_tokens=16)
+    requests[0].resumable = True
+    # One request holds KV blocks. The other queue gets 255 scan slots.
+    requests[1].num_computed_tokens = 8
+    for req in requests:
         scheduler.add_request(req)
-    assert scheduler.get_num_uncomputed_prompt_tokens() == _DP_LB_MAX_WAITING_SCAN * 16
-    assert scheduler.get_dp_lb_admitted_counts() == (
-        _DP_LB_MAX_WAITING_SCAN + 40,
-        (_DP_LB_MAX_WAITING_SCAN + 40) * 16,
-    )
+    assert len(scheduler.kv_holding_waiting) == 1
+    (continuation,) = create_requests(1, num_tokens=4)
+    continuation.resumable = True
+    scheduler.add_request(continuation)
+    publish()
+    publish()
+    destination, snapshot = outputs.get_nowait()
+    assert destination == -1
+    assert outputs.empty()
+    decoder = MsgpackDecoder(PrefillCoordinator.output_type)
+    stats = decoder.decode(MsgpackEncoder().encode(snapshot)).scheduler_stats
+    assert (stats.current_wave, stats.step_counter) == (2, 17)
+    assert stats.num_waiting_reqs == 296
+    assert PrefillCoordinator._get_engine_counts([stats]) == [
+        [296, 0, 0.0, 255 * 16 + 8, 296, 296 * 16]
+    ]
+
+
+def test_prefill_tokens_reject_unsupported_scheduler():
+    from queue import Queue
+
+    with pytest.raises(ValueError, match="prefill_tokens requires"):
+        PrefillStatsPublisher(None, Queue())

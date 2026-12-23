@@ -204,29 +204,29 @@ class APIServerProcessManager:
         spawn_context = multiprocessing.get_context("spawn")
         self.processes: list[BaseProcess] = []
 
-        admission_counters = None
+        shared_counters: dict[str, Any] | None = None
         if num_servers > 1 and getattr(args, "max_num_queued_reqs", None) is not None:
             from vllm.v1.engine.admission_control import SharedAdmissionStats
 
-            admission_counters = spawn_context.RawArray(
-                "q",
-                SharedAdmissionStats.num_counters(num_servers),
-            )
+            shared_counters = {
+                "mp_admission_counters": spawn_context.RawArray(
+                    "q", SharedAdmissionStats.num_counters(num_servers)
+                )
+            }
 
-        dplb_prefill_tokens_shared = None
         if (
             num_servers > 1
-            and getattr(args, "data_parallel_lb_mode", "req_count") == "prefill_tokens"
+            and getattr(args, "data_parallel_lb_mode", None) == "prefill_tokens"
             and args.data_parallel_size > 1
         ):
             from vllm.v1.engine.dplb_prefill_tokens import SharedPrefillTokenState
 
-            dplb_prefill_tokens_shared = SharedPrefillTokenState.create(
-                spawn_context, args.data_parallel_size
+            # Keep the semaphore alive until spawned servers have opened it.
+            self._prefill_state = SharedPrefillTokenState.for_servers(
+                spawn_context, args
             )
-        # Keep the shared lock/array alive in the parent so spawned workers can
-        # open the POSIX semaphore before it is unlinked on GC.
-        self._dplb_prefill_tokens_shared = dplb_prefill_tokens_shared
+            shared_counters = shared_counters or {}
+            shared_counters[SharedPrefillTokenState.CONFIG_KEY] = self._prefill_state
 
         # Open connections per API server, to accept on the least loaded one;
         # a server that has not started yet is never the least loaded.
@@ -253,10 +253,8 @@ class APIServerProcessManager:
                 }
                 if api_server_loads is not None:
                     client_config["api_server_loads"] = api_server_loads
-                if admission_counters is not None:
-                    client_config["mp_admission_counters"] = admission_counters
-                if dplb_prefill_tokens_shared is not None:
-                    client_config["mp_dplb_prefill_tokens"] = dplb_prefill_tokens_shared
+                if shared_counters is not None:
+                    client_config.update(shared_counters)
                 if stats_update_address is not None:
                     client_config["stats_update_address"] = stats_update_address
                 if tensor_queue is not None:

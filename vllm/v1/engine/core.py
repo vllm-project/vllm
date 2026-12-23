@@ -1441,12 +1441,7 @@ class EngineCoreProc(EngineCore):
             # Only publish request queue stats to coordinator for "internal"
             # and "hybrid" LB modes.
             self.publish_dp_lb_stats = internal_dp_balancing
-            self.publish_dp_lb_uncomputed_tokens = (
-                internal_dp_balancing
-                and vllm_config.parallel_config.data_parallel_lb_mode
-                == "prefill_tokens"
-            )
-            self.last_counts: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
+            self.last_counts = (0, 0)
 
             self.addresses = addresses
             self.process_input_queue_block = True
@@ -1461,6 +1456,15 @@ class EngineCoreProc(EngineCore):
                 executor_fail_callback,
                 internal_dp_balancing,
             )
+
+            if internal_dp_balancing and (
+                vllm_config.parallel_config.data_parallel_lb_mode == "prefill_tokens"
+            ):
+                from vllm.v1.engine.dplb_prefill_stats import PrefillStatsPublisher
+
+                self._maybe_publish_request_counts = PrefillStatsPublisher(
+                    self.scheduler, self.output_queue, self
+                )
 
             # Initialize fault tolerance settings.
             self.enable_fault_tolerance = (
@@ -1885,43 +1889,18 @@ class EngineCoreProc(EngineCore):
 
         raise SystemExit
 
-    def _publish_dp_lb_stats(
-        self,
-        *,
-        step_counter: int = 0,
-        current_wave: int = 0,
-    ) -> None:
+    def _maybe_publish_request_counts(self):
         if not self.publish_dp_lb_stats:
             return
 
         # Publish our request counts (if they've changed).
         counts = self.scheduler.get_request_counts()
-        uncomputed = (
-            self.scheduler.get_num_uncomputed_prompt_tokens()
-            if self.publish_dp_lb_uncomputed_tokens
-            else 0
-        )
-        admitted_reqs, admitted_tokens = (
-            self.scheduler.get_dp_lb_admitted_counts()
-            if self.publish_dp_lb_uncomputed_tokens
-            else (0, 0)
-        )
-        state = (*counts, uncomputed, admitted_reqs, admitted_tokens)
-        if state != self.last_counts:
-            self.last_counts = state
+        if counts != self.last_counts:
+            self.last_counts = counts
             stats = SchedulerStats(
-                *counts,
-                kv_cache_usage=self.scheduler.get_kv_cache_usage(),
-                step_counter=step_counter,
-                current_wave=current_wave,
-                num_uncomputed_prompt_tokens=uncomputed,
-                num_admitted_reqs=admitted_reqs,
-                num_admitted_prompt_tokens=admitted_tokens,
+                *counts, kv_cache_usage=self.scheduler.get_kv_cache_usage()
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
-
-    def _maybe_publish_request_counts(self):
-        self._publish_dp_lb_stats()
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
@@ -2930,11 +2909,21 @@ class DPEngineCoreProc(EngineCoreProc):
             super()._handle_client_request(request_type, request)
 
     def _maybe_publish_request_counts(self):
-        # Stamp with the lockstep-synchronized step counter and wave number.
-        self._publish_dp_lb_stats(
-            step_counter=self.step_counter,
-            current_wave=self.current_wave,
-        )
+        if not self.publish_dp_lb_stats:
+            return
+
+        # Publish our request counts (if they've changed), stamped with the
+        # lockstep-synchronized step counter and wave number.
+        counts = self.scheduler.get_request_counts()
+        if counts != self.last_counts:
+            self.last_counts = counts
+            stats = SchedulerStats(
+                *counts,
+                kv_cache_usage=self.scheduler.get_kv_cache_usage(),
+                step_counter=self.step_counter,
+                current_wave=self.current_wave,
+            )
+            self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
     def _should_throttle_prefills(self) -> bool:
         # Throttle new prefills to cadence-aligned steps for DP balancing.

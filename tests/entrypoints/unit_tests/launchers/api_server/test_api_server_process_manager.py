@@ -15,7 +15,7 @@ import pytest
 import zmq
 
 import vllm.envs as envs
-from vllm.utils.network_utils import make_zmq_listener, make_zmq_socket
+from vllm.utils.network_utils import ZmqListener, make_zmq_listener, make_zmq_socket
 from vllm.v1.engine.admission_control import SharedAdmissionStats
 from vllm.v1.utils import (
     APIServerProcessManager,
@@ -44,12 +44,12 @@ def update_admission_stats_worker(listen_address, sock, args, client_config):
     )
     value = client_config["client_index"] + 1
     stats.set_num_requests(value)
-    shared = SharedPrefillTokenState.from_client_addresses(client_config)
-    assert shared is not None
-    with shared.lock:
-        shared.counters[0] += value
-    args.barrier.wait()
+    shared = client_config[SharedPrefillTokenState.CONFIG_KEY]
+    assert shared.capacity == args.elastic_ep_max_dp_size
+    shared.reserve([[0, 0, 0.0, 0, 0, 0]] * args.data_parallel_size, value, 0)
+    args.barrier.wait(timeout=30)
     assert shared.counters[0] == 6
+    assert shared.counters[shared.capacity] == 3
     args.results.put(stats.get_num_requests())
 
 
@@ -214,19 +214,29 @@ def test_api_server_child_adopts_inherited_zmq_listeners(tmp_path, scheme):
 
 
 @pytest.mark.skip_global_cleanup
-def test_api_server_processes_share_admission_stats(api_server_args):
-    args = api_server_args.copy()
+def test_api_server_processes_share_admission_stats():
     spawn_context = multiprocessing.get_context("spawn")
     worker_args = SimpleNamespace(
-        barrier=spawn_context.Barrier(args["num_servers"]),
+        barrier=spawn_context.Barrier(3),
         results=spawn_context.Queue(),
         max_num_queued_reqs=10,
         data_parallel_size=2,
         data_parallel_lb_mode="prefill_tokens",
+        enable_elastic_ep=True,
+        elastic_ep_max_dp_size=4,
     )
-    args["args"] = worker_args
-    args["target_server_fn"] = update_admission_stats_worker
-    manager = APIServerProcessManager(**args)
+    # These workers only exchange counters. Pass local descriptors without
+    # reserving HTTP or engine ports.
+    pairs = [socket.socketpair() for _ in range(3)]
+    manager = APIServerProcessManager(
+        listen_address="",
+        sock=None,
+        args=worker_args,
+        num_servers=3,
+        input_listeners=[ZmqListener("inproc://input", a) for a, _ in pairs],
+        output_listeners=[ZmqListener("inproc://output", b) for _, b in pairs],
+        target_server_fn=update_admission_stats_worker,
+    )
 
     try:
         for process in manager.processes:
