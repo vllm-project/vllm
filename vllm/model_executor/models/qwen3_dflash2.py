@@ -570,6 +570,3 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return self.candidate_logits_processor.get_top_k_tokens(
             self.lm_head, hidden_states, self.model.candidate_selector.top_k
         )
-
-
-EntryClass = DFlash2Qwen3ForCausalLM

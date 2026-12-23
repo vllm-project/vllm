@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict
@@ -19,6 +20,7 @@ from vllm.distributed.aux_output_connector.object_store import (
     aux_salt_dir,
     client_cache_salt,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     get_routed_experts_bytes_per_token,
 )
@@ -27,6 +29,7 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.request import RequestStatus
 
@@ -36,10 +39,12 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.kv_events import ExternalBlockHash
     from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
+    from vllm.v1.core.kv_cache_utils import BlockHash
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 def send_listed_abort_outputs(
@@ -93,7 +98,90 @@ def retained_objects(
     num_blocks = kv_cache_config.num_blocks
     if vllm_config.kv_transfer_config is not None:
         num_blocks *= 2
-    return num_blocks * (block_size // hash_block_size), hash_block_size
+    num_tokens = num_blocks * block_size + _cpu_tier_tokens(
+        vllm_config, kv_cache_config, block_size
+    )
+    return num_tokens // hash_block_size, hash_block_size
+
+
+def _cpu_tier_tokens(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    block_size: int,
+    transfer: Any | None = None,
+) -> int:
+    """Tokens held by a local CPU KV offload tier, or 0 for remote/disk tiers."""
+    if transfer is None:
+        transfer = vllm_config.kv_transfer_config
+    if transfer is None:
+        return 0
+    connector = getattr(transfer, "kv_connector", None)
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+
+    if connector == "MultiConnector":
+        from vllm.config.kv_transfer import KVTransferConfig
+
+        engine_id = getattr(transfer, "engine_id", None)
+        total = 0
+        for child in extra.get("connectors", ()):
+            total += _cpu_tier_tokens(
+                vllm_config,
+                kv_cache_config,
+                block_size,
+                KVTransferConfig(engine_id=engine_id, **child),
+            )
+        return total
+
+    if connector == "OffloadingConnector":
+        if not extra.get("cpu_bytes_to_use"):
+            return 0
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+            build_offloading_config,
+        )
+        from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+        from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+
+        spec_cls = OffloadingSpecFactory.get_spec_cls(extra)
+        if not issubclass(spec_cls, CPUOffloadingSpec):
+            return 0
+        cfg_view = vllm_config
+        if transfer is not vllm_config.kv_transfer_config:
+            cfg_view = copy.copy(vllm_config)
+            cfg_view.kv_transfer_config = transfer
+        spec = spec_cls(build_offloading_config(cfg_view, kv_cache_config))
+        return (
+            spec.num_chunks
+            * spec.blocks_per_chunk
+            * max(spec.tokens_per_block, default=0)
+        )
+
+    if connector == "SimpleCPUOffloadConnector":
+        if (
+            not vllm_config.cache_config.enable_prefix_caching
+            or extra.get("kv_offload_backend", "cpu") != "cpu"
+        ):
+            return 0
+        num_cpu_blocks = extra.get("num_cpu_blocks")
+        if num_cpu_blocks is None:
+            from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
+                DEFAULT_CPU_CAPACITY_BYTES,
+            )
+            from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
+
+            per_rank = (
+                int(extra["cpu_bytes_to_use_per_rank"])
+                if "cpu_bytes_to_use_per_rank" in extra
+                else int(extra.get("cpu_bytes_to_use", DEFAULT_CPU_CAPACITY_BYTES))
+                // vllm_config.parallel_config.world_size
+            )
+            if per_rank <= 0:
+                return 0
+            num_cpu_blocks = num_offload_blocks(kv_cache_config, per_rank)
+        elif type(num_cpu_blocks) is not int or num_cpu_blocks <= 0:
+            return 0
+        return num_cpu_blocks * block_size
+
+    return 0
 
 
 def create_aux_output_scheduler_connector(
@@ -156,11 +244,19 @@ class AuxOutputSchedulerConnector(ABC):
         # Terminal events are delivered with the next connector metadata.
         self._finished_requests: dict[str, PackedBlockHashes | None] = {}
         self._generation = 0
-        coordinator = kv_cache_manager.coordinator
-        self._group_id = getattr(coordinator, "full_attention_group_id", None) or 0
-        self._manager = coordinator.single_type_managers[self._group_id]
-        self._block_size = self._manager.block_size
-        self._hash_block_size = kv_cache_manager.block_pool.hash_block_size
+        self._kv_cache_manager = kv_cache_manager
+        self._group_id = next(
+            (
+                idx
+                for idx, group in enumerate(
+                    kv_cache_manager.kv_cache_config.kv_cache_groups
+                )
+                if issubclass(group.manager_cls, FullAttentionManager)
+            ),
+            0,
+        )
+        self._block_size = kv_cache_manager.group_block_sizes[self._group_id]
+        self._hash_block_size = kv_cache_manager.hash_block_size
 
     @abstractmethod
     def build_connector_meta(
@@ -172,8 +268,8 @@ class AuxOutputSchedulerConnector(ABC):
 
     def flush_metadata(self) -> AuxOutputConnectorMetadata | None:
         """Metadata that hands the worker the writes due when the engine
-        pauses, which no step would send before it resumes. Nothing waits
-        for them. `None` for inline rows."""
+        pauses, which no step would send before it resumes. `None` for inline
+        rows."""
         return None
 
     @abstractmethod
@@ -334,6 +430,17 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 if block not in self._kv_cached:
                     self._rowless[block] = keys[-1]
         elif num_hit % self._block_size or num_hit > self.max_cache_hit(request):
+            if num_external:
+                logger.warning_once(
+                    "Routed experts: refused a KV connector hit past "
+                    "routed_experts_prompt_start, which needs this engine to "
+                    "hold the routed experts of every block it loads; the "
+                    "request computes those tokens again. Set "
+                    "routed_experts_prompt_start to the number of tokens whose "
+                    "routed experts the client already holds; if their rows "
+                    "were evicted for capacity, a larger --aux-output-config "
+                    "max_bytes also keeps these hits."
+                )
             return 0
         return num_external
 
@@ -363,8 +470,8 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         for block in victims:
             self._released_hashes.extend(self._kv_cached.pop(block))
 
-    def _gpu_cached(self, block_hash: BlockHash) -> list[KVCacheBlock] | None:
-        return self._manager.block_pool.get_cached_block(block_hash, [self._group_id])
+    def _gpu_cached(self, block_hash: BlockHash) -> bool:
+        return self._kv_cache_manager.has_cached_block(block_hash, self._group_id)
 
     def _kv_blocks(
         self, hashes: Sequence[BlockHash]
@@ -512,7 +619,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         # boundary.
         self._object_size = (
             self._hash_block_size
-            if kv_cache_manager.coordinator.enable_partial_hash_hits
+            if kv_cache_manager.enable_partial_hash_hits
             else self._block_size
         )
         self._key_prefix = key_prefix
