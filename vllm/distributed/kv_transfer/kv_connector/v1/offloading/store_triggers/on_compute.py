@@ -106,6 +106,25 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._forget_drain(req_id)
 
     @override
+    def on_load_failed(self, req_status: RequestOffloadState) -> None:
+        # Core has already truncated computed tokens to the surviving prefix.
+        # Lower the cursor so the recomputed suffix can be offered again.
+        # Request-level policy still offers every chunk, including hits.
+        if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
+            return
+        req_id = req_status.req.request_id
+        floor = [
+            req_status.req.num_computed_tokens // group_config.tokens_per_chunk
+            for group_config in self._config.kv_group_configs
+        ]
+        next_idxs = self._next_stored_chunk_idxs.get(req_id)
+        if next_idxs is None:
+            self._next_stored_chunk_idxs[req_id] = floor
+            return
+        for config_group_idx, chunk_floor in enumerate(floor):
+            next_idxs[config_group_idx] = min(next_idxs[config_group_idx], chunk_floor)
+
+    @override
     def reset(self) -> None:
         # Active requests store again from chunk 0.
         for next_idxs in self._next_stored_chunk_idxs.values():
