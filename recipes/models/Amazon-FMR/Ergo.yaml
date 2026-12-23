@@ -6,7 +6,7 @@ meta:
   provider: "Amazon FMR"
   description: "1.1T-parameter MoE (55B active): 256 non-gated ReLU² experts (top-8) + one shared expert with per-expert output RMSNorm, GQA attention with sliding window on 3 of every 4 layers, and a separately released DSpark draft."
   date_added: 2026-12-01
-  date_updated: 2026-12-17
+  date_updated: 2026-12-22
   tasks:
     - text
   performance_headline: "~200 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on two 4-GPU GB300 trays (DP2 x TP4)"
@@ -19,15 +19,19 @@ meta:
     h200: verified
     mi350x: verified
     mi355x: supported
+    mi300x: verified
+    mi325x: supported
 
 model:
   model_id: "Amazon-FMR/Ergo"
   min_vllm_version: "nightly"
   nightly_required: true
-  docker_image: "vllm/vllm-openai:amazon-fmr-ergo"
+  docker_image:
+    nvidia: "vllm/vllm-openai:amazon-fmr-ergo"
+    amd: "vllm/vllm-openai-rocm:nightly"
   install:
     docker:
-      note: "Serve from the dedicated Ergo image; no pip wheel is available yet."
+      note: "Serve from the dedicated Ergo image on NVIDIA, or the ROCm nightly on AMD; no pip wheel is available yet."
     pip: false
   default_frontend: rust
   architecture: moe
@@ -81,6 +85,8 @@ variants:
       - gb200
       - b300
       - h200
+      - mi300x
+      - mi325x
     # Routed experts ~1.08T params at 4.25 bits (~575 GB) plus the BF16
     # remainder with the shared expert replicated per GPU (~245 GB on 8 GPUs,
     # from the MXFP8 load measured on 8 x B300), x 1.2.
@@ -112,6 +118,24 @@ variants:
       - "online"
       - "--quantization-config"
       - '{"moe":"mxfp8"}'
+  nvfp4:
+    model_id: "RedHatAI/Ergo-NVFP4"
+    precision: nvfp4
+    supported_hardware:
+      - gb300
+      - gb200
+      - b200
+      - b300
+    # 75.9 GiB per GPU measured after load on 8 x B200 (TP8, EP8), ~652 GB,
+    # x 1.2.
+    vram_minimum_gb: 782
+    min_vllm_version: "0.36.0"
+    tp: 8
+    description: "Compressed-tensors quantization by Red Hat: NVFP4 W4A4 routed experts, FP8-block W8A8 attention and shared expert, BF16 remainder, FP32 embedding and LM head."
+    extra_args:
+      - "--moe-backend"
+      - "flashinfer_trtllm"
+      - "--disable-flashinfer-autotune"
   mxfp4_rocm:
     label: "MXFP4 (ROCm)"
     precision: mxfp4
@@ -171,7 +195,12 @@ strategy_hardware:
     mi350x: unsupported
     mi355x: unsupported
 
-hardware_overrides: {}
+hardware_overrides:
+  amd:
+    extra_env:
+      # Selects the aiter W4A16 MXFP4 experts; without it MXFP4 MoE falls back
+      # to the much slower dequantizing emulation.
+      VLLM_ROCM_USE_AITER: "1"
 
 strategy_overrides: {}
 
@@ -1001,6 +1030,48 @@ presets:
       | 32 | 247.7 / 149.4 | 28,743 | 0.41 / 1.20 s | 129.4 / 28,402 |
       | 64 | 99.8 / 62.6 | 44,202 | 0.45 / 1.64 s | 51.2 / 39,300 |
 
+  mi300x_tp8: &ergo_mi300x_tp8
+    label: "TP8, EP8 (1 node)"
+    hardware: mi300x
+    strategy: single_node_tep
+    variants: [default]
+    workload: "Chat / agentic"
+    default: true
+    description: "One engine on one 8 x MI300X node: attention TP8, routed experts EP8 on aiter's Triton W4A16 kernel with the MXFP4 weights, attention and the DSpark draft (8 tokens) on ROCM_AITER_UNIFIED_ATTN."
+    select:
+      frontend: rust
+      features: { tool_calling: true, reasoning: true, spec_decoding: true }
+    # --draft-kv-pool is not in vLLM main yet.
+    remove_args: ["--draft-kv-pool"]
+    args:
+      - "--tensor-parallel-size"
+      - "8"
+      - "--attention-backend"
+      - "ROCM_AITER_UNIFIED_ATTN"
+    json_args:
+      --speculative-config: { attention_backend: "ROCM_AITER_UNIFIED_ATTN" }
+    env:
+      VLLM_USE_RUST_FRONTEND: "1"
+      VLLM_ROCM_USE_AITER: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "1800"
+    runbook: |
+      One engine on one 8 x MI300X (gfx942) node, 192 GB per GPU. Attention runs TP8 and the routed experts EP8 (32 per GPU). MI300X has no FP4 or MXFP8 matrix cores, so the experts stay MXFP4 in memory (the model takes 73.6 GiB per GPU, 82.9 GiB with the DSpark draft) and run as W4A16 on aiter's Triton `moe_gemm_a16w4`: the weights are dequantized in the kernel, and both expert GEMM inputs are rounded to MXFP8 values, as the experts were trained. The per-expert output RMSNorm runs on the unweighted GEMM2 rows before the top-k sum. `VLLM_ROCM_USE_AITER=1` selects this path; without it the MXFP4 experts fall back to a dequantizing emulation, which gave one user about 29 output tokens/s instead of about 190.
+
+      The target's and the DSpark draft's attention both run on `ROCM_AITER_UNIFIED_ATTN`, with a BF16 KV cache: it was the fastest attention backend measured here. Keep both flags, since ROCm does not pick it by default.
+
+      DSpark drafts 8 tokens per step. On GSM8K 56% of the drafted tokens were accepted (mean acceptance length 5.4), and against the target alone it gave about 3.7x the output tokens/s for one user (192 against 52) and about 1.9x at 64 concurrent requests (2,081 against 1,092). GSM8K accuracy was 97% either way. The KV cache holds about 6.3M tokens with DSpark and about 11.8M without.
+
+      The numbers above are one run each on vLLM main of 2026-12-17 with aiter 0.1.31.post1. The MXFP8 and BF16 variants need about 1.6 TB and do not fit on one 8 x MI300X node.
+
+  mi325x_tp8:
+    <<: *ergo_mi300x_tp8
+    label: "TP8, EP8 (1 node)"
+    hardware: mi325x
+    default: false
+    description: "The `mi300x_tp8` configuration on 8 x MI325X: same gfx942 kernels, 256 GB per GPU."
+    runbook: |
+      Same configuration as `mi300x_tp8`; MI325X is the same gfx942 architecture with 256 GB per GPU, so the extra memory goes to the KV cache. The numbers in the `mi300x_tp8` runbook were measured on MI300X.
+
 notes:
   - title: "Ergo on AMD Instinct MI350X and MI355X"
     when:
@@ -1040,6 +1111,16 @@ notes:
     body: |
       The standard ROCm profiles use eight draft tokens and AITER FlashAttention for the draft. The MI350X fused EP preset with DSpark uses eight draft tokens with Triton attention. The NVIDIA draft KV pool option is unavailable in this image.
       The MI355X AgentX preset (`mi355x_agentx`) instead runs the draft on Triton attention with six draft tokens up to concurrency 8 and eight from 16, on its own image with the full context and the Rust frontend.
+  - title: "FlashInfer autotuning on the NVFP4 checkpoint"
+    when:
+      variants: [nvfp4]
+    body: |
+      The command disables FlashInfer's autotuner. With this checkpoint the autotuner re-profiles its shape buckets once per MoE layer (~7 min x 63 layers on B200), and the cache lives inside the container, so a fresh container pays it again. Drop `--disable-flashinfer-autotune` for autotuned kernels at the cost of a long warmup.
+  - title: "NVFP4 build requirement"
+    when:
+      variants: [nvfp4]
+    body: |
+      The NVFP4 checkpoint needs vLLM with its compressed-tensors Ergo support: main since 2026-12-21, so vLLM 0.36.0+. An `amazon-fmr-ergo` image tag built before that date cannot load it; pull a newer tag.
 
 guide: |
   ## Runtime
@@ -1057,8 +1138,11 @@ guide: |
   | `Amazon-FMR/Ergo` (default) | MXFP4 | as released, no quantization flag |
   | `Amazon-FMR/Ergo-mxfp8` | MXFP8 | as released, no quantization flag |
   | `Amazon-FMR/Ergo-bf16` | BF16 | `--quantization online --quantization-config '{"moe":"mxfp8"}'`: experts quantized to MXFP8 at load |
+  | `RedHatAI/Ergo-NVFP4` | NVFP4 | as released, no quantization flag |
 
-  Everything but the routed experts is BF16 in all three, with an FP32 embedding and LM head.
+  Everything but the routed experts is BF16 in the three Amazon-FMR checkpoints, with an FP32 embedding and LM head.
+
+  `RedHatAI/Ergo-NVFP4` is a compressed-tensors quantization of Ergo by Red Hat: NVFP4 W4A4 routed experts, FP8-block W8A8 attention and shared expert, BF16 remainder, and the same FP32 embedding and LM head. Its experts serve on FlashInfer's TRT-LLM NVFP4 kernels, so the DeepGEMM MegaMoE presets cover the Amazon-FMR checkpoints only; the NVFP4 variant carries its own MoE backend and disables the FlashInfer autotuner, whose per-layer warmup is costly with this checkpoint. Validated end to end on one 8 x B200 node (TP8, EP8, DSpark drafts) at parity with the MXFP4/MXFP8 siblings of the same model: GPQA-Diamond 0.901 (0.909 / 0.907), MMLU-Pro 0.870 (0.874 / 0.874), SWE-bench Verified 0.770 (0.764 / 0.774).
 
   ## Tokenizer
 
@@ -1066,4 +1150,4 @@ guide: |
 
   ## References
 
-  - Model cards: [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo), [Amazon-FMR/Ergo-mxfp8](https://huggingface.co/Amazon-FMR/Ergo-mxfp8), [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16), [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark)
+  - Model cards: [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo), [Amazon-FMR/Ergo-mxfp8](https://huggingface.co/Amazon-FMR/Ergo-mxfp8), [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16), [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark), [RedHatAI/Ergo-NVFP4](https://huggingface.co/RedHatAI/Ergo-NVFP4)

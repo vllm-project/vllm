@@ -178,9 +178,9 @@ class CudaRTLibrary:
     def cudaStreamCreateWithFlags(self, flags: int) -> int:
         """Create a stream on the current device; returns its raw handle.
 
-        Only used under NVIDIA Confidential Computing, so unlike
-        `exported_functions` it is resolved on use: ROCm and non-CC processes
-        never look it up.
+        Only used on NVIDIA GPUs (`new_unpooled_stream()`), so unlike
+        `exported_functions` it is resolved on use: ROCm processes never look
+        it up.
         """
         create = self.lib.cudaStreamCreateWithFlags
         create.restype = cudaError_t
