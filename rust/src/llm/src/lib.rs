@@ -121,14 +121,6 @@ pub trait Llm: Any + Send + Sync {
         *self.subscribe_health().borrow()
     }
 
-    /// Whether this `Llm` currently accepts pre-expanded raw media items.
-    ///
-    /// Unlike [`LlmInfo::prefers_pre_expanded_raw_media`], this may change at
-    /// runtime (for example, once a remote worker's `ModelInfo` is observed).
-    fn supports_pre_expanded_raw_media(&self) -> bool {
-        false
-    }
-
     /// Check that this `Llm` can run the model now, for a generation
     /// readiness probe, waiting at most `timeout` for an answer.
     // TODO: unify with `subscribe_readiness`: both report whether this `Llm`

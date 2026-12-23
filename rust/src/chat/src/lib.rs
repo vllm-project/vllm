@@ -653,21 +653,6 @@ impl ChatLlm {
         Ok(streams.pop().expect("one event stream per sample"))
     }
 
-    /// Fail fast before rendering or fetching media when targeting a remote
-    /// `Llm` whose worker does not currently accept pre-expanded raw media.
-    pub(crate) fn check_remote_multimodal_support(&self, request: &ChatRequest) -> Result<()> {
-        if self.processor.model_dtype.is_none()
-            && self.processor.prefers_pre_expanded_raw_media
-            && request.has_multimodal()
-            && !self.text.llm().supports_pre_expanded_raw_media()
-        {
-            return Err(Error::UnsupportedMultimodalContent(
-                "remote worker does not support pre-expanded multimodal media",
-            ));
-        }
-        Ok(())
-    }
-
     /// Render and tokenize one chat request once, submit it as `n` parallel
     /// samples, and return one event stream per sample, in index order.
     pub async fn chat_n(
@@ -675,7 +660,6 @@ impl ChatLlm {
         request: ChatRequest,
         n: NonZeroU32,
     ) -> Result<Vec<ChatEventStream>> {
-        self.check_remote_multimodal_support(&request)?;
         // Like Python's `render_chat`, record successful renders: templating,
         // multimodal preprocessing, tokenization, and the prompt length check.
         let render_start = Instant::now();

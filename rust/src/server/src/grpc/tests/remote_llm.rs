@@ -1775,7 +1775,7 @@ async fn remote_llm_multimodal_chat_matches_local() {
                     {"type": "text", "text": "first:"},
                     {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI, "detail": "high"}},
                     {"type": "text", "text": " second:"},
-                    {"type": "image_url", "image_url": {"url": WIDE_PNG_DATA_URI, "detail": "low"}},
+                    {"type": "image_url", "image_url": {"url": WIDE_PNG_DATA_URI, "detail": "low"}, "uuid": "wide-image"},
                     {"type": "text", "text": " done"}
                 ]
             }
@@ -1862,29 +1862,59 @@ async fn remote_llm_multimodal_chat_matches_local() {
     assert_eq!(remote_features, local_features);
 }
 
-/// `GrpcLlm` fails closed on multimodal requests whenever the worker does not
-/// explicitly advertise `supports_media_placeholder` in `ModelInfo` — both
-/// when `vllm.Control` is unavailable behind a gateway and when the worker is
-/// text-only — rejecting before fetching remote media or submitting to the engine.
+/// `vllm.Control` is optional for multimodal requests: whether media at
+/// expanded placeholders can be served is for the worker to answer on the
+/// request itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn remote_llm_rejects_multimodal_when_worker_lacks_pre_expanded_support() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+async fn remote_llm_multimodal_chat_without_control_service() {
+    let (llm, server_task, engine_task) =
+        remote_llm_with_backend(multimodal_chat_backend(), false, |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                assert_eq!(request.mm_features.as_ref().map(Vec::len), Some(1));
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(&request.request_id, default_stream_output_specs()),
+                )
+                .await;
+            })
+        })
+        .await;
+    let chat = ChatLlm::from_shared_backend(llm, multimodal_chat_backend());
+    let state = AppState::new(vec!["test-model".to_string()], chat);
+    let (status, json) = post_chat(build_router(Arc::new(state)), one_image_chat_body()).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine");
+    server_task.abort();
+}
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind media spy");
-    let media_url = format!(
-        "http://{}/should-not-fetch.png",
-        listener.local_addr().unwrap()
+/// A text-only worker rejects the media itself, and the caller sees a 400
+/// without anything reaching the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_reports_text_only_worker_rejecting_multimodal() {
+    let (llm, server_task, engine_task) = remote_llm_with_backend(
+        Arc::new(FakeTextBackend::default()),
+        true,
+        |_dealer, _push| boxed_test_future(async {}),
+    )
+    .await;
+    let chat = ChatLlm::from_shared_backend(llm, multimodal_chat_backend());
+    let state = AppState::new(vec!["test-model".to_string()], chat);
+    let (status, json) = post_chat(build_router(Arc::new(state)), one_image_chat_body()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let message = json["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("multimodal input is not supported"),
+        "unexpected error message: {message}"
     );
-    let fetch_count = Arc::new(AtomicUsize::new(0));
-    let fetch_counter = Arc::clone(&fetch_count);
-    let spy_task = tokio::spawn(async move {
-        while let Ok((_stream, _)) = listener.accept().await {
-            fetch_counter.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    engine_task.await.expect("mock engine receives no request");
+    server_task.abort();
+}
 
-    let request_body = json!({
+fn one_image_chat_body() -> serde_json::Value {
+    json!({
         "model": "test-model",
         "max_tokens": 8,
         "messages": [
@@ -1892,45 +1922,9 @@ async fn remote_llm_rejects_multimodal_when_worker_lacks_pre_expanded_support() 
                 "role": "user",
                 "content": [
                     {"type": "text", "text": "describe "},
-                    {"type": "image_url", "image_url": {"url": media_url}}
+                    {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}}
                 ]
             }
         ]
-    });
-
-    for (label, worker, serve_control) in [
-        ("missing control service", multimodal_chat_backend(), false),
-        (
-            "text-only worker",
-            Arc::new(FakeTextBackend::default()) as Arc<dyn ChatTextBackend>,
-            true,
-        ),
-    ] {
-        let (llm, server_task, engine_task) =
-            remote_llm_with_backend(worker, serve_control, |_dealer, _push| {
-                boxed_test_future(async {})
-            })
-            .await;
-        let chat = ChatLlm::from_shared_backend(llm, multimodal_chat_backend());
-        let state = AppState::new(vec!["test-model".to_string()], chat);
-        let (status, json) = post_chat(build_router(Arc::new(state)), request_body.clone()).await;
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "{label}: expected 400 Bad Request, got {status}: {json}"
-        );
-        let message = json["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains("remote worker does not support pre-expanded multimodal media"),
-            "{label}: unexpected error message: {message}"
-        );
-        engine_task.await.expect("mock engine receives no request");
-        server_task.abort();
-    }
-    spy_task.abort();
-    assert_eq!(
-        fetch_count.load(Ordering::SeqCst),
-        0,
-        "frontend must reject before fetching media when worker lacks pre-expanded support"
-    );
+    })
 }

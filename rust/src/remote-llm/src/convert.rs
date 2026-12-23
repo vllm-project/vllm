@@ -234,15 +234,17 @@ fn pre_expanded_media_to_proto(item: PreExpandedMediaItem) -> Result<pb::MediaIt
     };
     Ok(pb::MediaItem {
         modality,
-        source: Some(pb::media_item::Source::RawBytes(item.bytes.to_vec())),
-        mime_type: item.mime_type.unwrap_or_default(),
-        uuid: item.uuid.unwrap_or_default(),
-        placeholder: Some(pb::MediaPlaceholder {
+        source: Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
+            source: Some(pb::expanded_media::Source::RawBytes(item.bytes.to_vec())),
             offset: item.placeholder.offset as u64,
             length: item.placeholder.length as u64,
             is_embed,
-        }),
-        mm_hash: Some(item.mm_hash),
+            // A uuid keys the item instead of its bytes, and the worker rejects
+            // an item that carries both keys.
+            mm_hash: item.uuid.is_none().then_some(item.mm_hash),
+        })),
+        mime_type: item.mime_type.unwrap_or_default(),
+        uuid: item.uuid.unwrap_or_default(),
     })
 }
 
@@ -470,26 +472,35 @@ mod tests {
 
         let first = &grpc.media[0];
         assert_eq!(first.modality(), pb::Modality::Image);
-        assert_eq!(
-            first.source,
-            Some(pb::media_item::Source::RawBytes(vec![
-                0x89, 0x50, 0x4e, 0x47
-            ]))
-        );
         assert_eq!(first.mime_type, "image/png");
         // Content hash must never be placed in `uuid`.
         assert!(first.uuid.is_empty());
-        assert_eq!(first.mm_hash.as_deref(), Some("content:abc123"));
-        let p0 = first.placeholder.as_ref().expect("placeholder");
-        assert_eq!((p0.offset, p0.length), (2, 4));
-        // All-true masks are omitted on the wire.
-        assert!(p0.is_embed.is_empty());
+        assert_eq!(
+            first.source,
+            Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
+                source: Some(pb::expanded_media::Source::RawBytes(vec![
+                    0x89, 0x50, 0x4e, 0x47
+                ])),
+                offset: 2,
+                length: 4,
+                // All-true masks are omitted on the wire.
+                is_embed: Vec::new(),
+                mm_hash: Some("content:abc123".to_owned()),
+            }))
+        );
 
         let second = &grpc.media[1];
         assert_eq!(second.uuid, "caller-id");
-        assert_eq!(second.mm_hash.as_deref(), Some("content:def456"));
-        let p1 = second.placeholder.as_ref().expect("placeholder");
-        assert_eq!((p1.offset, p1.length), (8, 3));
-        assert_eq!(p1.is_embed, vec![false, true, false]);
+        assert_eq!(
+            second.source,
+            Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
+                source: Some(pb::expanded_media::Source::RawBytes(vec![0xff, 0xd8])),
+                offset: 8,
+                length: 3,
+                is_embed: vec![false, true, false],
+                // The uuid keys the item, and the worker takes only one key.
+                mm_hash: None,
+            }))
+        );
     }
 }
