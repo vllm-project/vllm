@@ -1078,6 +1078,64 @@ def test_async_load_admitted_when_decode_step_adds_no_block(
     assert request.is_finished()
 
 
+@pytest.mark.parametrize("num_spec_tokens", [1, 3])
+def test_async_load_near_max_model_len_does_not_block_another_fitting_load(
+    num_spec_tokens,
+):
+    """An in-flight load reserves its first spec step only up to the context cap."""
+    block_size = 16
+    max_model_len = 2048
+    vllm_config = create_vllm_config(
+        block_size=block_size,
+        max_model_len=max_model_len,
+        num_speculative_tokens=num_spec_tokens,
+    )
+    vllm_config.model_config.max_model_len = max_model_len
+    scheduler = create_scheduler(
+        vllm_config,
+        # One null block, the near-limit prompt, and one smaller prompt.
+        num_blocks=max_model_len // block_size + 2,
+    )
+    requests = [
+        create_request(
+            request_id=i,
+            block_size=block_size,
+            num_tokens=num_tokens,
+            do_remote_prefill=True,
+            max_tokens=1,
+        )
+        for i, num_tokens in enumerate((max_model_len - 1, block_size // 2), 1)
+    ]
+    for request in requests:
+        scheduler.add_request(request)
+
+    with patch.object(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        side_effect=[(request.num_tokens, True) for request in requests],
+    ):
+        scheduler_output = scheduler.schedule()
+    assert all(r.status == RequestStatus.WAITING_FOR_REMOTE_KVS for r in requests)
+    assert not scheduler_output.num_scheduled_tokens
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(
+            [], finished_recving={r.request_id for r in requests}
+        ),
+    )
+    scheduler_output = scheduler.schedule()
+    assert set(scheduler_output.num_scheduled_tokens) == {
+        request.request_id for request in requests
+    }
+    scheduler.update_from_output(
+        scheduler_output, create_model_runner_output(requests, use_eos=True)
+    )
+    assert all(r.is_finished() for r in requests)
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
 def _run_until_finished(scheduler, reqs, max_steps: int) -> int:
     """Step until all `reqs` finish, landing each load one step after it starts.
     Returns the number of steps with nothing scheduled and no load in flight."""
