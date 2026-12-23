@@ -137,7 +137,6 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 self._run_mqa_kernel(batch.select_query(q), batch.kv_cache, batch.topk)
                 for batch in index_group.mqa_inputs(
                     self.index_group_index,
-                    kv_c_and_k_pe_cache,
                     topk_indices,
                     attn_metadata,
                     return_valid_counts=False,

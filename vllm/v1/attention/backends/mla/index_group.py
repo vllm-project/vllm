@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
@@ -29,6 +29,12 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonMetadata,
     )
+
+
+class StagedPrefill(NamedTuple):
+    kv_cache: torch.Tensor
+    block_table: torch.Tensor
+    req_ids: torch.Tensor
 
 
 class SparseMQAInput:
@@ -295,61 +301,68 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
             num_valid_rows=attn_metadata.query_start_loc[-1:],
         )
 
+    def kv_batches(
+        self, layer_index: int, num_tokens: int, attn_metadata: Any
+    ) -> Iterator[tuple[slice, StagedPrefill | None]]:
+        """Yield device rows first, staging prefill only after decode consumes KV."""
+        num_decode = attn_metadata.num_decode_tokens
+        if (
+            num_decode >= num_tokens
+            or self.cache(layer_index).all_context_pages_on_device
+        ):
+            yield slice(0, num_tokens), None
+            return
+        if num_decode:
+            yield slice(0, num_decode), None
+        yield (
+            slice(num_decode, num_tokens),
+            self.stage_prefill_rows(layer_index, attn_metadata),
+        )
+
     def mqa_inputs(
         self,
         layer_index: int,
-        kv_cache: torch.Tensor,
         topk: torch.Tensor,
         attn_metadata: SparseMLACommonMetadata,
         *,
         return_valid_counts: bool = True,
     ) -> Iterator[SparseMQAInput]:
-        """Consume each result before the next conversion can reuse its storage."""
-        num_tokens = topk.shape[0]
-        num_decode = attn_metadata.num_decode_tokens
-        stage_prefill = (
-            num_decode < num_tokens
-            and not self.cache(layer_index).all_context_pages_on_device
-        )
-        if num_decode or not stage_prefill:
-            device_topk = topk[:num_decode] if stage_prefill else topk
-            physical = self.convert_logical_to_physical_topk(
-                layer_index,
-                device_topk,
-                attn_metadata,
-                block_stride_rows=None,
-                return_valid_counts=return_valid_counts,
-            )
-            cache = self.physical_kv_cache(layer_index)
-            rows = slice(0, device_topk.shape[0])
-            yield SparseMQAInput(rows, cache, physical)
+        for rows, staged in self.kv_batches(layer_index, topk.shape[0], attn_metadata):
+            indices = topk if rows.stop - rows.start == topk.shape[0] else topk[rows]
+            if staged is None:
+                physical = self.convert_logical_to_physical_topk(
+                    layer_index,
+                    indices,
+                    attn_metadata,
+                    block_stride_rows=None,
+                    return_valid_counts=return_valid_counts,
+                )
+                kv_cache = self.physical_kv_cache(layer_index)
+            else:
+                kv_cache, block_table, req_ids = staged
+                physical = triton_convert_req_index_to_global_index(
+                    req_ids,
+                    block_table,
+                    indices,
+                    BLOCK_SIZE=attn_metadata.block_size,
+                    NUM_TOPK_TOKENS=topk.shape[1],
+                    return_valid_counts=return_valid_counts,
+                )
+            yield SparseMQAInput(rows, kv_cache, physical)
 
-        if stage_prefill:
-            staged, block_table, req_ids = self.stage_prefill_rows(
-                layer_index, kv_cache, attn_metadata
-            )
-            physical = triton_convert_req_index_to_global_index(
-                req_ids,
-                block_table,
-                topk[num_decode:],
-                BLOCK_SIZE=attn_metadata.block_size,
-                NUM_TOPK_TOKENS=topk.shape[1],
-                return_valid_counts=return_valid_counts,
-            )
-            yield SparseMQAInput(slice(num_decode, num_tokens), staged, physical)
-
-    def stage_prefill_rows(
-        self, layer_index: int, kv_cache: torch.Tensor, attn_metadata: Any
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def stage_prefill_rows(self, layer_index: int, attn_metadata: Any) -> StagedPrefill:
         cache = self.cache(layer_index)
-        prefill = attn_metadata.prefill
-        staging_plan = prefill.host_staging_plan if prefill is not None else None
+        staging_plan = attn_metadata.prefill.host_staging_plan
         assert staging_plan is not None
-        staged_cache = cache.stage_prefill_rows(kv_cache, staging_plan)
+        runtime = cache.runtime
+        host_rows = runtime.host_cache.view(
+            -1, attn_metadata.block_size, runtime.row_width
+        )
+        staged_cache = cache.stage_prefill_rows(host_rows, staging_plan)
         req_ids = attn_metadata.req_id_per_token[attn_metadata.num_decode_tokens :]
         if staging_plan.first_request > 0:
             req_ids = req_ids - staging_plan.first_request
-        return staged_cache, staging_plan.block_table, req_ids
+        return StagedPrefill(staged_cache, staging_plan.block_table, req_ids)
 
     def _prefill_gather_plan(
         self, layer_index: int, attn_metadata: Any

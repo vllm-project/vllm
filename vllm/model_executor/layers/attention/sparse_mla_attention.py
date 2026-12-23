@@ -1182,7 +1182,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         outputs = []
         lses = []
         for batch in index_group.mqa_inputs(
-            self.index_group_index, kv_c_and_k_pe_cache, topk, attn_metadata
+            self.index_group_index, topk, attn_metadata
         ):
             assert batch.valid_counts is not None
             query = (

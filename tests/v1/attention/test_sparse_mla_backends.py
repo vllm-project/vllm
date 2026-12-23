@@ -4839,7 +4839,6 @@ def test_hisparse_mixed_batch_bf16_row_split(
     slices = []
     for batch in impl.index_group.mqa_inputs(
         impl.index_group_index,
-        kv_pool,
         sparse_indices,
         metadata,
         return_valid_counts=False,
@@ -6558,14 +6557,17 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
     calls = []
 
     def gather(kv_cache, staging_plan, device_cache=None):
-        calls.append((kv_cache, staging_plan, device_cache))
+        calls.append((kv_cache.data_ptr(), staging_plan, device_cache))
         return staged
 
+    source = torch.empty((1, 8))
     device_cache = torch.empty((1, 1, 8))
     device_block_table = torch.tensor([[1]], dtype=torch.int32)
     cache = _StubHiSparseCacheHandle(
         runtime=SimpleNamespace(
             gather_prefill_cache=gather,
+            host_cache=source,
+            row_width=8,
             request_state_indices=torch.tensor([0], dtype=torch.int32),
         ),
         view=SimpleNamespace(cache=device_cache, block_size=1),
@@ -6581,8 +6583,8 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
     cache.ensure_prefill_gpu_sources = record_ensure  # type: ignore[method-assign]
     index_group = object.__new__(HiSparseMLAIndexGroup)
     index_group.caches = [cache]
-    source = torch.empty((1, 1, 8))
     metadata = SimpleNamespace(
+        block_size=1,
         num_decodes=0,
         num_decode_tokens=0,
         seq_lens=torch.tensor([1], dtype=torch.int32),
@@ -6590,23 +6592,21 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
         req_id_per_token=torch.tensor([0], dtype=torch.int32),
     )
 
-    result, block_table, request_ids = index_group.stage_prefill_rows(
-        0, source, metadata
-    )
+    result, block_table, request_ids = index_group.stage_prefill_rows(0, metadata)
 
     assert result is staged
     assert block_table is plan.block_table
     torch.testing.assert_close(request_ids, metadata.req_id_per_token)
-    assert calls == [(source, plan, device_cache)]
+    assert calls == [(source.data_ptr(), plan, device_cache)]
     assert ensure_offsets == [0]
 
     cache.runtime.request_state_indices = torch.tensor([0, 1, 2], dtype=torch.int32)
     plan.first_request = 1
     metadata.req_id_per_token = torch.tensor([1, 2], dtype=torch.int32)
-    _, _, request_ids = index_group.stage_prefill_rows(0, source, metadata)
+    _, _, request_ids = index_group.stage_prefill_rows(0, metadata)
     torch.testing.assert_close(request_ids, torch.tensor([0, 1], dtype=torch.int32))
     assert ensure_offsets == [0, 1]
-    assert calls[-1] == (source, plan, device_cache)
+    assert calls[-1] == (source.data_ptr(), plan, device_cache)
 
 
 class _SparseMLACommonBuilder(SparseMLACommonMetadataBuilder[SparseMLACommonMetadata]):

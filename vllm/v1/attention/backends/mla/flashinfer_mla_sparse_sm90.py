@@ -809,7 +809,7 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
             num_prefill = num_tokens - num_decode
             outputs = []
             for batch in index_group.mqa_inputs(
-                self.index_group_index, kv_c_and_k_pe_cache, topk_indices, attn_metadata
+                self.index_group_index, topk_indices, attn_metadata
             ):
                 if batch.rows.start < num_decode:
                     outputs.append(

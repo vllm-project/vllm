@@ -1014,7 +1014,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         if isinstance(index_group, HiSparseMLAIndexGroup):
             outputs = []
             for batch in index_group.mqa_inputs(
-                self.index_group_index, kv_c_and_k_pe_cache, topk_indices, attn_metadata
+                self.index_group_index, topk_indices, attn_metadata
             ):
                 out, lse = self._bf16_flash_mla_kernel(
                     batch.select_query(q),

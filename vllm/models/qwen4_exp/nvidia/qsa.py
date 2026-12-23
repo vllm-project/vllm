@@ -79,7 +79,7 @@ from .qsa_hisparse import (
     Qwen4ExpQSAHiSparseMetadata,
     Qwen4ExpQSAHiSparseMetadataBuilder,
     build_qsa_hisparse_index_group,
-    run_hisparse_qsa_attention,
+    hisparse_qsa_inputs,
 )
 from .qsa_indexer import QSAIndexer
 from .qsa_metadata import (
@@ -334,23 +334,28 @@ class Qwen4ExpQSAImpl(
             output[:num_tokens],
             output_gate[:num_tokens],
         )
-        if self.index_group is not None:
-            run_hisparse_qsa_attention(
-                self,
-                self.index_group,
+        if self.index_group is None:
+            self.attend_paged(
                 layer,
                 rows,
-                cast(Qwen4ExpQSAHiSparseMetadata, attn_metadata),
-                use_prefill_config,
+                kv_cache,
+                attn_metadata,
+                use_prefill_config=use_prefill_config,
             )
             return output
-        self.attend_paged(
-            layer,
-            rows,
-            kv_cache,
-            attn_metadata,
-            use_prefill_config=use_prefill_config,
-        )
+
+        assert isinstance(attn_metadata, Qwen4ExpQSAHiSparseMetadata)
+        for batch, kv, metadata in hisparse_qsa_inputs(
+            self.index_group, rows, attn_metadata
+        ):
+            self.attend_paged(
+                layer,
+                batch,
+                self.kv_view(kv),
+                metadata,
+                use_prefill_config=use_prefill_config
+                and metadata.num_decode_tokens < batch.query.shape[0],
+            )
         return output
 
     def attend_paged(
@@ -361,16 +366,13 @@ class Qwen4ExpQSAImpl(
         metadata: Qwen4ExpQSANvidiaMetadata,
         *,
         use_prefill_config: bool,
-        block_table: torch.Tensor | None = None,
     ) -> None:
         """Attend `rows` over one paged K/V cache with the platform's kernel.
 
         Each row reads its selected blocks through
-        `block_table[rows.token_to_req]` (`metadata.block_table` by default),
-        whose rows `metadata.seq_lens` describes; decode rows come first.
+        `metadata.block_table[rows.token_to_req]`. Decode rows come first.
         """
-        if block_table is None:
-            block_table = metadata.block_table
+        block_table = metadata.block_table
         compress_ratio = layer.indexer.compress_ratio
         if self.is_nvfp4:
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
