@@ -1376,6 +1376,7 @@ def test_arc_prefers_non_retained_t2_chunk_over_retained_t1_chunk():
 
 
 def test_lru_stored_chunks_enter_the_ordered_tail():
+    """Pins the O(1) tail placement. The sorted index evicts in the same order."""
     manager = make_cpu_manager()
     keys = to_keys([1, 2, 3, 4])
     _store_ready(manager, keys)
@@ -1388,6 +1389,7 @@ def test_lru_stored_chunks_enter_the_ordered_tail():
 
 @pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])
 def test_lru_reused_prefix_stays_in_the_ordered_tail(reused_by: str):
+    """Pins the O(1) tail placement. The sorted index evicts in the same order."""
     manager = make_cpu_manager()
     keys = to_keys([1, 2, 3, 4])
     _store_ready(manager, keys)

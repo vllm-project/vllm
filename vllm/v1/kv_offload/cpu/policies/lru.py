@@ -120,15 +120,16 @@ class LRUCachePolicy(CachePolicy):
         req_context: ReqContext,
     ) -> None:
         request_rank = self._get_request_rank(req_context)
-        if isinstance(keys, Sequence):
-            keys = reversed(keys)
-        for key in keys:
-            position = positions.get(key)
-            if position is None or key not in self.chunks:
-                continue
+        # Increasing ranks append to the index tail.
+        ranked = sorted(
+            (-position, key)
+            for key in keys
+            if (position := positions.get(key)) is not None and key in self.chunks
+        )
+        for neg_position, key in ranked:
             # All batches share one request rank; later positions precede
             # earlier ones without revisiting the already observed prefix.
-            rank = (request_rank, -position)
+            rank = (request_rank, neg_position)
             if self._ranks[key] >= rank:
                 continue
             self._ranks[key] = rank

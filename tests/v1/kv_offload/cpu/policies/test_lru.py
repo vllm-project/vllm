@@ -382,19 +382,45 @@ def test_lru_finished_request_ranks_are_appended_to_the_tail():
     _assert_index_invariant(policy)
 
 
+def _group_major_keys() -> tuple[list[OffloadKey], dict[OffloadKey, int]]:
+    # Two groups share each position, and the higher group comes first.
+    keys = [
+        make_offload_key(i.to_bytes(8, "big"), group)
+        for group in (1, 0)
+        for i in range(4)
+    ]
+    return keys, {key: (i % 4 + 1) * 16 for i, key in enumerate(keys)}
+
+
 def test_lru_mark_evictable_appends_keys_in_rank_order():
     policy = LRUCachePolicy(16)
     index = policy._indexes[False]
     ctx = ReqContext(req_id="r")
-    keys = [_key(i) for i in range(8)]
+    keys, positions = _group_major_keys()
     for i, key in enumerate(keys):
         chunk = ChunkStatus(i)
-        policy.insert(key, chunk, (i + 1) * 16, ctx)
+        policy.insert(key, chunk, positions[key], ctx)
         chunk.ref_cnt = 0
 
-    policy.mark_evictable(set(keys))
+    policy.mark_evictable(keys)
 
-    assert list(index.tail) == list(reversed(keys))
+    assert len(index.tail) == len(keys)
+    assert not index.sorted_ranks
+    _assert_index_invariant(policy)
+
+
+def test_lru_request_access_appends_keys_in_rank_order():
+    policy = LRUCachePolicy(16)
+    index = policy._indexes[False]
+    writer = ReqContext(req_id="writer")
+    keys, positions = _group_major_keys()
+    for i, key in enumerate(keys):
+        policy.insert(key, _ready_chunk(i), positions[key], writer)
+    policy.on_request_finished(keys, set(), writer)
+
+    policy.on_request_access(keys, positions, ReqContext(req_id="reader"))
+
+    assert len(index.tail) == len(keys)
     assert not index.sorted_ranks
     _assert_index_invariant(policy)
 
