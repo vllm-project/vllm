@@ -51,9 +51,6 @@ from kvcr.types import (
 )
 from typing_extensions import override
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
 from vllm.logger import init_logger
 from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.import_utils import resolve_obj_by_qualname
@@ -78,6 +75,7 @@ from vllm.v1.kv_offload.config import (
     check_bool_option,
     get_bool_option,
 )
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
@@ -464,9 +462,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     framework_control=control,
                     key_adapter=self._key_adapter,
                     inventory_sink=(self._record_inventory if events_enabled else None),
-                    stats_factory=(
-                        OffloadingConnectorStats if enable_telemetry else None
-                    ),
+                    stats_factory=(OffloadingStats if enable_telemetry else None),
                     policy=selected_policy,
                 ),
                 KVCRBackendConfigs(
@@ -598,8 +594,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         return results
 
     @override
-    def get_stats(self) -> OffloadingConnectorStats | None:
-        stats = cast(OffloadingConnectorStats | None, self._kvcr.get_stats())
+    def get_stats(self) -> OffloadingStats | None:
+        stats = cast(OffloadingStats | None, self._kvcr.get_stats())
         if stats is not None:
             # Add the framework namespace only at the vLLM boundary.
             for metrics in stats.metric_sections():

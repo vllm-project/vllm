@@ -30,9 +30,6 @@ from typing import Any, NamedTuple
 import numpy as np
 from typing_extensions import override
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     CommittedHits,
@@ -55,6 +52,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager, key_positions
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     ClaimResult,
@@ -2255,7 +2253,7 @@ class TieringOffloadingManager(OffloadingManager):
     def on_reset_flushed(self) -> None:
         self._promotions_held = False
 
-    def get_stats(self) -> OffloadingConnectorStats | None:
+    def get_stats(self) -> OffloadingStats | None:
         stats = self.primary_tier.get_stats()
 
         if stats is not None and stats.is_empty():

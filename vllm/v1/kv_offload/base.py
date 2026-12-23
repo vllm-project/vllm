@@ -8,7 +8,6 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields
 from enum import Enum, auto
 from typing import (
-    TYPE_CHECKING,
     Any,
     ClassVar,
     NamedTuple,
@@ -20,17 +19,13 @@ from typing import (
 import numpy as np
 import torch
 
-if TYPE_CHECKING:
-    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-        OffloadingConnectorStats,
-    )
-
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import (
     OffloadAccessMode,
     OffloadingConfig,
     get_bool_option,
 )
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 # `OffloadKey` identifies an offloaded block. It combines a block hash with
@@ -306,7 +301,7 @@ class StepResult:
     # Events collected since the previous StepResult, in emission order.
     events: list[OffloadingEvent] = field(default_factory=list)
     # Metrics collected since the previous StepResult, or None if disabled.
-    stats: "OffloadingConnectorStats | None" = None
+    stats: OffloadingStats | None = None
 
 
 """

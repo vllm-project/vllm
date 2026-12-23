@@ -82,6 +82,7 @@ from vllm.v1.kv_offload.base import (
     TierFilter,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -154,7 +155,7 @@ class _ManagerResults:
     # until the first one, so the engine steps once to ask the manager.
     pending: bool = True
     events: list[OffloadingEvent] = field(default_factory=list)
-    stats: OffloadingConnectorStats | None = None
+    stats: OffloadingStats | None = None
     # Whether the cached events / stats need a new StepResult: before the first
     # one, after take_events() / take_stats() consumes them, or after a
     # schedule() runs so what is cached predates it.
@@ -177,7 +178,7 @@ class _ManagerResults:
         self.events_stale = True
         return events
 
-    def take_stats(self) -> OffloadingConnectorStats | None:
+    def take_stats(self) -> OffloadingStats | None:
         stats, self.stats = self.stats, None
         self.stats_stale = True
         return stats
@@ -2376,7 +2377,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         manager_stats = self._manager_results.take_stats()
         if manager_stats is not None:
             if stats is None:
-                stats = manager_stats
+                stats = OffloadingConnectorStats(data=manager_stats.data)
             else:
                 stats.aggregate(manager_stats)
 
