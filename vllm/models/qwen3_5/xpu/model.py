@@ -368,19 +368,10 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         positions: torch.Tensor,
         **kwargs: object,
     ):
-        # DP+EP SP-MoE always hands this layer a token shard, but the fused
-        # residual-SP path (and thus this layer's internal gather/scatter)
-        # only runs when `is_residual_sp_active()`'s guards (LoRA, graph
-        # capture, ...) allow it. When they don't, gather to the full batch
-        # once here, run the plain TP path, and shard the result back.
-        needs_fallback_sp = (
-            self.use_attn_reduce_scatter_for_moe and not is_residual_sp_active()
-        )
-        if needs_fallback_sp:
-            full_num_tokens = get_full_num_tokens()
-            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-            if residual is not None:
-                residual = sp_all_gather(residual)[:full_num_tokens]
+        # SP-MoE with the residual-SP guards (LoRA, graph capture, ...) off:
+        # use the parent's all-gather / reduce-scatter around attention.
+        if self.use_attn_reduce_scatter_for_moe and not is_residual_sp_active():
+            return super().forward(hidden_states, residual, positions, **kwargs)
 
         if residual is None:
             residual = hidden_states
@@ -395,9 +386,6 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             hidden_states = self.self_attn(
                 hidden_states=hidden_states, positions=positions
             )
-        if needs_fallback_sp:
-            # The attention modules were built with reduce_results=False.
-            hidden_states = tensor_model_parallel_all_reduce(hidden_states)
         if self.layer_scale:
             hidden_states = hidden_states * (
                 self.attn_layer_scale.to(hidden_states.dtype)[0] + 1
@@ -417,9 +405,6 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 else self.ffn_layer_scale.to(hidden_states.dtype) + 1
             )
 
-        if needs_fallback_sp:
-            hidden_states = sp_shard(hidden_states)
-            residual = sp_shard(residual)
         return hidden_states, residual
 
 
