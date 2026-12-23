@@ -63,6 +63,7 @@ class _StubNeuralSpeculator(DraftModelSpeculator):
             if adaptive
             else None
         )
+        self._sparse_logits = sparse_logits
         self.draft_logits: DraftLogitsCache | None = None
         self.candidate_sampler = None
         if with_logits:
@@ -71,7 +72,7 @@ class _StubNeuralSpeculator(DraftModelSpeculator):
                 k_neural,
                 vocab_size,
                 dtype=torch.float32,
-                fill=-float("inf"),
+                fill=-float("inf") if sparse_logits else 0.0,
                 device=DEVICE,
                 sharded=False,
             )
@@ -84,7 +85,7 @@ class _StubNeuralSpeculator(DraftModelSpeculator):
                 )
 
     def draft_logits_spec(self, vllm_config):
-        return torch.float32, -float("inf")
+        return torch.float32, (-float("inf") if self._sparse_logits else 0.0)
 
     def add_request(self, req_index, new_req_data):
         pass
@@ -320,6 +321,85 @@ def test_probabilistic_draft_logits_one_hot_and_clean_switch(sparse_logits: bool
     assert vals[0, 0, 500].item() == (2.0 if sparse_logits else 3.0)
 
 
+def test_dense_draft_logits_o1_fast_path_and_transitions():
+    """Dense logits tracker avoids O(V) sweeps on trailing slots (>= K_NEURAL),
+    always sweeps leading slots (< K_NEURAL) that dense neural.propose()
+    overwrites each step, survives reset_state(), and handles dynamic
+    num_spec_tokens < K_NEURAL."""
+    cascade, req_states, _ = _make_cascade(
+        w=16,
+        k_neural=6,
+        min_match=4,
+        min_valid=4,
+        with_logits=True,
+        sparse_logits=False,
+    )
+    assert cascade._prev_suffix_tok is not None
+    # Dense caches initialize with fill=0.0, so tracker starts dirty (-2).
+    assert (cascade._prev_suffix_tok == -2).all()
+
+    pattern = list(range(10, 40))
+    _set_hist(req_states, 0, pattern + list(range(10, 16)))
+    _set_hist(req_states, 1, list(range(100, 120)))
+
+    # Step 1: slot 0 uses suffix (O(V) clear from initial 0.0 -> one-hot),
+    # slot 1 uses neural (trailing 6..16 cleared to one-hot).
+    drafts1 = _run_propose(cascade, req_states, [0, 1])
+    vals = cascade.draft_logits.values
+    prev = cascade._prev_suffix_tok
+    assert (prev[0, 6:] == drafts1[0, 6:]).all()
+    assert (prev[1, 6:] == 119).all()
+
+    # Step 2: trailing slots (>= K_NEURAL=6) must take the O(1) path (no O(V)
+    # sweep), while leading suffix slots (< K_NEURAL=6) must still sweep away
+    # the dense logits freshly written by neural.propose() on step 2.
+    sentinel_idx = 900
+    vals[0, 6, sentinel_idx] = 7.0
+    vals[1, 10, sentinel_idx] = 7.0
+    # Advance slot 0 by 1 token so suffix tokens shift by +1 (step 0: 16->17,
+    # step 6: 22->23), while slot 1 keeps last_tok=119 on trailing slot 10.
+    _set_hist(req_states, 0, pattern + list(range(10, 17)))
+    drafts2 = _run_propose(cascade, req_states, [0, 1])
+    assert drafts2[0, 0].item() == 17
+    assert drafts2[0, 6].item() == 23
+    # Leading slot 0 was rewritten by dense neural.propose() and must be exact
+    # one-hot [17] with zero stale dense logits left behind.
+    assert vals[0, 0, 17].item() == 0.0
+    assert torch.isfinite(vals[0, 0]).nonzero().flatten().tolist() == [17]
+    # Trailing slots 6 (changed 22->23) and 10 (unchanged 119->119) used O(1).
+    assert vals[0, 6, 22].item() == -float("inf")
+    assert vals[0, 6, 23].item() == 0.0
+    assert vals[0, 6, sentinel_idx].item() == 7.0
+    assert vals[1, 10, 119].item() == 0.0
+    assert vals[1, 10, sentinel_idx].item() == 7.0
+    vals[0, 6, sentinel_idx] = -float("inf")
+    vals[1, 10, sentinel_idx] = -float("inf")
+
+    # Step 3: reset_state() must NOT clobber physical buffer tracking; slot 0
+    # switching to neural and back to suffix produces exact one-hot logits.
+    cascade.reset_state()
+    assert (cascade._prev_suffix_tok[1, 6:] == 119).all()
+    _set_hist(req_states, 0, list(range(200, 220)))
+    _run_propose(cascade, req_states, [0])
+    assert vals[0, 0, 500].item() == 3.0
+    assert vals[0, 0, 999].item() == -10.0
+
+    _set_hist(req_states, 0, pattern + list(range(10, 16)))
+    drafts4 = _run_propose(cascade, req_states, [0])
+    tok0 = int(drafts4[0, 0].item())
+    assert vals[0, 0, tok0].item() == 0.0
+    assert torch.isfinite(vals[0, 0]).nonzero().flatten().tolist() == [tok0]
+
+    # Step 4: dynamic num_spec_tokens < K_neural must convert slots
+    # eff_k_neural..K_neural to exact one-hot filler logits even when a
+    # one-pass dense drafter wrote all K_NEURAL columns.
+    _set_hist(req_states, 1, list(range(300, 320)))
+    _run_propose(cascade, req_states, [1], num_spec_tokens=3)
+    assert torch.isfinite(vals[1, 4]).nonzero().flatten().tolist() == [319]
+    assert (cascade._prev_suffix_tok[1, 6:] == 319).all()
+    assert torch.isfinite(vals[1, 6]).nonzero().flatten().tolist() == [319]
+
+
 def test_dynamic_zero_spec_tokens_skips_suffix():
     """When dynamic batch-size schedule sets num_speculative_tokens=0, neural
     receives 0 (to keep context KV synced) and suffix scan is skipped."""
@@ -420,14 +500,13 @@ def test_init_speculator_wraps_draft_model_with_inner_k_neural(monkeypatch):
     assert len(captured_cfgs) == 1
     assert captured_cfgs[0].speculative_config.num_speculative_tokens == 15
     assert captured_cfgs[0].speculative_config.suffix_cascade_min_match == 0
-    assert (
-        captured_cfgs[0].speculative_config.num_speculative_tokens_per_batch_size
-        == [
-            (1, 4, 15),
-            (5, 8, 15),
-            (9, 256, 0),
-        ]
-    )
+    assert captured_cfgs[
+        0
+    ].speculative_config.num_speculative_tokens_per_batch_size == [
+        (1, 4, 15),
+        (5, 8, 15),
+        (9, 256, 0),
+    ]
     assert captured_cfgs[0].compilation_config.cudagraph_capture_sizes is None
     assert captured_cfgs[0].compilation_config.max_cudagraph_capture_size is None
     # Outer config must remain unmodified.

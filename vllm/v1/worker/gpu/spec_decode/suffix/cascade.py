@@ -141,6 +141,7 @@ def _suffix_cascade_sparse_logits_kernel(
     out_stride,
     prev_suffix_tok_ptr,  # *int64 [num_rows, W]  (-1 if none written)
     cached_cand_ptr,  # *int64 [num_rows, K_NEURAL, TOP_K] (optional)
+    eff_k_neural,
     HAS_SPARSE_CAND: tl.constexpr,
     TOP_K: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -148,8 +149,9 @@ def _suffix_cascade_sparse_logits_kernel(
     K_NEURAL: tl.constexpr,
 ):
     """Maintain exact one-hot draft logits (`0.0` at suffix token, `-inf`
-    elsewhere) for suffix-selected slots and trailing filler slots `K_NEURAL..W`
-    when the neural speculator writes sparse top-k candidate logits (DFlash2).
+    elsewhere) for suffix-selected slots and trailing filler slots
+    `eff_k_neural..W` when the neural speculator writes sparse top-k candidate
+    logits (DFlash2).
     """
     flat = tl.program_id(0).to(tl.int64)
     b = flat // W
@@ -163,7 +165,7 @@ def _suffix_cascade_sparse_logits_kernel(
     prev_ptr = prev_suffix_tok_ptr + row * W + step
     prev_tok = tl.load(prev_ptr)
     use_suffix = tl.load(used_suffix_ptr + b) != 0
-    is_trailing = step >= K_NEURAL
+    is_trailing = step >= eff_k_neural
 
     # Clear any stale one-hot token from an earlier suffix step unless the
     # neural drafter owns this slot and already overwrote it. For sparse
@@ -220,29 +222,62 @@ def _suffix_cascade_dense_logits_kernel(
     used_suffix_ptr,  # *int8  [B]
     out_drafts_ptr,  # *int64 [B, W]
     out_stride,
+    prev_suffix_tok_ptr,  # *int64 [num_rows, W]: -2 dirty, -1 -inf, >=0 one-hot
+    eff_k_neural,
     W: tl.constexpr,
     K_NEURAL: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
-    """Overwrite full-vocab draft logits with an exact one-hot distribution on
-    suffix-selected rows (and trailing filler slots `K_NEURAL..W`)."""
+    """Maintain exact one-hot draft logits (`0.0` at suffix/filler token,
+    `-inf` elsewhere) when the neural drafter writes full-vocab dense logits.
+
+    Dense drafters write all `K_NEURAL` leading columns for every batch row on
+    every step, so slots `step < K_NEURAL` that need one-hot logits (suffix
+    rows or dynamically trimmed `eff_k_neural <= step < K_NEURAL`) always sweep
+    the full vocab to clear the freshly written dense logits.
+
+    Trailing slots `step >= K_NEURAL` are never written by the neural drafter,
+    so `prev_suffix_tok_ptr` tracks their physical state (`-2` non-`-inf`
+    initial fill, `-1` uniform `-inf`, `>= 0` one-hot at `prev_tok`) and
+    performs O(1) scalar updates (0-2 writes) after the first clear.
+    """
     flat = tl.program_id(0).to(tl.int64)
     b = flat // W
     step = flat % W
     use_suffix = tl.load(used_suffix_ptr + b) != 0
-    if (not use_suffix) and (step < K_NEURAL):
+    if (not use_suffix) and (step < eff_k_neural):
         return
+
     req = tl.load(idx_mapping_ptr + b).to(tl.int64)
     row = draft_logits_row(req, row_mapping_ptr)
     if row < 0:
         return
-    tok = tl.load(out_drafts_ptr + b * out_stride + step)
+
     slot_base = draft_logits_ptr + row * logits_stride_0 + step * logits_stride_1
+    tok = tl.load(out_drafts_ptr + b * out_stride + step)
+    valid_tok = (tok >= 0) & (tok < vocab_size)
+    next_state = tl.where(valid_tok, tok, -1)
+
+    if step >= K_NEURAL:
+        prev_ptr = prev_suffix_tok_ptr + row * W + step
+        prev_tok = tl.load(prev_ptr)
+        if prev_tok >= -1:
+            if valid_tok & (prev_tok == tok):
+                return
+            if (prev_tok >= 0) & (prev_tok < vocab_size):
+                tl.store(slot_base + prev_tok, -float("inf"))
+            if valid_tok:
+                tl.store(slot_base + tok, 0.0)
+            tl.store(prev_ptr, next_state)
+            return
+
     for start in range(0, vocab_size, BLOCK_V):
         offs = start + tl.arange(0, BLOCK_V)
         mask = offs < vocab_size
         vals = tl.where(offs == tok, 0.0, -float("inf"))
         tl.store(slot_base + offs, vals, mask=mask)
+    if step >= K_NEURAL:
+        tl.store(prev_suffix_tok_ptr + row * W + step, next_state)
 
 
 class SuffixCascadeSpeculator(DraftModelSpeculator):
@@ -311,8 +346,8 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
         if self.draft_logits is None:
             self._prev_suffix_tok = None
             return
+        dtype, fill = self.neural.draft_logits_spec(self.neural.vllm_config)
         if self.draft_logits.values.shape[1] < self.num_speculative_steps:
-            dtype, fill = self.neural.draft_logits_spec(self.neural.vllm_config)
             sharded = self.draft_logits.row_mapping is not None
             wide_cache = DraftLogitsCache(
                 self.max_num_reqs,
@@ -326,9 +361,13 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
             self.neural.draft_logits = wide_cache
             self.draft_logits = wide_cache
         num_rows = self.draft_logits.values.shape[0]
+        # -1 means the slot is already uniform -inf (sparse caches); -2 means
+        # the slot holds non--inf values (dense 0.0-filled caches) and needs
+        # one O(V) clear before taking the O(1) one-hot update path.
+        init_state = -1 if fill == -float("inf") else -2
         self._prev_suffix_tok = torch.full(
             (num_rows, self.num_speculative_steps),
-            -1,
+            init_state,
             dtype=torch.int64,
             device=self.device,
         )
@@ -356,8 +395,8 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
     def reset_state(self) -> None:
         self.suffix.reset_state()
         self.neural.reset_state()
-        if self._prev_suffix_tok is not None:
-            self._prev_suffix_tok.fill_(-1)
+        # Note: _prev_suffix_tok mirrors the physical state of
+        # draft_logits.values, which reset_state() does not clear.
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         self.neural.init_cudagraph_manager(cudagraph_mode)
@@ -454,12 +493,13 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
         num_reqs: int,
         idx_mapping: torch.Tensor,
         drafts: torch.Tensor,
+        eff_k_neural: int,
     ) -> None:
         assert self.draft_logits is not None
+        assert self._prev_suffix_tok is not None
         vals = self.draft_logits.values
         cand_sampler = getattr(self.neural, "candidate_sampler", None)
         if cand_sampler is not None and hasattr(cand_sampler, "cached_candidate_ids"):
-            assert self._prev_suffix_tok is not None
             top_k = int(cand_sampler.top_k)
             grid = (num_reqs * self.num_speculative_steps,)
             _suffix_cascade_sparse_logits_kernel[grid](
@@ -474,6 +514,7 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
                 drafts.stride(0),
                 self._prev_suffix_tok,
                 cand_sampler.cached_candidate_ids,
+                eff_k_neural,
                 HAS_SPARSE_CAND=True,
                 TOP_K=top_k,
                 BLOCK_K=max(1, triton.next_power_of_2(top_k)),
@@ -494,6 +535,8 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
                 self.used_suffix,
                 drafts,
                 drafts.stride(0),
+                self._prev_suffix_tok,
+                eff_k_neural,
                 W=self.num_speculative_steps,
                 K_NEURAL=self.neural_steps,
                 BLOCK_V=1024,
@@ -653,6 +696,8 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
         )
 
         if self.draft_logits is not None:
-            self._sync_draft_logits(num_reqs, input_batch.idx_mapping, out)
+            self._sync_draft_logits(
+                num_reqs, input_batch.idx_mapping, out, eff_k_neural
+            )
 
         return out
