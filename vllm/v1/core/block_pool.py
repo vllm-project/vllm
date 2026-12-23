@@ -768,33 +768,21 @@ class BlockPool:
     def _evict_and_claim(self, blocks: list[KVCacheBlock]) -> None:
         """Evict the prefix-cache entries of freshly popped `blocks` and take a
         reference to each. Same effect as calling `_maybe_evict_cached_block`
-        per cached block, without its per-block calls and list allocations.
+        per cached block, without its list allocations.
 
-        Once the pool has cycled, nearly every popped block is cached, so this
-        loop runs once per newly allocated block. A block whose only entry is
-        its primary hash (the common case) is evicted inline; blocks with
-        duplicate-key or secondary (partial-prefix) entries take the general
-        path. Removed events are emitted per block, in the same order.
+        Removed events are emitted in the order of `blocks`.
         """
-        hash_map = self.cached_block_hash_to_block
-        # Same-module access: key -> block id for keys held by one block, and
-        # the keys held by several blocks.
-        primary = hash_map._cache
-        dup_ids = hash_map._dup_ids
+        pop_entry = self.cached_block_hash_to_block.pop
         secondary = self.cached_block_hashes_by_block
         emit_events = self.enable_kv_cache_events
         for block in blocks:
             block_hash = block.block_hash
             if block_hash is not None:
                 block_id = block.block_id
-                if (dup_ids and block_hash in dup_ids) or (
-                    secondary and block_id in secondary
-                ):
+                if secondary and block_id in secondary:
                     self._maybe_evict_cached_block(block)
                 else:
-                    removed = primary.get(block_hash) == block_id
-                    if removed:
-                        del primary[block_hash]
+                    removed = pop_entry(block_hash, block_id) is not None
                     block.block_hash = None
                     block.block_hash_num_tokens = None
                     if emit_events and removed:

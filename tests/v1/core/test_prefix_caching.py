@@ -58,6 +58,7 @@ from vllm.v1.core.kv_cache_utils import (
     hash_block_tokens,
     init_none_hash,
     make_block_hash_with_group_id,
+    maybe_convert_block_hash,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -8230,7 +8231,10 @@ def test_get_new_blocks_evicts_single_dup_and_secondary_hashes(
         enable_kv_cache_events=enable_kv_cache_events,
     )
     b1, b2, b3, b4 = pool.get_new_blocks(4)
-    key = lambda s: make_block_hash_with_group_id(BlockHash(s), 0)  # noqa: E731
+
+    def key(block_hash: bytes) -> BlockHashWithGroupId:
+        return make_block_hash_with_group_id(BlockHash(block_hash), 0)
+
     pool._insert_block_hash(key(b"single"), b1, num_tokens=4)
     pool._insert_block_hash(key(b"dup"), b2, num_tokens=4)
     pool._insert_block_hash(key(b"dup"), b3, num_tokens=4)
@@ -8253,9 +8257,67 @@ def test_get_new_blocks_evicts_single_dup_and_secondary_hashes(
     events = pool.take_events()
     if enable_kv_cache_events:
         removed = [e.block_hashes[0] for e in events]
-        from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
-
         expected = [b"single", b"dup", b"dup", b"primary", b"secondary"]
         assert removed == [maybe_convert_block_hash(BlockHash(h)) for h in expected]
     else:
         assert events == []
+
+
+def test_cache_full_blocks_with_duplicate_keys():
+    """Blocks caching the same content share a key: the first one cached is hit
+    until it is evicted, then the next one takes over."""
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=4)
+    request = make_request("0", list(range(8)), 4, sha256)
+    first, second = pool.get_new_blocks(2), pool.get_new_blocks(2)
+    for blocks in (first, second):
+        pool.cache_full_blocks(
+            request=request,
+            blocks=blocks,
+            num_cached_blocks=0,
+            num_full_blocks=2,
+            block_size=4,
+            kv_cache_group_id=0,
+        )
+        assert [b.block_hash_num_tokens for b in blocks] == [4, 8]
+
+    def cached_blocks() -> list[list[KVCacheBlock] | None]:
+        return [pool.get_cached_block(h, [0]) for h in request.block_hashes]
+
+    assert [b.block_hash for b in first] == [b.block_hash for b in second]
+    assert cached_blocks() == [[b] for b in first]
+    pool.free_blocks(first)
+    assert pool.get_new_blocks(2) == first
+    assert cached_blocks() == [[b] for b in second]
+    pool.free_blocks(second)
+    assert pool.get_new_blocks(2) == second
+    assert cached_blocks() == [None, None]
+
+
+def test_get_new_blocks_emits_removed_events_in_eviction_order():
+    """Blocks are returned sorted by ID, but their removed events keep the order
+    in which they were evicted (the tail of a prefix first)."""
+    pool = BlockPool(
+        num_gpu_blocks=5,
+        enable_caching=True,
+        hash_block_size=4,
+        enable_kv_cache_events=True,
+    )
+    request = make_request("0", list(range(16)), 4, sha256)
+    blocks = pool.get_new_blocks(4)
+    pool.cache_full_blocks(
+        request=request,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=4,
+        block_size=4,
+        kv_cache_group_id=0,
+    )
+    pool.free_blocks(reversed(blocks))
+    pool.take_events()
+
+    assert [b.block_id for b in pool.get_new_blocks(4)] == [1, 2, 3, 4]
+    events = pool.take_events()
+    assert all(isinstance(event, BlockRemoved) for event in events)
+    assert [event.block_hashes for event in events] == [
+        [maybe_convert_block_hash(h)] for h in reversed(request.block_hashes)
+    ]
