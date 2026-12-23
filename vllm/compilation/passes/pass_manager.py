@@ -48,7 +48,7 @@ if current_platform.is_cuda_alike():
     from .utility.scatter_split_replace import ScatterSplitReplacementPass
 
 if current_platform.is_rocm() and rocm_aiter_ops.is_enabled():
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import get_cdna_version
 
     from .fusion.muse_glimmer_qk_rope_cache_fusion import (
         MuseGlimmerQkRopeCacheFusionPass,
@@ -214,7 +214,7 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
             muse_sandwich_norm = (
                 current_platform.is_rocm()
                 and rocm_aiter_ops.is_enabled()
-                and on_gfx950()
+                and get_cdna_version() in (3, 4)
                 and model_config is not None
                 and model_config.dtype == torch.bfloat16
                 and model_config.architecture
