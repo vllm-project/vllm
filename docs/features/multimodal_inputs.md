@@ -394,8 +394,10 @@ vllm serve Qwen/Qwen3-VL-8B-Instruct \
     The Rust frontend supports EVS for the Nano Nemotron VL video processors.
     For other video processors or for VidCom2, use the Python frontend. VidCom2
     has a different minimum token budget, so EVS prompt reservations cannot be
-    reused for it. With `vllm-rs serve`, pass pruning options before `--`; with a
-    separate `vllm-rs render` process, match the inference engine's options.
+    reused for it. With `vllm-rs serve`, pass pruning options before `--`.
+    If the managed engine also loads a `--config` file, startup fails when its
+    resolved pruning settings differ from the Rust frontend's. With a separate
+    `vllm-rs render` process, match the inference engine's options.
 
 ### Audio Inputs
 
