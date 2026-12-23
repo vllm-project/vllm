@@ -187,8 +187,11 @@ To add an architecture:
 
 ### D128 grouped decode and tiled prefill
 
-The RDNA4 build compiles the grouped decode and tiled prefill kernels
-ahead of time. Both share the D128 WMMA operations in `d128_wmma.cuh`.
+The RDNA4 build compiles the packed attention templates in `geometry.cuh`
+separately for each head dimension. Grouped decode and tiled prefill share
+the D128 WMMA operations in `geometry_128.hip`. D256 dense attention and
+sparse QSA compile together in `geometry_256.hip`.
+
 At runtime `ops.cu` selects a launch from the attention geometry, mask,
 batch shape and available workspace. The general packed path handles
 other supported head counts and formats.
