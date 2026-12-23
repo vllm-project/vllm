@@ -447,7 +447,7 @@ async fn responses_event_stream(
 fn record_sent_output(output: &mut UpdateOutput, event: &ResponseStreamEvent) {
     match event {
         ResponseStreamEvent::OutputTextDelta { delta, .. } => {
-            output.push_block_delta(AssistantBlockKind::Text, delta);
+            output.push_block_delta(AssistantBlockKind::Text { phase: None }, delta);
         }
         ResponseStreamEvent::ReasoningTextDelta { delta, .. } => {
             output.push_block_delta(AssistantBlockKind::Reasoning, delta);

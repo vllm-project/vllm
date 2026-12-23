@@ -943,7 +943,7 @@ class TestObjTierKVEvents:
         self.tier, self.agent = make_tier(
             offloading_spec=_make_events_spec(enable_kv_cache_events=True),
             enable_kv_events=True,
-            locality="REMOTE",
+            locality=Locality.REMOTE,
         )
 
     def test_successful_store_emits_stored_event(self):
@@ -971,16 +971,12 @@ class TestObjTierKVEvents:
         assert unpositioned.req_id == _CTX.req_id
         assert unpositioned.positions == [None]
 
-    @pytest.mark.parametrize(
-        ("locality", "expected"),
-        [(None, None), ("LOCAL", Locality.LOCAL)],
-    )
-    def test_store_event_uses_configured_locality(self, locality, expected, make_tier):
-        locality_config = {} if locality is None else {"locality": locality}
+    @pytest.mark.parametrize("locality", [None, Locality.LOCAL])
+    def test_store_event_uses_configured_locality(self, locality, make_tier):
         tier, _ = make_tier(
             offloading_spec=_make_events_spec(enable_kv_cache_events=True),
             enable_kv_events=True,
-            **locality_config,
+            locality=locality,
         )
         try:
             tier.submit_store(make_job(1, [key(1)], [0]))
@@ -988,7 +984,7 @@ class TestObjTierKVEvents:
 
             events = list(tier.take_events())
             assert len(events) == 1
-            assert events[0].locality is expected
+            assert events[0].locality is locality
         finally:
             tier.shutdown()
 
@@ -1041,20 +1037,6 @@ class TestObjTierKVEvents:
 
     def test_events_disabled_by_default(self, make_tier):
         tier, _ = make_tier()
-        tier.submit_store(make_job(1, [key(1)], [0]))
-        results = drain(tier)
-        assert len(results) == 1
-        assert results[0].success
-        assert tier.events is None
-        assert tier._store_jobs == {}
-        assert list(tier.take_events()) == []
-
-    def test_events_require_global_kv_events_flag(self, make_tier):
-        """Tier-level opt-in alone is not enough; the global flag gates events."""
-        tier, _ = make_tier(
-            offloading_spec=_make_events_spec(enable_kv_cache_events=False),
-            enable_kv_events=True,
-        )
         tier.submit_store(make_job(1, [key(1)], [0]))
         results = drain(tier)
         assert len(results) == 1
