@@ -338,6 +338,8 @@ Supported models:
 
     Recommended flags: `--tool-call-parser granite4`
 
+    If a stream ends with a partial `<tool_call>` tag such as `<` or `<tool_cal`, the parser returns it as text.
+
 * `ibm-granite/granite-4.2-8b` and other Granite 4.2 models
 
     Recommended flags: `--tool-call-parser granite_toolcall_parser`

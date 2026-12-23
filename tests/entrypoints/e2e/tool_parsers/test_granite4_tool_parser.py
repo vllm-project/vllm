@@ -222,3 +222,18 @@ async def test_stop_sequence_interference(server: RemoteOpenAIServer):
 
     print("Testing scenario 3")
     await run_scenario(server, tools2, messages3, "prattyush")
+
+
+def test_streaming_trailing_less_than(server: RemoteOpenAIServer):
+    with server.get_client() as client:
+        stream = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": "Compare 3 and 5."}],
+            tools=tools2,
+            tool_choice="auto",
+            temperature=0,
+            max_tokens=16,
+            stream=True,
+            extra_body={"structured_outputs": {"regex": "<"}},
+        )
+        assert "".join(c.choices[0].delta.content or "" for c in stream) == "<"
