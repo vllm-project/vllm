@@ -960,6 +960,8 @@ class KimiDecoderLayer(nn.Module):
 
 
 class KimiLinearModel(nn.Module, EagleModelMixin):
+    supports_aux_hidden_states_over_pp = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -1145,7 +1147,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
 
             if not get_pp_group().is_last_rank:
                 return IntermediateTensors(
-                    {"hidden_states": hidden_states, "residual": residual}
+                    {
+                        "hidden_states": hidden_states,
+                        "residual": residual,
+                        **self.pack_local_aux_hidden_states(aux_hidden_states),
+                    }
                 )
 
             # NOTE: the final norm is applied in compute_logits instead of here.
@@ -1181,7 +1187,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         if not get_pp_group().is_last_rank:
             hidden_states = hidden_states + prefix_delta
             return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
+                {
+                    "hidden_states": hidden_states,
+                    "residual": residual,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
             )
 
         hidden_states = _apply_attn_res(
