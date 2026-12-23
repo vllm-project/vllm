@@ -217,16 +217,23 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         return ids[0] if len(ids) == 1 else None
 
     @cached_property
-    def _template_placeholders(self) -> dict[str, _TemplatePlaceholder]:
-        """For each modality, the text the chat template writes for one item and the
-        part of it the HF processor replaces. Both can be more than
-        `<modality>_token`: HunYuanVL requires its image start/end markers, and
-        Qwen3-VL replaces the whole `<|vision_start|><|video_pad|><|vision_end|>`."""
-        return {
-            modality: placeholder
-            for modality in self._get_supported_modalities()
-            if (placeholder := self._render_placeholder(modality))
-        }
+    def _template_placeholders(self) -> dict[str, _TemplatePlaceholder | None]:
+        """Filled by `_get_template_placeholder`, one modality at a time, because the
+        chat frontend builds a processor for each request and asks for one."""
+        return {}
+
+    def _get_template_placeholder(self, modality: str) -> _TemplatePlaceholder | None:
+        """The text the chat template writes for one `modality` item and the part of
+        it the HF processor replaces. Both can be more than `<modality>_token`:
+        HunYuanVL requires its image start/end markers, and Qwen3-VL replaces the
+        whole `<|vision_start|><|video_pad|><|vision_end|>`."""
+        if modality not in self._template_placeholders:
+            self._template_placeholders[modality] = (
+                self._render_placeholder(modality)
+                if modality in self._get_supported_modalities()
+                else None
+            )
+        return self._template_placeholders[modality]
 
     def _render_placeholder(self, modality: str) -> _TemplatePlaceholder | None:
         processor = self.get_hf_processor()
@@ -277,12 +284,16 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         return f"{start}{matched}{end}"
 
     def _get_placeholder_text(self, modality: str) -> str:
-        if placeholder := self._template_placeholders.get(modality):
+        if placeholder := self._get_template_placeholder(modality):
             return placeholder.text
         return getattr(self.get_hf_processor(), f"{modality}_token", "")
 
+    def get_placeholder_str(self, modality: str, i: int) -> str | None:
+        # Embedding inputs take the same placeholder as the media they replace
+        return self._get_placeholder_text(modality.removesuffix("_embeds")) or None
+
     def _get_prompt_target(self, modality: str) -> list[int]:
-        if placeholder := self._template_placeholders.get(modality):
+        if placeholder := self._get_template_placeholder(modality):
             tokenizer, target = self.get_tokenizer(), placeholder.target
             return cached_encode(tokenizer, target, add_special_tokens=False)
         return self._get_placeholder_ids(modality)
@@ -813,6 +824,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             # Only read to drop padding, which would sync if this was on the GPU
             keep_on_cpu = key == "padding_mask"
             return MultiModalFieldConfig.batched(modality, keep_on_cpu=keep_on_cpu)
+
+        # `num_image_patches` only counts the global views, not the crops
+        if key == "pixel_values_local":
+            sizes = torch.as_tensor(hf_inputs["num_local_patches"])
 
         total = int(sizes.sum())
         dim = self._get_slice_dim(data, total)
@@ -1560,6 +1575,11 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
             return None
 
         kwargs.pop("num_image_patches")
+        # Transformers takes `None`, not an empty tensor, if no image has crops
+        # TODO: Remove once the minimum Transformers version accepts an empty tensor
+        crops = kwargs.get("pixel_values_local")
+        if crops is not None and len(crops) == 0:
+            del kwargs["pixel_values_local"]
         return self._process_vision_input(
             "image", pixel_values, kwargs.pop("num_image_tokens"), **kwargs
         )

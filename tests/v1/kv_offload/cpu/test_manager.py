@@ -584,11 +584,26 @@ def test_commit_hits_refuses_a_missing_key_and_reports_host():
         [stored], [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
 
-    assert manager.commit_hits([stored], [16], _EMPTY_REQ_CTX) == {
+    assert manager.commit_hits([stored], [16], _EMPTY_REQ_CTX).sources == {
         stored: CacheHitSource.HOST
     }
     assert manager.commit_hits([stored, missing], [16, 32], _EMPTY_REQ_CTX) is None
     assert manager.commit_hits([], (), _EMPTY_REQ_CTX) is None
+
+
+def test_commit_hits_is_readable_once_every_store_completes():
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2])
+    trigger = StoreTrigger.ON_COMPUTE
+    positions = positions_for(keys)
+    manager.prepare_store(keys, positions, _EMPTY_REQ_CTX, trigger=trigger)
+    manager.complete_store(keys[:1], positions[:1], _EMPTY_REQ_CTX, trigger=trigger)
+    pending = manager.commit_hits(keys, positions, _EMPTY_REQ_CTX)
+    assert pending is not None and not pending.readable
+
+    manager.complete_store(keys[1:], positions[1:], _EMPTY_REQ_CTX, trigger=trigger)
+    committed = manager.commit_hits(keys, positions, _EMPTY_REQ_CTX)
+    assert committed is not None and committed.readable
 
 
 def test_filter_reused_manager_reports_stores_skipped_counter():
@@ -1230,7 +1245,7 @@ def test_arc_prefers_non_retained_t2_chunk_over_retained_t1_chunk():
         chunk = ChunkStatus(i)
         chunk.ref_cnt = 0
         policy.insert(key, chunk, None, _EMPTY_REQ_CTX)
-    policy.on_request_finished([frequent], set(), {frequent}, _EMPTY_REQ_CTX)
+    policy.on_request_finished([frequent], {frequent}, _EMPTY_REQ_CTX)
     set_lease_count(policy, recent, 1)
 
     evicted = policy.evict(2, set())
@@ -2572,8 +2587,8 @@ def test_request_finish_forwards_grouped_deduplicated_accesses(monkeypatch):
 
     received = []
 
-    def on_request_finished(keys, insertion_only_keys, reused_keys, req_context):
-        received.append((keys, insertion_only_keys, reused_keys, req_context))
+    def on_request_finished(keys, reused_keys, req_context):
+        received.append((keys, reused_keys, req_context))
 
     monkeypatch.setattr(manager._policy, "on_request_finished", on_request_finished)
     manager.on_request_finished(ctx)
@@ -2582,7 +2597,6 @@ def test_request_finish_forwards_grouped_deduplicated_accesses(monkeypatch):
     assert received == [
         (
             [existing, group_0_new, group_1_head, group_1_tail],
-            {group_0_new, group_1_head, group_1_tail},
             {existing},
             ctx,
         )
@@ -2620,8 +2634,8 @@ def test_failed_store_records_access_once_and_uses_store_miss_hook(monkeypatch):
 
     finalized = []
 
-    def on_request_finished(keys, insertion_only_keys, reused_keys, req_context):
-        finalized.append((keys, insertion_only_keys, reused_keys, req_context))
+    def on_request_finished(keys, reused_keys, req_context):
+        finalized.append((keys, reused_keys, req_context))
 
     monkeypatch.setattr(manager, "_record_request_cache_access", record_access)
     monkeypatch.setattr(manager._policy, "on_store_miss", on_store_miss)
@@ -2638,7 +2652,7 @@ def test_failed_store_records_access_once_and_uses_store_miss_hook(monkeypatch):
 
     manager.on_request_finished(ctx)
     assert finalized == [
-        ([candidate, resident], set(), {resident}, ctx),
+        ([candidate, resident], {resident}, ctx),
     ]
 
     manager.complete_load([resident], pin_ctx)
@@ -2848,6 +2862,42 @@ def test_unfinished_prefix_survives_pressure_across_store_batches(
     assert set(output.evicted_keys) == {group[-1] for group in groups}
     for group in groups:
         assert all(manager.lookup(key, ctx) is LookupResult.HIT for key in group[:-1])
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+@pytest.mark.parametrize("writer_ready_first", [True, False])
+@pytest.mark.parametrize("sharer_finishes", [False, True])
+def test_prefix_offered_while_pending_outlives_new_tail(
+    sharer_finishes, writer_ready_first, cache_policy
+):
+    manager = make_cpu_manager(num_chunks=3, cache_policy=cache_policy)
+    head, middle, tail = to_keys([1, 2, 3])
+    writer = make_req_context("writer")
+    sharer = make_req_context("sharer")
+    prefix, prefix_positions = [head, middle], [16, 32]
+    trigger = StoreTrigger.ON_COMPUTE
+
+    assert (
+        manager.prepare_store(prefix, prefix_positions, writer, trigger=trigger)
+        is not None
+    )
+    if writer_ready_first:
+        manager.complete_store(prefix, prefix_positions, writer, trigger=trigger)
+    offer = manager.prepare_store(prefix, prefix_positions, sharer, trigger=trigger)
+    assert offer is not None and not offer.keys_to_store
+    if not writer_ready_first:
+        manager.complete_store(prefix, prefix_positions, writer, trigger=trigger)
+    manager.on_request_finished(writer)
+    assert manager.prepare_store([tail], [48], sharer, trigger=trigger) is not None
+    manager.complete_store([tail], [48], sharer, trigger=trigger)
+    if sharer_finishes:
+        manager.on_request_finished(sharer)
+
+    output = manager.prepare_store(
+        [to_key(10)], [16], make_req_context("B"), trigger=trigger
+    )
+    assert output is not None
+    assert output.evicted_keys == [tail]
 
 
 @pytest.mark.parametrize("cache_policy", ["lru", "arc"])
