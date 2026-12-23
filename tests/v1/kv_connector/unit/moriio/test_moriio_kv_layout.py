@@ -706,7 +706,7 @@ def test_hybrid_write_posts_both_regions_before_layer_completion():
 
     task.event.synchronize.assert_called_once()
     worker._compute_mamba_transfer_offsets.assert_called_once_with(
-        "kda", [3], [9], remote_tp_size=2
+        "kda", [3], [9], remote_tp_size=2, remote_moriio_meta=None
     )
     assert wrapper.write_remote_data.call_args_list[0].args == (
         [2, 4, 8],

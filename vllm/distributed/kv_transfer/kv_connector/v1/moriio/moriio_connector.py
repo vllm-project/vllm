@@ -4947,26 +4947,40 @@ class MoRIIOConnectorWorker:
         local_slots: list[int],
         remote_slots: list[int],
         remote_tp_size: int | None = None,
+        remote_moriio_meta: MoRIIOAgentMetadata | None = None,
     ) -> tuple[list[int], list[int], list[int], int]:
         """Compute (local, remote, sizes, n_conv) for a KDA layer.
 
         Entries [:n_conv] address the conv region/session; entries [n_conv:]
         address the ssm region/session.
         """
-        if self._block_stride_differs_from_peer:
-            # The template addresses the peer's slots with this worker's
-            # strides; only the slice path reads the peer's state layout.
-            raise NotImplementedError(
+        tp_ratio = self._mamba_tp_ratio(remote_tp_size)
+        remote_wire = (
+            None
+            if remote_moriio_meta is None
+            else remote_moriio_meta.mamba_state_layouts.get(layer_name)
+        )
+        if remote_wire is not None:
+            local_layout = self.mamba_state_layouts[layer_name]
+            remote_layout = MambaStateLayout.from_wire(remote_wire)
+            if remote_layout != local_layout:
+                # The peer's slots are strided differently: under a
+                # block-outermost layout a slot is a whole block row, whose
+                # size depends on the layers each side holds.
+                return compute_mamba_slice_offsets(
+                    local_layout, remote_layout, local_slots, remote_slots, 0, 1, 0, 1
+                )
+        elif self._block_stride_differs_from_peer:
+            raise MoRIIOError(
                 "MoRIIOConnector with pipeline_parallel_size > 1 and a "
-                "block-outermost KV cache layout moves KDA state only between "
-                "different prefill and decode TP sizes"
+                "block-outermost KV cache layout needs the peer's state layout "
+                f"of layer {layer_name}"
             )
         assert self._conv_decomp is not None, "KDA decomposition not derived"
         conv, ssm = kda_conv_ssm(
             self.kv_caches[layer_name],
             cast(MambaSpec, self.layer_to_spec[layer_name]),
         )
-        tp_ratio = self._mamba_tp_ratio(remote_tp_size)
         # Cache the slot-independent geometry per layer; only the per-request
         # slot bases vary, and heterogeneous TP is rejected above.
         template = self._mamba_offset_templates.get(layer_name)
@@ -5008,6 +5022,7 @@ class MoRIIOConnectorWorker:
             local_slots,
             remote_slots,
             remote_tp_size=remote_tp_size,
+            remote_moriio_meta=remote_moriio_meta,
         )
         statuses: list = []
         for region, (sess_idx, sl) in enumerate(

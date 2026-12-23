@@ -2540,6 +2540,102 @@ def test_worker_compute_mamba_offsets_caches_and_matches_template():
     assert "kda.0" in worker._mamba_offset_templates
 
 
+def _kda_layer(page_bytes):
+    """A KDA layer whose state slots are `page_bytes` apart, as in a
+    block-outermost layout where a slot is a whole block row."""
+    split = _gdn_split_info()
+    spec = moriio_connector.MambaSpec(
+        block_size=1,
+        shapes=((sum(split.local_proj_dims), split.conv_rows), (2, 4, 4)),
+        dtypes=(torch.bfloat16, torch.bfloat16),
+        page_size_padded=page_bytes,
+    )
+    pages = torch.zeros((8, 1, 1, page_bytes), dtype=torch.uint8)
+    conv, ssm = moriio_layout.kda_conv_ssm(pages, spec)
+    return pages, spec, moriio_layout.get_mamba_state_layout(conv, ssm, split)
+
+
+def _kda_peer_meta(page_bytes):
+    meta = moriio_common.MoRIIOAgentMetadata(
+        engine_id="peer",
+        agent_metadata=b"",
+        kv_caches_base_addr=[],
+        num_blocks=8,
+        block_len=1,
+        attn_backend_name="x",
+        mamba_state_layouts={"kda.0": _kda_layer(page_bytes)[2].to_wire()},
+    )
+    return msgspec.msgpack.decode(
+        msgspec.msgpack.encode(meta), type=moriio_common.MoRIIOAgentMetadata
+    )
+
+
+@pytest.mark.parametrize("pipeline_stage", [False, True])
+@pytest.mark.parametrize("mode", ["read", "write"])
+@pytest.mark.parametrize("peer_page_bytes", [256, 320])
+def test_kda_state_is_addressed_by_the_peers_slot_stride(
+    pipeline_stage, mode, peer_page_bytes
+):
+    """At equal TP the peer's slots may be farther apart than ours (a decode
+    with an extra draft layer, or a pipeline stage holding fewer layers under
+    a block-outermost layout): slot 5 starts at 5 * the peer's stride."""
+    engine = importlib.import_module(
+        "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine"
+    )
+    pages, spec, layout = _kda_layer(256)
+    worker = _FakeWorker(
+        kv_caches={"kda.0": pages},
+        layer_to_spec={"kda.0": spec},
+        _conv_decomp=_gdn_split_info(),
+        _mamba_offset_templates={},
+        mamba_state_layouts={"kda.0": layout},
+        world_size=1,
+        _block_stride_differs_from_peer=pipeline_stage,
+        _hybrid_payload_index_by_layer={"kda.0": 1},
+        kv_region_mr_offsets={},
+        _region_session_indices=lambda _: [0, 1],
+    )
+    meta = _kda_peer_meta(peer_page_bytes)
+    if mode == "read":
+        worker._post_read_with_backoff = Mock(return_value="done")
+        worker._post_mamba_reads(
+            "kda.0", ["conv", "ssm"], [0, 1], [1], [5], 1, "r", 99, meta, "peer"
+        )
+        offsets = [
+            (call.args[2], call.args[3], call.args[1])
+            for call in worker._post_read_with_backoff.call_args_list
+        ]
+    else:
+        writer = object.__new__(engine.MoRIIOWriter)
+        writer._worker_ref = lambda: worker
+        task = SimpleNamespace(
+            layer_name="kda.0",
+            local_block_ids=[[], [1]],
+            remote_tp_size=1,
+            request_id="r",
+            transfer_id="t",
+        )
+        plans = writer._prepare_mamba_transfer_plans(
+            task, SimpleNamespace(block_ids=[[], [5]]), None, meta, "peer"
+        )
+        offsets = [
+            (p.transfer_local_offsets, p.transfer_remote_offsets, p.transfer_sizes)
+            for p in plans
+        ]
+    # Conv sub-projections Q, K, V (24, 24 and 48 bytes), then the SSM state.
+    remote_base = 5 * peer_page_bytes
+    assert offsets == [
+        (
+            [256, 280, 304],
+            [remote_base, remote_base + 24, remote_base + 48],
+            [24, 24, 48],
+        ),
+        ([256], [remote_base], [64]),
+    ]
+    # A peer strided like us keeps the cached template.
+    assert ("kda.0" in worker._mamba_offset_templates) == (peer_page_bytes == 256)
+
+
 @pytest.mark.parametrize("remote_tp_size", [1, None])
 def test_mamba_tp_ratio_accepts_only_equal_tp(remote_tp_size):
     worker = _FakeWorker(world_size=1)

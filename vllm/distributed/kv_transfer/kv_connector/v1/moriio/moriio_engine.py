@@ -758,6 +758,7 @@ class MoRIIOWriter:
                 local_slots,
                 remote_slots,
                 remote_tp_size=task.remote_tp_size,
+                remote_moriio_meta=remote_moriio_meta,
             )
         else:
             local, remote, sizes, n_conv = self.worker._compute_mamba_slice_offsets(
