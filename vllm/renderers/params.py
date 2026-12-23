@@ -4,6 +4,8 @@ from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, get_args, overload
 
+import regex as re
+
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
@@ -236,7 +238,7 @@ class TokenizeParams:
     """
 
     do_lower_case: bool = False
-    """Whether to normalize text to lower case before tokenization."""
+    """Whether to lower-case text, except for added tokens, before tokenization."""
 
     add_special_tokens: bool = True
     """Whether to add special tokens."""
@@ -490,8 +492,15 @@ class TokenizeParams:
         return max(len(text) - max_input_chars, 0)
 
     def _text_lowercase(self, tokenizer: TokenizerLike | None, text: str) -> str:
-        """Apply lowercase to prompt text if necessary."""
-        return text.lower() if self.do_lower_case else text
+        """Apply lowercase to prompt text, except for added tokens, if necessary."""
+        if not self.do_lower_case or tokenizer is None:
+            return text
+
+        added = sorted(tokenizer.get_added_vocab(), key=len, reverse=True)
+        pattern = "|".join(map(re.escape, added)) or "(?!)"
+        parts = re.split(f"({pattern})", text)
+        parts[::2] = map(str.lower, parts[::2])
+        return "".join(parts)
 
     def _validate_text(self, tokenizer: TokenizerLike | None, text: str) -> str:
         """Apply all validators to prompt text."""
