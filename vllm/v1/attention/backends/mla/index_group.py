@@ -12,7 +12,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.utils.torch_utils import current_stream
-from vllm.v1.attention.backend import max_decode_query_len
+from vllm.v1.attention.backend import max_decode_tokens
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
@@ -223,7 +223,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
             self.logical_topk_indices.shape[1],
             row_width=row_width,
             kv_dtype=kv_dtype,
-            index_group=self.caches[0].runtime.index_group if self.caches else None,
+            group_leader=self.caches[0] if self.caches else None,
             copy_stream=self.side_stream,
             logical_topk_ready=self.logical_topk_ready if self.has_indexer else None,
             device=self.logical_topk_indices.device,
@@ -259,24 +259,23 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
                     indices, attn_metadata, return_valid_counts=return_valid_counts
                 )
             elif source is KVSource.DEVICE:
-                kv_cache = cache.attention_cache
-                leader = self.cache(0)
-                assert leader.view is not None and leader.block_table is not None
+                pages = cache.device_pages()
+                kv_cache = pages.view.attention_cache
                 physical = self._convert_once(
                     layer_index,
                     indices,
                     attn_metadata.req_id_per_token[rows],
-                    leader.block_table,
-                    leader.view.block_size,
-                    block_stride_rows=leader.view.attention_block_stride,
+                    pages.block_table,
+                    pages.view.block_size,
+                    block_stride_rows=pages.view.attention_block_stride,
                     return_valid_counts=return_valid_counts,
-                    idx_mapping=leader.runtime.request_state_indices,
+                    idx_mapping=pages.state_indices,
                     topk_start=attn_metadata.topk_start,
                 )
             else:
                 prefill = attn_metadata.hisparse_prefill
                 assert prefill is not None
-                kv_cache = cache.stage_prefill_rows(prefill.plan)
+                kv_cache = cache.stage_prefill_rows(prefill)
                 physical = triton_convert_req_index_to_global_index(
                     prefill.req_ids,
                     prefill.plan.block_table,
@@ -353,8 +352,4 @@ class SparseMLAIndexGroupBuilder:
 
 
 def get_sparse_mla_index_group_max_rows(vllm_config: VllmConfig) -> int:
-    scheduler_config = vllm_config.scheduler_config
-    return min(
-        scheduler_config.max_num_batched_tokens,
-        scheduler_config.max_num_seqs * max_decode_query_len(vllm_config),
-    )
+    return max_decode_tokens(vllm_config)

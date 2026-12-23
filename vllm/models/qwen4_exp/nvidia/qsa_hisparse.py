@@ -19,12 +19,14 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
+from vllm.v1.attention.backend import (
+    CommonAttentionMetadata,
+    max_decode_tokens,
+)
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparsePrefill,
     KVSource,
-    get_hisparse_max_swap_rows,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -191,16 +193,14 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
             dtype=torch.int32,
             device=device,
         )
-        self.decode_rows = QSADecodeRows.empty(
-            get_hisparse_max_swap_rows(vllm_config), self.block_topk, device
-        )
+        max_rows = max_decode_tokens(vllm_config)
+        self.decode_rows = QSADecodeRows.empty(max_rows, self.block_topk, device)
         if not self.use_primts:
             return
-        scheduler_config = vllm_config.scheduler_config
         # Every relabeled decode row is its own one-row request.
         self._decode_ws_bytes = qsa_nvfp4_max_workspace_size(
-            scheduler_config.max_num_batched_tokens,
-            scheduler_config.max_num_seqs * max_decode_query_len(vllm_config),
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            max_rows,
             1,
             vllm_config.compilation_config.cudagraph_capture_sizes or [],
             self.num_heads,
@@ -343,15 +343,17 @@ def hisparse_qsa_inputs(
             assert metadata.staged_input is not None
             prefill = metadata.hisparse_prefill
             assert prefill is not None
-            kv = cache.stage_prefill_rows(prefill.plan)
+            kv = cache.stage_prefill_rows(prefill)
             yield (
                 replace(rows[span], token_to_req=prefill.req_ids),
                 kv,
                 metadata.staged_input,
             )
         elif source is KVSource.DEVICE:
-            kv, table = cache.device_pages(metadata.num_reqs)
-            yield rows, kv, _resident_input(metadata, table, kv.shape[1])
+            resident = cache.device_pages()
+            table = resident.request_table(metadata.num_reqs)
+            kv = resident.view.cache
+            yield rows, kv, _resident_input(metadata, table, resident.view.block_size)
         else:
             pages = cache.hot_unit_pages()
             decode = rows[span]

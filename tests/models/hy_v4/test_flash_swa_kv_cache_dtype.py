@@ -149,7 +149,7 @@ def test_flash_hisparse_fp8_rejects_spec_decode(
     monkeypatch, kv_cache_dtype, num_speculative_tokens, mixed, raises
 ):
     def base_init(self, kv_cache_spec, layer_names, vllm_config, device):
-        self.topk_tokens_tensor = torch.zeros(1, dtype=torch.int32)
+        pass
 
     monkeypatch.setattr(FlashMLASparseMetadataBuilder, "__init__", base_init)
     config = _hisparse_config(True, kv_cache_dtype, num_speculative_tokens, mixed)

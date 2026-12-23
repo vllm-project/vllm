@@ -1452,7 +1452,17 @@ def test_hisparse_layer_mirror_only_inside_connector_step(monkeypatch):
     enqueue_row_dma.assert_not_called()
 
 
-def test_hisparse_cache_handles_join_index_groups_during_construction(monkeypatch):
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "row_width", "kv_dtype"),
+    [
+        ("fp8_ds_mla", 528, torch.uint8),
+        ("fp8_ds_mla", 656, torch.uint8),
+        ("bfloat16", 512, torch.bfloat16),
+    ],
+)
+def test_hisparse_cache_handles_join_index_groups_during_construction(
+    monkeypatch, kv_cache_dtype, row_width, kv_dtype
+):
     """Followers must not allocate duplicate runtime state before profiling."""
     monkeypatch.setattr(
         hisparse_runtime_module, "get_hisparse_backend", CUDAHiSparseBackend
@@ -1510,10 +1520,13 @@ def test_hisparse_cache_handles_join_index_groups_during_construction(monkeypatc
 
     def make_cache_handle(is_leader: bool):
         group, layer_index = index_group_builder.register_layer(
-            is_leader, config, row_width=8, kv_cache_dtype="bfloat16"
+            is_leader, config, row_width=row_width, kv_cache_dtype=kv_cache_dtype
         )
         assert isinstance(group, index_group_module.HiSparseMLAIndexGroup)
-        return group.cache(layer_index)
+        cache = group.cache(layer_index)
+        assert cache.runtime.row_width == row_width
+        assert cache.runtime.kv_dtype == kv_dtype
+        return cache
 
     first_leader = make_cache_handle(True)
     first_index_group = index_group_builder.current_group

@@ -487,10 +487,6 @@ class FlashMLASparseMetadataBuilder(
             cache_config.cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS
         )
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-        # Shape: [max_num_seqs], all elements = topk_tokens (constant for full-CG)
-        self.topk_tokens_tensor = torch.full(
-            (max_num_seqs,), self.topk_tokens, device=device, dtype=torch.int32
-        )
         # Shape: [max_num_seqs], all elements = max_model_len
         self.max_model_len_tensor = torch.full(
             (max_num_seqs,),
@@ -1141,9 +1137,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         if workspace is not None:
             prefill = fp8.prefill
             assert prefill is not None and metadata.hisparse_prefill is not None
-            plan = metadata.hisparse_prefill.plan
-            device, host = group.cache(self.index_group_index).prefill_sources(plan)
-            assert plan.gpu_row_ids is not None
+            cache = group.cache(self.index_group_index)
+            sources = cache.prefill_sources(metadata.hisparse_prefill)
             stream = self.prefill_stream
             ready = self.prefill_ready
 
@@ -1154,14 +1149,14 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 stream.wait_stream(torch.accelerator.current_stream())
                 with stream:
                     ops.cp_gather_and_upconvert_fp8_kv_cache(
-                        device,
+                        sources.device_cache,
                         kv,
                         chunk.block_table,
                         chunk.workspace_starts,
                         len(chunk.block_table),
-                        host_cache=host,
-                        host_row_ids=plan.row_ids,
-                        device_row_ids=plan.gpu_row_ids,
+                        host_cache=sources.host_cache,
+                        host_row_ids=sources.host_row_ids,
+                        device_row_ids=sources.device_row_ids,
                     )
                     ready.record(stream)
                 return kv

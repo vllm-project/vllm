@@ -66,7 +66,6 @@ class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         assert layer.topk_buffer_width is not None
         self.topk_tokens = layer.topk_buffer_width
-        self.topk_tokens_tensor.fill_(self.topk_tokens)
 
 
 class FlashSparseBackend(HYV4FlashMLASparseBackend):
