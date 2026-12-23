@@ -37,6 +37,9 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
 )
+from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
+from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     kv_cache_dtype_str_to_dtype,
@@ -542,6 +545,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 fused_quant_config,
             )
             del self.indexer.index_qk_proj
+        self.ag_gemm = get_ag_gemm(self.qkv_proj)
+        self.gemm_rs = get_gemm_rs(self.o_proj)
 
         # Shared across QSA layers (and with the MTP draft): each row's
         # selected compressed block IDs.
@@ -684,14 +689,24 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        """Under SP, `hidden_states` is this rank's token shard and the output is
+        reduce-scattered back to a shard."""
+        hc_sp_active = model.is_hc_sp_active()
+        if not hc_sp_active:
+            qkv, _ = self.qkv_proj(hidden_states)
+        elif self.fuse_indexer_projection:
+            qkv = self.ag_gemm(hidden_states, model.get_full_num_tokens())
+        else:
+            # Both qkv_proj and indexer.index_qk_proj read hidden_states.
+            hidden_states = sp_all_gather(hidden_states)[: model.get_full_num_tokens()]
+            qkv, _ = self.qkv_proj(hidden_states)
         if self.fuse_indexer_projection:
             qkv, projected_qk = qkv.split(
                 [2 * self.q_size + 2 * self.kv_size, self.index_qk_size], dim=-1
             )
         else:
             projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
-        num_tokens = hidden_states.shape[0]
+        num_tokens = qkv.shape[0]
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         assert gate is not None
         query = q.view(num_tokens, self.num_heads, self.head_dim)
@@ -708,7 +723,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             gate,
         )
         flat_output = attn_output.view(num_tokens, -1)
-        output, _ = self.o_proj(flat_output)
+        if hc_sp_active:
+            output = self.gemm_rs(flat_output)
+        else:
+            output, _ = self.o_proj(flat_output)
         return output
 
 
