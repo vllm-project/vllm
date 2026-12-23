@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 import torch
@@ -65,6 +65,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.molmo3 import Molmo3AdapterConfig, Molmo3Config
 from vllm.transformers_utils.processors.molmo3 import Molmo3Processor, _sample_times
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -92,6 +93,10 @@ from .utils import (
 )
 
 logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 # Unused pointing/segmentation grounding head weights in Molmo3 checkpoints.
 _GROUNDING_WEIGHT_PREFIXES = (
@@ -713,6 +718,62 @@ def _split_ff_proj(
             yield name, weight
 
 
+class Molmo3ModelState(DefaultModelState):
+    """Per-request bidirectional spans covering Molmo3's vision layout tokens."""
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        model: nn.Module,
+        encoder_cache: "EncoderCache | None",
+        device: torch.device,
+    ) -> None:
+        super().__init__(vllm_config, model, encoder_cache, device)
+        self._vision_token_ids = frozenset(
+            vllm_config.model_config.hf_config.vision_token_ids
+        )
+
+    def compute_mm_prefix_ranges(
+        self, new_req_data: "NewRequestData"
+    ) -> list[tuple[int, int]]:
+        if not new_req_data.mm_features:
+            return []
+        prompt_ids = new_req_data.prompt_token_ids
+        sliding_window = (
+            None
+            if self.mm_prefix_clamp_sliding_window
+            else self.model_config.get_sliding_window()
+        )
+        ranges: list[tuple[int, int]] = []
+        for mm_feature in new_req_data.mm_features:
+            pos = mm_feature.mm_position
+            if mm_feature.modality == "image":
+                spans = [(pos.offset, pos.offset + pos.length - 1)]
+            elif mm_feature.modality == "video":
+                if prompt_ids is None:
+                    spans = pos.extract_embeds_range()
+                else:
+                    spans = []
+                    run_start: int | None = None
+                    end_offset = pos.offset + pos.length
+                    for idx in range(pos.offset, end_offset):
+                        if prompt_ids[idx] in self._vision_token_ids:
+                            if run_start is None:
+                                run_start = idx
+                        elif run_start is not None:
+                            spans.append((run_start, idx - 1))
+                            run_start = None
+                    if run_start is not None:
+                        spans.append((run_start, end_offset - 1))
+            else:
+                continue
+            for start, end in spans:
+                if sliding_window is not None and (end - start + 1) > sliding_window:
+                    continue
+                ranges.append((start, end))
+        return ranges
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     Molmo3MultiModalProcessor,
     info=Molmo3ProcessingInfo,
@@ -757,6 +818,10 @@ class Molmo3ForConditionalGeneration(
         "gate_up_proj": ["gate_proj", "up_proj"],
         **Molmo3VisionBackbone.packed_modules_mapping,
     }
+
+    @staticmethod
+    def get_model_state_cls() -> type[Molmo3ModelState]:
+        return Molmo3ModelState
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:

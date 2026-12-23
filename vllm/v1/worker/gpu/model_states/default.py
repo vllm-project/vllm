@@ -5,12 +5,16 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     get_transferred_mrope_position_delta,
 )
-from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
+from vllm.model_executor.layers.attention import Attention
+from vllm.v1.attention.backends.utils import (
+    extract_mm_prefix_ranges,
+    normalize_mm_prefix_ranges,
+)
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -32,6 +36,8 @@ from vllm.v1.worker.utils import AttentionGroup
 
 class DefaultModelState(ModelState):
     supports_prompt_embeds = True
+    mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = None
+    mm_prefix_clamp_sliding_window: bool = False
 
     def __init__(
         self,
@@ -78,27 +84,47 @@ class DefaultModelState(ModelState):
             and uses_multimodal_pruning(self.model_config, model)
         )
 
-        # Per-request bidirectional MM ranges. Not kept in the encoder cache:
+        # Per-request bidirectional spans. Not kept in the encoder cache:
         # only the first PP rank has one, but every rank builds attn metadata.
         self.mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = None
+        self.mm_prefix_clamp_sliding_window = any(
+            layer.mm_prefix_clamp_sliding_window
+            for layer in get_layers_from_vllm_config(vllm_config, Attention).values()
+        )
         if (
             self.model_config.supports_multimodal_inputs
             and self.model_config.is_mm_prefix_lm
         ):
             self.mm_prefix_ranges = {}
 
+    def compute_mm_prefix_ranges(
+        self, new_req_data: NewRequestData
+    ) -> list[tuple[int, int]]:
+        return extract_mm_prefix_ranges(
+            new_req_data.mm_features,
+            sliding_window=self.model_config.get_sliding_window(),
+            clamp_sliding_window=self.mm_prefix_clamp_sliding_window,
+        )
+
+    def _get_batch_mm_prefix_ranges(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+    ) -> dict[int, list[tuple[int, int]]] | None:
+        if self.mm_prefix_ranges is None or cudagraph_mode == CUDAGraphMode.FULL:
+            return None
+        ranges = {
+            i: r
+            for i, req_id in enumerate(input_batch.req_ids)
+            if (r := self.mm_prefix_ranges.get(req_id))
+        }
+        return ranges or None
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         if self.mm_prefix_ranges is not None:
-            hf_text_config = self.model_config.hf_text_config
-            self.mm_prefix_ranges[new_req_data.req_id] = compute_mm_prefix_ranges(
-                [new_req_data.mm_features],
-                sliding_window=self.model_config.get_sliding_window(),
-                clamp_sliding_window=getattr(
-                    self.model, "mm_prefix_clamp_sliding_window", False
-                )
-                or getattr(hf_text_config, "mm_prefix_clamp_sliding_window", False),
-                span_pad=getattr(self.model, "mm_prefix_span_leading_pad_modulus", 0),
-            )[0]
+            self.mm_prefix_ranges[new_req_data.req_id] = normalize_mm_prefix_ranges(
+                self.compute_mm_prefix_ranges(new_req_data)
+            )
         if self.rope_state is not None:
             # `prompt_embeds` is a passthrough modality with no grid info, but
             # M-RoPE assumes per-feature grids. Filter it out.
@@ -260,12 +286,7 @@ class DefaultModelState(ModelState):
             max_seq_len = self.max_model_len
         else:
             max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
-        req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
-        if self.mm_prefix_ranges is not None:
-            req_doc_ranges = {
-                i: self.mm_prefix_ranges.get(req_id, [])
-                for i, req_id in enumerate(input_batch.req_ids)
-            }
+        req_doc_ranges = self._get_batch_mm_prefix_ranges(input_batch, cudagraph_mode)
         dcp_local_seq_lens_cpu_upper_bound = None
         if input_batch.pcp is not None:
             dcp_local_seq_lens_cpu_upper_bound = (

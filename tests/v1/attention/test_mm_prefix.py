@@ -15,15 +15,30 @@ auto-clearing those when `mask_mod` is set; leaving `causal=True` would
 short out the mask_mod on SM90 and clip bidirectional ranges on SM100.
 """
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
 
+from vllm.config import (
+    ModelConfig,
+    SchedulerConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
+from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.attention import Attention
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.platforms import current_platform
+from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.utils import (
     fill_mm_prefix_query_ranges,
+    normalize_mm_prefix_ranges,
 )
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheLayout
+from vllm.v1.request import Request
 
 
 def _fa4_available() -> bool:
@@ -188,6 +203,258 @@ def test_returns_none_when_no_range_covers_a_query_token():
     assert _query_ranges({0: [(1, 1)]}, query_lens=[4], seq_lens=[4]) is None
     # Decode rows: the query token is generated, so it is in no range.
     assert _query_ranges({0: [(1, 3)]}, query_lens=[1], seq_lens=[9]) is None
+
+
+def test_normalize_mm_prefix_ranges_valid_and_degenerate():
+    assert normalize_mm_prefix_ranges([]) == []
+    assert normalize_mm_prefix_ranges([(3, 3), (0, -1), (5, 2)]) == []
+    assert normalize_mm_prefix_ranges([(0, 3), (4, 4), (4, 7), (9, 8)]) == [
+        (0, 3),
+        (4, 7),
+    ]
+
+
+@pytest.mark.parametrize(
+    "ranges",
+    [[(-1, 4)], [(0, 5), (3, 8)], [(0, 5), (5, 8)], [(5, 8), (0, 3)]],
+    ids=["negative_start", "overlapping", "touching_endpoint", "unsorted"],
+)
+def test_normalize_mm_prefix_ranges_rejects_invalid(ranges):
+    with pytest.raises(ValueError):
+        normalize_mm_prefix_ranges(ranges)
+
+
+def _make_gemma3_vllm_config(
+    tmp_path, *, sliding_window: int | None = None
+) -> VllmConfig:
+    from transformers import Gemma3Config
+
+    Gemma3Config(
+        architectures=["Gemma3ForConditionalGeneration"],
+        text_config={
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "num_hidden_layers": 1,
+            "head_dim": 16,
+            "sliding_window": sliding_window or 32,
+        },
+        vision_config={
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 1,
+            "image_size": 14,
+            "patch_size": 14,
+        },
+    ).save_pretrained(tmp_path)
+    return VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), max_model_len=32),
+        scheduler_config=SchedulerConfig(
+            is_encoder_decoder=False,
+            max_num_seqs=4,
+            max_num_batched_tokens=32,
+            max_model_len=32,
+        ),
+    )
+
+
+def _make_new_req_data(
+    req_id: str,
+    mm_features: list[MultiModalFeatureSpec] | None = None,
+    prompt_token_ids: list[int] | None = None,
+) -> NewRequestData:
+    req = Request(
+        request_id=req_id,
+        prompt_token_ids=list(range(16))
+        if prompt_token_ids is None
+        else prompt_token_ids,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        mm_features=mm_features,
+    )
+    return NewRequestData.from_request(req, ([0],), req.prefill_token_ids)
+
+
+def _mm_spec(
+    modality: str, offset: int, length: int, is_embed: torch.Tensor | None = None
+) -> MultiModalFeatureSpec:
+    return MultiModalFeatureSpec(
+        data=None,
+        modality=modality,
+        identifier=f"{modality}-{offset}",
+        mm_position=PlaceholderRange(offset=offset, length=length, is_embed=is_embed),
+    )
+
+
+@pytest.mark.parametrize("backend", ["gpu", "cpu"])
+def test_default_model_state_bidirectional_ranges_and_layer_clamp(tmp_path, backend):
+    from vllm.v1.worker.cpu.input_batch import InputBatch as CPUInputBatch
+    from vllm.v1.worker.cpu.input_batch import InputBuffers as CPUInputBuffers
+    from vllm.v1.worker.cpu.model_states.default import (
+        DefaultModelState as CPUDefaultModelState,
+    )
+    from vllm.v1.worker.gpu.input_batch import InputBatch as GPUInputBatch
+    from vllm.v1.worker.gpu.input_batch import InputBuffers as GPUInputBuffers
+    from vllm.v1.worker.gpu.model_states.default import (
+        DefaultModelState as GPUDefaultModelState,
+    )
+
+    state_cls, batch_cls, buf_cls = (
+        (GPUDefaultModelState, GPUInputBatch, GPUInputBuffers)
+        if backend == "gpu"
+        else (CPUDefaultModelState, CPUInputBatch, CPUInputBuffers)
+    )
+    config = _make_gemma3_vllm_config(tmp_path, sliding_window=6)
+    req = _make_new_req_data(
+        "req-0",
+        [
+            _mm_spec("image", 1, 5, torch.tensor([True, False, True, True, True])),
+            _mm_spec("image", 7, 8),
+        ],
+    )
+
+    # Without a clamping Attention layer, wide spans drop and (1, 1) normalizes out.
+    state = state_cls(config, torch.nn.Module(), None, torch.device("cpu"))
+    assert not state.mm_prefix_clamp_sliding_window
+    state.add_request(0, req)
+    assert state.mm_prefix_ranges == {"req-0": [(3, 5)]}
+
+    batch = replace(
+        batch_cls.make_dummy(2, 2, buf_cls(2, 2, torch.device("cpu"))),
+        req_ids=["req-0", "text-only"],
+    )
+    if isinstance(state, GPUDefaultModelState):
+        assert isinstance(batch, GPUInputBatch)
+        assert state._get_batch_mm_prefix_ranges(batch, CUDAGraphMode.NONE) == {
+            0: [(3, 5)]
+        }
+        assert state._get_batch_mm_prefix_ranges(batch, CUDAGraphMode.FULL) is None
+        state.remove_request("req-0")
+        assert state._get_batch_mm_prefix_ranges(batch, CUDAGraphMode.NONE) is None
+    else:
+        assert isinstance(batch, CPUInputBatch)
+        assert state._get_batch_mm_prefix_ranges(batch) == {0: [(3, 5)]}
+        state.remove_request("req-0")
+        assert state._get_batch_mm_prefix_ranges(batch) is None
+
+    # A clamping Attention layer preserves spans wider than sliding_window.
+    with set_current_vllm_config(config):
+        Attention(
+            num_heads=4,
+            head_size=16,
+            scale=0.25,
+            prefix="layers.0.attn",
+            mm_prefix_clamp_sliding_window=True,
+        )
+    clamped = state_cls(config, torch.nn.Module(), None, torch.device("cpu"))
+    assert clamped.mm_prefix_clamp_sliding_window
+    clamped.add_request(0, req)
+    assert clamped.mm_prefix_ranges == {"req-0": [(3, 5), (7, 14)]}
+
+    # Subclass override still goes through normalize_mm_prefix_ranges.
+    class _BadGPUState(GPUDefaultModelState):
+        def compute_mm_prefix_ranges(self, new_req_data):
+            return [(2, 5), (4, 7)]
+
+    class _BadCPUState(CPUDefaultModelState):
+        def compute_mm_prefix_ranges(self, new_req_data):
+            return [(2, 5), (4, 7)]
+
+    bad_cls = _BadGPUState if backend == "gpu" else _BadCPUState
+    bad = bad_cls(config, torch.nn.Module(), None, torch.device("cpu"))
+    with pytest.raises(ValueError, match="non-overlapping"):
+        bad.add_request(0, _make_new_req_data("bad"))
+
+
+def test_molmo3_bidirectional_ranges_images_and_video(tmp_path):
+    from vllm.model_executor.models.molmo3 import (
+        Molmo3ModelState,
+        _build_image_tokens,
+    )
+    from vllm.transformers_utils.configs.molmo3 import Molmo3Config
+
+    cfg = Molmo3Config(architectures=["Molmo3ForConditionalGeneration"])
+    cfg.save_pretrained(tmp_path)
+    vllm_cfg = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), max_model_len=64, skip_tokenizer_init=True
+        ),
+        scheduler_config=SchedulerConfig(
+            is_encoder_decoder=False,
+            max_num_seqs=4,
+            max_num_batched_tokens=64,
+            max_model_len=64,
+        ),
+    )
+    state = Molmo3ModelState(vllm_cfg, torch.nn.Module(), None, torch.device("cpu"))
+    assert state.mm_prefix_ranges is not None
+    emb_ids = {cfg.image_patch_id, cfg.image_low_res_id}
+
+    img0 = _build_image_tokens((1, 2, 2, 2), cfg)
+    img1 = _build_image_tokens((1, 1, 2, 1), cfg)
+    off0, off1 = 2, 2 + len(img0) + 3
+    f0 = _mm_spec("image", off0, len(img0), torch.tensor([t in emb_ids for t in img0]))
+    f1 = _mm_spec("image", off1, len(img1), torch.tensor([t in emb_ids for t in img1]))
+    # is_embed stays fragmented across layout tokens; ModelState emits 1 span/image.
+    assert len(f0.mm_position.extract_embeds_range()) == 3
+    state.add_request(
+        0, _make_new_req_data("imgs", [f0, f1], [10, 11, *img0, 12, 13, 14, *img1, 15])
+    )
+    assert state.mm_prefix_ranges["imgs"] == [
+        (off0, off0 + len(img0) - 1),
+        (off1, off1 + len(img1) - 1),
+    ]
+
+    # Mixed image + video: timestamps split frames, <frame_end> joins last frame,
+    # and lone <frame_start> is dropped by normalization.
+    frame = [cfg.image_patch_id] * 4
+    vid = [
+        cfg.frame_start_token_id,
+        20,
+        21,
+        *frame,
+        22,
+        23,
+        *frame,
+        cfg.frame_end_token_id,
+    ]
+    v_off = 2 + len(img0) + 2
+    mixed_req = _make_new_req_data(
+        "mixed",
+        [f0, _mm_spec("video", v_off, len(vid))],
+        [10, 11, *img0, 12, 13, *vid, 14],
+    )
+    f0_s, f1_s = v_off + 3, v_off + 3 + len(frame) + 2
+    state.add_request(1, mixed_req)
+    assert state.mm_prefix_ranges["mixed"] == [
+        (off0, off0 + len(img0) - 1),
+        (f0_s, f0_s + 3),
+        (f1_s, v_off + len(vid) - 1),
+    ]
+
+
+def test_deepseek_v4_vl_model_state_pad_modulus(tmp_path):
+    from vllm.models.deepseek_v4.common.vl_model import DeepseekV4VLModelState
+
+    state = DeepseekV4VLModelState(
+        _make_gemma3_vllm_config(tmp_path, sliding_window=4),
+        torch.nn.Module(),
+        None,
+        torch.device("cpu"),
+    )
+    assert state.mm_prefix_ranges is not None
+    for offset, expected_start in [(4, 7), (5, 7), (6, 7), (7, 7), (8, 11)]:
+        state.add_request(
+            0,
+            _make_new_req_data(
+                f"dsv4-{offset}", [_mm_spec("image", offset, 10)], list(range(30))
+            ),
+        )
+        assert state.mm_prefix_ranges[f"dsv4-{offset}"] == [
+            (expected_start, offset + 9)
+        ]
 
 
 # --------------------------------------------------------------------------- #
