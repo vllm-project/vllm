@@ -1454,6 +1454,10 @@ class SamplingParams(
         # roundtrip serialization/deserialization won't fail.
         self.structured_outputs.__post_init__()
 
+        # MessagePack, the engine transport, cannot carry integers beyond 64 bits.
+        if isinstance(self.structured_outputs.json, dict):
+            self.structured_outputs.json = json_mod.dumps(self.structured_outputs.json)
+
     def __repr__(self) -> str:
         return (
             f"SamplingParams(n={self.n}, "
