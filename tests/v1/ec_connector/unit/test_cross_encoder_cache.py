@@ -6,8 +6,7 @@ import gc
 import threading
 import time
 import weakref
-from concurrent.futures import Future
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -200,6 +199,7 @@ def test_native_io_owners(backend, operation):
     )
     assert backend._enqueue_save("a", tensor)
     future = backend._pending["a"][0]
+    backend.submit_deferred(["a"])
     with pytest.raises(store_client.EmbeddingStoreError):
         future.result(timeout=5)
     del tensor
@@ -231,30 +231,29 @@ def test_native_io_owners(backend, operation):
 @pytest.mark.parametrize("rejected", [False, True])
 def test_shared_storage_budget_is_released_after_last_publication(backend, rejected):
     batch = torch.arange(16, dtype=torch.float32).view(4, 4)
-    first: Future[None] = Future()
-    last: Future[None] = Future()
-    separate: Future[None] = Future()
     backend.max_pending_bytes = batch.nbytes
-    with patch.object(backend._executor, "submit", side_effect=[first, last, separate]):
-        assert backend._enqueue_save("a", batch[:2])
-        assert backend._enqueue_save("b", batch[2:])
-        assert backend._pending_bytes == batch.nbytes
-        assert not backend._enqueue_save("a", batch[:2])
-        if rejected:
-            first.set_exception(store_client.EmbeddingStoreOperationError("rejected"))
-        else:
-            first.set_result(None)
-        backend.reap()
-        assert backend._pending_bytes == batch.nbytes
-        assert not backend._enqueue_save("c", torch.ones(2, 2))
-        last.set_result(None)
-        backend.reap()
-        assert backend._pending_bytes == 0
-        assert backend._enqueue_save("c", torch.ones(2, 2))
-        assert backend._pending_bytes == 16
-        separate.set_result(None)
-        backend.reap()
-        assert backend._pending_bytes == 0
+    assert backend._enqueue_save("a", batch[:2])
+    assert backend._enqueue_save("b", batch[2:])
+    first = backend._pending["a"][0]
+    last = backend._pending["b"][0]
+    assert backend._pending_bytes == batch.nbytes
+    assert not backend._enqueue_save("a", batch[:2])
+    if rejected:
+        first.set_exception(store_client.EmbeddingStoreOperationError("rejected"))
+    else:
+        first.set_result(None)
+    backend.reap()
+    assert backend._pending_bytes == batch.nbytes
+    assert not backend._enqueue_save("c", torch.ones(2, 2))
+    last.set_result(None)
+    backend.reap()
+    assert backend._pending_bytes == 0
+    assert backend._enqueue_save("c", torch.ones(2, 2))
+    assert backend._pending_bytes == 16
+    separate = backend._pending["c"][0]
+    separate.set_result(None)
+    backend.reap()
+    assert backend._pending_bytes == 0
 
 
 def _store_request(request_id, expected):
@@ -875,7 +874,7 @@ def test_shared_put_pool_keeps_bytes_until_both_readers_finish(result, partial):
     native = SharedStore()
     client = store_client.MooncakeEmbeddingStoreClient(native)
     publisher = store_backend.MooncakeEmbeddingStoreBackend(
-        client, KEY, max_pending_bytes=1024, defer_saves=True
+        client, KEY, max_pending_bytes=1024
     )
     pool = ProducerMemoryPool(512, Transfer())
     values = [
@@ -1118,7 +1117,6 @@ def test_put_pool_quota_preserves_p2p_and_releases_only_safe_puts(result):
         client,
         KEY,
         max_pending_bytes=1024,
-        defer_saves=True,
         max_put_pool_bytes=256,
     )
     pool = ProducerMemoryPool(512, Transfer())
@@ -1236,7 +1234,6 @@ def test_pending_item_limit_is_opt_in(limit):
         KEY,
         max_pending_bytes=1024,
         max_pending_items=parsed.store_max_pending_items,
-        defer_saves=True,
     )
     outputs = {str(i): SPEC for i in range(33)}
     try:

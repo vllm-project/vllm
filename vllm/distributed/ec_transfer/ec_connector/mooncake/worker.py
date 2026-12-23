@@ -224,7 +224,6 @@ class ECMooncakeWorker:
                 namespace,
                 max_pending_items=max_items,
                 max_pending_bytes=max_bytes,
-                defer_saves=self.is_producer,
                 max_put_pool_bytes=self._max_put_pool_bytes,
             )
             if self.is_producer:
