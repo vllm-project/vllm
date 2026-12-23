@@ -2368,10 +2368,9 @@ guide: |
     --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"engine_ttl":0}}'
   ```
 
-  - `VLLM_ENGINE_READY_TIMEOUT_S=3600`: with data parallel, each API server
-    waits this long for its engines to start (default 600 s). A cold prefill
-    start (JIT builds, CUDA graph capture, FlashInfer autotune) takes longer
-    than 10 minutes.
+  - `VLLM_ENGINE_READY_TIMEOUT_S=3600`: a cold prefill start (JIT builds,
+    CUDA graph capture, FlashInfer autotune) takes longer than 10 minutes, so
+    each API server waits up to an hour for its engines.
   - `--max-num-seqs` is per DP rank. The decode CUDA graphs cover 28 requests
     of 1 + 7 tokens (224).
   - `--watermark 0.05` keeps 5% of the decode KV cache free when admitting
