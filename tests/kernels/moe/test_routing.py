@@ -1171,3 +1171,27 @@ def test_eplb_map_num_unpadded_tokens(
 
     exp_load = torch.tensor(expected_load, dtype=torch.int32, device=DEVICE)
     torch.testing.assert_close(load, exp_load)
+
+
+def test_eplb_map_sequence_parallel_unpadded_token_offset():
+    l2p = torch.tensor([[0], [1]], dtype=torch.int64, device=DEVICE)
+    replica_count = torch.ones(2, dtype=torch.int64, device=DEVICE)
+    load = torch.zeros(2, dtype=torch.int32, device=DEVICE)
+    record_enabled = torch.tensor(True, dtype=torch.bool, device=DEVICE)
+    topk_ids = torch.tensor([[0], [1]], dtype=torch.int32, device=DEVICE)
+    num_unpadded_tokens = torch.tensor(3, dtype=torch.int32, device=DEVICE)
+
+    output = eplb_map_to_physical_and_record(
+        topk_ids=topk_ids,
+        expert_load_view=load,
+        logical_to_physical_map=l2p,
+        logical_replica_count=replica_count,
+        record_enabled=record_enabled,
+        num_unpadded_tokens=num_unpadded_tokens,
+        token_offset=2,
+    )
+
+    torch.testing.assert_close(output, topk_ids)
+    torch.testing.assert_close(
+        load, torch.tensor([1, 0], dtype=torch.int32, device=DEVICE)
+    )

@@ -1357,6 +1357,7 @@ def test_load_model_isolates_weights_and_runtime_contexts(monkeypatch):
 
 
 def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
+    from vllm.config import ParallelConfig
     from vllm.config.compilation import CompilationMode
     from vllm.v1.worker.gpu import model_runner as mrv2
 
@@ -1378,14 +1379,21 @@ def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
 
     runner = object.__new__(mrv2.GPUModelRunner)
     runner.vllm_config = SimpleNamespace(
-        load_config=SimpleNamespace(), model_config=None
+        load_config=SimpleNamespace(),
+        model_config=None,
+        parallel_config=ParallelConfig(),
+        expert_load_stats_config=None,
     )
+    runner.device = torch.device("cpu")
     runner.load_config = runner.vllm_config.load_config
     runner.lora_config = None
     runner.use_aux_hidden_state_outputs = False
     runner.speculator = None
     runner.compilation_config = SimpleNamespace(mode=CompilationMode.NONE)
-    runner.eplb = SimpleNamespace(prepare_load=lambda: None)
+    runner.eplb = SimpleNamespace(
+        stats_settings=None,
+        prepare_load=lambda _load_state, _stats_metadata: None,
+    )
     runner.jit_warmup_registry = SimpleNamespace(activate=nullcontext)
     runner._init_runtime_state = lambda **kwargs: events.append("init_runtime")
 

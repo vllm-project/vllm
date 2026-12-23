@@ -44,6 +44,7 @@ from vllm.v1.worker.gpu.async_utils import async_copy_to_np
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
+from vllm.v1.worker.gpu.eplb_utils import EPLBController
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
@@ -52,15 +53,42 @@ from vllm.v1.worker.gpu.spec_decode.standalone_ar import speculator as ar_module
 from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 
 
+def test_zero_token_dp_call_without_stats_skips_unpaired_eplb_step(monkeypatch):
+    finish_eplb = Mock()
+    monkeypatch.setattr(model_runner_module, "finish_eplb_step_no_forward", finish_eplb)
+    runner = Mock(
+        parallel_config=ParallelConfig(data_parallel_size=2),
+        expert_load_stats=None,
+        encoder_cache=None,
+        aux_output_connector=None,
+    )
+    output = object()
+    runner.kv_connector.add_kv_checksums.side_effect = lambda result: result
+    runner.kv_connector.no_forward.return_value = None
+    runner.draft_tokens_handler.begin_step.return_value = None
+    runner._merge_ec_connector_no_forward.return_value = output
+    scheduler_output = SchedulerOutput.make_empty()
+
+    result = GPUModelRunner.execute_model(runner, scheduler_output)
+
+    assert result is output
+    runner.kv_connector.no_forward.assert_called_once_with(scheduler_output)
+    finish_eplb.assert_not_called()
+
+
 @pytest.mark.parametrize("eligible,expected_bound", [(True, 8), (False, None)])
 def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bound):
     """A decode-eligible prompt tail must not lose its varlen graph bound."""
+    parallel_config = ParallelConfig()
     runner = Mock(
         lora_config=None,
         aux_output_connector=None,
         encoder_cache=None,
         pcp_manager=None,
         is_encoder_decoder=False,
+        parallel_config=parallel_config,
+        expert_load_stats=None,
+        eplb=EPLBController(parallel_config, torch.device("cpu")),
     )
     runner.gather_batch_req_state.return_value = (
         SimpleNamespace(num_tokens=8, has_prefill=True, decode_graph_eligible=eligible),
@@ -99,10 +127,14 @@ def test_idle_dp_dummy_batch_respects_max_model_len(
     """An idle DP rank schedules one dummy request, which the DP sync pads to
     the token count its peers agreed on. Kept as one request past
     max_model_len, its attention reads past its block-table row."""
+    parallel_config = ParallelConfig()
     runner = Mock(
         lora_config=None,
         is_encoder_decoder=False,
         pcp_manager=None,
+        parallel_config=parallel_config,
+        expert_load_stats=None,
+        eplb=EPLBController(parallel_config, torch.device("cpu")),
         max_model_len=max_model_len,
         max_num_reqs=max_num_reqs,
         input_buffers=InputBuffers(
@@ -167,7 +199,10 @@ def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
         post_forward=Mock(return_value=None),
         add_kv_checksums=lambda output: output,
     )
-    runner.eplb = SimpleNamespace(step=Mock())
+    parallel_config = ParallelConfig()
+    runner.parallel_config = parallel_config
+    runner.expert_load_stats = None
+    runner.eplb = EPLBController(parallel_config, torch.device("cpu"))
     runner.execute_model_state = ExecuteModelState(
         input_batch=local_batch,
         attn_metadata=None,

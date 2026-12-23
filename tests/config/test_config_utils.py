@@ -18,6 +18,7 @@ from tests.config_utils import create_test_model_config, create_test_vllm_config
 from vllm.config import (
     CacheConfig,
     CompilationConfig,
+    ExpertLoadStatsConfig,
     FaultToleranceConfig,
     KernelConfig,
     LoRAConfig,
@@ -82,6 +83,26 @@ def test_hash_factors_deterministic():
     assert hash_factors(factors_reordered) == hash1
     assert len(hash1) == 64
     assert all(c in "0123456789abcdef" for c in hash1)
+
+
+def test_expert_load_stats_enabled_changes_compile_hash():
+    disabled = VllmConfig()
+    explicit_disabled = VllmConfig(expert_load_stats_config=ExpertLoadStatsConfig())
+    enabled = VllmConfig(
+        expert_load_stats_config=ExpertLoadStatsConfig(enabled=True, log_interval=1)
+    )
+    enabled_with_other_cadence = VllmConfig(
+        expert_load_stats_config=ExpertLoadStatsConfig(
+            enabled=True, log_interval=17, window_size=8
+        )
+    )
+
+    def compile_hash(config: VllmConfig) -> str:
+        return hash_factors(config.compile_factors(include_version=False))
+
+    assert compile_hash(disabled) == compile_hash(explicit_disabled)
+    assert compile_hash(enabled) != compile_hash(disabled)
+    assert compile_hash(enabled) == compile_hash(enabled_with_other_cadence)
 
 
 @pytest.mark.parametrize(

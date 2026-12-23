@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tests.utils import multi_gpu_test
 from vllm.config.load import LoadConfig
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
@@ -95,12 +96,319 @@ def _make_experts(**kwargs) -> DeepGemmMegaMoEExperts:
     return DeepGemmMegaMoEExperts(vllm_config, **kwargs)
 
 
+def _native_megamoe_stats_registration_worker(rank: int, init_method: str) -> None:
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
+    from vllm.config.expert_load import ExpertLoadStatsConfig
+    from vllm.config.utils import hash_config_cached
+    from vllm.distributed import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        ensure_model_parallel_initialized,
+        get_tp_group,
+    )
+    from vllm.distributed.expert_load import ExpertLoadState
+    from vllm.distributed.parallel_state import init_distributed_environment
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        DeepGemmMegaMoEExperts,
+        MegaMoEActivation,
+    )
+    from vllm.v1.worker.expert_load_stats import (
+        ExpertLoadStats,
+        ExpertLoadStatsGroup,
+    )
+
+    world_size = 2
+    dist.init_process_group(
+        "nccl",
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    stats = None
+    stats_group = None
+    try:
+        torch.accelerator.set_device_index(rank)
+        device = torch.device("cuda", rank)
+        native_config = VllmConfig(
+            expert_load_stats_config=ExpertLoadStatsConfig(
+                enabled=True, log_interval=1
+            ),
+            parallel_config=ParallelConfig(
+                tensor_parallel_size=world_size,
+                enable_expert_parallel=True,
+                enable_eplb=True,
+                is_moe_model=True,
+                all2all_backend="allgather_reducescatter",
+            ),
+        )
+        native_model_config = SimpleNamespace(
+            model="native-test",
+            is_moe=True,
+            get_num_experts=lambda: 4,
+            compile_factors=lambda: {},
+            sleep_mode_offload_cudagraph=False,
+        )
+        native_config.model_config = native_model_config
+        with set_current_vllm_config(native_config):
+            init_distributed_environment(local_rank=rank)
+            ensure_model_parallel_initialized(world_size, 1)
+            metadata = ExpertLoadStats.create_metadata_owner(native_config)
+            assert metadata is not None
+            metadata.register_model(
+                hash_config_cached(native_model_config), None, world_size, 2, 1, 4
+            )
+            with (
+                torch.accelerator.device_index(rank),
+                patch(
+                    "vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe."
+                    "check_deep_gemm_mega_moe_supported",
+                    lambda *args: None,
+                ),
+            ):
+                experts = DeepGemmMegaMoEExperts(
+                    native_config,
+                    num_experts=4,
+                    num_local_experts=2,
+                    experts_start_idx=rank * 2,
+                    num_logical_experts=4,
+                    top_k=2,
+                    hidden_size=128,
+                    intermediate_size=128,
+                    activation=MegaMoEActivation(),
+                    weight_format=MEGA_MOE_MXFP4,
+                    expert_load_sp_size=world_size,
+                    prefix="model.layers.3.moe.experts",
+                )
+                mismatched_width = DeepGemmMegaMoEExperts(
+                    native_config,
+                    num_experts=4 if rank == 0 else 6,
+                    num_local_experts=2 if rank == 0 else 3,
+                    experts_start_idx=rank * (2 if rank == 0 else 3),
+                    num_logical_experts=4,
+                    top_k=2,
+                    hidden_size=128,
+                    intermediate_size=128,
+                    activation=MegaMoEActivation(),
+                    weight_format=MEGA_MOE_MXFP4,
+                    expert_load_sp_size=1,
+                    prefix="model.layers.4.moe.experts",
+                )
+                mismatched_layers = [experts]
+                if rank == 1:
+                    mismatched_layers.append(
+                        DeepGemmMegaMoEExperts(
+                            native_config,
+                            num_experts=4,
+                            num_local_experts=2,
+                            experts_start_idx=rank * 2,
+                            num_logical_experts=4,
+                            top_k=2,
+                            hidden_size=128,
+                            intermediate_size=128,
+                            activation=MegaMoEActivation(),
+                            weight_format=MEGA_MOE_MXFP4,
+                            expert_load_sp_size=1,
+                            prefix="model.layers.5.moe.experts",
+                        )
+                    )
+
+            assert not ExpertLoadStats.agree_registration_layout(
+                torch.nn.ModuleList([mismatched_width]), "draft", required=False
+            )
+            assert not ExpertLoadStats.agree_registration_layout(
+                torch.nn.ModuleList(mismatched_layers), "draft", required=False
+            )
+
+            assert (
+                ExpertLoadStats.create_optional(
+                    native_config,
+                    torch.nn.ModuleList([experts]),
+                    device,
+                    attempted=True,
+                    model_role="draft",
+                )
+                is None
+            )
+
+            load_owner = ExpertLoadState(device, history_size=0)
+            load_state = load_owner.add_model(1, 4)
+            load_buffer = load_state.current_buffer
+            experts.set_eplb_state(
+                0,
+                load_buffer,
+                torch.arange(4, device=device).view(1, 4, 1),
+                torch.ones((1, 4), dtype=torch.int64, device=device),
+            )
+            experts.eplb_state.expert_load_state = load_state
+            stats = ExpertLoadStats.create(
+                native_config,
+                torch.nn.ModuleList([experts]),
+                device,
+                map_metadata_owner=metadata,
+            )
+            assert stats is not None
+            assert get_tp_group().rank_in_group == rank
+            assert stats.shared_count_observers == [True]
+            stats.warmup()
+            stats_group = ExpertLoadStatsGroup([stats])
+            stats_group.active = True
+            stats_group.begin_step(4)
+            rank_summary = torch.zeros(
+                (1, world_size), dtype=torch.int64, device=device
+            )
+            stage_rank_summary = stats.reporter._stage_rank_summary
+
+            def capture_rank_summary(*args, **kwargs):
+                stage_rank_summary(*args, **kwargs)
+                if rank == 0:
+                    rank_summary.copy_(args[0])
+
+            stats.reporter._stage_rank_summary = capture_rank_summary
+            load_buffer[0].copy_(
+                torch.tensor(
+                    [1, 2, 0, 0] if rank == 0 else [0, 0, 3, 4],
+                    dtype=torch.int32,
+                    device=device,
+                )
+            )
+            stats_group.finish_step()
+            assert stats.report_snapshot.shape == (1, 1, 4)
+            if rank == 0:
+                torch.testing.assert_close(
+                    rank_summary,
+                    torch.tensor([[3, 7]], dtype=torch.int64, device=device),
+                )
+    finally:
+        if stats_group is not None:
+            stats_group.close()
+        elif stats is not None:
+            stats.close()
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.distributed
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.distributed.is_nccl_available(),
+    reason="CUDA and NCCL required",
+)
+def test_native_megamoe_stats_registration():
+    import torch.multiprocessing as mp
+
+    from vllm.utils.network_utils import get_open_port
+
+    if not is_deep_gemm_supported():
+        pytest.skip("DeepGEMM MegaMoE is unavailable")
+    port = get_open_port()
+    init_method = f"tcp://127.0.0.1:{port}"
+    mp.spawn(
+        _native_megamoe_stats_registration_worker,
+        args=(init_method,),
+        nprocs=2,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("target_eplb_enabled", [False, True])
+def test_expert_load_stats_records_standalone_mega_moe(dist_init, target_eplb_enabled):
+    if target_eplb_enabled and torch.accelerator.device_count() < 2:
+        pytest.skip("PCP=2 stats registration requires two visible GPUs")
+
+    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.config.expert_load import ExpertLoadStatsConfig
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+        bind_routed_experts_capturer,
+    )
+    from vllm.v1.worker.expert_load_stats import ExpertLoadStats
+
+    device = torch.device("cuda")
+    with device:
+        experts = _make_experts(
+            num_experts=4,
+            num_local_experts=4,
+            experts_start_idx=0,
+            num_logical_experts=4,
+            top_k=2,
+            hidden_size=128,
+            intermediate_size=128,
+            prefix="model.layers.0.moe.experts",
+        )
+
+    vllm_config = VllmConfig(
+        expert_load_stats_config=ExpertLoadStatsConfig(enabled=True, log_interval=1),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            prefill_context_parallel_size=2 if target_eplb_enabled else 1,
+            enable_expert_parallel=True,
+            enable_eplb=target_eplb_enabled,
+            is_moe_model=True,
+            all2all_backend="deepep_high_throughput",
+        ),
+    )
+
+    model = torch.nn.ModuleList([experts])
+    if target_eplb_enabled:
+        stats = ExpertLoadStats.create_optional(
+            vllm_config,
+            model,
+            device,
+            attempted=True,
+            model_role="draft",
+        )
+    else:
+        stats = ExpertLoadStats.create(vllm_config, model, device)
+
+    assert stats is not None
+    assert stats.model_role == ("draft" if target_eplb_enabled else "target")
+    assert stats.shared_counts == [None]
+    assert experts.capture_fn is None
+    assert experts.expert_load_stats_fn is not None
+    assert stats.slot_owners[0].tolist() == [0, 0, 0, 0]
+
+    class Capturer:
+        def __init__(self):
+            self.rows = []
+
+        def capture(self, layer_id, topk_ids):
+            self.rows.append((layer_id, topk_ids.clone()))
+
+    capturer = Capturer()
+    bind_routed_experts_capturer(torch.nn.ModuleList([experts]), capturer)
+    assert experts.capture_fn is not None
+    stats.warmup()
+    stats.active = True
+    stats.begin_step(2)
+    topk_ids = torch.tensor([[0, 1], [3, 3]], dtype=torch.int64, device=device)
+    experts.capture_fn(topk_ids)
+    experts.expert_load_stats_fn(topk_ids)
+    assert len(capturer.rows) == 1
+    assert capturer.rows[0][0] == 0
+    torch.testing.assert_close(capturer.rows[0][1], topk_ids)
+    torch.testing.assert_close(
+        stats.counts[0],
+        torch.tensor([1, 1, 0, 2], dtype=stats.counts.dtype, device=device),
+    )
+    stats.abort_step()
+    stats.close()
+    assert experts.expert_load_stats_fn is None
+    assert experts.capture_fn is not None
+
+
 def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
     """Routed-experts capture sees logical ids; staging maps them with EPLB."""
     experts = DeepGemmMegaMoEExperts.__new__(DeepGemmMegaMoEExperts)
     torch.nn.Module.__init__(experts)
     monkeypatch.setattr(experts, "_synchronize_first_launch", lambda: None)
     experts.prefix = "model.layers.3.ffn.experts"
+    experts.expert_load_stats_fn = None
     experts.max_num_tokens = 4
     experts.num_shared_experts = 0
     experts.shared_spec = None
@@ -118,6 +426,7 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
         ),
     )
     experts.capture_fn = None
+    experts.expert_load_sp_rank = 0
     experts.eplb_state = SimpleNamespace(
         logical_to_physical_map=torch.empty(1),
         expert_load_view=torch.empty(1),
@@ -128,9 +437,17 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
 
     topk_ids = torch.tensor([[1, 2], [3, 4]])
     captured: list[tuple[int, torch.Tensor]] = []
+    callback_order = []
+    experts.expert_load_stats_fn = lambda ids: callback_order.append(("stats", ids))
+
+    class Capturer:
+        def capture(self, layer_id, ids):
+            captured.append((layer_id, ids))
+            callback_order.append(("capture", ids))
+
     bind_routed_experts_capturer(
         SimpleNamespace(modules=lambda: [experts]),
-        SimpleNamespace(capture=lambda layer_id, ids: captured.append((layer_id, ids))),
+        Capturer(),
     )
 
     class StagingReached(Exception):
@@ -138,6 +455,7 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
 
     def stage(hidden_states, topk_weights, ids, *args, eplb_state, **kwargs):
         assert captured == [(3, topk_ids)]
+        assert callback_order == [("capture", topk_ids), ("stats", topk_ids)]
         assert ids is topk_ids
         assert eplb_state is experts.eplb_state
         raise StagingReached
@@ -1239,9 +1557,18 @@ def test_prepare_megamoe_inputs_is_bitwise_exact(num_tokens, hidden_size, hidden
 
 @requires_sm100
 @pytest.mark.parametrize("nvfp4", [False, True])
-@pytest.mark.parametrize("num_tokens", [7, 100])
+@pytest.mark.parametrize(
+    "num_tokens, num_unpadded_tokens, token_offset",
+    [(7, 4, 0), (100, 97, 0), (4, 5, 4)],
+)
+@pytest.mark.parametrize("use_padding_mask", [False, True])
 def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
-    monkeypatch, nvfp4, num_tokens
+    monkeypatch,
+    nvfp4,
+    num_tokens,
+    num_unpadded_tokens,
+    token_offset,
+    use_padding_mask,
 ):
     """Fused EPLB staging maps each routed id to a replica of its logical expert
     and records unpadded load, and a replayed graph sees map and record-flag
@@ -1255,7 +1582,11 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
     ids = ids.int()
     ids[1, 0], ids[2, 0] = -1, 8
     weights = torch.rand(num_tokens, top_k, device=device)
-    padding = torch.arange(num_tokens, device=device) % 11 == 0
+    padding = (
+        torch.arange(num_tokens, device=device) >= num_unpadded_tokens - token_offset
+        if token_offset
+        else torch.arange(num_tokens, device=device) % 11 == 0
+    )
     replicas = torch.tensor([1, 2, 3, 1, 1, 1, 1, 1])
     num_physical = int(replicas.sum())
     mapping, counts = compute_logical_maps(
@@ -1265,7 +1596,7 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
     mapping = F.pad(mapping, (0, 2), value=-1)
     num_unpadded = [
         torch.tensor(0, dtype=torch.int32, device=device),
-        torch.tensor(num_tokens - 3, dtype=torch.int32, device=device),
+        torch.tensor(num_unpadded_tokens, dtype=torch.int32, device=device),
     ]
     state = EplbLayerState(
         logical_to_physical_map=mapping.to(device),
@@ -1298,8 +1629,9 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
                 x_scales,
                 topk_idx,
                 topk_weights,
-                is_padding=padding,
+                is_padding=padding if use_padding_mask else None,
                 eplb_state=state,
+                token_offset=token_offset,
             )
     else:
         x = torch.empty(
@@ -1318,8 +1650,9 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
                 x_sf,
                 topk_idx,
                 topk_weights,
-                is_padding=padding,
+                is_padding=padding if use_padding_mask else None,
                 eplb_state=state,
+                token_offset=token_offset,
             )
 
     stage()
@@ -1329,9 +1662,13 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
     physical = state.logical_to_physical_map
     record_flag, load = state.should_record_tensor, state.expert_load_view
     assert physical is not None and record_flag is not None and load is not None
-    logical = torch.where(padding[:, None], -1, ids).long().cpu()
+    logical = (
+        (torch.where(padding[:, None], -1, ids) if use_padding_mask else ids)
+        .long()
+        .cpu()
+    )
     valid = (logical >= 0) & (logical < 8)
-    unpadded = torch.arange(num_tokens)[:, None] < num_tokens - 3
+    unpadded = torch.arange(num_tokens)[:, None] + token_offset < num_unpadded_tokens
     for record in (False, True):
         physical.copy_(
             torch.where(physical >= 0, num_physical - 1 - physical, physical)
@@ -1348,8 +1685,14 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
         recorded = mapped[valid & unpadded] if record else mapped.new_empty(0)
         expected_load = torch.bincount(recorded, minlength=num_physical)
         assert torch.equal(load.cpu(), expected_load.to(load.dtype))
-    # Tokens spread over the replicas of a replicated expert.
-    assert mapped[logical == 2].unique().numel() > 1
+    for expert, replica_count in enumerate(replicas.tolist()):
+        if replica_count < 2:
+            continue
+        expert_routes = (logical == expert) & valid & unpadded
+        route_rows = expert_routes.any(dim=1).nonzero().flatten()
+        replica_indices = ((route_rows * 2654435769) & 0xFFFFFFFF) % replica_count
+        if replica_indices.unique().numel() > 1:
+            assert mapped[expert_routes].unique().numel() > 1
 
 
 def _shared_sf_tma_layout(sf: torch.Tensor, block_m: int) -> torch.Tensor:

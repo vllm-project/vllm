@@ -42,6 +42,7 @@ from vllm.distributed.eplb.policy_process import (
     EplbPolicyProcessError,
 )
 from vllm.distributed.eplb.rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from vllm.distributed.expert_load import ExpertLoadState
 from vllm.distributed.parallel_state import get_ep_group, get_eplb_group
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform, PlatformEnum
@@ -250,15 +251,14 @@ class _State(EplbState):
 def _make_model_state(cpu_group, mapping):
     model = _ExpertModel()
     logical, replicas = compute_logical_maps(mapping, 4)
-    loads = torch.zeros(1, 4, dtype=torch.int64)
+    load_state = ExpertLoadState(mapping.device, 4).add_model(1, 4)
+    assert load_state.history_buffer is not None
     return _State.model_state_cls(
         physical_to_logical_map=mapping,
         physical_to_logical_map_buffer=mapping,
         logical_to_physical_map=logical,
         logical_replica_count=replicas,
-        expert_load_pass=loads,
-        expert_load_pass_buffer=loads,
-        expert_load_window=torch.zeros(4, 1, 4, dtype=torch.int64),
+        expert_load_state=load_state,
         last_expert_load=torch.ones(1, 4, dtype=torch.int64),
         model_name="expert-test",
         model=model,
@@ -620,7 +620,9 @@ def ft_async_eplb(cpu_group, request):
     state.is_async = True
     model_state = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
     state.model_states["test"] = model_state
-    state.expert_load_window_size = len(model_state.expert_load_window)
+    history_buffer = model_state.expert_load_state.history_buffer
+    assert history_buffer is not None
+    state.expert_load_window_size = history_buffer.shape[0]
     state.expert_rearrangement_step_interval = 1
     state.start_async_loop()
     yield state, model_state
@@ -699,7 +701,7 @@ def test_fault_tolerance_reset_drops_the_late_error_of_a_running_async_eplb_cycl
 
 @pytest.mark.parametrize("wait_fails", [False, True], ids=["queued", "wait-fails"])
 def test_async_eplb_keeps_original_rearrangement_epoch(
-    cpu_group, monkeypatch, caplog, wait_fails
+    cpu_group, monkeypatch, caplog_vllm, wait_fails
 ):
     """A reset invalidates a queued signal and suppresses its late wait error."""
     waiting, release = threading.Event(), threading.Event()
@@ -725,7 +727,9 @@ def test_async_eplb_keeps_original_rearrangement_epoch(
     state.is_async = True
     model = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
     state.model_states["test"] = model
-    state.expert_load_window_size = len(model.expert_load_window)
+    history_buffer = model.expert_load_state.history_buffer
+    assert history_buffer is not None
+    state.expert_load_window_size = history_buffer.shape[0]
     state.expert_rearrangement_step_interval = 1
     worker = threading.Thread(target=transfer_run_periodically, args=(state, None))
     try:
@@ -740,7 +744,7 @@ def test_async_eplb_keeps_original_rearrangement_epoch(
         else:
             worker.start()
             expected_log = "coordinated stop"
-        _wait_for(lambda: expected_log in caplog.text)
+        _wait_for(lambda: expected_log in caplog_vllm.text)
         _complete_rearrangement(state, model)
         assert len(plans) == 1
     finally:

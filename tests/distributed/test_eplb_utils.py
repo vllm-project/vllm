@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
+import weakref
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -15,12 +18,14 @@ import vllm.config.parallel as parallel_config_module
 import vllm.distributed.eplb.eplb_state as eplb_state_module
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
+from vllm.config.expert_load import ExpertLoadStatsConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb.eplb_state import (
     EplbLayerState,
     EplbModelState,
     EplbState,
+    _eplb_policy_load_window,
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.distributed.eplb.policy import (
@@ -32,10 +37,12 @@ from vllm.distributed.eplb.rebalance_execute import (
     AsyncEplbLayerResult,
     TransferMetadata,
 )
+from vllm.distributed.expert_load import ExpertLoadState
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
-from vllm.v1.worker.gpu.eplb_utils import draft_model_supports_eplb
+from vllm.v1.worker.expert_load_stats import ExpertLoadStatsMetadata
+from vllm.v1.worker.gpu.eplb_utils import EPLBController, draft_model_supports_eplb
 
 
 @pytest.mark.parametrize(
@@ -85,9 +92,32 @@ def _make_model_state(
     log2phy: torch.Tensor,
     logcnt: torch.Tensor,
     phy2log_storage: torch.Tensor | None = None,
+    model: Any | None = None,
+    map_metadata_owner: ExpertLoadStatsMetadata | None = None,
+    model_key: str = "map-test",
+    ep_size: int = 1,
 ) -> EplbModelState:
     """Build a real EplbModelState for map-only tests."""
-    loads = torch.zeros_like(phy2log)
+    load_owner = ExpertLoadState(phy2log.device, 1)
+    load_state = load_owner.add_model(
+        phy2log.shape[0],
+        phy2log.shape[1],
+        phy2log_storage.shape[1] if phy2log_storage is not None else None,
+    )
+    map_commit_callback = None
+    if map_metadata_owner is not None:
+        map_metadata_owner.register_model(
+            model_key,
+            phy2log,
+            ep_size,
+            phy2log.shape[1] // ep_size,
+            phy2log.shape[0],
+            phy2log.shape[1],
+        )
+
+        def map_commit_callback(layer, mapping):
+            map_metadata_owner.publish_placement(model_key, layer, mapping)
+
     return EplbModelState(
         physical_to_logical_map=phy2log,
         physical_to_logical_map_buffer=phy2log
@@ -95,18 +125,334 @@ def _make_model_state(
         else phy2log_storage,
         logical_to_physical_map=log2phy,
         logical_replica_count=logcnt,
-        expert_load_pass=loads,
-        expert_load_pass_buffer=loads,
-        expert_load_window=loads.unsqueeze(0),
+        expert_load_state=load_state,
+        map_commit_callback=map_commit_callback,
         last_expert_load=logcnt,
         model_name="map-test",
-        model=torch.nn.Module(),
+        model=model or torch.nn.Module(),
         expert_buffer=[],
         rebalanced=False,
         eplb_stats=None,
         device_index=None,
         communicator=MagicMock(),
     )
+
+
+def test_shared_load_storage_preserves_active_width_allocation_size():
+    num_layers, num_physical_experts, window_size = 3, 7, 11
+    owner = ExpertLoadState(
+        torch.device("cpu"), window_size, trace_window_size=window_size
+    )
+    model_state = owner.add_model(num_layers, num_physical_experts)
+    storage = model_state.storage
+    history_storage = model_state.history_storage
+    load_pass = model_state.current_buffer
+    load_window = model_state.history_buffer
+    assert load_window is not None
+    assert history_storage is not None
+
+    assert storage is not None
+    assert storage.dtype == torch.int32
+    assert storage.numel() == (num_layers * num_physical_experts * (window_size + 1))
+    assert history_storage.numel() == window_size * num_layers * num_physical_experts
+    assert load_pass.shape == (num_layers, num_physical_experts)
+    assert load_window.shape == (window_size, num_layers, num_physical_experts)
+    assert load_pass.untyped_storage().data_ptr() == storage.data_ptr()
+    assert load_window.untyped_storage().data_ptr() == storage.data_ptr()
+
+
+def test_shared_history_covers_policy_and_trace_windows():
+    no_trace_metadata = ExpertLoadStatsMetadata(snapshot_capacity=0)
+    trace_metadata = ExpertLoadStatsMetadata(snapshot_capacity=3)
+    no_trace_state = EplbState(
+        ParallelConfig(), torch.device("cpu"), stats_metadata_owner=no_trace_metadata
+    )
+    state = EplbState(
+        ParallelConfig(),
+        torch.device("cpu"),
+        trace_window_size=6,
+        stats_metadata_owner=trace_metadata,
+    )
+
+    assert no_trace_state.expert_load_state.policy_eligibility is None
+    assert no_trace_state.stats_metadata_owner is no_trace_metadata
+    assert no_trace_state.stats_metadata_owner.snapshot_capacity == 0
+    assert state.expert_load_state.history_size == state.expert_load_window_size + 6
+    assert state.stats_metadata_owner.snapshot_capacity == 3
+    assert state.expert_load_state.policy_eligibility is not None
+    assert state.expert_load_state.policy_eligibility.numel() == (
+        state.expert_load_state.history_size
+    )
+
+
+def test_eplb_policy_window_excludes_stats_only_samples():
+    history = torch.tensor([[[1, 0]], [[2, 3]], [[4, 0]]], dtype=torch.int32)
+    policy_eligibility = torch.tensor([True, False, True])
+
+    torch.testing.assert_close(
+        _eplb_policy_load_window(history, policy_eligibility),
+        torch.tensor([[[1, 0]], [[0, 0]], [[4, 0]]], dtype=torch.int32),
+    )
+
+
+def test_elastic_eplb_history_uses_active_width_storage():
+    num_layers, num_physical_experts, capacity, window_size = 3, 7, 31, 11
+    owner = ExpertLoadState(
+        torch.device("cpu"), window_size, trace_window_size=window_size
+    )
+    model_state = owner.add_model(num_layers, num_physical_experts, capacity)
+    storage = model_state.storage
+    history_storage = model_state.history_storage
+    load_pass = model_state.current_buffer
+    load_window = model_state.history_buffer
+    assert load_window is not None
+    assert history_storage is not None
+
+    assert storage is not None
+    assert load_pass.shape == (num_layers, capacity)
+    assert load_window.shape == (window_size, num_layers, num_physical_experts)
+    assert storage.numel() == num_layers * capacity
+    assert history_storage.numel() == window_size * num_layers * num_physical_experts
+    assert load_pass.untyped_storage().data_ptr() == storage.data_ptr()
+    assert load_window.untyped_storage().data_ptr() == history_storage.data_ptr()
+    assert history_storage.untyped_storage().data_ptr() != storage.data_ptr()
+
+
+def test_elastic_eplb_releases_full_capacity_history_after_shrink(monkeypatch):
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        enable_elastic_ep=True,
+        elastic_ep_max_dp_size=1,
+        eplb_config=EPLBConfig(
+            window_size=2,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+        ),
+    )
+    stats_config = ExpertLoadStatsConfig(
+        enabled=True, window_size=2, trace_output_dir="unused"
+    )
+    owner = ExpertLoadState(
+        torch.device("cpu"), 4, policy_window_size=2, trace_window_size=2
+    )
+    controller, model_config = _make_registered_test_controller(
+        monkeypatch, parallel_config, stats_config, owner
+    )
+    assert controller.state is not None
+    model_state = controller.state.model_states[hash_config_cached(model_config)]
+    load_state = model_state.expert_load_state
+    assert load_state is not None
+    assert load_state.history_storage is not None
+    history_storage_ref = weakref.ref(load_state.history_storage)
+    pass_storage = load_state.storage
+    assert pass_storage.numel() == 4
+    assert load_state.history_storage.data_ptr() != pass_storage.data_ptr()
+
+    controller.state.reconfigure_physical_expert_slots(model_config, 2)
+    gc.collect()
+
+    assert history_storage_ref() is None
+    assert load_state.storage is pass_storage
+    assert load_state.history_buffer is not None
+    assert load_state.history_buffer.shape == (4, 1, 2)
+    assert load_state.history_buffer.data_ptr() != pass_storage.data_ptr()
+
+
+def test_no_forward_trace_step_skips_counter_clear(monkeypatch):
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            window_size=2,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+        ),
+    )
+    stats_config = ExpertLoadStatsConfig(
+        enabled=True, log_interval=10, window_size=2, trace_output_dir="unused"
+    )
+
+    class ClearTrackingExpertLoadState(ExpertLoadState):
+        def __init__(self):
+            self.clear_count = 0
+            super().__init__(
+                torch.device("cpu"),
+                4,
+                policy_window_size=2,
+                trace_window_size=2,
+            )
+
+        def clear_current(self) -> None:
+            self.clear_count += 1
+            super().clear_current()
+
+    owner = ClearTrackingExpertLoadState()
+    controller, model_config = _make_registered_test_controller(
+        monkeypatch, parallel_config, stats_config, owner
+    )
+    assert controller.state is not None
+    model_state = controller.state.model_states[hash_config_cached(model_config)]
+    load_state = model_state.expert_load_state
+    assert load_state is not None
+    controller.set_stats_owner(True)
+    controller.set_stats_recording(True)
+
+    controller.prepare_load_step(
+        is_dummy=False,
+        is_profile=False,
+        skip_eplb=False,
+        skip_policy_recording=True,
+        skip_counter_clear=True,
+    )
+    controller.finish_load_step()
+
+    assert owner.clear_count == 0
+    assert owner.history_step == 1
+    assert load_state.history_buffer is not None
+    assert not load_state.history_buffer[0].any()
+    assert owner.policy_eligibility is not None
+    assert not owner.policy_eligibility[0]
+
+
+def test_elastic_eplb_reconfigure_preserves_policy_history(monkeypatch):
+    num_layers, old_size, new_size, capacity = 2, 4, 6, 8
+    policy_window_size, trace_window_size = 3, 2
+    history_size = policy_window_size + trace_window_size
+    owner = ExpertLoadState(
+        torch.device("cpu"),
+        history_size,
+        policy_window_size=policy_window_size,
+        trace_window_size=trace_window_size,
+    )
+    load_state = owner.add_model(num_layers, old_size, capacity)
+    storage = load_state.storage
+    load_pass_buffer = load_state.current_buffer
+    load_window_buffer = load_state.history_buffer
+    assert load_window_buffer is not None
+    assert storage is not None
+    for value in (1, 2, 3):
+        owner.advance_step()
+        load_state.current.fill_(value)
+        owner.commit_step(policy_record=True, trace_record=False, clear_current=True)
+    for value in (8, 9):
+        owner.advance_step()
+        load_state.current.fill_(value)
+        owner.commit_step(policy_record=False, trace_record=True, clear_current=True)
+
+    physical_to_logical_storage = torch.full(
+        (num_layers, capacity), -1, dtype=torch.long
+    )
+    physical_to_logical_storage[:, :old_size] = torch.tensor(
+        [[0, 1, 2, 3], [3, 2, 1, 0]]
+    )
+    model_state = _make_model_state(
+        phy2log=physical_to_logical_storage[:, :old_size],
+        phy2log_storage=physical_to_logical_storage,
+        log2phy=torch.full((num_layers, 4, 2), -1, dtype=torch.long),
+        logcnt=torch.zeros(num_layers, 4, dtype=torch.long),
+        model=_EplbTestModel(old_size, 0),
+    )
+    model_state.expert_load_state = load_state
+    map_metadata = ExpertLoadStatsMetadata(snapshot_capacity=3)
+    model_config = _EplbTestModelConfig("elastic")
+    model_key = hash_config_cached(model_config)
+    map_metadata.register_model(
+        model_key,
+        [[0, 1, 2, 3], [3, 2, 1, 0]],
+        ep_size=2,
+        local_slots=2,
+        num_layers=num_layers,
+        num_physical_experts=old_size,
+    )
+    map_metadata_model = map_metadata.get_model(model_key)
+    assert map_metadata_model is not None
+    map_metadata_model.map_generations[:] = [2, 3]
+
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        enable_elastic_ep=True,
+        eplb_config=EPLBConfig(
+            window_size=policy_window_size,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+        ),
+    )
+    model_state.model.num_physical_experts = old_size
+    state = EplbState(
+        parallel_config,
+        torch.device("cpu"),
+        trace_window_size=trace_window_size,
+        expert_load_state=owner,
+        stats_metadata_owner=map_metadata,
+    )
+    state.expert_load_state.history_step = 2
+    assert state.expert_load_state.history_size == history_size
+    assert state.expert_load_state.policy_eligibility is not None
+    state.model_states[hash_config_cached(model_config)] = model_state
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: _EplbTestGroup())
+
+    state.reconfigure_physical_expert_slots(model_config, new_size)
+    map_metadata_model = map_metadata.get_model(model_key)
+    assert map_metadata_model is not None
+
+    assert model_state.expert_load_state.current.shape == (num_layers, new_size)
+    assert model_state.expert_load_state.history_buffer is not None
+    assert model_state.expert_load_state.history_buffer.shape == (
+        history_size,
+        num_layers,
+        new_size,
+    )
+    assert (
+        model_state.expert_load_state.current.untyped_storage().data_ptr()
+        == storage.data_ptr()
+    )
+    assert (
+        model_state.expert_load_state.history_buffer.untyped_storage().data_ptr()
+        == model_state.expert_load_state.history_storage.data_ptr()
+    )
+    assert not load_pass_buffer.any()
+    assert not load_window_buffer.any()
+    assert not model_state.expert_load_state.current.any()
+    expected_history = torch.zeros(
+        (history_size, num_layers, new_size), dtype=torch.int32
+    )
+    for row, value in enumerate((1, 2, 3)):
+        expected_history[row, :, :old_size].fill_(value)
+    torch.testing.assert_close(
+        model_state.expert_load_state.history_buffer, expected_history
+    )
+    assert map_metadata_model.physical_slot_owners == (0, 0, 0, 1, 1, 1)
+    assert map_metadata_model.map_generations == [0, 0]
+    assert map_metadata_model.map_snapshots == [
+        {0: (0, 1, 2, 3, -1, -1)},
+        {0: (3, 2, 1, 0, -1, -1)},
+    ]
+    assert state.expert_load_state.history_step == 2
+    assert state.expert_load_state.policy_eligibility.tolist() == [
+        True,
+        True,
+        True,
+        False,
+        False,
+    ]
 
 
 def test_commit_eplb_maps_shape_change():
@@ -118,6 +464,7 @@ def test_commit_eplb_maps_shape_change():
 
     # Build current state tensors
     storage = torch.full((num_layers, num_physical + 2), -1, dtype=torch.long)
+    map_metadata = ExpertLoadStatsMetadata(snapshot_capacity=3)
     model_state = _make_model_state(
         phy2log=storage[:, :num_physical],
         phy2log_storage=storage,
@@ -125,6 +472,7 @@ def test_commit_eplb_maps_shape_change():
             (num_layers, num_logical, max_replicas), -1, dtype=torch.long
         ),
         logcnt=torch.zeros(num_layers, num_logical, dtype=torch.long),
+        map_metadata_owner=map_metadata,
     )
 
     # The new map has two more physical experts. These new physical experts will
@@ -141,6 +489,12 @@ def test_commit_eplb_maps_shape_change():
     assert model_state.physical_to_logical_map.shape[1] == num_physical + 2
     assert model_state.physical_to_logical_map.data_ptr() == storage.data_ptr()
     assert torch.equal(model_state.physical_to_logical_map, new_phy2log_larger)
+    metadata = map_metadata.get_model("map-test")
+    assert metadata is not None
+    assert metadata.map_generations == [1, 1]
+    assert metadata.map_snapshots is not None
+    assert metadata.map_snapshots[0][0] == tuple([-1] * num_physical)
+    assert metadata.map_snapshots[0][1] == tuple(new_phy2log_larger[0].tolist())
 
 
 def test_commit_eplb_maps_for_layer_logical_padding():
@@ -150,12 +504,14 @@ def test_commit_eplb_maps_for_layer_logical_padding():
     num_layers, num_logical, num_physical = 2, 4, 6
     max_replicas = 3
 
+    map_metadata = ExpertLoadStatsMetadata(snapshot_capacity=3)
     model_state = _make_model_state(
         phy2log=torch.zeros(num_layers, num_physical, dtype=torch.long),
         log2phy=torch.full(
             (num_layers, num_logical, max_replicas), -1, dtype=torch.long
         ),
         logcnt=torch.zeros(num_layers, num_logical, dtype=torch.long),
+        map_metadata_owner=map_metadata,
     )
 
     new_phy2log = (
@@ -168,6 +524,39 @@ def test_commit_eplb_maps_for_layer_logical_padding():
     model_state._commit_eplb_maps_for_layer(new_phy2log[layer], layer)
 
     assert torch.all(model_state.logical_to_physical_map[layer, :, 2] == -1)
+    metadata = map_metadata.get_model("map-test")
+    assert metadata is not None
+    assert metadata.map_generations == [1, 0]
+    assert metadata.map_snapshots is not None
+    assert metadata.map_snapshots[0][1] == tuple(new_phy2log[layer].tolist())
+
+
+def test_map_snapshots_keep_current_and_two_old_generations():
+    num_layers, num_logical, num_physical = 1, 4, 6
+    map_metadata = ExpertLoadStatsMetadata(snapshot_capacity=3)
+    model_state = _make_model_state(
+        phy2log=torch.zeros(num_layers, num_physical, dtype=torch.long),
+        log2phy=torch.full((num_layers, num_logical, 2), -1, dtype=torch.long),
+        logcnt=torch.zeros(num_layers, num_logical, dtype=torch.long),
+        map_metadata_owner=map_metadata,
+    )
+
+    for generation in range(1, 5):
+        new_map = (torch.arange(num_physical, dtype=torch.long) + generation) % (
+            num_logical
+        )
+        model_state._commit_eplb_maps_for_layer(new_map, 0)
+
+    metadata = map_metadata.get_model("map-test")
+    assert metadata is not None
+    assert metadata.map_generations == [4]
+    assert metadata.map_snapshots == [
+        {
+            2: tuple(((torch.arange(num_physical) + 2) % num_logical).tolist()),
+            3: tuple(((torch.arange(num_physical) + 3) % num_logical).tolist()),
+            4: tuple(((torch.arange(num_physical) + 4) % num_logical).tolist()),
+        }
+    ]
 
 
 def test_commit_eplb_maps_for_layer_shape_assert():
@@ -276,6 +665,11 @@ class _EplbTestModel:
     ) -> None:
         pass
 
+    def update_physical_experts_metadata(
+        self, num_physical_experts: int, num_local_physical_experts: int
+    ) -> None:
+        pass
+
 
 class _EplbTestModelConfig:
     def __init__(self, name: str):
@@ -307,6 +701,11 @@ class _TopologyEncodingPolicy(AbstractEplbPolicy):
 class _EplbTestGroup:
     def __init__(self):
         self.device_group = self
+        self.world_size = 2
+
+    @property
+    def rank_in_group(self) -> int:
+        return self.rank()
 
     def rank(self) -> int:
         return 1
@@ -321,6 +720,29 @@ class _EplbTestEvent:
 
     def record(self, stream: torch.Stream | None = None) -> None:
         pass
+
+
+def _make_registered_test_controller(
+    monkeypatch,
+    parallel_config: ParallelConfig,
+    stats_config: ExpertLoadStatsConfig,
+    owner: ExpertLoadState,
+) -> tuple[EPLBController, _EplbTestModelConfig]:
+    group = _EplbTestGroup()
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(
+        eplb_state_module,
+        "create_eplb_communicator",
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+    )
+    controller = EPLBController(parallel_config, torch.device("cpu"), stats_config)
+    controller.prepare_load(owner)
+    model_config = _EplbTestModelConfig("test")
+    assert controller.maybe_register_model(_EplbTestModel(4, 0), model_config)
+    assert controller.has_registered_model(model_config)
+    assert not controller.has_registered_model(_EPLB_TEST_MODEL_CONFIGS[1])
+    return controller, model_config
 
 
 @pytest.mark.parametrize("use_async", [False, True])
@@ -471,16 +893,17 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(dist_init):
     model_state.model.expert_weights = [[] for _ in range(num_layers)]
     model_state.rebalanced = False
     model_state.pending_result = None
-    model_state.expert_load_pass = torch.zeros(
-        num_layers, num_experts, dtype=torch.int32, device=device
-    )
-    model_state.expert_load_window = torch.zeros(
-        interval, num_layers, num_experts, dtype=torch.int32, device=device
-    )
-
     state = EplbState(ParallelConfig(), device)
     state.is_async = True
     state.expert_load_window_size = interval
+    state.expert_load_state.history_size = interval
+    state.expert_load_state.policy_window_size = interval
+    state.expert_load_state.policy_eligibility = torch.ones(interval, dtype=torch.bool)
+    model_state.expert_load_state = state.expert_load_state.add_model(
+        num_layers, num_experts
+    )
+    assert model_state.expert_load_state.history_buffer is not None
+    model_state.expert_load_state.history_buffer.fill_(0)
     state.expert_rearrangement_step_interval = interval
     state.expert_rearrangement_step = interval - 1
     state.model_states = {"m": model_state}
@@ -625,8 +1048,8 @@ def test_rank_load_imbalance_weights_layers_by_load_and_splits_replicas():
     assert eplb_state_module._rank_load_imbalance(torch.zeros(2, 4), identity, 2) == 1.0
 
 
-def test_rank_load_imbalance_matches_logged_balancedness():
-    """The gate metric is the inverse of the balancedness EPLB logs."""
+def test_rank_load_imbalance_sums_per_layer_busiest_rank():
+    """The policy metric sums each layer's busiest-rank load."""
     gen = torch.Generator().manual_seed(0)
     num_layers, num_experts, ep_size = 3, 16, 4
     loads = torch.randint(0, 100, (num_layers, num_experts), generator=gen)
@@ -634,12 +1057,11 @@ def test_rank_load_imbalance_matches_logged_balancedness():
         [torch.randperm(num_experts, generator=gen) for _ in range(num_layers)]
     )
     per_rank = torch.gather(loads, 1, mapping).reshape(num_layers, ep_size, -1)
-    avg_tokens, max_tokens = eplb_state_module._compute_eplb_load_stats(
-        per_rank.sum(-1).float()
-    )
+    rank_loads = per_rank.sum(-1).float()
+    expected = rank_loads.max(dim=1).values.sum() / rank_loads.mean(dim=1).sum()
     assert eplb_state_module._rank_load_imbalance(
         loads, mapping, ep_size
-    ) == pytest.approx((max_tokens / avg_tokens).item())
+    ) == pytest.approx(expected.item())
 
 
 class _SwapMiddleExpertsPolicy(AbstractEplbPolicy):
@@ -742,7 +1164,8 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     state, model_state, rearrange_weights = _two_layer_rocm_state(
         monkeypatch, policy_cls()
     )
-    model_state.expert_load_window[0] = torch.tensor(layer_loads)
+    assert model_state.expert_load_state.history_buffer is not None
+    model_state.expert_load_state.history_buffer[0] = torch.tensor(layer_loads)
 
     state.rearrange()
 
@@ -759,7 +1182,7 @@ def test_rearrange_hands_prefill_load_apart(monkeypatch):
     decode_load = torch.tensor([[0, 1, 3, 0], [1, 0, 0, 4]], dtype=torch.int32)
     # The window opens two steps before the rearrangement at step 8.
     for has_prefill, load in ((True, prefill_load), (False, decode_load)):
-        model_state.expert_load_pass.copy_(load)
+        model_state.expert_load_state.current.copy_(load)
         state.set_step_kind(has_prefill)
         state.step()
 
@@ -795,6 +1218,7 @@ def _add_planned_model(
     initial: torch.Tensor | None,
     rebalance: bool = True,
     initial_placement: str | None = None,
+    trace_window_size: int = 0,
 ) -> tuple[EplbState, EplbModelState]:
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
@@ -817,6 +1241,7 @@ def _add_planned_model(
     group = _EplbTestGroup()
     monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
     monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_tp_group", lambda: group)
     created: list[int] = []
 
     def create(*args, **kwargs):
@@ -825,7 +1250,14 @@ def _add_planned_model(
 
     monkeypatch.setattr(eplb_state_module, "create_eplb_communicator", create)
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
-    state = EplbState(parallel_config, torch.device("cpu"))
+    state = EplbState(
+        parallel_config,
+        torch.device("cpu"),
+        trace_window_size=trace_window_size,
+        stats_metadata_owner=ExpertLoadStatsMetadata(
+            snapshot_capacity=3 if trace_window_size else 0
+        ),
+    )
     model_config = _EplbTestModelConfig("planned")
     state.add_model(_PlannedEplbTestModel(initial), model_config)
     model_state = state.model_states[hash_config_cached(model_config)]
@@ -836,7 +1268,7 @@ def _add_planned_model(
 def test_add_model_uses_model_initial_placement(monkeypatch):
     # 6 slots over 2 ranks; layer 0 replicates expert 3, layer 1 expert 0 twice.
     initial = torch.tensor([[3, 0, 1, 2, 3, 1], [0, 2, 0, 1, 3, 0]])
-    _, model_state = _add_planned_model(monkeypatch, initial)
+    state, model_state = _add_planned_model(monkeypatch, initial, trace_window_size=2)
 
     assert torch.equal(model_state.physical_to_logical_map, initial)
     assert torch.equal(
@@ -846,6 +1278,11 @@ def test_add_model_uses_model_initial_placement(monkeypatch):
     assert model_state.logical_to_physical_map.shape == (2, 4, 3)
     assert model_state.logical_to_physical_map[0, 3].tolist() == [0, 4, -1]
     assert model_state.logical_to_physical_map[1, 0].tolist() == [0, 2, 5]
+    metadata = state.stats_metadata_owner.get_model(
+        hash_config_cached(_EplbTestModelConfig("planned"))
+    )
+    assert metadata is not None
+    assert metadata.map_snapshots == [{0: tuple(row.tolist())} for row in initial]
 
 
 def test_add_model_without_initial_placement_keeps_default(monkeypatch):
@@ -886,7 +1323,8 @@ def test_static_placement_never_records_or_moves(monkeypatch):
     assert model_state.expert_buffer == []
     assert not state.is_async
     # only rearrangement reads the load window: one step is kept
-    assert model_state.expert_load_window.shape[0] == 1
+    assert model_state.expert_load_state.history_buffer is not None
+    assert model_state.expert_load_state.history_buffer.shape[0] == 1
     rearranged = []
     monkeypatch.setattr(state, "rearrange", lambda **kw: rearranged.append(kw))
     state.step(is_profile=True)
