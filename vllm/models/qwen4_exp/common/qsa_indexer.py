@@ -19,18 +19,24 @@ from typing import ClassVar
 import torch
 from torch import nn
 
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    VllmConfig,
+    get_current_vllm_config_or_none,
+    get_layers_from_vllm_config,
+)
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
-from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.math_utils import cdiv, next_power_of_2, round_up
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
     AttentionMetadata,
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
+    MultipleOf,
 )
 from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
@@ -44,6 +50,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCacheSpec,
     MLAAttentionSpec,
     SparseCacheRole,
 )
@@ -645,6 +652,14 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_draft_decode_metadata_update = HAS_TRITON
 
+    @property
+    def _build_k_work(self) -> bool:
+        return (
+            not self.is_circular_buffer
+            and self.compress_ratio != 1
+            and not current_platform.is_cpu()
+        )
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -681,7 +696,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         )
         max_requests = vllm_config.scheduler_config.max_num_seqs
         self.request_capacity = max_requests
-        if not self.is_circular_buffer and self.compress_ratio != 1:
+        if self._build_k_work:
             max_k_work = (
                 max_tokens + (self.compress_ratio - 1) * max_requests
             ) // self.compress_ratio
@@ -721,7 +736,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
             if nonzero_query_lens.numel() > 0:
                 decode_query_len = int(nonzero_query_lens[0].item())
                 assert torch.all(nonzero_query_lens == decode_query_len)
-        build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
+        build_k_work = self._build_k_work
         k_work_metadata = self.k_work_metadata_buffer
         request_capacity = None
         if build_k_work:
@@ -772,7 +787,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
     def update_draft_decode_metadata(self, metadata: QSAIndexerMetadata) -> None:
         if metadata.num_actual_tokens == 0:
             return
-        build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
+        build_k_work = self._build_k_work
         _launch_qsa_metadata_kernel(
             metadata.query_start_loc,
             metadata.seq_lens,
@@ -795,7 +810,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
 class QSAIndexerBackend(AttentionBackend):
     """Key-only dummy backend for out-of-band QSA indexer cache operations."""
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     # fp8 entries allow the optional e4m3 compressed indexer cache.
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
@@ -817,6 +832,24 @@ class QSAIndexerBackend(AttentionBackend):
     @staticmethod
     def get_builder_cls() -> type[QSAIndexerMetadataBuilder]:
         return QSAIndexerMetadataBuilder
+
+    @classmethod
+    def get_supported_kernel_block_sizes(
+        cls, kv_cache_spec: KVCacheSpec | None = None
+    ) -> list[int | MultipleOf]:
+        """Align the shared attention block to every ring and compression group."""
+        config = get_current_vllm_config_or_none()
+        if kv_cache_spec is not None or config is None:
+            # Per-cache kernels consume the already planned pages directly.
+            return super().get_supported_kernel_block_sizes(kv_cache_spec)
+        caches = get_layers_from_vllm_config(
+            config,
+            _QSAIndexerCache,  # type: ignore[type-abstract]
+        )
+        alignment = math.lcm(
+            *(cache.get_block_size_alignment(config) for cache in caches.values())
+        )
+        return [MultipleOf(alignment)]
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -875,6 +908,10 @@ class _QSAIndexerCache(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return QSAIndexerBackend
 
+    def get_block_size_alignment(self, vllm_config: VllmConfig) -> int:
+        """Keep whole compression groups in each compressed-key page."""
+        return self.compress_ratio
+
 
 class QSARawKeyCache(_QSAIndexerCache):
     """Raw BF16 key, optionally followed by exact int64 MRoPE positions."""
@@ -907,14 +944,17 @@ class QSARawKeyCache(_QSAIndexerCache):
             return None
         return self.kv_cache[..., self.rope_position_offset :].view(torch.int64)
 
+    def get_block_size_alignment(self, vllm_config: VllmConfig) -> int:
+        """Round the span up to a power of two for the attention block-size LCM."""
+        return next_power_of_2(self.compress_ratio + vllm_config.num_speculative_tokens)
+
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # Hold the open group's committed keys plus every row a speculative
-        # step stores before acceptance is known, rounded up to whole groups so
+        # step stores before acceptance is known, rounded up to a power of two so
         # the ring divides the attention block size (it joins the LCM that sets
-        # the scheduler block size). Anything narrower lets a rejected draft row
+        # the attention block size). Anything narrower lets a rejected draft row
         # overwrite a committed key the next step needs to close the group.
-        span = self.compress_ratio + vllm_config.num_speculative_tokens
-        capacity = round_up(span, self.compress_ratio)
+        capacity = self.get_block_size_alignment(vllm_config)
         assert self.cache_config.block_size % capacity == 0, (
             f"QSA ring capacity {capacity} must divide the attention block "
             f"size {self.cache_config.block_size}"
