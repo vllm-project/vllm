@@ -6,9 +6,6 @@ import torch
 
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
 
-# MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
-MXFP4_BLOCK_SIZE = 32
-
 
 def _build_decode_gather_indices(
     decode_lens: torch.Tensor, lmax: int
@@ -92,44 +89,3 @@ def _fill_short_decode_causal_indices(
         topk_indices_buffer[:num_decode_tokens], positions[:num_decode_tokens]
     )
     return True
-
-
-def _gather_workspace_shapes(
-    total_seq_lens: int,
-    head_dim: int,
-    fp8_dtype: torch.dtype,
-    use_fp4_cache: bool,
-) -> tuple[tuple[tuple[int, int], torch.dtype], tuple[tuple[int, int], torch.dtype]]:
-    """Return ((values_shape, values_dtype), (scales_shape, scales_dtype)) for
-    the K-gather workspace. FP8 path: (T, head_dim) fp8 + (T, 4) uint8 fp32
-    scales. MXFP4 path: (T, head_dim // 2) uint8 packed mxfp4 +
-    (T, head_dim // MXFP4_BLOCK_SIZE) uint8 ue8m0 scales."""
-    if use_fp4_cache:
-        return (
-            ((total_seq_lens, head_dim // 2), torch.uint8),
-            ((total_seq_lens, head_dim // MXFP4_BLOCK_SIZE), torch.uint8),
-        )
-    return (
-        ((total_seq_lens, head_dim), fp8_dtype),
-        ((total_seq_lens, 4), torch.uint8),
-    )
-
-
-def kv_cache_as_quant_view(
-    kv_cache: torch.Tensor,
-    head_dim: int,
-    use_fp4_cache: bool,
-) -> torch.Tensor:
-    """4D `[num_blocks, block_size, 1, head_width]` view expected by
-    DeepGEMM, from the 3D indexer kv-cache allocation."""
-    if use_fp4_cache:
-        assert kv_cache.ndim == 3 and kv_cache.dtype == torch.uint8
-        num_blocks, block_size, _ = kv_cache.shape
-        page_bytes = int(kv_cache.stride(0))
-        fp4_bytes = head_dim // 2 + head_dim // MXFP4_BLOCK_SIZE
-        return torch.as_strided(
-            kv_cache,
-            size=(num_blocks, block_size, 1, fp4_bytes),
-            stride=(page_bytes, fp4_bytes, fp4_bytes, 1),
-        )
-    return kv_cache.unsqueeze(-2)

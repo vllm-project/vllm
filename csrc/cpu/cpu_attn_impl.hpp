@@ -25,7 +25,7 @@ enum class Fp8KVCacheDataType {
 struct AttentionInput;
 
 template <ISA isa, typename scalar_t, int64_t head_dim,
-          typename kv_cache_scalar_t = scalar_t>
+          typename kv_cache_scalar_t = scalar_t, int64_t head_dim_v = head_dim>
 class AttentionImpl {
  public:
   void init_from_input(const AttentionInput*) {}
@@ -231,11 +231,11 @@ static_assert(offsetof(AttentionMetadata, workitem_group_num) == 68);
 //  - Q: q_tile_size * head_dim * q_buffer_elem_size, gather Q heads, especially
 //  for GQA
 //  - Q@K^T: max_num_q_per_iter * k_tile_size * logits_buffer_elem_size, logits
-//  - Intermediate outputs: q_tile_size * head_dim * output_buffer_elem_size + 2
-//  * q_tile_size * 4, partial output, max + sum (float)
+//  - Intermediate outputs: q_tile_size * head_dim_v * output_buffer_elem_size +
+//  2 * q_tile_size * 4, partial output, max + sum (float)
 // Reduction scratchpad contains:
 //  - flags: bool array to indicate whether the split is finished
-//  - outputs: split_num * q_tile_size * head_dim * output_buffer_elem_size
+//  - outputs: split_num * q_tile_size * head_dim_v * output_buffer_elem_size
 //  - max, sum: 2 * split_num * q_tile_size * 4
 class AttentionScratchPad {
  public:
@@ -252,7 +252,8 @@ class AttentionScratchPad {
                 attention_metadata.attention_scratchpad_size_per_thread) {}
 
   // for attention
-  void update(const int64_t head_dim, const int64_t q_buffer_elem_size,
+  void update(const int64_t head_dim, const int64_t head_dim_v,
+              const int64_t q_buffer_elem_size,
               const int64_t logits_buffer_elem_size,
               const int64_t output_buffer_elem_size,
               const int64_t max_num_q_per_iter, const int64_t q_head_tile_size,
@@ -266,7 +267,7 @@ class AttentionScratchPad {
                                               logits_buffer_elem_size);
     output_buffer_offset_ = buffer_offset;
     buffer_offset += calcu_partial_output_buffer_size(
-        q_head_tile_size, head_dim, output_buffer_elem_size);
+        q_head_tile_size, head_dim_v, output_buffer_elem_size);
     max_buffer_offset_ = buffer_offset;
     buffer_offset += calcu_partial_output_max_sum_buffer_size(q_head_tile_size);
     sum_buffer_offset_ = buffer_offset;
@@ -279,14 +280,14 @@ class AttentionScratchPad {
 
   // for reduction
   void update(const int64_t scratch_offset, const int32_t total_split_num,
-              const int64_t head_dim, const int64_t q_head_tile_size,
+              const int64_t head_dim_v, const int64_t q_head_tile_size,
               const int64_t output_buffer_elem_size) {
     int64_t buffer_offset = scratch_offset;
     reduce_flag_buffer_offset_ = buffer_offset;
     buffer_offset += calcu_reduce_flag_buffer_size(total_split_num);
     reduce_output_buffer_offset_ = buffer_offset;
     buffer_offset += calcu_reduce_output_buffer_size(
-        total_split_num, q_head_tile_size, head_dim, output_buffer_elem_size);
+        total_split_num, q_head_tile_size, head_dim_v, output_buffer_elem_size);
     reduce_max_buffer_offset_ = buffer_offset;
     buffer_offset += calcu_reduce_max_sum_buffer_size(
         total_split_num, reduction_stats_stride(q_head_tile_size));
@@ -415,6 +416,7 @@ class AttentionScheduler {
     int32_t num_heads_q;
     int32_t num_heads_kv;
     int32_t head_dim;
+    int32_t head_dim_v;
     int32_t* query_start_loc;
     int32_t* seq_lens;
     int32_t sliding_window_size;
@@ -445,9 +447,9 @@ class AttentionScheduler {
         ((max_num_q_per_iter * 16 + kv_len_alignment - 1) / kv_len_alignment) *
         kv_len_alignment;
     const int64_t default_tile_size = calcu_default_tile_size(
-        cache_size, input.head_dim, input.elem_size, input.q_buffer_elem_size,
-        input.logits_buffer_elem_size, input.output_buffer_elem_size,
-        max_num_q_per_iter, max_num_q_per_iter);
+        cache_size, input.head_dim, input.head_dim_v, input.elem_size,
+        input.q_buffer_elem_size, input.logits_buffer_elem_size,
+        input.output_buffer_elem_size, max_num_q_per_iter, max_num_q_per_iter);
     const auto request_causal = [&](const int32_t req_id) {
       return is_dynamic_causal ? input.dynamic_causal[req_id] != 0 : causal;
     };
@@ -860,13 +862,13 @@ class AttentionScheduler {
               max_num_q_per_iter;
 
           const int64_t n = AttentionScheduler::calcu_tile_size_with_constant_q(
-              cache_size, input.head_dim, input.elem_size,
+              cache_size, input.head_dim, input.head_dim_v, input.elem_size,
               input.q_buffer_elem_size, input.logits_buffer_elem_size,
               input.output_buffer_elem_size, max_num_q_per_iter,
               kv_len_alignment, rounded_q_head_tile_size,
               rounded_q_head_tile_size <= max_num_q_per_iter);
 
-          sc.update(input.head_dim, input.q_buffer_elem_size,
+          sc.update(input.head_dim, input.head_dim_v, input.q_buffer_elem_size,
                     input.logits_buffer_elem_size,
                     input.output_buffer_elem_size, max_num_q_per_iter,
                     rounded_q_head_tile_size, n);
@@ -885,7 +887,7 @@ class AttentionScheduler {
         ReductionWorkItemGroup& item =
             metadata_ptr->reduction_items_ptr[item_idx];
         item.scratch_offset = reduction_scratchpad_size;
-        sc.update(item.scratch_offset, item.split_num, input.head_dim,
+        sc.update(item.scratch_offset, item.split_num, input.head_dim_v,
                   item.q_token_id_num * item.q_head_num,
                   input.output_buffer_elem_size);
         reduction_scratchpad_size =
@@ -962,7 +964,7 @@ class AttentionScheduler {
   }
 
   static int64_t calcu_default_tile_size(int64_t cache_size, int64_t head_dim,
-                                         int64_t elem_size,
+                                         int64_t head_dim_v, int64_t elem_size,
                                          int64_t q_buffer_elem_size,
                                          int64_t logits_buffer_elem_size,
                                          int64_t output_buffer_elem_size,
@@ -972,16 +974,17 @@ class AttentionScheduler {
     // using float32. Intermediate outputs should be float32 to be compatible
     // with AMX Then the cache includes:
     //  - Q: q_tile_size * head_dim * q_buffer_elem_size
-    //  - K, V: 2 * k_tile_size * head_dim * elem_size
+    //  - K, V: k_tile_size * (head_dim + head_dim_v) * elem_size
     //  - Q@K^T: max_num_q_per_iter * k_tile_size * logits_buffer_elem_size
-    //  - Intermediate outputs: q_tile_size * head_dim * output_buffer_elem_size
+    //  - Intermediate outputs: q_tile_size * head_dim_v *
+    //  output_buffer_elem_size
     // By default, let tile_size = q_tile_size = k_tile_size. To record
     // is_first_iter states in a static array, require the default tile <= 128 *
     // max_num_q_per_iter
 
     int64_t tile_size =
-        cache_size / (head_dim * (q_buffer_elem_size + 2 * elem_size +
-                                  output_buffer_elem_size) +
+        cache_size / (head_dim * (q_buffer_elem_size + elem_size) +
+                      head_dim_v * (elem_size + output_buffer_elem_size) +
                       max_num_q_per_iter * logits_buffer_elem_size);
     tile_size = std::min(tile_size, MaxQTileIterNum * max_num_q_per_iter);
     int64_t rounded_tile_size = (tile_size / round_size) * round_size;
@@ -989,25 +992,24 @@ class AttentionScheduler {
   }
 
   static int64_t calcu_tile_size_with_constant_q(
-      int64_t cache_size, int64_t head_dim, int64_t elem_size,
-      int64_t q_buffer_elem_size, int64_t logits_buffer_elem_size,
-      int64_t output_buffer_elem_size, int64_t max_num_q_per_iter,
-      int64_t round_size, int64_t q_tile_size, bool one_round) {
+      int64_t cache_size, int64_t head_dim, int64_t head_dim_v,
+      int64_t elem_size, int64_t q_buffer_elem_size,
+      int64_t logits_buffer_elem_size, int64_t output_buffer_elem_size,
+      int64_t max_num_q_per_iter, int64_t round_size, int64_t q_tile_size,
+      bool one_round) {
     // calculate tile_size with known q_tile_size
     // If one_round is True, the outer Q tile loop time is 1, then the K,V will
     // not be included in the cache
+    const int64_t q_size = q_tile_size * (head_dim * q_buffer_elem_size +
+                                          head_dim_v * output_buffer_elem_size);
     int64_t tile_size;
     if (one_round) {
-      tile_size =
-          (cache_size - q_tile_size * head_dim *
-                            (q_buffer_elem_size + output_buffer_elem_size)) /
-          (logits_buffer_elem_size * max_num_q_per_iter);
+      tile_size = (cache_size - q_size) /
+                  (logits_buffer_elem_size * max_num_q_per_iter);
     } else {
-      tile_size =
-          (cache_size - q_tile_size * head_dim *
-                            (q_buffer_elem_size + output_buffer_elem_size)) /
-          (logits_buffer_elem_size * max_num_q_per_iter +
-           2 * head_dim * elem_size);
+      tile_size = (cache_size - q_size) /
+                  (logits_buffer_elem_size * max_num_q_per_iter +
+                   (head_dim + head_dim_v) * elem_size);
     }
     int64_t rounded_tile_size = (tile_size / round_size) * round_size;
     return std::max(rounded_tile_size, round_size);
@@ -1155,6 +1157,12 @@ class AttentionMainLoop {
   static constexpr int64_t headdim_alignment =
       attention_impl_t::HeadDimAlignment;
   static constexpr int64_t head_dim = attention_impl_t::HeadDim;
+  static constexpr int64_t head_dim_v = []() {
+    if constexpr (requires { attention_impl_t::HeadDimV; }) {
+      return attention_impl_t::HeadDimV;
+    }
+    return attention_impl_t::HeadDim;
+  }();
   static constexpr int32_t probability_token_stride =
       probability_token_store_t::TokenStride;
   static constexpr ISA ISAType = attention_impl_t::ISAType;
@@ -1168,9 +1176,9 @@ class AttentionMainLoop {
     // Args:
     //  - q_heads_buffer: [MaxQHeadNumPerIteration, head_dim]
     //  - k_head_cache_ptr: [num_blocks, block_size * head_dim]
-    //  - v_head_cache_ptr: [num_blocks, block_size * head_dim]
+    //  - v_head_cache_ptr: [num_blocks, block_size * head_dim_v]
     //  - logits_buffer: [MaxQHeadNumPerIteration, kv_tile_token_num], store Q@K
-    //  - logits partial_q_buffer: [MaxQHeadNumPerIteration, head_dim], store
+    //  - logits partial_q_buffer: [MaxQHeadNumPerIteration, head_dim_v], store
     //  partial output
     //  - max_buffer: [MaxQHeadNumPerIteration, 1], store max logits
     //  - sum_buffer: [MaxQHeadNumPerIteration, 1], store sum of exp
@@ -1325,7 +1333,7 @@ class AttentionMainLoop {
         int32_t curr_group_num_in_block =
             token_group_num_per_block - start_block_group_offset;
         int32_t remaining_group_num = token_group_num;
-        int32_t head_dim_group_num = head_dim / headdim_alignment;
+        int32_t head_dim_group_num = head_dim_v / headdim_alignment;
         using pv_prob_buffer_t = std::conditional_t<prequantize_probabilities,
                                                     uint8_t, prob_buffer_t>;
         pv_prob_buffer_t* curr_prob_buffer =
@@ -1356,8 +1364,8 @@ class AttentionMainLoop {
             // [block_size, HeadDimAlignment]
             tile_gemm_t::template gemm<AttentionGemmPhase::PV, -1>(
                 q_head_num, curr_prob_buffer, v_cache_block_ptr,
-                curr_partial_q_buffer, prob_buffer_stride, head_dim, head_dim,
-                block_size, curr_token_num, accum_c);
+                curr_partial_q_buffer, prob_buffer_stride, head_dim_v,
+                head_dim_v, block_size, curr_token_num, accum_c);
 
             // Update
             curr_partial_q_buffer += headdim_alignment;
@@ -1456,7 +1464,7 @@ class AttentionMainLoop {
           reinterpret_cast<softmax_prob_buffer_t*>(logits_buffer);
       float* __restrict__ curr_partial_q_buffer = partial_q_buffer;
       const int32_t vec_num = kv_tile_token_num / 16;
-      const int32_t head_vec_num = head_dim / 16;
+      const int32_t head_vec_num = head_dim_v / 16;
       for (int32_t i = 0; i < q_head_num; ++i) {
         float init_max_val = max_buffer[i];
         float init_sum_val = sum_buffer[i];
@@ -1572,7 +1580,7 @@ class AttentionMainLoop {
           curr_prob_buffer =
               reinterpret_cast<softmax_prob_buffer_t*>(curr_logits_buffer);
         }
-        curr_partial_q_buffer += head_dim;
+        curr_partial_q_buffer += head_dim_v;
       }
     }
 
@@ -1726,7 +1734,7 @@ class AttentionMainLoop {
         for (int32_t item_idx = thread_id;
              item_idx < metadata.reduction_item_num; item_idx += thread_num) {
           const ReductionWorkItemGroup& item = reduction_items[item_idx];
-          buffer_manager.update(item.scratch_offset, item.split_num, head_dim,
+          buffer_manager.update(item.scratch_offset, item.split_num, head_dim_v,
                                 item.q_token_id_num * item.q_head_num,
                                 sizeof(partial_output_buffer_t));
           volatile bool* __restrict__ curr_flag_ptr =
@@ -1740,7 +1748,7 @@ class AttentionMainLoop {
       const int64_t available_cache_size = cpu_utils::get_available_l2_size();
       const int32_t default_tile_size =
           AttentionScheduler::calcu_default_tile_size(
-              available_cache_size, head_dim, sizeof(kv_cache_t),
+              available_cache_size, head_dim, head_dim_v, sizeof(kv_cache_t),
               sizeof(q_buffer_t), sizeof(logits_buffer_t),
               sizeof(partial_output_buffer_t), max_q_head_num_per_iter,
               max_q_head_num_per_iter);
@@ -1834,17 +1842,19 @@ class AttentionMainLoop {
                   max_q_head_num_per_iter;
               const int32_t kv_tile_size =
                   AttentionScheduler::calcu_tile_size_with_constant_q(
-                      available_cache_size, head_dim, sizeof(kv_cache_t),
-                      sizeof(q_buffer_t), sizeof(logits_buffer_t),
-                      sizeof(partial_output_buffer_t), max_q_head_num_per_iter,
-                      blocksize_alignment, rounded_q_head_tile_size,
+                      available_cache_size, head_dim, head_dim_v,
+                      sizeof(kv_cache_t), sizeof(q_buffer_t),
+                      sizeof(logits_buffer_t), sizeof(partial_output_buffer_t),
+                      max_q_head_num_per_iter, blocksize_alignment,
+                      rounded_q_head_tile_size,
                       rounded_q_head_tile_size <= max_q_head_num_per_iter);
 
               // update buffers
-              buffer_manager.update(
-                  head_dim, sizeof(q_buffer_t), sizeof(logits_buffer_t),
-                  sizeof(partial_output_buffer_t), max_q_head_num_per_iter,
-                  rounded_q_head_tile_size, kv_tile_size);
+              buffer_manager.update(head_dim, head_dim_v, sizeof(q_buffer_t),
+                                    sizeof(logits_buffer_t),
+                                    sizeof(partial_output_buffer_t),
+                                    max_q_head_num_per_iter,
+                                    rounded_q_head_tile_size, kv_tile_size);
               q_buffer_t* q_buffer = buffer_manager.get_q_buffer<q_buffer_t>();
               float* logits_buffer = buffer_manager.get_logits_buffer();
               float* partial_q_buffer = buffer_manager.get_output_buffer();
@@ -1886,8 +1896,8 @@ class AttentionMainLoop {
                   q_token_start_idx * q_token_num_stride +
                   q_head_start_idx * q_head_num_stride;
               size_t output_buffer_offset =
-                  q_token_start_idx * q_head_num * head_dim +
-                  q_head_start_idx * head_dim;
+                  q_token_start_idx * q_head_num * head_dim_v +
+                  q_head_start_idx * head_dim_v;
               int32_t* curr_block_table =
                   block_table + current_group_idx * block_table_stride;
               const float* curr_alibi_slopes =
@@ -2010,7 +2020,7 @@ class AttentionMainLoop {
                   q_buffer_t* curr_q_heads_buffer =
                       q_buffer + q_tile_head_offset * head_dim;
                   float* curr_partial_q_buffer =
-                      partial_q_buffer + q_tile_head_offset * head_dim;
+                      partial_q_buffer + q_tile_head_offset * head_dim_v;
                   float* curr_max_buffer = max_buffer + q_tile_head_offset;
                   float* curr_sum_buffer = sum_buffer + q_tile_head_offset;
 
@@ -2061,13 +2071,13 @@ class AttentionMainLoop {
                   const int32_t stats_stride =
                       AttentionScratchPad::reduction_stats_stride(stride);
                   buffer_manager.update(reduction_item.scratch_offset,
-                                        reduction_item.split_num, head_dim,
+                                        reduction_item.split_num, head_dim_v,
                                         stride, sizeof(float));
                   volatile bool* split_flag_buffer =
                       buffer_manager.get_reduce_flag_buffer() + curr_spilt_id;
                   float* split_output_buffer =
                       buffer_manager.get_reduce_output_buffer() +
-                      curr_spilt_id * stride * head_dim;
+                      curr_spilt_id * stride * head_dim_v;
                   float* split_max_buffer =
                       buffer_manager.get_reduce_max_buffer() +
                       curr_spilt_id * stats_stride;
@@ -2101,12 +2111,12 @@ class AttentionMainLoop {
           const int32_t q_token_start_idx = q_start + curr_output_token_idx;
           const int32_t q_head_start_idx = curr_workitem_groups->q_head_start;
           size_t output_buffer_offset =
-              q_token_start_idx * q_head_num * head_dim +
-              q_head_start_idx * head_dim;
+              q_token_start_idx * q_head_num * head_dim_v +
+              q_head_start_idx * head_dim_v;
 
           const int32_t stride = curr_output_token_num * curr_q_heads_per_kv;
           buffer_manager.update(curr_workitem_groups->scratch_offset,
-                                curr_split_num, head_dim, stride,
+                                curr_split_num, head_dim_v, stride,
                                 sizeof(float));
           volatile bool* split_flag_buffer =
               buffer_manager.get_reduce_flag_buffer();
@@ -2150,7 +2160,7 @@ class AttentionMainLoop {
     float* __restrict__ curr_split_output_buffer = split_output_buffer;
     float* __restrict__ curr_split_max_buffer = split_max_buffer;
     float* __restrict__ curr_split_sum_buffer = split_sum_buffer;
-    constexpr int32_t head_dim_group_num = head_dim / 16;
+    constexpr int32_t head_dim_group_num = head_dim_v / 16;
     for (int32_t split_idx = 0; split_idx < split_num; ++split_idx) {
       while (!flags[split_idx]) {
 #ifdef FAST_SPINNING
@@ -2198,14 +2208,14 @@ class AttentionMainLoop {
             scale_output_iter += 16;
             curr_output_buffer += 16;
           }
-          curr_split_output_buffer_iter += head_dim;
+          curr_split_output_buffer_iter += head_dim_v;
         }
       } else {
         std::copy_n(split_max_buffer, curr_head_num, local_max);
         std::copy_n(split_sum_buffer, curr_head_num, local_sum);
       }
 
-      curr_split_output_buffer += head_num_per_split * head_dim;
+      curr_split_output_buffer += head_num_per_split * head_dim_v;
       curr_split_max_buffer += stats_stride;
       curr_split_sum_buffer += stats_stride;
     }
@@ -2226,7 +2236,7 @@ class AttentionMainLoop {
                       volatile bool* __restrict__ flag) {
     float* __restrict__ curr_partial_output_buffer = partial_output_buffer;
     float* __restrict__ curr_split_output_buffer = split_output_buffer;
-    constexpr int32_t head_dim_group_num = head_dim / 16;
+    constexpr int32_t head_dim_group_num = head_dim_v / 16;
     for (int32_t i = 0; i < curr_head_num; ++i) {
       split_max_buffer[i] = partial_max_buffer[i];
       split_sum_buffer[i] = partial_sum_buffer[i];
@@ -2253,9 +2263,9 @@ class AttentionMainLoop {
 
     float* __restrict__ curr_partial_output_buffer = partial_q_buffer;
     float* __restrict__ curr_sum_buffer = sum_buffer;
-    constexpr int32_t group_num_per_head = head_dim / 16;
-    const int32_t partial_q_buffer_stride = q_heads_per_kv * head_dim;
-    const int32_t output_buffer_stride = q_head_num * head_dim;
+    constexpr int32_t group_num_per_head = head_dim_v / 16;
+    const int32_t partial_q_buffer_stride = q_heads_per_kv * head_dim_v;
+    const int32_t output_buffer_stride = q_head_num * head_dim_v;
     for (int32_t token_idx = 0; token_idx < actual_q_token_num; ++token_idx) {
       float* __restrict__ curr_partial_output_buffer_iter =
           curr_partial_output_buffer;

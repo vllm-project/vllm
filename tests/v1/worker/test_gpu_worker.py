@@ -3,7 +3,7 @@
 
 import gc
 import json
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -144,10 +144,12 @@ def _loading_worker(monkeypatch, load_model, release_weight_page_cache=False):
                 release_weight_page_cache=release_weight_page_cache
             ),
             weight_transfer_config=None,
+            model_share_config=None,
         ),
         model_runner=SimpleNamespace(
             load_model=load_model, intermediate_tensors=None, pp_handler=None
         ),
+        model_share_engine=None,
         _maybe_get_memory_pool_context=lambda **kwargs: nullcontext(),
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
         _external_weight_charges=ExternalWeightCharges(),
@@ -770,12 +772,14 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
         compilation_config=compilation_config,
         model_runner=SimpleNamespace(
+            model=None,
             is_pooling_model=False,
             maybe_remove_all_loras=lambda lora_config: None,
             lora_config=None,
             _dummy_run=dummy_run,
             _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
         ),
+        model_share_engine=None,
         _maybe_activate_jit_monitor=lambda: None,
     )
 
@@ -968,6 +972,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
     whose storage does not move, so they are left as bound. A layer sharing one's
     KV (a DSpark draft) stays bound to it, while one sharing a device layer's KV
     follows the new view (#68561)."""
+    from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews
     from vllm.v1.worker import extensible_kv_cache
     from vllm.v1.worker.gpu import attn_utils
 
@@ -1003,6 +1008,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
             physical_bytes=0,
             commit=lambda num_blocks, defragment, shrink: None,
             committed_views=lambda config, layout, sizes: {"device": new_device},
+            committed_memory=lambda memory: memory,
         ),
         kv_cache_config=SimpleNamespace(
             num_blocks=4,
@@ -1025,12 +1031,16 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
         speculator=None,
         device=torch.device("cpu"),
         output_copy_stream=None,
-        kv_caches_by_layer={
-            "host": host,
-            "host_reader": host,
-            "device": old_device,
-            "device_reader": old_device,
-        },
+        kv_caches_by_layer=KVCacheViews(
+            {
+                "host": host,
+                "host_reader": host,
+                "device": old_device,
+                "device_reader": old_device,
+            },
+            KVCacheMemory((), (), (), {}),
+            (),
+        ),
     )
 
     extensible_kv_cache.extend_kv_cache(
@@ -1292,3 +1302,104 @@ def test_probe_forward_leaves_serving_state(fails):
     assert (error is not None and "injected" in error) == fails
     assert not connector.disabled
     assert not worker.iteration_timer.method_calls
+
+
+@contextmanager
+def _record_ctx(events: list[str], name: str):
+    events.append(f"enter:{name}")
+    try:
+        yield
+    finally:
+        events.append(f"exit:{name}")
+
+
+def test_load_model_isolates_weights_and_runtime_contexts(monkeypatch):
+    events: list[str] = []
+
+    def fake_load_model(
+        *,
+        load_dummy_weights=False,
+        weights_allocation_context=None,
+        runtime_allocation_context=None,
+    ):
+        assert weights_allocation_context is not None
+        assert runtime_allocation_context is not None
+        with weights_allocation_context:
+            events.append("load_weights")
+        with runtime_allocation_context:
+            events.append("init_runtime")
+
+    worker = _loading_worker(monkeypatch, load_model=fake_load_model)
+    worker._maybe_get_memory_pool_context = lambda tag: _record_ctx(
+        events, f"pool:{tag}"
+    )
+    worker._scoped_allocator_max_split = lambda max_split_size_mb: _record_ctx(
+        events, "max_split"
+    )
+    worker._external_weight_charges = SimpleNamespace(
+        track=lambda: _record_ctx(events, "ext_charges"), fallback_bytes=0
+    )
+
+    gpu_worker.Worker.load_model(worker)
+
+    assert events == [
+        "enter:pool:weights",
+        "enter:max_split",
+        "enter:ext_charges",
+        "load_weights",
+        "exit:ext_charges",
+        "exit:max_split",
+        "exit:pool:weights",
+        "enter:pool:runtime",
+        "init_runtime",
+        "exit:pool:runtime",
+    ]
+
+
+def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
+    from vllm.config.compilation import CompilationMode
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    events: list[str] = []
+    dummy_model = torch.nn.Linear(2, 2)
+    monkeypatch.setattr(
+        mrv2,
+        "get_model_loader",
+        lambda _: SimpleNamespace(
+            load_model=lambda **kwargs: (events.append("load_weights"), dummy_model)[1]
+        ),
+    )
+    monkeypatch.setattr(mrv2, "log_layer_backends", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        mrv2,
+        "DeviceMemoryProfiler",
+        lambda: nullcontext(SimpleNamespace(consumed_memory=0)),
+    )
+
+    runner = object.__new__(mrv2.GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        load_config=SimpleNamespace(), model_config=None
+    )
+    runner.load_config = runner.vllm_config.load_config
+    runner.lora_config = None
+    runner.use_aux_hidden_state_outputs = False
+    runner.speculator = None
+    runner.compilation_config = SimpleNamespace(mode=CompilationMode.NONE)
+    runner.eplb = SimpleNamespace(prepare_load=lambda: None)
+    runner.jit_warmup_registry = SimpleNamespace(activate=nullcontext)
+    runner._init_runtime_state = lambda **kwargs: events.append("init_runtime")
+
+    mrv2.GPUModelRunner.load_model(
+        runner,
+        weights_allocation_context=_record_ctx(events, "weights"),
+        runtime_allocation_context=_record_ctx(events, "runtime"),
+    )
+
+    assert events == [
+        "enter:weights",
+        "load_weights",
+        "exit:weights",
+        "enter:runtime",
+        "init_runtime",
+        "exit:runtime",
+    ]
