@@ -40,6 +40,10 @@ logger = init_logger(__name__)
 # Bounds one scheduler-to-worker lookup round trip on the local socket.
 _LOOKUP_TIMEOUT_S = 1.0
 
+# Keys per touch request; at ~131 B each, far below the 64 MiB gRPC limit of a
+# standalone server.
+_TOUCH_BATCH_KEYS = 16384
+
 # MORI evicts asynchronously once the pool crosses its high watermark, so a
 # put into a full pool can fail until eviction catches up.
 _STORE_RETRIES = 2
@@ -63,6 +67,8 @@ def _rank_namespace_from_key_prefix(prefix: str) -> tuple[int, int, int, int] | 
 
 class _LookupClient(Protocol):
     def batch_exists(self, keys: Sequence[str]) -> Sequence[bool]: ...
+
+    def batch_touch(self, keys: Sequence[str]) -> int | None: ...
 
     def clear(self) -> bool: ...
 
@@ -164,6 +170,16 @@ class _MoriLookupServer:
                             msgspec.json.encode(bool(self.client.clear())) + b"\n"
                         )
                         continue
+                    if isinstance(payload, dict) and payload.get("op") == "touch":
+                        # null: this client cannot touch.
+                        batch_touch = getattr(self.client, "batch_touch", None)
+                        touched = (
+                            batch_touch(payload["keys"])
+                            if callable(batch_touch)
+                            else None
+                        )
+                        connection.sendall(msgspec.json.encode(touched) + b"\n")
+                        continue
                     result = self.client.batch_exists(payload)
                     connection.sendall(
                         msgspec.json.encode([bool(value) for value in result]) + b"\n"
@@ -197,6 +213,9 @@ class _MoriSchedulerHandle(UMBPSchedulerHandle):
             for rank in topology.all_namespaces()
         }
         self.last_lookup_diagnostics: dict[str, tuple[Any, ...]] = {}
+        # Touches get their own thread, created on first use, so one never
+        # holds up a lookup on the scheduler.
+        self._touches: ThreadPoolExecutor | None = None
 
     @staticmethod
     def _request(path: str, payload: Any, timeout: float = _LOOKUP_TIMEOUT_S) -> Any:
@@ -284,8 +303,54 @@ class _MoriSchedulerHandle(UMBPSchedulerHandle):
             logger.debug("UMBP lookup missing %d objects", len(missing))
         return result
 
+    def touch_async(self, keys: Sequence[str]) -> Future[int] | None:
+        keys_by_path: dict[str, list[str]] = {}
+        if len(self._paths) == 1:
+            keys_by_path[next(iter(self._paths.values()))] = list(keys)
+        else:
+            unrouted: list[str] = []
+            for key in keys:
+                rank = _rank_namespace_from_key_prefix(key.rpartition(":")[0] + ":")
+                if rank is None or rank not in self._paths:
+                    unrouted.append(key)
+                else:
+                    keys_by_path.setdefault(self._paths[rank], []).append(key)
+            if unrouted:
+                for path in self._paths.values():
+                    keys_by_path.setdefault(path, []).extend(unrouted)
+        if self._touches is None:
+            self._touches = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="umbp-embedded-touch"
+            )
+        return self._touches.submit(self._touch, keys_by_path)
+
+    def _touch(self, keys_by_path: dict[str, list[str]]) -> int:
+        touched = 0
+        supported = unsupported = False
+        for path, path_keys in keys_by_path.items():
+            for start in range(0, len(path_keys), _TOUCH_BATCH_KEYS):
+                batch = path_keys[start : start + _TOUCH_BATCH_KEYS]
+                try:
+                    count = self._request(path, {"op": "touch", "keys": batch})
+                except (OSError, ValueError):
+                    # The rank is unavailable; a lost recency hint is harmless.
+                    break
+                if count is None:
+                    unsupported = True
+                    break
+                if type(count) is not int:
+                    # The worker failed this touch.
+                    break
+                supported = True
+                touched += count
+        if unsupported and not supported:
+            raise NotImplementedError("the workers' MORI clients have no batch_touch")
+        return touched
+
     def close(self) -> None:
-        return
+        if self._touches is not None:
+            # A touch waits at most _LOOKUP_TIMEOUT_S for each request.
+            self._touches.shutdown(wait=False, cancel_futures=True)
 
     def clear(self) -> bool:
         success = True
@@ -536,6 +601,13 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
 
     def batch_exists(self, keys: Sequence[str]) -> Sequence[bool]:
         return [bool(value) for value in self.client.batch_exists(keys)]
+
+    def batch_touch(self, keys: Sequence[str]) -> int | None:
+        batch_touch = getattr(self.client, "batch_touch", None)
+        if not callable(batch_touch):
+            # MORI clients before BatchTouch.
+            return None
+        return int(batch_touch(list(keys)))
 
     def clear(self) -> bool:
         return bool(self.client.clear())
