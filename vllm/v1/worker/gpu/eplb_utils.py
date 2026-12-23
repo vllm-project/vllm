@@ -53,8 +53,19 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
                     return fn(self, *args, **kwargs)
 
             result = fn(self, *args, **kwargs)
-            is_profile = kwargs.get("is_profile", False) if is_dummy else False
-            self.eplb.step(is_dummy=is_dummy, is_profile=is_profile)
+            if is_dummy:
+                is_profile = kwargs.get("is_profile", False)
+                # Only execute_dummy_batch allows skipping drafts. An idle EP
+                # rank can receive real tokens, unlike a probe of the same shape.
+                live_receiver = (
+                    not is_profile
+                    and kwargs.get("allow_skip_drafts", False)
+                    and self.eplb.state is not None
+                    and self.eplb.state.split_load is not None
+                )
+                self.eplb.step(is_dummy=not live_receiver, is_profile=is_profile)
+            else:
+                self.eplb.step(is_dummy=False, is_profile=False)
             return result
 
         return wrapper
@@ -78,12 +89,17 @@ class EPLBController:
         )
         was_suppressed = self.suppressed
         was_recording = should_record.clone() if should_record is not None else None
+        # Native receive counters bypass the router's recording flag.
+        load = self.state.split_load if self.state is not None else None
+        saved = load.clone() if load is not None and not was_suppressed else None
         self.suppressed = True
         if should_record is not None:
             should_record.fill_(False)
         try:
             yield
         finally:
+            if saved is not None and load is not None:
+                load.copy_(saved)
             if should_record is not None and was_recording is not None:
                 should_record.copy_(was_recording)
             self.suppressed = was_suppressed

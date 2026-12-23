@@ -230,6 +230,7 @@ class TorchDistGlooStagedEplbCommunicator(EplbCommunicator):
         if not self._ops:
             return
 
+        on_cpu = self._ops[0][1].is_cpu
         p2p_ops: list[P2POp] = []
         recv_staging: list[tuple[torch.Tensor, torch.Tensor]] = []
 
@@ -270,7 +271,7 @@ class TorchDistGlooStagedEplbCommunicator(EplbCommunicator):
         with gpu_sync_allowed():
             if self._stream is not None:
                 self._stream.synchronize()
-            else:
+            elif not on_cpu:
                 torch.accelerator.current_stream().synchronize()
 
         reqs = batch_isend_irecv(p2p_ops)
