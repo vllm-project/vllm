@@ -35,6 +35,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     BlockHashWithGroupId,
     KVCacheBlock,
     KVCacheBlockCopy,
@@ -44,6 +45,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -393,6 +395,144 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
     else:
         assert results == [expected, expected]
     assert config.transfer_group_ids == (0, 1, 2)
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize(
+    "block_size,window,prompt",
+    # The K3.1 DSpark drafter shape: N = 1024 * m + 2047 hits the null slot.
+    [
+        *((4, 8, n) for n in range(12, 48)),
+        *((1024, 2048, n) for n in (3071, 3072, 5119)),
+    ],
+)
+@pytest.mark.parametrize("read_mode", [True, False])
+def test_dflash_window_prefix_hit_transfers_no_null_block(
+    block_size, window, prompt, read_mode, monkeypatch
+):
+    """D's drafter prefix hit leaves the blocks below (N - reach) // block_size
+    null, while both peers select the window from N - 1 tokens. When
+    (N - reach) % block_size == 0 the first selected D block is null: P must
+    not fill it, and the other pairs must stay aligned."""
+    notify_socket = Mock()
+    monkeypatch.setattr(
+        moriio_connector, "make_zmq_socket", Mock(return_value=notify_socket)
+    )
+    draft_layer = DFlashSlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float32
+        ),
+        sliding_window=window,
+        num_speculative_tokens=3,
+    )
+    draft = KVCacheGroup.from_layers({"draft": draft_layer})
+    attn_spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[_mamba_group(), draft, _attn_group(specs={"a": attn_spec})],
+        hash_block_size=block_size,
+    )
+    # D's real drafter lookup with nothing cached in its group: the hit the
+    # drafter allows when the other groups hit at least as far.
+    num_blocks = cdiv(prompt, block_size)
+    (hit_blocks,), hit = DFlashSlidingWindowManager.find_longest_cache_hit(
+        block_hashes=[BlockHash(bytes([i])) for i in range(num_blocks)],
+        max_length=prompt - 1,
+        kv_cache_group_ids=[1],
+        block_pool=BlockPool(
+            num_gpu_blocks=8, enable_caching=True, hash_block_size=block_size
+        ),
+        block_size=block_size,
+        manager_config=draft_layer.manager_config,
+        alignment_tokens=block_size,
+        num_request_tokens=prompt,
+    )
+    # D allocates real draft blocks past the hit, up to its lookahead.
+    d_draft = hit_blocks + [
+        KVCacheBlock(100 + i)
+        for i in range(len(hit_blocks), cdiv(prompt + 7, block_size))
+    ]
+    reach = draft.sliding_window_reach
+    window_start = (prompt - 1 - reach) // block_size
+    # The bug's shape: D's first window block is a null slot.
+    assert d_draft[window_start].is_null == ((prompt - reach) % block_size == 0)
+    start = max(window_start, hit // block_size)
+    d_attn = _hit_blocks(range(300, 300 + num_blocks), hit // block_size)
+    p_window: list[int] = []
+    remote_params: dict = {}
+    for producer in (True, False):
+        vconfig = VllmConfig(
+            cache_config=CacheConfig(block_size=16),
+            parallel_config=ParallelConfig(),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MoRIIOConnector",
+                kv_role="kv_producer" if producer else "kv_consumer",
+                kv_connector_extra_config={
+                    "read_mode": read_mode,
+                    "host_ip": "127.0.0.1",
+                    "handshake_port": 6001,
+                    "notify_port": 6002,
+                },
+            ),
+        )
+        vconfig.scheduler_config.disable_hybrid_kv_cache_manager = False
+        connector = moriio_connector.MoRIIOConnector(
+            vconfig, KVConnectorRole.SCHEDULER, config
+        )
+        sched = connector.connector_scheduler
+        assert sched is not None
+        request = Request(
+            "test", list(range(prompt)), SamplingParams(max_tokens=1), None
+        )
+        try:
+            if producer:
+                request.kv_transfer_params = {
+                    "do_remote_decode": True,
+                    "transfer_id": "test",
+                }
+                connector.on_new_request(request)
+                p_blocks = cdiv(prompt - 1, block_size)
+                block_ids = (
+                    [50],
+                    [*range(200, 200 + p_blocks)],
+                    [*range(400, 400 + p_blocks)],
+                )
+                p_window = sched._clamp_to_prompt_blocks(request, block_ids)[1]
+                request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+                _, params = connector.request_finished_all_groups(request, block_ids)
+                assert params is not None
+                remote_params = params
+            else:
+                request.kv_transfer_params = dict(remote_params)
+                connector.on_new_request(request)
+                connector.update_state_after_alloc(
+                    request,
+                    KVCacheBlocks(([KVCacheBlock(50)], d_draft, d_attn)),
+                    prompt - 1 - hit,
+                )
+        finally:
+            connector.shutdown()
+    if read_mode:
+        # Attention groups first: the drafter is group 0.
+        pairs = zip(
+            sched._req_kv_params["test"]["remote_block_ids"][0],
+            sched._reqs_need_recv["test"][1][0],
+            strict=True,
+        )
+    else:
+        (payload,), _ = notify_socket.send.call_args
+        notification = msgpack.loads(payload)
+        skip = notification.get("num_skip_blocks_per_group", [0, 0, 0])[1]
+        d_window = notification["block_notify_list"][1]
+        pairs = zip(p_window[skip:], d_window[skip:], strict=True)
+    pairs = list(pairs)
+    assert all(d != 0 for _, d in pairs), f"N={prompt} hit={hit}: {pairs}"
+    assert all(p - 200 == d - 100 for p, d in pairs), pairs
+    end = cdiv(prompt - 1, block_size)
+    assert [d - 100 for _, d in pairs] == [*range(start, end)]
 
 
 @pytest.mark.parametrize(

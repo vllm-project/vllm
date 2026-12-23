@@ -126,6 +126,7 @@ from vllm.utils.network_utils import (
     make_zmq_path,
     make_zmq_socket,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import is_mamba_group, resolve_dcp_kv_block_size
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -1578,12 +1579,12 @@ class MoRIIOConnectorScheduler:
         blocks: "KVCacheBlocks",
         block_notify_list: list[list[int]],
     ) -> list[int]:
-        """Per notified group, the leading blocks D's prefix cache holds: its
-        hashed blocks plus the null slots before a window's hit. P still writes
-        every Mamba state and ring buffer, and each group's last block."""
-        # 0: P writes the block, 1: null slot, 2: D's prefix-cache hit.
+        """Per notified group, the leading blocks P must not write: D's null
+        slots and prefix-cache hits. P still writes every Mamba state and ring
+        buffer, and each group's last block."""
+        # 1: P skips the block (a null slot or a prefix-cache hit), 0: writes it.
         held = [
-            [1 if b.is_null else 0 if b.block_hash is None else 2 for b in group]
+            [int(b.is_null or b.block_hash is not None) for b in group]
             for group in blocks.blocks
         ]
         # Same group order and span start as _clamp_to_prompt_blocks: the
@@ -1621,9 +1622,6 @@ class MoRIIOConnectorScheduler:
             ):
                 flags = flags[start : start + max(len(notified) - 1, 0)]
                 num_skip = next((i for i, f in enumerate(flags) if not f), len(flags))
-                # Null slots alone are not a hit.
-                if 2 not in flags[:num_skip]:
-                    num_skip = 0
             skips.append(num_skip)
         return skips
 
@@ -2016,7 +2014,8 @@ class MoRIIOConnectorScheduler:
         prefill's full list, so read from the matching remote suffix. The
         decoder can instead have extra tail blocks for the locally recomputed
         final token and speculative slots; these have no remote source and are
-        not transferred.
+        not transferred. Neither are the decode's null slots (a drafter window's
+        prefix hit).
         """
         if len(local_block_ids) > len(remote_block_ids):
             extra_decode_blocks = len(local_block_ids) - len(remote_block_ids)
@@ -2031,7 +2030,8 @@ class MoRIIOConnectorScheduler:
             remote_block_ids = (
                 remote_block_ids[-len(local_block_ids) :] if local_block_ids else []
             )
-        return local_block_ids, remote_block_ids
+        kept = [i for i, b in enumerate(local_block_ids) if b != NULL_BLOCK_ID]
+        return [local_block_ids[i] for i in kept], [remote_block_ids[i] for i in kept]
 
     def request_finished(
         self,
