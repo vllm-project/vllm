@@ -612,7 +612,9 @@ def test_shared_push_matches_two_partials(vllm_runner, tmp_path: Path, monkeypat
     expert's partial pushed ahead of the FFN boundary as with it reduced there.
     A single MoE layer on the AITER attention backend repeats bit for bit up to
     its routing (AITER's split-K GEMMs, which the dense layer and the other
-    backend's QKV run, do not), and no routing follows the boundary."""
+    backend's QKV run, do not), and no routing follows the boundary. From 257
+    tokens the shared up GEMM splits K too, so there either path differs from
+    itself by a rounding."""
     import json
 
     from tests.models.ergo.amd import mono_reference as M
