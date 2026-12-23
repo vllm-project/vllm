@@ -31,7 +31,8 @@ impl ToolDeclarations {
 
     /// The definition of the tool named `name`.
     pub(crate) fn get(&self, name: &str) -> Option<&ChatTool> {
-        let (_, tool) = self.declared[*self.latest.get(name)?].as_ref()?;
+        let slot = *self.latest.get(name)?;
+        let (_, tool) = self.declared[slot].as_ref().expect("a name's latest slot is occupied");
         Some(tool)
     }
 

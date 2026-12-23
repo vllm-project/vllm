@@ -87,12 +87,11 @@ pub(super) fn hoist_additional_tools(input: &mut ResponsesInput, tools: &mut Vec
 /// the tools left at the request level.
 ///
 /// Such an item loads tools mid-conversation, so a renderer whose format can
-/// declare tools there writes them at that point, and an item that adds
-/// functions leaves the prompt before it unchanged. `items` holds the index of
-/// each item's message and its tools. A function that a later item declares
-/// again moves on to that item, away from where it was declared before. A
-/// deferred function and the `tool_search` tool are not loaded and stay
-/// request tools.
+/// declare tools there writes them at that point instead of in the tool list
+/// at the start of the prompt. `items` holds the index of each item's message
+/// and its tools. A function that a later item declares again moves on to
+/// that item, away from where it was declared before. A deferred function and
+/// the `tool_search` tool are not loaded and stay request tools.
 pub(super) fn place_additional_tools(
     messages: &mut Vec<ChatMessage>,
     tools: Vec<ChatTool>,
