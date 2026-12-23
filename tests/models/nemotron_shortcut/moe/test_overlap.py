@@ -35,12 +35,14 @@ class _FakeEPGroup:
 
     def __init__(self) -> None:
         self.streams: list[int] = []
+        # GPU cycles each transfer holds its stream for.
+        self.delay = 2_000_000
 
     def dispatch(self, x, topk_weights, topk_ids, is_sequence_parallel, extra_tensors):
         assert extra_tensors is None
         self.streams.append(torch.cuda.current_stream().cuda_stream)
         # Slow enough that an unjoined consumer would observe stale data.
-        torch.cuda._sleep(2_000_000)
+        torch.cuda._sleep(self.delay)
         return (
             torch.cat((x, x * 2)),
             torch.cat((topk_weights, topk_weights * 2)),
@@ -49,7 +51,7 @@ class _FakeEPGroup:
 
     def combine_into_output(self, hidden_states, output, is_sequence_parallel):
         self.streams.append(torch.cuda.current_stream().cuda_stream)
-        torch.cuda._sleep(2_000_000)
+        torch.cuda._sleep(self.delay)
         rows = output.shape[0]
         torch.add(hidden_states[:rows], hidden_states[rows:], out=output)
         return output
@@ -191,6 +193,29 @@ def test_graph_pieces_join_the_dispatch_before_they_end(group, dtype):
     torch.testing.assert_close(
         output, _synchronous(moe, routed, shared), atol=0, rtol=0
     )
+
+
+def test_eager_steps_join_the_dispatch_before_the_mixer(group):
+    """Outside a full-graph capture (eager steps, including the eager warmup
+    before each full-graph capture), the compute stream waits for the side
+    stream's dispatch at `receive_staged`, so the two never run concurrently
+    with the mixer's attention or GDP op."""
+    moe = _moe(torch.bfloat16)
+    routed, shared = _inputs(moe)
+    projection = shared * 0.5
+    expected = _synchronous(moe, routed, shared)  # also compiles the kernels
+    # Hold the dispatch far longer than the host takes to reach the check.
+    group.delay = 400_000_000
+    dispatch = moe.receive_staged(moe.begin_staged(routed), (projection,))
+    received = torch.cuda.Event()
+    received.record()
+    received.synchronize()
+
+    assert moe.experts._dispatch_done.query()
+
+    combine = moe.run_staged_experts(dispatch, projection)
+    output = moe.finish_staged(combine, shared)
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
 
 
 def test_split_finish_never_returns_its_input(group):

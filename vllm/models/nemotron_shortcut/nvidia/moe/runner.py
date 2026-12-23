@@ -142,13 +142,12 @@ def _dispatch_quantizes(experts: "mk.FusedMoEExperts") -> bool:
     )
 
 
-def _capturing_graph_piece() -> bool:
-    """Whether a piecewise CUDA graph piece is being captured.
-
-    A piece must join every stream it forks before it ends. A full CUDA graph
-    is one capture of the whole forward pass, in runtime mode NONE or FULL.
+def _capturing_full_graph() -> bool:
+    """Whether a full CUDA graph is being captured: one capture of the whole
+    forward pass, in runtime mode NONE or FULL. A piecewise graph piece, by
+    contrast, must join every stream it forks before it ends.
     """
-    return torch.cuda.is_current_stream_capturing() and in_piecewise_cudagraph()
+    return torch.cuda.is_current_stream_capturing() and not in_piecewise_cudagraph()
 
 
 class NemotronShortcutMoERunner(MoERunner):
@@ -232,11 +231,14 @@ class NemotronShortcutMoERunner(MoERunner):
     def receive_staged(
         self, dispatch: StagedDispatch, projections: Sequence[torch.Tensor]
     ) -> StagedDispatch:
-        """Wait for the dispatch if a piecewise CUDA graph piece is captured.
+        """Wait for the dispatch unless a full CUDA graph is being captured.
 
-        Callers place this after `projections` and before the op that ends the
-        piece (an attention or GDP op), so the dispatch still overlaps the
-        projections. Otherwise the experts stage waits, after the whole mixer.
+        Callers place this after `projections` and before the op that ends a
+        piecewise graph piece (an attention or GDP op), so the dispatch still
+        overlaps the projections. In a full-graph capture the experts stage
+        waits instead, after the whole mixer. Eager steps, including the eager
+        warmup before each full-graph capture, join here too, so the side
+        stream never runs concurrently with the mixer's attention or GDP op.
         """
         dependency = torch.ops.vllm.nemotron_shortcut_moe_receive(
             dispatch.dependency, list(projections), self._op_layer_name()
@@ -411,7 +413,7 @@ class NemotronShortcutMoERunner(MoERunner):
         routed = self._routed[self._slot]
         if routed is None:
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
-        if routed.dispatch_pending and _capturing_graph_piece():
+        if routed.dispatch_pending and not _capturing_full_graph():
             current_stream().wait_event(self._dispatch_done)
             routed.dispatch_pending = False
 
