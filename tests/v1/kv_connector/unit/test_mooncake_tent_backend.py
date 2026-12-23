@@ -1420,3 +1420,103 @@ def test_is_valid_rechecked_after_eviction_close_before_submit(monkeypatch) -> N
     assert submitted == ["peer-1"]
     assert backend._engine.closed == ["peer-1", "peer-2"]
     assert backend._segments == {}
+
+
+def test_begin_submission_stale_peer_error_does_not_pin_segment(engine) -> None:
+    """A pre-DMA StalePeerError raised inside _begin_submission must not pin."""
+    backend = make_backend()
+    backend._engine.statuses = [Status.COMPLETED] * 2
+    src = np.asarray([1, 2], dtype=np.uint64)
+    dst = np.asarray([3, 4], dtype=np.uint64)
+    lengths = np.asarray([16, 16], dtype=np.uint64)
+
+    # Warm the segment cache so the next transfer takes the fast path.
+    result = backend.transfer_sync_arrays("peer", TransferOp.WRITE, src, dst, lengths)
+    assert result.state == TransferState.COMPLETED
+    assert len(backend._engine.array_calls) == 1
+
+    # Return True in _acquire_segment, then False in _begin_submission so a
+    # StalePeerError is raised after entry is leased but before DMA submission.
+    checks = iter([True, False])
+    with pytest.raises(StalePeerError):
+        backend.transfer_sync_arrays(
+            "peer",
+            TransferOp.WRITE,
+            src,
+            dst,
+            lengths,
+            is_valid=lambda: next(checks),
+        )
+    assert len(backend._engine.array_calls) == 1
+    assert not backend._segments["peer"].pinned_until_shutdown
+
+    # Invalidation must close the unpinned segment cleanly, and reopening works.
+    backend.invalidate_peer("peer")
+    assert backend._engine.closed == ["peer"]
+    assert "peer" not in backend._segments
+
+    result2 = backend.transfer_sync_arrays("peer", TransferOp.WRITE, src, dst, lengths)
+    assert result2.state == TransferState.COMPLETED
+    assert backend._engine.opened == ["peer", "peer"]
+
+
+def test_pinned_segment_rejected_on_fast_path_without_invalidation(
+    monkeypatch,
+) -> None:
+    """A pinned segment must not be reused on fast path or _begin_submission."""
+    entered_dma = threading.Event()
+    release_dma = threading.Event()
+    dma_calls: list[Any] = []
+
+    class PinOnFirstCallEngine(Engine):
+        def transfer_sync_arrays(
+            self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
+        ):
+            dma_calls.append(target_id)
+            if len(dma_calls) == 1:
+                entered_dma.set()
+                assert release_dma.wait(timeout=2.0)
+                raise RuntimeError(
+                    "waitTransfer timed out after 5000 ms; do not reuse them"
+                )
+            return np.asarray([Status.COMPLETED] * len(src), dtype=np.uint8)
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(PinOnFirstCallEngine))
+    backend = make_backend()
+    src = np.asarray([1, 2], dtype=np.uint64)
+    dst = np.asarray([3, 4], dtype=np.uint64)
+    lengths = np.asarray([16, 16], dtype=np.uint64)
+
+    t1_errors: list[Exception] = []
+
+    def run_first() -> None:
+        try:
+            backend.transfer_sync_arrays("peer", TransferOp.WRITE, src, dst, lengths)
+        except Exception as err:
+            t1_errors.append(err)
+
+    t1 = threading.Thread(target=run_first)
+    t1.start()
+    assert entered_dma.wait(timeout=2.0)
+
+    # Acquire a second lease concurrently before t1 pins the entry.
+    second_entry = backend._acquire_segment("peer")
+    release_dma.set()
+    t1.join(timeout=2.0)
+    assert len(t1_errors) == 1
+    assert "do not reuse them" in str(t1_errors[0])
+
+    # Concurrent caller entering _begin_submission after the pin must fail
+    # loudly instead of submitting DMA on the pinned handle.
+    with pytest.raises(RuntimeError, match="cannot be reopened until shutdown"):
+        backend._begin_submission(second_entry, is_valid=None)
+    backend._release_segment(second_entry, invalidate=False, pin_until_shutdown=False)
+
+    # Without calling invalidate_peer, the fast path must also reject reuse.
+    with pytest.raises(RuntimeError, match="cannot be reopened until shutdown"):
+        backend.transfer_sync_arrays("peer", TransferOp.WRITE, src, dst, lengths)
+    assert len(dma_calls) == 1
+    assert backend._engine.closed == []
+
+    backend.shutdown()
+    assert backend._engine.closed == ["peer"]

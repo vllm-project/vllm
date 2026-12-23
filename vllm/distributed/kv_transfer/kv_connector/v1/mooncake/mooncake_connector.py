@@ -1778,6 +1778,8 @@ class MooncakeConnectorWorker:
             OrderedDict()
         )
         self._peer_layout_lock = threading.Lock()
+        self._peer_layout_transition_lock = threading.Lock()
+        self._invalidating_peers: set[str] = set()
         self._active_send_layout = threading.local()
         self._kv_layout_id = 0
         # Decode side: worker addresses that echoed the current layout_id.
@@ -2237,6 +2239,17 @@ class MooncakeConnectorWorker:
                     err_msg=(
                         f"Mooncake KV layout {meta.layout_id:#x} from "
                         f"{meta.remote_hostname}:{meta.remote_port} is not cached."
+                    ),
+                )
+                await sock.send_multipart((identity, self._encoder.encode(response)))
+                return
+            remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+            if self._is_stale_peer_layout(remote_session, meta.layout_id):
+                response = MooncakeXferResponse(
+                    status=MooncakeXferResponseStatus.ERROR,
+                    err_msg=(
+                        f"Peer layout {meta.layout_id} for {remote_session} "
+                        "is no longer current."
                     ),
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
@@ -3455,64 +3468,113 @@ class MooncakeConnectorWorker:
         if evicted_layouts is None:
             evicted_layouts = OrderedDict()
             self._evicted_peer_layouts = evicted_layouts
+        invalidating_peers = getattr(self, "_invalidating_peers", None)
+        if invalidating_peers is None:
+            invalidating_peers = set()
+            self._invalidating_peers = invalidating_peers
         lock = getattr(self, "_peer_layout_lock", None)
         if lock is None:
             lock = threading.Lock()
             self._peer_layout_lock = lock
+        transition_lock = getattr(self, "_peer_layout_transition_lock", None)
+        if transition_lock is None:
+            transition_lock = threading.Lock()
+            self._peer_layout_transition_lock = transition_lock
         remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
         backend = getattr(self, "transfer_backend", None)
-        evicted_sessions: list[str] = []
-        with lock:
-            superseded = superseded_by_peer.get(remote_session)
-            if superseded is not None and meta.layout_id in superseded:
-                return False
-            prev_layout_id = peer_layout_ids.get(remote_session)
-            evicted_prev_id = evicted_layouts.pop(remote_session, None)
-            prior_layout_id = (
-                prev_layout_id if prev_layout_id is not None else evicted_prev_id
-            )
+        # Lock order is strictly:
+        # _peer_layout_transition_lock -> backend._segment_lock -> _peer_layout_lock.
+        with transition_lock:
+            evicted_sessions: list[str] = []
             should_invalidate = False
-            if prior_layout_id is not None and prior_layout_id != meta.layout_id:
-                should_invalidate = True
-                if superseded is None:
-                    superseded = OrderedDict()
-                    superseded_by_peer[remote_session] = superseded
-                superseded[prior_layout_id] = None
-                superseded.move_to_end(prior_layout_id)
-                while len(superseded) > 16:
-                    superseded.popitem(last=False)
-                superseded_by_peer.move_to_end(remote_session)
-                while len(superseded_by_peer) > _MAX_PEER_LAYOUTS:
-                    superseded_by_peer.popitem(last=False)
-            peer_layout_ids[remote_session] = meta.layout_id
-            peer_layout_ids.move_to_end(remote_session)
-            while len(peer_layout_ids) > _MAX_PEER_LAYOUTS:
-                evicted_session, evicted_id = peer_layout_ids.popitem(last=False)
-                evicted_layouts[evicted_session] = evicted_id
-                evicted_layouts.move_to_end(evicted_session)
-                while len(evicted_layouts) > _MAX_PEER_LAYOUTS:
-                    evicted_layouts.popitem(last=False)
-                evicted_sessions.append(evicted_session)
-        if backend is not None:
-            if should_invalidate:
-                backend.invalidate_peer(remote_session)
-            for evicted_session in evicted_sessions:
-                backend.invalidate_peer(evicted_session)
+            with lock:
+                superseded = superseded_by_peer.get(remote_session)
+                if superseded is not None and meta.layout_id in superseded:
+                    return False
+                prev_layout_id = peer_layout_ids.get(remote_session)
+                if prev_layout_id == meta.layout_id:
+                    peer_layout_ids.move_to_end(remote_session)
+                    return True
+                evicted_prev_id = evicted_layouts.pop(remote_session, None)
+                prior_layout_id = (
+                    prev_layout_id if prev_layout_id is not None else evicted_prev_id
+                )
+                if prior_layout_id is not None and prior_layout_id != meta.layout_id:
+                    should_invalidate = True
+                    if superseded is None:
+                        superseded = OrderedDict()
+                        superseded_by_peer[remote_session] = superseded
+                    superseded[prior_layout_id] = None
+                    superseded.move_to_end(prior_layout_id)
+                    while len(superseded) > 16:
+                        superseded.popitem(last=False)
+                    superseded_by_peer.move_to_end(remote_session)
+                    while len(superseded_by_peer) > _MAX_PEER_LAYOUTS:
+                        superseded_by_peer.popitem(last=False)
+                # Remove the old entry before releasing _peer_layout_lock so
+                # neither the old nor the new layout_id is considered current
+                # until backend.invalidate_peer retires the old segment handle.
+                peer_layout_ids.pop(remote_session, None)
+                while len(peer_layout_ids) >= _MAX_PEER_LAYOUTS:
+                    evicted_session, evicted_id = peer_layout_ids.popitem(last=False)
+                    evicted_layouts[evicted_session] = evicted_id
+                    evicted_layouts.move_to_end(evicted_session)
+                    while len(evicted_layouts) > _MAX_PEER_LAYOUTS:
+                        evicted_layouts.popitem(last=False)
+                    evicted_sessions.append(evicted_session)
+                if backend is None or (not should_invalidate and not evicted_sessions):
+                    peer_layout_ids[remote_session] = meta.layout_id
+                    peer_layout_ids.move_to_end(remote_session)
+                    return True
+                if should_invalidate:
+                    invalidating_peers.add(remote_session)
+                for evicted_session in evicted_sessions:
+                    invalidating_peers.add(evicted_session)
+            invalidated_ok = False
+            try:
+                if should_invalidate:
+                    backend.invalidate_peer(remote_session)
+                for evicted_session in evicted_sessions:
+                    backend.invalidate_peer(evicted_session)
+                invalidated_ok = True
+            finally:
+                with lock:
+                    if should_invalidate:
+                        invalidating_peers.discard(remote_session)
+                    for evicted_session in evicted_sessions:
+                        invalidating_peers.discard(evicted_session)
+                    if invalidated_ok:
+                        peer_layout_ids[remote_session] = meta.layout_id
+                        peer_layout_ids.move_to_end(remote_session)
         return True
 
     def _is_stale_peer_layout(self, remote_session: str, layout_id: int) -> bool:
         if not layout_id:
             return False
         peer_layout_ids = getattr(self, "_peer_layout_ids", None)
-        if not peer_layout_ids:
-            return False
+        superseded_by_peer = getattr(self, "_superseded_peer_layouts", None)
+        evicted_layouts = getattr(self, "_evicted_peer_layouts", None)
+        invalidating_peers = getattr(self, "_invalidating_peers", None)
         lock = getattr(self, "_peer_layout_lock", None)
+
+        def _check() -> bool:
+            if invalidating_peers and remote_session in invalidating_peers:
+                return True
+            if superseded_by_peer:
+                superseded = superseded_by_peer.get(remote_session)
+                if superseded is not None and layout_id in superseded:
+                    return True
+            if evicted_layouts and remote_session in evicted_layouts:
+                return True
+            if not peer_layout_ids:
+                return False
+            current = peer_layout_ids.get(remote_session)
+            return current is None or current != layout_id
+
         if lock is not None:
             with lock:
-                current = peer_layout_ids.get(remote_session)
-        else:
-            current = peer_layout_ids.get(remote_session)
-        return current is None or current != layout_id
+                return _check()
+        return _check()
 
     def _send_blocks_for_layout(
         self,
@@ -3545,9 +3607,9 @@ class MooncakeConnectorWorker:
         lock = getattr(self, "_peer_layout_lock", None)
         if lock is not None:
             with lock:
-                if remote_session in peer_layout_ids:
+                if peer_layout_ids.get(remote_session) == meta.layout_id:
                     peer_layout_ids.move_to_end(remote_session)
-        elif remote_session in peer_layout_ids:
+        elif peer_layout_ids.get(remote_session) == meta.layout_id:
             peer_layout_ids.move_to_end(remote_session)
 
     def _lookup_peer_layout(self, meta: MooncakeXferMetadata) -> TransferPlan | None:

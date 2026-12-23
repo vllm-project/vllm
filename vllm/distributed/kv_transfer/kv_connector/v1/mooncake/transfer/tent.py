@@ -368,9 +368,11 @@ class TentTransferBackend(TransferBackend):
         entry: _SegmentEntry | None = None
         invalidate = False
         pin_until_shutdown = False
+        submitted = False
         try:
             entry = self._acquire_segment(peer, is_valid=is_valid)
             self._begin_submission(entry, is_valid=is_valid)
+            submitted = True
             states = self._sync_arrays(
                 local_addrs,
                 remote_addrs,
@@ -389,7 +391,7 @@ class TentTransferBackend(TransferBackend):
                 invalidate = True
             return result
         except BaseException as error:
-            if entry is not None and _leaves_pending_descriptors(error):
+            if entry is not None and submitted and _leaves_pending_descriptors(error):
                 # An undrained error from transfer_sync_arrays may leave
                 # descriptors pending inside TENT; keep the handle open until
                 # shutdown.
@@ -425,6 +427,12 @@ class TentTransferBackend(TransferBackend):
                 raise StalePeerError(
                     f"TENT transfer for {entry.peer!r} was invalidated by shutdown."
                 )
+            if entry.pinned_until_shutdown:
+                raise RuntimeError(
+                    f"TENT segment for {entry.peer!r} has pending descriptors "
+                    "from a prior undrained error and cannot be reopened "
+                    "until shutdown."
+                )
             if (
                 entry.invalidated
                 or entry.retired
@@ -456,7 +464,7 @@ class TentTransferBackend(TransferBackend):
                 )
             entry = self._segments.get(peer)
             if entry is not None:
-                if entry.invalidated:
+                if entry.invalidated or entry.pinned_until_shutdown:
                     raise RuntimeError(
                         f"TENT segment for {peer!r} has pending descriptors "
                         "from a prior undrained error and cannot be reopened "
@@ -505,7 +513,7 @@ class TentTransferBackend(TransferBackend):
                         )
                     existing = self._segments.get(peer)
                     if existing is not None:
-                        if existing.invalidated:
+                        if existing.invalidated or existing.pinned_until_shutdown:
                             raise RuntimeError(
                                 f"TENT segment for {peer!r} has pending "
                                 "descriptors from a prior undrained error and "
@@ -654,6 +662,7 @@ class TentTransferBackend(TransferBackend):
                 raise RuntimeError(f"TENT segment lease underflow for {entry.peer!r}.")
             if pin_until_shutdown:
                 entry.pinned_until_shutdown = True
+                entry.invalidated = True
             if invalidate:
                 entry.invalidated = True
                 if not entry.pinned_until_shutdown:
@@ -671,6 +680,8 @@ class TentTransferBackend(TransferBackend):
                 elif entry.inflight == 0 and not entry.closed:
                     entry.closed = True
                     to_close = entry
+            elif entry.pinned_until_shutdown:
+                self._segment_cv.notify_all()
         if to_close is not None:
             self._finish_closing(to_close)
 
@@ -715,7 +726,7 @@ class TentTransferBackend(TransferBackend):
 def _leaves_pending_descriptors(error: BaseException) -> bool:
     """Return True when an error from `transfer_sync_arrays` may leave
     descriptors pending inside TENT so the segment must stay open."""
-    if isinstance(error, (ValueError, TypeError)):
+    if isinstance(error, (ValueError, TypeError, StalePeerError)):
         return False
     msg = str(error)
     return "TooManyRequests" not in msg and "No free batch slot" not in msg
