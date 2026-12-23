@@ -49,7 +49,11 @@ from .akr_glue import (
 )
 from .akr_spec import ROUTES as spec_routes
 from .akr_spec import install_lm_head_method, model_state_cls, register_drafter
-from .attention import ULYSSES_MIN_TOKENS, ErgoAttention
+from .attention import (
+    ULYSSES_MIN_TOKENS,
+    ULYSSES_PULL_MIN_TOKENS,
+    ErgoAttention,
+)
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.moe import ROUTES as moe_routes
@@ -64,6 +68,8 @@ logger = init_logger(__name__)
 AUX_STORE_KERNEL_MIN_ROWS = 1024
 # Smallest step that runs fused-EP MoE on a sharded stream.
 FUSED_EP_MIN_TOKENS = 1024
+# The same by TP size, for eager steps with prompt tokens.
+FUSED_EP_EAGER_MIN_TOKENS = {8: 512}
 # Smallest step that shards the stream when no sharded feature serves it and
 # the stock all-reduce reduces the unsharded steps.
 SP_ALONE_MIN_TOKENS = 1024
@@ -127,6 +133,8 @@ class ErgoShardingPlan:
     `sp_alone_min` tokens: 1024, and above the rows the fused all-reduce
     boundaries serve. A set `VLLM_RESIDUAL_SP_MIN_TOKENS` replaces
     `sp_alone_min` and floors the feature minimums; 0 never shards.
+
+    Below 1024 tokens, decode steps and steps in CUDA graphs stay unsharded.
     """
 
     def __init__(self, vllm_config: VllmConfig) -> None:
@@ -137,11 +145,27 @@ class ErgoShardingPlan:
             if envs.is_set("VLLM_RESIDUAL_SP_MIN_TOKENS")
             else None
         )
+        # The rows of the largest decode step, or of the largest prefill step in a
+        # CUDA graph.
+        self.max_graph_tokens = (
+            vllm_config.scheduler_config.max_num_seqs
+            * vllm_config.uniform_decode_query_len
+        )
+        compilation = vllm_config.compilation_config
+        if compilation.use_breakable_cudagraph:
+            self.max_graph_tokens = max(
+                self.max_graph_tokens, compilation.max_cudagraph_capture_size or 0
+            )
         self.fused_ep_min = self._fused_ep_min(vllm_config)
         self.ulysses_min = (
             ULYSSES_MIN_TOKENS if ulysses_prefill_enabled(vllm_config) else None
         )
         self.sp_alone_min = SP_ALONE_MIN_TOKENS
+
+    def above_graphs(self, minimum: int, default: int) -> int:
+        """The smallest step from `minimum` tokens on that is no decode step and in
+        no CUDA graph; at most `default`."""
+        return min(default, max(minimum, self.max_graph_tokens + 1))
 
     def _fused_ep_min(self, vllm_config: VllmConfig) -> int | None:
         akr = vllm_config.kernel_config.amd_kernels
@@ -158,7 +182,8 @@ class ErgoShardingPlan:
         elif not moe_routes.on("moe_fused_ep"):
             reason = "the moe_fused_ep route is disabled"
         else:
-            return FUSED_EP_MIN_TOKENS
+            minimum = FUSED_EP_EAGER_MIN_TOKENS.get(self.tp, FUSED_EP_MIN_TOKENS)
+            return self.above_graphs(minimum, FUSED_EP_MIN_TOKENS)
         logger.warning("Ergo ergo_fused_ep_prefill is ignored: %s.", reason)
         return None
 
@@ -422,8 +447,15 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                     attn.rotary_emb and attn.rotary_emb.cos_sin_cache,
                     attn.ulysses_weights[0].dtype,
                 )
-                for layer in self.layers:
-                    layer.attention.ulysses_exchange = exchange
+                if exchange is not None:
+                    # For steps that are sharded anyway: `plan.ulysses_min` stays.
+                    ulysses_min = self.plan.above_graphs(
+                        ULYSSES_PULL_MIN_TOKENS.get(self.plan.tp, ULYSSES_MIN_TOKENS),
+                        ULYSSES_MIN_TOKENS,
+                    )
+                    for layer in self.layers:
+                        layer.attention.ulysses_exchange = exchange
+                        layer.attention.ulysses_min_tokens = ulysses_min
         if self.plan.fused_ep_min is None:
             for layer in self.layers:
                 if isinstance(layer.feed_forward, ErgoMoE):

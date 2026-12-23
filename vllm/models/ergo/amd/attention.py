@@ -35,8 +35,10 @@ from .ops.ulysses_exchange import KVCacheRows, UlyssesExchange
 from .sampled_rows import SampledRows
 
 # Smaller token-sharded steps all-gather and reduce-scatter around attention:
-# Ulysses only gets ahead from about 3k tokens at TP8 on MI355X.
+# over RCCL, Ulysses only gets ahead from about 3k tokens at TP8 on MI355X.
 ULYSSES_MIN_TOKENS = 4096
+# The same on the peer pull by TP size, for eager steps with prompt tokens.
+ULYSSES_PULL_MIN_TOKENS = {8: 1280}
 
 
 class ErgoAttention(nn.Module):

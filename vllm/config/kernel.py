@@ -395,8 +395,9 @@ class AmdKernelsConfig:
     Off: no copy, both routes stay on the stock linears."""
 
     ergo_fused_ep_prefill: bool = False
-    """Ergo `moe_fused_ep` route: shard steps of 1024 tokens or more by token
-    and run their MoE as `amd_kernels` fused expert-parallel MoE
+    """Ergo `moe_fused_ep` route: shard steps of 1024 tokens or more (at TP8 from
+    512, above the decode steps and the captured sizes) by token and run their MoE
+    as `amd_kernels` fused expert-parallel MoE
     (`moe.relu2_norm_expert_parallel`, BF16 combine) together with replicated
     shared-expert weights, so the MoE block needs no TP all-gather or
     reduce-scatter. Requires expert parallelism without EPLB, and a BF16 or

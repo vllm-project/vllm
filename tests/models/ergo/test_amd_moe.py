@@ -961,9 +961,10 @@ class FusedEpProbe:
 
 # Ergo's released layout (MXFP4 experts, 256 experts: 32 a rank at EP8, the
 # shape amd_kernels' fused EP kernel is built for), one dense and one MoE
-# layer. Prompts of 1029 tokens (129 rows a rank, not a multiple of 8) and 8201
-# (1026 rows a rank: past MAX_TOKENS = 1024, so chunked).
-_FUSED_EP_PROMPT_LENS = (1029, 8201)
+# layer. Prompts of 613 tokens (below 1024, above any decode step), 1029 (129 rows
+# a rank, not a multiple of 8) and 8201 (1026 rows a rank: past MAX_TOKENS =
+# 1024, so chunked).
+_FUSED_EP_PROMPT_LENS = (613, 1029, 8201)
 
 
 @gfx950_only
@@ -1016,6 +1017,7 @@ def test_fused_ep_prefill_matches_staged(
             kernel_config={"amd_kernels": {"ergo_fused_ep_prefill": fused}},
             max_model_len=8320,
             max_num_batched_tokens=8320,
+            max_num_seqs=8,
             enable_prefix_caching=False,
             enforce_eager=True,
             gpu_memory_utilization=0.5,

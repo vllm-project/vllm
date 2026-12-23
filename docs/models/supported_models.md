@@ -530,13 +530,15 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     On ROCm with tensor and expert parallelism, `ErgoForCausalLM` shards the residual
     stream by token on the steps where a sharded feature runs:
     `--kernel-config '{"amd_kernels": {"ergo_fused_ep_prefill": true}}'` runs the MoE of
-    steps of 1024 tokens or more as `amd_kernels` fused expert parallelism (BF16
-    combine) with the shared expert replicated on every rank, so the MoE block needs no
-    TP collective. `--additional-config '{"ulysses_prefill": "full"}'` runs the
-    attention of steps of 4096 tokens or more as Ulysses attention (BF16 attention
-    weights, kept whole on every rank). Steps that no sharded feature serves are
-    sharded from 1024 tokens, and only above the rows the `ergo_boundary_*` routes
-    serve at the TP size when they are on (16384 at TP8). A set
+    steps of 1024 tokens or more (at TP8 from 512, above the decode steps and the
+    captured sizes) as `amd_kernels` fused expert parallelism (BF16 combine) with the
+    shared expert replicated on every rank, so the MoE block needs no TP collective.
+    `--additional-config '{"ulysses_prefill": "full"}'` runs the attention of steps of
+    4096 tokens or more as Ulysses attention (BF16 attention weights, kept whole on
+    every rank); at TP8 on one node also that of smaller fused-EP steps, from 1280
+    tokens, above the decode steps and the captured sizes. Steps that no sharded feature
+    serves are sharded from 1024 tokens, and only above the rows the `ergo_boundary_*`
+    routes serve at the TP size when they are on (16384 at TP8). A set
     `VLLM_RESIDUAL_SP_MIN_TOKENS` shards every step of at least that many tokens
     instead (0 never shards) and the sharded features then run from the larger of
     their minimum and that value, so an explicit 1024 differs from unset. Per-GPU
