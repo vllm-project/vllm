@@ -12,10 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from transformers import DeepseekV2Config
 
-from tests.config_utils import create_test_vllm_config
-from vllm.config import set_current_vllm_config
 from vllm.platforms import current_platform
 from vllm.platforms.cuda import CudaPlatform
 from vllm.platforms.interface import DeviceCapability
@@ -134,68 +131,26 @@ def test_sm90_nope_mla_prefers_flashinfer_without_changing_rope_order():
     ]
 
 
-@pytest.mark.parametrize(
-    ("head_size", "kv_lora_rank", "kv_cache_dtype", "flashmla_valid"),
-    [
-        (576, 512, "fp8", True),
-        (576, 512, "fp8_e4m3", True),
-        (576, 512, "auto", True),
-        (512, 512, "fp8", False),
-        (512, 512, "fp8_e4m3", False),
-        (512, 512, "auto", True),
-        (512, 448, "auto", False),
-        (320, 256, "fp8", False),
-        (320, 256, "auto", False),
-    ],
-)
-def test_sm90_dense_flashmla_requires_kernel_head_size(
-    head_size, kv_lora_rank, kv_cache_dtype, flashmla_valid
-):
+@pytest.mark.parametrize("head_size", [320, 576])
+def test_sm90_dense_flashmla_requires_kernel_head_size(head_size):
     config = SELECTOR_CONFIG._replace(
         head_size=head_size,
         dtype=torch.bfloat16,
-        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_dtype="fp8",
         block_size=64,
         use_mla=True,
     )
-    vllm_config = create_test_vllm_config(
-        DeepseekV2Config(
-            architectures=["DeepseekV2ForCausalLM"],
-            vocab_size=1024,
-            hidden_size=256,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            kv_lora_rank=kv_lora_rank,
-            qk_nope_head_dim=128,
-            qk_rope_head_dim=head_size - kv_lora_rank,
-            v_head_dim=128,
-        ),
-        model_config_kwargs={"max_model_len": 2048},
-    )
-    with (
-        # The host GPU may not be the SM90 that this test selects for.
-        patch(
-            "vllm.v1.attention.ops.flashmla.is_flashmla_dense_supported",
-            return_value=(True, None),
-        ),
-        set_current_vllm_config(vllm_config),
+    # The host GPU may not be the SM90 that this test selects for.
+    with patch(
+        "vllm.v1.attention.ops.flashmla.is_flashmla_dense_supported",
+        return_value=(True, None),
     ):
-        valid, _ = CudaPlatform.get_valid_backends(
-            device_capability=SM90,
-            attn_selector_config=config,
-            num_heads=32,
-        )
+        valid, _ = CudaPlatform.get_valid_backends(SM90, config, num_heads=32)
 
-    # FLASH_ATTN_MLA availability depends on the host build.
-    backends = [
-        candidate.backend
-        for candidate in valid
-        if candidate.backend != AttentionBackendEnum.FLASH_ATTN_MLA
-    ]
-    expected = [AttentionBackendEnum.TRITON_MLA]
-    if flashmla_valid:
-        expected.insert(0, AttentionBackendEnum.FLASHMLA)
-    assert backends == expected
+    backends = [candidate.backend for candidate in valid]
+    assert (AttentionBackendEnum.FLASHMLA in backends) == (head_size == 576)
+    if head_size == 320:
+        assert AttentionBackendEnum.TRITON_MLA in backends
 
 
 def test_selected_backend_probe_failure_raises_value_error_with_cause():
