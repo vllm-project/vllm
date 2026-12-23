@@ -60,6 +60,7 @@ from vllm.preload.protocol import (
     UnsupportedQuantForIPCError,
     check_ipc_quant_support,
 )
+from vllm.preload.utils import collect_tensors
 from vllm.utils import is_moe_layer
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
 from vllm.v1.worker.dp_utils import skip_dp_coordination
@@ -67,6 +68,30 @@ from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
 logger = init_logger(__name__)
+
+
+def _non_expert_tensors(
+    model: nn.Module, expert_weights: Sequence[Iterable[torch.Tensor]]
+) -> list[torch.Tensor]:
+    """Tensors a joining rank receives from a peer at scale-up.
+
+    Parameters and all buffers, including non-persistent ones that
+    `state_dict()` misses, with each tied tensor listed once. Routed experts
+    (moved by EPLB), expert maps, shared experts and rotary caches, which
+    every rank builds itself, are left out.
+    """
+    expert_ptrs = {w.data_ptr() for group in expert_weights for w in group}
+    tensors, _, _ = collect_tensors(model)
+    return [
+        tensor.data
+        for name, tensor in tensors.items()
+        if not (
+            name.endswith(("expert_map", "cos_sin_cache"))
+            or "._shared_experts" in name
+            or tensor.data_ptr() in expert_ptrs
+        )
+    ]
+
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
@@ -154,20 +179,7 @@ class ElasticEPScalingExecutor:
         if device_comm is None:
             raise ValueError("No device communicator found")
 
-        expert_weights_set = set()
-        for weight_group in expert_weights:
-            for weight in weight_group:
-                expert_weights_set.add(weight.data_ptr())
-
-        state_dict = model.state_dict()
-        all_params = []
-
-        for name, param in state_dict.items():
-            if name.endswith("expert_map") or name.find("._shared_experts") != -1:
-                continue
-            if param.data_ptr() not in expert_weights_set:
-                all_params.append(param.data)
-
+        all_params = _non_expert_tensors(model, expert_weights)
         assert len(all_params) > 0
         p2p_ops = []
         for param in all_params:
