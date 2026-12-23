@@ -94,6 +94,28 @@ class MultiModalBudget:
                 cache=cache,
                 mm_counts=dict.fromkeys(active_modalities, 1),
             )
+            self._chunked_modalities: set[str] = set()
+            if (
+                mm_config is not None
+                and (
+                    max_patches_per_chunk := mm_config.mm_encoder_max_patches_per_chunk
+                )
+                is not None
+                and scheduler_config.enable_chunked_prefill
+            ):
+                all_mm_max_toks_per_item = dict(all_mm_max_toks_per_item)
+                for modality in tower_modalities & all_mm_max_toks_per_item.keys():
+                    if (
+                        max_tokens_per_chunk := (
+                            processor.info.get_mm_max_tokens_per_chunk(
+                                modality, max_patches_per_chunk
+                            )
+                        )
+                    ) is not None:
+                        all_mm_max_toks_per_item[modality] = min(
+                            all_mm_max_toks_per_item[modality], max_tokens_per_chunk
+                        )
+                        self._chunked_modalities.add(modality)
 
         if embed_only_modalities:
             logger.info_once(
@@ -159,10 +181,11 @@ class MultiModalBudget:
         # Check how many items of this modality can be supported by
         # the decoder budget.
         mm_limit = self.mm_limits[modality]
-
         max_items_per_prompt = max(
             1,
-            min(mm_limit, self.max_model_len // max_tokens_per_item),
+            self.max_model_len // max_tokens_per_item
+            if modality in self._chunked_modalities
+            else min(mm_limit, self.max_model_len // max_tokens_per_item),
         )
 
         scheduler_config = self.scheduler_config
@@ -214,10 +237,8 @@ class MultiModalBudget:
         dummy_mm_item = dummy_mm_inputs["mm_kwargs"][modality][0]
         remainder_inputs: list[tuple[str, MultiModalKwargsItem]] = []
         if max_items_per_batch is None:
-            num_embeds = sum(
-                p.get_num_embeds()
-                for p in dummy_mm_inputs["mm_placeholders"].get(modality, ())
-            )
+            placeholders = dummy_mm_inputs["mm_placeholders"].get(modality, ())
+            num_embeds = placeholders[0].get_num_embeds() if placeholders else 0
             max_items_per_batch = (
                 self._get_max_items(modality, num_embeds)[1]
                 if num_embeds
@@ -240,13 +261,18 @@ class MultiModalBudget:
         num_embeds: int,
         num_items: int,
     ) -> list[tuple[str, MultiModalKwargsItem]]:
-        if num_items >= self.max_num_reqs * self.mm_limits[modality]:
+        effective_limit = (
+            self.mm_max_items_per_prompt[modality]
+            if modality in self._chunked_modalities
+            else self.mm_limits[modality]
+        )
+        if num_items >= self.max_num_reqs * effective_limit:
             return []
 
         scheduler_config = self.scheduler_config
         max_item_embeds = max(num_embeds, self.mm_max_toks_per_item[modality])
         max_embeds = self.max_num_reqs * min(
-            self.max_model_len, self.mm_limits[modality] * max_item_embeds
+            self.max_model_len, effective_limit * max_item_embeds
         )
         if not scheduler_config.enable_chunked_prefill:
             max_embeds = min(max_embeds, scheduler_config.max_num_batched_tokens)
@@ -262,10 +288,8 @@ class MultiModalBudget:
         dummy_mm_inputs = self.processor.get_dummy_mm_inputs(
             mm_counts={modality: 1}, seq_len=remainder_seq_len
         )
-        remainder_embeds = sum(
-            p.get_num_embeds()
-            for p in dummy_mm_inputs["mm_placeholders"].get(modality, ())
-        )
+        placeholders = dummy_mm_inputs["mm_placeholders"].get(modality, ())
+        remainder_embeds = placeholders[0].get_num_embeds() if placeholders else 0
         if not 0 < remainder_embeds <= remainder:
             return []
 

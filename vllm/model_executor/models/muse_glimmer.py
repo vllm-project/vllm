@@ -35,6 +35,7 @@ import bisect
 import itertools
 import math
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
 from functools import cached_property
 from itertools import islice
 from typing import Annotated, Any, Literal
@@ -79,7 +80,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
+from vllm.multimodal.inputs import (
+    MultiModalFieldConfig,
+    MultiModalKwargsItem,
+    MultiModalKwargsItems,
+)
 from vllm.multimodal.parse import ImageSize, MultiModalDataItems, VideoProcessorItems
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
@@ -90,6 +95,7 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.multimodal.processing.processor import HFMultiModalInputs
+from vllm.multimodal.vision_chunk import plan_unit_chunks, slice_mm_item
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
@@ -339,6 +345,22 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
                 min(whole_groups * max_group_tokens, budget - text_tokens[1]),
             ),
         }
+
+    def get_mm_max_tokens_per_chunk(
+        self, modality: str, max_patches_per_chunk: int
+    ) -> int | None:
+        if (
+            modality != "video"
+            or self.ctx.get_mm_config().is_multimodal_pruning_enabled()
+        ):
+            return None
+        video_kwargs = self._get_effective_mm_processor_kwargs({})["videos_kwargs"]
+        _, pool_factor = self.get_video_compression_ratio()
+        merge_len = (self.get_hf_config().vision_config.merge_size * pool_factor) ** 2
+        return max(
+            int(video_kwargs["max_video_frame_tokens"]),
+            max_patches_per_chunk // merge_len,
+        )
 
     def get_image_size_with_most_features(self) -> ImageSize:
         image_kwargs = self._get_effective_mm_processor_kwargs({})["images_kwargs"]
@@ -664,6 +686,48 @@ class MuseGlimmerMultiModalProcessor(
                 group_timestamps, dtype=torch.float32
             )
         return out
+
+    def _split_mm_item_for_chunking(
+        self, modality, mm_item, mm_hash, max_patches_per_chunk
+    ):
+        if (
+            modality != "video"
+            or self.info.ctx.get_mm_config().is_multimodal_pruning_enabled()
+            or "video_grid_thw" not in mm_item
+        ):
+            return None
+        grid_elem = mm_item["video_grid_thw"]
+        grid = grid_elem.data
+        num_frames, height, width = (int(x) for x in grid.reshape(-1))
+        frame_patches = height * width
+        spans = plan_unit_chunks(num_frames, frame_patches, max_patches_per_chunk)
+        if not spans:
+            return None
+        _, pool_factor = self.info.get_video_compression_ratio()
+        merge_len = (
+            self.info.get_hf_config().vision_config.merge_size * pool_factor
+        ) ** 2
+        embeds_per_frame = frame_patches // merge_len
+        chunks = []
+        for start, end in spans:
+            chunk_grid = grid.clone()
+            chunk_grid[..., 0] = end - start
+            chunk_item = slice_mm_item(
+                mm_item,
+                start=start,
+                end=end,
+                num_units=num_frames,
+                sliced_fields=("pixel_values_videos", "video_group_timestamps"),
+                overrides={"video_grid_thw": replace(grid_elem, data=chunk_grid)},
+            )
+            chunks.append(
+                (
+                    chunk_item,
+                    f"{mm_hash}:chunk:{start}-{end}",
+                    (end - start) * embeds_per_frame,
+                )
+            )
+        return chunks
 
     def _get_mm_fields_config(
         self,
@@ -1917,6 +1981,14 @@ class MuseGlimmerForCausalLM(
         )
         merge_length = (self.vision_encoder.merge_size * pool_factor) ** 2
         return features.split((grid_thw.prod(-1) // merge_length).tolist())
+
+    def get_mm_item_num_patches(
+        self, modality: str, mm_item: MultiModalKwargsItem
+    ) -> int | None:
+        elem = mm_item.get(f"{modality}_grid_thw")
+        if elem is None or not isinstance(elem.data, torch.Tensor):
+            return None
+        return int(elem.data.prod(-1).sum().item())
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         image_input = self._parse_and_validate_image_input(**kwargs)

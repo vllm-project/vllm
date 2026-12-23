@@ -16,6 +16,7 @@ from vllm.multimodal.utils import (
     argsort_mm_positions,
     encode_image_url,
     group_and_batch_mm_items,
+    group_and_batch_mm_kwargs,
 )
 
 
@@ -309,3 +310,47 @@ def test_group_and_batch_mm_items_split_by_shared_data():
 
     res = group_and_batch_mm_items([item1, item2, item3, item4, item5])
     assert [num_items for num_items, _ in res] == [2, 1, 1, 1]
+
+
+def test_group_and_batch_mm_kwargs_token_and_item_budgets():
+    field = MultiModalBatchedField(keep_on_cpu=True)
+    items = [
+        (
+            modality,
+            MultiModalKwargsItem(
+                {"size": MultiModalFieldElem(torch.tensor(size), field)}
+            ),
+        )
+        for modality, size in [
+            ("video", 6),
+            ("video", 4),
+            ("video", 15),
+            ("video", 3),
+            ("video", 5),
+            ("image", 4),
+            ("image", 4),
+            ("image", 4),
+        ]
+    ]
+    batches = group_and_batch_mm_kwargs(
+        items,
+        max_tokens_per_batch=10,
+        item_size_fn=lambda modality, item: int(item["size"].data.item()),
+        max_items_per_batch=2,
+    )
+    assert [(modality, num_items) for modality, num_items, _ in batches] == [
+        ("video", 2),
+        ("video", 1),
+        ("video", 2),
+        ("image", 2),
+        ("image", 1),
+    ]
+    unsplit_batches = group_and_batch_mm_kwargs(
+        items,
+        max_tokens_per_batch=10,
+        item_size_fn=lambda modality, item: None,
+    )
+    assert [(modality, num_items) for modality, num_items, _ in unsplit_batches] == [
+        ("video", 5),
+        ("image", 3),
+    ]

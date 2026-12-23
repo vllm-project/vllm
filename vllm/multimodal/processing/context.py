@@ -850,6 +850,16 @@ class BaseProcessingInfo:
         """
         return None
 
+    def get_mm_max_tokens_per_chunk(
+        self,
+        modality: str,
+        max_patches_per_chunk: int,
+    ) -> int | None:
+        """Analytical upper bound on merged visual tokens per chunk for
+        `modality` when processor-level patch chunking is enabled, or `None`
+        if not chunked."""
+        return None
+
     def get_dummy_seq_len(
         self,
         seq_len: int,

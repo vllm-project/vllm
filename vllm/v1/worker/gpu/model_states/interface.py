@@ -100,6 +100,7 @@ class ModelState(ABC):
                     observability_config
                     and observability_config.enable_mm_processor_stats
                 ),
+                vllm_config=vllm_config,
             )
 
     @property

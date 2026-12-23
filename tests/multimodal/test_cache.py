@@ -1690,3 +1690,97 @@ def test_receiver_serves_trailing_data_none_copy_after_request_inserts():
 
     served = p1.get_and_update_features(features)
     assert [f.data for f in served] == [item_k, item_b, item_c, item_k]
+
+
+@pytest.mark.parametrize("cache_type", ["none", "lru", "shm"])
+def test_processor_pre_cache_chunking_hit_miss_and_invalidation(cache_type: str):
+    """Pre-cache video splitting works across cache=None, LRU, and SHM
+    using real processor and cache objects."""
+    model_context = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        model_config_kwargs={"mm_encoder_max_patches_per_chunk": 16},
+        mm_processor_cache_gb=1,
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(model_context.model_config)
+    video = (
+        np.full((4, 56, 56, 3), 7, dtype=np.uint8),
+        {"fps": 2.0, "total_num_frames": 4, "frames_indices": [0, 1, 2, 3]},
+    )
+    mm_items = processor.info.parse_mm_data({"video": [video]})
+    prompt = "<|vision_start|><|video_pad|><|vision_end|>"
+
+    sender_cache = receiver_cache = None
+    try:
+        if cache_type == "lru":
+            sender_cache = LruKeyReplicatedSenderCache(model_context.model_config)
+            receiver_cache = LruKeyReplicatedReceiverCache(model_context.model_config)
+        elif cache_type == "shm":
+            shm_vllm_config = _small_shm_vllm_config()
+            sender_cache = ShmObjectStoreSenderCache(shm_vllm_config)
+            receiver_cache = ShmObjectStoreReceiverCache(shm_vllm_config, mp.Lock())
+
+        def resolve_video_pixels(result):
+            mm_hashes = result["mm_hashes"]["video"]
+            mm_kwargs = result["mm_kwargs"]["video"]
+            if receiver_cache is None:
+                return [item["pixel_values_videos"].data.clone() for item in mm_kwargs]
+            features = [
+                _cache_feature(item_hash, item, modality="video")
+                for item_hash, item in zip(mm_hashes, mm_kwargs)
+            ]
+            resolved_pixels: list[torch.Tensor] = []
+            for feature in receiver_cache.get_and_update_features(features):
+                assert feature.data is not None
+                pixel_values = feature.data["pixel_values_videos"].data
+                assert isinstance(pixel_values, torch.Tensor)
+                resolved_pixels.append(pixel_values.clone())
+            return resolved_pixels
+
+        first_result = processor(prompt, mm_items, cache=sender_cache)
+        first_hashes = first_result["mm_hashes"]["video"]
+        assert [item_hash.rsplit(":", 1)[-1] for item_hash in first_hashes] == [
+            "0-1",
+            "1-2",
+        ]
+        expected_pixels = resolve_video_pixels(first_result)
+        if cache_type == "none":
+            return
+
+        # Request 2: full cache hit across both chunks.
+        second_result = processor(prompt, mm_items, cache=sender_cache)
+        assert second_result["mm_hashes"]["video"] == first_hashes
+        assert (
+            second_result["mm_placeholders"]["video"]
+            == first_result["mm_placeholders"]["video"]
+        )
+        assert (
+            second_result["mm_kwargs"]["video"] == [None, None]
+            if cache_type == "lru"
+            else all(
+                item is not None and "address" in item
+                for item in second_result["mm_kwargs"]["video"]
+            )
+        )
+        assert sender_cache.make_stats().hits >= 2
+        for actual, expected in zip(
+            resolve_video_pixels(second_result), expected_pixels, strict=True
+        ):
+            torch.testing.assert_close(actual, expected)
+
+        # Request 3: partial invalidation (LRU) / clear_cache (SHM) recovers cleanly.
+        if cache_type == "lru":
+            sender_cache.invalidate(first_hashes[0])
+        else:
+            sender_cache.clear_cache()
+        third_result = processor(prompt, mm_items, cache=sender_cache)
+        assert third_result["mm_hashes"]["video"] == first_hashes
+        if cache_type == "lru":
+            assert third_result["mm_kwargs"]["video"][0] is not None
+            assert third_result["mm_kwargs"]["video"][1] is None
+        for actual, expected in zip(
+            resolve_video_pixels(third_result), expected_pixels, strict=True
+        ):
+            torch.testing.assert_close(actual, expected)
+    finally:
+        if sender_cache is not None:
+            sender_cache.close()
