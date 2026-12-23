@@ -12,7 +12,6 @@ import torch
 from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.models.inkling2.configs import Inkling2ModelConfig
 from vllm.platforms import current_platform
-from vllm.utils.system_utils import set_env_var
 
 _cuda_sm12x = (
     current_platform.is_cuda() and current_platform.is_device_capability_family(120)
@@ -296,6 +295,18 @@ requires_packed_experts = pytest.mark.skipif(
     reason="Packed activation expert GEMMs (SM100, SM12x or ROCm)",
 )
 requires_sm12x = pytest.mark.skipif(not _cuda_sm12x, reason="SM12x native MXFP8")
+# Row 65 exercises the second 64-row subtile of each Mini projection.
+MINI_MXFP8_CASES = [
+    pytest.param(
+        [65, 0, 1],
+        (2304, k),
+        128,
+        "mxfp8",
+        marks=requires_sm12x,
+        id=f"sm12x-mini-{name}",
+    )
+    for name, k in (("w13", 2304), ("w2", 1152))
+]
 
 
 @requires_packed_experts
@@ -304,23 +315,7 @@ requires_sm12x = pytest.mark.skipif(not _cuda_sm12x, reason="SM12x native MXFP8"
     "counts,shape,tile,fmt",
     [
         *product(COUNTS, [(256, 1024), (2304, 1152), (1152, 2304)], TILES, FORMATS),
-        # Row 65 exercises the second 64-row subtile of each Mini projection.
-        pytest.param(
-            [65, 0, 1],
-            (2304, 2304),
-            128,
-            "mxfp8",
-            marks=requires_sm12x,
-            id="sm12x-mini-w13",
-        ),
-        pytest.param(
-            [65, 0, 1],
-            (2304, 1152),
-            128,
-            "mxfp8",
-            marks=requires_sm12x,
-            id="sm12x-mini-w2",
-        ),
+        *MINI_MXFP8_CASES,
     ],
 )
 def test_bmm_matches_dequantized_matmul(
@@ -930,34 +925,30 @@ def test_gemm_operands_span_128kib(dist_init, monkeypatch, fmt: str):
     "tokens,fmt,mini",
     [
         *product([5, 64], FORMATS, [False]),
-        pytest.param(
-            5000, "mxfp8", True, marks=requires_sm12x, id="sm12x-mini-batch-invariant"
-        ),
+        pytest.param(5000, "mxfp8", True, marks=requires_sm12x, id="sm12x-mini"),
     ],
 )
 def test_token_tiles_match(
     dist_init, monkeypatch, fmt: str, tokens: int, a16: bool, mini: bool
 ):
-    """Compare the same tokens across expert tiles, including Mini in invariant mode."""
+    """The same tokens must give bitwise identical outputs across expert tiles."""
+    config = MOE_CONFIG
     if mini:
         config = Inkling2ModelConfig(
             **{**vars(MOE_CONFIG), "hidden_size": 2304, "intermediate_size": 1152}
         )
-        weights = _random_moe_weights(fmt, config.hidden_size, config.intermediate_size)
-        weights["gate.bias"][:6] += 1.0
-        with set_env_var("VLLM_BATCH_INVARIANT", "1"):
-            moe = _build_moe(fmt, weights, config=config)
-            torch.manual_seed(1)
-            x = torch.randn(tokens, config.hidden_size, device="cuda").bfloat16()
-            expected = moe(x)
-            # 128 and 129 tokens straddle the switch from tile 16 to tile 32.
-            for n in (128, 129, 700, 1024, 4096):
-                torch.testing.assert_close(moe(x[:n]), expected[:n], atol=0, rtol=0)
+    weights = _random_moe_weights(fmt, config.hidden_size, config.intermediate_size)
+    weights["gate.bias"][:6] += 1.0
+    moe = _build_moe(fmt, weights, a16, config)
+    if mini:
+        # Exercise all six tiles through the planner, including the 8/9 boundary.
+        torch.manual_seed(1)
+        x = torch.randn(tokens, config.hidden_size, device="cuda").bfloat16()
+        expected = moe(x)
+        for n in (8, 9, 128, 129, 385, 1024, 4096):
+            torch.testing.assert_close(moe(x[:n]), expected[:n], atol=0, rtol=0)
         return
 
-    weights = _random_moe_weights(fmt)
-    weights["gate.bias"][:6] += 1.0
-    moe = _build_moe(fmt, weights, a16)
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
 
     def run(tile: int) -> torch.Tensor:

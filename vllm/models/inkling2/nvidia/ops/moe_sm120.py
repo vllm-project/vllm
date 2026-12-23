@@ -8,7 +8,6 @@ R8c4/R128c4 layout and its four-or-six quantization and outer row scales.
 
 import torch
 
-import vllm.envs as envs
 from vllm.triton_utils import tl, triton
 
 from .block_scales import _scale_offsets
@@ -76,22 +75,6 @@ def _expert_gemm(
 
 
 @triton.jit
-def _dequant_e4m3(values, exponents):
-    exponents = exponents.to(tl.uint32)
-    scales = tl.where(exponents == 0, 0x00400000, exponents << 23)
-    scales = scales.to(tl.float32, bitcast=True)
-    return (values.to(tl.float32) * scales).to(tl.bfloat16)
-
-
-@triton.jit
-def _expand_scales(scales):
-    rows: tl.constexpr = scales.shape[0]
-    groups: tl.constexpr = scales.shape[1]
-    scales = tl.broadcast_to(scales[:, :, None], (rows, groups, 32))
-    return tl.reshape(scales, (rows, groups * 32))
-
-
-@triton.jit
 def _mxfp8_gemm(
     Act,
     ActScale,
@@ -107,7 +90,6 @@ def _mxfp8_gemm(
     BN: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
-    NATIVE_MXFP8: tl.constexpr,
 ):
     T_BLOCKS: tl.constexpr = tl.cdiv(TILE, BT)
     tl.extra.cuda.gdc_wait()
@@ -143,14 +125,7 @@ def _mxfp8_gemm(
             ActScale + _scale_offsets(rows[:, None], kg[None, :], K // 32, TILE),
             row_mask[:, None],
         )
-        if NATIVE_MXFP8:
-            acc = tl.dot_scaled(w, w_scale, "e4m3", tl.trans(a), a_scale, "e4m3", acc)
-        else:
-            acc = tl.dot(
-                _dequant_e4m3(w, _expand_scales(w_scale)),
-                tl.trans(_dequant_e4m3(a, _expand_scales(a_scale))),
-                acc,
-            )
+        acc = tl.dot_scaled(w, w_scale, "e4m3", tl.trans(a), a_scale, "e4m3", acc)
     acc = acc * tl.load(ExpertScale + expert)
     tl.store(
         Out + rows[None, :].to(tl.int64) * N + cols[:, None],
@@ -175,21 +150,10 @@ def bmm(
     if weight.dtype == torch.float8_e4m3fn:
         n, k = weight.shape[1:]
         assert k % 128 == 0
-        # The tile depends on batch size. Keep rounding fixed in invariant mode.
-        native_mxfp8 = (
-            plan.tile >= 32
-            and n == 2304
-            and k in (1152, 2304)
-            and not envs.VLLM_BATCH_INVARIANT
-        )
-        if native_mxfp8:
-            block_n, block_t, num_warps = 128, min(plan.tile, 64), 4
-        elif plan.tile <= 16:
-            block_n, block_t, num_warps = 128, 16, 4
-        elif plan.tile <= 64:
-            block_n, block_t, num_warps = 128, 64, 4
+        if plan.tile <= 16:
+            block_n, block_t, num_warps, num_stages = 64, 16, 4, 3
         else:
-            block_n, block_t, num_warps = 256, 128, 8
+            block_n, block_t, num_warps, num_stages = 128, min(64, plan.tile), 4, 2
         out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
         _mxfp8_gemm[
             (triton.cdiv(n, block_n), plan.max_ctas * triton.cdiv(plan.tile, block_t))
@@ -208,9 +172,8 @@ def bmm(
             BN=block_n,
             BT=block_t,
             BK=128,
-            NATIVE_MXFP8=native_mxfp8,
             num_warps=num_warps,
-            num_stages=2 if native_mxfp8 else 3,
+            num_stages=num_stages,
             launch_pdl=True,
         )
         return out
