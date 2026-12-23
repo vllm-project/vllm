@@ -2060,8 +2060,6 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
             #
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.relinquish_tmem_alloc_permit(is_two_cta=use_2cta_instrs)
-            if cutlass.const_expr(self.overlapping_accum):
-                cute.arch.fence_view_async_tmem_load()
             epilog_threads = 32 * len(self.epilog_warp_id)
             cute.arch.barrier(
                 barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads

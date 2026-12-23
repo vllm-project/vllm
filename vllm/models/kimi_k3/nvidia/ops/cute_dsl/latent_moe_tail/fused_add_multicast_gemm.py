@@ -239,7 +239,6 @@ def _epilogue_tma_store_add_shared(
             c_pipeline.producer_acquire()
         epilog_sync_barrier.arrive_and_wait()
 
-    cute.arch.fence_view_async_tmem_load()
     epilog_sync_barrier.arrive_and_wait()
     with cute.arch.elect_one():
         acc_pipeline.consumer_release(acc_consumer_state)
