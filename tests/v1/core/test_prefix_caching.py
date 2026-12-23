@@ -8214,3 +8214,99 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.get_num_free_blocks() == initial_free - 1
     manager.free_block_ids([fa_bid])
     assert manager.get_num_free_blocks() == initial_free
+
+
+def test_hit_inert_draft_swa_per_group_retention_and_hit_min_exemption():
+    """Verify RFC #54661: hit-inert draft SWA gets retention_interval=0 and hit-min exemption."""
+    full_group = new_kv_cache_group(
+        ["target_layer"],
+        AttentionSpec(
+            block_size=32, num_kv_heads=1, head_size=1, dtype=torch.float16
+        ),
+    )
+    draft_swa_group = new_kv_cache_group(
+        ["draft_layer"],
+        _swa_layer(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            sliding_window=8,
+        ),
+        is_draft=True,
+    )
+    cfg = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[full_group, draft_swa_group],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=cfg,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=8,
+    )
+    assert manager.coordinator.retention_interval_by_group == (None, 0)
+    assert manager.coordinator._hit_inert_group_ids == frozenset({1})
+
+    # Prefill and cache 128-token request.
+    req0 = make_request("r0", list(range(128)), 8, sha256)
+    computed, num_hit, _ = manager.get_computed_blocks(req0)
+    assert num_hit == 0
+    manager.allocate_slots(req0, 128, 0, computed)
+    req0.num_computed_tokens = 128
+    manager.free(req0)
+
+    # Under retention_interval=0, intermediate boundaries (idx 3 @ 32 tok, idx 7 @ 64 tok)
+    # are NOT cached for the hit-inert draft SWA group, saving prefix-cache capacity.
+    pool = manager.block_pool
+    assert pool.get_cached_block(req0.block_hashes[3], kv_cache_group_ids=[1]) is None
+    assert pool.get_cached_block(req0.block_hashes[7], kv_cache_group_ids=[1]) is None
+
+    # Evict draft SWA cached tail (group 1) while target full-attention remains cached.
+    for h in req0.block_hashes:
+        for blk in pool.get_cached_block(h, kv_cache_group_ids=[1]) or []:
+            assert blk.block_hash is not None
+            pool.cached_block_hash_to_block.pop(blk.block_hash, blk.block_id)
+
+    # Follow-up request must still hit target full-attention prefix (not choked by draft min)
+    # and receive empty block list [] for the hit-inert draft group so it allocates fresh.
+    req1 = make_request("r1", list(range(128)), 8, sha256)
+    computed1, num_hit1, _ = manager.get_computed_blocks(req1)
+    assert num_hit1 > 0
+    assert len(computed1.blocks[0]) > 0
+    assert computed1.blocks[1] == []
+
+
+def test_non_draft_swa_group_preserves_dense_retention_and_hit_min():
+    """Genuine non-draft SWA target groups retain default retention and hit-min behavior."""
+    full_group = new_kv_cache_group(
+        ["target_layer"],
+        AttentionSpec(
+            block_size=32, num_kv_heads=1, head_size=1, dtype=torch.float16
+        ),
+    )
+    target_swa_group = new_kv_cache_group(
+        ["swa_layer"],
+        _swa_layer(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            sliding_window=8,
+        ),
+        is_draft=False,
+    )
+    cfg = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[full_group, target_swa_group],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=cfg,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=8,
+    )
+    assert manager.coordinator.retention_interval_by_group == (None, None)
+    assert manager.coordinator._hit_inert_group_ids == frozenset()

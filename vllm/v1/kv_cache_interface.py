@@ -818,6 +818,7 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    is_draft: bool = False
 
     @classmethod
     def from_layers(
@@ -833,6 +834,8 @@ class KVCacheGroup:
             and lc.spec.dcp_sharded == first.spec.dcp_sharded
             for lc in layer_configs.values()
         ), "Layers in a KV cache group must share a manager policy and block size."
+        if "is_draft" not in kwargs:
+            kwargs["is_draft"] = all(lc.is_draft for lc in layer_configs.values())
         return cls(
             {name: lc.spec for name, lc in layer_configs.items()},
             first.manager_config,

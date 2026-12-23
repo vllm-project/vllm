@@ -25,10 +25,33 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
     get_reusable_prefix_length,
     prefix_lookup_groups,
 )
 from vllm.v1.request import Request
+
+
+def _is_hit_inert_draft_swa_group(
+    group: KVCacheGroup,
+    alignment_tokens: int,
+    dcp_world_size: int,
+) -> bool:
+    """Return True if `group` is a hit-inert draft sliding-window group (#54661)."""
+    if not group.is_draft or not issubclass(group.manager_cls, SlidingWindowManager):
+        return False
+    params = group.manager_config.params
+    if not isinstance(params, SlidingWindowManager.Params):
+        return False
+    if params.extra_retained_tokens != 0:
+        return False
+    effective_block_size = group.block_size * (
+        dcp_world_size if group.dcp_sharded else 1
+    )
+    if alignment_tokens % effective_block_size != 0:
+        return False
+    need = cdiv(group.sliding_window_reach, effective_block_size)
+    return need < alignment_tokens // effective_block_size
 
 
 def _validate_prefix_cache_retention_interval(
@@ -128,6 +151,9 @@ class KVCacheCoordinator(ABC):
         _validate_prefix_cache_retention_interval(
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
+        self.retention_interval_by_group: tuple[int | None, ...] = (
+            self.retention_interval,
+        ) * len(kv_cache_config.kv_cache_groups)
 
         self.block_pool = BlockPool(
             num_gpu_blocks=kv_cache_config.num_blocks,
@@ -149,7 +175,7 @@ class KVCacheCoordinator(ABC):
                 dcp_world_size=dcp_world_size,
                 scheduler_block_size=self.scheduler_block_size,
                 needs_kv_cache_zeroing=self.kv_cache_config.needs_kv_cache_zeroing,
-                retention_interval=self.retention_interval,
+                retention_interval=self.retention_interval_by_group[i],
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
@@ -227,7 +253,7 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
                     num_prompt_tokens=num_prompt_tokens,
-                    retention_interval=self.retention_interval,
+                    retention_interval=self.retention_interval_by_group[i],
                 )
             else:
                 num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
@@ -362,13 +388,13 @@ class KVCacheCoordinator(ABC):
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
         )
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
-        for manager in self.single_type_managers:
+        for i, manager in enumerate(self.single_type_managers):
             if not manager.enable_caching:
                 continue
             manager.cache_blocks(
                 request,
                 num_cacheable_tokens,
-                retention_interval=self.retention_interval,
+                retention_interval=self.retention_interval_by_group[i],
                 replay_boundaries=boundaries,
             )
 
@@ -721,6 +747,28 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
         self.verify_and_split_kv_cache_groups()
 
+        hit_inert_ids = {
+            i
+            for i, group in enumerate(kv_cache_config.kv_cache_groups)
+            if _is_hit_inert_draft_swa_group(
+                group, cache_hit_alignment_tokens, dcp_world_size
+            )
+        }
+        # Only exempt hit-inert draft groups when at least one non-inert
+        # attention group remains to drive the reconciled hit length.
+        has_non_inert = any(
+            any(gid not in hit_inert_ids for gid in g.group_ids)
+            for g in self.attention_groups
+        )
+        self._hit_inert_group_ids: frozenset[int] = (
+            frozenset(hit_inert_ids) if has_non_inert else frozenset()
+        )
+        if self._hit_inert_group_ids:
+            self.retention_interval_by_group = tuple(
+                0 if i in self._hit_inert_group_ids else self.retention_interval
+                for i in range(len(kv_cache_config.kv_cache_groups))
+            )
+
     @property
     def _cache_hit_alignment_tokens(self) -> int:
         # Fine-grained partial hits may return hash-block-aligned lengths;
@@ -848,6 +896,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             curr_hit_length = hit_length
 
             for manager_config, block_size, group_ids in self.attention_groups:
+                if all(gid in self._hit_inert_group_ids for gid in group_ids):
+                    continue
                 manager_cls = manager_config.manager_cls
                 first_group_id = group_ids[0]
                 cached_blocks = hit_blocks_by_group[first_group_id]
@@ -884,6 +934,38 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             hit_length = curr_hit_length
             if is_simple_hybrid:
                 break
+
+        # Look up hit-inert draft SWA groups at the converged `hit_length`:
+        # consume retained boundary tails when they reach `hit_length`, or
+        # return empty lists so fresh window blocks are allocated.
+        if self._hit_inert_group_ids:
+            for manager_config, block_size, group_ids in self.attention_groups:
+                if not all(gid in self._hit_inert_group_ids for gid in group_ids):
+                    continue
+                if hit_length == 0:
+                    for gid in group_ids:
+                        hit_blocks_by_group[gid] = []
+                    continue
+                first_group_id = group_ids[0]
+                hit_blocks, inert_hit_len = manager_config.manager_cls.find_longest_cache_hit(
+                    block_hashes=block_hashes,
+                    max_length=hit_length,
+                    kv_cache_group_ids=group_ids,
+                    block_pool=self.single_type_managers[first_group_id].block_pool,
+                    block_size=block_size,
+                    manager_config=manager_config,
+                    alignment_tokens=self._cache_hit_alignment_tokens,
+                    dcp_world_size=self.single_type_managers[
+                        first_group_id
+                    ].dcp_world_size,
+                    num_request_tokens=num_request_tokens,
+                )
+                if inert_hit_len == hit_length:
+                    for gid, blocks in zip(group_ids, hit_blocks):
+                        hit_blocks_by_group[gid] = blocks
+                else:
+                    for gid in group_ids:
+                        hit_blocks_by_group[gid] = []
 
         # Truncate every full-attention group (target and draft) blocks
         # to final hit_length.
