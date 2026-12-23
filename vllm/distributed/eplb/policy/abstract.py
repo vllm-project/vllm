@@ -4,12 +4,9 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Protocol
+from typing import ClassVar, Protocol
 
 import torch
-
-if TYPE_CHECKING:
-    from .covariance import AdaptivePD
 
 
 @dataclass(slots=True)
@@ -66,12 +63,6 @@ class WindowContext:
     elastic: bool
     policy_type: type["AbstractEplbPolicy"]
     route_copies: tuple[int, ...] = ()
-    adaptive_pd: "AdaptivePD | None" = None
-    window_step: int = 0
-    window_steps: int | None = None
-    active_slot_mask: torch.Tensor | None = None
-    plan_m: tuple[int, ...] = ()
-    protect: tuple[bool, ...] = ()
 
 
 @dataclass(slots=True)
@@ -80,7 +71,6 @@ class WindowPlan:
 
     new_map: torch.Tensor
     logical_load: torch.Tensor
-    active_slot_mask: torch.Tensor | None = None
 
 
 class WindowPlanner(Protocol):
@@ -106,6 +96,10 @@ class AbstractEplbPolicy(ABC):
     gates_itself: bool = False
     """The policy returns the old map when moving is not worth it, so no
     platform gate is applied on top."""
+
+    def preserves_single_replica_permutation(self, ctx: WindowContext) -> bool:
+        """Whether window plans permute exactly one copy of each expert."""
+        return False
 
     @abstractmethod
     def rebalance_experts(

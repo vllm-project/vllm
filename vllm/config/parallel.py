@@ -245,10 +245,9 @@ class EPLBConfig:
 
     initial_placement: str | None = None
     """Use "covariance" to place experts from checkpoint routers at load time.
-    This requires EP. With positive redundancy, select covariance EPLB and
-    the "symm_mem" or "torch_gloo" communicator for resident placement.
-    A `.npz` plan specifies the logical expert of every physical slot per
-    layer with three arrays (`phys2log`, `layer_ids`,
+    This requires EP. Positive redundancy opts into resident placement with
+    async covariance EPLB. A `.npz` file plan specifies the
+    logical expert of every physical slot per layer (`phys2log`, `layer_ids`,
     `world_size`). Its slot count sets `num_redundant_experts` (an explicit
     value must match). A bare file name that is not an existing file finds the
     plans vLLM ships. Only models that load their weights in a given placement
@@ -277,6 +276,24 @@ class EPLBConfig:
     @property
     def use_resident_placement(self) -> bool:
         return self.use_covariance_placement and bool(self.num_redundant_experts)
+
+    def validate_resident_placement(self, pc: "ParallelConfig", ep_size: int) -> None:
+        if (
+            not (pc.enable_eplb and self.use_async and self.rebalance)
+            or self.policy != "covariance"
+            or self.communicator not in ("symm_mem", "torch_gloo")
+            or self.enable_migration_batching
+            or pc.enable_fault_tolerance
+            or pc.use_ubatching
+            or pc.nnodes != 1
+            or pc.pipeline_parallel_size != 1
+            or ep_size != pc.data_parallel_size
+            or ep_size > 8
+        ):
+            raise ValueError(
+                "Resident placement requires single-node async covariance EPLB "
+                "with DP-only EP (up to 8 ranks) and symm_mem or torch_gloo."
+            )
 
     @property
     def initial_placement_path(self) -> str | None:
@@ -797,10 +814,6 @@ class ParallelConfig:
                 )
             self.numa_bind = True
 
-        tp = self.tensor_parallel_size
-        pcp = self.prefill_context_parallel_size
-        ep_size = tp * pcp * self.data_parallel_size
-        eplb = self.eplb_config
         if self.enable_eplb:
             if not current_platform.supports_eplb():
                 raise ValueError(
@@ -811,16 +824,30 @@ class ParallelConfig:
                 raise ValueError("enable_expert_parallel must be True to use EPLB.")
             # The EP group spans the TP x PCP x DP ranks. EPLB therefore needs
             # TP, PCP, or DP > 1.
-            if ep_size <= 1:
+            if (
+                self.tensor_parallel_size
+                * self.prefill_context_parallel_size
+                * self.data_parallel_size
+                <= 1
+            ):
                 raise ValueError(
                     "EPLB requires tensor, prefill-context, or data parallelism, "
                     f"but got TP={self.tensor_parallel_size}, "
                     f"PCP={self.prefill_context_parallel_size}, "
                     f"DP={self.data_parallel_size}."
                 )
-        if eplb.initial_placement is not None:
-            if eplb.use_covariance_placement and not self.enable_expert_parallel:
-                raise ValueError("Covariance requires enable_expert_parallel=True.")
+
+        tp = self.tensor_parallel_size
+        pcp = self.prefill_context_parallel_size
+        if self.eplb_config.initial_placement is not None:
+            ep_size = tp * pcp * self.data_parallel_size
+            if self.eplb_config.use_covariance_placement:
+                if not self.enable_expert_parallel:
+                    raise ValueError("Covariance requires enable_expert_parallel=True.")
+                if self.eplb_config.num_redundant_experts:
+                    self.eplb_config.validate_resident_placement(self, ep_size)
+                else:
+                    self.eplb_config.num_redundant_experts = 0
             if ep_size > 1 and self.expert_placement_strategy != "linear":
                 raise ValueError(
                     "EPLB initial_placement sets the expert placement; it "
@@ -828,37 +855,21 @@ class ParallelConfig:
                     f"{self.expert_placement_strategy!r}."
                 )
 
-        if eplb.use_resident_placement:
-            if (
-                not self.enable_eplb
-                or eplb.policy != "covariance"
-                or eplb.communicator not in ("symm_mem", "torch_gloo")
-                or not (eplb.use_async and eplb.rebalance)
-                or eplb.enable_migration_batching
-                or self.enable_fault_tolerance
-                or self.use_ubatching
-                or self.nnodes != 1
-                or tp * pcp * self.pipeline_parallel_size != 1
-                or ep_size > 8
-            ):
-                raise ValueError(
-                    "Resident placement requires single-node async covariance EPLB "
-                    "with DP-only EP and symm_mem or torch_gloo."
-                )
-        elif not self.enable_eplb or eplb.use_covariance_placement:
-            if eplb.num_redundant_experts not in (None, 0):
+        if not self.enable_eplb:
+            if self.eplb_config.num_redundant_experts not in (None, 0):
                 raise ValueError(
                     "num_redundant_experts is set to "
                     f"{self.eplb_config.num_redundant_experts} but EPLB is not "
                     "enabled. Either enable EPLB or unset "
                     "num_redundant_experts."
                 )
-            if eplb.initial_placement_path is not None:
+            if self.eplb_config.initial_placement_path is not None:
                 raise ValueError(
                     "EPLB initial_placement is set but EPLB is not enabled; "
                     "enable EPLB (with rebalance=False for a static placement)."
                 )
-            eplb.num_redundant_experts = 0
+            # Only EPLB needs the model's expert count to pick a default.
+            self.eplb_config.num_redundant_experts = 0
 
         dcp = self.decode_context_parallel_size
         if pcp == 1:
@@ -903,11 +914,12 @@ class ParallelConfig:
             * self.prefill_context_parallel_size
             * self.data_parallel_size
         )
-        path = self.eplb_config.initial_placement_path
-        if self.enable_eplb and path is not None:
+        if self.enable_eplb and self.eplb_config.initial_placement_path is not None:
             from vllm.distributed.eplb import initial_placement
 
-            plan = initial_placement.load(initial_placement.resolve(path))
+            plan = initial_placement.load(
+                initial_placement.resolve(self.eplb_config.initial_placement_path)
+            )
             redundant = plan.num_redundant_experts(num_logical_experts, ep_size)
             if self.eplb_config.num_redundant_experts is None:
                 self.eplb_config.num_redundant_experts = redundant

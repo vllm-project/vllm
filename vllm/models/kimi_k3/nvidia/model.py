@@ -16,7 +16,6 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
-from vllm.distributed.eplb import initial_placement as placement
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
@@ -128,6 +127,7 @@ from ..common.mm_preprocess import (
 from .specialized_decode.runtime import specialized_decode_config
 
 if TYPE_CHECKING:
+    from vllm.distributed.eplb import initial_placement as placement
     from vllm.v1.worker.gpu.model_states.interface import ModelState
 
     from .specialized_decode.runtime.decode import SpecializedDecode
@@ -1861,7 +1861,7 @@ class KimiK3ForConditionalGeneration(
 ):
     """Kimi-K3 model with Kimi-K2.5 vision and KimiLinear text."""
 
-    ep_weight_plan: placement.EpWeightPlan | None = None
+    ep_weight_plan: "placement.EpWeightPlan | None" = None
 
     supports_encoder_tp_data = True
     supports_mm_device_do_normalize = True
@@ -2271,7 +2271,9 @@ class KimiK3ForConditionalGeneration(
             vllm_config, attn_page_size_1_token, mamba_page_size, alignment
         )
 
-    def get_expert_layout(self, ep_size: int) -> placement.ExpertLayout | None:
+    def get_expert_layout(self, ep_size: int) -> "placement.ExpertLayout | None":
+        from vllm.distributed.eplb import initial_placement as placement
+
         cfg = self.config.text_config
         if cfg.num_experts is None:
             return None

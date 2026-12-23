@@ -245,7 +245,7 @@ When enabled, vLLM collects load statistics with every forward pass and periodic
 Use `--enable-expert-parallel --eplb-config '{"initial_placement":"covariance"}'`
 with the default safetensors loader for NVIDIA DeepSeek-V4.1 (including VL),
 Kimi K3 or Inkling. Router weights determine placement without traffic samples.
-The loader renumbers gate rows, biases and experts together. Drafts stay separate.
+By default the loader renumbers gate rows, biases and experts together. Drafts stay separate.
 
 Leave `--enable-eplb` off for static EP. On EPLB-capable models, enable it for
 moves or set `"rebalance":false` to freeze it. EPLB needs even shards. Use linear EP,
@@ -361,33 +361,30 @@ invalidate covariance history. Async intervals restart after the final commit.
 Async Gloo can shard layers on a shared NVLink domain. Elastic and fault-tolerant
 planning stays replicated. Allow for host staging and first-solve Numba compilation.
 
-On dedicated workers, set `VLLM_EPLB_PD_ROLE=prefill` for normalized tile cost
-or `VLLM_EPLB_PD_ROLE=decode` for tokens plus an active-expert cost.
-Set the same role across EP ranks. Decode probes supported grouped DeepGEMM
-and MegaMoE kernels at startup. The fallback cost is half the layer tile height.
-Leave the role unset for mixed traffic and the original covariance estimator.
-`VLLM_EPLB_ADAPTIVE_PD_MODE=off` overrides a role. `align` requires a role.
-
 #### Resident replicas
 
-Run DeepSeek-V4.1 prefill with resident experts on one node using native MegaMoE.
+For single-node DeepSeek-V4.1 prefill with native MegaMoE, set both covariance
+options and a positive number of redundant experts. For example, the following
+configuration adds two spare slots per rank.
 
 ```bash
-vllm serve deepseek-ai/DeepSeek-V4.1-Flash --data-parallel-size 8 \
-  --enable-expert-parallel --enable-eplb --moe-backend deep_gemm_mega_moe \
-  --max-num-batched-tokens 8192 \
+VLLM_MOE_SKIP_PADDING=1 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+  --data-parallel-size 8 --enable-expert-parallel --enable-eplb \
+  --moe-backend deep_gemm_mega_moe --max-num-batched-tokens 8192 \
   --eplb-config '{"initial_placement":"covariance","policy":"covariance","num_redundant_experts":16,"communicator":"symm_mem","step_interval":64,"window_size":256}'
 ```
 
-Use both covariance options, async EPLB, `symm_mem` or `torch_gloo`, and up to eight DP ranks.
-Leave TP, PP and PCP at one and disable drafts, microbatching, fault tolerance and migration batching.
-Divide primary and spare slots evenly across ranks, with at most one spare per primary.
-Each rank loads inactive copies from the next rank. The planner can activate a second host
-outside replay layers. Extra weights and scales reduce space for the KV cache.
+Use async EPLB with `symm_mem` or `torch_gloo` and two to eight DP ranks.
+Leave TP, PP and PCP at one and disable drafts, microbatching, fault tolerance
+and migration batching. Divide primary and spare slots evenly across ranks,
+with at most one spare per primary. Each rank loads inactive copies from the
+next rank. Extra weights and scales reduce the space available for the KV cache.
 
-With DeepGEMM `pack_split_route_cfg`, eight 148-SM B200s can split work using current
-batch counts (Lag-0) on masked 8192-token Flash prefill with 240-row tiles and
-`VLLM_MOE_SKIP_PADDING=1`. Other launches and replay layers use the active replica map.
+Gates retain checkpoint IDs. The planner can activate a second host outside
+replay layers. On eight 148-SM B200s with 384 experts and 16 spares, DeepGEMM
+builds exposing `pack_split_route_cfg` can split work using current batch counts
+(Lag-0) for masked 8192-token launches with 240-row tiles and padding skipping.
+Other launches and older builds use the active replica map.
 
 ### Decode and prefill aware incremental policy
 

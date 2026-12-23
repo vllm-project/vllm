@@ -979,7 +979,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         uniform_decode: bool = False,
         context_len: int = 0,
         skip_eplb: bool = False,
-        eplb_idle_receiver: bool = False,
         is_profile: bool = False,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,

@@ -204,15 +204,12 @@ def cpu_group(tmp_path):
 class _ExpertModel(torch.nn.Module):
     """Small real expert weight owner for control-plane and transfer checks."""
 
-    def __init__(self):
+    def __init__(self, num_local):
         super().__init__()
         self.weight = torch.nn.Parameter(
-            torch.arange(16).reshape(4, 2, 2).float(), False
+            torch.arange(4 * num_local).reshape(num_local, 2, 2).float(), False
         )
         self.expert_weights = [[self.weight]]
-        self.num_moe_layers = 1
-        self.num_logical_experts = 4
-        self.num_physical_experts = 4
         self.num_expert_groups = 1
 
 
@@ -249,14 +246,15 @@ class _State(EplbState):
         return self.selected_policy
 
 
-def _make_model_state(cpu_group, mapping):
-    model = _ExpertModel()
+def _make_model_state(cpu_group, mapping, window_size=4):
+    model = _ExpertModel(mapping.size(1) // cpu_group.size())
     model.num_moe_layers = len(mapping)
     for _ in range(1, len(mapping)):
         model.expert_weights.append([model.weight.detach().clone()])
     model.num_logical_experts = int(mapping.max()) + 1
+    model.num_physical_experts = mapping.size(1)
     logical, replicas = compute_logical_maps(mapping, model.num_logical_experts)
-    loads = torch.zeros(len(mapping), 4, dtype=torch.int64)
+    loads = torch.zeros_like(mapping)
     return _State.model_state_cls(
         physical_to_logical_map=mapping,
         physical_to_logical_map_buffer=mapping,
@@ -264,7 +262,7 @@ def _make_model_state(cpu_group, mapping):
         logical_replica_count=replicas,
         expert_load_pass=loads,
         expert_load_pass_buffer=loads,
-        expert_load_window=torch.zeros(4, len(mapping), 4, dtype=torch.int64),
+        expert_load_window=loads.new_zeros(window_size, *mapping.shape),
         last_expert_load=torch.ones_like(replicas),
         model_name="expert-test",
         model=model,
@@ -447,7 +445,96 @@ def test_covariance_sliding_window_follows_swaps(covariance_state, cpu_group):
         assert torch.equal(ms.physical_to_logical_map, initial)
         assert torch.equal(ms.last_expert_load, snapshot)
         assert state.expert_rearrangement_step == 0
-    assert ms.window_steps == len(history)
+
+
+@pytest.mark.parametrize(
+    "layers, commits, restart, rotate",
+    [
+        pytest.param([3, 5], {1: (0, 3), 2: (1, 5)}, 8, False, id="noop"),
+        pytest.param([5], {1: (0, 2), 10: (0, 5)}, 10, True, id="late-rotation"),
+    ],
+)
+def test_packed_commit_preserves_sliding_window_and_cadence(
+    cpu_group, monkeypatch, layers, commits, restart, rotate
+):
+    # One buffer holds two three-cycles. Gate publication to model a late batch.
+    release = threading.Semaphore(0)
+
+    class LocalPacked(TorchDistGlooStagedEplbCommunicator):
+        supports_packed = True
+
+        def __init__(self, buffer):
+            super().__init__(cpu_group)
+            self.buffer = buffer
+
+        def execute_packed(self, plan, expert_weights):
+            assert release.acquire(timeout=30)
+            for layer, src, peer, row in plan.sends:
+                assert peer == 0
+                self.buffer[row].copy_(expert_weights[layer][0][src])
+
+    class Policy(CovarianceEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            new = old_global_expert_indices.clone()
+            if rotate:
+                moved = [0, 1, 2, 4]
+                new[moved, :3] = new[moved, :3].roll(1, dims=1)
+            return new
+
+    def publish(ms):
+        release.release()
+        _wait_for(lambda: ms.pending_result is not None)
+
+    monkeypatch.setattr(torch, "Event", torch.cpu.Event)
+    state = _State(Policy())
+    state.is_async = True
+    state.expert_load_window_size = 13
+    state.expert_rearrangement_step_interval = 2
+    initial = torch.tensor([2, 0, 3, 1, 5, 4])
+    for i, count in enumerate(layers):
+        ms = _make_model_state(
+            cpu_group, initial.repeat(count, 1), state.expert_load_window_size
+        )
+        ms.communicator = LocalPacked(ms.expert_buffer[0])
+        state.model_states[str(i)] = ms
+
+    history = []
+    state.async_worker = threading.Thread(
+        target=transfer_run_periodically, args=(state, None)
+    )
+    state.async_worker.start()
+    try:
+        # The first plan starts at step 0. The next one samples two steps
+        # after the serial deadline or the final commit, whichever comes last.
+        for step in range(-1, restart + 3):
+            if step in commits:
+                index, end = commits[step]
+                ms = state.model_states[str(index)]
+                publish(ms)
+                assert ms.pending_result.layer_idx == end - 1
+            hits = torch.arange(30).reshape(5, 6) + 100 * (step + 2)
+            history.append(hits)
+            for ms in state.model_states.values():
+                ms.expert_load_pass.copy_(hits.gather(1, ms.physical_to_logical_map))
+            state.step()
+            if 0 <= step <= restart:
+                assert state.expert_rearrangement_step == step % restart
+
+        window = state.expert_load_window_size
+        assert state.expert_load_window_step == len(history) % window
+        expected = torch.stack(history[-window:]).sum(0)
+        for ms in state.model_states.values():
+            publish(ms)
+            target = initial.repeat(ms.model.num_moe_layers, 1)
+            if rotate:
+                target[[0, 1, 2, 4], :3] = torch.tensor([3, 2, 0])
+            assert torch.equal(ms.physical_to_logical_map, target)
+            assert torch.equal(ms.logical_to_physical_map[:, :, 0], target.argsort(1))
+            assert torch.equal(ms.last_expert_load, expected[: ms.model.num_moe_layers])
+            ms._move_to_workspace(ep_rank=0)
+    finally:
+        release.release()
+        state.stop_async_loop()
 
 
 @pytest.mark.parametrize(
@@ -479,10 +566,8 @@ def test_covariance_clears_history_after_last_commit(
         target.expert_load_pass.fill_(9)
         state.step()
     assert not target.expert_load_window.any()
-    assert target.window_steps == 0
     sliding = interval < state.expert_load_window_size
     assert draft.expert_load_window.sum() == (40 if sliding else 0)
-    assert draft.window_steps == (interval + state.is_async if sliding else 0)
     assert state.expert_rearrangement_step == 0
 
 
@@ -503,11 +588,10 @@ def test_covariance_invalidates_history(covariance_state, model_state, action):
     state.model_states[hash_config_cached(config)] = model_state
     model_state.expert_load_pass.fill_(7)
     state.step()
-    assert model_state.window_steps == 1
+    assert model_state.expert_load_window[0].eq(7).all()
     if state.is_async:
         state.rearrange(use_last_expert_load=True)
         assert not model_state.expert_load_window.any()
-        assert model_state.window_steps == 0
         _wait_for(lambda: model_state.pending_result is not None)
     model_state.expert_load_pass.fill_(9)
     if action == "step":
@@ -525,7 +609,7 @@ def test_covariance_invalidates_history(covariance_state, model_state, action):
     assert not model_state.rebalanced
     assert not model_state.expert_load_pass.any()
     assert not model_state.expert_load_window.any()
-    assert model_state.window_steps == 0
+    assert model_state.window_layers is None
 
 
 def test_sync_commit_updates_maps_before_device_work(model_state):

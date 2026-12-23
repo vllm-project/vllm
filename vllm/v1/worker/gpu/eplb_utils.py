@@ -53,11 +53,20 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
                     return fn(self, *args, **kwargs)
 
             result = fn(self, *args, **kwargs)
-            self.eplb.step(
-                is_dummy=is_dummy,
-                is_profile=is_dummy and kwargs.get("is_profile", False),
-                eplb_idle_receiver=is_dummy and kwargs.get("eplb_idle_receiver", False),
-            )
+            if is_dummy:
+                is_profile = kwargs.get("is_profile", False)
+                # Only execute_dummy_batch allows skipping drafts. Its idle rank
+                # receives real routes, unlike a probe with the same shape.
+                live = (
+                    not is_profile
+                    and self.eplb.state is not None
+                    and self.eplb.state.split_load is not None
+                    and not self.eplb.suppressed
+                    and kwargs.get("allow_skip_drafts", False)
+                )
+                self.eplb.step(is_dummy=not live, is_profile=is_profile)
+            else:
+                self.eplb.step(is_dummy=False, is_profile=False)
             return result
 
         return wrapper
@@ -82,21 +91,16 @@ class EPLBController:
         was_suppressed = self.suppressed
         was_recording = should_record.clone() if should_record is not None else None
         # Native receive counters bypass the router's recording flag.
-        saved = []
-        if not was_suppressed and self.state is not None:
-            saved = [
-                (ms.expert_load_pass, ms.expert_load_pass.clone())
-                for ms in self.state.model_states.values()
-                if ms.uses_split_dispatch
-            ]
+        load = self.state.split_load if self.state is not None else None
+        saved = load.clone() if load is not None and not was_suppressed else None
         self.suppressed = True
         if should_record is not None:
             should_record.fill_(False)
         try:
             yield
         finally:
-            for load, snapshot in saved:
-                load.copy_(snapshot)
+            if saved is not None and load is not None:
+                load.copy_(saved)
             if should_record is not None and was_recording is not None:
                 should_record.copy_(was_recording)
             self.suppressed = was_suppressed
@@ -176,13 +180,7 @@ class EPLBController:
         if eplb_models_added and self.state is not None and self.state.is_async:
             self.state.start_async_loop()
 
-    def step(
-        self,
-        is_dummy: bool = False,
-        is_profile: bool = False,
-        *,
-        eplb_idle_receiver: bool = False,
-    ) -> None:
+    def step(self, is_dummy: bool = False, is_profile: bool = False) -> None:
         if (
             not self.parallel_config.enable_eplb
             or self.suppressed
@@ -192,10 +190,7 @@ class EPLBController:
             return
 
         log_stats = self.parallel_config.eplb_config.log_balancedness
-        if eplb_idle_receiver:
-            self.state.step(is_dummy, is_profile, log_stats, eplb_idle_receiver=True)
-        else:
-            self.state.step(is_dummy, is_profile, log_stats=log_stats)
+        self.state.step(is_dummy, is_profile, log_stats=log_stats)
 
     def prepare_forward(
         self,

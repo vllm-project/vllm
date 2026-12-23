@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.reload import finalize_layerwise_processing
@@ -34,7 +34,8 @@ logger = init_logger(__name__)
 class BaseModelLoader(ABC):
     """Base class for model loaders."""
 
-    supports_ep_weight_plan = False
+    # A draft can load inside its target's config context.
+    _loading_config: VllmConfig | None = None
 
     def __init__(self, load_config: LoadConfig):
         self.load_config = load_config
@@ -158,9 +159,8 @@ class BaseModelLoader(ABC):
                 logger.debug("Loading weights on %s ...", load_device)
                 if direct_reload_enabled():
                     track_loaded_params(model)  # what every update must load again
-                # The outer context can belong to the target when loading a draft.
-                with set_current_vllm_config(vllm_config, prefix=prefix):
-                    self.load_weights(model, model_config)
+                self._loading_config = vllm_config
+                self.load_weights(model, model_config)
 
                 # Release transient tensors held by PyTorch's caching allocator
                 # before weight post-processing and raw CUDA driver allocations.
@@ -188,6 +188,8 @@ class BaseModelLoader(ABC):
                 # failed load never reaches it, but its selections were made.
                 log_layer_backends(model, model_config, load_failed=True)
                 raise
+            finally:
+                self._loading_config = None
 
             gc.collect()
             torch.accelerator.empty_cache()

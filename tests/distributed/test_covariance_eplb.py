@@ -2,10 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from itertools import combinations
-from threading import local
 
 import numpy as np
 import pytest
@@ -13,17 +11,20 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.distributed.eplb.eplb_state import _window_metadata
 from vllm.distributed.eplb.policy.abstract import WindowContext
 from vllm.distributed.eplb.policy.covariance import (
-    AdaptivePD,
     CovarianceEplbPolicy,
     _load_gram,
     _solve_layer,
-    layer_gram,
-    resolve_adaptive_pd,
 )
 from vllm.distributed.eplb.policy.default import DefaultEplbPolicy
 from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
+from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+    DeepGemmMegaMoEExperts,
+)
+from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
 
 
 def _placement_variance(gram: np.ndarray, rank: np.ndarray, num_ranks: int) -> float:
@@ -49,6 +50,34 @@ def test_gram_matches_exact_step_variance():
         assert _placement_variance(matrix, np.arange(16) // 4, 4) == pytest.approx(
             value.item(), abs=1e-5
         )
+
+
+def test_dispatch_deduplicates_only_replicated_tp_before_rounding(default_vllm_config):
+    default_vllm_config.parallel_config.enable_expert_parallel = True
+    with override_parallel_groups(SingleRankGroup()), torch.device("cpu"):
+        layers = [
+            FusedMoEFactory(
+                4,
+                1,
+                128,
+                128,
+                params_dtype=torch.bfloat16,
+                tp_size=2,
+                enable_eplb=True,
+                is_sequence_parallel=sp,
+                prefix=f"layers.{int(sp)}.experts",
+            )
+            for sp in (False, True)
+        ]
+    # MegaMoE exposes its dispatch metadata without allocating a device buffer.
+    tile, copies = _window_metadata([DeepGemmMegaMoEExperts, *layers], tp_size=2)
+    assert tile == 16
+    assert copies == (1, 2, 1)
+    counts = torch.tensor([32, 2]).repeat(1, 3, 1)
+    gram, _ = _load_gram(counts, 2, tile, 3, slice(None), copies)
+    assert torch.equal(gram[0], gram[2])
+    assert gram[0, 0, 0] > gram[0, 1, 1]
+    assert gram[1, 0, 0] == gram[1, 1, 1]
 
 
 def test_covariance_swaps_match_exhaustive_search_with_ties():
@@ -166,135 +195,14 @@ def test_sharded_planning_empty_owner_and_peer_shutdown(tmp_path):
     mp.spawn(_check_layer_shards, args=(f"file://{tmp_path / 'gloo'}",), nprocs=2)
 
 
-def test_resolve_adaptive_pd(monkeypatch):
-    from vllm.model_executor.layers.fused_moe import deep_gemm_mega_moe as mega
-
-    class Inkling:
-        eplb_compute_m = 128
-        eplb_tile_m_hint = 32
-
-    layers = [Inkling, mega.DeepGemmMegaMoEExperts]
-    pd = AdaptivePD(True, (128, 16), (64.0, 8.0))
-    monkeypatch.delenv("VLLM_EPLB_ADAPTIVE_PD_MODE", raising=False)
-    monkeypatch.setenv("VLLM_EPLB_PD_ROLE", "prefill")
-    assert resolve_adaptive_pd(layers, 2, 256, 256) == pd
-    monkeypatch.setenv("VLLM_EPLB_PD_ROLE", "decode")
-    assert resolve_adaptive_pd(layers, 2, 256, 256) == replace(pd, prefill=False)
-    monkeypatch.setenv("VLLM_EPLB_ADAPTIVE_PD_MODE", "off")
-    assert resolve_adaptive_pd(layers, 2, 256, 256) is None
-
-
-def test_eight_line_gram_and_placement():
-    counts = torch.tensor([[0, 1, 127, 128], [129, 8, 0, 64]])
-    for prefill, c0 in [(True, 8), (False, 8), (False, 105.477)]:
-        result = layer_gram(counts, 16, prefill, c0, 8)
-        assert result is not None
-        gram, threshold = result
-        if prefill:
-            tiles = ((counts + 127) // 128 * 16).float()
-            w = tiles / tiles.sum(1, True).sqrt()
-            price = w.mean(1).square().sum()
-        else:
-            w = torch.where(counts > 0, counts / 8 + c0, 0)
-            price = w.square().mean(1).sum()
-        z = w - w.mean(1, True)
-        assert torch.equal(gram, z.T @ z) and threshold == -price.item()
-
+def test_covariance_plans_from_the_full_window():
     group = dist.ProcessGroupGloo(dist.HashStore(), 0, 1)
-    policy = _CTX.policy_type()
+    policy = CovarianceEplbPolicy()
     ring = torch.tensor([3, 9, 9, 5])[:, None, None] * torch.tensor([1] * 4 + [0] * 4)
     old = torch.arange(8)[None]
-    for pd, total in [(AdaptivePD(False, (16,), (8.0,)), 8), (None, 26)]:
-        ctx = replace(_CTX, adaptive_pd=pd, window_step=1, window_steps=2)
-        plan = policy.window_planner.plan(
-            ring, old, ctx=ctx, group=group, solve=policy.rebalance_experts
-        )
-        assert plan.logical_load.tolist() == [[total] * 4 + [0] * 4]
-        assert (plan.new_map.view(2, 4) < 4).sum(1).tolist() == [2, 2]
-
-
-def test_c0_fit_and_megamoe_routing():
-    from vllm.distributed.eplb.policy.c0_calib import build_megamoe_routing, fit_c0
-
-    counts = (128, 160, 192, 256, 384, 512)
-    # Archived B200 medians in microseconds.
-    active = [(4, 45.056), (8, 61.376), (16, 90.048), (32, 147.456), (48, 202.752)]
-    large = [235.488, 395.232, 399.392, 454.688, 689.024, 906.080]
-    assert fit_c0(active, zip(counts, large), 48)[0] == pytest.approx(105.477)
-    active = [(4, 73.6), (8, 106.496), (16, 180.384), (24, 247.648), (32, 326.688)]
-    large = [346.112, 456.544, 610.336, 624.704, 810.016, 1048.576]
-    assert fit_c0(active, zip(counts, large), 32)[0] == pytest.approx(172.707)
-
-    hits = torch.zeros(8, 384, dtype=torch.long)
-    for rank in range(8):
-        for i, (ids, _) in enumerate(build_megamoe_routing(rank, "cpu")):
-            assert ids.shape == (32 if i < 5 else 48, 6)
-            assert ids.sort(1).values.diff(dim=1).gt(0).all()
-            hits[i] += torch.bincount(ids.flatten(), minlength=384)
-    for h, a in zip(hits, (12, 16, 24, 32, 48)):
-        assert h.tolist() == ([192 // a] * a + [0] * (48 - a)) * 8
-    assert hits[5].eq(6).all()
-    assert hits[6, :48].eq(24).all()
-    assert hits[6, 48:].sort().values.tolist() == [3] * 192 + [4] * 144
-    assert hits[7].tolist() == [48] * 48 + [0] * 336
-
-
-def test_grouped_backend_requires_sm100_and_ue8m0(monkeypatch):
-    from tests.kernels.moe.utils import make_dummy_moe_config
-    from vllm.distributed.eplb.policy import c0_calib
-    from vllm.model_executor.layers.fused_moe.experts import deep_gemm_moe as dg
-
-    class GroupedLayer(dg.DeepGemmExperts):
-        w13_weight = torch.empty(1, dtype=torch.float8_e4m3fn)
-
-    block = [128, 128]
-    monkeypatch.setattr(dg, "get_mk_alignment_for_contiguous_layout", lambda: block)
-    quant = dg.FusedMoEQuantConfig.make(torch.float8_e4m3fn, block_shape=block)
-    layer = GroupedLayer(make_dummy_moe_config(), quant)
-    fmt = dg.DeepGemmQuantScaleFMT
-    monkeypatch.setattr(fmt, "from_oracle", lambda: fmt.UE8M0)
-    platform = c0_calib.current_platform
-    family = 90
-    monkeypatch.setattr(platform, "is_device_capability_family", lambda n: n == family)
-    assert c0_calib._backend(layer, None) is None
-    family = 100
-    assert c0_calib._backend(layer, None) == "grouped"
-    monkeypatch.setattr(fmt, "from_oracle", lambda: fmt.FLOAT32)
-    assert c0_calib._backend(layer, None) is None
-
-
-def test_decode_c0_calibration_broadcast(monkeypatch):
-    from vllm.distributed.eplb.policy import c0_calib
-
-    store, worker = dist.HashStore(), local()
-    pd = AdaptivePD(False, (16, 16), (8.0, 8.0))
-    monkeypatch.setattr(c0_calib, "get_ep_group", lambda: worker)
-    monkeypatch.setattr(c0_calib, "_backend", lambda layer, ep: ep.backend)
-    monkeypatch.setattr(c0_calib, "_measure", lambda *args: (worker.times, 64))
-
-    class ModelState:
-        model = torch.nn.Module()
-        model.moe_layers = [object(), object()]
-        model_name, adaptive_pd = "test", pd
-
-    def run(r):
-        worker.cpu_group = dist.ProcessGroupGloo(store, r, 2)
-        worker.rank_in_group, worker.device, worker.backend = r, "cpu", "megamoe"
-        # Disjoint slow reps give All48 medians 352 and 956 only after MAX.
-        base = [
-            [24, 32, 48, 64, 96, 100, 208, 346],
-            [48, 64, 96, 128, 192, 200, 524, 926],
-        ]
-        worker.times = torch.tensor(base, dtype=torch.double)[..., None].repeat(1, 1, 5)
-        worker.times[:, -1, 2 * r : 2 * r + 2] += torch.tensor([[6], [30]])
-        live, fallback = ModelState(), ModelState()
-        c0_calib.calibrate_decode_c0(worker, live)
-        if r == 1:
-            worker.backend = None
-        c0_calib.calibrate_decode_c0(worker, fallback)
-        return live.adaptive_pd, fallback.adaptive_pd
-
-    expected = replace(pd, layer_c0=(12.0, 12.0), c0_source="live")
-    with ThreadPoolExecutor(2) as pool:
-        results = list(pool.map(run, range(2)))
-        assert results == [(expected, pd)] * 2
+    plan = policy.window_planner.plan(
+        ring, old, ctx=_CTX, group=group, solve=policy.rebalance_experts
+    )
+    assert plan is not None
+    assert plan.logical_load.tolist() == [[26] * 4 + [0] * 4]
+    assert (plan.new_map.view(2, 4) < 4).sum(1).tolist() == [2, 2]

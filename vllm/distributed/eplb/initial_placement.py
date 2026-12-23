@@ -41,6 +41,8 @@ PLANS_DIR = os.path.join(os.path.dirname(__file__), "plans")
 def resolve(path: str, search_dirs: Sequence[str] = (PLANS_DIR,)) -> str:
     """`path` if it exists, else the plan of that bare file name in
     `search_dirs`."""
+    if path == "covariance":
+        raise ValueError("Covariance placement requires a model with a router layout")
     if not os.path.exists(path) and os.path.basename(path) == path:
         for d in search_dirs:
             shipped = os.path.join(d, path)
@@ -200,7 +202,10 @@ class ExpertLayout:
 
 
 class EpWeightPlan:
-    """A primary permutation and optional resident loading order per layer."""
+    """A CPU permutation per layer, in sorted layer order."""
+
+    resident_map: torch.Tensor | None = None
+    """Physical slots in checkpoint IDs, updated in place by resident EPLB."""
 
     def __init__(self, table: torch.Tensor, layout: ExpertLayout, world_size: int):
         import torch
@@ -221,21 +226,31 @@ class EpWeightPlan:
         self.raw_prefixes = layout.raw_prefixes
         self.new_to_old = dict(zip(ids, rows))
         self.old_to_new = dict(zip(ids, inverse))
-        self.resident: dict[int, torch.Tensor] = {}
-
-    def add_resident_slots(self, num_slots: int) -> None:
-        """Append dormant copies of the next rank's first primaries."""
-        import torch
-
-        caps = self.rank_capacities
-        extra, rem = divmod(num_slots, len(caps))
-        if rem or len(set(caps)) != 1 or not 0 < extra <= caps[0]:
-            raise ValueError("Resident placement requires equal, valid rank capacities")
-        self.rank_capacities = tuple(c + extra for c in caps)
-        for lid, row in self.new_to_old.items():
-            primary = row.view(len(caps), -1)
-            spare = primary[:, :extra].roll(-1, 0)
-            self.resident[lid] = torch.cat((primary, spare), dim=1).flatten()
+        if layout.num_resident_slots:
+            caps = self.rank_capacities
+            if not ids or world_size < 2 or len(set(caps)) != 1:
+                raise ValueError("Resident slots require equal primary rank capacities")
+            extra, rem = divmod(layout.num_resident_slots, world_size)
+            if rem or not 0 < extra <= caps[0]:
+                raise ValueError(
+                    "Resident slots must divide evenly and fit the primaries"
+                )
+            self.rank_capacities = tuple(c + extra for c in caps)
+            # A reload must filter and write the slots of the committed placement.
+            previous = getattr(layout.owner, "ep_weight_plan", None)
+            if previous is not None:
+                if (
+                    previous.resident_map is None
+                    or previous.rank_capacities != self.rank_capacities
+                    or previous.new_to_old.keys() != self.new_to_old.keys()
+                    or previous.new_to_old[ids[0]].numel() != size
+                ):
+                    raise ValueError("Cannot reload a different resident layout")
+                self.resident_map = previous.resident_map
+            else:
+                primary = rows.reshape(len(ids), world_size, caps[0])
+                spare = primary[:, :, :extra].roll(-1, 1)
+                self.resident_map = torch.cat((primary, spare), dim=2).flatten(1)
 
     def by_prefix(self, *, inverse: bool = False) -> dict[str, torch.Tensor]:
         orders = self.old_to_new if inverse else self.new_to_old
@@ -245,9 +260,14 @@ class EpWeightPlan:
         caps = self.rank_capacities
         start = sum(caps[:ep_rank])
         stop = start + caps[ep_rank]
+        orders = (
+            self.new_to_old.items()
+            if self.resident_map is None
+            else zip(self.new_to_old, self.resident_map)
+        )
         return {
             prefix.format(layer): set(order[start:stop].tolist())
-            for layer, order in (self.resident or self.new_to_old).items()
+            for layer, order in orders
             for prefix in self.raw_prefixes
         }
 
@@ -279,6 +299,30 @@ class EpWeightPlan:
             yield name, weight
 
 
+def verify_covariance_config(config: VllmConfig) -> None:
+    """Validate the loader and target-only outputs for static and online EP."""
+    from vllm.model_executor.model_loader import (
+        DefaultModelLoader,
+        get_model_loader_cls,
+    )
+
+    if config.aux_output_config.enable_return_routed_experts and (
+        config.model_config is None or config.model_config.runner_type != "draft"
+    ):
+        raise ValueError(
+            "--enable-return-routed-experts is incompatible with covariance "
+            "initial placement because it renumbers experts."
+        )
+    load = config.load_config
+    if load.load_format in ("pt", "npcache") or not issubclass(
+        get_model_loader_cls(load), DefaultModelLoader
+    ):
+        raise ValueError(
+            "Covariance initial placement requires a safetensors checkpoint "
+            f"with the default loader, got {load.load_format!r}."
+        )
+
+
 def get_expert_layout(model: nn.Module, vllm_config: VllmConfig) -> ExpertLayout | None:
     """Resolve the target model's layout before the first expert is filtered."""
     pc = vllm_config.parallel_config
@@ -294,12 +338,11 @@ def get_expert_layout(model: nn.Module, vllm_config: VllmConfig) -> ExpertLayout
     layout = get_layout(ep_size)
     if pc.eplb_config.use_resident_placement and (
         layout is None
-        or not layout.num_resident_slots
+        or not layout.layer_ids
+        or layout.num_resident_slots != pc.eplb_config.num_redundant_experts
         or vllm_config.speculative_config is not None
     ):
-        raise ValueError(
-            "Resident placement requires a supported target without a draft"
-        )
+        raise ValueError("Resident EPLB requires a supported target without a draft")
     if layout is None or not layout.layer_ids:
         return None
     if vllm_config.lora_config is not None:

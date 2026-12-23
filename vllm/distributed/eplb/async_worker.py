@@ -22,6 +22,7 @@ from .rebalance_execute import (
     plan_packed_transfer,
     transfer_layer,
 )
+from .resident_state import ResidentPlan
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState, EplbState
@@ -59,7 +60,10 @@ def start_async_worker(
 
     thread = threading.Thread(target=thread_target, daemon=True)
     try:
-        if policy_process is not None:
+        if (
+            policy_process is not None
+            and state.parallel_config.eplb_config.use_resident_placement
+        ):
             for ms in state.model_states.values():
                 if ms.resident is not None:
                     ms.resident.warmup(policy_process.rebalance_experts)
@@ -83,7 +87,7 @@ def run_rebalance_experts(
     eplb_stats = model_state.eplb_stats
     policy = eplb_state.policy_process or eplb_state.policy
     if isinstance(eplb_stats, WindowContext):
-        planner = eplb_state.policy.window_planner
+        planner = model_state.resident or eplb_state.policy.window_planner
         host, snapshot = model_state.host_window, model_state.window_snapshot
         assert planner is not None and group is not None
         assert host is not None and snapshot is not None
@@ -121,12 +125,10 @@ def transfer_run_periodically(
 ) -> None:
     rank = get_eplb_group().device_group.rank()
     while True:
-        if not state.rearrange_event.wait_for_record(timeout=0.1):
-            # A signal published between timeout and stop still needs its vote.
-            if (
-                state.async_worker_stop.is_set()
-                and not state.rearrange_event.wait_for_record(timeout=0)
-            ):
+        # A signal published just before stop still owes peers a planner vote.
+        stopping = state.async_worker_stop.is_set()
+        if not state.rearrange_event.wait_for_record(timeout=0 if stopping else 0.1):
+            if stopping:
                 return
             continue
         # Preserve the signal's epoch even if waiting on the device fails.
@@ -182,8 +184,9 @@ def _transfer_cycle(
         t_start = time.perf_counter()
         physical_to_logical_map_cpu = None
         policy_error = None
+        pack_layers = False
+        active = None
         new_physical_to_logical_map = None
-        active_slot_mask = None
         logical_load = None
         ready = (
             not state.async_worker_stop.is_set() and state.ft_reset_epoch == reset_epoch
@@ -213,8 +216,10 @@ def _transfer_cycle(
                     model_state, state, old, stream, eplb_cpu_group
                 )
                 if isinstance(result, WindowPlan):
+                    pack_layers = communicator.supports_packed and not is_profile
+                    if isinstance(result, ResidentPlan):
+                        active = result.active
                     new_physical_to_logical_map = result.new_map
-                    active_slot_mask = result.active_slot_mask
                     with device_stream(stream):
                         logical_load = result.logical_load.to(
                             model_state.last_expert_load.device, non_blocking=True
@@ -245,12 +250,25 @@ def _transfer_cycle(
                     new_physical_to_logical_map.numpy(),
                 )
 
-        # Execute one EPLB transfer per model forward pass. Each iteration
-        # of this loop will copy the new set of expert weights into
-        # model_state.expert_buffer, which will be consumed by the main thread in
-        # move_to_workspace.
-        # We sync the rebalanced flag across ranks before each iteration so
-        # all ranks make a coordinated decision to continue or stop.
+        window_layers = None
+        if active is not None:
+            # The resident ring is already logical, even for mask-only changes.
+            window_layers = ()
+        elif (
+            state.policy.window_planner is not None
+            and new_physical_to_logical_map is not None
+        ):
+            assert physical_to_logical_map_cpu is not None
+            window_layers = state._window_layers(
+                model_state.eplb_stats,
+                physical_to_logical_map_cpu,
+                new_physical_to_logical_map,
+                packed=pack_layers,
+            )
+            # Inactive slots during a placement transition are not a permutation.
+            pack_layers = pack_layers and window_layers is not None
+
+        # Coordinate one buffer transfer per forward pass across all ranks.
         while layer_idx < num_layers:
             # Preserve the rearrangement epoch and group so stale work joins
             # cancellation on its old group only while that group is current.
@@ -299,42 +317,46 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
-            packed = None
-            if active_slot_mask is not None:
-                packed = plan_packed_transfer(
+            first_layer = layer_idx == 0
+            if pack_layers and migration_batches_by_layer is None:
+                transfer_metadata = plan_packed_transfer(
                     physical_to_logical_map_cpu,
                     new_physical_to_logical_map,
                     layer_idx,
                     ep_rank,
                     model_state.expert_buffer[0].shape[0],
+                    resident=active is not None,
                 )
-                packed.publish = model_state.prepare_resident(
-                    new_physical_to_logical_map, active_slot_mask, layer_idx, packed.end
-                )
+                if active is not None:
+                    assert model_state.resident is not None
+                    transfer_metadata.publish = model_state.resident.prepare(
+                        model_state,
+                        layer_idx,
+                        transfer_metadata.physical_to_logical,
+                        active,
+                    )
                 communicator.execute_packed(
-                    packed, model_state.model.expert_weights, model_state.expert_buffer
+                    transfer_metadata, model_state.model.expert_weights
                 )
-            transfer_metadata = packed or transfer_layer(
-                old_layer_indices=physical_to_logical_map_cpu[layer_idx],
-                new_layer_indices=new_physical_to_logical_map[layer_idx],
-                expert_weights=model_state.model.expert_weights[layer_idx],
-                expert_weights_buffer=model_state.expert_buffer,
-                communicator=communicator,
-                ep_group=eplb_group,
-                is_profile=is_profile,
-                stream=stream,
-                layer_idx=layer_idx,
-                enable_migration_batching=(
-                    state.parallel_config.eplb_config.migration_batching_enabled
-                ),
-                migration_batches=(
-                    # This is only the current layer's schedule; it does not
-                    # combine transfers from different layers.
-                    migration_batches_by_layer[layer_idx]
-                    if migration_batches_by_layer is not None
-                    else None
-                ),
-            )
+                layer_idx += len(transfer_metadata.physical_to_logical) - 1
+            else:
+                transfer_metadata = transfer_layer(
+                    old_layer_indices=physical_to_logical_map_cpu[layer_idx],
+                    new_layer_indices=new_physical_to_logical_map[layer_idx],
+                    expert_weights=model_state.model.expert_weights[layer_idx],
+                    expert_weights_buffer=model_state.expert_buffer,
+                    communicator=communicator,
+                    ep_group=eplb_group,
+                    is_profile=is_profile,
+                    stream=stream,
+                    layer_idx=layer_idx,
+                    enable_migration_batching=migration_batches_by_layer is not None,
+                    migration_batches=(
+                        migration_batches_by_layer[layer_idx]
+                        if migration_batches_by_layer is not None
+                        else None
+                    ),
+                )
 
             # Wait until all writes to expert_buffer have finished before making the
             # AsyncEplbLayerResult visible to the main thread.
@@ -346,17 +368,11 @@ def _transfer_cycle(
             if state.async_worker_stop.is_set():
                 return
             if state.ft_reset_epoch == reset_epoch:
-                if layer_idx == 0:
+                if first_layer and state.policy.window_planner is not None:
                     if logical_load is not None:
                         model_state.last_expert_load = logical_load
                     if model_state.window_layers is not None:
-                        model_state.window_layers = state._window_layers(
-                            model_state.eplb_stats,
-                            physical_to_logical_map_cpu,
-                            new_physical_to_logical_map,
-                        )
-                if packed is not None:
-                    layer_idx = packed.end - 1
+                        model_state.window_layers = window_layers
                 # This event guarantees that expert_buffer will not be overwritten by
                 # subsequent iterations of this loop until the main thread has consumed
                 # it. Record is called by the main thread after move_from_buffer().
@@ -373,10 +389,7 @@ def _transfer_cycle(
                 else:
                     # Wait for the main thread to consume or discard the buffer.
                     while not consumed_event.wait(stream=stream, timeout=0.1):
-                        if (
-                            state.async_worker_stop.is_set()
-                            and not consumed_event.wait_for_record(timeout=0)
-                        ):
+                        if state.async_worker_stop.is_set():
                             return
                     # Host-issued writes (e.g. RDMA reads) are not stream-ordered.
                     if stream is not None:

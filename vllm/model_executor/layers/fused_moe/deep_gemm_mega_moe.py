@@ -45,15 +45,7 @@ from vllm.utils.math_utils import cdiv, round_up
 logger = init_logger(__name__)
 
 
-def _use_split_route(state, tokens, block_m, buffer, is_padding) -> bool:
-    return (
-        state.split_route_cfg is not None
-        and is_padding is not None
-        and (tokens, block_m, buffer.num_max_tokens_per_rank) == (8192, 240, 9600)
-    )
-
-
-def get_split_route_packer():
+def get_split_route_packer() -> Callable | None:
     from vllm.utils.deep_gemm import _import_deep_gemm
 
     dg = _import_deep_gemm()
@@ -375,6 +367,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
     eplb_tile_m_hint = 16  # Small batches. The exact tile needs a buffer.
     eplb_route_copies = 1
     eplb_protect_tail = False
+    resident_local_experts: torch.Tensor | None = None
     _symm_buffers: ClassVar[dict[tuple, Any]] = {}
     _synchronized_ep_groups: ClassVar[set[tuple[int, int]]] = set()
 
@@ -421,7 +414,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.capture_fn: Callable[[torch.Tensor], None] | None = None
         self.num_experts = num_experts
         self.num_local_experts = num_local_experts
-        self.initial_local_experts: list[int] | None = None
         self.experts_start_idx = experts_start_idx
         self.experts_end_idx = experts_start_idx + num_local_experts
         self.num_logical_experts = (
@@ -727,12 +719,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
         """Local slots that logical expert `expert_id` occupies on this rank."""
-        if self.initial_local_experts is not None:
-            return [
-                slot
-                for slot, logical in enumerate(self.initial_local_experts)
-                if logical == expert_id
-            ]
+        if self.resident_local_experts is not None:
+            return torch.where(self.resident_local_experts == expert_id)[0].tolist()
         physical_ids: list[int] = []
         for p in range(self.experts_start_idx, self.experts_end_idx):
             if p % self.num_logical_experts == expert_id:
@@ -1070,7 +1058,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
         dst = dst.permute(0, 3, 1, 2, *range(4, dst.dim()))
         return dst, src.reshape(-1, 4, 2, 8, *k)
 
-    def get_symm_buffer(self, create: bool = True):
+    def get_symm_buffer(self):
+        from vllm.utils.deep_gemm import _import_deep_gemm
+
+        deep_gemm = _import_deep_gemm()
         group = get_ep_group().device_group
         key = (
             id(group),
@@ -1088,11 +1079,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
         )
         symm_buffer = self._symm_buffers.get(key)
         if symm_buffer is None:
-            if not create:
-                return None
-            from vllm.utils.deep_gemm import _import_deep_gemm
-
-            deep_gemm = _import_deep_gemm()
             args = (
                 group,
                 self.num_experts,
@@ -1137,17 +1123,24 @@ class DeepGemmMegaMoEExperts(nn.Module):
     def get_block_m(self, num_tokens: int, *, for_planning: bool = False) -> int:
         """BLOCK_M the MegaMoE kernel picks for `num_tokens`: this rank's tokens,
         or the `num_tokens_for_block_m` passed to it."""
+        if for_planning:
+            # Registration precedes symmetric buffer allocation.
+            from vllm.utils.deep_gemm import _import_deep_gemm
+
+            alignment = _import_deep_gemm()._C.get_token_alignment_for_mega_moe()
+            capacity = round_up(self.max_num_tokens, alignment)
+        else:
+            capacity = self.get_symm_buffer().num_max_tokens_per_rank
+        return self._block_m(num_tokens, capacity)
+
+    def _block_m(self, num_tokens: int, capacity: int) -> int:
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
         args = (
             get_ep_group().world_size,
             self.num_experts,
-            round_up(
-                self.max_num_tokens, deep_gemm._C.get_token_alignment_for_mega_moe()
-            )
-            if for_planning
-            else self.get_symm_buffer().num_max_tokens_per_rank,
+            capacity,
             num_tokens,
             self.top_k,
         )
@@ -1327,7 +1320,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
         shared_block_m = None
         if self.shared_spec is not None and self.shared_spec.scale_group_k:
             shared_x_sf = symm_buffer.shared_l1_acts_sf
-            shared_block_m = self.get_block_m(block_m_num_tokens)
+            shared_block_m = self._block_m(
+                block_m_num_tokens, symm_buffer.num_max_tokens_per_rank
+            )
         if fmt.uses_nvfp4_api:
             l2_activation_scale = self.l2_activation_scale
             prepare_megamoe_nvfp4_inputs(
@@ -1359,16 +1354,20 @@ class DeepGemmMegaMoEExperts(nn.Module):
         elif not prestaged:
             quantized = fmt.hidden_quant is not None
             state = self.eplb_state
-            # The receiver counts native dispatch. Mapped staging counts at source.
-            split = _use_split_route(
-                state, block_m_num_tokens, shared_block_m, symm_buffer, is_padding
-            )
-            if split:
+            if (
+                state.split_route_cfg is not None
+                and is_padding is not None
+                and block_m_num_tokens == 8192
+                and shared_block_m == 240
+                and symm_buffer.num_max_tokens_per_rank == 9600
+            ):
+                # Stage masked logical IDs. Only the receiver counts these routes.
                 kwargs.update(
                     split_route_cfg=state.split_route_cfg,
                     max_splits=self.num_experts - self.num_logical_experts,
                     cumulative_local_expert_recv_stats=state.split_recv_stats,
                 )
+                state = None
             prepare_megamoe_inputs(
                 hidden_states,
                 topk_weights,
@@ -1381,7 +1380,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 shared_x_sf=shared_x_sf,
                 shared_block_m=shared_block_m,
                 hidden_quant=fmt.hidden_quant,
-                eplb_state=None if split else state,
+                eplb_state=state,
             )
 
         if self.has_fused_shared_experts:
