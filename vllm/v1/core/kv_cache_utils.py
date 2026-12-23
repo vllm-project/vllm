@@ -7,7 +7,6 @@ import math
 import os
 import struct
 import weakref
-from array import array
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import (
@@ -31,7 +30,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
 )
 from vllm.v1.request import Request
-from vllm.v1.token_buffer import token_slice
 from vllm.v1.utils import tensor_data
 
 if TYPE_CHECKING:
@@ -1030,28 +1028,12 @@ def get_request_block_hasher(
     stay the hashed tokens; the extra keys become `(E, *tokens)`, where `E`
     covers the block and those tokens.
     """
-    # TokenBuffer is an int32 array. unpack_from builds the same tuple of
-    # Python ints that tuple(token_slice(...)) would, without the intermediate
-    # array. Hash inputs stay pickle-identical; non-array tokens fall back.
-    token_struct: struct.Struct | None = None
+    # `Request._all_token_ids` is always a TokenBuffer (an int32 array), so
+    # unpack_from builds the tuple of a block's token ids without slicing it.
     int_width = struct.calcsize("i")
-    if hash_block_size > 0:
-        try:
-            token_struct = struct.Struct(f"{hash_block_size}i")
-        except (struct.error, OverflowError, MemoryError):
-            token_struct = None
+    unpack_tokens = struct.Struct(f"{hash_block_size}i").unpack_from
 
-    def block_token_ids(tokens: Sequence[int], start: int) -> Sequence[int]:
-        if (
-            token_struct is not None
-            and isinstance(tokens, array)
-            and tokens.typecode == "i"
-            and tokens.itemsize == int_width
-        ):
-            return token_struct.unpack_from(tokens, start * int_width)
-        return token_slice(tokens, start, start + hash_block_size)
-
-    def _hash_uniform(request: Request, tokens: array) -> list[BlockHash]:
+    def _hash_uniform(request: Request) -> list[BlockHash]:
         """Hash full blocks whose extra keys do not depend on the block index.
 
         Equivalent to the general loop when there is no lookahead, no MM, no
@@ -1068,15 +1050,14 @@ def get_request_block_hasher(
         parent: bytes | None = (
             request.block_hashes[-1] if request.block_hashes else None
         )
+        tokens = request._all_token_ids
         new_block_hashes: list[bytes] = []
-        assert token_struct is not None
-        unpack = token_struct.unpack_from
         idx = start_token_idx
         while idx + hash_block_size <= num_tokens:
             if not parent:
                 parent = NONE_HASH
             parent = caching_hash_fn(
-                (parent, unpack(tokens, idx * int_width), extra_keys)
+                (parent, unpack_tokens(tokens, idx * int_width), extra_keys)
             )
             new_block_hashes.append(parent)
             idx += hash_block_size
@@ -1087,18 +1068,11 @@ def get_request_block_hasher(
         # block. Salted, multimodal, embed and lookahead requests use the loop.
         if (
             not num_hash_lookahead_tokens
-            and token_struct is not None
             and not request.mm_features
             and request.prompt_embeds is None
             and not request.cache_salt
         ):
-            tokens = request._all_token_ids
-            if (
-                isinstance(tokens, array)
-                and tokens.typecode == "i"
-                and tokens.itemsize == int_width
-            ):
-                return _hash_uniform(request, tokens)
+            return _hash_uniform(request)
 
         start_token_idx = len(request.block_hashes) * hash_block_size
         num_tokens = request.num_tokens - num_hash_lookahead_tokens
@@ -1160,7 +1134,9 @@ def get_request_block_hasher(
                     )
 
             # Compute the hash of the current block.
-            block_tokens = block_token_ids(request._all_token_ids, start_token_idx)
+            block_tokens = unpack_tokens(
+                request._all_token_ids, start_token_idx * int_width
+            )
             block_hash = hash_block_tokens(
                 caching_hash_fn, prev_block_hash_value, block_tokens, extra_keys
             )

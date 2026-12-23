@@ -1504,33 +1504,45 @@ def test_request_continues_from_frontend_block_hashes(hash_fn):
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
 @pytest.mark.parametrize("cache_salt", [None, "salt"])
-@pytest.mark.parametrize("num_lookahead", [0, 1])
+@pytest.mark.parametrize("use_lora", [False, True])
+@pytest.mark.parametrize("num_lookahead", [0, 1, 2])
 def test_request_block_hasher_lora_and_salt_keys_per_block(
-    hash_fn, cache_salt, num_lookahead
+    hash_fn, cache_salt, use_lora, num_lookahead
 ):
     """LoRA keys go into every block hash and the cache salt only into the
     first, also for blocks hashed after an append."""
+    lora_request = (
+        LoRARequest(lora_name="foo", lora_int_id=1, lora_path="/a")
+        if use_lora
+        else None
+    )
     request = Request(
         request_id="0",
         prompt_token_ids=list(range(7)),
         sampling_params=SamplingParams(max_tokens=17),
         pooling_params=None,
-        lora_request=LoRARequest(lora_name="foo", lora_int_id=1, lora_path="/a"),
+        lora_request=lora_request,
         cache_salt=cache_salt,
         block_hasher=get_request_block_hasher(3, hash_fn, num_lookahead),
     )
-    request.append_output_token_ids([7, 8, 9])
 
     expected = []
     parent = kv_cache_utils.NONE_HASH
-    for i in range(3):
-        keys: tuple[Any, ...] = (("lora", "foo", "/a"),)
+    # A block is hashed once its lookahead tokens exist too.
+    for i in range((10 - num_lookahead) // 3):
+        start, end = 3 * i, 3 * i + 3
+        keys: tuple[Any, ...] | None = (("lora", "foo", "/a"),) if use_lora else None
         if i == 0 and cache_salt:
-            keys += (("cache_salt", cache_salt),)
+            keys = (*(keys or ()), ("cache_salt", cache_salt))
         if num_lookahead:
-            keys = (keys, 3 * i + 3)
-        parent = hash_fn((parent, (3 * i, 3 * i + 1, 3 * i + 2), keys))
+            keys = (keys, *range(end, end + num_lookahead))
+        parent = hash_fn((parent, tuple(range(start, end)), keys))
         expected.append(parent)
+
+    num_prompt_hashes = (7 - num_lookahead) // 3
+    assert num_prompt_hashes < len(expected)
+    assert request.block_hashes == expected[:num_prompt_hashes]
+    request.append_output_token_ids([7, 8, 9])
     assert request.block_hashes == expected
 
 
