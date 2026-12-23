@@ -65,23 +65,35 @@
 /vllm/entrypoints/llm.py @DarkLight1337
 
 /tests/entrypoints @robertgshaw2-redhat @aarnphm @NickLucche @AndreasKaratzas
-/tests/entrypoints/anthropic @mgoin @DarkLight1337
-/tests/entrypoints/cohere @DarkLight1337
-/tests/entrypoints/cli @hmellor @mgoin @DarkLight1337
-/tests/entrypoints/openai/chat_completion @chaunceyjiang @DarkLight1337
-/tests/entrypoints/openai/completion @chaunceyjiang @DarkLight1337
-/tests/entrypoints/openai/models @chaunceyjiang @DarkLight1337
-/tests/entrypoints/openai/parser @aarnphm @chaunceyjiang @sfeng33
-/tests/entrypoints/openai/responses @aarnphm @chaunceyjiang @sfeng33
-/tests/entrypoints/pooling @noooop @DarkLight1337 @taneem-ibrahim
-/tests/entrypoints/rl @aoshen02 @njhill
-/tests/entrypoints/scale_out @noooop @DarkLight1337 @hickeyma
-/tests/entrypoints/speech_to_text @NickLucche
-/tests/entrypoints/speech_to_text/realtime @njhill @NickLucche
-/tests/entrypoints/serve @njhill
-/tests/entrypoints/serve/sagemaker @DarkLight1337
-/tests/entrypoints/llm @DarkLight1337
-/tests/entrypoints/llm/test_struct_output_generate.py @mgoin @aarnphm @arpera
+/tests/entrypoints/unit_tests/anthropic @mgoin @DarkLight1337
+/tests/entrypoints/e2e/anthropic @mgoin @DarkLight1337
+/tests/entrypoints/unit_tests/cohere @DarkLight1337
+/tests/entrypoints/e2e/cohere @DarkLight1337
+/tests/entrypoints/unit_tests/cli @hmellor @mgoin @DarkLight1337
+/tests/entrypoints/unit_tests/openai/chat_completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/e2e/openai/chat_completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/unit_tests/openai/completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/e2e/openai/completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/e2e/openai/models @chaunceyjiang @DarkLight1337
+/tests/entrypoints/unit_tests/openai/parser @aarnphm @chaunceyjiang @sfeng33
+/tests/entrypoints/unit_tests/openai/responses @aarnphm @chaunceyjiang @sfeng33
+/tests/entrypoints/e2e/openai/responses @aarnphm @chaunceyjiang @sfeng33
+/tests/entrypoints/unit_tests/pooling @noooop @DarkLight1337 @taneem-ibrahim
+/tests/entrypoints/e2e/pooling @noooop @DarkLight1337 @taneem-ibrahim
+/tests/entrypoints/unit_tests/rl @aoshen02 @njhill
+/tests/entrypoints/e2e/rl @aoshen02 @njhill
+/tests/entrypoints/unit_tests/scale_out @noooop @DarkLight1337 @hickeyma
+/tests/entrypoints/e2e/scale_out @noooop @DarkLight1337 @hickeyma
+/tests/entrypoints/unit_tests/speech_to_text @NickLucche
+/tests/entrypoints/e2e/speech_to_text @NickLucche
+/tests/entrypoints/unit_tests/speech_to_text/realtime @njhill @NickLucche
+/tests/entrypoints/e2e/speech_to_text/realtime @njhill @NickLucche
+/tests/entrypoints/unit_tests/serve @njhill
+/tests/entrypoints/e2e/serve @njhill
+/tests/entrypoints/unit_tests/serve/sagemaker @DarkLight1337
+/tests/entrypoints/e2e/serve/sagemaker @DarkLight1337
+/tests/entrypoints/unit_tests/llm @DarkLight1337
+/tests/entrypoints/unit_tests/llm/test_struct_output_generate.py @mgoin @aarnphm @arpera
 
 # Rust Frontend
 /rust/ @BugenZhao @njhill
@@ -105,7 +117,8 @@
 /tests/renderers @DarkLight1337 @njhill @hickeyma
 /tests/reasoning @aarnphm @chaunceyjiang @sfeng33 @bbrowning
 /tests/tool_parsers @aarnphm @chaunceyjiang @sfeng33 @bbrowning
-/tests/tool_use @aarnphm @chaunceyjiang @sfeng33 @bbrowning
+/tests/entrypoints/unit_tests/tool_use @aarnphm @chaunceyjiang @sfeng33 @bbrowning
+/tests/entrypoints/e2e/tool_use @aarnphm @chaunceyjiang @sfeng33 @bbrowning
 
 # vLLM V1
 /vllm/v1/attention @LucasWilkinson @MatthewBonanni
@@ -121,8 +134,7 @@
 /vllm/v1/attention/ops/pcp.py @LucasWilkinson @MatthewBonanni @pisceskkk
 /vllm/v1/attention/ops/shardq.py @LucasWilkinson @MatthewBonanni @pisceskkk
 /vllm/v1/core @WoosukKwon @robertgshaw2-redhat @njhill @ywang96 @alexm-redhat @heheda12345 @ApostaC @orozery @ivanium @ZJY0516
-/vllm/v1/sample @houseroad @njhill
-/vllm/v1/spec_decode @benchislett @MatthewBonanni
+/vllm/v1/metrics/spec_decode.py @benchislett @MatthewBonanni
 /vllm/v1/structured_output @mgoin @aarnphm @benchislett @arpera
 /vllm/v1/kv_cache_interface.py @heheda12345 @ivanium @ZJY0516 @wangxiyuan
 /vllm/v1/kv_offload @ApostaC @orozery
@@ -131,7 +143,6 @@
 /vllm/v1/engine @njhill
 /vllm/v1/executor @njhill
 /vllm/v1/worker @njhill
-/vllm/v1/worker/cp_utils.py @njhill @pisceskkk
 /vllm/v1/worker/mamba_utils.py @njhill @ZJY0516
 /vllm/v1/worker/encoder_cudagraph.py @shen-shanshan
 /vllm/v1/worker/encoder_cudagraph_defs.py @shen-shanshan
@@ -143,13 +154,16 @@
 /vllm/v1/worker/gpu/pcp_manager.py @WoosukKwon @njhill @yewentao256 @pisceskkk
 /vllm/v1/worker/gpu/pool @WoosukKwon @njhill @yewentao256 @taneem-ibrahim
 /vllm/v1/worker/gpu/model_states/mamba_hybrid.py @WoosukKwon @njhill @yewentao256 @ZJY0516
+/vllm/v1/worker/gpu/sample/topk_topp_* @WoosukKwon @njhill @yewentao256 @houseroad
 /vllm/v1/worker/gpu/spec_decode @WoosukKwon @njhill @yewentao256 @TheEpicDolphin
 
 # CI & building
-/.buildkite @Harry-Chen @khluu
+/.buildkite @khluu
+/.buildkite/scripts/generate-nightly-index.py @Harry-Chen @khluu
+/.buildkite/scripts/generate-and-upload-nightly-index.sh @Harry-Chen @khluu
 /docker/Dockerfile @Harry-Chen @khluu
 /pyproject.toml @khluu
-/setup.py @khluu
+/setup.py @khluu @Harry-Chen
 
 # Test ownership
 /.buildkite/lm-eval-harness @mgoin
@@ -277,7 +291,6 @@ mkdocs.yaml @hmellor
 # TPU
 /vllm/v1/worker/tpu* @NickLucche
 /vllm/platforms/tpu.py @NickLucche
-/vllm/v1/sample/tpu @NickLucche
 /vllm/tests/v1/tpu @NickLucche
 
 # KVConnector installation files
