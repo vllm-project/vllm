@@ -14,6 +14,8 @@ import sys
 import typing
 from importlib.util import find_spec
 
+import torch
+
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.logger import init_logger
 
@@ -26,6 +28,14 @@ logger = init_logger(__name__)
 
 
 def _download_flashinfer_kernels(dry_run: bool) -> int:
+    if torch.version.cuda is None:
+        logger.warning(
+            "No kernels to install: PyTorch %s is not a CUDA build. To set up for "
+            "NVIDIA GPUs, recreate the virtual environment and install vLLM with an "
+            "explicit CUDA `--torch-backend`; `auto` needs the NVIDIA driver.",
+            torch.__version__,
+        )
+        return 0
     if find_spec("flashinfer") is None:
         logger.info("FlashInfer is not installed; skipping its kernels.")
         return 0
