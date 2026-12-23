@@ -207,12 +207,12 @@ def _peer_memory() -> str:
 PEER_MEMORY = _peer_memory()
 PEER_FINE = PEER_MEMORY == "finegrained"
 # CTAs of an XCD that share one L2 writeback (`sync.peer_flush_shared`), a divisor
-# of the XCD_CTAS an XCD runs. 1: every CTA writes back itself.
+# of the XCD_CTAS an XCD runs.
 XCD_CTAS = 32
-FLUSH_GROUP = int(os.environ.get("DSV41_MONO_FLUSH_GROUP", "8"))
-assert FLUSH_GROUP > 0 and XCD_CTAS % FLUSH_GROUP == 0, FLUSH_GROUP
+FLUSH_GROUP = 8
+assert XCD_CTAS % FLUSH_GROUP == 0
 # Two copies of the hand-off regions, one an I/O die (`layer.DUAL`): MI355X only
-DUAL_IOD = os.environ.get("DSV41_MONO_DUAL", "1" if BLOCKS >= 256 else "0") == "1"
+DUAL_IOD = BLOCKS >= 256
 
 
 def key_tuple(key, sources: str) -> tuple:
@@ -230,5 +230,4 @@ def key_tuple(key, sources: str) -> tuple:
         out.append((f.name, value))
     out.append(("sources", sources))
     out += [("blocks", BLOCKS), ("peer", PEER_MEMORY)]
-    out += [("flush", FLUSH_GROUP), ("dual", DUAL_IOD)]
     return tuple(out)
