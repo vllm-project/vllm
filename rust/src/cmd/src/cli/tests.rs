@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use expect_test::expect;
-use vllm_chat::multimodal::MmModality;
+use thiserror_ext::AsReport as _;
+use vllm_chat::multimodal::{MmModality, VideoPruningMethod};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_engine_core_client::{CoordinatorMode as EngineCoreCoordinatorMode, TransportMode};
@@ -464,6 +465,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
                         video_pruning_rate: None,
+                        video_pruning_method: None,
                         media: MediaArgs {
                             allowed_local_media_path: None,
                             allowed_media_domains: None,
@@ -3727,32 +3729,61 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
     }
 }
 
-/// With a positive video pruning rate the engine prunes video tokens that the
-/// Rust frontend's multimodal processors still expand, so it fails startup on
-/// both paths. A rate of 0 is Python's "off", which is what the Rust frontend
-/// does.
-#[test]
-fn video_pruning_rate_fails_startup_unless_off() {
-    let serve = |flags: &[&str]| {
-        Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].iter().chain(flags))
-            .map(drop)
-            .map_err(|error| error.to_string())
-    };
-    for rate in ["0", "0.0"] {
-        serve(&["--video-pruning-rate", rate]).unwrap_or_else(|error| panic!("{rate}: {error}"));
-    }
-    let error = serve(&["--video-pruning-rate", "0.5"]).unwrap_err();
-    assert!(error.contains("--video-pruning-rate"), "{error}");
+#[tokio::test]
+async fn video_pruning_rate_fails_startup_without_a_video_processor() {
+    let model = tempfile::tempdir().unwrap();
+    std::fs::write(
+        model.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":2}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        model.path().join("tokenizer.json"),
+        r#"{"model":{"type":"WordLevel","vocab":{"<unk>":0,"hello":1},"unk_token":"<unk>"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        model.path().join("tokenizer_config.json"),
+        r#"{"chat_template":"{{ messages[0]['content'] }}"}"#,
+    )
+    .unwrap();
+    let model = model.path().to_str().unwrap();
 
-    let json = |rate: f64| {
-        read_args_json(&format!(
-            r#"{{"model_tag":"Qwen/Qwen3-0.6B","video_pruning_rate":{rate:?}}}"#
-        ))
-        .map(drop)
-    };
-    json(0.0).unwrap();
-    expect!["--video-pruning-rate: only values up to 0 are implemented in Rust frontend, not 0.5"]
-        .assert_eq(&json(0.5).unwrap_err());
+    for (value, rejected) in [("0", false), ("0.5", true)] {
+        let cli = Cli::try_parse_from(["vllm-rs", "serve", model, "--video-pruning-rate", value])
+            .unwrap();
+        let Command::Serve(args) = cli.command else {
+            panic!("expected serve args")
+        };
+        let cli_config =
+            frontend_config(&args, "tcp://127.0.0.1:5555".to_owned(), &topology(&args));
+        let payload = serde_json::json!({
+            "model_tag": model,
+            "video_pruning_rate": value.parse::<f64>().unwrap()
+        });
+        let json_config = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--dry-run",
+            "--args-json",
+            &payload.to_string(),
+        ])
+        .unwrap()
+        .frontend_config()
+        .unwrap();
+        for config in [cli_config, json_config] {
+            let result = config.into_server(crate::model_registry()).dry_run().await;
+            if rejected {
+                let error = result.unwrap_err().to_report_string();
+                assert!(
+                    error.contains("--video-pruning-rate requires a supported video processor"),
+                    "{error}"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 }
 
 #[test]
@@ -4440,6 +4471,7 @@ fn serve_args_accept_handshake_aliases() {
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
                         video_pruning_rate: None,
+                        video_pruning_method: None,
                         media: MediaArgs {
                             allowed_local_media_path: None,
                             allowed_media_domains: None,
@@ -4841,6 +4873,10 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                video_pruning: VideoPruningConfig {
+                    rate: None,
+                    method: Evs,
+                },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
@@ -5007,6 +5043,10 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                },
+                video_pruning: VideoPruningConfig {
+                    rate: None,
+                    method: Evs,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -5280,6 +5320,10 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                },
+                video_pruning: VideoPruningConfig {
+                    rate: None,
+                    method: Evs,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -5589,6 +5633,173 @@ fn tokens_only_implies_scale_out_and_skip_tokenizer_init() {
     let config = args.into_config().unwrap();
     assert!(config.server.api_server_options.enable_scale_out);
     assert!(config.server.skip_tokenizer_init);
+}
+
+#[test]
+fn video_pruning_rate_reaches_frontend_engine_and_render() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "nemotron",
+        "--video-pruning-rate",
+        "0.5",
+        "--video-pruning-method",
+        "evs",
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args")
+    };
+    let pruning = args.to_server_config().video_pruning;
+    assert_eq!(pruning.rate.map(f64::from), Some(0.5));
+    assert_eq!(pruning.method, VideoPruningMethod::Evs);
+    let engine =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
+    let forwarded = engine
+        .python_args
+        .windows(2)
+        .filter(|args| args[0] == "--video-pruning-rate")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        forwarded,
+        [vec!["--video-pruning-rate".to_owned(), "0.5".to_owned()].as_slice()]
+    );
+    assert!(
+        engine
+            .python_args
+            .windows(2)
+            .any(|args| args == ["--video-pruning-method", "evs"])
+    );
+
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "render",
+        "nemotron",
+        "--video-pruning-rate",
+        "0.5",
+        "--video-pruning-method",
+        "vidcom2",
+    ])
+    .unwrap();
+    let Command::Render(args) = cli.command else {
+        panic!("expected render args")
+    };
+    let pruning = args.into_config().video_pruning;
+    assert_eq!(pruning.rate.map(f64::from), Some(0.5));
+    assert_eq!(pruning.method, VideoPruningMethod::Vidcom2);
+    let json = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--dry-run",
+        "--args-json",
+        r#"{"model_tag":"nemotron","video_pruning_rate":0.5,"video_pruning_method":"vidcom2"}"#,
+    ])
+    .unwrap()
+    .frontend_config()
+    .unwrap();
+    assert_eq!(json.server.video_pruning, pruning);
+
+    for value in ["-0.1", "1", "NaN", "inf"] {
+        assert!(
+            Cli::try_parse_from([
+                "vllm-rs",
+                "serve",
+                "nemotron",
+                &format!("--video-pruning-rate={value}"),
+            ])
+            .is_err()
+        );
+    }
+    for value in [-0.1, 1.0] {
+        assert!(
+            parse_runtime_args_json(&format!(
+                r#"{{"model_tag":"nemotron","video_pruning_rate":{value}}}"#
+            ))
+            .is_err()
+        );
+    }
+    for (name, value) in [
+        ("--video-pruning-rate", "0.5"),
+        ("--video_pruning_rate", "0.5"),
+        ("--video-pruning-r", "0.5"),
+        ("--video_pruning_r", "0.5"),
+        ("--video-pruning-method", "vidcom2"),
+        ("--video_pruning_m", "vidcom2"),
+    ] {
+        let equals = format!("{name}={value}");
+        for flags in [vec![name, value], vec![equals.as_str()]] {
+            let mut args = vec!["vllm-rs", "serve", "nemotron", "--"];
+            args.extend(flags);
+            let error = Cli::try_parse_from(&args).unwrap_err();
+            assert!(error.to_report_string().contains("so frontend and engine pruning agree"));
+            args.insert(3, "--headless");
+            Cli::try_parse_from(&args)
+                .expect("headless serving has no frontend prompt preparation");
+        }
+    }
+}
+
+#[test]
+fn managed_serve_passes_expected_video_pruning_with_yaml() {
+    for (flags, expected) in [
+        (
+            vec!["--", "--config", "engine.yaml"],
+            Some(serde_json::json!({"video_pruning_rate": null, "video_pruning_method": "evs"})),
+        ),
+        (
+            vec![
+                "--video-pruning-rate",
+                "0.5",
+                "--",
+                "--config",
+                "engine.yaml",
+            ],
+            Some(serde_json::json!({"video_pruning_rate": 0.5, "video_pruning_method": "evs"})),
+        ),
+        (vec!["--headless", "--", "--config", "engine.yaml"], None),
+    ] {
+        let args = parse_serve_flags(&flags).unwrap();
+        let engine = args.to_managed_engine_config(
+            5555,
+            &topology(&args),
+            None,
+            None,
+            &crate::model_registry(),
+        );
+        let command = engine.to_command();
+        let argv = command.get_args().collect::<Vec<_>>();
+        assert!(argv.windows(2).any(|arg| arg == ["--config", "engine.yaml"]));
+        // A CLI default must not mask a different method supplied by YAML.
+        assert!(!argv.iter().any(|&arg| arg == "--video-pruning-method"));
+        let actual = argv
+            .windows(2)
+            .find(|arg| arg[0] == "--rust-frontend-expected-video-pruning")
+            .map(|arg| serde_json::from_str(arg[1].to_str().unwrap()).unwrap());
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn python_supervised_video_pruning_rate_preserves_cli_bits() {
+    for rate in ["0.9999999999999999", "0.12345678901234567", "0.1"] {
+        let direct = parse_serve_flags(&["--video-pruning-rate", rate])
+            .unwrap()
+            .to_server_config()
+            .video_pruning;
+        let json = format!(r#"{{"model_tag":"nemotron","video_pruning_rate":{rate}}}"#);
+        let supervised =
+            Cli::try_parse_from(["vllm-rs", "frontend", "--dry-run", "--args-json", &json])
+                .unwrap()
+                .frontend_config()
+                .unwrap()
+                .server
+                .video_pruning;
+        assert_eq!(
+            f64::from(supervised.rate.unwrap()).to_bits(),
+            f64::from(direct.rate.unwrap()).to_bits(),
+            "rate {rate}",
+        );
+    }
 }
 
 #[test]

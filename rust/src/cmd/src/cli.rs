@@ -34,7 +34,9 @@ use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
 use vllm_chat::ModelRegistry;
 use vllm_chat::ToolStrictLevel;
-use vllm_chat::multimodal::MmLimitPerPrompt;
+use vllm_chat::multimodal::{
+    MmLimitPerPrompt, VideoPruningConfig, VideoPruningMethod, VideoPruningRate,
+};
 use vllm_engine_core_client::TransportMode;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -61,7 +63,7 @@ use crate::cli::logging::LoggingArgs;
 use crate::cli::media::MediaArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::ssl::SslArgs;
-use crate::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
+use crate::cli::unsupported::{Fixed, UnsupportedArgs};
 
 /// Top-level parser for the `vllm-rs` binary.
 #[derive(Debug, Parser)]
@@ -105,7 +107,30 @@ impl Cli {
     {
         let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
         let repartitioned_args = repartition_managed_engine_args::<Self>(&args, Some("serve"))?;
-        <Self as Parser>::try_parse_from(&repartitioned_args).inspect(|cli| {
+        let cli = <Self as Parser>::try_parse_from(&repartitioned_args)?;
+        if let Command::Serve(serve) = &cli.command
+            && !serve.headless
+            && serve
+                .managed_engine
+                .python_args
+                .iter()
+                .filter_map(|arg| arg.strip_prefix("--"))
+                .any(|arg| {
+                    // Python accepts underscore spellings and unique-prefix options.
+                    let name = arg.split('=').next().unwrap_or_default().replace('_', "-");
+                    !name.is_empty()
+                        && ["video-pruning-rate", "video-pruning-method"]
+                            .iter()
+                            .any(|flag| flag.starts_with(&name))
+                })
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "pass --video-pruning-rate and --video-pruning-method before -- \
+                 so frontend and engine pruning agree",
+            ));
+        }
+        Ok(cli).inspect(|cli| {
             if let Command::Serve(serve) = &cli.command
                 && serve.debug_cli
             {
@@ -272,6 +297,12 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
+    /// Fraction of video tokens the inference engine prunes, in [0, 1).
+    #[arg(long)]
+    video_pruning_rate: Option<VideoPruningRate>,
+    /// Video pruning algorithm; must match the inference engine.
+    #[arg(long, default_value_t)]
+    video_pruning_method: VideoPruningMethod,
     /// Python's media access, fetching and decoding settings; the render
     /// server fetches media too.
     #[command(flatten)]
@@ -322,6 +353,10 @@ impl RenderArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
+            video_pruning: VideoPruningConfig {
+                rate: self.video_pruning_rate,
+                method: self.video_pruning_method,
+            },
             media_concurrency: self.media.media_concurrency(),
             tls,
         }
@@ -598,14 +633,16 @@ pub struct SharedRuntimeArgs {
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
-
-    /// Fraction of video tokens the engine prunes from each video; pruning is
-    /// enabled when it is greater than 0. The Rust frontend's multimodal
-    /// processors expand every video token, so only values up to 0 (no
-    /// pruning) are accepted; use the Python frontend for video pruning.
-    #[arg(long, value_parser = f64::from_str.try_map(AtMost::<0, f64>::try_from))]
+    /// Fraction of video tokens to prune, in [0, 1). A positive rate needs
+    /// Rust frontend support for the processor and pruning method.
+    #[arg(long)]
     #[serde(default)]
-    pub video_pruning_rate: Option<AtMost<0, f64>>,
+    pub video_pruning_rate: Option<VideoPruningRate>,
+
+    /// Video pruning algorithm when the rate is positive (default: evs).
+    #[arg(long)]
+    #[serde(default)]
+    pub video_pruning_method: Option<VideoPruningMethod>,
 
     /// Python's media access, fetching and decoding settings.
     #[command(flatten)]
@@ -1167,6 +1204,13 @@ impl SharedRuntimeArgs {
         })
     }
 
+    fn video_pruning(&self) -> VideoPruningConfig {
+        VideoPruningConfig {
+            rate: self.video_pruning_rate,
+            method: self.video_pruning_method.unwrap_or_default(),
+        }
+    }
+
     /// Build the OpenAI-server config serving on the given HTTP and gRPC
     /// listeners.
     fn server_config(
@@ -1210,6 +1254,7 @@ impl SharedRuntimeArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
+            video_pruning: self.video_pruning(),
             media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
@@ -1808,6 +1853,25 @@ impl ServeArgs {
             managed_engine
                 .python_args
                 .extend(["--mm-processor-kwargs".to_string(), mm_processor_kwargs]);
+        }
+        if let Some(rate) = self.runtime.video_pruning_rate {
+            managed_engine
+                .python_args
+                .extend(["--video-pruning-rate".to_string(), rate.to_string()]);
+        }
+        if let Some(method) = self.runtime.video_pruning_method {
+            managed_engine
+                .python_args
+                .extend(["--video-pruning-method".to_string(), method.to_string()]);
+        }
+        // Python expands YAML only for a separate `--config` token. Let it
+        // resolve precedence rather than overriding YAML with Rust defaults.
+        if !self.headless && self.managed_engine.python_args.iter().any(|arg| arg == "--config") {
+            managed_engine.python_args.extend([
+                "--rust-frontend-expected-video-pruning".to_string(),
+                serde_json::to_string(&self.runtime.video_pruning())
+                    .expect("video pruning config serializes"),
+            ]);
         }
         // Without a segment, the engine keeps the launcher's
         // `--mm-processor-cache-gb 0`.

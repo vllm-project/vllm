@@ -18,6 +18,7 @@ use super::{MmModality, MultimodalRegistry};
 mod hy_v4_vl;
 mod inkling2;
 mod muse_spark;
+mod nemotron_evs;
 mod step3_vl;
 
 /// Register the built-in multimodal specs, model type aliases, and default
@@ -30,6 +31,8 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         .register(&muse_spark::MuseSparkSpec)
         .register(&hy_v4_vl::Hy4VLSpec)
         .register(&inkling2::Inkling2Spec);
+
+    nemotron_evs::register(registry);
 
     registry
         // Kimi K3.1 ships K3's vision tower and preprocessing unchanged.

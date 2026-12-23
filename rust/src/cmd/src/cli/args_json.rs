@@ -10,7 +10,7 @@
 use std::fmt::Write as _;
 
 use clap::Args as _;
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value, value::RawValue};
 use serde_path_to_error::Segment;
 
 use super::SharedRuntimeArgs;
@@ -38,16 +38,37 @@ pub(crate) fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, 
     // --args-json is parsed with serde, so clap's env support does not run for
     // the Python-supervised frontend path; Python passes the settings it
     // resolves from the environment instead.
-    let value: Value = serde_json::from_str(value)
+    let mut parsed: Value = serde_json::from_str(value)
         .map_err(|error| ArgsJsonError::Malformed(format!("invalid JSON: {error}")))?;
-    let Some(object) = value.as_object() else {
+    if let Some(rate) = parsed.get_mut("video_pruning_rate").filter(|rate| rate.is_number()) {
+        // Keep Python's rate bits without changing number parsing for the
+        // rest of the server. A rounded rate can change a prompt reservation.
+        #[derive(serde::Deserialize)]
+        struct RawPruningRate<'a> {
+            #[serde(borrow)]
+            video_pruning_rate: &'a RawValue,
+        }
+        let raw: RawPruningRate<'_> = serde_json::from_str(value)
+            .map_err(|error| ArgsJsonError::Rejected(format!("--video-pruning-rate: {error}")))?;
+        let exact = raw
+            .video_pruning_rate
+            .get()
+            .parse::<f64>()
+            .ok()
+            .and_then(Number::from_f64)
+            .ok_or_else(|| {
+                ArgsJsonError::Rejected("--video-pruning-rate: expected a finite number".into())
+            })?;
+        *rate = Value::Number(exact);
+    }
+    let Some(object) = parsed.as_object() else {
         return Err(ArgsJsonError::Malformed(format!(
-            "expected a JSON object, got `{value}`"
+            "expected a JSON object, got `{parsed}`"
         )));
     };
     // From the parsed value rather than the string, so an error carries no
     // position in a JSON object the user never wrote.
-    let args = serde_path_to_error::deserialize(&value).map_err(|error| {
+    let args = serde_path_to_error::deserialize(&parsed).map_err(|error| {
         let (name, error) = match argument_path(error.path()) {
             Some(name) => (name, error.into_inner()),
             None => match failing_key(object) {

@@ -83,6 +83,7 @@ async fn main() -> Result<()> {
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
         media_access: Default::default(),
+        video_pruning: Default::default(),
         media_concurrency: NonZeroUsize::new(4).unwrap(),
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,

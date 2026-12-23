@@ -440,6 +440,9 @@ pub struct ServerConfig {
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
+    /// Engine options that affect video prompt reservations.
+    #[serde(flatten)]
+    pub video_pruning: vllm_chat::multimodal::VideoPruningConfig,
     /// How many requests may prepare media at once.
     pub media_concurrency: NonZeroUsize,
     /// How to serialize `message.content` for chat-template rendering.

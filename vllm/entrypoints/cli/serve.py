@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import argparse
+import json
 import signal
 import time
 
@@ -184,6 +185,16 @@ class ServeSubcommand(CLISubcommand):
             uvloop.run(run_server(args))
 
     def validate(self, args: argparse.Namespace) -> None:
+        if (expected := args.rust_frontend_expected_video_pruning) is not None:
+            rate = args.video_pruning_rate or 0.0
+            if rate != (expected["video_pruning_rate"] or 0.0) or (
+                rate and args.video_pruning_method != expected["video_pruning_method"]
+            ):
+                raise ValueError(
+                    "Managed Python engine and Rust frontend disagree on video "
+                    "pruning. Set --video-pruning-rate and --video-pruning-method "
+                    "on vllm-rs serve, before --, instead of in the engine config."
+                )
         # The checks read `VLLM_USE_RUST_FRONTEND` only to refuse a forced `0`,
         # so they can run before `auto` is resolved; everything after reads the
         # resolved value.
@@ -202,6 +213,12 @@ class ServeSubcommand(CLISubcommand):
         )
 
         serve_parser = make_arg_parser(serve_parser)
+        # Internal assertion from managed vllm-rs serve, not an engine override.
+        serve_parser.add_argument(
+            "--rust-frontend-expected-video-pruning",
+            type=json.loads,
+            help=argparse.SUPPRESS,
+        )
         serve_parser.epilog = VLLM_SUBCMD_PARSER_EPILOG.format(subcmd=self.name)
         return serve_parser
 
