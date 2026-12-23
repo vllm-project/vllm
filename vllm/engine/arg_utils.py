@@ -812,6 +812,7 @@ class EngineArgs:
     enable_sleep_mode: bool = ModelConfig.enable_sleep_mode
     sleep_mode_backend: str = ModelConfig.sleep_mode_backend
     sleep_mode_offload_cudagraph: bool = ModelConfig.sleep_mode_offload_cudagraph
+    sleep_reuse_cpu_backup: bool = ModelConfig.sleep_reuse_cpu_backup
     sleep_preserve_parameter_names: list[str] = get_field(
         ModelConfig, "sleep_preserve_parameter_names"
     )
@@ -1080,6 +1081,9 @@ class EngineArgs:
         model_group.add_argument(
             "--sleep-mode-offload-cudagraph",
             **model_kwargs["sleep_mode_offload_cudagraph"],
+        )
+        model_group.add_argument(
+            "--sleep-reuse-cpu-backup", **model_kwargs["sleep_reuse_cpu_backup"]
         )
         model_group.add_argument(
             "--sleep-preserve-parameter-names",
@@ -2176,6 +2180,7 @@ class EngineArgs:
             enable_sleep_mode=self.enable_sleep_mode,
             sleep_mode_backend=self.sleep_mode_backend,
             sleep_mode_offload_cudagraph=self.sleep_mode_offload_cudagraph,
+            sleep_reuse_cpu_backup=self.sleep_reuse_cpu_backup,
             sleep_preserve_parameter_names=self.sleep_preserve_parameter_names,
             masked_token_ids=self.masked_token_ids,
             enable_cumem_allocator=self.enable_cumem_allocator,

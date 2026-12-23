@@ -1919,6 +1919,16 @@ class VllmConfig:
                     "PD with decode_context_parallel_size > 1 is only "
                     "supported for MLA models."
                 )
+        if (
+            self.lora_config is not None
+            and self.model_config is not None
+            and self.model_config.sleep_reuse_cpu_backup
+        ):
+            raise ValueError(
+                "sleep_reuse_cpu_backup is not supported with LoRA: adapter "
+                "slots are rewritten while serving, so a reused CPU backup of "
+                "the weights could be stale."
+            )
         if self.lora_config is not None:
             self.lora_config.verify_with_parallel_config(self.parallel_config)
             self.lora_config.verify_with_kernel_config(self.kernel_config)

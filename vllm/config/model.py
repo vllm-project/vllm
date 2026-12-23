@@ -423,6 +423,15 @@ class ModelConfig:
     snapshot) may be registered in-tree or by plugins (RFC #34303)."""
     sleep_mode_offload_cudagraph: bool = False
     """Release the CUDA graph memory pool on sleep; graph executables stay resident."""
+    sleep_reuse_cpu_backup: bool = False
+    """On a level-1 sleep, reuse the CPU backup of the weights kept from the
+    previous sleep instead of copying the weights to host again. The backup
+    stays valid until vLLM's own weight-update paths (`reload_weights`, weight
+    transfer updates) invalidate it. Only enable it when nothing else writes into
+    the weights while the engine is awake (e.g. a `collective_rpc` that modifies
+    parameters in place); otherwise a later wake-up restores stale weights.
+    Requires `enable_sleep_mode` with the `cumem` backend; not supported with
+    LoRA, whose adapter slots are rewritten while serving."""
     enable_nccl_comm_suspend: bool = False
     """Enable releasing NCCL communicator memory during sleep mode
     (`ncclCommSuspend`/`ncclCommResume`). Experimental; when disabled
@@ -721,6 +730,13 @@ class ModelConfig:
 
         if self.checkpoint_prepare_on_startup and not self.enable_sleep_mode:
             raise ValueError("checkpoint_prepare_on_startup requires enable_sleep_mode")
+        if self.sleep_reuse_cpu_backup and (
+            not self.enable_sleep_mode or self.sleep_mode_backend != "cumem"
+        ):
+            raise ValueError(
+                "sleep_reuse_cpu_backup requires enable_sleep_mode with the "
+                "'cumem' sleep-mode backend"
+            )
         if self.enable_sleep_mode:
             if not current_platform.is_sleep_mode_available():
                 raise ValueError("Sleep mode is not supported on current platform.")

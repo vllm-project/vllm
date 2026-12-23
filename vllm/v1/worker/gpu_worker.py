@@ -309,7 +309,20 @@ class Worker(WorkerBase):
             self._sleep_mode_backend = SleepModeBackendFactory.create_backend(
                 self.vllm_config.model_config
             )
+            if self.vllm_config.model_config.sleep_reuse_cpu_backup:
+                allocator = get_mem_allocator_instance()
+                if not hasattr(allocator, "invalidate_cpu_backups"):
+                    raise ValueError(
+                        "sleep_reuse_cpu_backup is not supported by "
+                        f"{type(allocator).__name__}."
+                    )
+                allocator.reuse_cpu_backup_tags = ("weights",)
         return self._sleep_mode_backend
+
+    def _invalidate_sleep_cpu_backups(self) -> None:
+        """The weights are about to change: the next sleep must copy them again."""
+        if self.vllm_config.model_config.sleep_reuse_cpu_backup:
+            get_mem_allocator_instance().invalidate_cpu_backups(("weights",))
 
     def _get_sleep_parameters(self, model: nn.Module) -> dict[str, nn.Parameter]:
         parameters = dict(model.named_parameters())
@@ -808,6 +821,7 @@ class Worker(WorkerBase):
             if is_checkpoint_format
             else nullcontext()
         )
+        self._invalidate_sleep_cpu_backups()
         with kv_cache_loan, set_current_vllm_config(self.vllm_config):
             self.model_runner.reload_weights(
                 weights_iterator, weights_path, is_checkpoint_format
@@ -1948,6 +1962,7 @@ class Worker(WorkerBase):
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
         self._drop_staging()
+        self._invalidate_sleep_cpu_backups()
 
         if is_draft and not self.weight_transfer_engine.supports_draft_weight_update:
             raise RuntimeError(
