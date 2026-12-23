@@ -214,7 +214,6 @@ class ARCCachePolicy(CachePolicy):
     def on_request_finished(
         self,
         keys: Sequence[OffloadKey],
-        insertion_only_keys: set[OffloadKey],
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:
@@ -227,9 +226,9 @@ class ARCCachePolicy(CachePolicy):
                     del self._running[key]
 
         for key in reversed(keys):
-            if key in insertion_only_keys:
-                # A store is not a frequency hit. Preserve T1 membership
-                # while still restoring tail-to-head recency.
+            if key not in reused_keys:
+                # A store or a pending offer is not a frequency hit. Preserve
+                # T1 membership while still restoring tail-to-head recency.
                 if key in self.t1:
                     self.t1.move_to_end(key)
                     self._bump_rank(key, in_t2=False)
@@ -239,12 +238,12 @@ class ARCCachePolicy(CachePolicy):
                 continue
 
             # Ready chunks reused by this request count as one access.
-            if key in reused_keys and key in self.t1:
+            if key in self.t1:
                 self._release_running(key)
                 chunk = self.t1.pop(key)
                 self.t2[key] = chunk
                 self._bump_rank(key, in_t2=True)
-            elif key in reused_keys and key in self.t2:
+            elif key in self.t2:
                 self.t2.move_to_end(key)
                 self._bump_rank(key, in_t2=True)
 

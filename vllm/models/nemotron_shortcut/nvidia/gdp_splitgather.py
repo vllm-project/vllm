@@ -14,9 +14,12 @@ rows of the GDP operands every phase-2 view keeps a fresh allocation's
 words: bit-identical.
 """
 
+import functools
+
 import torch
 
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.math_utils import next_power_of_2, round_up
 
 # The kernels are defined where vLLM has Triton, so that the module imports
 # without it. The GDP prefill does not run without Triton (its conv and l2norm
@@ -106,23 +109,31 @@ def _words(t: torch.Tensor) -> torch.Tensor | None:
     return t.view(torch.uint8).view(t.size(0), row).view(torch.int64)
 
 
+@functools.lru_cache(maxsize=64)
+def _launch_meta(widths: tuple[int, ...], pdl: bool) -> dict:
+    meta = {}
+    for i in range(5):
+        w = widths[min(i, len(widths) - 1)]
+        meta[f"W{i}"] = w
+        meta[f"B{i}"] = min(1024, next_power_of_2(w))
+    if pdl:
+        meta.update(PDL=True, launch_pdl=True)
+    return meta
+
+
 def _launch(tok, n1, n1_pad, srcs, dsts, scatter, pdl=False):
-    args, meta = [], {}
+    args = []
     for i in range(5):
         k = min(i, len(srcs) - 1)
         args += [srcs[k], dsts[k]]
-        w = srcs[k].size(1)
-        meta[f"W{i}"] = w
-        meta[f"B{i}"] = min(1024, triton.next_power_of_2(w))
-    if pdl:
-        meta.update(PDL=True, launch_pdl=True)
+    meta = _launch_meta(tuple(t.size(1) for t in srcs), pdl)
     _split_rows_kernel[(tok.numel(), len(srcs))](
         tok, n1, n1_pad, *args, **meta, SCATTER=scatter, num_warps=4
     )
 
 
 def padded_n1(n1: int) -> int:
-    return -(-n1 // ALIGN_ROWS) * ALIGN_ROWS
+    return round_up(n1, ALIGN_ROWS)
 
 
 def gather(
