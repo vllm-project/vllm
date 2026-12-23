@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -436,8 +437,17 @@ def _load_weights(
             getattr(param, "weight_loader", default_weight_loader)(param, weight)
         loaded.add(name)
 
+    # KV-cache quantization parameters (e.g. the q/k/v scales and zero points
+    # compressed-tensors creates on every attention layer) fall back to their
+    # defaults when the checkpoint has none, as in the default loader's check.
+    optional = {
+        f"{module_name}.{param_name}"
+        for module_name, module in model.named_modules()
+        if isinstance(getattr(module, "quant_method", None), BaseKVCacheMethod)
+        for param_name, _ in module.named_parameters(recurse=False)
+    }
     # The default loader skips this check for quantized models.
-    if missing := sorted(set(params) - loaded):
+    if missing := sorted(set(params) - loaded - optional):
         raise ValueError(f"Parameters not loaded from the checkpoint: {missing}")
 
     if getattr(config, "lerope", False):

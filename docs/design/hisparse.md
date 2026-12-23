@@ -94,15 +94,16 @@ sees only device pools.
 The source group has `block_pool_id=None`; device-pool consumers must narrow it
 before indexing, so host ownership cannot masquerade as a numeric GPU pool.
 
-For MLA with single-node MP tensor parallelism, every TP worker maps the same
+For MLA with MP tensor parallelism, every TP worker on a node maps the same
 pinned host pool and uses the same block and layer offsets. Source KV is replicated
-across TP ranks, so this stores one physical copy instead of one copy per rank.
-TP rank 0 writes the shared host pool; peers wait on its IPC events before
-reading it. Other executor and parallel layouts retain private per-rank pools.
+across TP ranks, so this stores one physical copy per node instead of one copy per
+rank. The lowest TP rank on each node writes that node's pool; its peers wait on
+its IPC events before reading it. Other executor and parallel layouts retain
+private per-rank pools.
 
-The shared layout backs the per-replica logical capacity with one physical pool;
-the private layout allocates one physical pool per rank. Physical pool size
-includes block-stride alignment.
+The shared layout backs the per-replica logical capacity with one physical pool
+per node; the private layout allocates one physical pool per rank. Physical pool
+size includes block-stride alignment.
 
 ## Code boundary
 
@@ -280,7 +281,16 @@ allocation. Streams, ordinary events, current-stream queries, and synchronizatio
 use `torch.Stream`, `torch.Event`, and `torch.accelerator` directly. The backend
 provides IPC event creation/import/export only for shared host pools.
 Without HiSparse, sparse attention keeps its normal stream and event path.
-ROCm does not currently provide a HiSparse backend.
+ROCm selects `ROCmHiSparseBackend` (gfx950 only) through
+`ROCM_AITER_MLA_SPARSE`, for bfloat16 models with the 512 + 64 MLA head layout,
+`auto`/`bfloat16`/`fp8` KV caches (not `fp8_ds_mla`) and no attention sinks.
+ROCm keeps one private host pool per tensor-parallel rank, so physical host
+memory is `host_pool_gib` times the local TP size. HIP does provide interprocess
+events, but on ROCm 10 (HIP 7.15) a stream wait on one returns before an
+earlier asynchronous device-to-host copy on the recording stream has completed;
+an ordinary event orders the same copy correctly. Peers waiting on rank 0's IPC
+events could therefore read partially mirrored rows, so `ROCmHiSparseBackend`
+leaves `supports_shared_host_pool` off until HIP orders copies behind them.
 
 ## Main classes
 

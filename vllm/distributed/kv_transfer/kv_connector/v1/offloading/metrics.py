@@ -351,10 +351,15 @@ class OffloadingConnectorStats(KVConnectorStats):
             info: One mapping of info metric label name to label value for each
                 series, as OffloadingManager.config_info() returns it. An empty
                 mapping still gives one series, with an empty value on every
-                label the spec declared.
+                label the spec declared. Values are stringified here, as the
+                Prometheus label values they become, so every frontend reads the
+                same strings.
 
         """
-        self.data[_StatsKey.INFO] = [dict(series_info) for series_info in info]
+        self.data[_StatsKey.INFO] = [
+            {key: str(value) for key, value in series_info.items()}
+            for series_info in info
+        ]
 
     def observe_histogram(
         self,
@@ -599,7 +604,9 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
             type_str = metric_types.get(key)
             if type_str is None:
                 raise AssertionError(f"Unknown offloading stats key: {key}")
-            assert key in self._offloading_metric_defs
+            if key not in self._offloading_metric_defs:
+                logger.warning_once("Skipping unregistered KV offload metric %r.", key)
+                continue
             for labelvalues, value in label_value_map.items():
                 if type_str == _MetricType.COUNTER:
                     assert isinstance(value, int | float)

@@ -1,16 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Iterator
 from typing import Any
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.import_utils import get_triton_kernels_version, has_triton_kernels
-from vllm.utils.torch_utils import direct_register_custom_op, is_torch_equal_or_newer
-
-logger = init_logger(__name__)
+from vllm.utils.torch_utils import direct_register_custom_op
 
 
 def should_use_gfx1250_mx_scale_swizzle() -> bool:
@@ -62,7 +60,7 @@ def mx_scale_kwargs(scale):
     return {"weight_scale": scale}
 
 
-def _swizzle_mxfp4(quant_tensor, scale, num_warps=8):
+def _swizzle_mxfp4(quant_tensor, scale, num_warps=8, scale_kwidth=4):
     """Weight swizzle for mxfp4 moe, used for OAI mxfp4 kernel."""
     assert has_triton_kernels()
     if get_triton_kernels_version() == "3.8":
@@ -78,19 +76,7 @@ def _swizzle_mxfp4(quant_tensor, scale, num_warps=8):
     value_layout_opts: dict[str, Any] = {}
     scale_layout_opts: dict[str, Any] = {}
 
-    if (
-        current_platform.is_cuda()
-        and current_platform.is_device_capability(90)
-        and not is_torch_equal_or_newer("2.8.1")
-    ):
-        logger.warning_once(
-            "Mxfp4 on hopper is running on torch < 2.8.1, "
-            "this cause swizling to be disabled, which may "
-            "cause performance degradation. Please upgrade to torch nightly"
-        )
-        value_layout = StridedLayout
-        scale_layout = StridedLayout
-    elif current_platform.is_rocm() and get_triton_kernels_version() == "3.8":
+    if current_platform.is_rocm() and get_triton_kernels_version() == "3.8":
         # StridedLayout(-2) is triton_kernels' default CDNA mxfp4 weight layout
         # (make_default_matmul_mxfp4_w_layout); 3.8 wants layout instances.
         from triton_kernels.tensor_details.layout import CDNA4MXScaleLayout
@@ -159,10 +145,18 @@ def _swizzle_mxfp4(quant_tensor, scale, num_warps=8):
         from aiter.ops.triton.utils.shuffle import shuffle_scale_moe
 
         assert (
-            scale.dim() == 3 and scale.shape[-1] % 32 == 0 and scale.shape[-2] % 4 == 0
-        ), f"GFX1250 scale swizzle needs (E,K_SCALE%4,N%32); got {tuple(scale.shape)}"
+            scale.dim() == 3
+            and scale.shape[-1] % 32 == 0
+            and scale.shape[-2] % scale_kwidth == 0
+        ), (
+            f"GFX1250 scale swizzle needs (E,K_SCALE%{scale_kwidth},N%32);"
+            f"got {tuple(scale.shape)}"
+        )
         scale = shuffle_scale_moe(
-            scale, arch="gfx1250", preshuffle_factor=32, scale_kwidth=4
+            scale,
+            arch="gfx1250",
+            preshuffle_factor=32,
+            scale_kwidth=scale_kwidth,
         )
 
     quant_tensor = convert_layout(
@@ -247,6 +241,66 @@ except AttributeError as error:
 
 def xpu_mxfp4_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.ops.vllm.xpu_mxfp4_quantize(x)
+
+
+# E2M1 values by 4-bit code, sign in the high bit.
+_E2M1_VALUES = (
+    *(0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0),
+    *(-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0),
+)
+_MXFP4_BLOCK_SIZE = 32
+# Bounds the fp32 staging memory of `dequantize_mxfp4_moe_weights`.
+_DEQUANT_CHUNK_BYTES = 1 << 30
+
+
+def dequantize_mxfp4_e8m0(
+    weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """Dequantize MXFP4 weights `[..., K // 2]` (two E2M1 values per byte, the
+    even element in the low nibble) with E8M0 scales `[..., K // 32]` to
+    `[..., K]`. Values are scaled in fp32, then cast to `out_dtype`."""
+    raw = weight.view(torch.uint8)
+    lut = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=raw.device)
+    values = torch.stack((lut[(raw & 0xF).int()], lut[(raw >> 4).int()]), dim=-1).view(
+        *scale.shape, _MXFP4_BLOCK_SIZE
+    )
+    values *= scale.view(torch.float8_e8m0fnu).float().unsqueeze(-1)
+    return values.view(*raw.shape[:-1], -1).to(out_dtype)
+
+
+def dequantize_mxfp4_moe_weights(
+    w13_weight: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_weight: torch.Tensor,
+    w2_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+    """Dequantize MXFP4 MoE weights for online requantization.
+
+    Args:
+        w13_weight: `[E, N13, K // 2]` packed MXFP4 weights.
+        w13_scale: `[E, N13, K // 32]` E8M0 scales.
+        w2_weight: `[E, K, I // 2]` packed MXFP4 weights.
+        w2_scale: `[E, K, I // 32]` E8M0 scales.
+        out_dtype: The dequantized dtype.
+
+    Returns:
+        An iterator of `(experts, w13, w2)` over groups of experts, bounding the
+        staging memory.
+
+    """
+    num_experts = w13_weight.shape[0]
+    # The fp32 nibble lookups and their stacked copy, plus the `out_dtype` result.
+    expert_values = 2 * (w13_weight[0].numel() + w2_weight[0].numel())
+    expert_bytes = expert_values * (4 + 4 + out_dtype.itemsize)
+    experts_per_chunk = max(1, _DEQUANT_CHUNK_BYTES // expert_bytes)
+    for start in range(0, num_experts, experts_per_chunk):
+        experts = slice(start, min(start + experts_per_chunk, num_experts))
+        yield (
+            experts,
+            dequantize_mxfp4_e8m0(w13_weight[experts], w13_scale[experts], out_dtype),
+            dequantize_mxfp4_e8m0(w2_weight[experts], w2_scale[experts], out_dtype),
+        )
 
 
 def permute_shape(shape: tuple[int, ...], permute_order: list[int]) -> tuple[int, ...]:

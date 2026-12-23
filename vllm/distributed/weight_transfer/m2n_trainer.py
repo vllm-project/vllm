@@ -33,6 +33,8 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NParamMeta,
     M2NWireParam,
     Placements,
+    agree_destination_placements,
+    candidate_placements,
     check_complete_plan_agreement,
     check_data_plane_agreement,
     check_runtime_ready_agreement,
@@ -43,12 +45,10 @@ from vllm.distributed.weight_transfer.m2n_common import (
     import_m2n,
     m2n_param_meta,
     prepare_m2n_local_runtime,
-    publish_destination_placements,
     resolve_layout,
     source_plan_digest,
     to_mesh,
     to_placements,
-    validate_transfer_plan,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
     decode_nccl_unique_id,
@@ -81,14 +81,8 @@ class M2NTrainerInitInfo(TrainerInitInfo):
     """Trainer ranks + all inference workers."""
     num_trainer_ranks: int = 1
     dst_mesh_dims: tuple[int, int] | None = None
-    """How the inference ranks are laid out: axis 0 replicates and axis 1
-    shards. The trainer declares it so both sides describe the destination
-    identically; defaults to a flat `(num_workers, 1)`, which is all a
-    replicated destination needs.
-
-    Destination meshes remain common to every parameter; per-parameter
-    destination meshes are intentionally future work.
-    """
+    """Inference mesh (axis 0 replicates, axis 1 shards), common to every
+    parameter; defaults to `(num_workers, 1)`."""
     nccl_unique_id_b64: str | None = field(default=None, repr=False)
     """Optional UID for the NCCL data plane; TCP remains the metadata plane."""
     max_cta: int | None = None
@@ -182,7 +176,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._wire_params: list[M2NWireParam] = []
         self._source_digest = ""
         self._dst_mesh: M2NMesh | None = None
-        self._dst_placements: list[Placements | None] = []
+        self._dst_placements: list[Placements | None] | None = None
         self._metadata_group: StatelessProcessGroup | None = None
         self._num_trainer_ranks = 0
 
@@ -194,17 +188,9 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         client: VLLMWeightSyncClient,
         source: WeightSource | None = None,
     ) -> Self:
-        """Build the engine and rendezvous with the inference side.
-
-        Runs on *every* trainer rank. Rank 0 additionally ships the transfer
-        plan to the workers and drives the control plane; the other ranks only
-        build local state and join the communicator. Every rank participates
-        in every reshard and sends its local shard.
-
-        Build a local validation envelope, start the worker RPC without
-        waiting, join the metadata rendezvous, and require unanimous source,
-        data-plane, and runtime readiness before constructing NCCL.
-        """
+        """Build the engine on every trainer rank, rendezvous with the workers,
+        and run the initial sync that agrees destination placements. Rank 0 also
+        drives the worker control plane."""
         if source is None:
             raise ValueError(
                 "nccl_m2n trainer weight transfer requires a WeightSource."
@@ -216,6 +202,14 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             rank=init_info.rank,
         )
         engine._initialize(init_info, source)
+        try:
+            engine.send_weights()
+        except BaseException:
+            try:
+                engine.shutdown()
+            except BaseException:
+                logger.exception("failed to clean up nccl_m2n after initial sync")
+            raise
         return engine
 
     def _initialize(
@@ -273,8 +267,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                 local_error=local_source_error,
             )
 
-            # Retain the common destination mesh and the merged NCCL publication
-            # of per-parameter placements.
             self._dst_mesh = M2NMesh(
                 init_info.destination_mesh_dims, init_info.num_trainer_ranks
             )
@@ -302,28 +294,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             check_runtime_ready_agreement(metadata_group, runtime_error)
             assert nccl is not None and device is not None and handle is not None
             group = create_m2n_communicator(nccl, metadata_group, unique_id_bytes)
-            destination_placements = self._receive_destination_plan(
-                group,
-                init_info.num_trainer_ranks,
-                torch.device("cuda", device),
-            )
-
-            complete_plan_error: str | None = None
-            try:
-                assert self._dst_mesh is not None
-                validate_transfer_plan(
-                    self._metas, self._dst_mesh, destination_placements
-                )
-            except Exception as exc:
-                complete_plan_error = f"{type(exc).__name__}: {exc}"
-            assert self._dst_mesh is not None
-            check_complete_plan_agreement(
-                metadata_group,
-                plan_digest,
-                self._dst_mesh,
-                destination_placements,
-                complete_plan_error,
-            )
 
             if init_future is not None:
                 init_future.result()
@@ -362,24 +332,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._metadata_group = metadata_group
         self._handle = handle
         self.group = group
-        self._dst_placements = destination_placements
-
-    def _receive_destination_plan(
-        self, group: Any, first_worker_rank: int, device: torch.device
-    ) -> list[Placements | None]:
-        """Receive the inference-side per-parameter placements."""
-        # The first inference worker publishes one placement per parameter.
-        # Every trainer rank receives the complete plan in this single,
-        # initialization-time broadcast.
-        placements = publish_destination_placements(
-            group,
-            device,
-            torch.cuda.current_stream(),
-            first_worker_rank,
-            None,
-            len(self._metas),
-        )
-        return placements
 
     def _worker_init_info(self, init_info: M2NTrainerInitInfo) -> dict[str, Any]:
         """Handshake payload: rendezvous, both meshes, and the transfer plan."""
@@ -516,11 +468,28 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                 "nccl_m2n worker update failed on trainer rank zero: " + error
             )
 
+    def _agree_destination_plan(self) -> list[Placements | None]:
+        """Join the workers' first-update placement and complete-plan agreement."""
+        assert self._metadata_group is not None and self._dst_mesh is not None
+        candidates = [
+            candidate_placements(meta, self._dst_mesh) for meta in self._metas
+        ]
+        placements = agree_destination_placements(
+            self._metadata_group, self._metas, self._dst_mesh, candidates
+        )
+        check_complete_plan_agreement(
+            self._metadata_group, self._source_digest, self._dst_mesh, placements
+        )
+        return placements
+
     def _send(self) -> None:
         """Reshard each local shard into its worker-planned destination."""
         assert self.group is not None
         assert self._dst_mesh is not None
         assert self.source is not None
+        if self._dst_placements is None:
+            self._dst_placements = self._agree_destination_plan()
+        planned = self._dst_placements
         m2n = self._m2n
         stream = torch.cuda.current_stream()
 
@@ -552,9 +521,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             src_mesh, src_placements = resolve_layout(
                 meta.source_layout.mesh, meta.source_layout.placements
             )
-            dst_mesh, dst_placements = resolve_layout(
-                self._dst_mesh, self._dst_placements[sent]
-            )
+            dst_mesh, dst_placements = resolve_layout(self._dst_mesh, planned[sent])
             m2n.reshard(
                 shard,
                 None,
@@ -587,7 +554,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         handle, self._handle = self._handle, None
         group, self.group = self.group, None
         self._metadata_group = None
-        self._dst_placements = []
+        self._dst_placements = None
         self._dst_mesh = None
         self._m2n = None
 

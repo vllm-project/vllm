@@ -1,0 +1,1177 @@
+{
+  "model_id": "Amazon-FMR/Ergo",
+  "vocab_size": 262144,
+  "all_stop_token_ids": [1, 248],
+  "grammars": [
+    {
+      "grammar": {
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "tag",
+              "begin": "",
+              "content": {
+                "type": "any_tokens",
+                "exclude_tokens": [
+                  0,
+                  2,
+                  3,
+                  7,
+                  8,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31,
+                  32,
+                  33,
+                  34,
+                  35,
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47,
+                  48,
+                  49,
+                  50,
+                  51,
+                  52,
+                  53,
+                  54,
+                  55,
+                  56,
+                  57,
+                  58,
+                  59,
+                  60,
+                  61,
+                  62,
+                  63,
+                  64,
+                  65,
+                  66,
+                  67,
+                  68,
+                  69,
+                  70,
+                  71,
+                  72,
+                  73,
+                  74,
+                  75,
+                  76,
+                  77,
+                  78,
+                  79,
+                  80,
+                  81,
+                  82,
+                  83,
+                  84,
+                  85,
+                  86,
+                  87,
+                  88,
+                  89,
+                  90,
+                  91,
+                  92,
+                  93,
+                  94,
+                  95,
+                  96,
+                  97,
+                  98,
+                  99,
+                  100,
+                  101,
+                  102,
+                  103,
+                  104,
+                  105,
+                  247
+                ],
+                "max_tokens": null
+              },
+              "end": {
+                "type": "token",
+                "token": 9
+              }
+            },
+            {
+              "type": "token_triggered_tags",
+              "trigger_tokens": [
+                10
+              ],
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": {
+                    "type": "token",
+                    "token": 10
+                  },
+                  "content": {
+                    "type": "sequence",
+                    "elements": [
+                      {
+                        "type": "const_string",
+                        "value": "{\"name\":\"get_weather\",\"arguments\":"
+                      },
+                      {
+                        "type": "json_schema",
+                        "json_schema": {
+                          "type": "object",
+                          "properties": {
+                            "location": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "location"
+                          ]
+                        },
+                        "style": "json",
+                        "any_order": false,
+                        "max_whitespace_cnt": null,
+                        "excludes": []
+                      },
+                      {
+                        "type": "const_string",
+                        "value": "}"
+                      }
+                    ]
+                  },
+                  "end": {
+                    "type": "token",
+                    "token": 11
+                  }
+                },
+                {
+                  "type": "tag",
+                  "begin": {
+                    "type": "token",
+                    "token": 10
+                  },
+                  "content": {
+                    "type": "sequence",
+                    "elements": [
+                      {
+                        "type": "const_string",
+                        "value": "{\"name\":\"add\",\"arguments\":"
+                      },
+                      {
+                        "type": "json_schema",
+                        "json_schema": {
+                          "type": "object",
+                          "properties": {
+                            "y": {
+                              "type": "number"
+                            },
+                            "x": {
+                              "type": "number"
+                            },
+                            "items": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          },
+                          "required": [
+                            "y",
+                            "x",
+                            "items"
+                          ]
+                        },
+                        "style": "json",
+                        "any_order": false,
+                        "max_whitespace_cnt": null,
+                        "excludes": []
+                      },
+                      {
+                        "type": "const_string",
+                        "value": "}"
+                      }
+                    ]
+                  },
+                  "end": {
+                    "type": "token",
+                    "token": 11
+                  }
+                }
+              ],
+              "exclude_tokens": [
+                0,
+                2,
+                3,
+                7,
+                8,
+                9,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                80,
+                81,
+                82,
+                83,
+                84,
+                85,
+                86,
+                87,
+                88,
+                89,
+                90,
+                91,
+                92,
+                93,
+                94,
+                95,
+                96,
+                97,
+                98,
+                99,
+                100,
+                101,
+                102,
+                103,
+                104,
+                105,
+                247
+              ],
+              "at_least_one": false,
+              "stop_after_first": false
+            }
+          ]
+        },
+        "coverage": "from_token_zero"
+      },
+      "generations": {
+        "auto": {
+          "completion": "Need call the weather and add tools.<ctrl2>I will call the tools.<ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"location\":\"Shanghai\"}}<ctrl4><ctrl3>{\"name\":\"add\",\"arguments\":{\"y\":1.0,\"x\":2,\"items\":[\"left\",\"right\"]}}<ctrl4>",
+          "generation_token_ids": [56434, 1659, 519, 9518, 549, 1191, 6585, 251334, 9, 251352, 892, 1659, 519, 6585, 251334, 10, 7155, 1083, 6948, 818, 251356, 26652, 5557, 31599, 35801, 6870, 6948, 157510, 67052, 11, 10, 7155, 1083, 6948, 1280, 5557, 31599, 35801, 251335, 971, 251346, 251334, 251345, 1823, 251357, 971, 251353, 1823, 4602, 53320, 2523, 5557, 1958, 2964, 1981, 11, 248]
+        }
+      }
+    },
+    {
+      "grammar": {
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "tag",
+              "begin": "",
+              "content": {
+                "type": "any_tokens",
+                "exclude_tokens": [
+                  0,
+                  2,
+                  3,
+                  7,
+                  8,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31,
+                  32,
+                  33,
+                  34,
+                  35,
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47,
+                  48,
+                  49,
+                  50,
+                  51,
+                  52,
+                  53,
+                  54,
+                  55,
+                  56,
+                  57,
+                  58,
+                  59,
+                  60,
+                  61,
+                  62,
+                  63,
+                  64,
+                  65,
+                  66,
+                  67,
+                  68,
+                  69,
+                  70,
+                  71,
+                  72,
+                  73,
+                  74,
+                  75,
+                  76,
+                  77,
+                  78,
+                  79,
+                  80,
+                  81,
+                  82,
+                  83,
+                  84,
+                  85,
+                  86,
+                  87,
+                  88,
+                  89,
+                  90,
+                  91,
+                  92,
+                  93,
+                  94,
+                  95,
+                  96,
+                  97,
+                  98,
+                  99,
+                  100,
+                  101,
+                  102,
+                  103,
+                  104,
+                  105,
+                  247
+                ],
+                "max_tokens": null
+              },
+              "end": {
+                "type": "token",
+                "token": 9
+              }
+            },
+            {
+              "type": "tags_with_separator",
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": {
+                    "type": "token",
+                    "token": 10
+                  },
+                  "content": {
+                    "type": "sequence",
+                    "elements": [
+                      {
+                        "type": "const_string",
+                        "value": "{\"name\":\"get_weather\",\"arguments\":"
+                      },
+                      {
+                        "type": "json_schema",
+                        "json_schema": {
+                          "type": "object",
+                          "properties": {
+                            "location": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "location"
+                          ]
+                        },
+                        "style": "json",
+                        "any_order": false,
+                        "max_whitespace_cnt": null,
+                        "excludes": []
+                      },
+                      {
+                        "type": "const_string",
+                        "value": "}"
+                      }
+                    ]
+                  },
+                  "end": {
+                    "type": "token",
+                    "token": 11
+                  }
+                },
+                {
+                  "type": "tag",
+                  "begin": {
+                    "type": "token",
+                    "token": 10
+                  },
+                  "content": {
+                    "type": "sequence",
+                    "elements": [
+                      {
+                        "type": "const_string",
+                        "value": "{\"name\":\"add\",\"arguments\":"
+                      },
+                      {
+                        "type": "json_schema",
+                        "json_schema": {
+                          "type": "object",
+                          "properties": {
+                            "y": {
+                              "type": "number"
+                            },
+                            "x": {
+                              "type": "number"
+                            },
+                            "items": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          },
+                          "required": [
+                            "y",
+                            "x",
+                            "items"
+                          ]
+                        },
+                        "style": "json",
+                        "any_order": false,
+                        "max_whitespace_cnt": null,
+                        "excludes": []
+                      },
+                      {
+                        "type": "const_string",
+                        "value": "}"
+                      }
+                    ]
+                  },
+                  "end": {
+                    "type": "token",
+                    "token": 11
+                  }
+                }
+              ],
+              "separator": "",
+              "at_least_one": true,
+              "stop_after_first": false
+            }
+          ]
+        },
+        "coverage": "from_token_zero"
+      },
+      "generations": {
+        "required": {
+          "completion": "Need call the weather and add tools.<ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"location\":\"Shanghai\"}}<ctrl4><ctrl3>{\"name\":\"add\",\"arguments\":{\"y\":1.0,\"x\":2,\"items\":[\"left\",\"right\"]}}<ctrl4>",
+          "generation_token_ids": [56434, 1659, 519, 9518, 549, 1191, 6585, 251334, 9, 10, 7155, 1083, 6948, 818, 251356, 26652, 5557, 31599, 35801, 6870, 6948, 157510, 67052, 11, 10, 7155, 1083, 6948, 1280, 5557, 31599, 35801, 251335, 971, 251346, 251334, 251345, 1823, 251357, 971, 251353, 1823, 4602, 53320, 2523, 5557, 1958, 2964, 1981, 11, 248]
+        }
+      }
+    },
+    {
+      "grammar": {
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "tag",
+              "begin": "",
+              "content": {
+                "type": "any_tokens",
+                "exclude_tokens": [
+                  0,
+                  2,
+                  3,
+                  7,
+                  8,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31,
+                  32,
+                  33,
+                  34,
+                  35,
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47,
+                  48,
+                  49,
+                  50,
+                  51,
+                  52,
+                  53,
+                  54,
+                  55,
+                  56,
+                  57,
+                  58,
+                  59,
+                  60,
+                  61,
+                  62,
+                  63,
+                  64,
+                  65,
+                  66,
+                  67,
+                  68,
+                  69,
+                  70,
+                  71,
+                  72,
+                  73,
+                  74,
+                  75,
+                  76,
+                  77,
+                  78,
+                  79,
+                  80,
+                  81,
+                  82,
+                  83,
+                  84,
+                  85,
+                  86,
+                  87,
+                  88,
+                  89,
+                  90,
+                  91,
+                  92,
+                  93,
+                  94,
+                  95,
+                  96,
+                  97,
+                  98,
+                  99,
+                  100,
+                  101,
+                  102,
+                  103,
+                  104,
+                  105,
+                  247
+                ],
+                "max_tokens": null
+              },
+              "end": {
+                "type": "token",
+                "token": 9
+              }
+            },
+            {
+              "type": "tags_with_separator",
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": {
+                    "type": "token",
+                    "token": 10
+                  },
+                  "content": {
+                    "type": "sequence",
+                    "elements": [
+                      {
+                        "type": "const_string",
+                        "value": "{\"name\":\"get_weather\",\"arguments\":"
+                      },
+                      {
+                        "type": "json_schema",
+                        "json_schema": {
+                          "type": "object",
+                          "properties": {
+                            "location": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "location"
+                          ]
+                        },
+                        "style": "json",
+                        "any_order": false,
+                        "max_whitespace_cnt": null,
+                        "excludes": []
+                      },
+                      {
+                        "type": "const_string",
+                        "value": "}"
+                      }
+                    ]
+                  },
+                  "end": {
+                    "type": "token",
+                    "token": 11
+                  }
+                }
+              ],
+              "separator": "",
+              "at_least_one": true,
+              "stop_after_first": true
+            }
+          ]
+        },
+        "coverage": "from_token_zero"
+      },
+      "generations": {
+        "named": {
+          "completion": "Need call the weather and add tools.<ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"location\":\"Shanghai\"}}<ctrl4>",
+          "generation_token_ids": [56434, 1659, 519, 9518, 549, 1191, 6585, 251334, 9, 10, 7155, 1083, 6948, 818, 251356, 26652, 5557, 31599, 35801, 6870, 6948, 157510, 67052, 11, 248]
+        }
+      }
+    },
+    {
+      "grammar": {
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "tag",
+              "begin": "",
+              "content": {
+                "type": "any_tokens",
+                "exclude_tokens": [
+                  0,
+                  2,
+                  3,
+                  7,
+                  8,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31,
+                  32,
+                  33,
+                  34,
+                  35,
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47,
+                  48,
+                  49,
+                  50,
+                  51,
+                  52,
+                  53,
+                  54,
+                  55,
+                  56,
+                  57,
+                  58,
+                  59,
+                  60,
+                  61,
+                  62,
+                  63,
+                  64,
+                  65,
+                  66,
+                  67,
+                  68,
+                  69,
+                  70,
+                  71,
+                  72,
+                  73,
+                  74,
+                  75,
+                  76,
+                  77,
+                  78,
+                  79,
+                  80,
+                  81,
+                  82,
+                  83,
+                  84,
+                  85,
+                  86,
+                  87,
+                  88,
+                  89,
+                  90,
+                  91,
+                  92,
+                  93,
+                  94,
+                  95,
+                  96,
+                  97,
+                  98,
+                  99,
+                  100,
+                  101,
+                  102,
+                  103,
+                  104,
+                  105,
+                  247
+                ],
+                "max_tokens": null
+              },
+              "end": {
+                "type": "token",
+                "token": 9
+              }
+            },
+            {
+              "type": "json_schema",
+              "json_schema": {
+                "type": "object",
+                "properties": {
+                  "answer": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "answer"
+                ]
+              },
+              "style": "json",
+              "any_order": false,
+              "max_whitespace_cnt": null,
+              "excludes": []
+            }
+          ]
+        },
+        "coverage": "from_token_zero"
+      },
+      "generations": {
+        "none_schema": {
+          "completion": "Need call the weather and add tools.<ctrl2>{\"answer\":\"sunny\"}",
+          "generation_token_ids": [56434, 1659, 519, 9518, 549, 1191, 6585, 251334, 9, 7155, 15057, 6948, 23676, 1493, 9306, 248]
+        }
+      }
+    },
+    {
+      "grammar": {
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "tag",
+              "begin": "",
+              "content": {
+                "type": "any_tokens",
+                "exclude_tokens": [
+                  0,
+                  2,
+                  3,
+                  7,
+                  8,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31,
+                  32,
+                  33,
+                  34,
+                  35,
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47,
+                  48,
+                  49,
+                  50,
+                  51,
+                  52,
+                  53,
+                  54,
+                  55,
+                  56,
+                  57,
+                  58,
+                  59,
+                  60,
+                  61,
+                  62,
+                  63,
+                  64,
+                  65,
+                  66,
+                  67,
+                  68,
+                  69,
+                  70,
+                  71,
+                  72,
+                  73,
+                  74,
+                  75,
+                  76,
+                  77,
+                  78,
+                  79,
+                  80,
+                  81,
+                  82,
+                  83,
+                  84,
+                  85,
+                  86,
+                  87,
+                  88,
+                  89,
+                  90,
+                  91,
+                  92,
+                  93,
+                  94,
+                  95,
+                  96,
+                  97,
+                  98,
+                  99,
+                  100,
+                  101,
+                  102,
+                  103,
+                  104,
+                  105,
+                  247
+                ],
+                "max_tokens": null
+              },
+              "end": {
+                "type": "token",
+                "token": 9
+              }
+            },
+            {
+              "type": "or",
+              "elements": [
+                {
+                  "type": "json_schema",
+                  "json_schema": {
+                    "type": "object",
+                    "properties": {
+                      "answer": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "answer"
+                    ]
+                  },
+                  "style": "json",
+                  "any_order": false,
+                  "max_whitespace_cnt": null,
+                  "excludes": []
+                },
+                {
+                  "type": "tags_with_separator",
+                  "tags": [
+                    {
+                      "type": "tag",
+                      "begin": {
+                        "type": "token",
+                        "token": 10
+                      },
+                      "content": {
+                        "type": "sequence",
+                        "elements": [
+                          {
+                            "type": "const_string",
+                            "value": "{\"name\":\"get_weather\",\"arguments\":"
+                          },
+                          {
+                            "type": "json_schema",
+                            "json_schema": {
+                              "type": "object",
+                              "properties": {
+                                "location": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "location"
+                              ]
+                            },
+                            "style": "json",
+                            "any_order": false,
+                            "max_whitespace_cnt": null,
+                            "excludes": []
+                          },
+                          {
+                            "type": "const_string",
+                            "value": "}"
+                          }
+                        ]
+                      },
+                      "end": {
+                        "type": "token",
+                        "token": 11
+                      }
+                    },
+                    {
+                      "type": "tag",
+                      "begin": {
+                        "type": "token",
+                        "token": 10
+                      },
+                      "content": {
+                        "type": "sequence",
+                        "elements": [
+                          {
+                            "type": "const_string",
+                            "value": "{\"name\":\"add\",\"arguments\":"
+                          },
+                          {
+                            "type": "json_schema",
+                            "json_schema": {
+                              "type": "object",
+                              "properties": {
+                                "y": {
+                                  "type": "number"
+                                },
+                                "x": {
+                                  "type": "number"
+                                },
+                                "items": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              "required": [
+                                "y",
+                                "x",
+                                "items"
+                              ]
+                            },
+                            "style": "json",
+                            "any_order": false,
+                            "max_whitespace_cnt": null,
+                            "excludes": []
+                          },
+                          {
+                            "type": "const_string",
+                            "value": "}"
+                          }
+                        ]
+                      },
+                      "end": {
+                        "type": "token",
+                        "token": 11
+                      }
+                    }
+                  ],
+                  "separator": "",
+                  "at_least_one": true,
+                  "stop_after_first": false
+                }
+              ]
+            }
+          ]
+        },
+        "coverage": "from_token_zero"
+      },
+      "generations": {
+        "auto_schema_content": {
+          "completion": "Need call the weather and add tools.<ctrl2>{\"answer\":\"sunny\"}",
+          "generation_token_ids": [56434, 1659, 519, 9518, 549, 1191, 6585, 251334, 9, 7155, 15057, 6948, 23676, 1493, 9306, 248]
+        },
+        "auto_schema_calls": {
+          "completion": "Need call the weather and add tools.<ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"location\":\"Shanghai\"}}<ctrl4><ctrl3>{\"name\":\"add\",\"arguments\":{\"y\":1.0,\"x\":2,\"items\":[\"left\",\"right\"]}}<ctrl4>",
+          "generation_token_ids": [56434, 1659, 519, 9518, 549, 1191, 6585, 251334, 9, 10, 7155, 1083, 6948, 818, 251356, 26652, 5557, 31599, 35801, 6870, 6948, 157510, 67052, 11, 10, 7155, 1083, 6948, 1280, 5557, 31599, 35801, 251335, 971, 251346, 251334, 251345, 1823, 251357, 971, 251353, 1823, 4602, 53320, 2523, 5557, 1958, 2964, 1981, 11, 248]
+        }
+      }
+    }
+  ]
+}

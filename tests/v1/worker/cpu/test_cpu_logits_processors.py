@@ -18,9 +18,6 @@ from vllm.v1.worker.cpu.logits_processors import (
 )
 from vllm.v1.worker.cpu.states import CPURequestState
 
-if current_platform.is_cpu():
-    import vllm._C  # noqa: F401
-
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cpu()
     or HAS_TRITON

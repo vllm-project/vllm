@@ -9,6 +9,7 @@ import torch
 import torch.distributed
 
 import vllm.distributed.eplb.eplb_communicator as eplb_comm
+import vllm.distributed.eplb.rebalance_execute as rebalance_exec
 import vllm.utils.gpu_sync_debug as gsd
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.eplb.eplb_communicator import (
@@ -28,6 +29,88 @@ from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.platforms import current_platform
 
 from .eplb_utils import distributed_run, set_env_vars_and_device
+
+
+def test_async_eplb_worker_stops_before_model_teardown(
+    tmp_path,
+    vllm_runner,
+    enable_pickle,
+):
+    """Worker shutdown must not leave EPLB accessing released model resources."""
+    import psutil
+    from transformers import Qwen3MoeConfig
+
+    from vllm import SamplingParams
+
+    def worker_lifecycle(worker) -> tuple[bool, bool, int | None, bool]:
+        state = worker.model_runner.eplb_state
+        process = state.policy_process
+        return (
+            hasattr(worker.model_runner, "model"),
+            state.async_worker is not None and state.async_worker.is_alive(),
+            None if process is None else process._process.pid,
+            all(ms.eplb_stats is not None for ms in state.model_states.values()),
+        )
+
+    Qwen3MoeConfig(
+        architectures=["Qwen3MoeForCausalLM"],
+        num_hidden_layers=2,
+        hidden_size=256,
+        intermediate_size=512,
+        moe_intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        num_experts=8,
+        num_experts_per_tok=2,
+        vocab_size=1024,
+        max_position_embeddings=128,
+    ).save_pretrained(tmp_path)
+
+    with vllm_runner(
+        str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        tensor_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config={
+            "use_async": True,
+            "step_interval": 4,
+            "window_size": 2,
+            "num_redundant_experts": 2,
+        },
+        kernel_config={"moe_backend": "triton", "enable_jit_warmup": False},
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=1,
+        kv_cache_memory_bytes=16 * 1024 * 1024,
+    ) as runner:
+        outputs = runner.llm.generate(
+            [{"prompt_token_ids": [10, 20, 30]}],
+            SamplingParams(
+                temperature=0,
+                max_tokens=8,
+                ignore_eos=True,
+                detokenize=False,
+            ),
+            use_tqdm=False,
+        )
+        assert len(outputs[0].outputs[0].token_ids) == 8
+        before = runner.llm.collective_rpc(worker_lifecycle, timeout=30)
+        planner_pids = [pid for _, _, pid, _ in before]
+        assert [(m, w, s) for m, w, _, s in before] == [(True, True, True)] * 2
+        assert all(pid is not None and psutil.pid_exists(pid) for pid in planner_pids)
+        assert len(set(planner_pids)) == 2
+
+        runner.llm.collective_rpc("shutdown", timeout=30)
+
+        assert (
+            runner.llm.collective_rpc(worker_lifecycle, timeout=30)
+            == [(False, False, None, True)] * 2
+        )
+        assert all(not psutil.pid_exists(pid) for pid in planner_pids if pid)
 
 
 @pytest.mark.parametrize("dtype", [torch.float8_e8m0fnu, torch.float4_e2m1fn_x2])
@@ -86,6 +169,51 @@ def test_gloo_receive_staging_does_not_force_gpu_sync(monkeypatch):
     communicator.add_recv([dst], src_rank=1, expert_id=0)
     gsd.with_gpu_sync_check(communicator.execute)()
     torch.testing.assert_close(dst.cpu(), torch.full((32,), 7.0))
+
+
+def test_profile_buffer_reservation_gloo_skip_and_nccl_reuse(monkeypatch):
+    """Profile mode skips NCCL reservation for gloo and reuses expert_buffer
+    for NCCL communicators."""
+    monkeypatch.setattr(eplb_comm, "is_local_first_rank", lambda: False)
+    fake_group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    indices = torch.tensor([[0, 1, 2, 3]])
+    weights = [[torch.ones(2, 4), torch.full((2, 2), 2.0)]]
+    expert_buffer = [torch.empty_like(w) for w in weights[0]]
+
+    captured_recv_lists: list[list[torch.Tensor]] = []
+    barrier_calls = 0
+
+    def fake_barrier(*args, **kwargs):
+        nonlocal barrier_calls
+        barrier_calls += 1
+
+    def fake_all_gather(tensor_list, tensor, group=None):
+        assert group is fake_group
+        captured_recv_lists.append(list(tensor_list))
+
+    monkeypatch.setattr(torch.distributed, "barrier", fake_barrier)
+    monkeypatch.setattr(rebalance_exec, "all_gather", fake_all_gather)
+
+    # Gloo stages through CPU and must not run dummy NCCL collectives.
+    gloo = eplb_comm.TorchDistGlooStagedEplbCommunicator(cpu_group=None)
+    assert gloo.needs_profile_buffer_reservation is False
+    rearrange_expert_weights_inplace(
+        indices, indices, weights, expert_buffer, fake_group, gloo, is_profile=True
+    )
+    assert barrier_calls == 0
+    assert captured_recv_lists == []
+
+    # NCCL keeps profile reservation and reuses expert_buffer in place.
+    nccl = eplb_comm.TorchDistNcclEplbCommunicator(ep_group=fake_group)
+    assert nccl.needs_profile_buffer_reservation is True
+    rearrange_expert_weights_inplace(
+        indices, indices, weights, expert_buffer, fake_group, nccl, is_profile=True
+    )
+    assert barrier_calls == len(weights[0])
+    assert len(captured_recv_lists) == len(weights[0])
+    for recv_list, expected_buf in zip(captured_recv_lists, expert_buffer):
+        assert len(recv_list) == 2
+        assert all(buf is expected_buf for buf in recv_list)
 
 
 def create_expert_indices_with_redundancy(

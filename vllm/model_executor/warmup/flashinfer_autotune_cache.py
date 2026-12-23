@@ -9,7 +9,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import vllm.envs as envs
-from vllm.config import CacheConfig, MultiModalConfig, VllmConfig, replace
+from vllm.config import (
+    CacheConfig,
+    EPLBConfig,
+    MultiModalConfig,
+    ParallelConfig,
+    VllmConfig,
+    replace,
+)
 from vllm.config.utils import hash_config, hash_factors, normalize_value
 from vllm.logger import init_logger
 
@@ -27,6 +34,29 @@ def _normalize_cache_config_for_hash(cache_config: CacheConfig) -> CacheConfig:
     normalized = replace(cache_config, mamba_block_size=None)
     assert normalized.kv_cache_layout is None
     return normalized
+
+
+def _normalize_parallel_config_for_hash(
+    parallel_config: ParallelConfig,
+) -> ParallelConfig:
+    """Reset EPLB knobs that do not affect the autotuned kernels.
+
+    Keep `enable_eplb` since it can change the selected MoE experts class.
+    """
+    eplb_config = parallel_config.eplb_config
+    # Elastic EP + use_async=True requires NIXL; use_async=False is always valid.
+    norm_eplb_config = EPLBConfig(
+        num_redundant_experts=eplb_config.num_redundant_experts,
+        draft_num_redundant_experts=(
+            eplb_config.draft_num_redundant_experts
+            if parallel_config.enable_eplb
+            else None
+        ),
+        use_async=not parallel_config.enable_elastic_ep,
+    )
+    if eplb_config == norm_eplb_config:
+        return parallel_config
+    return replace(parallel_config, eplb_config=norm_eplb_config)
 
 
 def _flashinfer_mm_encoder_autotune_hash(
@@ -66,8 +96,14 @@ def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
 
     vllm_config: VllmConfig = runner.vllm_config
     cache_config = _normalize_cache_config_for_hash(vllm_config.cache_config)
+    parallel_config = _normalize_parallel_config_for_hash(vllm_config.parallel_config)
+    updates: dict[str, object] = {}
     if cache_config is not vllm_config.cache_config:
-        vllm_config = replace(vllm_config, cache_config=cache_config)
+        updates["cache_config"] = cache_config
+    if parallel_config is not vllm_config.parallel_config:
+        updates["parallel_config"] = parallel_config
+    if updates:
+        vllm_config = replace(vllm_config, **updates)
     factors = vllm_config.compile_factors(include_version=False)
     mm_config = get_flashinfer_mm_encoder_autotune_config(vllm_config)
     if mm_config is not None:

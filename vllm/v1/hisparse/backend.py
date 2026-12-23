@@ -128,6 +128,18 @@ class CUDAHiSparseBackend(HiSparseBackend):
         ops.swap_blocks_batch(src, dst, sizes)
 
 
+class ROCmHiSparseBackend(CUDAHiSparseBackend):  # unref: ignore[unused-class]
+    """The CUDA backend through HIP, with one private host pool per rank.
+
+    Local TP ranks do not share one host pool: on ROCm 10 (HIP 7.15) a wait
+    on an interprocess event returns before an earlier async device-to-host
+    copy on the recording stream completes, so readers could see partial
+    mirror writes. Each rank registers its own contiguous pool instead.
+    """
+
+    supports_shared_host_pool = False
+
+
 def get_hisparse_backend() -> HiSparseBackend:
     backend_cls = current_platform.get_hisparse_backend_cls()
     if backend_cls is None:

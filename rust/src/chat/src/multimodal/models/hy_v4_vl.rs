@@ -4,7 +4,7 @@
 //! HY4-VL (HunYuan HYV4 VL) vision model contract: image and video lanes.
 //!
 //! Mirrors vLLM's `transformers_utils/processors/hy_v4.py` (`HYV4VLProcessor`)
-//! prompt expansion and `models/hy_v4/nvidia/mm_preprocess.py`
+//! prompt expansion and `models/hy_v4/common/mm_preprocess.py`
 //! (`HYV4VLMultiModalProcessor`) placeholder targets and engine fields:
 //!
 //! - The prompt markers join the config-declared start, embed and end token
@@ -674,7 +674,7 @@ mod tests {
         MultimodalModelContext, MultimodalModelInfo, ResolvedMultimodalSpec, TokenizerResolver,
         item,
     };
-    use super::super::{lookup_spec, test_helpers::*};
+    use super::super::test_helpers::*;
     use super::*;
 
     fn test_metadata<'a>(tokenizer: &'a dyn Tokenizer, config: &'a Value) -> ModelMetadata<'a> {
@@ -1441,7 +1441,6 @@ mod tests {
             &spec,
             preprocessed,
             vec!["first".to_string(), "second".to_string()],
-            vec![None, None],
             ModelDtype::Float32,
         )
         .unwrap();
@@ -1487,12 +1486,17 @@ mod tests {
             config: hy4_config(),
             tokenizer: TokenizerResolver(Arc::new(WireTestTokenizer::new())),
         };
+        let registry = crate::multimodal::models::test_helpers::builtin();
+        let model_spec =
+            context.resolve_model_spec(&registry).expect("hy_v4_vl spec should resolve");
         let info = MultimodalModelInfo::from_loaded(
             context,
+            model_spec,
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
             HashMap::new(),
+            &registry,
         )
         .unwrap()
         .expect("hy_v4_vl multimodal support should resolve");
@@ -1512,6 +1516,7 @@ mod tests {
                 vec![clip(2, "two"), clip(5, "five")],
                 vec![None, None],
                 ModelDtype::Float32,
+                None,
             )
             .await
             .unwrap();

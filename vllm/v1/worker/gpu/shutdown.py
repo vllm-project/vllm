@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
 
 
 def free_before_shutdown(vllm_config: VllmConfig) -> None:

@@ -642,6 +642,8 @@ def chunk_gated_delta_rule_cpu(
     use_qk_l2norm_in_kernel: bool,
     initial_state_indices: torch.Tensor,
     eps: float = 1e-5,
+    checkpoint_offsets: torch.Tensor | None = None,
+    checkpoint_slots: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.ops._C.chunk_gated_delta_rule_cpu(
         query,
@@ -656,6 +658,8 @@ def chunk_gated_delta_rule_cpu(
         use_qk_l2norm_in_kernel,
         initial_state_indices,
         eps,
+        checkpoint_offsets,
+        checkpoint_slots,
     )
 
 

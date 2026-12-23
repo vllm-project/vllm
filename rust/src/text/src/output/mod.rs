@@ -73,6 +73,7 @@ impl<T: TextOutputStream> T {
                         prompt_logprobs: start_prompt_logprobs,
                         prompt_token_ids: start_prompt_token_ids,
                         prompt_token_id_logprobs: start_prompt_token_id_logprobs,
+                        ..
                     } => {
                         prompt_logprobs = start_prompt_logprobs;
                         prompt_token_id_logprobs = start_prompt_token_id_logprobs;
@@ -85,6 +86,7 @@ impl<T: TextOutputStream> T {
                                 token_ids: delta_token_ids,
                                 logprobs: mut delta_logprobs,
                                 sampling_mask: delta_sampling_mask,
+                                ..
                             },
                         finished,
                     } => {
@@ -160,6 +162,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![10, 11].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: 0,
                     first_token: "o".to_string(),
@@ -177,6 +180,7 @@ mod tests {
             Ok(DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed("bc"),
                 sampled: SampledDelta {
+                    timestamp: 0.0,
                     token_ids: vec![1, 2],
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
@@ -264,12 +268,14 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![10, 11].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
             Ok(DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed("he"),
                 sampled: SampledDelta {
+                    timestamp: 0.0,
                     token_ids: vec![1, 2],
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
@@ -298,6 +304,7 @@ mod tests {
             Ok(DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed("llo"),
                 sampled: SampledDelta {
+                    timestamp: 0.0,
                     token_ids: vec![3, 4, 5],
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![

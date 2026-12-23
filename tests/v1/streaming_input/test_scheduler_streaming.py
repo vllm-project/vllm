@@ -98,7 +98,7 @@ def create_scheduler(max_model_len: int = 1024) -> Scheduler:
     return Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
-        log_stats=True,
+        collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=16,
         hash_block_size=16,
@@ -137,7 +137,8 @@ class TestStreamingScheduler(unittest.TestCase):
                     pooler_output=[],
                 )
                 outputs = scheduler.update_from_output(scheduled, runner_output)
-                [output] = outputs[session.client_index].outputs
+                client_outputs = outputs[session.client_index]
+                [output] = client_outputs.outputs
 
                 if not continuation_queued:
                     assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
@@ -146,18 +147,17 @@ class TestStreamingScheduler(unittest.TestCase):
                 assert session.sampling_params is continuation.sampling_params
                 assert output.new_token_ids == [STOP_TOKEN]
                 assert output.finish_reason == FinishReason.STOP
-                assert output.new_logprobs is not None, (
+                assert client_outputs.packed_logprobs is not None, (
                     "The finishing chunk requested logprobs; the continuation's "
                     "settings must not suppress them"
                 )
+                new_logprobs = client_outputs.packed_logprobs.slice_request(0)
                 np.testing.assert_array_equal(
-                    output.new_logprobs.logprob_token_ids, logprobs.logprob_token_ids
+                    new_logprobs.logprob_token_ids, logprobs.logprob_token_ids
                 )
+                np.testing.assert_array_equal(new_logprobs.logprobs, logprobs.logprobs)
                 np.testing.assert_array_equal(
-                    output.new_logprobs.logprobs, logprobs.logprobs
-                )
-                np.testing.assert_array_equal(
-                    output.new_logprobs.sampled_token_ranks,
+                    new_logprobs.sampled_token_ranks,
                     logprobs.sampled_token_ranks,
                 )
 

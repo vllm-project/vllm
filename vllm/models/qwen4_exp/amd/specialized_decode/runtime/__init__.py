@@ -13,7 +13,24 @@ states at every KV cache bind (`decode.SpecializedDecode.bind_caches`)."""
 from dataclasses import dataclass
 
 from vllm.logger import init_logger
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime.mono import (
+    MonoDecode,
+    MonoDraft,
+    build_specialized_decode,
+)
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+
+__all__ = [
+    "NAME",
+    "DecodeConfig",
+    "MonoDecode",
+    "MonoDraft",
+    "build_specialized_decode",
+    "decode_widths",
+    "piecewise_graphs_only",
+    "specialized_decode_config",
+    "unsupported",
+]
 
 logger = init_logger(__name__)
 
@@ -39,6 +56,10 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     Raises when `--monokernel` is set for an unsupported deployment, listing
     every reason."""
     if not vllm_config.kernel_config.monokernel:
+        return None
+    # TP1 is served by the Qwen4-35B monokernel (`runtime.mono`), validated in
+    # `Qwen4ExpModel.__init__` via `build_specialized_decode`.
+    if vllm_config.parallel_config.tensor_parallel_size == 1:
         return None
     reasons = unsupported(vllm_config)
     widths = decode_widths(vllm_config)
@@ -113,14 +134,21 @@ def unsupported(vllm_config) -> list[str]:
         (vllm_config.weight_transfer_config is not None, "weight updates"),
         # the GDN phase runs plain decode rows, one token a request
         (vllm_config.speculative_config is not None, "speculative decoding"),
-        # the GDN phase reads and writes one state slot a request in place
-        (
-            cc.enable_prefix_caching,
-            "GDN prefix caching (pass --no-enable-prefix-caching)",
-        ),
+        # The GDN phase reads and writes one state slot a request in place, the
+        # slot `non_spec_state_indices_tensor` names. With GDN prefix caching that
+        # is the slot of the request's current block: the GDN builder fills the
+        # captured index buffer from `mamba_aligned_state_indices`, and the model
+        # state copies every state to the new block's slot before the forward when
+        # a request crosses a block boundary, leaving the old slot as the cached
+        # prefix. A decode step then updates one slot in place, as without prefix
+        # caching, so prefix caching needs no refusal here.
+        (cc.use_replayssm, "ReplaySSM"),
         (
             MambaStateDtypeCalculator.gated_delta_net_state_dtype(
-                mc.dtype, cc.mamba_cache_dtype, cc.mamba_ssm_cache_dtype
+                mc.dtype,
+                cc.mamba_cache_dtype,
+                cc.mamba_ssm_cache_dtype,
+                cc.use_replayssm,
             )
             != (torch.bfloat16, torch.float32),
             (
@@ -142,6 +170,7 @@ def unsupported(vllm_config) -> list[str]:
             vllm_config.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE,
             "torch.compile (compilation mode STOCK_TORCH_COMPILE)",
         ),
+        (envs.VLLM_BATCH_INVARIANT, "batch-invariant mode (VLLM_BATCH_INVARIANT=1)"),
     )
     reasons = [why for bad, why in checks if bad]
     text = mc.hf_text_config

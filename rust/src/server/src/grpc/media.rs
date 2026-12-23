@@ -94,6 +94,7 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
             length,
             is_embed,
         },
+        is_metadata_only: false,
     })
 }
 
@@ -142,41 +143,6 @@ fn video_fps(media_io_kwargs: Option<&prost_types::Struct>) -> Result<Option<f64
     Ok(fps)
 }
 
-/// Convert one prepared feature into the preprocessed-media form accepted by
-/// [`from_proto`]. Without `include_kwargs`, the processed tensors are left
-/// out and only the hash and placeholder range remain.
-pub(super) fn feature_to_proto(
-    feature: MmFeatureSpec,
-    include_kwargs: bool,
-) -> Result<pb::MediaItem, Status> {
-    let kwargs = match feature.data.filter(|_| include_kwargs) {
-        Some(data) => Some(crate::mm_wire::encode_kwargs(&data).map_err(Status::internal)?),
-        None => None,
-    };
-    let is_embed = match &feature.mm_position.is_embed {
-        Some(mask) => crate::mm_wire::mask_to_bools(mask).map_err(Status::internal)?,
-        None => Vec::new(),
-    };
-    Ok(pb::MediaItem {
-        modality: match feature.modality {
-            MmModality::Image => pb::Modality::Image,
-            MmModality::Video => pb::Modality::Video,
-            MmModality::Audio => pb::Modality::Audio,
-        } as i32,
-        source: Some(pb::media_item::Source::Features(
-            pb::PreprocessedMediaFeatures {
-                kwargs,
-                identifier: feature.identifier,
-                offset: feature.mm_position.offset as u64,
-                length: feature.mm_position.length as u64,
-                mm_hash: feature.mm_hash,
-                is_embed,
-            },
-        )),
-        ..Default::default()
-    })
-}
-
 /// Reject inline kwargs totalling more than one gRPC request may carry.
 pub(super) fn check_inline_kwargs_size(encoded_bytes: usize) -> Result<(), Status> {
     if encoded_bytes > MAX_INLINE_MM_BYTES {
@@ -223,7 +189,7 @@ fn raw_parts_from_proto(
                 pb::Modality::Image,
                 pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
             ) => MediaContentPart::ImageUrl {
-                url,
+                url: url.into(),
                 detail: None,
                 uuid,
                 max_long_side_pixel: None,
@@ -240,7 +206,7 @@ fn raw_parts_from_proto(
                 pb::Modality::Video,
                 pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
             ) => MediaContentPart::VideoUrl {
-                url,
+                url: url.into(),
                 uuid,
                 fps: video_fps,
                 max_long_side_pixel: None,
@@ -260,7 +226,10 @@ fn raw_parts_from_proto(
             (
                 pb::Modality::Audio,
                 pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
-            ) => MediaContentPart::AudioUrl { url, uuid },
+            ) => MediaContentPart::AudioUrl {
+                url: url.into(),
+                uuid,
+            },
             (pb::Modality::Audio, pb::media_item::Source::RawBytes(data)) => {
                 MediaContentPart::AudioData {
                     data,

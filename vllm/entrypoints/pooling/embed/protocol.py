@@ -7,13 +7,11 @@ Cohere: https://docs.cohere.com/reference/embed
 """
 
 import builtins
-import struct
 import time
 from collections.abc import Sequence
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Annotated, Any, Literal, TypeAlias, cast
 
 import numpy as np
-import pybase64 as base64
 from pydantic import (
     BaseModel,
     BeforeValidator,
@@ -26,6 +24,7 @@ from pydantic import (
 
 from vllm import PoolingParams
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.outputs import PoolingRequestOutput
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.utils import random_uuid
 
@@ -35,9 +34,11 @@ from ..base.protocol import (
     CompletionRequestMixin,
     EmbeddingTokenizeParamsMixin,
     EmbedRequestMixin,
+    MultimodalRequestMixin,
     PoolingBasicRequestMixin,
     reject_removed_pooling_parameters,
 )
+from ..utils import encode_pooling_output_base64, encode_pooling_output_float
 
 
 class EmbeddingCompletionRequest(
@@ -258,8 +259,28 @@ class CohereEmbedInput(BaseModel):
     content: list[CohereEmbedContent]
 
 
-class CohereEmbedRequest(BaseModel):
+class CohereEmbedRequest(MultimodalRequestMixin):
     model: str | None = None
+    user: str | None = None
+    request_id: str = Field(
+        default_factory=random_uuid,
+        description=(
+            "The request_id related to this request. If the caller does "
+            "not set it, a random_uuid will be generated. This id is used "
+            "through out the inference process and return in response."
+        ),
+    )
+    priority: int = Field(
+        default=0,
+        ge=-(2**63),
+        le=2**63 - 1,
+        description=(
+            "The priority of the request (lower means earlier handling; "
+            "default: 0). Any priority other than 0 will raise an error "
+            "if the served model does not use priority scheduling."
+        ),
+    )
+
     input_type: str | None = None
     texts: list[str] | None = None
     images: list[str] | None = None
@@ -268,7 +289,6 @@ class CohereEmbedRequest(BaseModel):
     embedding_types: list[CohereEmbeddingType] | None = None
     truncate: CohereTruncate = "END"
     max_tokens: int | None = None
-    priority: int = Field(default=0, ge=-(2**63), le=2**63 - 1)
 
     @model_validator(mode="after")
     def validate_input_fields(self):
@@ -355,32 +375,26 @@ def _pack_binary_embeddings(
     return packed.tolist()
 
 
-def _encode_base64_embeddings(
-    float_embeddings: list[list[float]],
-) -> list[str]:
-    """Encode float embeddings as base64 (little-endian float32)."""
-    result: list[str] = []
-    for embedding in float_embeddings:
-        buf = struct.pack(f"<{len(embedding)}f", *embedding)
-        result.append(base64.b64encode(buf).decode("utf-8"))
-    return result
-
-
 def build_typed_embeddings(
-    float_embeddings: list[list[float]],
+    outputs: Sequence[PoolingRequestOutput],
     embedding_types: Sequence[str],
 ) -> CohereEmbedByTypeEmbeddings:
-    """Convert float embeddings to all requested Cohere embedding types."""
+    """Encode a batch of pooling outputs in the requested Cohere formats."""
     result = CohereEmbedByTypeEmbeddings()
+    if "base64" in embedding_types:
+        result.base64 = [
+            encode_pooling_output_base64(out, "float32", "little") for out in outputs
+        ]
 
-    for emb_type in embedding_types:
-        if emb_type == "float":
-            result.float = float_embeddings
-        elif emb_type == "binary":
-            result.binary = _pack_binary_embeddings(float_embeddings, signed=True)
-        elif emb_type == "ubinary":
-            result.ubinary = _pack_binary_embeddings(float_embeddings, signed=False)
-        elif emb_type == "base64":
-            result.base64 = _encode_base64_embeddings(float_embeddings)
+    if {"float", "binary", "ubinary"}.intersection(embedding_types):
+        floats = [
+            cast(list[float], encode_pooling_output_float(out)) for out in outputs
+        ]
+        if "float" in embedding_types:
+            result.float = floats
+        if "binary" in embedding_types:
+            result.binary = _pack_binary_embeddings(floats, signed=True)
+        if "ubinary" in embedding_types:
+            result.ubinary = _pack_binary_embeddings(floats, signed=False)
 
     return result

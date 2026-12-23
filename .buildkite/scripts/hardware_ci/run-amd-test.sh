@@ -202,6 +202,13 @@ assert torch.version.hip and torch.cuda.is_available() and n == $gpus, \
 EOF
 fi
 
+# Each model info cache miss costs a subprocess that imports vLLM. Fill on the job's GPU, not
+# in the image: some models pick their implementation by platform.
+if [[ $gpus != 0 && $commands != *python_only_compile.sh* ]]; then
+  python3 -P -c "from vllm.model_executor.models.registry import ModelRegistry
+ModelRegistry.fill_model_info_cache()" >/dev/null 2>&1 &
+fi
+
 # ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------

@@ -15,11 +15,21 @@ from vllm.v1.kv_offload.base import OffloadKey
 from vllm.v1.request import Request, RequestStatus
 
 
+class KeyChunk(NamedTuple):
+    """The chunk that a candidate key identifies."""
+
+    # index into StoreCandidates.group_ranges
+    config_group_idx: int
+    chunk_idx: int
+
+
 class StoreCandidates(NamedTuple):
     """The computed chunks of a request that a trigger can store."""
 
     num_offloadable_tokens: int
     keys: list[OffloadKey]
+    # the chunk of each key
+    key_chunks: list[KeyChunk]
     # (start_chunk_idx, end_chunk_idx) of each group
     group_ranges: list[tuple[int, int]]
 
@@ -61,6 +71,7 @@ def select_store_candidates(
     # Filter out chunks skipped due to sliding window attention / SSM
     # or unreachable by the load path's alignment constraints.
     new_offload_keys: list[OffloadKey] = []
+    new_offload_key_chunks: list[KeyChunk] = []
     group_store_ranges: list[tuple[int, int]] = []
 
     reachable_boundaries: tuple[int, ...] = ()
@@ -72,8 +83,8 @@ def select_store_candidates(
         if req.shared_prefix_boundary:
             reachable_boundaries += (req.shared_prefix_boundary,)
 
-    for group_config, group_state, stored_chunk_idx in zip(
-        config.kv_group_configs, req_status.group_states, start_chunk_idxs
+    for config_group_idx, (group_config, group_state, stored_chunk_idx) in enumerate(
+        zip(config.kv_group_configs, req_status.group_states, start_chunk_idxs)
     ):
         num_chunks = req_status.storable_chunks(
             group_config, group_state, num_offloadable_tokens
@@ -115,7 +126,6 @@ def select_store_candidates(
 
         if num_chunks <= start_chunk_idx:
             continue
-        offload_keys = group_state.offload_keys[start_chunk_idx:num_chunks]
         # For each chunk, take the last corresponding GPU block. For
         # blocks_per_chunk=3 and GPU block IDs 1 5 6 7 2 4 9 3 8,
         # this selects GPU blocks 6 4 8.
@@ -125,7 +135,7 @@ def select_store_candidates(
             start_chunk_idx * blocks_per_chunk + blocks_per_chunk - 1 : num_chunks
             * blocks_per_chunk : blocks_per_chunk
         ]
-        assert len(offload_keys) == len(offload_block_ids)
+        assert len(offload_block_ids) == num_chunks - start_chunk_idx
 
         # Use reachable_block_mask to filter unreachable chunks
         # (SWA/Mamba sparsity + retention interval).
@@ -151,9 +161,7 @@ def select_store_candidates(
                 reachable_boundaries=reachable_boundaries,
             )
 
-        for key_idx, (offload_key, block_id) in enumerate(
-            zip(offload_keys, offload_block_ids)
-        ):
+        for key_idx, block_id in enumerate(offload_block_ids):
             if block_id == 0:
                 continue
             abs_chunk_idx = start_chunk_idx + key_idx
@@ -186,9 +194,15 @@ def select_store_candidates(
                 for b in range(blocks_per_chunk)
             ):
                 continue
-            new_offload_keys.append(offload_key)
+            new_offload_keys.append(group_state.offload_keys[abs_chunk_idx])
+            new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
 
-    return StoreCandidates(num_offloadable_tokens, new_offload_keys, group_store_ranges)
+    return StoreCandidates(
+        num_offloadable_tokens,
+        new_offload_keys,
+        new_offload_key_chunks,
+        group_store_ranges,
+    )
 
 
 def _reachable_store_block_mask(

@@ -24,7 +24,6 @@ import torch
 
 from vllm.config import ModelConfig, SpeechToTextConfig, VllmConfig
 from vllm.inputs import PromptType, TokensPrompt
-from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.parse import MultiModalDataItems
 from vllm.multimodal.processing import ProcessorInputs, TimingContext
@@ -45,8 +44,6 @@ from .qwen3_asr import (
     _get_feat_extract_output_lengths,
 )
 
-logger = init_logger(__name__)
-
 _PRE_ALLOCATE_BUFFER_SIZE_IN_S = 60
 
 
@@ -58,7 +55,6 @@ class Qwen3ASRRealtimeBuffer:
     """
 
     def __init__(self, sampling_rate: int, segment_duration_s: float = 5.0):
-        self._sampling_rate = sampling_rate
         self._segment_size = int(segment_duration_s * sampling_rate)
 
         self._buffer_size = _PRE_ALLOCATE_BUFFER_SIZE_IN_S * sampling_rate

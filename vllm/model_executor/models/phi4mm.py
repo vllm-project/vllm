@@ -156,18 +156,14 @@ class Phi4MMImageEncoder(nn.Module):
         self.base_feat_height_target = H
 
         self.image_dim_out = image_dim_out
-        self.img_sizes = None
-        self.image_attention_mask = None
 
         # global_gn and sub_gn for hd transform, serves as line separator
         self.use_hd_transform = True
         self.with_learnable_separator = True
         self.hd_transform_order = "sub_glb"
-        self.freeze_img_processor = False
         self.crop_size = 448
 
         # image token compression
-        self.image_token_compression_cls = "avg_pool_2d"
         self.image_token_compression = nn.AvgPool2d(kernel_size=2, stride=2)
         self.base_feat_height_reduction = 1
         self.base_feat_height_target = self.base_feat_height_target // 2
@@ -199,9 +195,6 @@ class Phi4MMImageEncoder(nn.Module):
         self.img_projection = nn.Sequential(*layers)
 
         self.vocab_size = config.vocab_size
-        self.img_features = None
-
-        self.use_out_place_operations = False
 
     def get_img_features(
         self, img_embeds: torch.FloatTensor, attention_mask=None

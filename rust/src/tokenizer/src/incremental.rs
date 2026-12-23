@@ -270,6 +270,7 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AddedTokens;
     use crate::test_utils::TestTokenizer;
 
     /// Backend that treats each token ID as a raw byte, producing lossy UTF-8.
@@ -277,11 +278,12 @@ mod tests {
     struct Utf8Backend;
 
     impl Tokenizer for Utf8Backend {
-        fn encode(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
-            unreachable!()
-        }
-
-        fn encode_ordinary(&self, _text: &str) -> Result<Vec<u32>> {
+        fn encode_with(
+            &self,
+            _text: &str,
+            _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
+        ) -> Result<Vec<u32>> {
             unreachable!()
         }
 
@@ -355,11 +357,12 @@ mod tests {
     struct SpecialTokenBackend;
 
     impl Tokenizer for SpecialTokenBackend {
-        fn encode(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
-            unreachable!()
-        }
-
-        fn encode_ordinary(&self, _text: &str) -> Result<Vec<u32>> {
+        fn encode_with(
+            &self,
+            _text: &str,
+            _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
+        ) -> Result<Vec<u32>> {
             unreachable!()
         }
 
@@ -501,11 +504,12 @@ mod tests {
     struct NonMonotonicBackend;
 
     impl Tokenizer for NonMonotonicBackend {
-        fn encode(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
-            unreachable!()
-        }
-
-        fn encode_ordinary(&self, _text: &str) -> Result<Vec<u32>> {
+        fn encode_with(
+            &self,
+            _text: &str,
+            _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
+        ) -> Result<Vec<u32>> {
             unreachable!()
         }
 

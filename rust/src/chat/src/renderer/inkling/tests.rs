@@ -7,7 +7,7 @@ use std::sync::Arc;
 use expect_test::{ExpectFile, expect_file};
 use serde_json::json;
 use thiserror_ext::AsReport;
-use vllm_text::tokenizer::Tokenizer;
+use vllm_text::tokenizer::{AddedTokens, Tokenizer};
 
 use crate::EffortValue;
 use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
@@ -24,16 +24,13 @@ use crate::{ChatRenderer, Error};
 pub(super) struct FixtureTokenizer;
 
 impl Tokenizer for FixtureTokenizer {
-    fn encode(
+    fn encode_with(
         &self,
         text: &str,
         _add_special_tokens: bool,
+        _added_tokens: AddedTokens,
     ) -> vllm_text::tokenizer::Result<Vec<u32>> {
         Ok(text.bytes().map(u32::from).collect())
-    }
-
-    fn encode_ordinary(&self, text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
-        self.encode(text, false)
     }
 
     fn decode(
@@ -403,7 +400,16 @@ fn rejects_continue_final_message() {
     };
 
     let error = renderer().render(&request).unwrap_err();
-    assert!(matches!(error, Error::ChatTemplate(_)));
+    assert!(matches!(
+        error,
+        Error::UnsupportedContinueFinalMessage {
+            renderer: "Inkling"
+        }
+    ));
+    assert_eq!(
+        error.kind(),
+        crate::ErrorKind::invalid_param("continue_final_message")
+    );
     assert!(error.as_report().to_string().contains("continue_final_message"));
 }
 

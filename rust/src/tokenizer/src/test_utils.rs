@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{DecodedText, IncrementalDecoder, Result, Tokenizer};
+use crate::{AddedTokens, DecodedText, IncrementalDecoder, Result, Tokenizer};
 
 const FIRST_CONFIGURED_TOKEN_ID: u32 = 256;
 
@@ -184,9 +184,18 @@ impl TestTokenizer {
         }
     }
 
-    fn configured_token_prefix(&self, text: &str) -> Option<(&str, u32)> {
+    fn configured_token_prefix(
+        &self,
+        text: &str,
+        added_tokens: AddedTokens,
+    ) -> Option<(&str, u32)> {
         self.token_to_id
             .iter()
+            .filter(|&(_, &id)| match added_tokens {
+                AddedTokens::All => true,
+                AddedTokens::NonSpecial => !self.is_special_id(id),
+                AddedTokens::None => false,
+            })
             .filter_map(|(token, &id)| text.starts_with(token).then_some((token.as_str(), id)))
             .max_by_key(|(token, _)| token.len())
     }
@@ -199,7 +208,12 @@ impl TestTokenizer {
 }
 
 impl Tokenizer for TestTokenizer {
-    fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+    fn encode_with(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+        added_tokens: AddedTokens,
+    ) -> Result<Vec<u32>> {
         let mut ids = Vec::new();
         if add_special_tokens && let Some(bos_token_id) = self.bos_token_id {
             ids.push(bos_token_id);
@@ -207,7 +221,7 @@ impl Tokenizer for TestTokenizer {
 
         let mut rest = text;
         while !rest.is_empty() {
-            if let Some((token, id)) = self.configured_token_prefix(rest) {
+            if let Some((token, id)) = self.configured_token_prefix(rest, added_tokens) {
                 ids.push(id);
                 rest = &rest[token.len()..];
                 continue;
@@ -220,10 +234,6 @@ impl Tokenizer for TestTokenizer {
         }
 
         Ok(ids)
-    }
-
-    fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
-        Ok(text.as_bytes().iter().copied().map(u32::from).collect())
     }
 
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
@@ -313,12 +323,13 @@ pub fn decode_ids(tokenizer: &dyn Tokenizer, token_ids: &[u32]) -> DecodedText {
 pub struct PanickingTokenizer;
 
 impl Tokenizer for PanickingTokenizer {
-    fn encode(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
-        panic!("unexpected tokenizer call: encode")
-    }
-
-    fn encode_ordinary(&self, _text: &str) -> Result<Vec<u32>> {
-        panic!("unexpected tokenizer call: encode_ordinary")
+    fn encode_with(
+        &self,
+        _text: &str,
+        _add_special_tokens: bool,
+        _added_tokens: AddedTokens,
+    ) -> Result<Vec<u32>> {
+        panic!("unexpected tokenizer call: encode_with")
     }
 
     fn decode(&self, _token_ids: &[u32], _skip_special_tokens: bool) -> Result<String> {
@@ -485,6 +496,22 @@ mod tests {
         assert_eq!(
             tokenizer.decode(&segmented, false).unwrap(),
             format!("<control>{ordinary_text}<visible>")
+        );
+    }
+
+    #[test]
+    fn non_special_encoding_matches_only_regular_configured_tokens() {
+        let tokenizer = TestTokenizer::new()
+            .with_special_token("<control>", 257)
+            .with_regular_token("<visible>", 258);
+
+        let mut expected = b"<control>".map(u32::from).to_vec();
+        expected.push(258);
+        assert_eq!(
+            tokenizer
+                .encode_with("<control><visible>", false, AddedTokens::NonSpecial)
+                .unwrap(),
+            expected
         );
     }
 

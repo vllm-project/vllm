@@ -6,7 +6,9 @@ use std::time::Duration;
 use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use tool_parser::parsers::Glm4MoeParser as ExternalGlm4MoeParser;
 use vllm_parser::tool::test_utils::{split_by_chars, test_tools};
-use vllm_parser::tool::{Glm45MoeToolParser, Glm47MoeToolParser, Tool, ToolParser};
+use vllm_parser::tool::{
+    Glm45MoeToolParser, Glm47MoeToolParser, Tool, ToolParser, ToolParserContext,
+};
 
 mod utils;
 use utils::{feed_external_parser, feed_parser, openai_tools, test_tokenizer};
@@ -77,11 +79,18 @@ fn long_normal_text_fixture() -> String {
 
 fn native_parser(name: &str, tools: &[Tool]) -> Box<dyn ToolParser> {
     match name {
-        GLM45_PARSER_NAME => Glm45MoeToolParser::create(tools, test_tokenizer()),
-        GLM47_PARSER_NAME => Glm47MoeToolParser::create(tools, test_tokenizer()),
+        GLM45_PARSER_NAME => Glm45MoeToolParser::create(ToolParserContext {
+            tools,
+            tokenizer: test_tokenizer(),
+        })
+        .expect("GLM MoE parser should initialize"),
+        GLM47_PARSER_NAME => Glm47MoeToolParser::create(ToolParserContext {
+            tools,
+            tokenizer: test_tokenizer(),
+        })
+        .expect("GLM MoE parser should initialize"),
         _ => unreachable!("unexpected GLM parser name"),
     }
-    .expect("GLM MoE parser should initialize")
 }
 
 fn external_parser(name: &str) -> ExternalGlm4MoeParser {
