@@ -203,10 +203,10 @@ def add_store_job(
         num_group_blocks = 0
         start_gpu_block_idx: int | None = None
         for chunk_idx, offload_key in chunks:
-            events_tracker.record_store(req, group_config, chunk_idx, offload_key)
             gpu_block_idx = chunk_idx * blocks_per_chunk
             if start_gpu_block_idx is None:
                 start_gpu_block_idx = gpu_block_idx
+            first_live_block = 0
             for i in range(blocks_per_chunk):
                 block_id = block_ids[gpu_block_idx + i]
                 # Keep null pages inside the chunk as placeholders so
@@ -216,11 +216,15 @@ def add_store_job(
                 src_block_ids.append(block_id)
                 num_group_blocks += 1
                 if block_id == 0:
+                    first_live_block = i + 1
                     continue
                 if fence_now:
                     fenced_block_ids.append(block_id)
                 else:
                     deferred_fence_block_ids.append(block_id)
+            events_tracker.record_store(
+                req, group_config, chunk_idx, offload_key, first_live_block
+            )
 
         group_sizes.append(num_group_blocks)
         block_indices.append(start_gpu_block_idx or 0)

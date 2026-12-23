@@ -133,11 +133,13 @@ class _RequestEventContext:
 
 
 def describes_group(group_config: "GroupOffloadConfig") -> bool:
-    """Whether the tracker builds self-describing payloads for this group.
+    """Whether a chunk of this group can be described from the request alone.
 
-    Full-attention groups and recurrent state groups (`MambaManager`) do;
-    windowed attention groups (sliding window, chunked local) keep the legacy
-    placeholder because a window's hashes do not identify a reusable prefix.
+    True for full-attention groups and recurrent state groups
+    (`MambaManager`). A windowed attention chunk (sliding window, chunked
+    local) can hold null pages for blocks behind the window, so only its store
+    knows which blocks it holds (`record_store`); its other events keep the
+    placeholder.
     """
     if group_config.sliding_window_size_in_chunks is None:
         return True
@@ -165,6 +167,25 @@ def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
     return meta
 
 
+def _as_window_blocks(
+    meta: _OffloadEventMetadata, first_live_block: int
+) -> _OffloadEventMetadata:
+    """Reduce a chunk payload to the window blocks it holds.
+
+    The pages before `first_live_block` are null: their blocks were behind the
+    window when the chunk was stored. The payload lists the hashes from there
+    on, chained to the hash before them, and no tokens: as with a recurrent
+    group's checkpoint, the consumer aligns it with the attention group's
+    blocks by hash.
+    """
+    assert 0 <= first_live_block < len(meta.block_hashes)
+    if first_live_block:
+        meta.parent_block_hash = meta.block_hashes[first_live_block - 1]
+        meta.block_hashes = meta.block_hashes[first_live_block:]
+    meta.lookahead_token_ids = None
+    return meta
+
+
 class OffloadingEventsTracker:
     """Builds complete stores from request context and expands removals.
 
@@ -180,15 +201,11 @@ class OffloadingEventsTracker:
         group_specs: dict[int, OffloadingEventGroupSpec] | None = None,
         num_hash_lookahead_tokens: int = 0,
         max_retired_request_contexts: int = _MAX_RETIRED_REQUEST_CONTEXTS,
-        placeholder_chunk_tokens: dict[int, int] | None = None,
     ):
         self.config = config
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         # Static classification survives resets and never asserts prefix residency.
         self._group_specs = group_specs or {}
-        # Tokens per offloaded chunk of each windowed group, whose placeholder
-        # carries only the chunk's last hash.
-        self._placeholder_chunk_tokens = placeholder_chunk_tokens or {}
         self.self_describing_enabled = (
             config.enable_kv_cache_events and config.self_describing_kv_events
         )
@@ -268,17 +285,19 @@ class OffloadingEventsTracker:
         group_config: "GroupOffloadConfig",
         chunk_idx: int,
         offload_key: OffloadKey,
+        first_live_block: int = 0,
     ) -> None:
         """Snapshot the KV cache event payload for one offloaded chunk.
 
-        No-op when self-describing event capture is disabled or for windowed
-        attention groups, which keep the legacy placeholder payload.
+        The pages of a windowed attention chunk before `first_live_block` are
+        null, so its event leaves them out. No-op when self-describing event
+        capture is disabled.
         """
         if not self.self_describing_enabled:
             return
-        if not describes_group(group_config):
-            return
         meta = self._build_event_metadata(req, group_config, chunk_idx)
+        if not describes_group(group_config):
+            meta = _as_window_blocks(meta, first_live_block)
         self._record_store_metadata(req.request_id, offload_key, meta)
 
     def _record_store_metadata(
@@ -410,9 +429,9 @@ class OffloadingEventsTracker:
         """Translate raw OffloadingEvents into self-describing KV events.
 
         Complete metadata is available for full-attention and recurrent
-        state groups when the tracker is enabled. Windowed attention groups
-        retain the legacy placeholder payload; with self-describing events its
-        `block_size` is the chunk's token count.
+        state groups when the tracker is enabled. A windowed attention chunk
+        lists the blocks its store captured, without tokens, and falls back to
+        the placeholder payload when no store was captured.
 
         Yields:
             `BlockStored` or `BlockRemoved` events corresponding to
@@ -470,7 +489,8 @@ class OffloadingEventsTracker:
         """Build the payload snapshot for one offloaded chunk: its
         constituent per-block hashes, the whole chunk's tokens, and the
         per-block `block_size`. A recurrent group's chunk is reduced to
-        its state checkpoint (see `_as_state_checkpoint`)."""
+        its state checkpoint (see `_as_state_checkpoint`), a windowed
+        attention chunk to the blocks it holds (see `_as_window_blocks`)."""
         hashes_per_chunk = group_config.hashes_per_chunk
         assert hashes_per_chunk > 0
         assert chunk_idx >= 0
@@ -492,13 +512,6 @@ class OffloadingEventsTracker:
             group_config.tokens_per_chunk // group_config.tokens_per_block
         )
 
-        if not describes_group(group_config):
-            # The recording methods filter these out before calling this helper.
-            raise AssertionError(
-                "self-describing events only support full-attention and "
-                "recurrent state groups"
-            )
-
         parent_block_hash: BlockHash | None
         if first_hash_idx == 0:
             parent_block_hash = None
@@ -509,10 +522,10 @@ class OffloadingEventsTracker:
         tok_start = chunk_idx * group_config.tokens_per_chunk
         tok_end = tok_start + group_config.tokens_per_chunk
         assert tok_end <= len(req.all_token_ids)
-        # A recurrent chunk's payload carries no tokens; skip the copy.
+        # Only a full-attention chunk's payload carries tokens; skip the copy.
         token_ids: tuple[int, ...] = (
             ()
-            if _is_recurrent_group(group_config)
+            if group_config.sliding_window_size_in_chunks is not None
             else tuple(req.all_token_ids[tok_start:tok_end])
         )
 
@@ -556,11 +569,6 @@ class OffloadingEventsTracker:
             if self.self_describing_enabled
             else OffloadingEventGroupSpec(None, None)
         )
-        block_size = (
-            self._placeholder_chunk_tokens.get(group_idx, 0)
-            if self.self_describing_enabled
-            else 0
-        )
         return BlockStored(
             block_hashes=[
                 maybe_convert_block_hash(BlockHash(get_offload_block_hash(key)))
@@ -568,7 +576,7 @@ class OffloadingEventsTracker:
             parent_block_hash=None,
             token_ids=[],
             lora_id=None,
-            block_size=block_size,
+            block_size=0,
             medium=_MEDIUM_TO_EVENT_STR[medium],
             lora_name=None,
             group_idx=group_idx,
@@ -618,8 +626,9 @@ class OffloadingEventsTracker:
                         "OffloadingEventsTracker: no event metadata for "
                         "offload key during BlockStored emission; emitting a "
                         "placeholder payload. Expected for windowed attention "
-                        "groups and promotions not observed as a primary-tier "
-                        "hit before translation."
+                        "chunks promoted from a secondary tier and for "
+                        "promotions not observed as a primary-tier hit before "
+                        "translation."
                     )
                 yield self._placeholder_stored(
                     key, event.medium, locality, event.ownership

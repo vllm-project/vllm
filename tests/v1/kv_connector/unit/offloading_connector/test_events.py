@@ -972,21 +972,48 @@ def test_mamba_partial_tail_event_is_state_checkpoint(record_method):
     assert event.kv_cache_spec_kind == KVCacheSpecKind.MAMBA.value
 
 
+@pytest.mark.parametrize("first_live_block", [0, 2])
+def test_windowed_chunk_event_lists_live_blocks(first_live_block: int):
+    """The blocks behind the window are null pages of the chunk. The event
+    lists the others at the per-block size, chained to the hash before them,
+    and the removal names the same hashes."""
+    tracker = _tracker()
+    group_config = _group_config(
+        group_idx=1, blocks_per_chunk=4, sliding_window_size_in_chunks=1
+    )
+    req = _request(block_hashes=[_hash(i) for i in range(8)], token_count=32)
+    key = make_offload_key(_hash(7), 1)
+    tracker.record_store(req, group_config, 1, key, first_live_block)
+
+    [stored] = tracker.take_events([_stored_event([key])])
+    [removed] = tracker.take_events([_removed_event([key])])
+
+    live = [_wire_hash(_hash(i)) for i in range(4 + first_live_block, 8)]
+    assert isinstance(stored, BlockStored)
+    assert stored.block_hashes == live
+    assert stored.parent_block_hash == _wire_hash(_hash(3 + first_live_block))
+    assert (stored.block_size, stored.token_ids) == (4, [])
+    assert stored.group_idx == 1
+    assert isinstance(removed, BlockRemoved)
+    assert removed.block_hashes == live
+    assert not tracker._pending_event_metadata
+
+
 @pytest.mark.parametrize(
     "sliding_window_size_in_chunks",
     [1, 2],
     ids=["one-chunk-window", "sliding-window"],
 )
-def test_event_metadata_skips_windowed_attention_group(
+def test_windowed_chunk_without_captured_store_keeps_placeholder(
     sliding_window_size_in_chunks: int,
 ):
+    """A lookup does not know which pages of a windowed chunk are null."""
     tracker = _tracker()
     group_config = _group_config(
         sliding_window_size_in_chunks=sliding_window_size_in_chunks
     )
     req = _request(block_hashes=[_hash(i) for i in range(3)], token_count=12)
-    keys = _record_chunks(tracker, req, group_config, num_chunks=3)
-    _record_lookup_chunks(tracker, req, group_config, num_chunks=3)
+    keys = _record_lookup_chunks(tracker, req, group_config, num_chunks=3)
 
     assert not tracker._pending_event_metadata
 
