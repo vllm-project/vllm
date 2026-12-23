@@ -65,7 +65,7 @@ from ..nvidia.concept_mla import NCPConceptMLABackend
 from ..nvidia.ops import linear_kernels as _linear_kernels  # noqa: F401
 from ..nvidia.ops.route_kernels import norm_add_norm
 from .attention import NCPMLAAttention
-from .config import NCPQwen35V3Config
+from .config import SageNCPConfig
 from .gdn import NCPGatedDeltaNet
 from .mudd import (
     CrossMuddRoute,
@@ -91,7 +91,7 @@ class _PackedLayerRoutes:
 
 
 class ConceptInjection(nn.Module):
-    def __init__(self, config: NCPQwen35V3Config) -> None:
+    def __init__(self, config: SageNCPConfig) -> None:
         super().__init__()
         self.norm = ZeroCenteredNorm(
             config.hidden_size, config.concept_route_epsilon
@@ -129,7 +129,7 @@ class ConceptInjection(nn.Module):
 class NCPLayer(nn.Module):
     def __init__(
         self,
-        config: NCPQwen35V3Config,
+        config: SageNCPConfig,
         vllm_config: VllmConfig,
         index: int,
         tokens_per_state: int,
@@ -241,7 +241,7 @@ class NCPLayer(nn.Module):
 class NCPTower(nn.Module):
     def __init__(
         self,
-        config: NCPQwen35V3Config,
+        config: SageNCPConfig,
         vllm_config: VllmConfig,
         num_layers: int,
         tokens_per_state: int,
@@ -353,7 +353,7 @@ class NCPTower(nn.Module):
 
     @staticmethod
     def _bank_widths(
-        config: NCPQwen35V3Config, num_cross_banks: int
+        config: SageNCPConfig, num_cross_banks: int
     ) -> tuple[int, ...]:
         stated = (
             config.encoder_cross_num_sources,

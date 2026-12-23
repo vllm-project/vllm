@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit tests for NCP Qwen3.5 v3 clock arithmetic, state masking, and kernels.
+"""Unit tests for Sage-NCP clock arithmetic, state masking, and kernels.
 
 Purpose and Design
 ------------------
@@ -18,7 +18,7 @@ than runtime exceptions:
   ``mix_norm_scale_add``, ``norm_add_norm``, and ``concept_fusion`` accuracy.
 - Concept-clock GDN and ``NCPConceptStore`` prefill checkpoint alignment and
   ``"align"``-mode metadata invariants.
-- ``NCPQwen35V3VLConfig`` validation, YaRN RoPE parameter standardization,
+- ``SageNCPVLConfig`` validation, YaRN RoPE parameter standardization,
   Route 1 image/video preprocessing, placeholder expansion, and multimodal
   weight routing.
 """
@@ -47,22 +47,22 @@ from vllm.model_executor.layers.mamba.abstract import (
     get_mamba_prefill_checkpoint_alignment,
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
-from vllm.models.ncp_qwen35_v3.common.clock import (
+from vllm.models.sage_ncp.common.clock import (
     closes,
     concept_index,
     starts,
 )
-from vllm.models.ncp_qwen35_v3.common.concept_state import (
+from vllm.models.sage_ncp.common.concept_state import (
     ConceptState,
     StepRows,
 )
-from vllm.models.ncp_qwen35_v3.common.config import (
-    NCPQwen35V3Config,
-    NCPQwen35V3VLConfig,
+from vllm.models.sage_ncp.common.config import (
+    SageNCPConfig,
+    SageNCPVLConfig,
 )
-from vllm.models.ncp_qwen35_v3.common.gdn import NCPGatedDeltaNet
-from vllm.models.ncp_qwen35_v3.common.heads import PackedConceptHeads
-from vllm.models.ncp_qwen35_v3.common.image_prep import (
+from vllm.models.sage_ncp.common.gdn import NCPGatedDeltaNet
+from vllm.models.sage_ncp.common.heads import PackedConceptHeads
+from vllm.models.sage_ncp.common.image_prep import (
     Route1ImagePrepConfig,
     Route1VideoPrepConfig,
     compute_route1_geometry,
@@ -71,18 +71,18 @@ from vllm.models.ncp_qwen35_v3.common.image_prep import (
     preprocess_route1_images,
     preprocess_route1_videos,
 )
-from vllm.models.ncp_qwen35_v3.common.vl import (
-    NCPQwen35V3VLForConditionalGeneration,
+from vllm.models.sage_ncp.common.vl import (
+    SageNCPVLForConditionalGeneration,
     _replace_single_token_placeholders,
 )
-from vllm.models.ncp_qwen35_v3.nvidia import latent_mla
-from vllm.models.ncp_qwen35_v3.nvidia.concept_gdn import (
+from vllm.models.sage_ncp.nvidia import latent_mla
+from vllm.models.sage_ncp.nvidia.concept_gdn import (
     NCPConceptGDNMetadataBuilder,
 )
-from vllm.models.ncp_qwen35_v3.nvidia.concept_store import NCPConceptStore
-from vllm.models.ncp_qwen35_v3.nvidia.latent_mla import Dims, plan_prefill
-from vllm.models.ncp_qwen35_v3.nvidia.ops.chunk_kernels import advance
-from vllm.models.ncp_qwen35_v3.nvidia.ops.route_kernels import (
+from vllm.models.sage_ncp.nvidia.concept_store import NCPConceptStore
+from vllm.models.sage_ncp.nvidia.latent_mla import Dims, plan_prefill
+from vllm.models.sage_ncp.nvidia.ops.chunk_kernels import advance
+from vllm.models.sage_ncp.nvidia.ops.route_kernels import (
     concept_fusion,
     mix_norm_scale_add,
     norm_add_norm,
@@ -260,7 +260,7 @@ def test_a_prefill_group_covers_its_requests():
 
 
 def test_packed_concept_heads_fold_matches_unfolded():
-    config = NCPQwen35V3Config(
+    config = SageNCPConfig(
         shift_tokens=3,
         hidden_size=64,
         num_codebooks=4,
@@ -424,7 +424,7 @@ def _make_ncp_scheduler(
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        NCPQwen35V3Config(shift_tokens=STRIDE - 1).save_pretrained(tmpdir)
+        SageNCPConfig(shift_tokens=STRIDE - 1).save_pretrained(tmpdir)
         model_config = ModelConfig(
             model=tmpdir,
             dtype="bfloat16",
@@ -1098,7 +1098,7 @@ def test_latent_mla_mixed_step_routes_single_query_decode_to_absorbed_kernel(
 
 
 def test_concept_mla_backend_requires_64_aligned_blocks():
-    from vllm.models.ncp_qwen35_v3.nvidia.concept_mla import (
+    from vllm.models.sage_ncp.nvidia.concept_mla import (
         NCPConceptMLABackend,
     )
     from vllm.v1.attention.backend import MultipleOf
@@ -1249,7 +1249,7 @@ def test_hopper_planar_mla_decode_matches_expanded(batch: int):
 )
 @pytest.mark.parametrize("rows", [1, 8, 32, 64])
 def test_hopper_linear_and_gdn_micro_fusions_match_reference(rows: int):
-    from vllm.models.ncp_qwen35_v3.nvidia.ops.linear_kernels import (
+    from vllm.models.sage_ncp.nvidia.ops.linear_kernels import (
         bmm_linear,
         fc1_swiglu,
         gated_rmsnorm_inplace,
@@ -1390,14 +1390,14 @@ def test_concept_gdn_builder_align_mode_invariants():
 
 
 def test_ncp_vl_config_construction_and_validation():
-    default_cfg = NCPQwen35V3VLConfig()
-    assert default_cfg.model_type == "ncp_qwen35_v3_vl"
+    default_cfg = SageNCPVLConfig()
+    assert default_cfg.model_type == "sage_ncp_vl"
     assert default_cfg.concept_stride == 4
     assert default_cfg.get_text_config() is default_cfg.text_config
     assert default_cfg.vision_config.deepstack_visual_indexes == []
     assert isinstance(default_cfg.to_diff_dict(), dict)
 
-    cfg = NCPQwen35V3VLConfig(
+    cfg = SageNCPVLConfig(
         text_config={"hidden_size": 4096, "shift_tokens": 3},
         vision_config={
             "hidden_size": 1152,
@@ -1420,7 +1420,7 @@ def test_ncp_vl_config_construction_and_validation():
     assert cfg.concept_stride == 4
 
     with pytest.raises(ValueError, match="deepstack_visual_indexes"):
-        NCPQwen35V3VLConfig(
+        SageNCPVLConfig(
             text_config={"hidden_size": 4096, "shift_tokens": 3},
             vision_config={
                 "out_hidden_size": 4096,
@@ -1429,13 +1429,13 @@ def test_ncp_vl_config_construction_and_validation():
         )
 
     with pytest.raises(ValueError, match="out_hidden_size"):
-        NCPQwen35V3VLConfig(
+        SageNCPVLConfig(
             text_config={"hidden_size": 4096, "shift_tokens": 3},
             vision_config={"out_hidden_size": 2048, "deepstack_visual_indexes": []},
         )
 
     with pytest.raises(ValueError, match="projector_config"):
-        NCPQwen35V3VLConfig(
+        SageNCPVLConfig(
             text_config={"hidden_size": 4096, "shift_tokens": 3},
             vision_config={
                 "hidden_size": 1152,
@@ -1446,7 +1446,7 @@ def test_ncp_vl_config_construction_and_validation():
         )
 
     with pytest.raises(ValueError, match="invalid image_token_id"):
-        NCPQwen35V3VLConfig(
+        SageNCPVLConfig(
             text_config={"hidden_size": 4096, "shift_tokens": 3, "eos_token_id": 10},
             vision_config={"out_hidden_size": 4096, "deepstack_visual_indexes": []},
             image_token_id=10,
@@ -1593,7 +1593,7 @@ def test_vl_placeholder_replacement_and_weight_routing():
                 seen_visual.append(name)
             return {"patch_embed.proj.weight", "merger.linear_fc1.weight"}
 
-    wrapper = object.__new__(NCPQwen35V3VLForConditionalGeneration)
+    wrapper = object.__new__(SageNCPVLForConditionalGeneration)
     wrapper.language_model = _FakeLM()
     wrapper.visual = _FakeVisual()
     loaded = wrapper.load_weights(
@@ -1628,7 +1628,7 @@ def test_yarn_rope_parameter_standardization():
         "partial_rotary_factor": 0.25,
         "attention_factor": 1.0 + 0.1 * math.log(4.0),
     }
-    vl_cfg = NCPQwen35V3VLConfig(
+    vl_cfg = SageNCPVLConfig(
         text_config={
             "shift_tokens": 3,
             "max_position_embeddings": 32768,
@@ -1659,7 +1659,7 @@ def test_yarn_rope_parameter_standardization():
         )
     assert math.isclose(rotary.mscale, 1.0 + 0.1 * math.log(4.0), rel_tol=1e-12)
 
-    plain_cfg = NCPQwen35V3Config(shift_tokens=3, max_position_embeddings=8192)
+    plain_cfg = SageNCPConfig(shift_tokens=3, max_position_embeddings=8192)
     assert not hasattr(plain_cfg, "original_max_position_embeddings")
     assert plain_cfg.rope_parameters["rope_theta"] == 10_000_000.0
     assert plain_cfg.mla_rope_parameters["rope_theta"] == 10_000_000.0
@@ -1667,7 +1667,7 @@ def test_yarn_rope_parameter_standardization():
     patch_rope_parameters(plain_cfg)
     assert plain_cfg.rope_parameters["rope_theta"] == 10_000_000.0
 
-    custom_base_cfg = NCPQwen35V3Config(
+    custom_base_cfg = SageNCPConfig(
         shift_tokens=3, max_position_embeddings=8192, rotary_base=500_000.0
     )
     assert custom_base_cfg.rope_parameters["rope_theta"] == 500_000.0
@@ -1675,14 +1675,12 @@ def test_yarn_rope_parameter_standardization():
     patch_rope_parameters(custom_base_cfg)
     assert custom_base_cfg.rope_parameters["rope_theta"] == 500_000.0
 
-    explicit_theta_cfg = NCPQwen35V3Config(
+    explicit_theta_cfg = SageNCPConfig(
         shift_tokens=3, max_position_embeddings=8192, rope_theta=250_000.0
     )
     assert explicit_theta_cfg.rotary_base == 250_000.0
     assert explicit_theta_cfg.rope_parameters["rope_theta"] == 250_000.0
     assert explicit_theta_cfg.mla_rope_parameters["rope_theta"] == 250_000.0
-
-    from vllm.models.ncp_qwen35_v3.common.config import SageNCPConfig
 
     sage_cfg = SageNCPConfig(shift_tokens=3, max_position_embeddings=8192)
     assert sage_cfg.model_type == "sage_ncp"

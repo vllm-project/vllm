@@ -39,11 +39,11 @@ from torch import nn
 
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
-from .config import NCPQwen35V3Config
+from .config import SageNCPConfig
 
 
 class PackedConceptHeads(nn.Module):
-    def __init__(self, config: NCPQwen35V3Config) -> None:
+    def __init__(self, config: SageNCPConfig) -> None:
         super().__init__()
         self.num_codebooks = config.num_codebooks
         self.codebook_size = config.codebook_size

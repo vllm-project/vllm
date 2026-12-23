@@ -65,14 +65,14 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 from ..nvidia import latent_mla
 from ..nvidia.latent_mla import Dims
 from ..nvidia.ops import linear_kernels as _linear_kernels  # noqa: F401
-from .config import NCPQwen35V3Config
+from .config import SageNCPConfig
 from .mudd import ZeroCenteredNorm
 
 
 class NCPMLAAttention(nn.Module, AttentionLayerBase):
     def __init__(
         self,
-        config: NCPQwen35V3Config,
+        config: SageNCPConfig,
         prefix: str,
         tokens_per_state: int,
         attn_backend: type[AttentionBackend],

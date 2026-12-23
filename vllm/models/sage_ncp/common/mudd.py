@@ -70,7 +70,7 @@ from ..nvidia.ops.route_kernels import (
     self_mix_norm_scale_add,
     source_scales,
 )
-from .config import NCPQwen35V3Config
+from .config import SageNCPConfig
 
 
 def effective_gamma_loader(param: nn.Parameter, loaded: torch.Tensor) -> None:
@@ -401,7 +401,7 @@ def bank_width(num_layers: int, block_size: int) -> int:
 
 class SelfMuddRoute(nn.Module):
     def __init__(
-        self, config: NCPQwen35V3Config, layer_index: int, depth: int
+        self, config: SageNCPConfig, layer_index: int, depth: int
     ) -> None:
         super().__init__()
         self.eps = config.mudd_epsilon
@@ -524,7 +524,7 @@ class SelfMuddRoute(nn.Module):
 
 
 class MuddRoutes(nn.Module):
-    def __init__(self, config: NCPQwen35V3Config) -> None:
+    def __init__(self, config: SageNCPConfig) -> None:
         super().__init__()
         depths = {
             "encoder": config.encoder_layers,
@@ -543,7 +543,7 @@ class MuddRoutes(nn.Module):
 
 
 class CrossMuddRoute(nn.Module):
-    def __init__(self, config: NCPQwen35V3Config, num_sources: int) -> None:
+    def __init__(self, config: SageNCPConfig, num_sources: int) -> None:
         super().__init__()
         self.eps = config.cross_mudd_epsilon
         self.num_sources = num_sources

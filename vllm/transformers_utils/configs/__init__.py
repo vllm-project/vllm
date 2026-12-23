@@ -21,9 +21,8 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "BailingMoeV3VLConfig": "vllm.transformers_utils.configs.bailing_moe_v3_vl",
     "BeamConfig": "vllm.transformers_utils.configs.beam",
     "ChatGLMConfig": "vllm.transformers_utils.configs.chatglm",
-    "NCPQwen35V3Config": "vllm.models.ncp_qwen35_v3.common.config",
-    "NCPQwen35V3VLConfig": "vllm.models.ncp_qwen35_v3.common.config",
-    "SageNCPConfig": "vllm.models.ncp_qwen35_v3.common.config",
+    "SageNCPConfig": "vllm.models.sage_ncp.common.config",
+    "SageNCPVLConfig": "vllm.models.sage_ncp.common.config",
     "ColUltraVBertConfig": "vllm.transformers_utils.configs.colultravbert",
     "ColQwen3Config": "vllm.transformers_utils.configs.colqwen3",
     "OpsColQwen3Config": "vllm.transformers_utils.configs.colqwen3",
@@ -156,6 +155,7 @@ __all__ = [
     "InklingVisionConfig",
     "InklingMMConfig",
     "SageNCPConfig",
+    "SageNCPVLConfig",
 ]
 
 

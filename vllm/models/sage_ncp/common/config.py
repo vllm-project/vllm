@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""HuggingFace model configurations for NCP Qwen3.5 v3 text and vision-language.
+"""HuggingFace model configurations for Sage-NCP text and vision-language.
 
 Purpose and Design
 ------------------
-Defines ``NCPQwen35V3Config`` for the three-tower NCP language model (encoder,
-predictor, decoder) and ``NCPQwen35V3VLConfig`` for its vision-language wrapper
+Defines ``SageNCPConfig`` for the three-tower NCP language model (encoder,
+predictor, decoder) and ``SageNCPVLConfig`` for its vision-language wrapper
 combining a Qwen3.5 vision transformer with input-layer token fusion and 1D
 positional embeddings. ``shift_tokens`` is mandatory and determines
 ``concept_stride = shift_tokens + 1``. MLA rotary parameters are constructed
@@ -14,12 +14,12 @@ full positional sub-head while GDN layers retain their partial rotary factor.
 
 Public Classes
 --------------
-- ``NCPQwen35V3Config(PretrainedConfig)``:
+- ``SageNCPConfig(PretrainedConfig)``:
   Configuration carrying tower depths, GDN and absorbed MLA dimensions,
   codebook parameters, MUDD block sizes, and derived ``concept_stride``,
   ``qk_head_dim``, and ``mla_rope_parameters``.
-- ``NCPQwen35V3VLConfig(PretrainedConfig)``:
-  Composite configuration holding ``text_config`` (``NCPQwen35V3Config``),
+- ``SageNCPVLConfig(PretrainedConfig)``:
+  Composite configuration holding ``text_config`` (``SageNCPConfig``),
   ``vision_config`` (``Qwen3VLVisionConfig``), optional ``projector_config``,
   and multimodal special token IDs. Exposes ``get_text_config()`` and
   ``concept_stride`` for engine scheduling and hybrid cache sizing.
@@ -28,8 +28,8 @@ Usage
 -----
 ::
 
-    config = NCPQwen35V3Config.from_pretrained(checkpoint_dir)
-    vl_config = NCPQwen35V3VLConfig.from_pretrained(vl_checkpoint_dir)
+    config = SageNCPConfig.from_pretrained(checkpoint_dir)
+    vl_config = SageNCPVLConfig.from_pretrained(vl_checkpoint_dir)
     stride = vl_config.concept_stride
 """
 
@@ -41,8 +41,8 @@ from transformers.models.qwen3_vl.configuration_qwen3_vl import (
 )
 
 
-class NCPQwen35V3Config(PretrainedConfig):
-    model_type = "ncp_qwen35_v3"
+class SageNCPConfig(PretrainedConfig):
+    model_type = "sage_ncp"
 
     def __init__(
         self,
@@ -88,7 +88,7 @@ class NCPQwen35V3Config(PretrainedConfig):
             raise ValueError(
                 "shift_tokens must be specified in the checkpoint configuration"
             )
-        kwargs.setdefault("architectures", ["NCPQwen35V3ForCausalLM"])
+        kwargs.setdefault("architectures", ["SageNCPForCausalLM"])
         kwargs.setdefault("tie_word_embeddings", False)
         # PretrainedConfig.__init__ standardizes rope_parameters using these attributes.
         rope_scaling = kwargs.pop("rope_scaling", None)
@@ -172,26 +172,16 @@ class NCPQwen35V3Config(PretrainedConfig):
             )
 
 
-class SageNCPConfig(NCPQwen35V3Config):
-    """Configuration alias for Sage-NCP checkpoints."""
-
-    model_type = "sage_ncp"
-
-    def __init__(self, **kwargs) -> None:
-        kwargs.setdefault("architectures", ["SageNCPForCausalLM"])
-        super().__init__(**kwargs)
-
-
-class NCPQwen35V3VLConfig(PretrainedConfig):
-    model_type = "ncp_qwen35_v3_vl"
+class SageNCPVLConfig(PretrainedConfig):
+    model_type = "sage_ncp_vl"
     sub_configs = {
-        "text_config": NCPQwen35V3Config,
+        "text_config": SageNCPConfig,
         "vision_config": Qwen3VLVisionConfig,
     }
 
     def __init__(
         self,
-        text_config: NCPQwen35V3Config | dict[str, Any] | None = None,
+        text_config: SageNCPConfig | dict[str, Any] | None = None,
         vision_config: Qwen3VLVisionConfig | dict[str, Any] | None = None,
         projector_config: dict[str, Any] | None = None,
         image_token_id: int = 248056,
@@ -201,9 +191,9 @@ class NCPQwen35V3VLConfig(PretrainedConfig):
         **kwargs: Any,
     ) -> None:
         if text_config is None:
-            text_config = NCPQwen35V3Config(shift_tokens=3)
+            text_config = SageNCPConfig(shift_tokens=3)
         elif isinstance(text_config, dict):
-            text_config = NCPQwen35V3Config(**text_config)
+            text_config = SageNCPConfig(**text_config)
         if vision_config is None:
             vision_config = Qwen3VLVisionConfig(
                 out_hidden_size=text_config.hidden_size,
@@ -226,7 +216,7 @@ class NCPQwen35V3VLConfig(PretrainedConfig):
         self.vision_end_token_id = int(vision_end_token_id)
 
         kwargs.setdefault(
-            "architectures", ["NCPQwen35V3VLForConditionalGeneration"]
+            "architectures", ["SageNCPVLForConditionalGeneration"]
         )
         kwargs.setdefault("tie_word_embeddings", False)
         super().__init__(**kwargs)
@@ -282,7 +272,7 @@ class NCPQwen35V3VLConfig(PretrainedConfig):
                 f"vocab_size {text.vocab_size}"
             )
 
-    def get_text_config(self, decoder: bool = False) -> NCPQwen35V3Config:
+    def get_text_config(self, decoder: bool = False) -> SageNCPConfig:
         del decoder
         return self.text_config
 

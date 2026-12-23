@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Vision-language wrapper and multimodal processor for NCP Qwen3.5 v3.
+"""Vision-language wrapper and multimodal processor for Sage-NCP.
 
 Purpose and Design
 ------------------
 Attaches the Qwen3.5 Vision Transformer (``Qwen3_VisionTransformer`` with
-DeepStack disabled) to ``NCPQwen35V3ForCausalLM`` using input-layer token
+DeepStack disabled) to ``SageNCPForCausalLM`` using input-layer token
 embedding replacement and 1D positional embeddings (no M-RoPE). Visual features
 produced by ``embed_multimodal`` replace ``image_token_id`` and
 ``video_token_id`` embeddings inside ``embed_input_ids`` before entering the
@@ -13,24 +13,24 @@ three-tower dual-clock language backbone, so KV caching, prefix caching,
 chunked prefill, and FULL decode CUDA graphs operate identically to text-only
 execution.
 
-``NCPQwen35V3VLMultiModalProcessor`` supports both standard ``Qwen3VLProcessor``
+``SageNCPVLMultiModalProcessor`` supports both standard ``Qwen3VLProcessor``
 image/video preprocessing and optional NCP-VL Route 1 right-bottom-pad
 preprocessing declared via ``ncp_vl_image_prep`` / ``ncp_vl_video_prep`` in the
 checkpoint's preprocessor JSON files.
 
 Public Classes
 --------------
-- ``NCPQwen35V3VLProcessingInfo(Qwen3VLProcessingInfo)``:
-  Binds ``NCPQwen35V3VLConfig``, resolves optional Route 1 image/video configs,
+- ``SageNCPVLProcessingInfo(Qwen3VLProcessingInfo)``:
+  Binds ``SageNCPVLConfig``, resolves optional Route 1 image/video configs,
   and computes vision token budgets matching the active preprocessing geometry.
-- ``NCPQwen35V3VLDummyInputsBuilder(Qwen3VLDummyInputsBuilder)``:
+- ``SageNCPVLDummyInputsBuilder(Qwen3VLDummyInputsBuilder)``:
   Generates dummy image/video inputs for memory profiling and warmup.
-- ``NCPQwen35V3VLMultiModalProcessor(Qwen3VLMultiModalProcessor)``:
+- ``SageNCPVLMultiModalProcessor(Qwen3VLMultiModalProcessor)``:
   Dispatches standard Qwen3-VL or Route 1 right-bottom-pad preprocessing and
   expands image/video placeholders in ``input_ids``.
-- ``NCPQwen35V3VLForConditionalGeneration(nn.Module, SupportsMultiModal, IsHybrid)``:
+- ``SageNCPVLForConditionalGeneration(nn.Module, SupportsMultiModal, IsHybrid)``:
   Top-level multimodal model registered under architecture
-  ``NCPQwen35V3VLForConditionalGeneration`` (``model_type="ncp_qwen35_v3_vl"``).
+  ``SageNCPVLForConditionalGeneration`` (``model_type="sage_ncp_vl"``).
 
 Usage
 -----
@@ -89,7 +89,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.math_utils import cdiv, round_up
 
-from .config import NCPQwen35V3VLConfig
+from .config import SageNCPVLConfig
 from .image_prep import (
     Route1ImagePrepConfig,
     Route1VideoPrepConfig,
@@ -100,7 +100,7 @@ from .image_prep import (
     preprocess_route1_videos,
     resolve_route1_max_pixels,
 )
-from .model import NCPQwen35V3ForCausalLM
+from .model import SageNCPForCausalLM
 
 
 def _replace_single_token_placeholders(
@@ -140,9 +140,9 @@ def _extract_route1_image_max_pixels(
     return None
 
 
-class NCPQwen35V3VLProcessingInfo(Qwen3VLProcessingInfo):
-    def get_hf_config(self) -> NCPQwen35V3VLConfig:
-        return self.ctx.get_hf_config(NCPQwen35V3VLConfig)
+class SageNCPVLProcessingInfo(Qwen3VLProcessingInfo):
+    def get_hf_config(self) -> SageNCPVLConfig:
+        return self.ctx.get_hf_config(SageNCPVLConfig)
 
     def get_route1_image_config(self) -> Route1ImagePrepConfig | None:
         if not hasattr(self, "_route1_image_cfg_cache"):
@@ -312,8 +312,8 @@ class NCPQwen35V3VLProcessingInfo(Qwen3VLProcessingInfo):
         )
 
 
-class NCPQwen35V3VLDummyInputsBuilder(Qwen3VLDummyInputsBuilder):
-    info: NCPQwen35V3VLProcessingInfo
+class SageNCPVLDummyInputsBuilder(Qwen3VLDummyInputsBuilder):
+    info: SageNCPVLProcessingInfo
 
     def get_dummy_mm_data(
         self,
@@ -352,8 +352,8 @@ class NCPQwen35V3VLDummyInputsBuilder(Qwen3VLDummyInputsBuilder):
         }
 
 
-class NCPQwen35V3VLMultiModalProcessor(Qwen3VLMultiModalProcessor):
-    info: NCPQwen35V3VLProcessingInfo
+class SageNCPVLMultiModalProcessor(Qwen3VLMultiModalProcessor):
+    info: SageNCPVLProcessingInfo
 
     def _apply_hf_processor_main(
         self,
@@ -624,11 +624,11 @@ class NCPQwen35V3VLMultiModalProcessor(Qwen3VLMultiModalProcessor):
 
 
 @MULTIMODAL_REGISTRY.register_processor(
-    NCPQwen35V3VLMultiModalProcessor,
-    info=NCPQwen35V3VLProcessingInfo,
-    dummy_inputs=NCPQwen35V3VLDummyInputsBuilder,
+    SageNCPVLMultiModalProcessor,
+    info=SageNCPVLProcessingInfo,
+    dummy_inputs=SageNCPVLDummyInputsBuilder,
 )
-class NCPQwen35V3VLForConditionalGeneration(
+class SageNCPVLForConditionalGeneration(
     nn.Module, SupportsMultiModal, IsHybrid
 ):
     supports_encoder_tp_data = True
@@ -645,7 +645,7 @@ class NCPQwen35V3VLForConditionalGeneration(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         super().__init__()
-        config: NCPQwen35V3VLConfig = vllm_config.model_config.hf_config
+        config: SageNCPVLConfig = vllm_config.model_config.hf_config
         self.config = config
         self.model_config = vllm_config.model_config
         self.multimodal_config = vllm_config.model_config.get_multimodal_config()
@@ -666,31 +666,31 @@ class NCPQwen35V3VLForConditionalGeneration(
             )
 
         with self._mark_language_model(vllm_config):
-            self.language_model = NCPQwen35V3ForCausalLM(
+            self.language_model = SageNCPForCausalLM(
                 vllm_config=vllm_config,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
 
-    def get_language_model(self) -> NCPQwen35V3ForCausalLM:
+    def get_language_model(self) -> SageNCPForCausalLM:
         return self.language_model
 
     @classmethod
     def get_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[torch.dtype, ...]:
-        return NCPQwen35V3ForCausalLM.get_mamba_state_dtype_from_config(
+        return SageNCPForCausalLM.get_mamba_state_dtype_from_config(
             vllm_config
         )
 
     @classmethod
     def get_mamba_state_copy_funcs(cls, mamba_types):
-        return NCPQwen35V3ForCausalLM.get_mamba_state_copy_funcs(mamba_types)
+        return SageNCPForCausalLM.get_mamba_state_copy_funcs(mamba_types)
 
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[tuple[int, ...], ...]:
-        return NCPQwen35V3ForCausalLM.get_mamba_state_shape_from_config(
+        return SageNCPForCausalLM.get_mamba_state_shape_from_config(
             vllm_config
         )
 

@@ -20,7 +20,7 @@ On pure decode steps:
 Public Classes
 --------------
 - ``NCPConceptMLAMetadata``: Per-step attention and clock metadata consumed by
-  ``latent_mla.attend`` and ``NCPQwen35V3ForCausalLM``.
+  ``latent_mla.attend`` and ``SageNCPForCausalLM``.
 - ``NCPConceptMLAMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)``:
   - Interface: ``build(common_prefix_len, common_attn_metadata, fast_build=False) -> NCPConceptMLAMetadata``.
   - Principles: Uses a 4-slot pinned staging ring for asynchronous H2D uploads
@@ -37,7 +37,7 @@ Usage
 
     AttentionBackendEnum.register(
         "NCP_CONCEPT_MLA",
-        "vllm.models.ncp_qwen35_v3.nvidia.concept_mla.NCPConceptMLABackend",
+        "vllm.models.sage_ncp.nvidia.concept_mla.NCPConceptMLABackend",
     )
     step = get_forward_context().attn_metadata[layer_name]
 """

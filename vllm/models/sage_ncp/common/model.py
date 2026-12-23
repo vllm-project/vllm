@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""NCP Qwen3.5 v3 causal language model integrating dual-clock towers and state.
+"""Sage-NCP causal language model integrating dual-clock towers and state.
 
 Purpose and Design
 ------------------
-``NCPQwen35V3ForCausalLM`` sequences three compiled towers across two clocks:
+``SageNCPForCausalLM`` sequences three compiled towers across two clocks:
 1. ``encoder`` (8 layers, text clock, 1 state per token)
 2. ``predictor`` (16 layers, concept clock, 1 state per ``concept_stride`` tokens)
 3. ``decoder`` (8 layers, text clock, cross-attending to both published banks
@@ -23,7 +23,7 @@ sums live in per-request ``ConceptState`` accumulator slots.
 
 Public Classes
 --------------
-- ``NCPQwen35V3ForCausalLM(*, vllm_config, prefix="")``:
+- ``SageNCPForCausalLM(*, vllm_config, prefix="")``:
   - Interface:
     - ``forward(input_ids, positions, intermediate_tensors=None, inputs_embeds=None) -> torch.Tensor``:
       Computes ``[num_tokens, hidden_size]`` final hidden states.
@@ -44,7 +44,7 @@ Usage
 -----
 ::
 
-    model = NCPQwen35V3ForCausalLM(vllm_config=vllm_config, prefix="")
+    model = SageNCPForCausalLM(vllm_config=vllm_config, prefix="")
     model.load_weights(weights)
     hidden = model(input_ids, positions)
     logits = model.compute_logits(hidden)
@@ -86,7 +86,7 @@ from .mudd import MuddRoutes, bank_width
 from .tower import NCPDecoderTower, NCPEncoderTower, NCPPredictorTower
 
 
-class NCPQwen35V3ForCausalLM(nn.Module, IsHybrid):
+class SageNCPForCausalLM(nn.Module, IsHybrid):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_text_config

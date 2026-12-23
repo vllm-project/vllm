@@ -122,9 +122,8 @@ class LazyConfigDict(dict):
 _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     alpamayo2_super="Alpamayo2SuperConfig",
     bagel="BagelConfig",
-    ncp_qwen35_v3="NCPQwen35V3Config",
-    ncp_qwen35_v3_vl="NCPQwen35V3VLConfig",
     sage_ncp="SageNCPConfig",
+    sage_ncp_vl="SageNCPVLConfig",
     bailing_moe_v3_vl="BailingMoeV3VLConfig",
     beam="BeamConfig",
     chatglm="ChatGLMConfig",

@@ -69,7 +69,7 @@ from ..nvidia.ops.linear_kernels import (
     gated_rmsnorm_inplace,
     grouped_gdn_in_proj,
 )
-from .config import NCPQwen35V3Config
+from .config import SageNCPConfig
 from .mudd import effective_gamma_loader
 
 _NOCP_FI_WARMED = False
@@ -269,7 +269,7 @@ direct_register_custom_op(
 class NCPGatedDeltaNet(QwenGatedDeltaNetAttention):
     def __init__(
         self,
-        config: NCPQwen35V3Config,
+        config: SageNCPConfig,
         vllm_config: VllmConfig,
         prefix: str = "",
         concept_clock: bool = False,

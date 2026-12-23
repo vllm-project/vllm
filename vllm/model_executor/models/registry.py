@@ -182,13 +182,9 @@ _TEXT_GENERATION_MODELS = {
     "MiMoForCausalLM": ("mimo", "MiMoForCausalLM"),
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
     "MiMoV2ForCausalLM": ("mimo_v2", "MiMoV2ForCausalLM"),
-    "NCPQwen35V3ForCausalLM": (
-        "vllm.models.ncp_qwen35_v3",
-        "NCPQwen35V3ForCausalLM",
-    ),
     "SageNCPForCausalLM": (
-        "vllm.models.ncp_qwen35_v3",
-        "NCPQwen35V3ForCausalLM",
+        "vllm.models.sage_ncp",
+        "SageNCPForCausalLM",
     ),
     "NemotronForCausalLM": ("nemotron", "NemotronForCausalLM"),
     "NemotronHForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
@@ -555,9 +551,9 @@ _MULTIMODAL_MODELS = {
     "Moondream3ForCausalLM": ("moondream3", "Moondream3ForCausalLM"),
     "MossAudioModel": ("moss_audio", "MossAudioModel"),
     "HfMoondream": ("moondream3", "Moondream3ForCausalLM"),
-    "NCPQwen35V3VLForConditionalGeneration": (
-        "vllm.models.ncp_qwen35_v3",
-        "NCPQwen35V3VLForConditionalGeneration",
+    "SageNCPVLForConditionalGeneration": (
+        "vllm.models.sage_ncp",
+        "SageNCPVLForConditionalGeneration",
     ),
     "NemotronH_Nano_VL_V2": ("nano_nemotron_vl", "NemotronH_Nano_VL_V2"),
     "NemotronH_Nano_Omni_Reasoning_V3": ("nano_nemotron_vl", "NemotronH_Nano_VL_V2"),

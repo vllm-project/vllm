@@ -748,10 +748,10 @@ class LlamaNemotronVLConfig(VerifyAndUpdateConfig):
         model_config.pooler_config.seq_pooling_type = pooling_type
 
 
-class NCPQwen35V3ModelConfig(VerifyAndUpdateConfig):
+class SageNCPModelConfig(VerifyAndUpdateConfig):
     @classmethod
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
-        """Validate and configure dual-clock constraints for NCP Qwen3.5 v3."""
+        """Validate and configure dual-clock constraints for Sage-NCP."""
         model_config = vllm_config.model_config
         if vllm_config.speculative_config is not None:
             raise ValueError(
@@ -1302,9 +1302,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "LlamaNemotronVLModel": LlamaNemotronVLConfig,
     "Mamba2ForCausalLM": MambaModelConfig,
     "MambaForCausalLM": MambaModelConfig,
-    "NCPQwen35V3ForCausalLM": NCPQwen35V3ModelConfig,
-    "NCPQwen35V3VLForConditionalGeneration": NCPQwen35V3ModelConfig,
-    "SageNCPForCausalLM": NCPQwen35V3ModelConfig,
+    "SageNCPForCausalLM": SageNCPModelConfig,
+    "SageNCPVLForConditionalGeneration": SageNCPModelConfig,
     "MiniMaxM3SparseForConditionalGeneration": (
         MiniMaxM3SparseForConditionalGenerationConfig
     ),

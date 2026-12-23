@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Route 1 right-bottom-pad image and video preprocessing for NCP Qwen3.5 v3 VL.
+"""Route 1 right-bottom-pad image and video preprocessing for Sage-NCP VL.
 
 Purpose and Design
 ------------------
