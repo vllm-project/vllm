@@ -512,6 +512,7 @@ def _platform(monkeypatch, *, rocm, capability=100, gfx950=True):
     platform = SimpleNamespace(
         is_rocm=lambda: rocm,
         is_cuda=lambda: not rocm,
+        is_xpu=lambda: False,
         is_device_capability_family=Mock(
             side_effect=lambda family: capability // 10 == family // 10
         ),

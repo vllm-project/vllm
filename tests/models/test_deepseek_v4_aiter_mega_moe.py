@@ -503,6 +503,9 @@ def test_get_runtime_passes_routed_and_slots(monkeypatch):
     calls = []
 
     class FakeMegaMoEV2:
+        # get_runtime() logs the stage-2 transport its bundle plan resolved to.
+        _bundle_plan = SimpleNamespace(entries=())
+
         def __init__(self, **kwargs):
             calls.append(kwargs)
 
