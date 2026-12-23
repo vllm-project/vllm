@@ -18,8 +18,8 @@ use crate::error::ErrorKind;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::renderer::deepseek_v41::DeepSeekV41ChatRenderer;
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, assert_tool_search_keeps_prompt_prefix, fixture_chat_request, tool,
-    tool_search_request,
+    FixtureRequestOptions, assert_tool_declaration_lists_tools_up_front,
+    assert_tool_search_keeps_prompt_prefix, fixture_chat_request, tool, tool_search_request,
 };
 use crate::request::{
     ChatContentPart, ChatMessage, ChatRequest, ChatToolChoice, GenerationPromptMode,
@@ -103,7 +103,7 @@ fn renders_developer_tools_like_deepseek_recipe() {
 #[test]
 fn historical_developer_stays_as_user_content() {
     let request = thinking_request(vec![
-        ChatMessage::developer("old instruction", None),
+        ChatMessage::developer("old instruction"),
         ChatMessage::assistant_blocks(vec![
             AssistantContentBlock::Reasoning {
                 text: "old reasoning".to_string(),
@@ -128,7 +128,7 @@ fn historical_developer_stays_as_user_content() {
 fn developer_joins_adjacent_user_content() {
     let request = thinking_request(vec![
         ChatMessage::user("old question"),
-        ChatMessage::developer("old instruction", None),
+        ChatMessage::developer("old instruction"),
         ChatMessage::assistant_text("old answer"),
         ChatMessage::user("next question"),
     ]);
@@ -147,7 +147,7 @@ fn last_developer_opens_assistant_turn() {
     let request = thinking_request(vec![
         ChatMessage::user("old question"),
         ChatMessage::assistant_text("old answer"),
-        ChatMessage::developer("latest instruction", None),
+        ChatMessage::developer("latest instruction"),
     ]);
 
     let rendered = render_request(&request);
@@ -187,7 +187,10 @@ fn empty_developer_renders_nothing() {
                 ResolvedToolContext::new(&request.messages, vec![], None, true).unwrap();
             render_request(&request)
         };
-        let developer = ChatMessage::developer("", tools.clone());
+        let developer = match tools.clone() {
+            Some(tools) => ChatMessage::tool_declaration(tools),
+            None => ChatMessage::developer(""),
+        };
 
         let rendered = render(vec![developer.clone(), ChatMessage::user("question")]);
         assert!(
@@ -217,12 +220,12 @@ fn empty_developer_renders_nothing() {
     }
 }
 
-/// Dropping a tools-only developer message keeps the opener of the assistant
+/// Dropping a tool declaration without text keeps the opener of the assistant
 /// turn after it, whether it follows the tool preamble or another assistant
 /// turn, and its tools stay before the turns even when a later system message
 /// exists.
 #[test]
-fn dropped_developer_keeps_turn_boundaries_and_tool_placement() {
+fn dropped_tool_declaration_keeps_turn_boundaries_and_tool_placement() {
     let lookup = tool("lookup", "Look up", json!({"type": "object"}), false);
     let render = |messages: Vec<ChatMessage>| {
         let mut request = thinking_request(messages);
@@ -236,7 +239,7 @@ fn dropped_developer_keeps_turn_boundaries_and_tool_placement() {
     };
 
     let rendered = render(vec![
-        ChatMessage::developer("", Some(vec![lookup.clone()])),
+        ChatMessage::tool_declaration(vec![lookup.clone()]),
         ChatMessage::assistant_text("HELLO"),
         ChatMessage::user("question"),
     ]);
@@ -248,7 +251,7 @@ fn dropped_developer_keeps_turn_boundaries_and_tool_placement() {
     let rendered = render(vec![
         ChatMessage::user("ask"),
         ChatMessage::assistant_text("ONE"),
-        ChatMessage::developer("", Some(vec![lookup.clone()])),
+        ChatMessage::tool_declaration(vec![lookup.clone()]),
         ChatMessage::assistant_text("TWO"),
         ChatMessage::user("ask"),
     ]);
@@ -259,7 +262,7 @@ fn dropped_developer_keeps_turn_boundaries_and_tool_placement() {
 
     let rendered = render(vec![
         ChatMessage::user("ask"),
-        ChatMessage::developer("", Some(vec![lookup])),
+        ChatMessage::tool_declaration(vec![lookup]),
         ChatMessage::assistant_text("answer"),
         ChatMessage::system("LATER"),
         ChatMessage::user("ask"),
@@ -275,21 +278,18 @@ fn dropped_developer_keeps_turn_boundaries_and_tool_placement() {
     );
 }
 
-/// A developer message with tools and no text renders nothing at its
-/// position: its tools are listed up front with the request tools.
+/// A tool declaration without text renders nothing at its position: its
+/// tools are listed up front with the request tools.
 #[test]
-fn developer_tools_join_up_front_tool_list() {
+fn declared_tools_join_up_front_tool_list() {
     let messages = vec![
         ChatMessage::user("question"),
-        ChatMessage::developer(
-            "",
-            Some(vec![tool(
-                "lookup",
-                "Look up",
-                json!({"type": "object"}),
-                false,
-            )]),
-        ),
+        ChatMessage::tool_declaration(vec![tool(
+            "lookup",
+            "Look up",
+            json!({"type": "object"}),
+            false,
+        )]),
     ];
     let mut request = thinking_request(messages);
     request.tool_context = ResolvedToolContext::new(&request.messages, vec![], None, true).unwrap();
@@ -936,7 +936,7 @@ fn last_merged_tool_result_omits_generation_prompt_when_disabled() {
 
 #[test]
 fn last_developer_omits_generation_prompt_when_disabled() {
-    let mut request = thinking_request(vec![ChatMessage::developer("latest instruction", None)]);
+    let mut request = thinking_request(vec![ChatMessage::developer("latest instruction")]);
     request.chat_options.generation_prompt_mode = GenerationPromptMode::NoGenerationPrompt;
 
     let rendered = render_request(&request);
@@ -988,6 +988,11 @@ fn tool_references_to_unlisted_tools_render_as_schema_lines() {
         get_weather
         get_time"#]]
     .assert_eq(result);
+}
+
+#[test]
+fn tool_declaration_text_renders_as_its_message() {
+    assert_tool_declaration_lists_tools_up_front(render_request);
 }
 
 /// A tool that a search loaded is not listed up front, so the prompt before
