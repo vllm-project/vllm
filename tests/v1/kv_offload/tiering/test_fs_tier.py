@@ -1642,15 +1642,54 @@ def test_gdn_canonical_fs_cross_tp_promotion(
             n_read_threads=2,
             n_write_threads=2,
         ),
-        alloc_tensor_fn=lambda n, size: _page_aligned_zero_tensor(
-            n, size, torch.uint8
-        ),
+        alloc_tensor_fn=lambda n, size: _page_aligned_zero_tensor(n, size, torch.uint8),
         writer_tp=writer_tp,
         reader_tp=reader_tp,
         manager_lock=manager_lock,
         target_keys=[key(50), key(51)],
         expected=expected,
     )
+
+
+@pytest.mark.parametrize("writer_scale,reader_scale", [(1, 2), (2, 1)])
+def test_gdn_fs_incompatible_row_is_a_miss(tmp_path, writer_scale, reader_scale):
+    """An incompatible reader must not consume or invalidate a writer's file."""
+
+    def make_tier(tp, scale):
+        config = make_gdn_offloading_spec(tp).config
+        # Smaller logical sizes can round to the same physical row.
+        row_bytes = TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT * scale
+        spec = TieringOffloadingSpec(
+            replace(config, worker_kv_bytes_per_block=row_bytes // tp)
+        )
+        assert spec.kv_bytes_per_chunk == row_bytes
+        buffer = _page_aligned_zero_tensor(1, spec.kv_bytes_per_chunk, torch.uint8)
+        return FileSystemTierManager(
+            offloading_spec=spec,
+            parent_ctx=_parent_ctx(memoryview(buffer.numpy())),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            n_read_threads=1,
+            n_write_threads=1,
+        )
+
+    keys = [key(63)]
+    writer = make_tier(2, writer_scale)
+    try:
+        writer.submit_store(make_job(1, keys, [0]))
+        (result,) = drain(writer)
+        assert result.success
+        path = Path(writer.file_mapper.get_file_name(keys[0]))
+        stored = path.read_bytes()
+    finally:
+        writer.shutdown()
+
+    reader = make_tier(4, reader_scale)
+    try:
+        assert lookup_and_wait(reader, keys) == [LookupResult.MISS]
+        assert path.read_bytes() == stored
+    finally:
+        reader.shutdown()
 
 
 def test_gdn_canonical_fs_reports_writer_tp(tmp_path):
