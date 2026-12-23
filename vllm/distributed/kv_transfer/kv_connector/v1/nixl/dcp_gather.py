@@ -198,18 +198,28 @@ class GatherRegion:
 class DirectRegion:
     """A head-sharded, non-DCP attention region (e.g. a GQA draft).
 
-    The prefill page holds every KV head of `sub_blocks` local blocks, heads
-    outermost, so this rank's head of local sub-block `k` is one contiguous
-    range: read directly, no staging.
+    Pages are `[heads, tokens, content]`. The prefill page holds every KV head of
+    `sub_blocks` local blocks, so each of this rank's `heads` heads of local
+    sub-block `k` is one contiguous range of the prefill page: read directly, one
+    descriptor per (sub-block, head), no staging. With more than one head per
+    rank the heads' ranges are not adjacent (each head spans all the prefill
+    page's tokens), so one range per sub-block would mix up heads and tokens.
     """
 
     remote_pos: int
     local_region: int
     sub_blocks: int  # local blocks per prefill block
-    remote_head_addr: int  # this rank's head slice of prefill block 0
+    remote_head_addr: int  # this rank's first head in prefill block 0
     remote_page_stride: int
     remote_num_blocks: int
     local_page_len: int
+    heads: int = 1  # this rank's KV heads per page
+    remote_head_stride: int = 0  # bytes between heads in a prefill page
+
+    @property
+    def head_len(self) -> int:
+        """Bytes of one head in one local block (and one prefill sub-block)."""
+        return self.local_page_len // self.heads
 
 
 # Columns of a region row of the scatter kernel (int64): staging address of
@@ -636,6 +646,19 @@ class DcpGather:
             )
         return True
 
+    def _local_kv_heads(self, local_region: int) -> int:
+        """KV heads per page of a local attention region (this rank's share)."""
+        heads = {
+            getattr(self.worker._layer_specs.get(name), "num_kv_heads", None)
+            for name in self.worker.region_members[local_region]
+        }
+        if len(heads) != 1 or None in heads:
+            raise NotImplementedError(
+                f"Region {self.worker.region_names[local_region]}: no single KV head "
+                f"count among its layers ({sorted(map(str, heads))})"
+            )
+        return int(heads.pop())
+
     def _gather_page_layout(self, local_region: int) -> PageLayout:
         """Byte order of the tokens in a local attention page."""
         page_len = self.worker.block_len_per_layer[local_region]
@@ -742,17 +765,25 @@ class DcpGather:
                         f"{remote_len} bytes is not {self.worker.dcp_size} blocks x "
                         f"{tp_ratio} heads of {local_len}-byte local pages"
                     )
-                head_len = remote_len // tp_ratio
+                heads = self._local_kv_heads(local)
+                if local_len % heads:
+                    raise NotImplementedError(
+                        f"Region {self.worker.region_names[local]}: {local_len}-byte "
+                        f"pages do not split into {heads} KV heads"
+                    )
+                rank_len = remote_len // tp_ratio  # this rank's heads, all tokens
                 direct.append(
                     DirectRegion(
                         remote_pos=pos,
                         local_region=local,
                         sub_blocks=self.worker.dcp_size,
                         remote_head_addr=geometry.base_addrs[pos]
-                        + (self.worker.tp_rank % tp_ratio) * head_len,
+                        + (self.worker.tp_rank % tp_ratio) * rank_len,
                         remote_page_stride=geometry.block_strides[pos],
                         remote_num_blocks=geometry.region_num_blocks[pos],
                         local_page_len=local_len,
+                        heads=heads,
+                        remote_head_stride=rank_len // heads,
                     )
                 )
                 continue
@@ -821,16 +852,18 @@ class DcpGather:
                     local_bases = self.worker.kv_caches_base_addr[
                         self.worker.engine_id
                     ][self.worker.tp_rank]
+                    # Per region and head h: head h of every local block.
                     direct_rows = np.array(
                         [
                             [
-                                local_bases[d.local_region],
-                                d.local_page_len,
+                                local_bases[d.local_region] + h * d.head_len,
+                                d.head_len,
                                 self.worker.device_id,
                                 self.worker.block_stride_per_layer[d.local_region],
                                 self.worker.region_num_blocks[d.local_region],
                             ]
                             for d in direct
+                            for h in range(d.heads)
                         ],
                         dtype=np.uint64,
                     )
@@ -845,7 +878,7 @@ class DcpGather:
                         [
                             0,
                             *(
-                                self.worker.region_num_blocks[d.local_region]
+                                d.heads * self.worker.region_num_blocks[d.local_region]
                                 for d in direct[:-1]
                             ),
                         ],
@@ -889,19 +922,22 @@ class DcpGather:
                 [0, *(r.remote_num_blocks for r in regions[:-1])], dtype=np.int64
             )
             if direct:
-                # Per region, sub-block k of prefill block j is desc
-                # offset + k * num_blocks + j.
+                # Per region, head h of sub-block k of prefill block j is desc
+                # offset + (k * heads + h) * num_blocks + j.
                 direct_remote_rows = np.array(
                     [
                         [
-                            d.remote_head_addr + k * d.local_page_len,
-                            d.local_page_len,
+                            d.remote_head_addr
+                            + h * d.remote_head_stride
+                            + k * d.head_len,
+                            d.head_len,
                             geometry.device_id,
                             d.remote_page_stride,
                             d.remote_num_blocks,
                         ]
                         for d in direct
                         for k in range(d.sub_blocks)
+                        for h in range(d.heads)
                     ],
                     dtype=np.uint64,
                 )
@@ -913,7 +949,13 @@ class DcpGather:
                     )
                 )
                 self._gather_direct_remote_offsets[engine_id] = np.cumsum(
-                    [0, *(d.sub_blocks * d.remote_num_blocks for d in direct[:-1])],
+                    [
+                        0,
+                        *(
+                            d.sub_blocks * d.heads * d.remote_num_blocks
+                            for d in direct[:-1]
+                        ),
+                    ],
                     dtype=np.int64,
                 )
             self.direct[engine_id] = direct
@@ -1026,15 +1068,19 @@ class DcpGather:
         local_ids: list[int] = []
         remote_ids: list[int] = []
         for r, (region, region_items) in enumerate(zip(direct, items)):
+            local_num_blocks = self.worker.region_num_blocks[region.local_region]
             for local_block, sub_block, remote_block in region_items:
-                local_ids.append(
-                    int(self._gather_direct_local_offsets[r]) + local_block
-                )
-                remote_ids.append(
-                    int(remote_offsets[r])
-                    + sub_block * region.remote_num_blocks
-                    + remote_block
-                )
+                for h in range(region.heads):
+                    local_ids.append(
+                        int(self._gather_direct_local_offsets[r])
+                        + h * local_num_blocks
+                        + local_block
+                    )
+                    remote_ids.append(
+                        int(remote_offsets[r])
+                        + (sub_block * region.heads + h) * region.remote_num_blocks
+                        + remote_block
+                    )
         handle = None
         try:
             handle = self.worker.nixl_wrapper.make_prepped_xfer(

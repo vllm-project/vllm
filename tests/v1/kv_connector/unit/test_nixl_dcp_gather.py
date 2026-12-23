@@ -409,3 +409,166 @@ def test_pairs_with_a_tp1_prefill_of_dcp_blocks():
 def test_pairs_with_rejects_an_unsupported_prefill(kwargs, reason):
     with pytest.raises(NotImplementedError, match=reason):
         _pairing(**kwargs)
+
+
+# A long prompt with a sliding-window group: 3 x 11264 + 2000 tokens, a DCP-8
+# decode of block size 1408 (prefill block 11264) and a 2048-token window. The
+# window covers request blocks 23-25 of the decode, i.e. sub-blocks 7, 0 and 1
+# of prefill blocks 2 and 3.
+_LONG = 3 * 11264 + 2000
+_LONG_ITEMS = [(80, 7, 7), (81, 0, 9), (82, 1, 9)]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "num_tokens, local, remote, start, expected",
+    [
+        # One prefill block: front and tail pairing agree.
+        (100, [5], [20], 0, [(5, 0, 20)]),
+        # A local prefix hit drops the cached head of the local list.
+        (5000, [11, 12, 13], [20], 1, [(11, 1, 20), (12, 2, 20), (13, 3, 20)]),
+        # Whole lists, out-of-window blocks null.
+        (_LONG, [0] * 23 + [80, 81, 82], [0, 0, 7, 9], 0, _LONG_ITEMS),
+        # In-window tails only (`get_exchange_clipped_blocks`): the lists no
+        # longer start at the first token.
+        (_LONG, [80, 81, 82], [0, 7, 9], 0, _LONG_ITEMS),
+        (_LONG, [80, 81, 82], [7, 9], 0, _LONG_ITEMS),
+        # A local block with no prefill block is left out, not read from
+        # another block.
+        (_LONG, [80, 81, 82], [9], 0, _LONG_ITEMS[1:]),
+        # Without the token count, the lists are paired from the front.
+        (None, [0] * 23 + [80, 81, 82], [0, 0, 7, 9], 0, _LONG_ITEMS),
+    ],
+)
+def test_direct_blocks_pair_from_the_last_token(
+    num_tokens, local, remote, start, expected
+):
+    """A non-DCP group (e.g. a sliding-window draft) pairs local block i with
+    sub-block i % DCP of prefill block i // DCP, counted from the request's
+    last token: never the null block 0, whose bytes are another group's."""
+    worker = MagicMock(dcp_size=8)
+    worker.kv_cache_config.transfer_groups = [MagicMock(block_size=1408)]
+    items = NixlPullConnectorWorker._gather_direct_items(
+        worker,  # type: ignore[arg-type]
+        0,
+        local,
+        remote,
+        start,
+        num_tokens,
+    )
+    assert items == expected
+
+
+class _ByteNixl:
+    """NIXL over one byte array: descriptors are (offset, length) ranges."""
+
+    def __init__(self, mem: np.ndarray):
+        self.mem = mem
+        self.lists: dict[int, list[tuple[int, int]]] = {}
+
+    def get_reg_descs(self, *args, **kwargs):
+        return object()
+
+    def register_memory(self, *args, **kwargs):
+        pass
+
+    def prep_xfer_dlist(self, agent, rows, mem_type=None):
+        handle = len(self.lists)
+        self.lists[handle] = [
+            (int(addr) + i * int(stride), int(length))
+            for addr, length, _, stride, num_blocks in rows
+            for i in range(int(num_blocks))
+        ]
+        return handle
+
+    def make_prepped_xfer(self, op, local_handle, local_ids, remote_handle, ids):
+        assert op == "READ" and len(local_ids) == len(ids)
+        for local_id, remote_id in zip(local_ids, ids):
+            (dst, n), (src, m) = (
+                self.lists[local_handle][local_id],
+                self.lists[remote_handle][remote_id],
+            )
+            assert n == m
+            self.mem[dst : dst + n] = self.mem[src : src + m]
+        return object()
+
+    def transfer(self, handle):
+        pass
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("total_heads", [8, 16])
+def test_direct_read_copies_each_of_the_ranks_heads(monkeypatch, total_heads):
+    """A TP8 x DCP8 decode rank holds `total_heads / 8` KV heads of a direct
+    region: its pages are [heads, tokens, content], the TP1 prefill's
+    [total_heads, 8 x tokens, content]. Every local (head, token) gets the
+    prefill's (rank's head, token) of its sub-block, also with 2 heads per
+    rank, whose ranges in the prefill page are not adjacent."""
+    tp, dcp, rank, tokens, content, remote_blocks = 8, 8, 3, 4, 5, 3
+    heads = total_heads // tp
+    remote_len = total_heads * dcp * tokens * content
+    local_len = heads * tokens * content
+    local_blocks = remote_blocks * dcp
+    local_base = remote_len * remote_blocks
+    mem = np.zeros(local_base + local_len * local_blocks, dtype=np.uint8)
+    # Prefill cell (block, head, token) = [block, head, token, 0xA5, 0xA5].
+    prefill = mem[:local_base].reshape(remote_blocks, total_heads, dcp * tokens, 5)
+    prefill[...] = 0xA5
+    prefill[..., 0] = np.arange(remote_blocks)[:, None, None]
+    prefill[..., 1] = np.arange(total_heads)[None, :, None]
+    prefill[..., 2] = np.arange(dcp * tokens)[None, None, :]
+
+    layer = "draft.layers.0.attn"
+    spec = MagicMock(num_kv_heads=heads)
+    worker = MagicMock(
+        tp_rank=rank,
+        dcp_size=dcp,
+        device_id=0,
+        engine_id="decode",
+        kv_cache_layout="BLHNC",
+        num_regions=1,
+        region_names=[layer],
+        region_members=[[layer]],
+        _layer_specs={layer: spec},
+        block_len_per_layer=[local_len],
+        block_stride_per_layer=[local_len],
+        region_num_blocks=[local_blocks],
+        kv_caches_base_addr={"decode": {rank: [local_base]}},
+        _group_region_indices=[[0]],
+        _ssm_region_indices=set(),
+        _ple_region_index=None,
+        nixl_wrapper=_ByteNixl(mem),
+        _registered_descs=[],
+        _recving_transfers={"req": []},
+        _TRANSFER_MODE="pull",
+    )
+    worker.kv_cache_config.transfer_groups = [MagicMock(dcp_sharded=False)]
+    worker.transfer_topo.tp_ratio.return_value = tp
+
+    def reserve(self):
+        self._reserved_staging = torch.empty(0, dtype=torch.uint8)
+
+    monkeypatch.setattr(DcpGather, "_reserve_buffers", reserve)
+    gather = DcpGather(worker, DcpGatherConfig(enabled=True, owner=False))
+    geometry = dcp_gather.GatherRemoteGeometry(
+        base_addrs=[0],
+        block_lens=[remote_len],
+        block_strides=[remote_len],
+        region_num_blocks=[remote_blocks],
+        device_id=0,
+        kv_cache_layout="BLHNC",
+    )
+    pairs = MagicMock(partner=[0], remote_ssm_regions=None, remote_ple_region=None)
+    gather.setup_remote("prefill", "prefill-agent", geometry, pairs, "VRAM")
+    # Sub-block k of prefill block j lands in local block j * DCP + k.
+    items = [(j * dcp + k, k, j) for j in range(remote_blocks) for k in range(dcp)]
+    assert gather.post_direct("req", "prefill", 0, [items])
+
+    local = mem[local_base:].reshape(local_blocks, heads, tokens, 5)
+    expected = np.full_like(local, 0xA5)
+    for j in range(remote_blocks):
+        for k in range(dcp):
+            expected[j * dcp + k, ..., 0] = j
+            expected[j * dcp + k, ..., 1] = (rank * heads + np.arange(heads))[:, None]
+            expected[j * dcp + k, ..., 2] = k * tokens + np.arange(tokens)
+    np.testing.assert_array_equal(local, expected)
