@@ -6,15 +6,15 @@ rank), with varying sizes and stages that take turns lagging behind, the last
 stage's broadcast reaches every other stage intact (CUDA), and every rank makes
 the same transport choice when one rank cannot set it up. A receiving stage that
 pads the batch differently re-splits each TP rank's sequence-parallel rows, and
-both transports carry sequence-parallel and whole tensors side by side.
+both transports carry sequence-parallel and whole tensors side by side. Without
+copy engines, the broadcast runs on the PP broadcast group.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
 re-initializes the distributed environment, so the startup cost is paid once
 per file instead of once per scenario. Sharing workers across tests requires
 one process for the whole file, hence the plain marks of `multi_gpu_marks`
-instead of `multi_gpu_test` (which forks per test, and a forked child cannot
-use the parent's Ray connection).
+instead of `multi_gpu_test`, which starts a new process per test.
 """
 
 import os
@@ -32,6 +32,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.distributed.pp_transport import (
+    NcclBroadcast,
     NcclTransport,
     PPTransport,
     create_pp_transport,
@@ -143,15 +144,15 @@ class PPTransportWorker:
                     sequence_parallel=True,
                 )(MAX_ROWS, torch.bfloat16, "cuda")
             specs = intermediate_tensor_specs(persistent, frozenset({"hidden_states"}))
-            # NCCL carries no broadcasts here, nor does ROCm's SDMA transport.
-            broadcast = None
             chain: PPTransport
             if transport == "nccl":
                 chain = NcclTransport(pp_group, specs)
+                broadcast = NcclBroadcast(BROADCASTS["tokens"], torch.device("cuda"))
             else:
                 engines = CopyEngineTransport(
                     _config(tp_size), pp_group, persistent, specs, BROADCASTS
                 )
+                # ROCm's SDMA transport carries no broadcasts.
                 broadcast = engines.broadcasts.get("tokens")
                 chain = engines
 
@@ -382,8 +383,7 @@ def _shutdown_pool():
 
 
 def _multi_gpu(*, num_gpus: int):
-    """`multi_gpu_test` without the per-test fork, so the tests share one
-    process and can share the Ray workers."""
+    """Apply the GPU marks while sharing the Ray workers across tests."""
 
     def wrap(f):
         for mark in reversed(multi_gpu_marks(num_gpus=num_gpus)):
