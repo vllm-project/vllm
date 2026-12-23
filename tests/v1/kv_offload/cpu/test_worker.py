@@ -1474,3 +1474,47 @@ def test_compact_groups_roundtrip_after_slot_reuse(default_vllm_config, layout):
         torch.testing.assert_close(packed, expected, rtol=0, atol=0)
     finally:
         worker.shutdown()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not cuda_module.HAS_TRITON,
+    reason="CUDA DMA and Triton selection",
+)
+@pytest.mark.parametrize(("page", "num_refs"), [(16 * 1024, 2), (32 * 1024, 1)])
+@torch.inference_mode()
+def test_grouped_copies_preserve_small_pages_and_gaps(
+    default_vllm_config, page, num_refs
+):
+    """Only the first group's pages are adjacent. Its merge must not shift
+    the second group's device pointers or copy the gap between its pages."""
+    packed = torch.randint(1, 100, (16, 3 * page), dtype=torch.int8, device=DEVICES[0])
+    caches = CanonicalKVCaches(
+        [CanonicalKVCacheTensor(t, page) for t in packed.split(page, dim=1)],
+        [[CanonicalKVCacheRef(i, page) for i in ids] for ids in ((0, 1), (0, 2))],
+    )
+    endpoint = LocalCPUEndpoint(
+        kv_caches=caches,
+        blocks_per_chunk=1,
+        num_cpu_chunks=8,
+        group_slot_bytes=2 * page,
+    )
+    worker = CPUOffloadingWorker(endpoint)
+    try:
+        assert [len(g) for g in endpoint.layer_refs_per_group] == [num_refs, 2]
+        before = packed.clone()
+        host = CPULoadStoreSpec(list(range(8)))
+        src = GPULoadStoreSpec(list(range(8)), [4, 4], [0, 0])
+        dst = GPULoadStoreSpec(list(range(8, 16)), [4, 4], [0, 0])
+        assert worker.submit_store(1, resolve_device_pointers(src, caches), host)
+        worker.wait({1})
+        assert worker.submit_load(2, host, resolve_device_pointers(dst, caches))
+        worker.wait({2})
+        done = worker.get_finished()
+        assert {r.job_id for r in done if r.success} == {1, 2}
+        assert all(r.transfer_size == 16 * page for r in done)
+        before[8:12, : 2 * page] = before[:4, : 2 * page]
+        before[12:, :page] = before[4:8, :page]
+        before[12:, 2 * page :] = before[4:8, 2 * page :]
+        torch.testing.assert_close(packed, before, rtol=0, atol=0)
+    finally:
+        worker.shutdown()

@@ -196,6 +196,13 @@ class CudaRuntime(DeviceRuntime):
         chunk = min(triton.next_power_of_2(max(page_sizes)), 8192)
         return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk)
 
+    def prefer_contiguous_loads(
+        self, host_memory_is_pinned: bool, page_sizes: Sequence[int]
+    ) -> bool:
+        # Keep small pages on the Triton path instead of promoting them to DMA.
+        copy_fn = self._select_copy_fn(False, host_memory_is_pinned, page_sizes)
+        return copy_fn is ops.swap_blocks_batch
+
     def create_copy_engine(
         self,
         *,

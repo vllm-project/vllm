@@ -36,6 +36,31 @@ MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
 MIN_HOST_REGISTER_SAVED_BYTES = 3 * 1024**2
 
 
+def _contiguous_group(
+    kv_caches: CanonicalKVCaches, refs: list[CanonicalKVCacheRef]
+) -> list[CanonicalKVCacheRef]:
+    """The first device pointer can cover a group only for adjacent payloads."""
+    if len(refs) < 2:
+        return refs
+    first = kv_caches.tensors[refs[0].tensor_idx].tensor
+    if not first.numel() or first.stride(1) != 1:
+        return refs
+    size = 0
+    for ref in refs:
+        tensor = kv_caches.tensors[ref.tensor_idx].tensor
+        if (
+            tensor.untyped_storage().data_ptr() != first.untyped_storage().data_ptr()
+            or tensor.shape[0] != first.shape[0]
+            or tensor.stride() != first.stride()
+            or tensor.data_ptr() != first.data_ptr() + size
+        ):
+            return refs
+        size += ref.page_size_bytes
+    if size > first.stride(0):
+        return refs
+    return [CanonicalKVCacheRef(refs[0].tensor_idx, size)]
+
+
 def _canonical_block_sizes(
     layer_refs_per_group: list[list[CanonicalKVCacheRef]], num_tensors: int
 ) -> list[int]:
@@ -191,10 +216,25 @@ class LocalCPUEndpoint(CPUEndpoint):
             self._host_memory_is_pinned = self._pin_memory and (
                 mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
             )
+            self._page_sizes = [
+                r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
+            ]
             if group_slot_bytes is not None:
+                # Multi-block rows interleave blocks differently on the two sides.
+                combine = (
+                    blocks_per_chunk == 1
+                    and not canonical_layout
+                    and self._runtime.prefer_contiguous_loads(
+                        self._host_memory_is_pinned, self._page_sizes
+                    )
+                )
                 slot = self._allocate_rows(num_cpu_chunks, group_slot_bytes)
                 self._layer_refs = []
                 for refs in kv_caches.group_data_refs:
+                    # Device pointers stay in ref-major order. A merged group
+                    # consumes only the first vector of block addresses.
+                    if combine:
+                        refs = _contiguous_group(kv_caches, refs)
                     # Device spans can alias across groups. Each CPU group
                     # starts at the slot origin and has its own page strides.
                     offset = 0
@@ -224,9 +264,6 @@ class LocalCPUEndpoint(CPUEndpoint):
                     for size in sizes
                 ]
             self._cpu_rows = [TensorRows.of(t) for t in self._cpu_tensors]
-            self._page_sizes = [
-                r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
-            ]
         except Exception:
             self.abort_startup_cleanup()
             raise
