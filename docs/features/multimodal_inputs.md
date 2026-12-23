@@ -298,7 +298,9 @@ print("caption:", caption_out)
 You can pass a list of NumPy arrays directly to the `'video'` field of the multi-modal dictionary
 instead of using multi-image input.
 
-Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown in this example using Qwen2.5-VL:
+Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown in this example using Qwen2.5-VL.
+When `mm_device_do_normalize` is enabled (the default for models that support it), the arrays and tensors must be `uint8`.
+`qwen_vl_utils` returns `float32` frames, so the example turns it off:
 
 ??? code
 
@@ -314,6 +316,7 @@ Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown 
         model=model_path,
         enforce_eager=True,
         limit_mm_per_prompt={"video": 1},
+        mm_device_do_normalize=False,
     )
 
     sampling_params = SamplingParams(max_tokens=1024)
@@ -345,7 +348,9 @@ Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown 
         add_generation_prompt=True,
     )
 
-    image_inputs, video_inputs = process_vision_info(messages)
+    image_inputs, video_inputs = process_vision_info(
+        messages, return_video_metadata=True
+    )
     mm_data = {}
     if video_inputs is not None:
         mm_data["video"] = video_inputs
@@ -933,12 +938,13 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
 
 **PyNvVideoCodec-specific parameters:**
 
-- `hw_decoders`: Maximum number of concurrent hardware decoder slots retained
-  by each API server process. It must be a positive integer and defaults to `2`,
-  which is the recommended starting point for concurrent video workloads.
-  Because vLLM reserves GPU memory for these slots at startup, this value cannot
-  be overridden per request. Benchmark before increasing it because each
-  additional slot increases the GPU memory reservation.
+- `hw_decoders`: Maximum number of concurrent hardware decoders retained by
+  each API server process. By default, vLLM queries the GPU's NVDEC engine
+  count at startup and divides it among the API servers, rounded up and at
+  least 1 per server; for example, 4 per server on an H100 (7 engines) with 2
+  API servers. Set a positive integer to override it. Because vLLM reserves GPU
+  memory for these decoders at startup, this value cannot be overridden per
+  request.
 - `keyframe_sampling`: Unset by default, which keeps uniform sampling. Set it
   to `"nearest"` to replace each uniform frame position with the closest
   keyframe, keeping distinct frames in chronological order; if a video has too
@@ -953,10 +959,15 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
   1.1 GiB at 3840×2160.
 
 ```bash
-# Example: explicitly use the recommended 2 hardware decoders
+# Example: use 4 hardware decoders in each API server
 vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
-  --media-io-kwargs '{"video": {"backend": "pynvvideocodec", "hw_decoders": 2}}'
+  --media-io-kwargs '{"video": {"backend": "pynvvideocodec", "hw_decoders": 4}}'
 ```
+
+Each API server also preprocesses its decoded videos (for example, resizing
+frames), one request at a time with `OMP_NUM_THREADS` PyTorch threads (1 if
+unset). If preprocessing rather than decoding limits throughput, increase
+`--api-server-count` or `OMP_NUM_THREADS`.
 
 To sample the keyframes nearest to the uniform frame positions:
 
@@ -1178,7 +1189,10 @@ vLLM decodes image bytes with one of these backends:
 | Backend | Description |
 | --- | --- |
 | `pil` (default) | Pillow, returns PIL images |
-| `torchcodec` | TorchCodec for JPEG, PNG, WebP and AVIF, returning CHW `uint8` tensors; Pillow for everything else |
+| `torchcodec` | TorchCodec for eligible JPEG, PNG, and WebP images, returning CHW `uint8` tensors. Other supported images use Pillow. |
+
+Both backends use the same image format allowlist. AVIF, BLP, and ICO images
+are rejected before decoding.
 
 ```bash
 vllm serve Qwen/Qwen2.5-VL-7B-Instruct \
