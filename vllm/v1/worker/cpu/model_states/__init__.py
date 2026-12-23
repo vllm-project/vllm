@@ -25,6 +25,11 @@ def resolve_model_state_cls(
 ) -> type[ModelState]:
     # Custom model states are GPU-owned until a CPU implementation is provided.
     if hasattr(model, "get_model_state_cls"):
+        # TODO: Add `current_platform.uses_standalone_cpu_model_runner()` guard
+        # to other models' `get_model_state_cls()` in follow-up PRs.
+        cls = model.get_model_state_cls()
+        if issubclass(cls, ModelState):
+            return cls
         raise ValueError(
             f"Custom model state from {type(model).__name__} is not supported "
             "by CPU Model Runner V2 without Triton."

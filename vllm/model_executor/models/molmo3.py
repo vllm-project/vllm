@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 from collections.abc import Iterable, Mapping, Sequence
+from functools import cached_property
 from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
@@ -61,11 +62,18 @@ from vllm.multimodal.video import (
     VideoSourceMetadata,
     VideoTargetMetadata,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.molmo3 import Molmo3AdapterConfig, Molmo3Config
 from vllm.transformers_utils.processors.molmo3 import Molmo3Processor, _sample_times
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
-from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+elif current_platform.uses_standalone_cpu_model_runner():
+    from vllm.v1.worker.cpu.model_states.default import DefaultModelState
+else:
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -96,7 +104,6 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import NewRequestData
-    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 # Unused pointing/segmentation grounding head weights in Molmo3 checkpoints.
 _GROUNDING_WEIGHT_PREFIXES = (
@@ -721,17 +728,9 @@ def _split_ff_proj(
 class Molmo3ModelState(DefaultModelState):
     """Per-request bidirectional spans covering Molmo3's vision layout tokens."""
 
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        model: nn.Module,
-        encoder_cache: "EncoderCache | None",
-        device: torch.device,
-    ) -> None:
-        super().__init__(vllm_config, model, encoder_cache, device)
-        self._vision_token_ids = frozenset(
-            vllm_config.model_config.hf_config.vision_token_ids
-        )
+    @cached_property
+    def _vision_token_ids(self) -> frozenset[int]:
+        return frozenset(self.model_config.hf_config.vision_token_ids)
 
     def get_mm_prefix_ranges(
         self, new_req_data: "NewRequestData"
