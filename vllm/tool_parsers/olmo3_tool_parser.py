@@ -88,7 +88,7 @@ def _rewrite_hyphenated_names(text: str) -> tuple[str, dict[str, str]]:
             last_sig = char
             saw_newline = False
             continue
-        if char.isalpha() or char == "_":
+        if char.isalnum() or char == "_":
             end = index
             while end < length and (text[end].isalnum() or text[end] in {"_", "-"}):
                 end += 1
@@ -194,13 +194,14 @@ class Olmo3PythonicToolParser(ToolParser):
     ) -> ExtractedToolCallInformation:
         """Extract the tool calls from a complete model response."""
         original_model_output = model_output
+        name_map: dict[str, str] = {}
         # Remove xml tags.
         match = re.search(
             r"<function_calls>(.*?)</function_calls>", model_output, re.DOTALL
         )
         if match:
-            model_output = match.group(1).strip()
-        model_output, name_map = _rewrite_hyphenated_names(model_output)
+            # Untagged text may be a plain expression such as `a-b()`.
+            model_output, name_map = _rewrite_hyphenated_names(match.group(1).strip())
         # Make the newline separated function calls into a list.
         model_output = ", ".join(
             [line.strip() for line in model_output.splitlines() if line.strip()]

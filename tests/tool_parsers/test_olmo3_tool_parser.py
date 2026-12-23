@@ -286,6 +286,11 @@ HYPHENATED_TEST_CASES = [
         id="hyphenated_param_name",
     ),
     pytest.param(
+        "<function_calls>3d-render(scene='cube', 2d-size=5)</function_calls>",
+        [FunctionCall(name="3d-render", arguments='{"scene": "cube", "2d-size": 5}')],
+        id="hyphenated_digit_leading_names",
+    ),
+    pytest.param(
         "<function_calls>my-org-get-weather(city='New-York', "
         "query=\"foo-bar=1\", start-date='2026-01-01', "
         "offset=-5, vllmhyphen0='vllmhyphen0')</function_calls>",
@@ -373,6 +378,23 @@ def test_hyphenated_streaming_split_chunks(
             arguments='{"query": "foo-bar=1", "start-date": "2026-01-01"}',
         ),
     ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_untagged_hyphenated_expression_is_content(
+    streaming: bool, default_tokenizer: TokenizerLike
+):
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("olmo3")(
+        default_tokenizer
+    )
+    model_output = "total-discount()"
+
+    content, tool_calls = run_tool_extraction(
+        tool_parser, model_output, streaming=streaming
+    )
+
+    assert content == model_output
+    assert tool_calls == []
 
 
 def test_hyphenated_arithmetic_value_not_corrupted(default_tokenizer: TokenizerLike):
