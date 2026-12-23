@@ -263,10 +263,10 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
     (reduce-scatter / all-gather), with and without Ulysses attention, as with
     the all-reduced residual stream, including a five-token prompt run alone,
     which leaves rank 1 a padding row. The sharded decode steps, with and
-    without Ulysses attention, decode the same captured in CUDA graphs as run
-    eagerly (with Ulysses prefill above the captured sizes), a weight reload
-    refills the Ulysses weights, and steps below `ULYSSES_MIN_TOKENS` keep the
-    all-gather and reduce-scatter."""
+    without Ulysses attention, decode the same, up to a near-tie, captured in
+    CUDA graphs as run eagerly (with Ulysses prefill above the captured sizes),
+    a weight reload refills the Ulysses weights, and steps below
+    `ULYSSES_MIN_TOKENS` keep the all-gather and reduce-scatter."""
     # `apply_model` sends a function to the workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
@@ -278,7 +278,7 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
     first_token = SamplingParams(
         max_tokens=1, temperature=0.0, logprobs=0, detokenize=False
     )
-    greedy = SamplingParams(max_tokens=4, temperature=0.0, logprobs=0, detokenize=False)
+    greedy = SamplingParams(max_tokens=4, temperature=0.0, logprobs=5, detokenize=False)
     assert AITER_EXPERTS is not None
     _, activation, device_args = AITER_EXPERTS
     args = {k: v for k, v in ENGINE_ARGS.items() if "quantization" not in k} | dict(
@@ -315,7 +315,7 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
                 # Prefill runs Ulysses; decode steps, captured or not, stay below.
                 set_min = partial(_set_ulysses_min_tokens, min_tokens=len(prompts) + 1)
                 llm.llm.apply_model(set_min)
-                decoded[ulysses, eager] = _greedy(llm.llm.generate(prompts, greedy))
+                decoded[ulysses, eager] = llm.llm.generate(prompts, greedy)
             if not eager:
                 continue
             if not below_min:
@@ -341,18 +341,28 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
             torch.tensor([ref.logprob]), torch.tensor([first[arm][1].logprob])
         )
     for ulysses in ("off", "full"):
-        (eager_ids, eager_lps), (graph_ids, graph_lps) = (
-            decoded[ulysses, eager] for eager in (True, False)
-        )
-        assert eager_ids == graph_ids, decoded
-        _assert_close(eager_lps, graph_lps)
+        _assert_same_decode(decoded[ulysses, True], decoded[ulysses, False])
 
 
-def _greedy(request_outputs) -> tuple[list[list[int]], torch.Tensor]:
-    """The generated tokens of every prompt and their logprobs."""
-    outs = [o.outputs[0] for o in request_outputs]
-    logprobs = [lp[t].logprob for o in outs for lp, t in zip(o.logprobs, o.token_ids)]
-    return [list(o.token_ids) for o in outs], torch.tensor(logprobs)
+def _assert_same_decode(eager, graph) -> None:
+    """The same greedy tokens at close logprobs. A near-tie may go either way;
+    the contexts differ after it, so the prompt's comparison ends there."""
+    pairs = []
+    for eager_out, graph_out in zip(eager, graph, strict=True):
+        a, b = eager_out.outputs[0], graph_out.outputs[0]
+        for tok_a, tok_b, lps_a, lps_b in zip(
+            a.token_ids, b.token_ids, a.logprobs, b.logprobs, strict=True
+        ):
+            assert tok_a in lps_b and tok_b in lps_a, (tok_a, lps_a, tok_b, lps_b)
+            pairs.append((lps_a[tok_a].logprob, lps_b[tok_a].logprob))
+            if tok_a != tok_b:
+                margins = (
+                    lps_a[tok_a].logprob - lps_a[tok_b].logprob,
+                    lps_b[tok_b].logprob - lps_b[tok_a].logprob,
+                )
+                assert max(margins) < MEAN_GAP, (tok_a, lps_a, tok_b, lps_b)
+                break
+    _assert_close(*torch.tensor(pairs).unbind(1))
 
 
 @ray.remote(num_gpus=1, max_calls=1)
