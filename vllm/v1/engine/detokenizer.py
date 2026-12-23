@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import codecs
 import sys
 from abc import ABC, abstractmethod
 from bisect import bisect_left
@@ -73,6 +74,11 @@ def uses_fast_detokenizer(tokenizer: TokenizerLike) -> bool:
     return isinstance(tokenizer, TokenizersBackend)
 
 
+def uses_tekken_detokenizer(tokenizer: TokenizerLike) -> bool:
+    """Whether the engine detokenizes with `TekkenIncrementalDetokenizer`."""
+    return getattr(tokenizer, "is_tekken", False) is True
+
+
 class IncrementalDetokenizer:
     def __init__(self):
         # The request's output token ids, only ever modified in place.
@@ -107,6 +113,10 @@ class IncrementalDetokenizer:
         if uses_fast_detokenizer(tokenizer):
             # Fast tokenizer => use tokenizers library DecodeStream.
             return FastIncrementalDetokenizer(tokenizer, request)
+
+        if uses_tekken_detokenizer(tokenizer):
+            # Tekken tokens are raw UTF-8 bytes => no window re-decode needed.
+            return TekkenIncrementalDetokenizer(tokenizer, request)
 
         # Fall back to slow python-based incremental detokenization.
         return SlowIncrementalDetokenizer(tokenizer, request)
@@ -366,6 +376,106 @@ class SlowIncrementalDetokenizer(BaseIncrementalDetokenizer):
         self.read_offset = read_offset
 
         return decoded_text
+
+
+# A UTF-8 character spans at most 4 bytes and every Tekken token carries at
+# least one byte, so the prompt's last 8 tokens always contain the start of
+# any character the prompt ends inside of.
+_TEKKEN_PROMPT_SEED_TOKENS = 8
+
+
+def _tekken_kept_special_ids(tokenizer) -> frozenset[int]:
+    """Special token ids that `convert_ids_to_tokens` keeps when skipping.
+
+    Mirrors `MistralTokenizer.convert_ids_to_tokens`: tool-call and reasoning
+    markers stay in the output so that they can be parsed downstream.
+    """
+    from mistral_common.tokens.tokenizers.base import SpecialTokens
+
+    tekken = tokenizer.tokenizer
+    kept: set[int] = {tekken.get_special_token(SpecialTokens.tool_calls)}
+    for name in (
+        SpecialTokens.args,
+        SpecialTokens.begin_think,
+        SpecialTokens.end_think,
+    ):
+        if tekken.is_special(name):
+            kept.add(tekken.get_special_token(name))
+    return frozenset(kept)
+
+
+class TekkenIncrementalDetokenizer(BaseIncrementalDetokenizer):
+    """Incremental detokenizer for Mistral Tekken tokenizers.
+
+    Every Tekken token is a raw UTF-8 byte string, so the streamed text is
+    the UTF-8 decoding of the concatenated bytes. Feeding each token's bytes
+    to an incremental UTF-8 decoder avoids re-decoding a window of previous
+    tokens on every step, which the slow path does to support tokenizers
+    whose decoding depends on the surrounding tokens.
+
+    A prompt that ends inside a multi-byte character (for example a prompt
+    sent as token ids that was truncated mid-emoji) is handled as well: the
+    decoder is primed with the prompt tail, so the character is emitted once
+    the generated tokens complete it.
+    """
+
+    def __init__(self, tokenizer: TokenizerLike, request: EngineCoreRequest):
+        super().__init__(request)
+
+        assert getattr(tokenizer, "is_tekken", False), type(tokenizer)
+        self.tokenizer = tokenizer
+        params = request.sampling_params
+        assert params is not None
+
+        self.prompt_len = length_from_prompt_token_ids_or_embeds(
+            request.prompt_token_ids, request.prompt_embeds
+        )
+        self.skip_special_tokens = params.skip_special_tokens
+
+        # mistral_common is an optional dependency; only a Tekken tokenizer
+        # reaches this class, and that already required it to load.
+        from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
+
+        self._vocab_size = len(tokenizer)
+        self._special_ids = frozenset(tokenizer.all_special_ids)
+        self._kept_special_ids = _tekken_kept_special_ids(tokenizer)
+        self._id_to_byte_piece = tokenizer.tokenizer.id_to_byte_piece
+        self._keep_special = SpecialTokenPolicy.KEEP
+
+        # Prime the decoder with the prompt tail so that a prompt ending in
+        # the middle of a character still decodes correctly.
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        if request.prompt_token_ids:
+            tail = request.prompt_token_ids[-_TEKKEN_PROMPT_SEED_TOKENS:]
+            self._decoder.decode(b"".join(map(self._token_bytes, tail)))
+
+        self.token_ids.extend(request.prompt_token_ids or [0] * self.prompt_len)
+
+    def _token_bytes(self, token_id: int) -> bytes:
+        """The bytes a token contributes to the stream (empty if skipped)."""
+        if token_id in self._special_ids:
+            if self.skip_special_tokens and token_id not in self._kept_special_ids:
+                return b""
+            return self._id_to_byte_piece(token_id, self._keep_special)
+        if 0 <= token_id < self._vocab_size:
+            return self._id_to_byte_piece(token_id)
+        # Out-of-vocabulary id (for example with dummy weights).
+        return b""
+
+    @property
+    def output_token_ids(self) -> list[int]:
+        if self.prompt_len:
+            return self.token_ids[self.prompt_len :]
+        return self.token_ids
+
+    def num_output_tokens(self) -> int:
+        return len(self.token_ids) - self.prompt_len
+
+    def decode_next(self, next_token_id: int) -> str:
+        piece = self._token_bytes(next_token_id)
+        if not piece:
+            return ""
+        return self._decoder.decode(piece)
 
 
 def check_stop_strings(
