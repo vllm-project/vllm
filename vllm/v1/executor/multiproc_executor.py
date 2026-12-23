@@ -46,6 +46,7 @@ from vllm.logger import configure_logging, init_logger
 from vllm.platforms import current_platform
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.utils import numa_utils
+from vllm.utils.gc_utils import collect_due_at_wait
 from vllm.utils.network_utils import (
     get_file_store_init_method,
     get_ip,
@@ -131,6 +132,7 @@ class FutureWrapper(Future):
         or time.monotonic() reaches `deadline`. Call after poll() returns False."""
         wait_for_response = self.futures_queue[-1].wait_for_response
         if wait_for_response is not None:
+            collect_due_at_wait()
             wait_for_response(pending, deadline)
 
     def _wait_for_response(self):

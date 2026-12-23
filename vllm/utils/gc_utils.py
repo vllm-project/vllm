@@ -3,6 +3,7 @@
 import ctypes
 import gc
 import json
+import threading
 import time
 from collections import Counter
 from collections.abc import Iterable
@@ -183,6 +184,39 @@ def maybe_attach_gc_debug_callback() -> None:
             debugger.handle(phase, info)
 
         gc.callbacks.append(gc_callback)
+
+
+_MAIN_THREAD = threading.main_thread()
+_gc_at_waits_enabled: bool | None = None
+
+
+def enable_gc_at_waits(enabled: bool = True) -> None:
+    """Enable or disable young-generation GC scheduling at wait boundaries."""
+    global _gc_at_waits_enabled
+    _gc_at_waits_enabled = enabled
+
+
+def is_gc_at_waits_enabled() -> bool:
+    """Return whether wait-boundary young-generation GC scheduling is enabled."""
+    if _gc_at_waits_enabled is not None:
+        return _gc_at_waits_enabled
+    return envs.VLLM_GC_AT_WAITS
+
+
+def collect_due_at_wait() -> None:
+    """Run the next due young-generation GC pass on the main thread.
+
+    Called from host wait boundaries (such as ``SpinCondition.wait`` and
+    ``FutureWrapper.wait_briefly``) when ``is_gc_at_waits_enabled()`` is true.
+    """
+    if not is_gc_at_waits_enabled() or not gc.isenabled():
+        return
+    t0, t1, _ = gc.get_threshold()
+    c0, c1, _ = gc.get_count()
+    if t0 == 0 or c0 < t0 // 2 or threading.current_thread() is not _MAIN_THREAD:
+        return
+    generation = 1 if c1 + 1 >= t1 else 0
+    gc.collect(generation)
 
 
 def _compute_detailed_type(o: Any) -> str:
