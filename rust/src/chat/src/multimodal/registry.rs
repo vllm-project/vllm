@@ -59,6 +59,9 @@ pub struct MultimodalRegistry {
     /// Video metadata the model reads under another key than the processor
     /// writes, by checkpoint `model_type`: processor key → model key.
     renamed_video_metadata: HashMap<String, HashMap<String, String>>,
+    /// Config fields of the `(start, end)` tokens a video replacement takes the
+    /// place of together with the placeholder, by checkpoint `model_type`.
+    video_wrappers: HashMap<String, (String, String)>,
     /// Checkpoint `model_type`s whose images are preprocessed one by one.
     separate_images: HashSet<String>,
 }
@@ -107,6 +110,15 @@ impl MultimodalRegistry {
     ) -> &mut Self {
         (self.renamed_video_metadata.entry(model_type.to_string()).or_default())
             .insert(key.to_string(), model_key.to_string());
+        self
+    }
+
+    /// For a checkpoint whose config `model_type` is `model_type`, replace a
+    /// video placeholder together with the tokens the config fields `start` and
+    /// `end` name where they surround it, and alone elsewhere.
+    pub fn replace_video_wrapper(&mut self, model_type: &str, start: &str, end: &str) -> &mut Self {
+        self.video_wrappers
+            .insert(model_type.to_string(), (start.to_string(), end.to_string()));
         self
     }
 
@@ -177,6 +189,16 @@ impl MultimodalRegistry {
             .and_then(|model_type| self.renamed_video_metadata.get(model_type))
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// The `(start, end)` tokens a loaded model's video replacement takes the
+    /// place of together with the placeholder, if any.
+    pub(crate) fn video_wrapper(&self, metadata: &ModelMetadata<'_>) -> Option<(u32, u32)> {
+        let (start, end) = self.video_wrappers.get(metadata.config_model_type()?)?;
+        Some((
+            metadata.config_u32(&[start.as_str()])?,
+            metadata.config_u32(&[end.as_str()])?,
+        ))
     }
 
     /// Whether a loaded model's images are preprocessed one by one.
