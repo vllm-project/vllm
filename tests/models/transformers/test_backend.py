@@ -26,6 +26,7 @@ from transformers import (
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.utils.generic import is_flash_attention_requested
 
 from vllm.config import (
     ModelConfig,
@@ -57,8 +58,14 @@ from vllm.model_executor.models.transformers.causal import (
     stub_base_model,
     to_output_head,
 )
-from vllm.model_executor.models.transformers.fusers import AttentionFuser
-from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
+from vllm.model_executor.models.transformers.fusers import (
+    AttentionFuser,
+    MMEncoderAttentionFuser,
+)
+from vllm.model_executor.models.transformers.fusers.attention import (
+    VLLM_ATTN_IMPL,
+    VLLM_MM_ENCODER_ATTN_IMPL,
+)
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -331,6 +338,13 @@ def test_infer_dynamic_arg_dims():
     dynamic = ("pixel_values", "position_ids", "mask")
     assert infer_dynamic_arg_dims(Encoder) == dict.fromkeys(dynamic, 0)
     assert infer_dynamic_arg_dims(Encoder, dim=1) == dict.fromkeys(dynamic, 1)
+
+
+def test_mm_encoder_attn_impl_flash():
+    """Transformers only takes the `cu_seqlens` branch if it thinks flash is used."""
+    assert is_flash_attention_requested(
+        requested_attention_implementation=VLLM_MM_ENCODER_ATTN_IMPL
+    )
 
 
 def test_hybrid_attention(vllm_runner: type[VllmRunner]) -> None:
@@ -862,6 +876,19 @@ def test_missing_encoders_are_skipped():
             return nn.Identity() if modality == "image" else None
 
     assert MarkingStub()._find_encoder_classes(Model()) == {"image": nn.Identity}
+
+
+def test_remote_code_attention_is_left_as_is():
+    """Remote code attention which requires `cu_seqlens` may not follow the in-tree
+    pattern (e.g. have no `config`), so it keeps its own implementation."""
+
+    class RemoteAttention(nn.Module):
+        num_heads, head_dim = 2, 8
+
+        def forward(self, hidden_states, cu_seqlens):
+            return hidden_states
+
+    assert MMEncoderAttentionFuser.match(None, RemoteAttention()) is None
 
 
 NUM_LAYERS = 4
