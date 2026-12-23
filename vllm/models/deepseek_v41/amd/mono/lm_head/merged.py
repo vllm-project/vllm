@@ -6,7 +6,7 @@ Without this module the fused head (`head.py`) runs, after the LM head GEMM,
 six launches: `local_pick`, a copy of its words into the all-gather's buffer,
 the all-gather, `verify`, the runner's draft counts and `post_update`. Here:
 
-* `_pick_push_kernel` (one program per row and column split, as `local_pick`)
+* `_pick_push_kernel` (one program per row and column split, `row_splits`)
   reduces its columns to ONE 8-byte word and stores it straight into every TP
   rank's mailbox (a write-through store to a peer);
 * `_final_kernel` (one program per request) polls its mailbox for the words of
@@ -44,6 +44,7 @@ from typing import cast
 import torch
 import torch.distributed as dist
 
+from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
 from vllm.models.deepseek_v41.amd.mono.draft_head import MAX_PEERS, push_to_peers
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
@@ -53,11 +54,34 @@ from vllm.v1.worker.gpu.sample.gumbel import (
     tl_rand32,
 )
 
-ROWCAP = 48  # logits rows at most (head.MAX_ROWS)
-SPLIT = 1024  # columns of a shard row one program reads (one block of BLOCK)
+# Peers across PCIe (128 CTAs): the stores to them, not the scan of the shard,
+# set the time of a launch, so its programs read more columns each.
+_FEW_STORES = BLOCKS < 256
+ROWCAP = 192 if _FEW_STORES else 48  # logits rows at most (head.MAX_ROWS)
+BLOCK = 4096 if _FEW_STORES else 1024  # columns a program reads at a time
+_PROGRAMS = 128  # of a launch to aim for, where the stores are few
 _MAX_POLLS = 1 << 22
 _NEG_INF = tl.constexpr(float("-inf"))
 _TAG_MASK = 0x7FFF
+
+
+def row_splits(rows: int, local_cols: int) -> tuple[int, int]:
+    """(splits of a row, columns of a split) for a launch of `rows` rows: one
+    block, or (`_FEW_STORES`) a power of two of them, more for more rows."""
+    blocks = triton.cdiv(local_cols, BLOCK)
+    if not _FEW_STORES:
+        return blocks, BLOCK
+    per = triton.cdiv(blocks, max(1, _PROGRAMS // rows))
+    per = min(triton.next_power_of_2(per), blocks)
+    return triton.cdiv(blocks, per), per * BLOCK
+
+
+def warm_rows(local_cols: int, least: int) -> list[int]:
+    """Row counts from `least` that cover every split count of `row_splits`."""
+    seen: dict[int, int] = {}
+    for rows in range(least, max(least, ROWCAP) + 1):
+        seen.setdefault(row_splits(rows, local_cols)[0], rows)
+    return [r for r in seen.values() if r <= ROWCAP]
 
 
 def supported(tp: int) -> bool:
@@ -365,8 +389,9 @@ class MergedHead:
         self.tp, self.rank, self.device = tp, rank, device
         self.group = group
         self._warm: set = set()
-        self.splits = triton.cdiv(local_cols, SPLIT)
-        self.peer = PeerBuffer(tp * ROWCAP * self.splits * 8, group, rank, tp, device)
+        self.local_cols = local_cols
+        words = tp * ROWCAP * triton.cdiv(local_cols, BLOCK)
+        self.peer = PeerBuffer(words * 8, group, rank, tp, device)
         self.mail = cast(torch.Tensor, self.peer.bytes).view(torch.int64)
         self.addresses = (self.peer.addresses.tolist() + [0] * MAX_PEERS)[:MAX_PEERS]
         self.mail.zero_()
@@ -400,10 +425,11 @@ class MergedHead:
         from vllm.models.deepseek_v41.amd.mono.lm_head import kernels as K
 
         rows = logits.shape[0]
-        assert rows <= ROWCAP and triton.cdiv(logits.shape[1], SPLIT) == self.splits
+        assert rows <= ROWCAP and logits.shape[1] == self.local_cols
+        splits, cols = row_splits(rows, self.local_cols)
         self._launch(
             _pick_push_kernel,
-            (rows, self.splits),
+            (rows, splits),
             (
                 logits,
                 logits.stride(0),
@@ -420,27 +446,29 @@ class MergedHead:
                 self.rank,
             ),
             dict(
-                SPLITS=self.splits,
-                SPLIT_COLS=SPLIT,
-                BLOCK=SPLIT,
+                SPLITS=splits,
+                SPLIT_COLS=cols,
+                BLOCK=BLOCK,
                 SAMPLE=sample,
                 STOP_N=(stop or K._NO_STOP).width,
                 TP=self.tp,
                 ROWS_CAP=ROWCAP,
-                num_warps=4,
+                num_warps=8 if _FEW_STORES else 4,
             ),
             compile_only,
         )
 
     def final(
-        self, tag, sampled, num_sampled, num_rejected, cu_num_logits, idx_mapping,
+        self, tag, rows, sampled, num_sampled, num_rejected, cu_num_logits, idx_mapping,
         expanded_local_pos, logits_indices, input_ids, positions, seq_lens,
         prefill_len, seeds, rates, post, counts, compile_only=False,
     ) -> None:  # fmt: skip
-        """post: None or (num_computed, last_sampled, bin_counts|None,
+        """rows: the logits rows of the `pick_push` with this tag.
+        post: None or (num_computed, last_sampled, bin_counts|None,
         query_start_loc, all_token_ids, total_len); counts: None or (draft_tokens,
         drafted, verified, num_bonus)."""
         num_reqs = idx_mapping.shape[0]
+        splits, _ = row_splits(rows, self.local_cols)
         dummy = seeds
         if post is not None:
             nc, ls, bins, qsl, ati, tl_ = post
@@ -488,8 +516,8 @@ class MergedHead:
                 nb,
             ),
             dict(
-                S=self.splits,
-                TPS=triton.next_power_of_2(self.tp * self.splits),
+                S=splits,
+                TPS=triton.next_power_of_2(self.tp * splits),
                 TP=self.tp,
                 QP=triton.next_power_of_2(sampled.shape[1]),
                 ROWS_CAP=ROWCAP,

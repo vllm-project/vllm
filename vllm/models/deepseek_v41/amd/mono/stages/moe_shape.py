@@ -21,7 +21,8 @@ from vllm.models.deepseek_v41.amd.mono.stages.router import PARTS as ROUTER_PART
 
 EXPERTS, TOPK = 384, 6  # the target's routing (a build's: ``MoeBuild``)
 ROUTER0 = 8  # the router's first task: past the xq tasks (a token each)
-MASK_WORDS = 2  # an expert's token bitmap in the route table: tokens <= 64
+MASK_WORDS = 2  # an expert's token bitmap in the route table (at least)
+WIDE = 48  # past this many tokens a step is wide: token groups, looped units
 # a route lane's experts (EXPERTS / 64) sorted descending, ties kept in index
 # order: the network by their count
 SORT_NETS = {
@@ -44,8 +45,8 @@ SORT_NETS = {
 
 
 # The TP sizes whose tuned builds move tag-free peer words (`layer.MonoBuild
-# .tp4_tuned` / `dense_seam`).
-TAG_FREE_TPS = (4, 8)
+# .tp4_tuned` / `dense_seam`): TP4 alone on 128 CTAs.
+TAG_FREE_TPS = (4, 8) if BLOCKS >= 256 else (4,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,12 +127,25 @@ class RouteShape:
         return min(self.picks, self.experts)
 
     @property
+    def wide(self) -> bool:
+        """More tokens than one CTA's stage buffers and single passes hold."""
+        return self.tokens > WIDE
+
+    @property
+    def mask_words(self) -> int:
+        """Words of an expert's token bitmap."""
+        return max(MASK_WORDS, -(-self.tokens // 32))
+
+    @property
     def router_groups(self) -> tuple[int, int]:
         """`stage_router`'s token groups and their tokens: a group a token
         tile, as many as one round of CTAs holds (a CTA running two serialized
         them: the route waited on the 32 that did at 48 rows)."""
         per_group = self.experts // ROWS * ROUTER_PARTS
         groups = max(1, min(len(token_tiles(self.tokens)), BLOCKS // per_group))
+        if self.wide:
+            # more groups than one round of CTAs: a group's x is a CTA's registers
+            groups = max(groups, -(-self.tokens // WIDE))
         tokens = -(-self.tokens // groups)
         assert (groups - 1) * tokens < self.tokens
         return groups, tokens
@@ -202,7 +216,7 @@ class RouteShape:
     @property
     def queue0(self) -> int:
         """The ug task this CTA took from the queue (`take_ug_task`)."""
-        return self.mask0 + MASK_WORDS * self.experts
+        return self.mask0 + (0 if self.wide else self.mask_words * self.experts)
 
     @property
     def expert_slot0(self) -> int:
@@ -221,7 +235,8 @@ class RouteShape:
 
     @property
     def mask0(self) -> int:
-        """Each expert's tokens that picked it, a bit a token (`MASK_WORDS`)."""
+        """Each expert's tokens that picked it, a bit a token (`MASK_WORDS`; a
+        wide step's are `load_route`'s own)."""
         return self.first0 + self.max_u + 1
 
     @property

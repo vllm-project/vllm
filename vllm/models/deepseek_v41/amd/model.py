@@ -84,12 +84,13 @@ from vllm.models.deepseek_v41.amd.mhc import (
     supports_mhc_overlap,
     supports_mhc_seam,
 )
-from vllm.models.deepseek_v41.amd.mono import glue
+from vllm.models.deepseek_v41.amd.mono import draft_embed, glue
 from vllm.models.deepseek_v41.amd.mono_decode import (
     MonoDecodeLayer,
     link_layers,
 )
 from vllm.models.deepseek_v41.amd.mono_decode import flush as mono_flush
+from vllm.models.deepseek_v41.amd.ops import mono_on_128_ctas
 from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
@@ -112,6 +113,10 @@ if typing.TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
 logger = init_logger(__name__)
+
+# Tokens of a step whose embedding rows are read across PCIe from their owners
+# (`mono/draft_embed.py`) on 128 CUs, not reduced over TP: the decode steps.
+DECODE_EMBED_ROWS = 192
 
 
 class DeepseekV4MoE(DeepseekV4MoEBase):
@@ -622,6 +627,9 @@ class DeepseekV4DecoderLayer(nn.Module):
         # None where wo_a does not serve.
         wo_a_out = None
         ffn_quant = None
+        # A step past the mono layer's rows may still take its FFN launch, which
+        # reduces wo_b's TP partial itself.
+        mono_ffn = self.mono is not None and self.mono.takes_ffn_step(self, num_tokens)
         if akr is not None and akr.wo_b_chain_ok(num_tokens):
             wo_a_out = self.attn.forward_codes(positions, x, None)
         if akr is not None and wo_a_out is not None:
@@ -635,6 +643,12 @@ class DeepseekV4DecoderLayer(nn.Module):
                 dtype=x.dtype,
             )
             akr_mhc.attach_codes(x, ffn_quant)
+        elif mono_ffn:
+            self.attn.wo_b.reduce_results = False
+            try:
+                x = self.attn(positions, x, None)
+            finally:
+                self.attn.wo_b.reduce_results = True
         else:
             x = self.attn(positions, x, None)
         if mhc_overlap is not None:
@@ -643,7 +657,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             pass
         elif self.use_sequence_parallel:
             x = sp_reduce_scatter(x)
-        elif self.mono is not None and self.mono.ffn_only:
+        elif self.mono is not None and (self.mono.ffn_only or mono_ffn):
             out = self.mono.ffn(self, x, residual, post_mix, res_mix, attn_pre)
             if out is not None:
                 return out
@@ -939,6 +953,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         if glue.step_glue_on():
+            if input_ids.shape[0] <= DECODE_EMBED_ROWS and mono_on_128_ctas():
+                # rows read from the owner's copy, which the draft's embedding
+                # (the same module) also uses; no all-reduce
+                gather = draft_embed._gather_of(self.embed_tokens, input_ids)
+                if gather is not None:
+                    return gather.launch(input_ids, 0)[0]
             fused = glue.fused_embedding(self.embed_tokens, input_ids)
             if fused is not None:
                 return fused

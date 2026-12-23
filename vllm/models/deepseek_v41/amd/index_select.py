@@ -14,6 +14,8 @@ import torch
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.models.deepseek_v41.amd import akr_indexer
+from vllm.models.deepseek_v41.amd.ops import mono_on_128_ctas
 from vllm.platforms import current_platform
 from vllm.utils.multi_stream_utils import execute_in_parallel
 
@@ -107,6 +109,12 @@ def select(
         )
     q, q_scale, weights = out
     assert weights is not None
+    if mono_on_128_ctas() and attn.akr is not None:
+        # amd_kernels route `indexer`: scores and top-k in one launch
+        served = not akr_indexer.dispatch(attn, q, q_scale, weights)
+        attn.akr.ragged_fresh = False  # its slot lists: K2 reads the positions
+        if served:
+            return
     indexer.indexer_op(
         normed, (q, q_scale) if q_scale is not None else q, None, weights
     )

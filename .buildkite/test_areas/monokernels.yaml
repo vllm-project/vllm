@@ -41,6 +41,8 @@ steps:
   - tests/models/test_dsv41_mono_head_merged.py
   - tests/models/test_dsv41_mono_step_glue.py
   - tests/models/test_dsv41_mono_k1_extras.py
+  - tests/models/test_dsv41_mono_draft_confidence.py
+  - tests/models/test_dsv41_mono_draft_head.py
   - tests/models/common/specialized_decode/reference.py
   - tests/models/common/specialized_decode/harness.py
   - tests/models/common/specialized_decode/inputs.py
@@ -50,11 +52,14 @@ steps:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
   # TP4 merged LM-head tail against the stock tail; the step-glue launches
-  # against the per-group launches (1 GPU).
+  # against the per-group launches (1 GPU). The DSpark draft head's tokens
+  # (TP4) and confidences.
   - >-
     pytest -v -s
     tests/models/test_dsv41_mono_head_merged.py
     tests/models/test_dsv41_mono_step_glue.py
+    tests/models/test_dsv41_mono_draft_confidence.py
+    tests/models/test_dsv41_mono_draft_head.py
   # K1's index projections against the layer without them (TP4 here, TP8 below),
   # and each runner's once-a-step check of its sticky error word
   - >-

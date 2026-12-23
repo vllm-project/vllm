@@ -6,7 +6,9 @@ launch.
 Each rank keeps its lm_head logit shard; per position every CTA computes
 `argmax(bf16(base[v] + bf16(W1[prev] . W2[v])))` over its tile and pushes a
 tagged (epoch, position) best word to every rank's peer mailbox, then polls for
-all `tp * T` words. All `T` CTAs must be co-resident; the poll is bounded so
+all `tp * T` words. With `FOLD` (peers across PCIe) the CTAs first fold their
+words into the rank's best (an atomic max in L2), the last one pushes it, and
+all poll for `tp` words. All `T` CTAs must be co-resident; the poll is bounded so
 the GPU cannot hang. The bias may differ from vLLM's GEMV in a last bf16 bit.
 
 The design follows ATOM's DSpark draft head (ROCm/ATOM, MIT); this is an
@@ -16,13 +18,16 @@ independent Triton implementation and no ATOM code is used.
 import torch
 
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 
 # Requests at most (the lanes of a mailbox word group).
-MAX_ROWS = 8
-# CTAs x ranks: the words a CTA polls for each request, at most.
+MAX_ROWS = 32 if BLOCKS < 256 else 8
+# One word a rank, not one a CTA, to the peers.
+FOLD = BLOCKS < 256
+# CTAs x ranks: the words a CTA polls for each request, at most (not `FOLD`).
 _WORDS_PER_REQUEST = 512
 # CTAs a rank at most: the tile of a CTA is its shard / CTAs ids.
 MAX_CTAS = 128
@@ -95,7 +100,7 @@ def _markov_head_kernel(
     anchor_ptr,  # [ROWS] step 0's previous token: input_ids[anchor[r]]
     tokens_ptr,  # draft_tokens [max_num_reqs, STEPS] (int64)
     tokens_stride,
-    mail_ptr,  # this rank's mailbox: [STEPS, TP, T, RS] int64
+    mail_ptr,  # this rank's mailbox: [STEPS, TP, T (not FOLD), RS] int64
     p0,  # every rank's mailbox address (p0 .. p7: the first TP)
     p1,
     p2,
@@ -109,6 +114,9 @@ def _markov_head_kernel(
     rank,
     vstart,  # the shard's first token id
     nvalid,  # the shard's token ids that are in the vocabulary
+    # FOLD, a bank for even and one for odd epochs; a launch clears the other:
+    best_ptr,  # [2, STEPS, LANES] int64, the rank's best words
+    count_ptr,  # [2, STEPS] int32, CTAs that added theirs
     ROWS: tl.constexpr,
     STEPS: tl.constexpr,
     RANK: tl.constexpr,
@@ -117,18 +125,22 @@ def _markov_head_kernel(
     TILE: tl.constexpr,
     SUB: tl.constexpr,
     RS: tl.constexpr,
+    L: tl.constexpr,
     KC: tl.constexpr,
     MAX_POLLS: tl.constexpr,
+    FOLD: tl.constexpr,
+    LANES: tl.constexpr,
 ):
     t = tl.program_id(0)
     epoch = tl.load(epoch_ptr)
-    lane = tl.arange(0, 16)  # a request a column of the bias MFMA
+    lane = tl.arange(0, L)  # a request a column of the bias MFMA
     live = lane < ROWS
     lanes_v = tl.arange(0, TILE)
     kc = tl.arange(0, KC)
-    # the words of one position: (src rank, CTA) rows x the request lanes
-    word = tl.arange(0, TP * T)
-    lane_p = tl.arange(0, RS)  # the polled request lanes
+    # the words of one position: (src rank, CTA unless FOLD) rows x requests
+    WORDS: tl.constexpr = TP if FOLD else TP * T
+    word = tl.arange(0, WORDS)
+    lane_p = tl.arange(0, RS)
     mail = mail_ptr.to(tl.pointer_type(tl.int64))
     anchor = tl.load(anchor_ptr + lane, mask=live, other=0)
     prev = tl.load(input_ids_ptr + anchor, mask=live, other=0).to(tl.int64)
@@ -154,19 +166,19 @@ def _markov_head_kernel(
         if RESIDENT:
             # the tile's bias of every request: W2 rows . W1[prev] rows
             e_row = w1_ptr + prev[None, :] * RANK + kc[:, None]
-            acc = tl.zeros([TILE, 16], dtype=tl.float32)
+            acc = tl.zeros([TILE, L], dtype=tl.float32)
             acc = tl.dot(w_0, tl.load(e_row), acc)
             acc = tl.dot(w_1, tl.load(e_row + KC), acc)
             acc = tl.dot(w_2, tl.load(e_row + 2 * KC), acc)
             acc = tl.dot(w_3, tl.load(e_row + 3 * KC), acc)
             best = _tile_best(acc, base, gid, vmask)
         else:
-            best = tl.zeros([16], dtype=tl.int64)
+            best = tl.zeros([L], dtype=tl.int64)
             for sub in range(SUB):
                 v = (t * SUB + sub) * TILE + lanes_v
                 vmask = v < nvalid
                 gid = (vstart + v).to(tl.int64)
-                acc = tl.zeros([TILE, 16], dtype=tl.float32)
+                acc = tl.zeros([TILE, L], dtype=tl.float32)
                 for k0 in tl.static_range(0, RANK, KC):
                     k = k0 + kc
                     w = tl.load(
@@ -182,20 +194,52 @@ def _markov_head_kernel(
                     other=0.0,
                 )
                 best = tl.maximum(best, _tile_best(acc, base_j, gid, vmask))
-        packed = (tag.to(tl.int64) << 33) | best
-        # push it to every rank, one tagged word a request
-        slot = ((j * TP + rank) * T + t) * RS + lane
-        push_to_peers(
-            p0, p1, p2, p3, p4, p5, p6, p7, TP, slot, packed, lane < RS
-        )  # fmt: skip
-        at = mail + (j * TP * T + word[:, None]) * RS + lane_p[None, :]
+        if FOLD:
+            # the best of the rank's CTAs; the last one pushes it to every rank
+            bank = (epoch & 1) * STEPS + j
+            mine = best_ptr + bank * LANES + lane
+            tl.atomic_max(mine, best, mask=lane < ROWS, sem="relaxed", scope="gpu")
+            before = tl.atomic_add(count_ptr + bank, 1, sem="acq_rel", scope="gpu")
+            if before == T - 1:
+                top = tl.load(
+                    mine, mask=lane < ROWS, other=0, cache_modifier=".cv", volatile=True
+                )
+                # clear the other bank's words, not these: the CTA's warps each
+                # load `top`, and a store of one may pass another's load
+                other = (1 - (epoch & 1)) * STEPS + j
+                every = tl.arange(0, LANES)
+                tl.store(
+                    best_ptr + other * LANES + every, tl.zeros([LANES], dtype=tl.int64)
+                )
+                tl.store(count_ptr + other, 0)
+                packed = (tag.to(tl.int64) << 33) | tl.where(live, top, 0)
+                slot = (j * TP + rank) * RS + lane
+                push_to_peers(
+                    p0, p1, p2, p3, p4, p5, p6, p7, TP, slot, packed, lane < RS
+                )  # fmt: skip
+        else:
+            packed = (tag.to(tl.int64) << 33) | best
+            # push it to every rank, one tagged word a request
+            slot = ((j * TP + rank) * T + t) * RS + lane
+            push_to_peers(
+                p0, p1, p2, p3, p4, p5, p6, p7, TP, slot, packed, lane < RS
+            )  # fmt: skip
+        at = mail + (j * WORDS + word[:, None]) * RS + lane_p[None, :]
+        if FOLD:
+            # From an integer address: Triton makes a load at small offsets of an
+            # argument a buffer load, which drops `volatile`, and LLVM then
+            # removes the poll below.
+            at = (
+                mail_ptr.to(tl.int64)
+                + ((j * WORDS + word[:, None]) * RS + lane_p[None, :]).to(tl.int64) * 8
+            ).to(tl.pointer_type(tl.int64))
         if RESIDENT and j + 1 < STEPS:
             base = tl.load(
                 base_ptr + (lane[None, :] * STEPS + j + 1) * base_stride + v[:, None],
                 mask=bmask,
                 other=0.0,
             )
-        # poll this rank's mailbox for every rank's (and CTA's) word
+        # poll this rank's mailbox for every word
         got = tl.load(at, cache_modifier=".cv", volatile=True)
         pending = tl.sum(((got >> 33) != tag).to(tl.int32))
         polls = 0
@@ -203,6 +247,10 @@ def _markov_head_kernel(
             got = tl.load(at, cache_modifier=".cv", volatile=True)
             pending = tl.sum(((got >> 33) != tag).to(tl.int32))
             polls += 1
+        if FOLD:
+            # fewer words than threads: every warp polls a copy of them, and
+            # `pending` counts one, so the others' may be older
+            got = tl.load(at, cache_modifier=".cv", volatile=True)
         payload = got & ((1 << 33) - 1)
         win = tl.max(payload, axis=0)
         # the polled lanes are fewer than the MFMA's columns: spread them
@@ -220,9 +268,12 @@ def _markov_head_kernel(
 
 def geometry(tp: int, nvalid: int) -> tuple[int, int]:
     """(CTAs per rank, tiles per CTA) for a shard of `nvalid` token ids;
-    `tp * CTAs` is a power of two."""
+    `tp * CTAs` is a power of two unless `FOLD`."""
     assert tp >= 2 and _WORDS_PER_REQUEST % tp == 0, tp
-    ctas = min(MAX_CTAS, _WORDS_PER_REQUEST // tp)
+    if FOLD:
+        ctas = min(MAX_CTAS, triton.cdiv(nvalid, TILE))
+    else:
+        ctas = min(MAX_CTAS, _WORDS_PER_REQUEST // tp)
     return ctas, triton.cdiv(nvalid, ctas * TILE)
 
 
@@ -250,7 +301,7 @@ class ShardedMarkovHead:
         self.ctas, self.sub = geometry(tp, nvalid)
         self.tile = TILE
         self.lanes = MAX_ROWS  # request lanes of a mailbox word group
-        words = steps * tp * self.ctas * self.lanes
+        words = steps * tp * self.lanes * (1 if FOLD else self.ctas)
         self.peer = PeerBuffer(words * 8, group, rank, tp, device)
         assert self.peer.bytes is not None
         self.mail = self.peer.bytes.view(torch.int64)
@@ -259,6 +310,8 @@ class ShardedMarkovHead:
         self.mail.zero_()
         self.epoch = torch.zeros(1, dtype=torch.int32, device=device)
         self.done = torch.zeros(1, dtype=torch.int32, device=device)
+        self.best = torch.zeros(2, steps, self.lanes, dtype=torch.int64, device=device)
+        self.count = torch.zeros(2, steps, dtype=torch.int32, device=device)
         # nobody may launch before every rank zeroed its mailbox
         torch.accelerator.synchronize()
         tp_agree(True, group)
@@ -292,6 +345,8 @@ class ShardedMarkovHead:
             self.rank,
             self.vocab_start,
             self.nvalid,
+            self.best,
+            self.count,
             ROWS=rows,
             STEPS=self.steps,
             RANK=rank_r,
@@ -300,14 +355,105 @@ class ShardedMarkovHead:
             TILE=self.tile,
             SUB=self.sub,
             RS=triton.next_power_of_2(rows),
+            L=max(16, triton.next_power_of_2(rows)),
             KC=64,
             MAX_POLLS=_MAX_POLLS,
+            FOLD=FOLD,
+            LANES=self.lanes,
             num_warps=NUM_WARPS,
             num_stages=1,
         )
 
     def close(self) -> None:
         self.peer.close()
+
+
+# ------------------------------------------------------------ the confidences
+@triton.jit
+def _confidence_kernel(
+    hidden_ptr,  # [rows * steps, H] bf16, before the head's norm
+    hidden_stride,
+    w1_ptr,  # [V, RANK] bf16, the Markov embedding
+    weight_ptr,  # [H + RANK] fp32
+    input_ids_ptr,
+    anchor_ptr,
+    tokens_ptr,  # the drafts `_markov_head_kernel` wrote
+    tokens_stride,
+    out_ptr,  # [rows, steps] fp32
+    out_stride,
+    STEPS: tl.constexpr,
+    H: tl.constexpr,
+    RANK: tl.constexpr,
+    B: tl.constexpr,
+):
+    row = tl.program_id(0)
+    req, step = row // STEPS, row % STEPS
+    if step == 0:
+        prev = tl.load(input_ids_ptr + tl.load(anchor_ptr + req)).to(tl.int64)
+    else:
+        prev = tl.load(tokens_ptr + req * tokens_stride + step - 1).to(tl.int64)
+    acc = tl.zeros([B], tl.float32)
+    cols = tl.arange(0, B)
+    for k in tl.static_range(0, H, B):
+        x = tl.load(hidden_ptr + row * hidden_stride + k + cols).to(tl.float32)
+        acc += x * tl.load(weight_ptr + k + cols)
+    for k in tl.static_range(0, RANK, B):
+        x = tl.load(w1_ptr + prev * RANK + k + cols).to(tl.float32)
+        acc += x * tl.load(weight_ptr + H + k + cols)
+    logit = tl.sum(acc, axis=0)
+    tl.store(out_ptr + req * out_stride + step, 1.0 / (1.0 + tl.math.exp(-logit)))
+
+
+CONF_BLOCK = 256
+
+
+def _confidence_ok(model) -> bool:
+    """Whether `confidences` computes this draft's confidence head."""
+    head = model.confidence_head
+    w = head.proj.weight
+    rank = model.markov_head.markov_w1.weight.shape[1]
+    return (
+        head.with_markov
+        and head.proj.bias is None
+        and w.dtype == torch.float32
+        and w.is_contiguous()
+        and w.shape[0] == 1
+        and w.shape[1] % CONF_BLOCK == 0
+        and rank % CONF_BLOCK == 0
+    )
+
+
+def confidences(
+    model,
+    hidden: torch.Tensor,
+    input_ids: torch.Tensor,
+    anchor_idx: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    out: torch.Tensor,
+    rows: int,
+) -> None:
+    """`sigmoid(confidence_head(hidden, W1[previous token]))` of every draft of
+    `rows` requests, into `out[:rows]`."""
+    w1, weight = model.markov_head.markov_w1.weight, model.confidence_head.proj.weight
+    steps, rank = draft_tokens.shape[1], w1.shape[1]
+    assert hidden.shape == (rows * steps, weight.shape[1] - rank)
+    _confidence_kernel[(rows * steps,)](
+        hidden,
+        hidden.stride(0),
+        w1,
+        weight,
+        input_ids,
+        anchor_idx,
+        draft_tokens,
+        draft_tokens.stride(0),
+        out,
+        out.stride(0),
+        STEPS=steps,
+        H=hidden.shape[1],
+        RANK=rank,
+        B=CONF_BLOCK,
+        num_warps=4,
+    )
 
 
 # ---------------------------------------------------------------- the hook
@@ -337,7 +483,7 @@ def _why_not(spec, num_reqs: int) -> str | None:
         return "a draft watermarker"
     if spec._d2t_scatter_index is not None:
         return "a reduced draft vocabulary"
-    if spec.use_confidence_head:
+    if spec.use_confidence_head and (BLOCKS >= 256 or not _confidence_ok(model.model)):
         return "the confidence head"
     if spec.acceptance_estimator is not None:
         return "the acceptance estimator"
@@ -435,4 +581,14 @@ def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
         spec.draft_tokens,
         num_reqs,
     )
+    if spec.use_confidence_head:
+        confidences(
+            spec.model.model,
+            sample_hidden,
+            spec.input_buffers.input_ids,
+            spec._anchor_idx,
+            spec.draft_tokens,
+            spec.draft_token_confidence_probs,
+            num_reqs,
+        )
     return True

@@ -92,9 +92,10 @@ def _arch() -> str:
 # The (tensor parallel size, decode rows) cases of each GPU. The gfx942 kernels
 # build for TP4 and TP8. 8 rows are two GEMV passes of 6 rows there, the second
 # one padded, and 42 rows are the most that they take. Steps of 48 and 96 rows
-# run the large-step MoE block (`largestep`) under --monokernel.
+# run the large-step MoE block (`largestep`) under --monokernel. On 128 CTAs,
+# TP4 runs both launches up to 64 rows and the FFN launch alone up to 192.
 CASES = {
-    "cdna4": [(2, 8), (4, 8), (8, 8), (8, 28)],
+    "cdna4": [(2, 8), (4, 8), (4, 56), (4, 96), (8, 8), (8, 28)],
     "gfx942": [(4, 8), (4, 42), (4, 48), (4, 96), (8, 8), (8, 42), (8, 48), (8, 96)],
 }
 
@@ -462,14 +463,18 @@ class MonoProbe:
             )
 
     def merged_replays(self) -> dict:
+        from vllm.config import CUDAGraphMode
         from vllm.models.deepseek_v41.amd import mono_decode
 
         runners = (mono_decode._runner, mono_decode._draft_runner)
         merged = [0 if r is None else len(r._captured_blocks) for r in runners]
+        worker: Any = self
+        graphs = worker.model_runner.cudagraph_manager._capture_descs
         return {
             **self._merge_ab,
             "tokens": self._merge_ab_tokens,
             "merged": merged,
+            "target_graphs": len(graphs[CUDAGraphMode.FULL]),
             "forked": sum(_forked),
         }
 
@@ -776,10 +781,11 @@ def _merged_matches_two_launches(
         one = runner.llm.collective_rpc("merged_replays")
         if not drafts:
             # one-row steps, which merge on a 128-CTA grid only: all 39 boundaries
-            # but the two into an Engram layer (no draft reads a layer here)
+            # but the two into an Engram layer (no draft reads a layer here), in
+            # every graph
             for r in one:
                 print(f"one-row merge: {r['merged']}, {len(r['target'])} replays")
-                assert r["merged"] == [37, 0], r["merged"]
+                assert r["merged"] == [37 * r["target_graphs"], 0], r
                 assert len(r["target"]) >= STEPS and set(r["tokens"]["target"]) == {1}
                 assert not any(r["target"]), r["target"]
             return
@@ -787,10 +793,14 @@ def _merged_matches_two_launches(
             [TokensPrompt(prompt_token_ids=p) for p in prompts[1:]], params
         )
         ranks = runner.llm.collective_rpc("merged_replays")
-    # 34 target boundaries and 2 draft ones a merge width, two widths; at TP2
-    # the draft's layers do not merge
+    # 34 target boundaries and 2 draft ones a merge width, two widths (128 CTAs
+    # merge the target's layers in every graph); at TP2 the draft's layers do not
+    # merge
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
     for a, r in zip(one, ranks):
-        assert r["merged"] == [68, 0 if tp == 2 else 4], r["merged"]
+        widths = r["target_graphs"] if BLOCKS < 256 else 2
+        assert r["merged"] == [34 * widths, 0 if tp == 2 else 4], r
         assert r["forked"] or FP8_INDEXER, "no index source forked"
         assert min(len(a["target"]), len(a["draft"])) >= STEPS, a
         # the two-request steps replayed too
@@ -807,7 +817,7 @@ def _merged_matches_two_launches(
 @pytest.mark.parametrize(
     ("tp", "rows"),
     [
-        (2, 8), (4, 8), (4, 42), (4, 48), (4, 96),
+        (2, 8), (4, 8), (4, 42), (4, 48), (4, 56), (4, 96),
         (8, 8), (8, 28), (8, 42), (8, 48), (8, 96),
     ],
 )  # fmt: skip
@@ -825,6 +835,12 @@ def test_mono_decode_matches_the_model(
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
+    if tp == 2 and BLOCKS < 256:
+        pytest.skip("128 CTAs take TP4 and TP8")
+    if arch == "cdna4" and tp == 4 and rows > 8 and BLOCKS == 256:
+        pytest.skip("a width of 128 CTAs")
     g = torch.Generator().manual_seed(0)
     # Contexts past both ratios' 512 compressed entries, so top-k selects.
     # The captures key a decode token by (prompt length, position), so the
@@ -978,9 +994,7 @@ def test_mono_decode_matches_the_model(
 
         widths = (6, 5) if kv == "auto" and tp != 2 else (5,)
         if BLOCKS < 256 and tp != 2:
-            # one-row steps only: DSpark's draft sampler (amd_kernels'
-            # markov_chain_gumbel) hangs at load on 128 CUs
-            widths = (0,)
+            widths = (0, *widths)  # and the one-row steps, merged there only
         for drafts in widths:
             _merged_matches_two_launches(vllm_runner, monkeypatch, tp, kv, drafts)
 

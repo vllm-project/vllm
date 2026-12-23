@@ -30,7 +30,6 @@ from ..utils import (
 TP = 4
 LOCAL = 32320  # the DSv4.1 vocabulary 129280 over TP4
 VOCAB = LOCAL * TP
-MAX_REQS = 16
 NUM_DRAFT = 5
 WIDTH = NUM_DRAFT + 1
 MAX_LEN = 256
@@ -38,6 +37,12 @@ MAX_LEN = 256
 ITERATIONS = 12
 # The largest delay of a rank before a launch, in torch.cuda._sleep cycles.
 MAX_SKEW_CYCLES = 200_000
+
+
+def _max_reqs() -> int:
+    from vllm.models.deepseek_v41.amd.mono.lm_head.merged import ROWCAP
+
+    return ROWCAP // WIDTH
 
 
 def _on_cdna4() -> bool:
@@ -50,28 +55,28 @@ def _on_cdna4() -> bool:
 
 def _make_batch(g: torch.Generator, device, sampling: str, stop_ids: bool, rates: bool):
     """A random decode batch, the same on every rank (same generator)."""
-    num_reqs = int(torch.randint(1, 9, (1,), generator=g))
+    num_reqs = int(torch.randint(1, _max_reqs() + 1, (1,), generator=g))
     n_per = [
         int(torch.randint(1, WIDTH + 1, (1,), generator=g)) for _ in range(num_reqs)
     ]
     rows = sum(n_per)
     cu = torch.tensor([0, *torch.tensor(n_per).cumsum(0).tolist()], dtype=torch.int32)
-    perm = torch.randperm(MAX_REQS, generator=g)[:num_reqs]
+    perm = torch.randperm(_max_reqs(), generator=g)[:num_reqs]
     seq_lens = torch.randint(20, 200, (num_reqs,), generator=g).to(torch.int32)
-    prefill_len = torch.randint(5, 20, (MAX_REQS,), generator=g).to(torch.int32)
+    prefill_len = torch.randint(5, 20, (_max_reqs(),), generator=g).to(torch.int32)
     if num_reqs > 2:  # a chunked-prefill request: nothing sampled
         seq_lens[1] = prefill_len[perm[1]] - 1
-    temp = torch.zeros(MAX_REQS)
+    temp = torch.zeros(_max_reqs())
     if sampling == "all":
-        temp[:] = torch.rand(MAX_REQS, generator=g) * 1.5 + 0.3
+        temp[:] = torch.rand(_max_reqs(), generator=g) * 1.5 + 0.3
     elif sampling == "mixed":
-        temp[::2] = torch.rand(MAX_REQS // 2, generator=g) * 1.5 + 0.3
+        temp[::2] = torch.rand(_max_reqs() // 2, generator=g) * 1.5 + 0.3
     stop = None
     if stop_ids:
         stop = (
-            torch.randint(0, VOCAB, (MAX_REQS, 128), generator=g).to(torch.int32),
-            torch.randint(0, 4, (MAX_REQS,), generator=g).to(torch.int32),
-            torch.randint(100, 260, (MAX_REQS,), generator=g).to(torch.int32),
+            torch.randint(0, VOCAB, (_max_reqs(), 128), generator=g).to(torch.int32),
+            torch.randint(0, 4, (_max_reqs(),), generator=g).to(torch.int32),
+            torch.randint(100, 260, (_max_reqs(),), generator=g).to(torch.int32),
         )
     batch = dict(
         n_per=n_per,
@@ -87,8 +92,8 @@ def _make_batch(g: torch.Generator, device, sampling: str, stop_ids: bool, rates
         seq_lens=seq_lens,
         prefill_len=prefill_len,
         temp=temp,
-        top_p=torch.ones(MAX_REQS),
-        seeds=torch.randint(1, 2**40, (MAX_REQS,), generator=g).to(torch.int64),
+        top_p=torch.ones(_max_reqs()),
+        seeds=torch.randint(1, 2**40, (_max_reqs(),), generator=g).to(torch.int64),
         rates=torch.tensor([0.9, 0.8, 0.7, 0.6, 0.5]) if rates else None,
     )
     batch = {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
@@ -141,13 +146,13 @@ def _state(it: int, device) -> dict[str, torch.Tensor]:
         return torch.randint(low, high, shape, generator=g)
 
     state = dict(
-        num_computed=rand(0, 100, (MAX_REQS,), 0),
-        bins=rand(0, 3, (MAX_REQS, VOCAB), 1),
-        all_ids=torch.zeros(MAX_REQS, MAX_LEN),
-        total_len=rand(20, 100, (MAX_REQS,), 2),
+        num_computed=rand(0, 100, (_max_reqs(),), 0),
+        bins=rand(0, 3, (_max_reqs(), VOCAB), 1),
+        all_ids=torch.zeros(_max_reqs(), MAX_LEN),
+        total_len=rand(20, 100, (_max_reqs(),), 2),
     )
     state = {k: v.to(device, torch.int32) for k, v in state.items()}
-    state["last_sampled"] = torch.full((MAX_REQS,), -7, device=device)
+    state["last_sampled"] = torch.full((_max_reqs(),), -7, device=device)
     return state
 
 
@@ -217,7 +222,7 @@ def _check_head(rank: int, tp_group, device) -> None:
         draft_tokens = torch.randint(
             -1,
             VOCAB,
-            (MAX_REQS, NUM_DRAFT),
+            (_max_reqs(), NUM_DRAFT),
             generator=torch.Generator().manual_seed(it + 3),
         ).to(device)
         qsl = cu.clone()
@@ -249,7 +254,7 @@ def _check_head(rank: int, tp_group, device) -> None:
         post = (st["num_computed"], st["last_sampled"], st["bins"], qsl,
                 st["all_ids"], st["total_len"])  # fmt: skip
         head.final(
-            tag, smp, ns, nr, cu, c["idx_mapping"], c["local_pos"],
+            tag, local.shape[0], smp, ns, nr, cu, c["idx_mapping"], c["local_pos"],
             c["logits_indices"], input_ids, c["positions"], c["seq_lens"],
             c["prefill_len"], c["seeds"], c["rates"], post,
             (draft_tokens, drafted, verified, 1),

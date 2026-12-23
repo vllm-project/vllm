@@ -103,6 +103,7 @@ def run(monkeypatch):
         # The row limit depends on the GPU (MAX_ROWS_GFX942 on gfx942), so the
         # test sets it and does not ask the GPU of the machine it runs on.
         monkeypatch.setattr(md, "_max_rows", lambda: max_rows)
+        monkeypatch.setattr(md, "_ffn_max_rows", lambda: max_rows)
         if metadata is None:
             metadata = {
                 "swa": _swa(),
@@ -240,6 +241,7 @@ def test_index_source_compressor_writes_its_main_cache_rows():
         indexer=indexer,
         rotary_emb=rotary,
         indexer_rotary_emb=indexer_rotary,
+        akr=None,
     )
     normed = torch.randn(7, 16, dtype=torch.bfloat16, device="cuda")
     md._select(
@@ -297,6 +299,7 @@ def _index_layer(calls, *, source):
         indexer_rotary_emb="indexer_rope",
         aux_stream_list=["s0", "s1", "s2"],
         ln_events=["e0", "e1", "e2", "e3"],
+        akr=None,
     )
     return SimpleNamespace(attn=attn)
 
@@ -388,7 +391,7 @@ def test_index_select_gives_the_indexer_k1s_mxfp8_qr(takes):
     )
     layer = SimpleNamespace(
         attn=SimpleNamespace(
-            compressor=None, indexer=indexer, indexer_rotary_emb="rope"
+            compressor=None, indexer=indexer, indexer_rotary_emb="rope", akr=None
         )
     )
     normed = torch.zeros(6, 16, dtype=torch.bfloat16)
@@ -769,14 +772,30 @@ def test_merge_widths_cover_every_step_width(tp, draft):
     """The merged K2 + K1 launch covers every step width of 1..8 requests (6
     rows a request, 5 for the draft's layers) and the one and two request
     widths of 6 drafts."""
-    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
     from vllm.models.deepseek_v41.amd.mono.layer import SLICES
 
     step = 5 if draft else 6
     widths = md.MERGE_WIDTHS[(tp, draft)]
     six = step + 1
     assert widths == tuple(sorted({*(step * n for n in range(1, 9)), six, 2 * six}))
-    assert all(SLICES + 2 * rows <= BLOCKS for rows in widths)
+    assert all(SLICES + 2 * rows <= 256 for rows in widths)  # CTAs of an MI355X
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+def test_128_ctas_merge_every_width_of_a_trimmed_step(monkeypatch, tp):
+    """On 128 CTAs the target merges at every width, as adaptive verification
+    trims a step to any number of rows; 256 CTAs keep their widths."""
+    from vllm.models.deepseek_v41.amd.mono.common import plan
+
+    monkeypatch.setattr(md, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(md, "_on_gfx942", lambda: False)
+    monkeypatch.setattr(plan, "BLOCKS", 128)
+    monkeypatch.setattr(md, "_max_rows", md._max_rows.__wrapped__)
+    limit = md._max_rows()
+    assert md._target_merge_widths(tp) == tuple(range(1, limit + 1))
+    assert 2 * limit <= plan.BLOCKS
+    monkeypatch.setattr(plan, "BLOCKS", 256)
+    assert md._target_merge_widths(tp) == md.MERGE_WIDTHS[(tp, False)]
 
 
 @pytest.mark.parametrize("tp", [2, 4, 8])
@@ -1777,8 +1796,10 @@ _TRACE = "trace replay, sampling masks or fp64 Gumbel noise"
         ({"return_sampling_mask": True}, _TRACE),
         ({"use_fp64_gumbel": True}, _TRACE),
         ({"compute_nans": True}, "NaN counting in logits"),
-        ({"fly_window_size": 4}, "adaptive verification or fly rejection"),
-        ({"rejection_sample_method": "fly"}, "adaptive verification or fly rejection"),
+        ({"fly_window_size": 4}, "fly rejection"),
+        ({"rejection_sample_method": "fly"}, "fly rejection"),
+        ({"enable_adaptive_verification": True, "ctas": 256}, "adaptive verification"),
+        ({"enable_adaptive_verification": True, "ctas": 128}, None),
     ],
 )
 def test_fused_lm_head_leaves_unsupported_engines_to_vllms_sampler(
@@ -1789,8 +1810,10 @@ def test_fused_lm_head_leaves_unsupported_engines_to_vllms_sampler(
     import vllm.envs as envs
     import vllm.platforms as platforms
     from vllm.models.deepseek_v41.amd import model_state as ms
+    from vllm.models.deepseek_v41.amd import ops
 
     monkeypatch.setattr(ms, "step_glue_on", lambda: True)
+    monkeypatch.setattr(ops, "mono_on_128_ctas", lambda: change.get("ctas") == 128)
     monkeypatch.setattr(
         platforms,
         "current_platform",
@@ -1821,7 +1844,9 @@ def test_fused_lm_head_leaves_unsupported_engines_to_vllms_sampler(
             use_fp64_gumbel=change.get("use_fp64_gumbel", False),
         ),
         speculative_config=SimpleNamespace(
-            enable_adaptive_verification=False,
+            enable_adaptive_verification=change.get(
+                "enable_adaptive_verification", False
+            ),
             rejection_sample_method=change.get("rejection_sample_method", "synthetic"),
             fly_window_size=change.get("fly_window_size"),
         ),

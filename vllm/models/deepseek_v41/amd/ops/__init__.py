@@ -57,3 +57,14 @@ def monokernel_cdna3_or_4() -> bool:
     from vllm.platforms.rocm import get_cdna_version
 
     return get_cdna_version() in (3, 4)
+
+
+@functools.cache
+def mono_on_128_ctas() -> bool:
+    """True with --monokernel on a 128-CU gfx950 (MI350P), whose TP peers are
+    across PCIe. Reads the GPU: call it in a worker only."""
+    if not monokernel_cdna3_or_4():
+        return False
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
+    return BLOCKS < 256

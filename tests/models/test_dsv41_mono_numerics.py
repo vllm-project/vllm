@@ -228,7 +228,7 @@ def _normed_kv(n: int, kv_norm, g, device):
 def _decode_step(
     ratio: int,
     R: int,
-    T: int,
+    T: int | tuple[int, ...],
     kv_norm,
     cos_sin,
     seed: int,
@@ -237,19 +237,20 @@ def _decode_step(
     ctx=None,
     lists=None,
 ):
-    """R requests x T tokens past random contexts: the step's metadata as
-    vLLM's builders lay it out, its window rows and (ratio > 0) the compressed
-    cache filled, a random top-512 a token. `fnuz`: the window records in
-    FNUZ, as on gfx942. The compressed records stay OCP, as vLLM's Triton
-    compressor writes them on gfx942 too. `plain`: both caches of plain fp8
-    rows. `ctx`: the requests' contexts. `lists`: the tokens' key lists
-    ([R * T, 512] int32, -1 past a short row's entries)."""
+    """R requests of T tokens each (a tuple: request r of T[r]) past random
+    contexts: the step's metadata as vLLM's builders lay it out, its window rows
+    and (ratio > 0) the compressed cache filled, a random top-512 a token.
+    `fnuz`: the window records in FNUZ, as on gfx942. The compressed records stay
+    OCP, as vLLM's Triton compressor writes them on gfx942 too. `plain`: both
+    caches of plain fp8 rows. `ctx`: the requests' contexts. `lists`: the tokens'
+    key lists ([R * T, 512] int32, -1 past a short row's entries)."""
     g = torch.Generator().manual_seed(seed)
     dev = kv_norm.device
     if ctx is None:
         ctx = [int(c) for c in torch.randint(2000, 40000, (R,), generator=g)]
-    assert len(ctx) == R
-    M = R * T
+    n_of = T if isinstance(T, tuple) else (T,) * R
+    assert len(ctx) == len(n_of) == R
+    M, T = sum(n_of), max(n_of)
     spans = [
         (max(0, c - WINDOW - T) // SWA_BLOCK, (c + T - 1) // SWA_BLOCK) for c in ctx
     ]
@@ -264,8 +265,8 @@ def _decode_step(
     def slot(r, p):
         return int(bt[r, p // SWA_BLOCK]) * SWA_BLOCK + p % SWA_BLOCK
 
-    pos = [ctx[r] + t for r in range(R) for t in range(T)]
-    t2r = [r for r in range(R) for _ in range(T)]
+    pos = [ctx[r] + t for r in range(R) for t in range(n_of[r])]
+    t2r = [r for r in range(R) for _ in range(n_of[r])]
     swa_idx = torch.full((M, WINDOW), -1, dtype=torch.int32)
     swa_len = torch.zeros(M, dtype=torch.int32)
     for i in range(M):
@@ -609,9 +610,23 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     if BLOCKS < 256:
         # a 128-CTA grid takes the widths `mono_decode._max_rows` lets through,
         # and the 1-row steps of a single request
-        limit = {4: 24, 8: 12}.get(tp, 48)
-        cases = [(r, 1, 1, False) for r in (0, 1, 2)] + [
-            c for c in cases if c[1] * c[2] <= limit
+        from vllm.models.deepseek_v41.amd.mono_decode import _max_rows
+
+        # and the uneven requests of adaptive verification
+        trimmed = [
+            (2, 3, (1, 5, 2), False),
+            (1, 4, (6, 1, 1, 2), False),
+            (2, 6, (6, 1, 3, 4, 2, 4), False),
+            (2, 8, (6, 1, 3, 4, 2, 4, 6, 2), False),
+            (2, 16, (6, 1, 3, 4, 2, 4, 6, 2) * 2, False),
+            (0, 32, (1, 2, 1, 3) * 8, False),
+            (1, 32, (1, 2, 1, 4) * 8, False),
+            (2, 32, (1, 2, 1, 4) * 8, False),
+        ]
+        cases = [
+            (r, n, t, hot)
+            for r, n, t, hot in [(r, 1, 1, False) for r in (0, 1, 2)] + cases + trimmed
+            if (sum(t) if isinstance(t, tuple) else n * t) <= _max_rows()
         ]
     for ratio, R, T, hot in cases:
         saved_bias = gate_bias.detach().clone()
@@ -880,6 +895,10 @@ def test_mono_decode_layer_matches_vllm(
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
+    if tp == 2 and BLOCKS < 256:
+        pytest.skip("128 CTAs take TP4 and TP8")
     plain = kv_cache_dtype == "fp8_e4m3"
     worker = _mono_numerics_plain_fp8_kv if plain else _mono_numerics
     multi_process_parallel(monkeypatch, tp, 1, worker)

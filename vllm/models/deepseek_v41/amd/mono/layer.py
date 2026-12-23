@@ -90,7 +90,22 @@ from .stages.moe_shape import (
 )
 
 _STREAM = fx.Stream(None)
-MAX_TOKENS = 48
+# a layer's step rows: on 128 CTAs as many as K2's seam has CTA pairs for
+MAX_TOKENS = 64 if BLOCKS < 256 else 48
+# the FFN launch's step rows: past MAX_TOKENS on 128 CTAs at TP4 (vLLM runs the
+# attention of those steps), its seam in token groups of at most SEAM_TOKENS
+SEAM_TOKENS = 48
+FFN_MAX_TOKENS = 192 if BLOCKS < 256 else MAX_TOKENS
+
+
+def ffn_token_groups(s: int) -> int:
+    """The FFN seam's equal token groups of a step."""
+    n = -(-s // SEAM_TOKENS)
+    while s % n:
+        n += 1
+    return n
+
+
 # routed experts and top-k of the DSpark draft's layers, on the tuned paths at
 # TP4 / TP8
 DRAFT_ROUTING = (128, 3)
@@ -109,6 +124,7 @@ SHARED_REGIONS = ("x8", "x8s")
 COUNTERS = ("ugq", "dq") if GFX942 else ("ugq", "dq", "dnq")
 if SHARED_FLUSH:  # the arrivals at the attention and FFN pushes' L2 writebacks
     COUNTERS += ("afq", "ffq")
+    COUNTERS += ("arq", "frq")  # and at their sums' (`two_stage`)
 COUNTER_WORDS = len(COUNTERS) * 256
 # the epoch buffer, in words: the epoch, a mark a CTA (back.EPOCH_MARKS), then on
 # lines of their own the MoE's counters
@@ -243,15 +259,31 @@ class MonoBuild:
     @property
     def dense_seam(self) -> bool:
         """The FFN seam's peer all-gather moves tag-free words: every layer's K2
-        and the FFN launch at TP4 / TP8, for steps of up to `TP4_TUNED_MAX_ROWS`
-        rows. Not gfx942's `fast` build: its attention all-reduce's RS and AG
-        regions sit where the tag-free ones would (`rsag_shift`)."""
+        and the FFN launch at `TAG_FREE_TPS`, for steps of up to
+        `TP4_TUNED_MAX_ROWS` rows (every width on 128 CTAs, whose peers are
+        across PCIe). Not gfx942's `fast` build: its attention all-reduce's RS
+        and AG regions sit where the tag-free ones would (`rsag_shift`)."""
+        rows = FFN_MAX_TOKENS if BLOCKS < 256 else TP4_TUNED_MAX_ROWS
         return (
             self.tuned_seam
             and not self.fast
             and self.tp in TAG_FREE_TPS
-            and self.tokens <= TP4_TUNED_MAX_ROWS
+            and self.tokens <= rows
         )
+
+    @property
+    def two_stage(self) -> bool:
+        """The exchanges reduce at each column quarter's owner, which pushes the
+        sums (`seam.stage_share`): half the bytes of every rank's partials to
+        every rank, for one more hop. For peers across PCIe (128 CTAs)."""
+        return self.dense_seam and BLOCKS < 256
+
+    def dense_ffn(self, fuse: bool) -> bool:
+        """The MoE's peer all-gather moves tag-free words (`fuse`: the next
+        layer's K1, merged into this launch, reads them)."""
+        if BLOCKS < 256:
+            return self.dense_seam
+        return self.tp4_tuned and not fuse
 
     @property
     def tuned_front(self) -> bool:
@@ -462,8 +494,9 @@ def peer_half_bytes(tp: int) -> int:
 
 def dense_bytes(tp: int) -> int:
     """One parity's tag-free ATTN (and, the same size, FFN) region: the tagged
-    region's pairs as single words."""
-    return seam.attn_peer_bytes(MAX_TOKENS, tp) // 2
+    region's pairs as single words (with room for the sums: `two_stage`)."""
+    ranks = tp + 1 if BLOCKS < 256 else tp
+    return seam.attn_peer_bytes(FFN_MAX_TOKENS, tp) // 2 // tp * ranks
 
 
 def rsag_bytes() -> int:
@@ -1518,12 +1551,13 @@ def run_ffn(
         # bounded tag-free waits flag this rank's sticky error word
         start = own - fx.Int64(ep & 1) * fx.Int64(peer_half_bytes(tp))
         ca["dense_err"] = cb["dense_err"] = preg(start, dense_err_offset(tp), "err")
-        if const_expr(part is not None):
+        if const_expr(part is not None or key.two_stage):
             ca["dense_peers"] = [preg(b + dshift, 0, "attn") for b in bases]
-        if const_expr(key.tp4_tuned and not fuse):
+        if const_expr(key.dense_ffn(fuse)):
             ffn = dense_bytes(tp)
             cb["dense_own"] = preg(own + dshift, ffn, "ffn")
             cb["dense_peers"] = [preg(b + dshift, ffn, "ffn") for b in bases]
+        ca["two_stage"] = cb["two_stage"] = key.two_stage
     # In K2 the attention back half stamps point 0. The FFN launch has no
     # attention, so it stamps its own start here.
     if const_expr(part is not None):
@@ -1556,17 +1590,29 @@ def run_ffn(
             peer_flush_shared(cb["afq"].value + fx.Int64(cb["tag"] * 4))
         else:
             peer_flush()
+    if const_expr(key.two_stage):
+        seam.stage_share(ca)
+        if const_expr(SHARED_FLUSH):
+            peer_flush_shared(cb["arq"].value + fx.Int64(cb["tag"] * 4))
+        else:
+            peer_flush()
     if const_expr(key.tuned_seam):
         # reduce and slice fused, then the norms (the MoE waits on them), then
         # the gates, whose outputs nothing in this launch waits on: past one
         # router group on the route CTAs after the route (``after_route``)
-        for task in range(first_task(bid, 0), SLICES, BLOCKS):
-            if const_expr(part is not None and not push_first):
-                seam.stage_push(ca, task, part)
-            if const_expr(sq):
-                seam.stage_reduce_slice_sq(ca, task)
+        groups = ffn_token_groups(s)
+        for u in range(first_task(bid, 0), SLICES * groups, BLOCKS):
+            if const_expr(groups == 1):
+                if const_expr(part is not None and not push_first):
+                    seam.stage_push(ca, u, part)
+                if const_expr(sq):
+                    seam.stage_reduce_slice_sq(ca, u)
+                else:
+                    seam.stage_reduce_slice(ca, u)
             else:
-                seam.stage_reduce_slice(ca, task)
+                assert part is None or push_first
+                cg = dict(ca, sn=s // groups, t0=u // SLICES * (s // groups))
+                seam.stage_reduce_slice(cg, u % SLICES)
         mark(K2_SEAM_POINT)
         for t in range(first_task(bid, NORM0), s, BLOCKS):
             if const_expr(sq):
@@ -1734,7 +1780,11 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
             # this rank's bf16 partial pair to every rank's ATTN region
             w = bf16_pair(v0, v1).bitcast(fx.Int32)
             for p in range_constexpr(tp):
-                dense_put(dense_dst[p], seam.dense_pair(rank, t, s, col), [w])
+                if const_expr(key.two_stage):
+                    if seam.owner_of(col, tp) == p:
+                        dense_put(dense_dst[p], seam.dense_pair(rank, t, s, col), [w])
+                else:
+                    dense_put(dense_dst[p], seam.dense_pair(rank, t, s, col), [w])
         elif const_expr(rsag):
             # this rank's bf16 partial pair to its wo_b task's owner only (the
             # reduce-scatter, `seam.stage_rs_owner`). The owner, task % tp, is
@@ -2136,14 +2186,17 @@ def build_mono_ffn(key: MonoBuild):
     unreduced wo_b output, bf16 [S, HIDDEN]): K2's FFN half, the partial pushed
     to every rank first. It takes a launch pair's epoch, as K2 does."""
     s, tp = key.tokens, key.tp
-    assert 1 <= s <= MAX_TOKENS
+    assert 1 <= s <= FFN_MAX_TOKENS
+    assert s <= MAX_TOKENS or (key.dense_seam and key.tuned_seam)
     rs = route_shape(_moe_key(key))
     assert rs.experts // 64 in SORT_NETS
     MoeLds = moe.moe_smem(s, rs, False)
     half = peer_half_bytes(tp)
     # the FFN seam's gates and norms on CTAs of their own (past the grid: wrapped)
-    assert 2 * s <= BLOCKS
-    SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
+    assert 2 * s <= BLOCKS or s > MAX_TOKENS
+    # (the generic seam takes a step's tokens in one go)
+    seam_tokens = s // ffn_token_groups(s) if key.tuned_seam else s
+    SeamLds = _seam_lds(seam_tokens, key.tuned_seam, _rls(key.tp))
 
     @fx.union
     class FfnLds:
@@ -2546,6 +2599,10 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
             "poll": k2mb.poll,
             "out": B["pend"],
         }
+        if const_expr(key.dense_ffn(True)):
+            dense = par + dense_shift(tp, ep)
+            fused["dense"] = preg(B["sym"] + dense, dense_bytes(tp), "ffn")
+            fused["rows"] = [tp] if key.two_stage else list(range(tp))
         _k1_body(
             nkey,
             lambda: lds.seam1.peek(),
