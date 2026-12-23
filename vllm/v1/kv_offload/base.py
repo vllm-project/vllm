@@ -209,14 +209,33 @@ class ScheduleEndContext(NamedTuple):
     live_plan_req_ids: Collection[str]
 
 
+class CommittedHits(NamedTuple):
+    """A committed load set, returned by OffloadingManager.commit_hits()."""
+
+    # The tier each key is read from.
+    sources: Mapping[OffloadKey, CacheHitSource]
+    # Every key can be read now. Otherwise the caller commits the same keys
+    # again later and loads them once they are.
+    readable: bool
+
+
 class LoadStoreSpec:
     """Metadata that encapsulates information allowing a worker
     to load, and optionally also to store, blocks of KV data.
     """
 
 
+@runtime_checkable
+class SupportsChunkSelection(Protocol):
+    """Select destination chunks by index in PrepareStoreOutput.keys_to_store."""
+
+    def select_chunks(self, indices: Sequence[int]) -> LoadStoreSpec: ...
+
+
 @dataclass(slots=True)
 class PrepareStoreOutput:
+    # Accepted keys in offered order. When store_spec implements
+    # SupportsChunkSelection, keys are unique with one destination chunk per key.
     keys_to_store: list[OffloadKey]
     store_spec: LoadStoreSpec
     evicted_keys: list[OffloadKey]
@@ -243,6 +262,27 @@ class OffloadingEvent:
     # A key without a recorded position has None.
     req_id: str | None = None
     positions: list[int | None] | None = field(default=None, repr=False)
+
+    @classmethod
+    def stored(
+        cls,
+        keys: Collection[OffloadKey],
+        positions: Sequence[int | None],
+        req_context: ReqContext,
+        medium: Medium,
+        locality: Locality | None = None,
+        removal_expected: bool = False,
+    ) -> "OffloadingEvent":
+        """Build the stored event for keys a request stored."""
+        return cls(
+            keys=list(keys),
+            medium=medium,
+            removed=False,
+            locality=locality,
+            removal_expected=removal_expected,
+            req_id=req_context.req_id,
+            positions=list(positions),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,14 +471,15 @@ class OffloadingManager(ABC):
         keys: Sequence[OffloadKey],
         positions: Sequence[int],
         req_context: ReqContext,
-    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+    ) -> CommittedHits | None:
         """Commit to reading `keys` after a converged `lookup`.
 
         The caller looks keys up first, then commits to the set it will read.
         Keys may still be HIT_PENDING; the caller loads them only once all
-        are readable. A manager that must bring a present key into readable
-        memory starts that here, all or nothing: if it cannot do so for every
-        such key, it commits none of the set.
+        are readable, and may learn that by committing the same keys again.
+        A manager that must bring a present key into readable memory starts
+        that here, all or nothing: if it cannot do so for every such key, it
+        commits none of the set.
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
@@ -454,9 +495,9 @@ class OffloadingManager(ABC):
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
-            A mapping from each key to the tier it came from, or None if the
-            set cannot be committed. None means the caller prefills; a
-            committed set is never empty, so an empty `keys` returns None.
+            The committed set, or None if it cannot be committed. None means
+            the caller prefills; a committed set is never empty, so an empty
+            `keys` returns None.
 
         """
         pass
@@ -496,8 +537,9 @@ class OffloadingManager(ABC):
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
         """Prepare the given blocks to be offloaded.
-        The given blocks will be protected from eviction until
-        on_step_end() completes the store.
+        Each accepted key is protected from eviction until on_step_end()
+        completes its transfer. Disjoint subsets may complete in any order
+        and across steps, each with its own outcome.
 
         Args:
             keys: the keys identifying the blocks.
@@ -651,8 +693,10 @@ class GPULoadStoreSpec(BlockIDsLoadStoreSpec):
     group_sizes=None indicates a single KV group.
 
     If block_indices is given, each group (determined by group_sizes) of block IDs
-    will correspond to logically contiguous blocks, e.g. blocks 5-10 of a some request.
-    block_indices[i] will represent the block index of the first block in group #i.
+    corresponds to logically contiguous blocks, e.g. blocks 5-10 of a request,
+    except that a spec may omit whole chunks while preserving each
+    retained chunk's within-chunk block layout.
+    block_indices[i] is the block index of the first block in group #i.
     Thus, len(block_indices) == len(group_sizes) = number of KV cache groups.
     This information is required in order to support off/loading from offloaded blocks
     which are larger than GPU blocks.
