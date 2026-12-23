@@ -195,6 +195,8 @@ class BlockPool:
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
 
         self.prefix_cache: SnapshotCache | None = None
+        # Frees idle cached blocks until the free queue has the given number.
+        self.reclaim: Callable[[BlockPool, int], None] | None = None
         # Idle blocks the prefix cache holds, in the order they went idle:
         # counted as free, linked through the free-queue slots.
         self.cached_idle_queue = FreeKVCacheBlockQueue([])
@@ -725,13 +727,9 @@ class BlockPool:
         return ret
 
     def _reclaim_cache_held(self, num_blocks: int) -> None:
-        """Have the prefix cache free the idle blocks it holds until the
-        free queue has `num_blocks`."""
-        cache = self.prefix_cache
-        assert cache is not None
-        self.release_cache_held(
-            cache.evict(num_blocks - self.free_block_queue.num_free_blocks)
-        )
+        """Ask the owner of the prefix cache to free idle blocks."""
+        assert self.reclaim is not None
+        self.reclaim(self, num_blocks)
         if num_blocks > self.free_block_queue.num_free_blocks:
             raise RuntimeError(
                 "Eviction fell short: the idle blocks are out of sync with the "

@@ -8,6 +8,7 @@ from functools import partial
 from itertools import chain
 
 from vllm.utils.math_utils import round_down
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock, trim_null_head
 from vllm.v1.core.single_type_kv_cache_manager import SnapshotStorage
@@ -91,6 +92,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         # How far each running request has looked for windows.
         self._checked_windows: dict[str, int] = {}
         self.block_pool.prefix_cache = self.snapshot_cache
+        self.block_pool.reclaim = self._make_room
 
     def match(
         self,
@@ -120,6 +122,16 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
     def new_step_starts(self) -> None:
         super().new_step_starts()
         self.snapshot_cache.new_step_starts()
+
+    def _make_room(self, pool: BlockPool, num_blocks: int) -> None:
+        """Evict in the index's order until the pool has enough free blocks."""
+        cache = self.snapshot_cache
+        while (short := num_blocks - pool.free_block_queue.num_free_blocks) > 0:
+            released = cache.evict(short)
+            if not released:
+                pool.release_cache_held(cache.evict_oldest(short))
+                return
+            pool.release_cache_held(released)
 
     def _record_checkpoint(
         self, request_id: str, gid: int, position: int, block: KVCacheBlock
