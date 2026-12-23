@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -19,7 +19,7 @@ class ModelShareConfig:
     ranks_per_node: int | None = Field(default=None, ge=1)
     """Global ranks per source node (defaults to visible device count)."""
     export: bool = True
-    """Export post-processed weights after loading for peers to copy."""
+    """Export post-processed weights after warmup for peers to copy."""
     port: int = Field(default=29700, ge=1, le=65535)
     """Base TCP port for this engine's in-process seed transport."""
     token_file: str | None = None
@@ -28,10 +28,12 @@ class ModelShareConfig:
     """Inline shared secret (mutually exclusive with `token_file`)."""
     fallback: bool = True
     """Fall back to disk when no peer can serve the weights."""
+    warmup_cache_stores: list[Literal["mooncake"]] = Field(default_factory=list)
+    """Shared warmup-cache store backends (e.g. `mooncake`, list or comma-separated)."""
 
-    @field_validator("peers", mode="before")
+    @field_validator("peers", "warmup_cache_stores", mode="before")
     @classmethod
-    def _parse_peers(cls, value: Any) -> Any:
+    def _parse_csv(cls, value: Any) -> Any:
         if isinstance(value, str):
             return [entry.strip() for entry in value.split(",") if entry.strip()]
         return value
