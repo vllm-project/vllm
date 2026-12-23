@@ -37,6 +37,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     expand_block_ids,
     get_current_attn_backends,
     pair_shards,
+    reject_mixed_dcp_sizes,
     serialize_layer_meta_tensors,
     sliding_window_transfer_blocks,
 )
@@ -869,6 +870,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         kv_cache_config: "KVCacheConfig",
     ):
         assert vllm_config.kv_transfer_config is not None
+        reject_mixed_dcp_sizes(vllm_config)
         self.connector_config = resolve_connector_config(vllm_config.kv_transfer_config)
         if self.connector_config.layerwise:
             _validate_layerwise_config(vllm_config, role, kv_cache_config)

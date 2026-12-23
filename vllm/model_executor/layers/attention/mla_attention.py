@@ -501,7 +501,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         q_lora_rank: int | None,
         kv_lora_rank: int,
         kv_b_proj: ColumnParallelLinear,
-        dcp_q_replicate: bool = False,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -669,7 +668,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             **extra_impl_args,
         )
         self.impl = impl  # type: ignore[assignment]
-        self.dcp_q_replicate = dcp_q_replicate or (
+        self.dcp_q_replicate = (
             impl.dcp_world_size > 1
             and isinstance(q_proj, ColumnParallelLinear)
             and q_proj.tp_size < kv_b_proj.tp_size

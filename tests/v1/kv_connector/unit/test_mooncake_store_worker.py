@@ -652,7 +652,7 @@ def _patch_worker_runtime(
     monkeypatch.setattr(worker, "get_tensor_model_parallel_rank", lambda: tp_rank)
     monkeypatch.setattr(worker, "get_tensor_model_parallel_world_size", lambda: tp_size)
     monkeypatch.setattr(worker, "get_pcp_group", lambda: pcp_group)
-    monkeypatch.setattr(worker, "get_dcp_group", lambda: dcp_group)
+    monkeypatch.setattr(worker, "get_max_dcp_group", lambda: dcp_group)
     monkeypatch.setattr(worker, "get_ip", lambda: local_ip)
     monkeypatch.setattr(worker, "LookupKeyServer", MagicMock())
 
@@ -7081,17 +7081,24 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         window_sharded=False,
         mixed_full=False,
         mla=True,
+        model_dcp=None,
     ):
+        model_dcp = model_dcp or dcp
         world_size = tp * pcp
         monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
         monkeypatch.setattr(
             torch.distributed, "get_world_size", lambda *args: world_size
         )
         dcp_order = [p * tp + t for t in range(tp) for p in range(pcp)]
+
+        def dcp_ranks(size):
+            return [sorted(dcp_order[i : i + size]) for i in range(0, world_size, size)]
+
         rank_sets = {
             "tp": [list(range(p * tp, (p + 1) * tp)) for p in range(pcp)],
             "pcp": [[p * tp + t for p in range(pcp)] for t in range(tp)],
-            "dcp": [sorted(dcp_order[i : i + dcp]) for i in range(0, world_size, dcp)],
+            "dcp": dcp_ranks(model_dcp),
+            "max_dcp": dcp_ranks(dcp),
             "pp": [[i] for i in range(world_size)],
             "world": [list(range(world_size))],
         }
@@ -7138,7 +7145,8 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
             parallel_config=ParallelConfig(
                 tensor_parallel_size=tp,
                 prefill_context_parallel_size=pcp,
-                decode_context_parallel_size=dcp,
+                decode_context_parallel_size=model_dcp,
+                decode_context_parallel_group_sizes={"indexer": dcp},
                 cp_kv_cache_interleave_size=interleave,
                 rank=rank,
                 distributed_executor_backend="mp",
@@ -7325,6 +7333,19 @@ def test_hybrid_mla_disagg_keys_and_put_ownership(
                 key.rsplit("@", 1)[0]
                 for key in rank.store.batch_is_exist.call_args.args[0]
             } == expected
+
+
+def test_indexer_only_dcp_keys_follow_cache_sharding(mla_store_worker_factory):
+    """Keys follow each cache's own sharding, not the model-wide DCP size."""
+
+    def layout(rank, model_dcp):
+        w = mla_store_worker_factory(4, 1, 4, rank, model_dcp=model_dcp)
+        keys = [db.store_layout.key_for(0, BlockHash(b"h" * 32)) for db in w.token_dbs]
+        return keys, [db.chunk_size for db in w.token_dbs]
+
+    ranks = [layout(rank, model_dcp=1) for rank in range(4)]
+    assert ranks == [layout(rank, model_dcp=4) for rank in range(4)]
+    assert [len(set(keys)) for keys in zip(*(keys for keys, _ in ranks))] == [4, 1]
 
 
 @pytest.mark.parametrize(
