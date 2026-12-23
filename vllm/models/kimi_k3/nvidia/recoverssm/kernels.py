@@ -24,7 +24,7 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 if TYPE_CHECKING:
-    from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
+    from vllm.models.kimi_k3.common.kda_recoverssm import (
         KDARecoverSSMCommitContext,
         KDARecoverSSMRecords,
     )

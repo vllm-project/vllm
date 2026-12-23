@@ -42,7 +42,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import get_runtime_scratch_device, set_weight_attrs
 from vllm.models.kimi_k3.amd.kda_metadata import (
     PREFILL_CONV_BLOCK_M,
     KimiK3ROCmKDABackend,
@@ -61,6 +61,10 @@ from vllm.models.kimi_k3.amd.ops.kda_prefill import chunk_kda_prefill
 from vllm.models.kimi_k3.amd.ops.third_party.kda import (
     fused_recurrent_kda,
     fused_recurrent_kda_packed_decode,
+)
+from vllm.models.kimi_k3.common.kda_recoverssm import (
+    KDARecoverSSMRecords,
+    kda_recoverssm_verify,
 )
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
@@ -248,6 +252,24 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
         self.use_safe_gate = self.gate_lower_bound is not None
 
+        self.use_recoverssm = vllm_config.cache_config.use_kda_recoverssm
+        if vllm_config.cache_config.use_replayssm and not self.use_recoverssm:
+            raise ValueError(
+                "Kimi-K3 supports --use-replayssm only with speculative decoding"
+            )
+        self._recoverssm_activation_dtype = vllm_config.model_config.dtype
+        self.recoverssm_records: KDARecoverSSMRecords | None = None
+        if self.use_recoverssm:
+            records_device = get_runtime_scratch_device() or self.conv1d.weight.device
+            self.recoverssm_records = KDARecoverSSMRecords.allocate(
+                vllm_config.scheduler_config.max_num_seqs,
+                self.local_num_heads,
+                self.num_spec + 1,
+                self.head_dim,
+                self._recoverssm_activation_dtype,
+                records_device,
+            )
+
         additional_config = vllm_config.additional_config
         backend = (
             additional_config.get("kda_prefill_backend", "auto")
@@ -325,6 +347,60 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
         if self.decode_norm_weight is not None:
             self.decode_norm_weight.copy_(self.o_norm.weight)
+        if self.use_recoverssm and self.recoverssm_records is not None:
+            self._warmup_recoverssm_verify()
+
+    def _warmup_recoverssm_verify(self) -> None:
+        assert self.recoverssm_records is not None
+        device = self.conv1d.weight.device
+        if device.type != "cuda":
+            return
+        spec_query_len = self.num_spec + 1
+        dtype = self._recoverssm_activation_dtype
+        state_dtype = self.get_state_dtype()[1]
+        q = torch.zeros(
+            1,
+            spec_query_len,
+            self.local_num_heads,
+            self.head_dim,
+            dtype=dtype,
+            device=device,
+        )
+        v = torch.zeros_like(q)
+        raw_g = torch.zeros_like(q)
+        raw_beta = torch.zeros(
+            1, spec_query_len, self.local_num_heads, dtype=dtype, device=device
+        )
+        state = torch.zeros(
+            2,
+            self.local_num_heads,
+            self.head_dim,
+            self.head_dim,
+            dtype=state_dtype,
+            device=device,
+        )
+        query_start_loc = torch.tensor(
+            [0, spec_query_len], dtype=torch.int32, device=device
+        )
+        state_indices = torch.tensor([1], dtype=torch.int32, device=device)
+        out = torch.empty_like(v)
+        kda_recoverssm_verify(
+            q=q,
+            k=q,
+            v=v,
+            raw_g=raw_g,
+            raw_beta=raw_beta,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            lower_bound=self.gate_lower_bound,
+            checkpoint_state=state,
+            records=self.recoverssm_records,
+            query_start_loc=query_start_loc,
+            state_indices=state_indices,
+            spec_query_len=spec_query_len,
+            out=out,
+        )
+        torch.accelerator.synchronize()
 
     def rearrange_mixed_qkv(
         self, mixed_qkv: torch.Tensor
@@ -462,7 +538,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
             return
 
-        if use_aiter_decode and spec_sequence_masks is not None and m.num_prefills == 0:
+        if (
+            use_aiter_decode
+            and not self.use_recoverssm
+            and spec_sequence_masks is not None
+            and m.num_prefills == 0
+        ):
             # Spec-only batch (gdn_attn never mixes spec and plain decodes).
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
@@ -532,10 +613,17 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
         # Split tokens into the multi-query spec-decode part and the remaining
         # (prefill / plain decode) part.
+        spec_only = m.num_prefills == 0 and m.num_decodes == 0
         if spec_sequence_masks is not None:
-            if m.num_prefills == 0 and m.num_decodes == 0:
+            if spec_only:
                 mixed_qkv_spec = mixed_qkv
                 g1_spec, beta_spec = g1, beta
+                if self.use_recoverssm:
+                    # FULL-graph token padding trails the real spec tokens.
+                    num_spec_tokens = m.num_spec_decode_tokens
+                    mixed_qkv_spec = mixed_qkv_spec[:num_spec_tokens]
+                    g1_spec = g1_spec[:, :num_spec_tokens]
+                    beta_spec = beta_spec[:, :num_spec_tokens]
                 mixed_qkv_ns = g1_ns = beta_ns = None
             else:
                 mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
@@ -554,7 +642,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             spec_conv_indices = spec_state_indices_tensor[:, 0][: m.num_spec_decodes]
-            spec_max_query_len = spec_state_indices_tensor.size(-1)
+            spec_cu_seqlens = spec_query_start_loc[: m.num_spec_decodes + 1]
+            spec_max_query_len = (
+                self.num_spec + 1
+                if self.use_recoverssm
+                else spec_state_indices_tensor.size(-1)
+            )
 
             # Sibling beta and, for full-rank gates, output-gate views remain
             # live, so write the convolution output separately.
@@ -571,7 +664,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 activation="silu",
                 conv_state_indices=spec_conv_indices,
                 num_accepted_tokens=num_accepted_tokens,
-                query_start_loc=spec_query_start_loc,
+                query_start_loc=spec_cu_seqlens,
                 max_query_len=spec_max_query_len,
                 validate_data=False,
                 out=spec_conv_out,
@@ -580,7 +673,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
                 for x in mixed_qkv_spec.split(self.local_projection_size, dim=-1)
             )
-            spec_cu_seqlens = spec_query_start_loc[: m.num_spec_decodes + 1]
             uniform_sequence_length = m.uniform_spec_sequence_length
             # Token padding can make the packed tensor larger than the
             # request-local metadata represented by this length.
@@ -590,27 +682,45 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             ):
                 uniform_sequence_length = None
             # Spec-only batches write directly into core_attn_out.
-            spec_out = (
-                core_attn_out[:, : q_spec.shape[1]]
-                if m.num_prefills == 0 and m.num_decodes == 0
-                else None
-            )
-            core_attn_out_spec, _ = fused_recurrent_kda(
-                q=q_spec,
-                k=k_spec,
-                v=v_spec,
-                raw_g=g1_spec,
-                raw_beta=beta_spec,
-                A_log=self.A_log,
-                dt_bias=self.dt_bias,
-                lower_bound=self.gate_lower_bound,
-                initial_state=recurrent_state,
-                cu_seqlens=spec_cu_seqlens,
-                ssm_state_indices=spec_state_indices_tensor,
-                num_accepted_tokens=num_accepted_tokens,
-                uniform_sequence_length=uniform_sequence_length,
-                out=spec_out,
-            )
+            spec_out = core_attn_out[:, : q_spec.shape[1]] if spec_only else None
+            if self.use_recoverssm:
+                assert self.recoverssm_records is not None
+                core_attn_out_spec = kda_recoverssm_verify(
+                    q=q_spec,
+                    k=k_spec,
+                    v=v_spec,
+                    raw_g=g1_spec,
+                    raw_beta=beta_spec,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    lower_bound=self.gate_lower_bound,
+                    checkpoint_state=recurrent_state,
+                    records=self.recoverssm_records,
+                    query_start_loc=spec_cu_seqlens,
+                    state_indices=spec_conv_indices,
+                    spec_query_len=spec_max_query_len,
+                    out=spec_out,
+                )
+                if spec_only and core_attn_out.shape[1] > q_spec.shape[1]:
+                    # Keep padded graph tokens finite for the trailing norm/proj.
+                    core_attn_out[:, q_spec.shape[1] :].zero_()
+            else:
+                core_attn_out_spec, _ = fused_recurrent_kda(
+                    q=q_spec,
+                    k=k_spec,
+                    v=v_spec,
+                    raw_g=g1_spec,
+                    raw_beta=beta_spec,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    lower_bound=self.gate_lower_bound,
+                    initial_state=recurrent_state,
+                    cu_seqlens=spec_cu_seqlens,
+                    ssm_state_indices=spec_state_indices_tensor,
+                    num_accepted_tokens=num_accepted_tokens,
+                    uniform_sequence_length=uniform_sequence_length,
+                    out=spec_out,
+                )
 
         # ---------- non-spec path (prefill or plain decode) ----------
         core_attn_out_non_spec = None

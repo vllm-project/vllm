@@ -66,6 +66,7 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MixtureOfExperts,
     SupportsPP,
+    SupportsReplaySSM,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -1378,6 +1379,7 @@ class KimiLinearForCausalLM(
     MixtureOfExperts,
     IsHybrid,
     SpecializedDecodeMixin,
+    SupportsReplaySSM,
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # raises for an unsupported deployment before any weight is allocated
@@ -1387,6 +1389,13 @@ class KimiLinearForCausalLM(
         self.model_config = vllm_config.model_config
         self.vllm_config = vllm_config
         self.config = self.model_config.hf_config
+        if vllm_config.cache_config.use_kda_recoverssm and not (
+            self.config.linear_attn_config or {}
+        ).get("use_full_rank_gate", False):
+            raise ValueError(
+                "--use-replayssm for KimiLinearForCausalLM requires a "
+                "full-rank gate (Kimi-K3)"
+            )
         quant_config = vllm_config.quant_config
         self.quant_config = quant_config
         self.model = KimiLinearModel(
