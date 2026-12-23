@@ -1059,10 +1059,11 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
     ) -> dict[str, NestedTensors]:
         mm_config = self.info.ctx.get_mm_config()
         if "images" in mm_data and mm_config.mm_device_do_normalize:
-            return self._slice_images(mm_data["images"], mm_kwargs)
-
+            inputs = self.info.ctx.call_hf_processor(
+                self._slice_images, mm_data, mm_kwargs
+            )
         # This processor supports zipping prompt and mm_data together
-        if self.info.get_model_version() in {(2, 6), (4, 0), (4, 5), (4, 6)}:
+        elif self.info.get_model_version() in {(2, 6), (4, 0), (4, 5), (4, 6)}:
             inputs = self.info.ctx.call_hf_processor(
                 self.info.get_hf_processor(**mm_kwargs),
                 dict(text=prompts, **mm_data),
@@ -1087,8 +1088,10 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
     def _slice_images(
         self,
         images: Sequence[Any],
-        mm_kwargs: Mapping[str, object],
-    ) -> dict[str, NestedTensors]:
+        *,
+        return_tensors: str,
+        **mm_kwargs: object,
+    ) -> BatchFeature:
         """What the remote-code image processor returns for the images of each
         prompt, but as raw `uint8` pixels: it always rescales and normalizes."""
         image_processor = self.info.get_image_processor(**mm_kwargs)
@@ -1127,8 +1130,10 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
             image_sizes.append([torch.tensor(image.size) for image in pil_images])
             tgt_sizes.append(torch.tensor(grids))
 
-        return dict(
-            pixel_values=pixel_values, image_sizes=image_sizes, tgt_sizes=tgt_sizes
+        return BatchFeature(
+            dict(
+                pixel_values=pixel_values, image_sizes=image_sizes, tgt_sizes=tgt_sizes
+            )
         )
 
     def _apply_hf_processor_main(

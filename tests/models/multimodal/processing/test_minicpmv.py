@@ -139,6 +139,26 @@ def test_request_slice_limit_matches_image_features(model_id, max_slice_nums):
     assert results[0]["prompt_token_ids"] == results[1]["prompt_token_ids"]
 
 
+@pytest.mark.parametrize("mm_device_do_normalize", [True, False])
+@pytest.mark.parametrize("mm_kwargs", [{"max_slice_nums": 0}, {"scale_resolution": 0}])
+def test_invalid_slice_kwargs_are_client_errors(mm_device_do_normalize, mm_kwargs):
+    """The API server only maps `ValueError` and the like to HTTP 400."""
+    ctx = build_model_context(
+        "openbmb/MiniCPM-V-4",
+        model_config_kwargs={"mm_device_do_normalize": mm_device_do_normalize},
+        limit_mm_per_prompt={"image": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    image = np.zeros((896, 896, 3), dtype=np.uint8)
+
+    with pytest.raises(ValueError, match="Failed to apply"):
+        processor(
+            "(<image>./</image>)",
+            mm_items=processor.info.parse_mm_data({"image": image}),
+            hf_processor_mm_kwargs=mm_kwargs,
+        )
+
+
 def _video_item(num_frames: int, width: int, height: int) -> tuple:
     return (
         np.zeros((num_frames, height, width, 3), dtype=np.uint8),
