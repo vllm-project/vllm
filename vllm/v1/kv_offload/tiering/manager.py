@@ -122,6 +122,8 @@ class RequestState:
 
     # Promotion jobs submitted on account of this request.
     promotion_job_ids: set[JobId] = field(default_factory=set)
+    # A promotion found no room for the slots its commit was admitted for.
+    has_lost_claim: bool = False
 
 
 PrimaryAllocFn = Callable[
@@ -218,6 +220,11 @@ class TieringTransferJob(TransferJob):
             return False
         self._keys_chunks = alloc
         return True
+
+    @property
+    def is_alloc_failed(self) -> bool:
+        """Whether materialize() found no room in the primary tier."""
+        return self._is_alloc_failed
 
     @property
     def is_cancelled(self) -> bool:
@@ -568,8 +575,8 @@ class TieringOffloadingManager(OffloadingManager):
         self._inflight_promotion_keys: set[OffloadKey] = set()
         # Keys of in-flight promotions that have not claimed a primary slot.
         self._unallocated_promotion_keys: set[OffloadKey] = set()
-        # Requests whose promotion failed to allocate primary slots
-        # atleast once. Request discarded in _maybe_finalize_request.
+        # Requests that promote no more: a promotion failed in its tier, or two
+        # lost their primary slots. Discarded in _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
 
     @override
@@ -790,10 +797,16 @@ class TieringOffloadingManager(OffloadingManager):
         self._forget_promotions(transfer_job.requested_keys)
 
         if not transfer_job.is_materialized():
-            ## Promotion failed. lets not doom the request into a retry loop.
+            # A failed claim lost the room its commit counted on, so let the
+            # next commit check the room again, once. Otherwise the promotion
+            # failed: don't doom the request into a retry loop.
             req_id = transfer_job.req_context.req_id
-            if req_id in self._req_state:
-                self._promotion_failed_requests.add(req_id)
+            state = self._req_state.get(req_id)
+            if state is not None:
+                if transfer_job.is_alloc_failed and not state.has_lost_claim:
+                    state.has_lost_claim = True
+                else:
+                    self._promotion_failed_requests.add(req_id)
             self._maybe_update_plan_sources(
                 job_metadata, set(transfer_job.requested_keys)
             )

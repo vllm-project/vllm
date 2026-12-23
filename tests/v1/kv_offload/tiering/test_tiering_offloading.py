@@ -2404,9 +2404,41 @@ class TestTieringOffloadingManager:
             chunk = self.primary_tier._policy.get(key)
             assert chunk is not None and chunk.ref_cnt == 0
 
-        # The next step reads the failed claim back.
+        # The next step reads the failed claim back; the write still holds the slot.
         self._simulate_on_schedule_end()
-        assert _CTX.req_id in self.manager._promotion_failed_requests
+        assert self.manager.commit_hits(plan, positions_for(plan), _CTX) is None
+
+    @pytest.mark.parametrize("num_lost_claims", [1, 2])
+    def test_promotion_that_loses_its_room_is_committed_again(
+        self, manager_setup, num_lost_claims
+    ):
+        """A store after the commit can take the room its promotions counted on.
+        The request's next commit promotes again, but not after a second loss."""
+        promoted = to_keys(range(3))
+        for key in promoted:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+
+        for i in range(num_lost_claims):
+            self._commit_promotion(promoted)
+            writer = ReqContext(req_id=f"writer-{i}")
+            self._start_request(writer)
+            keys = to_keys(range(10 * i + 10, 10 * i + 15))
+            positions, trigger = positions_for(keys), StoreTrigger.ON_COMPUTE
+            output = self.manager.prepare_store(
+                keys, positions, writer, trigger=trigger
+            )
+            assert output is not None and output.keys_to_store == keys
+            self._simulate_on_schedule_end()
+            self.manager.complete_store(keys, positions, writer, trigger=trigger)
+            self._simulate_on_schedule_end()
+
+        assert self.primary_tier.get_num_available_chunks() == 5
+        committed = self.manager.commit_hits(promoted, positions_for(promoted), _CTX)
+        assert (committed is not None) == (num_lost_claims == 1)
+        self._simulate_on_schedule_end()
+        committed = self.manager.commit_hits(promoted, positions_for(promoted), _CTX)
+        assert (committed is not None and committed.readable) == (num_lost_claims == 1)
 
     def test_commit_counts_the_residents_its_promotion_pins(self, manager_setup):
         """A promoting commit needs room for its evictable residents too, since
