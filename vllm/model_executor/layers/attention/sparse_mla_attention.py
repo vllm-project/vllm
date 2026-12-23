@@ -44,7 +44,6 @@ from vllm.v1.attention.backend import AttentionLayer, AttentionMetadataBuilder
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
-    HiSparsePrefill,
     SparseMLAIndexGroup,
     SparseMLAIndexGroupBuilder,
 )
@@ -63,6 +62,7 @@ from vllm.v1.attention.ops.shardq import (
     ShardQSplit,
     build_shardq_split,
 )
+from vllm.v1.hisparse.runtime import HiSparsePrefill
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 from vllm.v1.worker.ubatching import dbo_current_ubatch_context
 

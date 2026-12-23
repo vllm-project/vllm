@@ -107,7 +107,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             compress_ratio=indexer.compress_ratio,
         )
         logger.info("Warmed up Qwen4Exp QSA NVFP4 kernels: %s.", nvfp4_profiles)
-        if nvfp4_owner.index_group is not None:
+        if nvfp4_owner.hisparse_cache is not None:
             hot_profiles = warmup_qsa_nvfp4_triton(
                 *hisparse_decode_paged_cache(nvfp4_owner),
                 num_query_heads=nvfp4_owner.num_heads,
@@ -140,7 +140,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         "Warmed up Qwen4Exp QSA sparse attention kernels: %s.",
         attention_profiles,
     )
-    if owner.index_group is not None:
+    if owner.hisparse_cache is not None:
         hot_profiles = warmup_qsa_sparse_paged_attention(
             *hisparse_decode_paged_cache(owner),
             num_query_heads=owner.num_heads,

@@ -237,38 +237,26 @@ def test_hisparse_forward_reads_physical_caches(
     HiSparse's physical indices, staged prefill rows the staging workspace,
     each through the state planned for those rows."""
     impl, _ = make_impl(0, "auto")
-    monkeypatch.setattr(
-        index_group_module, "triton_convert_req_index_to_global_index", ref_convert
-    )
     num_prefill = num_tokens - num_decodes
     hot = torch.zeros(2, BLOCK_SIZE, HEAD, dtype=torch.bfloat16)
     staged = torch.zeros(3, BLOCK_SIZE, HEAD, dtype=torch.bfloat16)
     paged = torch.zeros(5, BLOCK_SIZE, HEAD, dtype=torch.bfloat16)
     index_group = object.__new__(HiSparseMLAIndexGroup)
-    mocks = {
-        "convert_logical_to_physical_topk": MagicMock(
-            side_effect=lambda _i, topk, *_a, **_k: (
-                topk + 4,
-                torch.zeros(topk.shape[0], dtype=torch.int32),
-            )
-        ),
-        "physical_kv_cache": MagicMock(return_value=hot),
-        "cache": MagicMock(
-            return_value=SimpleNamespace(all_context_pages_on_device=on_device)
-        ),
-        "stage_prefill_rows": MagicMock(
-            return_value=(
-                staged,
-                torch.tensor([[2]], dtype=torch.int32),
-                torch.zeros(num_prefill, dtype=torch.int32),
-            )
-        ),
-    }
-    for name, mock in mocks.items():
-        monkeypatch.setattr(index_group, name, mock)
+    topk = impl.topk_indices_buffer[:num_tokens]
+    topk[:, 0] = torch.arange(num_tokens) + 3
+    batches = []
+    hot_rows = num_tokens if on_device else num_decodes
+    if hot_rows:
+        rows = slice(0, hot_rows)
+        batches.append(index_group_module.SparseMQAInput(rows, hot, topk[rows] + 4))
+    if hot_rows < num_tokens:
+        rows = slice(hot_rows, num_tokens)
+        batches.append(
+            index_group_module.SparseMQAInput(rows, staged, topk[rows] + 2 * BLOCK_SIZE)
+        )
+    monkeypatch.setattr(index_group, "mqa_inputs", MagicMock(return_value=batches))
     impl.index_group = index_group
     impl.index_group_index = 0
-    impl.topk_indices_buffer[:num_tokens, 0] = torch.arange(num_tokens) + 3
     state, prefill_state = FakeState(TOPK), FakeState(TOPK)
     for fake, rows in ((state, num_decodes or num_tokens), (prefill_state, 4)):
         fake.kv_indptr.copy_(torch.arange(fake.kv_indptr.numel()).clamp(max=rows))
@@ -309,8 +297,6 @@ def test_hisparse_forward_reads_physical_caches(
             range(slot + start, slot + start + rows)
         )
         start += rows
-    if num_prefill:
-        assert mocks["stage_prefill_rows"].called == (not on_device)
 
 
 @pytest.mark.parametrize(

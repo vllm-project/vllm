@@ -2598,19 +2598,15 @@ def test_qsa_hisparse_decode_relabel_matches_paged_attention() -> None:
 
     expected = attend(kv_cache, block_ids, block_table, token_to_req, positions)
 
-    logical_units = torch.empty(
-        num_rows, block_topk + 1, device="cuda", dtype=torch.int32
-    )
     relabeled = qsa_hisparse.QSADecodeRows.empty(
         num_rows, block_topk, torch.device("cuda")
     )
-    qsa_hisparse.relabel_qsa_decode_rows(
+    logical_units = qsa_hisparse.relabel_qsa_decode_rows(
         block_ids,
         positions,
         token_to_req,
         seq_lens,
         compress_ratio,
-        logical_units,
         relabeled,
     )
     # What HiSparse residency resolves each logical unit to: its unit of the

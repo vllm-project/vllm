@@ -1181,17 +1181,15 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
 
         decode = None
         if fp8.num_decode_tokens:
-            rows = slice(0, fp8.num_decode_tokens)
-            physical = group.convert_logical_to_physical_topk(
+            (decode,) = group.mqa_inputs(
                 self.index_group_index,
-                topk[rows],
+                topk[: fp8.num_decode_tokens],
                 metadata,
-                block_stride_rows=None,
                 return_valid_counts=False,
             )
-            hot = group.physical_kv_cache(self.index_group_index)
-            hot_rows, _ = flat_kv_row_view(hot, hot.shape[1])
-            decode = SparseMQAInput(rows, hot_rows.unsqueeze(1), physical)
+            pages = decode.kv_cache
+            flat_rows, _ = flat_kv_row_view(pages, pages.shape[1])
+            decode.kv_cache = flat_rows.unsqueeze(1)
         return decode, prefill_inputs
 
     def _device_fp8_mqa_inputs(

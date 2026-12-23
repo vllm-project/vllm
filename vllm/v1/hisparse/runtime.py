@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import numpy as np
@@ -23,7 +24,7 @@ from vllm.utils.host_memory import host_registration_ranges
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backend import max_decode_query_len
+from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.types import HiSparseResidencyUpdate
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -35,7 +36,6 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_context
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 HiSparseTopKResult: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -87,7 +87,7 @@ def is_hisparse_group_prefetch_batch(attn_metadata: Any | None, max_rows: int) -
     )
 
 
-def _get_max_swap_rows(vllm_config: VllmConfig) -> int:
+def get_hisparse_max_swap_rows(vllm_config: VllmConfig) -> int:
     max_query_len = max_decode_query_len(vllm_config)
     scheduler_config = vllm_config.scheduler_config
     return min(
@@ -1272,6 +1272,41 @@ def update_hisparse_residency(
     residency[:, state_rows, values[1]] = values[2:]
 
 
+class KVSource(Enum):
+    HOT = auto()
+    DEVICE = auto()
+    STAGED = auto()
+
+
+@dataclass(slots=True)
+class HiSparsePrefill:
+    """A shared staging plan and the table row for each local prefill token."""
+
+    plan: HiSparsePrefillStagingPlan
+    req_ids: torch.Tensor
+
+    @classmethod
+    def build(
+        cls,
+        cm: CommonAttentionMetadata,
+        block_size: int,
+        num_decodes: int,
+        prefill_req_ids: torch.Tensor,
+    ) -> HiSparsePrefill:
+        lengths = cm.seq_lens_cpu_upper_bound
+        assert lengths is not None
+        requests = slice(num_decodes, cm.num_reqs)
+        plan = build_hisparse_prefill_staging_plan(
+            cm.block_table_tensor[requests],
+            cm.seq_lens[requests],
+            block_size,
+            hisparse_staging_block_capacity(lengths[requests], block_size),
+            first_request=num_decodes,
+        )
+        req_ids = prefill_req_ids - num_decodes if num_decodes else prefill_req_ids
+        return cls(plan, req_ids)
+
+
 class HiSparseCacheHandle:
     """Attention-facing handle for device KV and sparse offload state."""
 
@@ -1387,6 +1422,43 @@ class HiSparseCacheHandle:
         self.block_table = block_table
         self.slot_mapping = slot_mapping
 
+    def kv_batches(
+        self, num_tokens: int, num_decode_tokens: int
+    ) -> Iterator[tuple[slice, KVSource]]:
+        """Select a KV source for each range of the current attention call."""
+        # ShardQ can run the decode prefix on its own. Both calls must use
+        # the device table when the full mixed batch is resident.
+        forward = self.forward
+        if self.all_context_pages_on_device and (
+            forward.num_decode_tokens < forward.num_actual_tokens
+            or num_tokens > self.runtime.max_swap_rows
+        ):
+            yield slice(0, num_tokens), KVSource.DEVICE
+            return
+        if num_decode_tokens >= num_tokens:
+            yield slice(0, num_tokens), KVSource.HOT
+            return
+        if num_decode_tokens:
+            yield slice(0, num_decode_tokens), KVSource.HOT
+        yield slice(num_decode_tokens, num_tokens), KVSource.STAGED
+
+    def resolve_hot(
+        self,
+        logical_topk: torch.Tensor,
+        metadata: Any,
+        *,
+        return_valid_counts: bool = False,
+    ) -> HiSparseTopKResult:
+        assert self.host_block_table is not None
+        return self.resolve_residency(
+            metadata.req_id_per_token,
+            block_table=self.host_block_table,
+            logical_topk_indices=logical_topk,
+            block_size=metadata.block_size,
+            return_valid_counts=return_valid_counts,
+            num_valid_rows=metadata.query_start_loc[-1:],
+        )
+
     @property
     def attention_cache(self) -> torch.Tensor:
         return self.runtime.hot.attention_cache
@@ -1471,10 +1543,11 @@ def create_hisparse_cache_handle(
     vllm_config: VllmConfig,
     model_top_k: int,
     *,
-    is_index_group_leader: bool,
     row_width: int,
     kv_dtype: torch.dtype,
-    index_group: HiSparseMLAIndexGroup | None = None,
+    index_group: HiSparseIndexGroup | None = None,
+    copy_stream: torch.Stream | None = None,
+    logical_topk_ready: torch.Event | None = None,
     device: torch.device | str | None = None,
     rows_per_unit: int = 1,
 ) -> HiSparseCacheHandle | None:
@@ -1483,17 +1556,12 @@ def create_hisparse_cache_handle(
         return None
 
     max_num_reqs = vllm_config.scheduler_config.max_num_seqs
-    max_swap_rows = _get_max_swap_rows(vllm_config)
+    max_swap_rows = get_hisparse_max_swap_rows(vllm_config)
     if device is None:
         device = torch.device(
             current_platform.device_type, torch.accelerator.current_device_index()
         )
 
-    hisparse_group = (
-        None
-        if is_index_group_leader or index_group is None
-        else index_group.hisparse_group
-    )
     runtime = HiSparseRuntime(
         config=config,
         max_num_reqs=max_num_reqs,
@@ -1501,17 +1569,11 @@ def create_hisparse_cache_handle(
         row_width=row_width,
         kv_dtype=kv_dtype,
         device=device,
-        index_group=hisparse_group,
-        copy_stream=index_group.side_stream if index_group is not None else None,
-        logical_topk_ready=(
-            index_group.logical_topk_ready
-            if index_group is not None and index_group.has_indexer
-            else None
-        ),
+        index_group=index_group,
+        copy_stream=copy_stream,
+        logical_topk_ready=logical_topk_ready,
         rows_per_unit=rows_per_unit,
     )
-    if is_index_group_leader and index_group is not None:
-        index_group.hisparse_group = runtime.index_group
     logger.info_once(
         "Enabled experimental HiSparse HMA hot cache: top_k=%d, "
         "device_buffer_size=%d, max_num_seqs=%d.",

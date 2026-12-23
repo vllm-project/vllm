@@ -20,12 +20,11 @@ import torch
 from vllm.config import VllmConfig
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
-from vllm.v1.attention.backends.mla.index_group import (
-    HiSparseMLAIndexGroup,
+from vllm.v1.hisparse.runtime import (
+    HiSparseCacheHandle,
     HiSparsePrefill,
     KVSource,
-    SparseMLAIndexGroupBuilder,
-    get_sparse_mla_index_group_max_rows,
+    get_hisparse_max_swap_rows,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -107,6 +106,7 @@ class QSADecodeRows:
     """Relabeled decode inputs, shared by every QSA layer (each layer consumes
     them before the next writes them)."""
 
+    logical_units: torch.Tensor
     block_indices: torch.Tensor
     positions: torch.Tensor
     seq_lens: torch.Tensor
@@ -117,6 +117,7 @@ class QSADecodeRows:
         cls, max_rows: int, block_topk: int, device: torch.device
     ) -> "QSADecodeRows":
         return cls(
+            torch.empty(max_rows, block_topk + 1, dtype=torch.int32, device=device),
             torch.empty(max_rows, block_topk, dtype=torch.int32, device=device),
             torch.empty(max_rows, dtype=torch.int64, device=device),
             torch.empty(max_rows, dtype=torch.int32, device=device),
@@ -130,18 +131,15 @@ def relabel_qsa_decode_rows(
     token_to_req: torch.Tensor,
     seq_lens: torch.Tensor,
     compress_ratio: int,
-    logical_units: torch.Tensor,
     out: QSADecodeRows,
-) -> None:
+) -> torch.Tensor:
     """Relabel each row to attend virtual blocks `0..block_topk` in order.
 
-    Writes each row's logical units (its selected blocks, then its open
-    group's tail block, -1 where none) to `logical_units`, and to `out` the
-    virtual block IDs, positions and lengths that select the same tokens
-    through a table mapping virtual block `j` to logical unit `j`.
+    Returns the logical units (selected blocks followed by the tail) for
+    residency resolution, preserving the column of each virtual block.
     """
     num_rows, block_topk = block_indices.shape
-    assert logical_units.shape == (num_rows, block_topk + 1)
+    logical_units = out.logical_units[:num_rows]
     assert block_indices.stride(1) == logical_units.stride(1) == 1
     _relabel_qsa_decode_kernel[(num_rows,)](
         block_indices,
@@ -159,39 +157,11 @@ def relabel_qsa_decode_rows(
         COMPRESS_RATIO=compress_ratio,
         COLUMNS=triton.next_power_of_2(block_topk + 1),
     )
-
-
-def build_qsa_hisparse_index_group(
-    vllm_config: VllmConfig,
-    block_topk: int,
-    compress_ratio: int,
-    *,
-    row_width: int,
-    kv_cache_dtype: str,
-    device: torch.device,
-) -> HiSparseMLAIndexGroup | None:
-    """Create the per-layer HiSparse index group, resident in block units."""
-    if vllm_config.attention_config.hisparse_config is None:
-        return None
-    max_rows = get_sparse_mla_index_group_max_rows(vllm_config)
-    logical_units = torch.empty(
-        max_rows, block_topk + 1, dtype=torch.int32, device=device
-    )
-    group, _ = SparseMLAIndexGroupBuilder(logical_units, max_rows).register_layer(
-        True,
-        vllm_config,
-        row_width=row_width,
-        kv_cache_dtype=kv_cache_dtype,
-        rows_per_unit=compress_ratio,
-    )
-    assert isinstance(group, HiSparseMLAIndexGroup)
-    return group
+    return logical_units
 
 
 @dataclass(kw_only=True)
 class Qwen4ExpQSAHiSparseMetadata(Qwen4ExpQSANvidiaMetadata):
-    """The batch fields `HiSparseMLAIndexGroup` reads."""
-
     num_reqs: int
     block_size: int
     req_id_per_token: torch.Tensor
@@ -200,7 +170,6 @@ class Qwen4ExpQSAHiSparseMetadata(Qwen4ExpQSANvidiaMetadata):
     decode_rows: QSADecodeRows
     staged_input: QSAPagedInput | None
     decode_nvfp4_primts: QSAPrimTSMetadata | None = None
-    topk_start: int = 0
 
 
 _DECODE_PRIMTS_WORKSPACE = "qsa_nvfp4_primts_hisparse_decode_workspace"
@@ -223,7 +192,7 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
             device=device,
         )
         self.decode_rows = QSADecodeRows.empty(
-            get_sparse_mla_index_group_max_rows(vllm_config), self.block_topk, device
+            get_hisparse_max_swap_rows(vllm_config), self.block_topk, device
         )
         if not self.use_primts:
             return
@@ -329,7 +298,7 @@ def hisparse_decode_paged_cache(
     owner: torch.nn.Module,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The paged K/V view and block table used for decode warmup."""
-    cache = owner.index_group.cache(0)
+    cache = owner.hisparse_cache
     return owner.impl.kv_view(cache.hot_unit_pages()), cache.hot_unit_indices
 
 
@@ -362,44 +331,41 @@ def _resident_input(
 
 
 def hisparse_qsa_inputs(
-    group: HiSparseMLAIndexGroup,
+    cache: HiSparseCacheHandle,
     rows: QSAPagedRows,
     metadata: Qwen4ExpQSAHiSparseMetadata,
 ) -> Iterator[tuple[QSAPagedRows, torch.Tensor, QSAPagedInput]]:
     """Map each KV batch to QSA's paged block IDs and query positions."""
-    for span, source in group.kv_batches(
-        0, rows.query.shape[0], metadata.num_decode_tokens
+    for span, source in cache.kv_batches(
+        rows.query.shape[0], metadata.num_decode_tokens
     ):
         if source is KVSource.STAGED:
             assert metadata.staged_input is not None
-            kv, _, req_ids = group.stage_prefill_rows(0, metadata.hisparse_prefill)
-            yield replace(rows[span], token_to_req=req_ids), kv, metadata.staged_input
+            prefill = metadata.hisparse_prefill
+            assert prefill is not None
+            kv = cache.stage_prefill_rows(prefill.plan)
+            yield (
+                replace(rows[span], token_to_req=prefill.req_ids),
+                kv,
+                metadata.staged_input,
+            )
         elif source is KVSource.DEVICE:
-            kv, table = group.cache(0).device_pages(metadata.num_reqs)
+            kv, table = cache.device_pages(metadata.num_reqs)
             yield rows, kv, _resident_input(metadata, table, kv.shape[1])
         else:
-            pages = group.cache(0).hot_unit_pages()
+            pages = cache.hot_unit_pages()
             decode = rows[span]
-            logical_units = group.logical_topk_indices[span]
             assert metadata.seq_lens is not None
             decode_rows = metadata.decode_rows
-            relabel_qsa_decode_rows(
+            logical_units = relabel_qsa_decode_rows(
                 decode.block_indices,
                 decode.positions,
                 decode.token_to_req,
                 metadata.seq_lens,
                 pages.shape[1],
-                logical_units,
                 decode_rows,
             )
-            group.set_logical_topk_ready(0)
-            hot_units = group.convert_logical_to_physical_topk(
-                0,
-                logical_units,
-                metadata,
-                block_stride_rows=None,
-                return_valid_counts=False,
-            )
+            hot_units = cache.resolve_hot(logical_units, metadata)
             assert isinstance(hot_units, torch.Tensor)
             yield (
                 replace(
