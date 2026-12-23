@@ -736,9 +736,14 @@ _NVFP4_PREFILL_FMHA_ROWS = 0
 # Conversion launch tuning (tokens per program, warps); no numerical effect.
 _NVFP4_CONVERT_TOKENS = 16
 _NVFP4_CONVERT_WARPS = 4
-# Rows per trtllm-gen launch under DCP (every head of a row, with its LSE):
-# trtllm-gen sizes its split-KV scratch in the 128 MB workspace by the rows.
-_DCP_FMHA_ROWS = 1024
+
+
+def _dcp_fmha_rows(heads: int) -> int:
+    # With LSE, trtllm_fmha_kernel_launcher.cu reserves 256 float2s per
+    # gathered head per decode row, even when split over several requests.
+    # Keep stats within 96 MiB of the 128 MiB workspace, leaving 1 MiB for
+    # their guard and at least 31 MiB for split-KV scratch.
+    return min(1024, (96 << 20) // (heads * 256 * 8))
 
 
 def _nvfp4_prefill_launches(
@@ -1620,6 +1625,7 @@ class SdsaAttentionImpl(AttentionImpl):
         max_tokens, top_k = self.topk_indices_buffer.shape
         split = self.dcp_requests_per_token
         heads = self.dcp_heads // split  # per attention request
+        fmha_rows = _dcp_fmha_rows(self.dcp_heads)
         query_all = dcp.comm.gather_query(
             query[:rows].reshape(rows, self.num_heads, self.head_size)
         )
@@ -1630,9 +1636,9 @@ class SdsaAttentionImpl(AttentionImpl):
             tokens: slice, kv_rows, bmm1_scale: float, bmm2_scale: float
         ) -> None:
             """Rows `tokens` over `kv_rows`, their K and V lists and counts at
-            the front of block_tables and counts, _DCP_FMHA_ROWS at a time."""
-            for start in range(tokens.start, tokens.stop, _DCP_FMHA_ROWS):
-                stop = min(start + _DCP_FMHA_ROWS, tokens.stop)
+            the front of block_tables and counts, fmha_rows at a time."""
+            for start in range(tokens.start, tokens.stop, fmha_rows):
+                stop = min(start + fmha_rows, tokens.stop)
                 lists = slice(
                     (start - tokens.start) * split, (stop - tokens.start) * split
                 )
@@ -1656,7 +1662,7 @@ class SdsaAttentionImpl(AttentionImpl):
 
         tokens_per_launch = min(max_tokens, _CORE_MAX_ROWS) // split
         if nvfp4 is None:  # BF16 K/V: the lists hold the cache's slots
-            per_launch = min(_DCP_FMHA_ROWS, max_tokens // split)
+            per_launch = min(fmha_rows, max_tokens // split)
             for start in range(0, rows, per_launch):
                 stop = min(start + per_launch, rows)
                 token_sparse_kv_indices(

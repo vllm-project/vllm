@@ -1278,6 +1278,45 @@ def test_nvfp4_native_decode_matches_fp8_path(rows, with_lengths) -> None:
     torch.testing.assert_close(lse[live], expected_lse, atol=1e-4, rtol=0)
 
 
+@pytest.mark.parametrize("heads", [48, 64, 96, 128])
+@torch.inference_mode()
+def test_dcp_fmha_workspace(heads: int) -> None:
+    """The largest DCP launch must fit the workspace with LSE enabled."""
+    from flashinfer.decode import trtllm_batch_decode_with_kv_cache
+    from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
+
+    # Split wide queries as in DCP. Uniform logits give log2(top_k) on each head.
+    split = 2 if heads > 64 else 1
+    requests = backend._dcp_fmha_rows(heads) * split
+    h, top_k = heads // split, 2048
+    with torch.device("cuda"):
+        q = torch.zeros(requests, h, HEAD, dtype=torch.bfloat16)
+        kv = torch.ones(top_k, 1, 1, 2 * HEAD, dtype=q.dtype)
+        lse = torch.empty(requests, h, dtype=torch.float32)
+        slots = torch.arange(top_k, dtype=torch.int32)
+        sms = num_compute_units(q.device.index)
+        counters = get_trtllm_gen_multi_ctas_kv_counter_bytes(requests, h, sms)
+        out = torch.empty_like(q)
+        trtllm_batch_decode_with_kv_cache(
+            q,
+            kv.chunk(2, dim=-1),
+            torch.zeros(backend._CORE_WORKSPACE_BYTES, dtype=torch.uint8),
+            slots.expand(requests, 2, top_k).contiguous(),
+            torch.full((requests,), top_k, dtype=torch.int32),
+            top_k,
+            bmm1_scale=HEAD**-0.5,
+            bmm2_scale=1.0,
+            out=out,
+            backend="trtllm-gen",
+            uses_shared_paged_kv_idx=False,
+            multi_ctas_kv_counter_buffer=torch.zeros(counters, dtype=torch.uint8),
+            sparse_top_k=top_k,
+            lse=lse,
+        )
+    assert (out == 1).all()
+    assert (lse == math.log2(top_k)).all()
+
+
 @torch.inference_mode()
 def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
     """FP8 write saturates keys, scales queries by E4M3_MAX / amax, and avoids
