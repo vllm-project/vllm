@@ -59,7 +59,8 @@ def reload_weights(
 
     Args:
         vllm_config: config of the model being reloaded. If `weights_path` is
-            given, `vllm_config.model_config` is updated to point at it.
+            given, `vllm_config.model_config` is updated to point at it, and
+            put back if the load raises.
         model: model to load weights into
         weights_iterator: weights to load into model
         weights_path: path to load weights from if weights_iterator is not
@@ -94,18 +95,30 @@ def reload_weights(
         )
 
     model_config = model_config or vllm_config.model_config
-    if weights_path is not None:
-        # The revision and any object-storage `model_weights` source
-        # belong to the model we are reloading away from, so they must
-        # not be carried over to the new path.
-        model_config.model = weights_path
-        model_config.model_weights = ""
-        model_config.revision = None
-
     model_loader = _get_reload_loader(model, load_config or vllm_config.load_config)
-    model_loader.reload_model(
-        vllm_config, model_config, model, is_checkpoint_format=is_checkpoint_format
-    )
+    if weights_path is None:
+        model_loader.reload_model(
+            vllm_config, model_config, model, is_checkpoint_format=is_checkpoint_format
+        )
+        return
+
+    # The revision and any object-storage `model_weights` source belong to the
+    # model we are reloading away from, so they must not be carried over to
+    # the new path.
+    source = (model_config.model, model_config.model_weights, model_config.revision)
+    model_config.model = weights_path
+    model_config.model_weights = ""
+    model_config.revision = None
+    try:
+        model_loader.reload_model(
+            vllm_config, model_config, model, is_checkpoint_format=is_checkpoint_format
+        )
+    except BaseException:
+        # A reload without `weights_path` loads from model_config, as the
+        # wake-up after sleep does: a path that did not load must not stay
+        # the configured model.
+        (model_config.model, model_config.model_weights, model_config.revision) = source
+        raise
 
 
 def _get_reload_loader(model: nn.Module, load_config: LoadConfig) -> BaseModelLoader:

@@ -692,25 +692,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_config = spec.draft_model_config if spec is not None else None
         # Reload an in-checkpoint draft (e.g. MTP) before the target so the
         # target wins on shared tensors, matching cold start.
-        if (
-            weights_iterator is None
-            and (draft_model := self.get_draft_model()) is not None
-            and spec is not None
-            and not spec.prefill_context_kv_only
-            and draft_config is not None
-            and draft_config is not vllm_config.model_config
-            and draft_config.model == vllm_config.model_config.model
-        ):
-            draft_vllm_config = spec.apply_draft_overrides(vllm_config)
-            # reload_weights repoints draft_config at weights_path before loading.
-            # After a failure it must keep naming the checkpoint the target
-            # names, or the comparison above skips the draft on the next reload.
-            draft_source = (
-                draft_config.model,
-                draft_config.model_weights,
-                draft_config.revision,
-            )
-            try:
+        draft_source = None
+        try:
+            if (
+                weights_iterator is None
+                and (draft_model := self.get_draft_model()) is not None
+                and spec is not None
+                and not spec.prefill_context_kv_only
+                and draft_config is not None
+                and draft_config is not vllm_config.model_config
+                and draft_config.model == vllm_config.model_config.model
+            ):
+                draft_vllm_config = spec.apply_draft_overrides(vllm_config)
+                # The comparison above must find the draft in the target's
+                # checkpoint again after a failed reload. reload_weights() puts
+                # a config back when its own load raises; the draft's load has
+                # succeeded by the time the target's raises.
+                draft_source = (
+                    draft_config,
+                    (
+                        draft_config.model,
+                        draft_config.model_weights,
+                        draft_config.revision,
+                    ),
+                )
                 with self.draft_context(), set_current_vllm_config(draft_vllm_config):
                     reload_weights(
                         draft_vllm_config,
@@ -721,16 +726,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         model_config=draft_config,
                         load_config=get_draft_load_config(draft_vllm_config),
                     )
-            except BaseException:
-                (
-                    draft_config.model,
-                    draft_config.model_weights,
-                    draft_config.revision,
-                ) = draft_source
-                raise
-        reload_weights(
-            vllm_config, model, weights_iterator, weights_path, is_checkpoint_format
-        )
+            reload_weights(
+                vllm_config, model, weights_iterator, weights_path, is_checkpoint_format
+            )
+        except BaseException:
+            if draft_source is not None:
+                config, source = draft_source
+                (config.model, config.model_weights, config.revision) = source
+            raise
         self.on_target_weights_replaced()
         self.reset_encoder_cache()
         self.reset_mm_cache()
