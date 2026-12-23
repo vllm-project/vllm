@@ -12,6 +12,19 @@ Speculators provides the following key features:
 - **Standardized, extensible format**: Provides a Hugging Face-compatible format for defining speculative models, with tools to convert from external research repositories into a standard speculators format for easy adoption.
 - **Seamless vLLM Integration**: Built for direct deployment into vLLM, enabling low-latency, production-grade inference with minimal overhead.
 
+## Tensor parallelism for Qwen3-based DFlash drafts
+
+DFlash and DFlash2 can load unquantized QKV projections when neither the KV
+head count nor the draft tensor parallel size divides the other. The query
+head count must be divisible by both. Use the original checkpoint and set
+the draft tensor parallel size as usual.
+
+For example, a draft with 96 query heads and 12 KV heads uses 12 query heads
+per rank at TP8 and 6 at TP16. Both layouts store three KV heads per rank.
+The loader repeats whole KV heads as needed to preserve query grouping.
+This increases the total KV cache size compared with storing each head once.
+The context projection and draft attention use the same local layout.
+
 ## Verifier model references
 
 When serving a Speculators checkpoint directly, `speculators_config.verifier.name_or_path` must be a remote model repository ID. References to local files or directories, including local paths that look like repository IDs, are rejected.
