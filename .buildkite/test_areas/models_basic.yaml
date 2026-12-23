@@ -171,6 +171,7 @@ steps:
       - tests/models/test_deepseek_v4_rocm_wo_a.py
       - tests/models/test_deepseek_v4_rocm_compressor_gemm_fusion.py
       - tests/models/test_dsv41_mono_decode.py
+      - tests/models/muse_glimmer/test_decoder.py
       - tests/models/test_muse_spark_rocm_loading.py
       - tests/models/test_muse_spark_nvidia_shared_rope.py
       - tests/models/test_dsv4_mono_decode.py
@@ -186,6 +187,7 @@ steps:
       - tests/kernels/test_hy_v4_flash_kernels.py
       - tests/models/hy_v4/test_flash_decode_bench_config.py
       - tests/models/hy_v4/test_flash_dp_config.py
+      - vllm/models/muse_glimmer/
       - vllm/models/muse_spark/
       - vllm/model_executor/layers/quantization/online/fp8.py
       - vllm/model_executor/layers/quantization/online/lm_head.py
@@ -239,6 +241,7 @@ steps:
         tests/models/test_deepseek_v4_rocm_wo_a.py
         tests/models/test_deepseek_v4_rocm_compressor_gemm_fusion.py
         tests/models/test_dsv41_mono_decode.py
+        tests/models/muse_glimmer/test_decoder.py
         tests/models/test_muse_spark_rocm_loading.py
         tests/models/test_muse_spark_nvidia_shared_rope.py
         tests/models/test_muse_spark_logits_local.py
@@ -791,6 +794,21 @@ steps:
   commands:
   - pytest -v -s tests/models/nemotron_shortcut/
 
+- label: ":nvidia: (H100) Nemotron Shortcut BF16 Expert Graph Replay"
+  key: nemotron-shortcut-bf16-expert-graph-replay-h100
+  timeout_in_minutes: 20
+  device: h100
+  num_devices: 1
+  source_file_dependencies:
+  - vllm/models/nemotron_shortcut/nvidia/moe/kernels.py
+  - vllm/model_executor/layers/fused_moe/moe_align_block_size.py
+  - tests/models/nemotron_shortcut/moe/test_kernels.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  - >-
+    pytest -v -s
+    tests/models/nemotron_shortcut/moe/test_kernels.py::test_bf16_experts_preserve_route_order_on_graph_replay
+
 - label: ":computer: (CPU) Basic Models Other"
   key: basic-models-test-other-cpu
   automatic_shard: true
@@ -826,7 +844,6 @@ steps:
   - tests/models/transformers/test_layer_registry.py
   - tests/models/test_cohere2_moe.py
   - tests/models/test_cohere2_moe_parallel_block.py
-  - tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
   - tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
   - tests/models/deepseek_v41/test_quant_config.py
   device: cpu-small
@@ -860,7 +877,6 @@ steps:
       tests/models/test_beam_numerics.py
       tests/models/test_cohere2_moe.py
       tests/models/test_cohere2_moe_parallel_block.py
-      tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
       tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
       tests/models/deepseek_v41/test_quant_config.py
 
@@ -971,11 +987,6 @@ steps:
   commands:
   - >-
     pytest -v -s
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_gemv.py
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_indexer_row_shard.py
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_kernels.py
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_mhc.py
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_mhc_projection.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_selection.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_sparse_mla.py

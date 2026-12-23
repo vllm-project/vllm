@@ -47,7 +47,7 @@ def _make_get_num_new_matched_tokens(
 ) -> Callable[[Request, int], tuple[int, bool]]:
     def get_num_new_matched_tokens(request: Request, _: int) -> tuple[int, bool]:
         value = req_num_new_matched_tokens.get(request.request_id, 0)
-        return value, async_load
+        return value, async_load and value > 0
 
     return get_num_new_matched_tokens
 
@@ -95,9 +95,9 @@ def test_failed_receive_completion_honors_failure_policy(policy):
 def _create_async_load_scheduler(
     req_num_new_matched_tokens: dict[str, int],
 ) -> Scheduler:
-    # 10 usable blocks (plus the null block), recompute on load failure.
+    # 13 usable blocks (plus the null block), recompute on load failure.
     vllm_config = create_vllm_config(kv_load_failure_policy="recompute")
-    scheduler = create_scheduler(vllm_config, num_blocks=11)
+    scheduler = create_scheduler(vllm_config, num_blocks=14)
     scheduler.connector = create_mock_connector()
     scheduler.connector.get_loaded_kv_cache_group_ids.return_value = (0,)
     scheduler.connector.get_num_new_matched_tokens.side_effect = (
@@ -111,6 +111,8 @@ def test_failed_async_load_does_not_block_completed_loads():
     """A request whose failed load freed its blocks must not be scheduled ahead
     of requests that hold blocks: it can take the blocks they need, or its
     failed allocation stops the scheduling scan."""
+    # Its first decode takes a block, so the three loads no longer all fit.
+    running = create_request(num_tokens=16)
     failed = create_request(num_tokens=4 * 16)
     loaded = [create_request(num_tokens=4 * 16) for _ in range(2)]
     scheduler = _create_async_load_scheduler(
@@ -120,7 +122,7 @@ def test_failed_async_load_does_not_block_completed_loads():
             loaded[1].request_id: 2 * 16,
         }
     )
-    for request in (failed, *loaded):
+    for request in (running, failed, *loaded):
         scheduler.add_request(request)
 
     scheduler_output = scheduler.schedule()
@@ -128,7 +130,7 @@ def test_failed_async_load_does_not_block_completed_loads():
         assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
     output = create_model_runner_output(
-        [], finished_recving={r.request_id for r in (failed, *loaded)}
+        [running], finished_recving={r.request_id for r in (failed, *loaded)}
     )
     assert output.kv_connector_output is not None
     output.kv_connector_output.failed_recving = {failed.request_id}
