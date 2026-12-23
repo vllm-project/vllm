@@ -191,12 +191,16 @@ pub async fn finish_weight_update(
         }));
     };
 
+    let verification_id = uuid::Uuid::new_v4().simple().to_string();
     client
         .collective_rpc(
             "finish_weight_update",
             None,
             Vec::<JsonValue>::new(),
-            BTreeMap::from([("keep_incomplete".to_string(), JsonValue::Bool(true))]),
+            BTreeMap::from([(
+                "verification_id".to_string(),
+                JsonValue::String(verification_id.clone()),
+            )]),
         )
         .await
         .map_err(|error| utility_call_error("finish_weight_update", error))?;
@@ -206,11 +210,27 @@ pub async fn finish_weight_update(
     );
     let matched = mismatches.is_empty();
     if matched {
+        let ready = client
+            .collective_rpc(
+                "can_confirm_weight_update",
+                None,
+                (verification_id.as_str(),),
+                BTreeMap::<String, JsonValue>::new(),
+            )
+            .await
+            .map_err(|error| utility_call_error("can_confirm_weight_update", error))?;
+        if ready.is_empty() || !ready.iter().all(|v| v.as_bool() == Some(true)) {
+            return Err(ApiError::Conflict {
+                message: "Cannot confirm weight update: verification attempt is stale \
+                          or superseded by another weight change."
+                    .to_string(),
+            });
+        }
         client
             .collective_rpc(
                 "confirm_weight_update",
                 None,
-                Vec::<JsonValue>::new(),
+                (verification_id.as_str(),),
                 BTreeMap::<String, JsonValue>::new(),
             )
             .await

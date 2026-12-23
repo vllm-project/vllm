@@ -259,7 +259,7 @@ class Worker(WorkerBase):
         self._weight_update_active = False
         # Update targets (is_draft) whose weights may be incomplete.
         self._incomplete_weight_updates: set[bool] = set()
-        self._unverified_weight_update: bool | None = None
+        self._pending_verification_id: str | None = None
         self._weight_update_is_draft = False
         # `stage_weights` runs on one background thread; the latest call wins.
         self._staging_executor: ThreadPoolExecutor | None = None
@@ -447,6 +447,7 @@ class Worker(WorkerBase):
         return compute_worker_weight_checksums(self, model)
 
     def reset_weights(self, model: WeightCheckerModel = "target") -> None:
+        self._pending_verification_id = None
         reset_worker_weights(self, model)
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
@@ -798,6 +799,7 @@ class Worker(WorkerBase):
         weights_path: str | None = None,
         is_checkpoint_format: bool = True,
     ) -> None:
+        self._pending_verification_id = None
         # Kernel-format weights are copied into place, needing no room.
         kv_cache_loan = (
             kv_cache_lent_for_weight_update(
@@ -1982,7 +1984,7 @@ class Worker(WorkerBase):
                 share_source_lm_heads(draft_model)
             # Starting may already move weights; only a successful finish
             # restores them.
-            self._unverified_weight_update = None
+            self._pending_verification_id = None
             self._incomplete_weight_updates.add(is_draft)
             self.weight_transfer_engine.start_weight_update()
         except BaseException:
@@ -2052,11 +2054,12 @@ class Worker(WorkerBase):
         ):
             restore_quantized_lm_heads(draft_model, refresh=refresh)
 
-    def finish_weight_update(self, *, keep_incomplete: bool = False) -> None:
+    def finish_weight_update(self, *, verification_id: str | None = None) -> None:
         """Finish the current weight update session.
 
-        When `keep_incomplete` is True, keep the session's incomplete-update
-        guard armed until `confirm_weight_update` confirms verification passed.
+        When `verification_id` is provided, keep the target incomplete-update
+        guard armed until `confirm_weight_update` confirms the same ID after
+        checksum verification.
         """
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
@@ -2064,6 +2067,11 @@ class Worker(WorkerBase):
         if not self._weight_update_active:
             raise RuntimeError(
                 "finish_weight_update called without a matching start_weight_update."
+            )
+        if verification_id is not None and self._weight_update_is_draft:
+            raise RuntimeError(
+                "Baseline verification in finish_weight_update is only "
+                "supported for target weight updates."
             )
 
         with set_current_vllm_config(self.vllm_config):
@@ -2077,24 +2085,32 @@ class Worker(WorkerBase):
             finally:
                 self._weight_update_kv_cache_loan.close()
             self._end_weight_update(refresh=True)
-            if not keep_incomplete:
+            if verification_id is None:
                 self._incomplete_weight_updates.discard(self._weight_update_is_draft)
-                self._unverified_weight_update = None
+                self._pending_verification_id = None
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().
         if not self._weight_update_is_draft:
             self.model_runner.on_target_weights_replaced()
-        if keep_incomplete:
-            self._unverified_weight_update = self._weight_update_is_draft
+        if verification_id is not None:
+            self._pending_verification_id = verification_id
 
-    def confirm_weight_update(self) -> None:
-        """Clear the incomplete-update guard kept for post-finish verification."""
-        if (
+    def can_confirm_weight_update(self, verification_id: str) -> bool:
+        """Whether `verification_id` is still the active pending verification."""
+        return (
             not self._weight_update_active
-            and self._unverified_weight_update is not None
-        ):
-            self._incomplete_weight_updates.discard(self._unverified_weight_update)
-            self._unverified_weight_update = None
+            and self._pending_verification_id == verification_id
+        )
+
+    def confirm_weight_update(self, verification_id: str) -> None:
+        """Clear the target incomplete-update guard for `verification_id`."""
+        if not self.can_confirm_weight_update(verification_id):
+            raise RuntimeError(
+                "Cannot confirm weight update: verification attempt is stale "
+                "or superseded by another weight change."
+            )
+        self._incomplete_weight_updates.discard(False)
+        self._pending_verification_id = None
 
     def shutdown(self) -> None:
         if (model_runner := getattr(self, "model_runner", None)) is not None and (

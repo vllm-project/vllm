@@ -80,10 +80,13 @@ fi
 For a target-only update, you can also pass the saved target baseline directly
 to `/finish_weight_update` (or bind `baseline` to
 `HTTPVLLMWeightSyncClient.finish_weight_update` so `trainer.send_weights()`
-raises `RuntimeError` on mismatch). When `baseline` is provided, the endpoint
-still returns HTTP 200 with `match` and `mismatches`, but it keeps the worker's
-incomplete-update guard armed and does not advance `weight_version` unless
-`match` is `true` (while closing the active session so a full retry can start):
+raises `RuntimeError` on mismatch). Passing `baseline` during a draft weight
+update is rejected before finishing the session. When `baseline` is provided
+for a target update, the endpoint still returns HTTP 200 with `match` and
+`mismatches`, but keeps the target incomplete-update guard armed and withholds
+`weight_version` advancement unless `match` is `true` and every worker still
+holds the same verification attempt (returning HTTP 409 if another weight
+change superseded it before confirmation):
 
 ```bash
 jq '{baseline: .checksums}' baseline.json | \

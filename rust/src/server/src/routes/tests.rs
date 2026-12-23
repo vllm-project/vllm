@@ -14932,55 +14932,134 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn finish_weight_update_compares_weights_against_baseline() {
-    let calls = vec![
-        (
-            "collective_rpc",
-            json!(["finish_weight_update", null, [], {"keep_incomplete": true}]),
-            json!([null]),
-        ),
-        (
-            "collective_rpc",
-            json!(["compute_weight_checksums", null, ["target"], {}]),
-            json!([{"tp0:a": "1"}]),
-        ),
-        (
-            "collective_rpc",
-            json!(["finish_weight_update", null, [], {"keep_incomplete": true}]),
-            json!([null]),
-        ),
-        (
-            "collective_rpc",
-            json!(["compute_weight_checksums", null, ["target"], {}]),
-            json!([{"tp0:a": "1"}]),
-        ),
-        (
-            "collective_rpc",
-            json!(["confirm_weight_update", null, [], {}]),
-            json!([null]),
-        ),
-        ("set_weight_version", json!(["v2"]), json!(null)),
-    ];
-    let (mut app, engine_task) = test_admin_app_with_engine_script(move |dealer, push| {
+    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
         boxed_test_future(async move {
-            for (method, args, reply) in calls {
+            async fn recv_rpc(dealer: &mut DealerSocket) -> (u64, String, serde_json::Value) {
                 let frames = recv_engine_message(dealer).await;
                 let request: EngineCoreUtilityRequest =
                     rmp_serde::from_slice(&frames[1]).expect("decode utility request");
-                assert_eq!(request.method_name, method);
-                assert_eq!(request.args, rmpv::ext::to_value(args).unwrap());
                 let call_id = request.call_id.as_u64().expect("call id");
-                let result = if reply.is_null() {
-                    utility_none_result()
-                } else {
-                    utility_result_value(reply)
-                };
-                send_outputs(push, utility_outputs(call_id, result)).await;
+                let args: serde_json::Value =
+                    rmpv::ext::from_value(request.args).expect("decode args");
+                (call_id, request.method_name, args)
             }
+
+            // 1. Mismatch: finish_weight_update(verification_id) + compute_weight_checksums only.
+            let (call_id, method, args) = recv_rpc(dealer).await;
+            assert_eq!(method, "collective_rpc");
+            assert_eq!(args[0], "finish_weight_update");
+            let id_mismatch =
+                args[3]["verification_id"].as_str().expect("verification_id").to_string();
+            assert!(!id_mismatch.is_empty());
+            send_outputs(
+                push,
+                utility_outputs(call_id, utility_result_value(json!([null]))),
+            )
+            .await;
+
+            let (call_id, method, args) = recv_rpc(dealer).await;
+            assert_eq!(method, "collective_rpc");
+            assert_eq!(
+                args,
+                json!(["compute_weight_checksums", null, ["target"], {}])
+            );
+            send_outputs(
+                push,
+                utility_outputs(call_id, utility_result_value(json!([{"tp0:a": "1"}]))),
+            )
+            .await;
+
+            // 2. Match, but one worker rejects confirmation -> 409, no confirm/version.
+            let (call_id, method, args) = recv_rpc(dealer).await;
+            assert_eq!(method, "collective_rpc");
+            assert_eq!(args[0], "finish_weight_update");
+            let id_stale =
+                args[3]["verification_id"].as_str().expect("verification_id").to_string();
+            assert_ne!(id_stale, id_mismatch);
+            send_outputs(
+                push,
+                utility_outputs(call_id, utility_result_value(json!([null]))),
+            )
+            .await;
+
+            let (call_id, method, args) = recv_rpc(dealer).await;
+            assert_eq!(method, "collective_rpc");
+            assert_eq!(
+                args,
+                json!(["compute_weight_checksums", null, ["target"], {}])
+            );
+            send_outputs(
+                push,
+                utility_outputs(call_id, utility_result_value(json!([{"tp0:a": "1"}]))),
+            )
+            .await;
+
+            let (call_id, method, args) = recv_rpc(dealer).await;
+            assert_eq!(method, "collective_rpc");
+            assert_eq!(
+                args,
+                json!(["can_confirm_weight_update", null, [id_stale], {}])
+            );
+            send_outputs(
+                push,
+                utility_outputs(call_id, utility_result_value(json!([true, false]))),
+            )
+            .await;
+
+            // 3. Match and every worker confirms -> confirm_weight_update + set_weight_version.
+            let (call_id, method, args) = recv_rpc(dealer).await;
+            assert_eq!(method, "collective_rpc");
+            assert_eq!(args[0], "finish_weight_update");
+            let id_ok = args[3]["verification_id"].as_str().expect("verification_id").to_string();
+            assert_ne!(id_ok, id_stale);
+            send_outputs(
+                push,
+                utility_outputs(call_id, utility_result_value(json!([null]))),
+            )
+            .await;
+
+            let (call_id, method, args) = recv_rpc(dealer).await;
+            assert_eq!(method, "collective_rpc");
+            assert_eq!(
+                args,
+                json!(["compute_weight_checksums", null, ["target"], {}])
+            );
+            send_outputs(
+                push,
+                utility_outputs(call_id, utility_result_value(json!([{"tp0:a": "1"}]))),
+            )
+            .await;
+
+            let (call_id, method, args) = recv_rpc(dealer).await;
+            assert_eq!(method, "collective_rpc");
+            assert_eq!(
+                args,
+                json!(["can_confirm_weight_update", null, [id_ok], {}])
+            );
+            send_outputs(
+                push,
+                utility_outputs(call_id, utility_result_value(json!([true, true]))),
+            )
+            .await;
+
+            let (call_id, method, args) = recv_rpc(dealer).await;
+            assert_eq!(method, "collective_rpc");
+            assert_eq!(args, json!(["confirm_weight_update", null, [id_ok], {}]));
+            send_outputs(
+                push,
+                utility_outputs(call_id, utility_result_value(json!([null]))),
+            )
+            .await;
+
+            let (call_id, method, args) = recv_rpc(dealer).await;
+            assert_eq!(method, "set_weight_version");
+            assert_eq!(args, json!(["v2"]));
+            send_outputs(push, utility_outputs(call_id, utility_none_result())).await;
         })
     })
     .await;
 
-    // Mismatch keeps weights incomplete and withholds version advancement.
+    // 1. Mismatch keeps weights incomplete and withholds version advancement.
     let (status, body) = post_json(
         &mut app,
         "/finish_weight_update",
@@ -14993,7 +15072,16 @@ async fn finish_weight_update_compares_weights_against_baseline() {
         json!({"message": "Weight update finished", "match": false, "mismatches": ["tp0:a"]})
     );
 
-    // Match confirms the update and advances weight_version.
+    // 2. Stale/superseded verification returns 409 without confirming or advancing version.
+    let (status, _) = post_json(
+        &mut app,
+        "/finish_weight_update",
+        json!({"weight_version": "v2", "baseline": {"tp0:a": "1"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 3. Match + all workers ready confirms the update and advances weight_version.
     let (status, body) = post_json(
         &mut app,
         "/finish_weight_update",

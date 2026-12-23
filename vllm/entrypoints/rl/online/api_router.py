@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import uuid
 from http import HTTPStatus
 from typing import Annotated, Any, Literal
 
@@ -231,12 +232,24 @@ async def finish_weight_update(
         if baseline is None:
             await client.finish_weight_update(weight_version)
             return JSONResponse(content={"message": "Weight update finished"})
+        verification_id = uuid.uuid4().hex
         await client.collective_rpc(
-            "finish_weight_update", kwargs={"keep_incomplete": True}
+            "finish_weight_update", kwargs={"verification_id": verification_id}
         )
     comparison = _compare(await _weight_checksums(client), baseline)
     if comparison["match"]:
-        await client.collective_rpc("confirm_weight_update")
+        ready = await client.collective_rpc(
+            "can_confirm_weight_update", args=(verification_id,)
+        )
+        if not ready or not all(ready):
+            raise HTTPException(
+                status_code=HTTPStatus.CONFLICT.value,
+                detail=(
+                    "Cannot confirm weight update: verification attempt is "
+                    "stale or superseded by another weight change."
+                ),
+            )
+        await client.collective_rpc("confirm_weight_update", args=(verification_id,))
         if weight_version is not None:
             await client.update_weight_version(weight_version)
     return JSONResponse(content={"message": "Weight update finished"} | comparison)

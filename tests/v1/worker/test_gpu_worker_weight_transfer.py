@@ -87,7 +87,7 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
-    worker._unverified_weight_update = None
+    worker._pending_verification_id = None
     worker._weight_update_is_draft = False
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
@@ -402,43 +402,103 @@ def test_missing_engine_raises():
         Worker.start_weight_update(worker)
 
 
-def test_finish_keep_incomplete_until_confirmed():
+def test_finish_verification_id_keeps_incomplete_until_confirmed():
     engine = _RecordingEngine()
     worker = _make_worker(engine)
     Worker.start_weight_update(worker)
-    Worker.finish_weight_update(worker, keep_incomplete=True)
+    Worker.finish_weight_update(worker, verification_id="attempt-a")
 
     assert worker._weight_update_active is False
     assert worker.model_runner.target_hook_calls == 1
     assert Worker.has_incomplete_weight_update(worker)
+    assert Worker.can_confirm_weight_update(worker, "attempt-a")
+    assert not Worker.can_confirm_weight_update(worker, "wrong-id")
 
-    Worker.confirm_weight_update(worker)
-    assert not Worker.has_incomplete_weight_update(worker)
-
-    # Confirming again is a safe no-op.
-    Worker.confirm_weight_update(worker)
-    assert not Worker.has_incomplete_weight_update(worker)
-
-
-def test_confirm_preserves_newer_or_unrelated_incomplete_updates():
-    engine = _RecordingEngine(raise_on_update=True)
-    worker = _make_worker(engine)
-    Worker.start_weight_update(worker)
-    Worker.finish_weight_update(worker, keep_incomplete=True)
-
-    # A newer update starts and fails before a stale confirmation arrives.
-    Worker.start_weight_update(worker)
-    with pytest.raises(ValueError, match="boom"):
-        Worker.update_weights(worker, {"names": ["w"]})
-
-    Worker.confirm_weight_update(worker)
+    with pytest.raises(RuntimeError, match="stale or superseded"):
+        Worker.confirm_weight_update(worker, "wrong-id")
     assert Worker.has_incomplete_weight_update(worker)
 
-    # Confirming a target update does not clear an unrelated incomplete draft.
+    Worker.confirm_weight_update(worker, "attempt-a")
+    assert not Worker.has_incomplete_weight_update(worker)
+
+    # Confirming the same attempt twice is rejected.
+    with pytest.raises(RuntimeError, match="stale or superseded"):
+        Worker.confirm_weight_update(worker, "attempt-a")
+
+
+def test_finish_rejects_verification_id_for_draft_update(monkeypatch):
+    engine = _RecordingEngine()
+    engine.supports_draft_weight_update = True
+    worker = _make_worker(engine)
+    monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
+
+    Worker.start_draft_weight_update(worker)
+    with pytest.raises(RuntimeError, match="only supported for target"):
+        Worker.finish_weight_update(worker, verification_id="attempt-a")
+
+    # Rejected before physical finish: session stays active and incomplete.
+    assert not engine.finished
+    assert worker._weight_update_active is True
+    assert Worker.has_incomplete_weight_update(worker)
+
+    # Normal draft finish without verification_id still succeeds.
+    Worker.finish_weight_update(worker)
+    assert engine.finished
+    assert not Worker.has_incomplete_weight_update(worker)
+
+
+def test_stale_confirm_rejected_across_superseded_and_active_updates():
+    # Finish A -> Start B -> Finish B -> Confirm A must not clear B.
+    worker = _make_worker(_RecordingEngine())
+    Worker.start_weight_update(worker)
+    Worker.finish_weight_update(worker, verification_id="attempt-a")
+    Worker.start_weight_update(worker)
+    Worker.finish_weight_update(worker, verification_id="attempt-b")
+
+    assert not Worker.can_confirm_weight_update(worker, "attempt-a")
+    with pytest.raises(RuntimeError, match="stale or superseded"):
+        Worker.confirm_weight_update(worker, "attempt-a")
+    assert Worker.has_incomplete_weight_update(worker)
+
+    assert Worker.can_confirm_weight_update(worker, "attempt-b")
+    Worker.confirm_weight_update(worker, "attempt-b")
+    assert not Worker.has_incomplete_weight_update(worker)
+
+    # Finish A -> Start B (active) -> Confirm A must be rejected.
+    Worker.start_weight_update(worker)
+    Worker.finish_weight_update(worker, verification_id="attempt-c")
+    Worker.start_weight_update(worker)
+    assert not Worker.can_confirm_weight_update(worker, "attempt-c")
+    with pytest.raises(RuntimeError, match="stale or superseded"):
+        Worker.confirm_weight_update(worker, "attempt-c")
+    assert Worker.has_incomplete_weight_update(worker)
+
+    # Confirming target does not clear an unrelated incomplete draft.
     worker = _make_worker(_RecordingEngine())
     worker._incomplete_weight_updates.add(True)
     Worker.start_weight_update(worker)
-    Worker.finish_weight_update(worker, keep_incomplete=True)
-    Worker.confirm_weight_update(worker)
+    Worker.finish_weight_update(worker, verification_id="attempt-d")
+    Worker.confirm_weight_update(worker, "attempt-d")
     assert worker._incomplete_weight_updates == {True}
+    assert Worker.has_incomplete_weight_update(worker)
+
+
+def test_independent_weight_writes_invalidate_pending_verification(monkeypatch):
+    monkeypatch.setattr(gpu_worker, "reset_worker_weights", lambda w, m: None)
+    worker = _make_worker(_RecordingEngine())
+
+    Worker.start_weight_update(worker)
+    Worker.finish_weight_update(worker, verification_id="attempt-reset")
+    Worker.reset_weights(worker, "target")
+    assert not Worker.can_confirm_weight_update(worker, "attempt-reset")
+    with pytest.raises(RuntimeError, match="stale or superseded"):
+        Worker.confirm_weight_update(worker, "attempt-reset")
+    assert Worker.has_incomplete_weight_update(worker)
+
+    Worker.start_weight_update(worker)
+    Worker.finish_weight_update(worker, verification_id="attempt-reload")
+    Worker.reload_weights(worker, is_checkpoint_format=False)
+    assert not Worker.can_confirm_weight_update(worker, "attempt-reload")
+    with pytest.raises(RuntimeError, match="stale or superseded"):
+        Worker.confirm_weight_update(worker, "attempt-reload")
     assert Worker.has_incomplete_weight_update(worker)
