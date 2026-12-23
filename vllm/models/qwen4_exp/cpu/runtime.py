@@ -25,7 +25,7 @@ def verify_cpu_config(vllm_config: "VllmConfig") -> None:
         )
     if not (
         hasattr(torch.ops._C, "qsa_sparse_attention_cpu")
-        and hasattr(torch.ops._C, "qsa_sparse_decode_vec_cpu")
+        and hasattr(torch.ops._C, "qsa_sparse_attention_vec_cpu")
     ):
         raise NotImplementedError(
             "Qwen4Exp CPU support requires the QSA kernels, which this vLLM "

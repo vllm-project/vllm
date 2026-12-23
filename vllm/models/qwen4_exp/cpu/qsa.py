@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU QSA owner backed by AMX dense (`CPU_ATTN`) and sparse attention kernels."""
+"""CPU QSA owner backed by dense (`CPU_ATTN`) and sparse attention kernels."""
 
 from __future__ import annotations
 
@@ -17,8 +17,6 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
@@ -57,9 +55,6 @@ from vllm.v1.kv_cache_interface import (
 from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from .qsa_indexer import QSAIndexer
-from .qsa_prefill import qsa_sparse_prefill
-
-logger = init_logger(__name__)
 
 _SUPPORTED_HEAD_SIZES = frozenset({32, 64, 96, 128, 160, 192, 224, 256, 512})
 
@@ -71,7 +66,7 @@ def _can_use_cpu_qsa(head_size: int, block_size: int | None = None) -> bool:
         return False
     return torch.cpu._is_avx512_bf16_supported() and all(
         hasattr(torch.ops._C, op)
-        for op in ("qsa_sparse_attention_cpu", "qsa_sparse_decode_vec_cpu")
+        for op in ("qsa_sparse_attention_cpu", "qsa_sparse_attention_vec_cpu")
     )
 
 
@@ -225,7 +220,6 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.scale = head_size**-0.5
-        self.use_zentorch_sdpa = has_zentorch_op(["zentorch_sdpa"])
 
     def do_kv_cache_update(
         self,
@@ -297,7 +291,7 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         )
         return output
 
-    def forward_sparse_amx(
+    def forward_sparse(
         self,
         layer: torch.nn.Module,
         query: torch.Tensor,
@@ -311,14 +305,18 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         seq_lens: torch.Tensor,
         compress_ratio: int,
     ) -> torch.Tensor:
-        del layer
         num_tokens = attn_metadata.num_actual_tokens
         if num_tokens < output.shape[0]:
             output[num_tokens:].zero_()
         if num_tokens == 0:
             return output
         key_cache, value_cache = _split_amx_kv_cache(kv_cache)
-        cpu_ops.qsa_sparse_attention_cpu(
+        sparse_attention = (
+            cpu_ops.qsa_sparse_attention_cpu
+            if layer.isa == "amx"
+            else cpu_ops.qsa_sparse_attention_vec_cpu
+        )
+        sparse_attention(
             query=query[:num_tokens],
             key_cache=key_cache,
             value_cache=value_cache,
@@ -331,69 +329,6 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             scale=self.scale,
             output=output[:num_tokens],
         )
-        return output
-
-    def forward_sparse_vec(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: Qwen4ExpQSAMetadata,
-        output: torch.Tensor,
-        *,
-        block_indices: torch.Tensor,
-        compressed_metadata: QSAIndexerMetadata,
-        compress_ratio: int,
-    ) -> torch.Tensor:
-        """Sparse attention on the vec cache layout: decode rows (first in the
-        batch) use the AVX-512 kernel, prefill rows use masked SDPA."""
-        del layer
-        num_tokens = attn_metadata.num_actual_tokens
-        output[num_tokens:].zero_()
-        num_decode_tokens = compressed_metadata.num_decode_tokens
-        mapped = int(compressed_metadata.query_start_loc[-1])
-        key_cache, value_cache = _split_amx_kv_cache(kv_cache)
-        if num_decode_tokens:
-            cpu_ops.qsa_sparse_decode_vec_cpu(
-                query=query[:num_decode_tokens],
-                key_cache=key_cache,
-                value_cache=value_cache,
-                block_indices=block_indices[:num_decode_tokens],
-                block_table=attn_metadata.block_table,
-                token_to_req=compressed_metadata.token_to_req[:num_decode_tokens],
-                query_positions=compressed_metadata.logical_positions[
-                    :num_decode_tokens
-                ],
-                seq_lens=compressed_metadata.seq_lens,
-                compress_ratio=compress_ratio,
-                scale=self.scale,
-                output=output[:num_decode_tokens],
-            )
-            logger.info_once(
-                "Qwen4Exp CPU QSA: sparse decode rows use the AVX-512 kernel."
-            )
-        if mapped > num_decode_tokens:
-            qsa_sparse_prefill(
-                query[num_decode_tokens:mapped],
-                key_cache,
-                value_cache,
-                block_indices[num_decode_tokens:mapped],
-                attn_metadata.block_table,
-                compressed_metadata.query_start_loc,
-                compressed_metadata.seq_lens,
-                compressed_metadata.logical_positions[num_decode_tokens:mapped],
-                first_req=compressed_metadata.num_decodes,
-                row_offset=num_decode_tokens,
-                compress_ratio=compress_ratio,
-                scale=self.scale,
-                output=output[num_decode_tokens:mapped],
-                use_zentorch=self.use_zentorch_sdpa,
-            )
-            logger.info_once(
-                "Qwen4Exp CPU QSA: sparse prefill rows use %s.",
-                "zentorch SDPA" if self.use_zentorch_sdpa else "torch SDPA",
-            )
-        output[mapped:num_tokens].zero_()
         return output
 
 
@@ -604,30 +539,18 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             compressed_metadata,
             out_blocks=self.topk_indices_buffer[:num_tokens],
         )
-        if self.isa == "amx":
-            self.impl.forward_sparse_amx(
-                self,
-                query,
-                self.kv_cache,
-                main_metadata,
-                output,
-                block_indices=block_indices,
-                token_to_req=compressed_metadata.token_to_req,
-                query_positions=compressed_metadata.logical_positions,
-                seq_lens=compressed_metadata.seq_lens,
-                compress_ratio=self.indexer.compress_ratio,
-            )
-        else:
-            self.impl.forward_sparse_vec(
-                self,
-                query,
-                self.kv_cache,
-                main_metadata,
-                output,
-                block_indices=block_indices,
-                compressed_metadata=compressed_metadata,
-                compress_ratio=self.indexer.compress_ratio,
-            )
+        self.impl.forward_sparse(
+            self,
+            query,
+            self.kv_cache,
+            main_metadata,
+            output,
+            block_indices=block_indices,
+            token_to_req=compressed_metadata.token_to_req,
+            query_positions=compressed_metadata.logical_positions,
+            seq_lens=compressed_metadata.seq_lens,
+            compress_ratio=self.indexer.compress_ratio,
+        )
 
     def forward(
         self,

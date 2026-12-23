@@ -1585,7 +1585,7 @@ def qsa_sparse_attention_cpu(
     )
 
 
-def qsa_sparse_decode_vec_cpu(
+def qsa_sparse_attention_vec_cpu(
     query: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
@@ -1598,7 +1598,7 @@ def qsa_sparse_decode_vec_cpu(
     scale: float,
     output: torch.Tensor,
 ) -> None:
-    torch.ops._C.qsa_sparse_decode_vec_cpu(
+    torch.ops._C.qsa_sparse_attention_vec_cpu(
         query,
         key_cache,
         value_cache,

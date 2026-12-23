@@ -44,20 +44,15 @@ steps:
   - tests/kernels/quantization/test_zen_da8w4.py
   - vllm/model_executor/kernels/linear/mxfp4/zentorch.py
   - tests/kernels/quantization/test_zen_mxfp4.py
-  - vllm/models/qwen4_exp/cpu/qsa.py
-  - vllm/models/qwen4_exp/cpu/qsa_prefill.py
-  - tests/kernels/test_qwen4_exp_cpu_kernels.py
   commands:
     - |
       # The pipeline generator substitutes the registry and repo below; the zen5
       # agent environment has neither. Only this step has a real zentorch, so
-      # the MXFP4 tests run against the E2M1 kernel here and a mock elsewhere,
-      # and Qwen4Exp sparse prefill runs through zentorch SDPA only here.
+      # the MXFP4 tests run against the E2M1 kernel here and a mock elsewhere.
       REGISTRY=$REGISTRY REPO=$REPO bash .buildkite/scripts/hardware_ci/run-zen-cpu-test.sh 20m "
       pytest -x -v -s tests/model_executor/test_cpu_unquantized_gemm_dispatch.py
       pytest -x -v -s tests/kernels/quantization/test_zen_mxfp4.py
-      pytest -x -v -s tests/kernels/moe/test_zen_cpu_fused_moe.py -k mxfp4
-      pytest -x -v -s tests/kernels/test_qwen4_exp_cpu_kernels.py -k mixed_batch_rows"
+      pytest -x -v -s tests/kernels/moe/test_zen_cpu_fused_moe.py -k mxfp4"
 
 - label: Zen-CPU-Platform-Detection Tests
   key: zen-cpu-platform-detection-tests

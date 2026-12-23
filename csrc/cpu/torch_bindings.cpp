@@ -217,7 +217,7 @@ void qsa_sparse_attention_cpu(
     const at::Tensor& query_positions, const at::Tensor& seq_lens,
     int64_t compress_ratio, double scale, at::Tensor& output);
 
-void qsa_sparse_decode_vec_cpu(
+void qsa_sparse_attention_vec_cpu(
     const at::Tensor& query, const at::Tensor& key_cache,
     const at::Tensor& value_cache, const at::Tensor& block_indices,
     const at::Tensor& block_table, const at::Tensor& token_to_req,
@@ -994,12 +994,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("qsa_sparse_attention_cpu", torch::kCPU, &qsa_sparse_attention_cpu);
 
   ops.def(
-      "qsa_sparse_decode_vec_cpu(Tensor query, Tensor key_cache, Tensor "
+      "qsa_sparse_attention_vec_cpu(Tensor query, Tensor key_cache, Tensor "
       "value_cache, Tensor block_indices, Tensor block_table, Tensor "
       "token_to_req, Tensor query_positions, Tensor seq_lens, int "
       "compress_ratio, float scale, Tensor(a!) output) -> ()");
-  ops.impl("qsa_sparse_decode_vec_cpu", torch::kCPU,
-           &qsa_sparse_decode_vec_cpu);
+  ops.impl("qsa_sparse_attention_vec_cpu", torch::kCPU,
+           &qsa_sparse_attention_vec_cpu);
 
   ops.def(
       "qsa_store_cache_rows_cpu(Tensor(a!) cache, Tensor slot_mapping, "

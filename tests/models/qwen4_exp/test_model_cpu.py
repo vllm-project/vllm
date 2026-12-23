@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(
         and HAS_TRITON
         and torch.cpu._is_avx512_bf16_supported()
         and hasattr(torch.ops._C, "qsa_sparse_attention_cpu")
-        and hasattr(torch.ops._C, "qsa_sparse_decode_vec_cpu")
+        and hasattr(torch.ops._C, "qsa_sparse_attention_vec_cpu")
     ),
     reason="Requires an AVX512-BF16 CPU with Triton-CPU and the Qwen4Exp CPU kernels",
 )

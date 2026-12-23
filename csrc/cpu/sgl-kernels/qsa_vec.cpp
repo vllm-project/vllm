@@ -1,4 +1,4 @@
-// AVX-512 (no AMX) sparse GQA decode attention for Qwen4Exp QSA. Reads the
+// AVX-512 (no AMX) sparse GQA attention for Qwen4Exp QSA. Reads the
 // vec paged cache layout written by cpu_attn_vec.hpp reshape_and_cache: per
 // (block, kv head), K is [head_dim][block_size] and V is
 // [block_size][head_dim]. Selection, tail and split semantics follow
@@ -155,7 +155,7 @@ inline void dispatch_rows(int32_t rows, Args&&... args) {
       Fn<8>::run(args...);
       break;
     default:
-      TORCH_CHECK(false, "qsa_sparse_decode_vec_cpu: bad row block");
+      TORCH_CHECK(false, "qsa_sparse_attention_vec_cpu: bad row block");
   }
 }
 
@@ -261,7 +261,7 @@ inline void run_tile(int32_t m, int32_t n, int64_t head_dim, float scale,
 }
 
 template <typename page_t>
-void qsa_sparse_decode_vec_impl(
+void qsa_sparse_attention_vec_impl(
     const at::BFloat16* __restrict__ q_ptr, int64_t q_row_stride,
     int64_t q_head_stride, const at::BFloat16* __restrict__ kc_ptr,
     int64_t kc_block_stride, int64_t kc_head_stride,
@@ -461,13 +461,13 @@ void qsa_sparse_decode_vec_impl(
 
 }  // namespace
 
-void qsa_sparse_decode_vec_cpu(
+void qsa_sparse_attention_vec_cpu(
     const at::Tensor& query, const at::Tensor& key_cache,
     const at::Tensor& value_cache, const at::Tensor& block_indices,
     const at::Tensor& block_table, const at::Tensor& token_to_req,
     const at::Tensor& query_positions, const at::Tensor& seq_lens,
     int64_t compress_ratio, double scale, at::Tensor& output) {
-  qsa::check_sparse_attention_inputs("qsa_sparse_decode_vec_cpu", query,
+  qsa::check_sparse_attention_inputs("qsa_sparse_attention_vec_cpu", query,
                                      key_cache, value_cache, block_indices,
                                      block_table, token_to_req, query_positions,
                                      seq_lens, compress_ratio, output);
@@ -486,7 +486,7 @@ void qsa_sparse_decode_vec_cpu(
   }
 
   const qsa::RowInfo row_info =
-      qsa::read_row_info("qsa_sparse_decode_vec_cpu", token_to_req,
+      qsa::read_row_info("qsa_sparse_attention_vec_cpu", token_to_req,
                          query_positions, seq_lens, num_reqs);
 
   const auto* q_ptr = query.const_data_ptr<at::BFloat16>();
@@ -497,7 +497,7 @@ void qsa_sparse_decode_vec_cpu(
   const float scale_f = static_cast<float>(scale);
 
   auto run = [&](const auto* bt) {
-    qsa_sparse_decode_vec_impl(
+    qsa_sparse_attention_vec_impl(
         q_ptr, query.stride(0), query.stride(1), kc_ptr, key_cache.stride(0),
         key_cache.stride(1), vc_ptr, value_cache.stride(0),
         value_cache.stride(1), bi_ptr, block_indices.stride(0), bt,
@@ -512,6 +512,7 @@ void qsa_sparse_decode_vec_cpu(
     run(block_table.const_data_ptr<int64_t>());
   } else {
     TORCH_CHECK(
-        false, "qsa_sparse_decode_vec_cpu: block_table must be int32 or int64");
+        false,
+        "qsa_sparse_attention_vec_cpu: block_table must be int32 or int64");
   }
 }

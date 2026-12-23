@@ -91,7 +91,7 @@ requires_qsa_helpers = pytest.mark.skipif(
 requires_vec_qsa = pytest.mark.skipif(
     not (
         torch.cpu._is_avx512_bf16_supported()
-        and hasattr(torch.ops._C, "qsa_sparse_decode_vec_cpu")
+        and hasattr(torch.ops._C, "qsa_sparse_attention_vec_cpu")
     ),
     reason="C++ AVX-512 vec QSA kernel is not available on this host",
 )
@@ -1065,8 +1065,8 @@ def test_qsa_sparse_attention_cpu_amx_parity(group_size: int, seq_len: int) -> N
         max_seq_len=seq_len,
         seq_lens=seq_lens,
     )
-    impl.forward_sparse_amx(
-        torch.nn.Module(),
+    impl.forward_sparse(
+        _isa_layer("amx"),
         query,
         kv_cache,
         meta,
@@ -1166,8 +1166,8 @@ def test_qsa_amx_dense_to_sparse_boundary_transition() -> None:
                 max_seq_len=cur_seq_len,
                 seq_lens=seq_lens,
             )
-            impl.forward_sparse_amx(
-                torch.nn.Module(),
+            impl.forward_sparse(
+                _isa_layer("amx"),
                 q,
                 kv_cache,
                 meta,
@@ -1537,7 +1537,7 @@ def _vec_reference(
 )
 @pytest.mark.parametrize("block_size", [32, 1152])
 @pytest.mark.parametrize("num_threads", [1, 32], ids=["one_split", "many_splits"])
-def test_qsa_sparse_decode_vec_cpu_parity(
+def test_qsa_sparse_attention_vec_cpu_parity(
     num_kv_heads: int, group_size: int, block_size: int, num_threads: int
 ) -> None:
     torch.manual_seed(5 + num_kv_heads + block_size)
@@ -1574,7 +1574,7 @@ def test_qsa_sparse_decode_vec_cpu_parity(
     previous_threads = torch.get_num_threads()
     torch.set_num_threads(num_threads)
     try:
-        cpu_ops.qsa_sparse_decode_vec_cpu(
+        cpu_ops.qsa_sparse_attention_vec_cpu(
             query,
             key_cache,
             value_cache,
@@ -1603,7 +1603,7 @@ def test_qsa_sparse_decode_vec_cpu_parity(
 
 
 @requires_vec_qsa
-def test_qsa_sparse_decode_vec_cpu_excludes_dropped_group() -> None:
+def test_qsa_sparse_attention_vec_cpu_excludes_dropped_group() -> None:
     """At length 2052 group 512 is dropped. With Q = 0 attention is uniform
     over the 2048 selected tokens, so outputs are exact."""
     num_heads, num_kv_heads, head_dim, block_size = 16, 2, 256, 64
@@ -1629,7 +1629,7 @@ def test_qsa_sparse_decode_vec_cpu_excludes_dropped_group() -> None:
     key_cache, value_cache = kv_cache.view(
         kv_cache.shape[0], num_kv_heads, block_size * 2, -1
     ).chunk(2, dim=2)
-    cpu_ops.qsa_sparse_decode_vec_cpu(
+    cpu_ops.qsa_sparse_attention_vec_cpu(
         query,
         key_cache,
         value_cache,
@@ -1647,7 +1647,7 @@ def test_qsa_sparse_decode_vec_cpu_excludes_dropped_group() -> None:
 
 @requires_vec_qsa
 @pytest.mark.parametrize("num_threads", [1, 32], ids=["one_split", "many_splits"])
-def test_qsa_sparse_decode_vec_cpu_empty_rows_are_zero(num_threads: int) -> None:
+def test_qsa_sparse_attention_vec_cpu_empty_rows_are_zero(num_threads: int) -> None:
     """A row that attends no token (empty selection and no tail, or a padding
     row outside every request) is written as zeros; other rows are unchanged."""
     torch.manual_seed(23)
@@ -1670,7 +1670,7 @@ def test_qsa_sparse_decode_vec_cpu_empty_rows_are_zero(num_threads: int) -> None
     previous_threads = torch.get_num_threads()
     torch.set_num_threads(num_threads)
     try:
-        cpu_ops.qsa_sparse_decode_vec_cpu(
+        cpu_ops.qsa_sparse_attention_vec_cpu(
             query,
             key_cache,
             value_cache,
@@ -1699,29 +1699,19 @@ def test_qsa_sparse_decode_vec_cpu_empty_rows_are_zero(num_threads: int) -> None
 
 
 @requires_vec_qsa
-@pytest.mark.parametrize("query_chunk", [512, 2], ids=["one_chunk", "split_chunks"])
 @pytest.mark.parametrize("decode_rows", [1, 3], ids=["decode", "spec_decode"])
 def test_qsa_sparse_vec_mixed_batch_rows(
-    monkeypatch: pytest.MonkeyPatch,
-    default_vllm_config: VllmConfig,
-    query_chunk: int,
-    decode_rows: int,
+    default_vllm_config: VllmConfig, decode_rows: int
 ) -> None:
     """Decode rows first (several per request under speculative decoding), then
-    prefill chunks (one crossing a group boundary, one attending only late
-    groups), then padding rows. Prefill runs on zentorch SDPA when that op is
-    available, otherwise on torch SDPA."""
-    from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
-    from vllm.models.qwen4_exp.cpu import qsa_prefill
-
-    monkeypatch.setattr(qsa_prefill, "_MAX_QUERY_CHUNK", query_chunk)
+    prefill chunks (a short prompt from its first token, one attending only
+    late groups), then padding rows."""
     torch.manual_seed(11)
     num_heads, num_kv_heads, head_dim, block_size = 16, 2, 256, 1152
     compress_ratio, block_topk = 4, 512
-    seq_lens = [4097, 2052, 2308, 8195]
+    seq_lens = [4097, 2052, 5, 8195]
     query_lens = [decode_rows, decode_rows, 5, 7]
     impl = Qwen4ExpQSACPUAttentionImpl(num_heads, head_dim, num_kv_heads, "bfloat16")
-    assert impl.use_zentorch_sdpa == has_zentorch_op(["zentorch_sdpa"])
     kv_cache, block_table, keys, values = _fill_vec_cache(
         impl, seq_lens, num_kv_heads, head_dim, block_size
     )
@@ -1805,14 +1795,16 @@ def test_qsa_sparse_vec_mixed_batch_rows(
     assert compressed.logical_positions.tolist() == [pos for *_, pos in rows] + [-1] * (
         num_actual_tokens - mapped
     )
-    impl.forward_sparse_vec(
+    impl.forward_sparse(
         _isa_layer("vec"),
         query,
         kv_cache,
         meta,
         output,
         block_indices=block_indices,
-        compressed_metadata=compressed,
+        token_to_req=compressed.token_to_req,
+        query_positions=compressed.logical_positions,
+        seq_lens=compressed.seq_lens,
         compress_ratio=compress_ratio,
     )
     for row, req, pos in rows:
@@ -1857,7 +1849,7 @@ def test_qsa_vec_dense_and_sparse_agree_at_budget() -> None:
     key_cache, value_cache = kv_cache.view(
         kv_cache.shape[0], num_kv_heads, block_size * 2, -1
     ).chunk(2, dim=2)
-    cpu_ops.qsa_sparse_decode_vec_cpu(
+    cpu_ops.qsa_sparse_attention_vec_cpu(
         query,
         key_cache,
         value_cache,
