@@ -27,7 +27,7 @@ no captured store keeps the placeholder payload.
 import hashlib
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -138,6 +138,7 @@ class _RequestEventContext:
     cache_salt: str | None
     mm_features: list["MultiModalFeatureSpec"]
     prompt_embeds_block_hashes: dict[tuple[int, int], bytes]
+    empty_prompt_embeds_digest: bytes | None
     resumable: bool
     kv_transfer_params: dict[str, Any] | None
     group_configs: dict[int, "GroupOffloadConfig"]
@@ -168,39 +169,23 @@ def _strip_mm_feature_data(
     mm_features: Sequence["MultiModalFeatureSpec"],
 ) -> list["MultiModalFeatureSpec"]:
     """Keep only placement metadata so retired contexts never pin MM tensors."""
-    if not mm_features:
-        return []
-    from vllm.multimodal.inputs import MultiModalFeatureSpec
-
-    return [
-        MultiModalFeatureSpec(
-            data=None,
-            modality=feat.modality,
-            identifier=feat.identifier,
-            mm_position=feat.mm_position,
-            mm_hash=feat.mm_hash,
-            skip_mm_cache=feat.skip_mm_cache,
-        )
-        for feat in mm_features
-    ]
+    return [replace(feat, data=None) for feat in mm_features]
 
 
 def _digest_prompt_embeds(
     request: Request,
     group_configs: tuple["GroupOffloadConfig", ...],
     num_hash_lookahead_tokens: int,
-) -> dict[tuple[int, int], bytes]:
+) -> tuple[dict[tuple[int, int], bytes], bytes | None]:
     """Snapshot per-block prompt_embeds digests so contexts never pin the tensor."""
     embeds = request.prompt_embeds
     if embeds is None:
-        return {}
+        return {}, None
     num_embeds = embeds.shape[0]
     digests: dict[tuple[int, int], bytes] = {}
     for block_size in {cfg.tokens_per_block for cfg in group_configs}:
         for start in range(0, num_embeds, block_size):
             hash_end = start + block_size + num_hash_lookahead_tokens
-            if hash_end > num_embeds:
-                break
             block_range = (start, hash_end)
             if block_range in digests:
                 continue
@@ -208,7 +193,9 @@ def _digest_prompt_embeds(
             if digest is None:
                 digest = hashlib.sha256(tensor_data(embeds[start:hash_end])).digest()
             digests[block_range] = digest
-    return digests
+    # Blocks starting past prompt_embeds still hash an empty slice in BlockPool.
+    empty_digest = hashlib.sha256(tensor_data(embeds[num_embeds:num_embeds])).digest()
+    return digests, empty_digest
 
 
 def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
@@ -299,15 +286,17 @@ class OffloadingEventsTracker:
         if not self.self_describing_enabled:
             return
         self._retired_request_contexts.pop(request.request_id, None)
+        prompt_embeds_block_hashes, empty_prompt_embeds_digest = _digest_prompt_embeds(
+            request, group_configs, self.num_hash_lookahead_tokens
+        )
         self._request_contexts[request.request_id] = _RequestEventContext(
             block_hashes=request.block_hashes,
             all_token_ids=request.all_token_ids,
             lora_request=request.lora_request,
             cache_salt=request.cache_salt,
             mm_features=_strip_mm_feature_data(request.mm_features),
-            prompt_embeds_block_hashes=_digest_prompt_embeds(
-                request, group_configs, self.num_hash_lookahead_tokens
-            ),
+            prompt_embeds_block_hashes=prompt_embeds_block_hashes,
+            empty_prompt_embeds_digest=empty_prompt_embeds_digest,
             resumable=request.resumable,
             kv_transfer_params=request.kv_transfer_params,
             group_configs={config.group_idx: config for config in group_configs},
@@ -581,10 +570,11 @@ class OffloadingEventsTracker:
                     blk_end,
                     curr_mm_idx,
                 )
-            if is_ctx:
-                digest = req.prompt_embeds_block_hashes.get((blk_start, hash_end))
-                if digest is not None:
-                    keys = (*(keys or ()), ("prompt_embeds", digest))
+            if is_ctx and req.empty_prompt_embeds_digest is not None:
+                digest = req.prompt_embeds_block_hashes.get(
+                    (blk_start, hash_end), req.empty_prompt_embeds_digest
+                )
+                keys = (*(keys or ()), ("prompt_embeds", digest))
             entries.append(keys)
         return tuple(entries) if any(entry is not None for entry in entries) else None
 
