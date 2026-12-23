@@ -7,6 +7,7 @@ vLLM contains pre-compiled C++ and CUDA (13.0) binaries.
 --8<-- [start:requirements]
 
 - GPU: compute capability 7.5 or higher (e.g., T4, RTX20xx, A100, L4, H100, B200, etc.)
+- A C/C++ compiler such as `gcc` and `g++`, which kernels compiled at runtime need even with precompiled binaries
 
 --8<-- [end:requirements]
 --8<-- [start:set-up-using-python]
