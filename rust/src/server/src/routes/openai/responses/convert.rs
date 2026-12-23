@@ -735,10 +735,11 @@ impl ToolSearchCallIds {
 /// already has visible text, a reasoning item starts a new turn when the
 /// pending turn already has reasoning, and function calls always merge.
 ///
-/// Text that carries a `phase` adds two rules, so that what follows it is not
-/// rendered before it: a reasoning item after such text starts a new turn, and
-/// a `final_answer` item ends its turn. Every turn holds the text of at most
-/// one item, and so of one phase.
+/// Text that carries a `phase` adds three rules, so that it keeps its place
+/// among the items around it: such text starts a new turn when the pending turn
+/// already has a function call, a reasoning item after it starts a new turn,
+/// and a `final_answer` item ends its turn. Every turn holds the text of at
+/// most one item, and so of one phase.
 #[derive(Default)]
 struct AssistantTurn {
     blocks: Vec<AssistantContentBlock>,
@@ -752,11 +753,11 @@ impl AssistantTurn {
         blocks: Vec<AssistantContentBlock>,
         phase: Option<Phase>,
     ) {
-        if self
-            .blocks
-            .iter()
-            .any(|block| matches!(block, AssistantContentBlock::Text { .. }))
-        {
+        if self.blocks.iter().any(|block| match block {
+            AssistantContentBlock::Text { .. } => true,
+            AssistantContentBlock::ToolCall(_) => phase.is_some(),
+            AssistantContentBlock::Reasoning { .. } => false,
+        }) {
             self.flush(messages);
         }
         self.blocks.extend(blocks);
@@ -1303,13 +1304,17 @@ mod tests {
             {"role": "assistant", "phase": "commentary", "content": "Calling."},
             {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{}"},
             {"type": "function_call_output", "call_id": "call_1", "output": "25C"},
-            // Reasoning stays in front of the answer, and a call after the
-            // answer does not join it.
+            // Reasoning stays in front of the answer, a call after the answer
+            // does not join it, and commentary after the call does not join
+            // the call.
             {"role": "assistant", "phase": "commentary", "content": "Got it."},
             {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Warm."}]},
             {"role": "assistant", "phase": "final_answer", "content": "Sunny."},
             {"type": "function_call", "call_id": "call_2", "name": "f", "arguments": "{}"},
+            {"role": "assistant", "phase": "commentary", "content": "Calling again."},
+            {"type": "function_call", "call_id": "call_3", "name": "f", "arguments": "{}"},
             {"type": "function_call_output", "call_id": "call_2", "output": "26C"},
+            {"type": "function_call_output", "call_id": "call_3", "output": "27C"},
             {"role": "assistant", "phase": "commentary", "content": "Checked again."},
             {"role": "assistant", "phase": "final_answer", "content": "Still sunny."},
             {"role": "assistant", "phase": "commentary", "content": "Anything else?"},
@@ -1343,7 +1348,9 @@ mod tests {
                 ChatMessage::assistant_blocks(vec![commentary("Got it.")]),
                 ChatMessage::assistant_blocks(vec![reasoning("Warm."), answer("Sunny.")]),
                 ChatMessage::assistant_blocks(vec![call("call_2")]),
+                ChatMessage::assistant_blocks(vec![commentary("Calling again."), call("call_3")]),
                 ChatMessage::tool_response("26C", "call_2"),
+                ChatMessage::tool_response("27C", "call_3"),
                 ChatMessage::assistant_blocks(vec![commentary("Checked again.")]),
                 ChatMessage::assistant_blocks(vec![answer("Still sunny.")]),
                 ChatMessage::assistant_blocks(vec![commentary("Anything else?")]),
