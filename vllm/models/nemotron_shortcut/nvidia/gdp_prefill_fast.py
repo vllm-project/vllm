@@ -16,16 +16,13 @@ stream) and, from the third call on, replays it with the call's own tensors in
 the operand slots. Same compiled function, same arguments, same workspace
 regions: the launches are those of the FlashInfer call (bit-identical).
 
-Replay applies to calls through cuDNN's FROST plan. Other backends keep the
-FlashInfer call and receive the current batch's host offsets.
-
 Which calls are recorded is decided before the recording: none under a stream
 capture (those keep the FlashInfer call), and none that runs its cuDNN plan
 for the first time (cuDNN builds the plan's launch in that run, so a layout
 whose graph FlashInfer has just built again is recorded on its next call).
 The recording reads cudnn-frontend's FROST plan internals (1.33:
 `FrostLaPlan.execute`, `CompiledGdn.run` and its chain or warmup launch). A
-FROST call it cannot map (multiple plans, a missing or extra launch, q/k
+call it cannot map (not one plan with one launch, a plan of another kind, q/k
 normalization in the kernel, an operand the replay does not pass) raises.
 
 cuDNN assembles that call's arguments inside its compiled plan, so the
@@ -36,8 +33,8 @@ unless something else replaced it meanwhile.
 
 The contract is `chunk_gated_delta_product(q, k, v, g, beta,
 num_householder, initial_state=..., output_final_state=True, cu_seqlens=...,
-cu_seqlens_cpu=..., use_qk_l2norm_in_kernel=False, output=...)` with a
-linear-space `g` and a post-sigmoid `beta`, as the GDP prefill calls it.
+use_qk_l2norm_in_kernel=False, output=...)` with a linear-space `g` and a
+post-sigmoid `beta`, as the GDP prefill calls it.
 """
 
 from __future__ import annotations
@@ -53,8 +50,7 @@ logger = init_logger(__name__)
 
 # One recording at a time: each wraps cuDNN's shared plan functions.
 _RECORD_LOCK = threading.Lock()
-# Layout key -> _Replay, or _NO_FROST for a different FlashInfer backend.
-_NO_FROST = object()
+# Layout key -> _Replay.
 _REPLAYS: dict = {}
 # Layouts seen once (the first call builds the cuDNN graph and plan).
 _SEEN: set = set()
@@ -122,13 +118,13 @@ def _flashinfer_call(
     )
 
 
-def _record(*operands, cu_seqlens_cpu):
+def _record(q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output):
     """Run the FlashInfer call while recording its final DSL call; return the
     call's result and the replay, or None for a call that ran its cuDNN plan
-    for the first time (the layout is recorded on its next call). A call
-    without a FROST plan returns _NO_FROST. An unmappable FROST launch raises.
-    Only this thread's call is recorded. Restore each wrapper if it is
-    still installed afterwards."""
+    for the first time (the layout is recorded on its next call). A call the
+    replay cannot map raises. Only this thread's call is recorded; every
+    function the recording wraps is put back afterwards if it is still the
+    recording's."""
     from cudnn.linear_attention.frost.engine import FrostLaPlan
     from cudnn.linear_attention.frost.gdn_engine import CompiledGdn
 
@@ -220,12 +216,14 @@ def _record(*operands, cu_seqlens_cpu):
         # Needed: only cuDNN's compiled plan sees the final launch's arguments.
         FrostLaPlan.execute = execute
         try:
-            result = _flashinfer_call(*operands, cu_seqlens_cpu=cu_seqlens_cpu)
+            result = _flashinfer_call(
+                q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
+            )
         finally:
             window["open"] = False
             if FrostLaPlan.__dict__.get("execute") is execute:
                 FrostLaPlan.execute = plan_execute
-    return result, _map(rec) if rec else _NO_FROST
+    return result, _map(rec)
 
 
 def _map(rec: dict) -> _Replay | None:
@@ -318,10 +316,9 @@ def gdp_prefill(
         _layout(cu_seqlens),
         _layout(initial_state),
         _layout(output),
-        _layout(cu_seqlens_cpu),
     )
     replay = _REPLAYS.get(key)
-    if replay is not None and replay is not _NO_FROST:
+    if replay is not None:
         STATS["fast"] += 1
         total, num_q_heads, head_dim = q.shape
         num_heads = max(num_q_heads, v.shape[1])
@@ -355,17 +352,15 @@ def gdp_prefill(
             logger.info("GDP prefill replay: %s, %d layouts", STATS, len(_REPLAYS))
         return output, final_state
     STATS["slow"] += 1
-    operands = (q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output)
-    if replay is _NO_FROST:
-        return _flashinfer_call(*operands, cu_seqlens_cpu=cu_seqlens_cpu)
     if key in _SEEN and not torch.cuda.is_current_stream_capturing():
         # The layout's second call (its first built cuDNN's graph and plan).
-        result, replay = _record(*operands, cu_seqlens_cpu=cu_seqlens_cpu)
+        result, replay = _record(
+            q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
+        )
         if replay is None:
             STATS["fresh_plan"] += 1
             return result
-        if replay is not _NO_FROST:
-            STATS["recorded"] += 1
+        STATS["recorded"] += 1
         if len(_REPLAYS) >= _MAX_LAYOUTS:
             _REPLAYS.clear()
             _SEEN.clear()
@@ -374,4 +369,6 @@ def gdp_prefill(
     if len(_SEEN) >= _MAX_LAYOUTS:
         _SEEN.clear()
     _SEEN.add(key)
-    return _flashinfer_call(*operands, cu_seqlens_cpu=cu_seqlens_cpu)
+    return _flashinfer_call(
+        q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
+    )
