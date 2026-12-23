@@ -1009,6 +1009,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        # Finish pending KV reads before add_requests can zero reused blocks.
+        self.kv_connector.handle_preemptions(scheduler_output)
         if not dummy_run:
             self.update_pp_decode_requests()
             self.finish_requests(scheduler_output)
