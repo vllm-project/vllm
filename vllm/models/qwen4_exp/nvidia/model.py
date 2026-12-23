@@ -102,6 +102,8 @@ from .hyperconnection import (
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
+from .ops.hc import PartialBlockOutput
+from .ops.hc_allreduce import HcAllReduce
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
 
@@ -275,6 +277,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         layer_type: str,
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
+        hc_allreduce: HcAllReduce | None = None,
     ) -> None:
         super().__init__()
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
@@ -284,6 +287,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         self.layer_type = layer_type
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
+        self.hc_allreduce = hc_allreduce
+        reduce_results = not self.use_hc_sequence_parallel and hc_allreduce is None
         self.layer_idx = extract_layer_index(prefix)
         self.use_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
@@ -311,7 +316,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
-                reduce_results=not self.use_hc_sequence_parallel,
+                reduce_results=reduce_results,
                 overlap_ba_proj=True,
             )
         elif layer_type == "indexed_attention":
@@ -323,7 +328,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     cache_config=vllm_config.cache_config,
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
-                    reduce_results=not self.use_hc_sequence_parallel,
+                    reduce_results=reduce_results,
                 )
             else:
                 if topk_indices_buffer is None:
@@ -335,7 +340,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     topk_indices_buffer=topk_indices_buffer,
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
-                    reduce_results=not self.use_hc_sequence_parallel,
+                    reduce_results=reduce_results,
                 )
         else:
             raise ValueError(f"Invalid layer_type {layer_type}")
@@ -347,7 +352,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             self.mlp = Qwen4ExpSparseMoeBlock(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.mlp",
-                reduce_results=not self.use_hc_sequence_parallel,
+                reduce_results=reduce_results,
             )
 
         hc_config = HyperConnectionConfig(
@@ -428,6 +433,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         mlp_hc = self.mlp_hyper_connection
         if self.use_hc_sequence_parallel:
             attn_out = sp_reduce_scatter(attn_out)
+        elif self.hc_allreduce is not None:
+            attn_out = PartialBlockOutput(attn_out, self.hc_allreduce)
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, attn_out, injection
         )
@@ -445,6 +452,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 mlp_out = (
                     sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
                 )
+            elif (
+                self.hc_allreduce is not None
+                and isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
+                and self.mlp.experts.moe_config.skip_final_all_reduce
+            ):
+                assert isinstance(mlp_out, torch.Tensor)
+                mlp_out = PartialBlockOutput(mlp_out, self.hc_allreduce)
         if captured_aux is not None:
             return hidden_states, mlp_out, injection, captured_aux
         return hidden_states, mlp_out, injection
@@ -543,6 +557,8 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        hc_allreduce = HcAllReduce.create(vllm_config)
+
         def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
             layer_idx = extract_layer_index(prefix)
             return Qwen4ExpDecoderLayer(
@@ -550,6 +566,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 layer_type=config.layer_types[layer_idx],
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
+                hc_allreduce=hc_allreduce,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(

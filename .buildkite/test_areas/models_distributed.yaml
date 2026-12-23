@@ -2,6 +2,21 @@ group: Models - Distributed
 depends_on: 
   - image-build
 steps:
+- label: ":nvidia: (2xB200) Qwen4 HC All-Reduce"
+  key: qwen4-exp-hc-allreduce-2xb200
+  optional: true
+  timeout_in_minutes: 15
+  device: b200-k8s
+  num_devices: 2
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/mnnvl_lamport.cuh
+  - csrc/qwen4_exp/
+  - vllm/models/qwen4_exp/nvidia/
+  - tests/models/qwen4_exp/test_hc_ops.py
+  commands:
+  - pytest -v -s tests/models/qwen4_exp/test_hc_ops.py -k hc_allreduce
+
 - label: ":nvidia: (L4) [Nightly] Qwen4 Exp SP"
   key: qwen4-exp-sp-tests-4-gpus
   automatic_shard: true
