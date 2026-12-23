@@ -1134,6 +1134,11 @@ class TieringOffloadingManager(OffloadingManager):
         # A key the re-commit dropped needs no protection or promotion.
         self._unpin(state, [k for k in state.commit_pins if k not in wanted])
         self._drop_unshared_queued_promotions(req_id, keep=wanted)
+        # Keys added to a plan compete with the promotions it waits on, which
+        # another request may have queued.
+        adds_keys_among_pending_promotions = len(state.plan_sources) < len(
+            wanted
+        ) and not wanted.isdisjoint(self._unallocated_promotion_keys)
 
         # A recorded key can be evicted while the plan waits; check every key.
         to_promote: list[tuple[int, OffloadKey]] = []
@@ -1150,7 +1155,9 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
-        if to_promote and not self._admit_promotions(
+        if (
+            to_promote or adds_keys_among_pending_promotions
+        ) and not self._admit_promotions(
             state,
             [key for _, key in to_promote],
             self._count_pending_evictable_residents(wanted),
@@ -1354,8 +1361,9 @@ class TieringOffloadingManager(OffloadingManager):
         tier fits them besides the promotions yet to claim a slot.
         `num_pending_residents` counts the evictable residents of this request
         and other plans with unmaterialized promotions, since each claim pins
-        its plan's residents before allocating."""
-        if state.req_context.req_id in self._promotion_failed_requests:
+        its plan's residents before allocating. An earlier failed promotion
+        refuses the request only if `keys` is non-empty."""
+        if keys and state.req_context.req_id in self._promotion_failed_requests:
             return False
         if any(self._promotion_cannot_hit(key) for key in keys):
             return False
@@ -2041,6 +2049,16 @@ class TieringOffloadingManager(OffloadingManager):
             else OffloadPolicy.CHUNK_LEVEL
         )
         return RequestOffloadingContext(policy=policy)
+
+    @override
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        for tier in self.secondary_tiers:
+            tier.on_request_keys(keys, positions, req_context)
 
     @override
     def on_request_finished(
