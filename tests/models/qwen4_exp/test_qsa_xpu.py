@@ -178,7 +178,10 @@ def _attention_metadata(
         # A long prefill chunk at the split floor.
         pytest.param(2048, 16, 2, PAGES["bf16_tp1"], 2, "bf16", id="floor_tp1_r2048"),
         pytest.param(1, 16, 2, PAGES["fp8_tp1"], 2, "fp8", id="cap_tp1_r1_fp8"),
-        pytest.param(128, 4, 1, PAGES["fp8_tp4"], 5, "fp8", id="floor_tp4_r128_fp8"),
+        pytest.param(128, 4, 1, PAGES["fp8_tp4"], 5, "fp8", id="mid_tp4_r128_fp8"),
+        pytest.param(
+            512, 4, 1, PAGES["fp8_tp4"], 5, "fp8", id="single_split_tp4_r512_fp8"
+        ),
         pytest.param(1, 4, 1, PAGES["fp8_tp4"], 2, "fp8", id="cap_tp4_r1_fp8"),
         # Large-magnitude Q (|Q| ~ 19, like RMS-normalized Q) and a few
         # dominant keys (peaky softmax).
@@ -186,12 +189,14 @@ def _attention_metadata(
         pytest.param(1, 16, 2, PAGES["nvfp4_tp1"], 2, "nvfp4", id="cap_tp1_r1_nvfp4"),
         pytest.param(1, 8, 1, PAGES["nvfp4_tp2"], 2, "nvfp4", id="cap_tp2_r1_nvfp4"),
         pytest.param(
-            128, 16, 2, PAGES["nvfp4_tp1"], 7, "nvfp4", id="floor_tp1_r128_nvfp4"
+            128, 16, 2, PAGES["nvfp4_tp1"], 7, "nvfp4", id="mid_tp1_r128_nvfp4"
         ),
-        # BLOCK_M 4 decodes even and odd dims separately.
         pytest.param(1, 4, 1, PAGES["nvfp4_tp4"], 2, "nvfp4", id="cap_tp4_r1_nvfp4"),
         pytest.param(
-            128, 4, 1, PAGES["nvfp4_tp4"], 5, "nvfp4", id="floor_tp4_r128_nvfp4"
+            128, 4, 1, PAGES["nvfp4_tp4"], 5, "nvfp4", id="mid_tp4_r128_nvfp4"
+        ),
+        pytest.param(
+            512, 4, 1, PAGES["nvfp4_tp4"], 5, "nvfp4", id="single_split_tp4_r512_nvfp4"
         ),
     ],
 )
