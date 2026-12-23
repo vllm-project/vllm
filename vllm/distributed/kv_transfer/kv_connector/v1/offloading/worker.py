@@ -17,6 +17,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.recurrent import (
+    validate_storage_layout,
+)
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -111,7 +114,10 @@ class OffloadingConnectorWorker:
         memory = kv_caches.memory
         selected_group_ids = get_offloading_group_ids(kv_cache_config)
         mappings = derive_canonical_mappings(
-            self.vllm_config, kv_cache_config, kv_caches
+            self.vllm_config,
+            kv_cache_config,
+            kv_caches,
+            recurrent_schema=self.spec.config.recurrent_schema,
         )
 
         # layer_name -> each span of its page, as a (num_blocks, bytes) tensor
@@ -135,6 +141,21 @@ class OffloadingConnectorWorker:
                         "attention backend that takes the full block size."
                     )
                 spans = memory.layer_spans[layer_name]
+                if self.spec.config.recurrent_schema is not None:
+                    view = kv_caches[layer_name]
+                    if (
+                        len(spans) != 1
+                        or spans[0].length != spec.page_size_bytes
+                        or spans[0].block_stride != spec.page_size_bytes
+                        or memory.address(spans[0]) != view.data_ptr()
+                        or view.stride(0) * view.element_size() != spans[0].block_stride
+                        or (
+                            isinstance(spec, AttentionSpec) and view.dtype != spec.dtype
+                        )
+                    ):
+                        raise ValueError(
+                            f"GDN canonical page layout mismatch for {layer_name}"
+                        )
                 tensors_per_block[layer_name] = tuple(
                     memory.span_view(span, kv_cache_config.pool_num_blocks(span.pool))
                     for span in spans
@@ -146,6 +167,8 @@ class OffloadingConnectorWorker:
         pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
         segments = memory.segments
         if len(segments) == 1 and len(pages) > 1:
+            if self.spec.config.recurrent_schema is not None:
+                raise ValueError("GDN canonical mode rejects packed layers")
             (segment,) = segments
             stride = segment.block_stride
             packed = memory.span_view(
@@ -205,6 +228,12 @@ class OffloadingConnectorWorker:
             tensors=block_tensors,
             group_data_refs=group_data_refs,
         )
+
+        if self.spec.config.recurrent_schema is not None:
+            layout = self.spec.config.canonical_storage_layout
+            if layout is None:
+                raise ValueError("Missing GDN canonical storage layout")
+            validate_storage_layout(canonical_kv_caches, layout)
 
         self._init_worker(canonical_kv_caches)
 

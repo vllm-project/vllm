@@ -18,11 +18,15 @@ from tests.v1.kv_connector.unit.utils import (
     as_pipeline_stage,
     as_single_stage,
     create_vllm_config,
+    gdn_spec,
     make_stage_configs,
 )
 from vllm.config import AuxOutputConfig, KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import retained_objects
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    derive_canonical_mappings,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
@@ -34,8 +38,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
-from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_config_from_groups,
+    kv_cache_groups_tp_replicas,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     CircularBufferManager,
     HiSparseDeviceManager,
     MambaManager,
@@ -49,8 +58,10 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheGroupRole,
     KVCacheLayerConfig,
+    KVCacheLayout,
     KVCacheSpec,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -60,6 +71,331 @@ from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.fs.worker import FSOffloadingWorker
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+
+
+def _gdn_hybrid_profile(tp=1, num_blocks=4, *, conv_dtype=torch.bfloat16):
+    config = _make_vllm_config(
+        tensor_parallel_size=tp,
+        extra_config={
+            "canonical_layout": True,
+            "cpu_bytes_to_use": 1 << 20,
+            "spec_name": "TieringOffloadingSpec",
+        },
+    )
+    config.cache_config.cache_dtype = "auto"
+    config.model_config.dtype = torch.bfloat16
+    config.speculative_config = None
+    config.cache_config.use_replayssm = False
+    config.cache_config.kv_cache_layout = "LBNHC"
+    config.parallel_config.distributed_executor_backend = "mp"
+    config.model_config.hf_text_config.is_causal = True
+    config.attention_config.hisparse_config = None
+    get_layout = config.cache_config.get_resolved_kv_cache_layout
+    assert isinstance(get_layout, MagicMock)
+    get_layout.return_value = KVCacheLayout.LBNHC
+    full = AttentionSpec(
+        block_size=16,
+        num_kv_heads=4 // tp,
+        head_size=4,
+        dtype=torch.bfloat16,
+    )
+    gdn = gdn_spec(
+        block_size=16,
+        shapes=((64 // tp, 3), (8 // tp, 4, 2)),
+        dtypes=(conv_dtype, torch.float32),
+        page_size_padded=full.page_size_bytes,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    groups = [
+        make_kv_cache_group(
+            ["gdn0", "gdn1"],
+            gdn,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+        make_kv_cache_group(["full0", "full1"], full),
+    ]
+    cache = get_kv_cache_config_from_groups(config, groups, num_blocks)
+    return config, as_single_stage(cache)
+
+
+def _gdn_views(cache):
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    return allocate_kv_cache(cache, torch.device("cpu"), KVCacheLayout.LBNHC)
+
+
+def _resolve_gdn(config, cache):
+    # Only workers have allocation tensors. Both sides must choose the same format.
+    resolved = build_offloading_config(config, cache)
+    scheduler = replace(cache, kv_cache_tensors=[])
+    assert build_offloading_config(config, scheduler) == resolved
+    return resolved
+
+
+def _assert_gdn_fallback(config, cache):
+    resolved = _resolve_gdn(config, cache)
+    assert not resolved.parallel.is_parallelism_agnostic
+    assert not resolved.replicated_layout
+    assert resolved.recurrent_schema is None
+    assert resolved.canonical_storage_layout is None
+    return resolved
+
+
+def _gdn_mapper(spec, *, portable=True):
+    return FileMapper.from_offloading_spec("/cache", spec, parallel_agnostic=portable)
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_gdn_format_is_tp_independent_and_scheduler_consistent(tp):
+    baseline = _resolve_gdn(*_gdn_hybrid_profile())
+    original = _gdn_mapper(TieringOffloadingSpec(baseline))
+    for blocks in (4, 7):
+        resolved = _resolve_gdn(*_gdn_hybrid_profile(tp, blocks))
+        assert resolved.parallel.is_parallelism_agnostic
+        assert resolved.recurrent_schema is not None
+        assert resolved.recurrent_schema == baseline.recurrent_schema
+        assert resolved.canonical_storage_layout == baseline.canonical_storage_layout
+        mapper = _gdn_mapper(TieringOffloadingSpec(resolved))
+        assert mapper.get_run_config() == original.get_run_config()
+        assert mapper.base_path == original.base_path
+
+
+@pytest.mark.parametrize(
+    "params, supported",
+    [
+        ({}, True),
+        (
+            {"num_prefill_checkpoint_blocks": 1, "prefill_checkpoint_alignment": 16},
+            True,
+        ),
+        ({"num_speculative_blocks": 1}, False),
+        (
+            {"num_prefill_checkpoint_blocks": 2, "prefill_checkpoint_alignment": 16},
+            False,
+        ),
+        ({"prefill_checkpoint_alignment": 16}, False),
+        ({"enable_prefix_caching": False}, False),
+    ],
+)
+def test_gdn_checkpoint_manager_support(params, supported):
+    config, cache = _gdn_hybrid_profile(2)
+    group = cache.kv_cache_groups[0]
+    group.manager_config = group.manager_config.replace_params(**params)
+    if supported:
+        assert _resolve_gdn(config, cache).recurrent_schema is not None
+    else:
+        _assert_gdn_fallback(config, cache)
+
+
+@pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "CustomOffloadingSpec"])
+def test_gdn_requires_tiering_spec(spec_name):
+    config, cache = _gdn_hybrid_profile(2)
+    config.kv_transfer_config.kv_connector_extra_config["spec_name"] = spec_name
+    _assert_gdn_fallback(config, cache)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"dtype": torch.float16}, {"max_tp_shards": 1}],
+    ids=["dtype", "replicated"],
+)
+def test_gdn_rejects_incompatible_attention(change):
+    config, cache = _gdn_hybrid_profile(2)
+    full = cache.kv_cache_groups[1]
+    full.kv_cache_specs = {
+        name: replace(spec, **change) for name, spec in full.kv_cache_specs.items()
+    }
+    _assert_gdn_fallback(config, cache)
+
+
+@pytest.mark.parametrize("case", ["heterogeneous", "replicated", "extra", "SD"])
+def test_gdn_rejects_unsupported_group(case):
+    config, cache = _gdn_hybrid_profile(2)
+    group = cache.kv_cache_groups[0]
+    spec = group.kv_cache_specs["gdn0"]
+    if case == "heterogeneous":
+        group.kv_cache_specs["gdn1"] = replace(
+            spec, dtypes=(torch.float16, torch.float32)
+        )
+    else:
+        if case == "replicated":
+            spec = replace(spec, tp_replicated=True)
+        elif case == "extra":
+            spec = replace(
+                spec, shapes=(*spec.shapes, (2,)), dtypes=(*spec.dtypes, torch.float32)
+            )
+        else:
+            spec = gdn_spec(
+                block_size=16,
+                shapes=((3, 32), (4, 4, 2)),
+                dtypes=spec.dtypes,
+                page_size_padded=spec.page_size_bytes,
+                mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+                conv_dim=1,
+            )
+        group.kv_cache_specs = dict.fromkeys(group.layer_names, spec)
+    _assert_gdn_fallback(config, cache)
+
+
+def _assert_legacy_namespace(actual, expected):
+    assert actual.get_run_config() == expected.get_run_config()
+    assert actual.base_path == expected.base_path
+    assert actual.fields["parallel_agnostic"] is False
+    assert "recurrent_schema" not in actual.fields
+    assert "canonical_storage_layout" not in actual.fields
+
+
+@pytest.mark.parametrize(
+    "section, field, value",
+    [
+        (None, "speculative_config", object()),
+        ("cache_config", "use_replayssm", True),
+        ("cache_config", "kv_cache_layout", "BLNHC"),
+        ("cache_config", "enable_prefix_caching", False),
+        ("parallel_config", "pipeline_parallel_size", 2),
+        ("parallel_config", "prefill_context_parallel_size", 2),
+        ("parallel_config", "decode_context_parallel_size", 2),
+        ("parallel_config", "data_parallel_size", 2),
+        ("parallel_config", "world_size", 4),
+        ("parallel_config", "nnodes", 2),
+        *[
+            ("parallel_config", "distributed_executor_backend", backend)
+            for backend in ("ray", "uni", None, type("DummyExecutor", (), {}))
+        ],
+    ],
+)
+def test_gdn_execution_gate_preserves_legacy_format(section, field, value):
+    config, cache = _gdn_hybrid_profile(2)
+    assert _resolve_gdn(config, cache).recurrent_schema is not None
+    target = config if section is None else getattr(config, section)
+    setattr(target, field, value)
+    p = config.parallel_config
+    if field in ("pipeline_parallel_size", "prefill_context_parallel_size"):
+        p.world_size = 4
+
+    rejected = _assert_gdn_fallback(config, cache)
+    spec = TieringOffloadingSpec(rejected)
+    actual = _gdn_mapper(spec)
+    _assert_legacy_namespace(actual, _gdn_mapper(spec, portable=False))
+    assert actual.fields["tp_size"] == p.tensor_parallel_size
+    assert actual.fields["pp_size"] == p.pipeline_parallel_size
+    assert actual.fields["pcp_size"] == p.prefill_context_parallel_size
+    assert actual.fields["dcp_size"] == p.decode_context_parallel_size
+
+    mappings = derive_canonical_mappings(
+        config, cache, _gdn_views(cache), rejected.recurrent_schema
+    )
+    if p.world_size != p.tensor_parallel_size * p.prefill_context_parallel_size:
+        assert mappings == {}
+        return
+    for name, layer in cache.kv_cache_groups[0].kv_cache_specs.items():
+        mapping = mappings[name]
+        payload = layer.unpadded_page_size_bytes
+        assert not mapping.parallelism_agnostic
+        assert mapping.canonical_page_size_bytes == p.world_size * payload
+        (run,) = mapping.runs
+        assert run.canonical_offset == p.rank * payload
+        assert run.fragment_size == payload
+
+
+def test_gdn_namespace_covers_component_dtype_and_slot_geometry():
+    spec = TieringOffloadingSpec(_resolve_gdn(*_gdn_hybrid_profile()))
+    original = _gdn_mapper(spec).base_path
+    changed = _resolve_gdn(*_gdn_hybrid_profile(conv_dtype=torch.float16))
+    assert changed.recurrent_schema is not None
+    assert _gdn_mapper(TieringOffloadingSpec(changed)).base_path != original
+
+    spec.kv_bytes_per_chunk *= 2
+    assert _gdn_mapper(spec).base_path != original
+    spec.kv_bytes_per_chunk //= 2
+    # Same row length, different interpretation of the first group's segments.
+    layout = spec.config.canonical_storage_layout
+    first, second = layout.group_refs
+    swapped = replace(layout, group_refs=(first[::-1], second))
+    spec.config = replace(spec.config, canonical_storage_layout=swapped)
+    assert _gdn_mapper(spec).base_path != original
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        "quant",
+        "chunked",
+        "sliding",
+        "non_causal",
+    ],
+)
+def test_gdn_mapping_and_identity_use_same_resolved_decision(tp, unsupported):
+    """A locally valid GDN layer must not upgrade independently of attention."""
+    config, cache = _gdn_hybrid_profile(tp)
+    caches = _gdn_views(cache)
+    old = derive_canonical_mappings(config, cache, caches)["gdn0"]
+    supported = _resolve_gdn(config, cache)
+    new = derive_canonical_mappings(config, cache, caches, supported.recurrent_schema)[
+        "gdn0"
+    ]
+    assert not old.parallelism_agnostic and new.parallelism_agnostic
+    assert len(new.runs) == (1 if tp == 1 else 4)
+    assert old.canonical_page_size_bytes == new.canonical_page_size_bytes
+    assert (old.runs == new.runs) is (tp == 1)
+
+    full = cache.kv_cache_groups[1]
+    if unsupported == "chunked":
+        full.manager_config = ChunkedLocalAttentionManager.config(
+            attention_chunk_size=64
+        )
+    elif unsupported == "sliding":
+        full.manager_config = SlidingWindowManager.config(sliding_window=64)
+    elif unsupported == "non_causal":
+        config.model_config.hf_text_config.is_causal = False
+    else:
+        full.kv_cache_specs = {
+            name: replace(spec, kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD)
+            for name, spec in full.kv_cache_specs.items()
+        }
+    rejected = _assert_gdn_fallback(config, cache)
+    fallback = derive_canonical_mappings(
+        config, cache, caches, rejected.recurrent_schema
+    )
+    assert fallback["gdn0"] == old
+    legacy = replace(
+        supported,
+        recurrent_schema=None,
+        canonical_storage_layout=None,
+        parallel=replace(supported.parallel, is_parallelism_agnostic=False),
+    )
+    actual = _gdn_mapper(TieringOffloadingSpec(rejected))
+    expected = _gdn_mapper(TieringOffloadingSpec(legacy))
+    _assert_legacy_namespace(actual, expected)
+    assert actual.fields["tp_size"] == tp
+    with pytest.raises(ValueError, match="schema"):
+        derive_canonical_mappings(config, cache, caches, supported.recurrent_schema)
+
+
+@pytest.mark.parametrize(
+    "failure", ["unpaired", "schema_version", "layout_version", "coverage"]
+)
+def test_gdn_incomplete_format_fails_closed(failure):
+    config, cache = _gdn_hybrid_profile(2)
+    resolved = _resolve_gdn(config, cache)
+    schema, layout = resolved.recurrent_schema, resolved.canonical_storage_layout
+    message = {"unpaired": "must be paired", "coverage": "schema differs"}.get(
+        failure, "Invalid GDN canonical format"
+    )
+    with pytest.raises(ValueError, match=message):
+        if failure == "unpaired":
+            replace(resolved, canonical_storage_layout=None)
+        elif failure == "schema_version":
+            replace(resolved, recurrent_schema=replace(schema, format="unknown"))
+        elif failure == "layout_version":
+            replace(
+                resolved, canonical_storage_layout=replace(layout, format="unknown")
+            )
+        else:
+            derive_canonical_mappings(
+                config, cache, {}, replace(schema, layers=schema.layers[:1])
+            )
 
 
 def _make_vllm_config(

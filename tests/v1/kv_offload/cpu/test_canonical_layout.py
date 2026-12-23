@@ -118,6 +118,64 @@ def _canonical_handler(cpu_tensor, mapping, device_to_cpu):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("writer_tp,reader_tp", [(1, 2), (2, 1)])
+@pytest.mark.parametrize("conv_dtype", [torch.bfloat16, torch.float16])
+def test_gdn_gpu_cross_tp_payload_and_padding(writer_tp, reader_tp, conv_dtype):
+    """Catch repeated checkpoints, wrong TP shards and writes into page padding."""
+    from tests.v1.kv_connector.unit.utils import gdn_spec
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.recurrent import (
+        gdn_mapping,
+    )
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+
+    num_blocks = 3
+    sizes = (96, 96, 192, 256)  # Global Q, K, V and temporal bytes.
+    # A single ramp across blocks gives every checkpoint a distinct pattern.
+    expected = torch.arange(num_blocks * sum(sizes)).view(num_blocks, -1)
+    expected = expected.remainder(251).to(torch.int8)
+    cpu = torch.full(expected.shape, -91, dtype=torch.int8, pin_memory=True)
+
+    def transfer(tp, rank, device_to_cpu):
+        payload = sum(sizes) // tp
+        page = payload + 32
+        spec = gdn_spec(
+            block_size=16,
+            shapes=((64 // tp, 3), (8 // tp, 4, 2)),
+            dtypes=(conv_dtype, torch.float32),
+            page_size_padded=page,
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        )
+        backing = torch.full(
+            (32 + num_blocks * page + 32,), -91, dtype=torch.int8, device="cuda"
+        )
+        data = backing[32:-32].view(num_blocks, page)[:, :payload]
+        raw = data.view(num_blocks, 1, 1, payload)
+        mapping = gdn_mapping(spec, raw, num_blocks, tp, rank)
+        shard = torch.cat(
+            [c.chunk(tp, dim=1)[rank] for c in expected.split(sizes, dim=1)], dim=1
+        )
+        if device_to_cpu:
+            data.copy_(shard)
+        handler = _canonical_handler(cpu, mapping, device_to_cpu)
+        try:
+            _transfer(handler, _make_kv_caches(data, mapping), num_blocks)
+        finally:
+            handler.shutdown()
+        if not device_to_cpu:
+            actual = backing.cpu()
+            pages = actual[32:-32].view(num_blocks, page)
+            assert torch.equal(pages[:, :payload], shard)
+            assert torch.all(pages[:, payload:] == -91)
+            assert torch.all(actual[:32] == -91) and torch.all(actual[-32:] == -91)
+
+    for rank in reversed(range(writer_tp)):
+        transfer(writer_tp, rank, device_to_cpu=True)
+    assert torch.equal(cpu, expected)
+    for rank in range(reader_tp):
+        transfer(reader_tp, rank, device_to_cpu=False)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_gpu_roundtrip_assembles_canonical_page_across_ranks():
     """Two TP2-style rank handlers must scatter into one shared canonical
     CPU page such that each rank reloads bit-exact and a whole-page (TP1)

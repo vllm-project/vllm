@@ -23,11 +23,13 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.config import (
+    CanonicalStorageLayout,
     OffloadingCacheConfig,
     OffloadingConfig,
     OffloadingGroupConfig,
     OffloadingModelConfig,
     OffloadingParallelConfig,
+    RecurrentSchema,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
@@ -272,6 +274,23 @@ def build_offloading_config(
             and parallel_config.world_size == tp_size
         )
 
+    recurrent_schema: RecurrentSchema | None = None
+    canonical_storage_layout: CanonicalStorageLayout | None = None
+    if (
+        canonical_layout
+        and extra_config.get("spec_name", "CPUOffloadingSpec")
+        == "TieringOffloadingSpec"
+        and len(selected_groups) == len(kv_cache_config.kv_cache_groups)
+    ):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.recurrent import (
+            resolve_gdn_format,
+        )
+
+        recurrent_format = resolve_gdn_format(vllm_config, kv_cache_config)
+        if recurrent_format is not None:
+            recurrent_schema, canonical_storage_layout = recurrent_format
+            is_parallelism_agnostic = True
+
     canonical_kv_replicas = 1
     if canonical_layout:
         total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
@@ -377,4 +396,6 @@ def build_offloading_config(
         canonical_kv_replicas=canonical_kv_replicas,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
         default_num_blocks=default_num_blocks,
+        recurrent_schema=recurrent_schema,
+        canonical_storage_layout=canonical_storage_layout,
     )

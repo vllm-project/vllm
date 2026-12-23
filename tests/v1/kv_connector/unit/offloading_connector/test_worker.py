@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
 from typing import cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -52,6 +52,63 @@ NUM_KV_HEADS = 4
 HEAD_SIZE = 64
 DTYPE = torch.float16
 DEVICE_TYPE = current_platform.device_type
+
+
+@pytest.mark.parametrize(
+    "damage", [None, "stride", "alias", "attention_stride", "attention_dtype"]
+)
+def test_gdn_certified_registration_checks_live_plan(damage):
+    from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+        _gdn_hybrid_profile,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        OffloadingConnectorWorker,
+    )
+    from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    config, cache = _gdn_hybrid_profile(tp=2)
+    spec = TieringOffloadingSpec(build_offloading_config(config, cache))
+    assert spec.config.recurrent_schema is not None
+    caches = allocate_kv_cache(cache, torch.device(DEVICE_TYPE), KVCacheLayout.LBNHC)
+    connector = OffloadingConnectorWorker(spec, config, cache)
+    if damage == "stride":
+        raw = caches["gdn0"]
+        caches["gdn0"] = raw.as_strided(
+            raw.shape, (raw.stride(0) + 4, *raw.stride()[1:])
+        )
+    elif damage == "attention_stride":
+        raw = caches["full0"]
+        caches["full0"] = raw.as_strided(
+            raw.shape, (raw.stride(0) - 1, *raw.stride()[1:])
+        )
+    elif damage == "attention_dtype":
+        caches["full0"] = caches["full0"].view(torch.float16)
+    elif damage == "alias":
+        # Identical shape and strides, but the wrong layer's storage.
+        caches["gdn1"] = caches["gdn0"]
+
+    with patch.object(spec, "get_worker", autospec=True) as get_worker:
+        if damage is not None:
+            error = {"stride": "gdn0", "alias": "gdn1"}.get(damage, "full0")
+            with pytest.raises(ValueError, match=error):
+                connector.register_kv_caches(caches)
+            get_worker.assert_not_called()
+            return
+
+        connector.register_kv_caches(caches)
+        get_worker.assert_called_once()
+        live = get_worker.call_args.args[0]
+        assert len(live.tensors) == 2
+        assert len(live.group_data_refs) == 2
+        for group in live.group_data_refs:
+            assert [ref.tensor_idx for ref in group] == [0, 1]
+            for ref in group:
+                assert ref.mapping is not None and ref.mapping.parallelism_agnostic
+
 
 # Attention backends to test
 ATTN_BACKENDS: list[str] = []
@@ -121,6 +178,8 @@ def _make_worker(
     spec.config = MagicMock()
     spec.config.replicated_layout = replicated_layout and config_replicated_layout
     spec.config.canonical_layout = canonical_layout
+    spec.config.recurrent_schema = None
+    spec.config.canonical_storage_layout = None
     spec.config.parallel.rank = rank
     spec.config.parallel.local_world_size = 4
     spec.get_worker.return_value = MagicMock()

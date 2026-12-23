@@ -13,6 +13,7 @@ import os
 import signal
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -26,6 +27,9 @@ from tests.v1.kv_offload.tiering.conftest import (
     run_eviction_and_cross_tp_restart_promotion,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import canonical_mapping
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    build_offloading_config,
+)
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -1329,6 +1333,108 @@ def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_
         assert fs_events[0].positions == [16, 32]
     finally:
         tier.shutdown()
+
+
+@contextmanager
+def _gdn_fs_tier(tmp_path, spec):
+    rows = _page_aligned_zero_tensor(2, spec.kv_bytes_per_chunk, torch.int8)
+    tier = FileSystemTierManager(
+        spec, _parent_ctx(memoryview(rows.numpy())), "fs", str(tmp_path), 2, 2
+    )
+    try:
+        yield tier, rows
+    finally:
+        tier.shutdown()
+
+
+def _load_gdn_row(reader, rows):
+    assert lookup_and_wait(reader, [key(7)]) == [LookupResult.HIT]
+    reader.submit_load(make_job(2, [key(7)], [1], is_promotion=True))
+    (result,) = drain(reader)
+    assert result.success and result.transfer_bytes == rows.shape[1]
+    return rows[1]
+
+
+@pytest.mark.parametrize("writer_tp,reader_tp", [(1, 2), (2, 1)])
+def test_gdn_canonical_fs_cross_tp_and_schema_miss(tmp_path, writer_tp, reader_tp):
+    from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+        _gdn_hybrid_profile,
+    )
+
+    def spec(tp, conv_dtype=torch.bfloat16):
+        config, cache = _gdn_hybrid_profile(tp, conv_dtype=conv_dtype)
+        config.kv_transfer_config.kv_connector_extra_config["secondary_tiers"] = [
+            {"type": "fs", "root_dir": str(tmp_path)}
+        ]
+        resolved = build_offloading_config(config, cache)
+        assert resolved.recurrent_schema is not None
+        return TieringOffloadingSpec(resolved)
+
+    # The FS tier receives canonical bytes. Give each overlaid layer a
+    # distinct 640-byte state payload in its 1024-byte slot.
+    expected = torch.arange(2 * 640).reshape(2, -1).remainder(251).to(torch.int8)
+    with _gdn_fs_tier(tmp_path, spec(writer_tp)) as (writer, source):
+        source[0, :2048].view(2, 1024)[:, :640] = expected
+        writer.submit_store(make_job(1, [key(7)], [0]))
+        (result,) = drain(writer)
+        assert result.success and result.transfer_bytes == source.shape[1]
+        path = writer.file_mapper.get_file_name(key(7))
+
+    with _gdn_fs_tier(tmp_path, spec(reader_tp)) as (reader, rows):
+        assert reader.file_mapper.get_file_name(key(7)) == path
+        loaded = _load_gdn_row(reader, rows)
+        assert torch.equal(loaded[:2048].view(2, 1024)[:, :640], expected)
+
+    # The other supported conv dtype has the same width but a different schema.
+    with _gdn_fs_tier(tmp_path, spec(reader_tp, torch.float16)) as (reader, _):
+        assert lookup_and_wait(reader, [key(7)]) == [LookupResult.MISS]
+
+
+def test_gdn_global_rejection_reads_legacy_opaque_fs_bytes(tmp_path):
+    """An ineligible hybrid keeps the old TP2 rank-major GDN format."""
+    from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+        _gdn_hybrid_profile,
+    )
+    from vllm.v1.kv_offload.file_mapper import FileMapper
+
+    config, cache = _gdn_hybrid_profile(2)
+    config.model_config.hf_text_config.is_causal = False
+    resolved = build_offloading_config(config, cache)
+    assert resolved.recurrent_schema is None
+    spec = TieringOffloadingSpec(resolved)
+    legacy = FileMapper(
+        str(tmp_path),
+        model_name="test-model",
+        tokens_per_hash=16,
+        blocks_per_file=1,
+        tp_size=2,
+        pp_size=1,
+        pcp_size=1,
+        dcp_size=1,
+        rank=0,
+        dtype="bfloat16",
+        kv_cache_groups=[
+            {"tokens_per_block": 16, "layer_names": list(g.layer_names)}
+            for g in resolved.groups
+        ],
+        canonical_format=canonical_mapping.canonical_format_id("LBNHC"),
+    )
+    path = Path(legacy.get_file_name(key(7)))
+    path.parent.mkdir(parents=True)
+    shards = torch.arange(640).remainder(251).to(torch.int8)
+    path.write_bytes(shards.numpy().tobytes().ljust(spec.kv_bytes_per_chunk, b"\0"))
+
+    with _gdn_fs_tier(tmp_path, spec) as (reader, rows):
+        loaded = _load_gdn_row(reader, rows)
+        for rank, expected in enumerate(shards.chunk(2)):
+            config.parallel_config.rank = rank
+            mapping = canonical_mapping.derive_canonical_mappings(
+                config, cache, {}, resolved.recurrent_schema
+            )["gdn0"]
+            assert not mapping.parallelism_agnostic
+            (run,) = mapping.runs
+            start = run.canonical_offset
+            assert torch.equal(loaded[start : start + run.fragment_size], expected)
 
 
 def _canonical_gqa_spec(tp_size: int, layout: str = "LBNHC") -> TieringOffloadingSpec:

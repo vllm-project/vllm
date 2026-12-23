@@ -14,6 +14,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.recurrent import (
+    gdn_mapping,
+    resolve_gdn_format,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -23,6 +27,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
+from vllm.v1.kv_offload.config import RecurrentSchema
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -403,6 +408,7 @@ def derive_canonical_mappings(
     vllm_config: "VllmConfig",
     kv_cache_config: KVCacheConfig,
     kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
+    recurrent_schema: RecurrentSchema | None = None,
 ) -> dict[str, CanonicalPageMapping]:
     """Per-layer canonical page mappings for this worker.
 
@@ -414,7 +420,14 @@ def derive_canonical_mappings(
     pcp_size = parallel_config.prefill_context_parallel_size
     group_size = tp_size * pcp_size
     if parallel_config.world_size != group_size:
+        if recurrent_schema is not None:
+            raise ValueError("GDN canonical schema requires TP-only workers")
         return {}
+
+    if recurrent_schema is not None:
+        resolved = resolve_gdn_format(vllm_config, kv_cache_config)
+        if resolved is None or resolved[0] != recurrent_schema:
+            raise ValueError("GDN canonical schema differs from the worker cache")
 
     def ctx(rank: int) -> _RankContext:
         return _RankContext(
@@ -434,10 +447,28 @@ def derive_canonical_mappings(
         for layer_name, spec in kv_cache_group.kv_cache_specs.items():
             per_rank: list[CanonicalPageMapping] = []
             for rank in range(group_size):
-                mapping = _layer_mapping(
-                    spec, kv_caches.get(layer_name), num_blocks, ctx(rank)
-                )
+                mapping: CanonicalPageMapping | None
+                if recurrent_schema is not None and isinstance(spec, MambaSpec):
+                    try:
+                        mapping = gdn_mapping(
+                            spec, kv_caches.get(layer_name), num_blocks, tp_size, rank
+                        )
+                        mapping = replace(
+                            mapping, runs=_coalesce_runs(list(mapping.runs))
+                        )
+                    except ValueError as error:
+                        raise ValueError(
+                            f"GDN mapping failed for {layer_name}: {error}"
+                        ) from error
+                else:
+                    mapping = _layer_mapping(
+                        spec, kv_caches.get(layer_name), num_blocks, ctx(rank)
+                    )
                 if mapping is None:
+                    if recurrent_schema is not None:
+                        raise ValueError(
+                            f"Canonical mapping failed for layer {layer_name}"
+                        )
                     break
                 per_rank.append(mapping)
             if len(per_rank) != group_size:

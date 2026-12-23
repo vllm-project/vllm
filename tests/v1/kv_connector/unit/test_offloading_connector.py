@@ -1,18 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
+import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import msgspec
 import msgspec.msgpack
 import prometheus_client
 import pytest
+import torch
 import zmq
 from tqdm import tqdm
 from transformers import Qwen3MoeConfig
 
 from vllm import LLM, SamplingParams, TokensPrompt
-from vllm.config import KVEventsConfig, KVTransferConfig
+from vllm.config import KVEventsConfig, KVTransferConfig, VllmConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
@@ -83,6 +89,432 @@ _FIRST_EVENT_POLL_MS = 10_000 if current_platform.is_rocm() else 1000
 # Hard ceiling (seconds) on how long get_new_cpu_stored_events may loop,
 # to prevent hangs if non-CPU events keep arriving indefinitely.
 _EVENT_DRAIN_TIMEOUT = 60
+
+
+def _assert_gdn_native_state(actual, shards, tp, rank):
+    """Compare native channels/heads, independently of canonical copy offsets."""
+    assert 0 <= rank < tp
+    assert shards and all(set(shard) == set(actual) for shard in shards)
+    checked_bytes = 0
+    for name, value in actual.items():
+        parts = [shard[name] for shard in shards]
+        assert all(part.dtype == value.dtype for part in parts), name
+        full = torch.cat(parts, dim=0)
+        assert full.shape[0] % tp == 0, name
+        expected = full.chunk(tp, dim=0)[rank]
+        assert value.shape == expected.shape, name
+        left = value.contiguous().view(torch.uint8)
+        right = expected.contiguous().view(torch.uint8)
+        assert torch.equal(left, right), name
+        checked_bytes += left.numel()
+    return checked_bytes
+
+
+class _GDNStateOracle:
+    """Test-only native pre-store snapshots and post-completion byte checks."""
+
+    vllm_config: VllmConfig
+
+    def gdn_oracle_records(self):
+        return self._gdn_records
+
+    def init_worker_extension(self):
+        from vllm.config import get_layers_from_vllm_config
+        from vllm.model_executor.layers.attention.attention import Attention
+        from vllm.model_executor.layers.mamba.abstract import MambaBase
+        from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+        directory = Path(os.environ["VLLM_TEST_GDN_ORACLE_DIR"])
+        source_tp = int(os.environ["VLLM_TEST_GDN_SOURCE_TP"])
+        tp = self.vllm_config.parallel_config.tensor_parallel_size
+        rank = self.vllm_config.parallel_config.rank
+        self._gdn_records: list[dict] = []
+        modules = {}
+
+        def snapshot(worker, group, block):
+            if not modules:
+                assert worker.spec.config.recurrent_schema.format == "gdn-ds-v1"
+                assert worker.spec.blocks_per_chunk == 1
+                for cls in (MambaBase, Attention):
+                    modules.update(get_layers_from_vllm_config(self.vllm_config, cls))
+            values = {}
+            for name in worker.kv_cache_config.kv_cache_groups[group].layer_names:
+                layer = modules[name]
+                if isinstance(layer, MambaBase):
+                    conv, temporal = layer.kv_cache
+                    q, v = layer.key_dim // tp, layer.value_dim // tp
+                    assert conv.shape[1:] == (2 * q + v, 3)
+                    assert temporal.shape[1:] == (
+                        layer.num_v_heads // tp,
+                        layer.head_v_dim,
+                        layer.head_k_dim,
+                    )
+                    pieces = dict(zip(("Q", "K", "V"), conv[block].split((q, q, v))))
+                    pieces["S"] = temporal[block]
+                else:
+                    cache = layer.kv_cache
+                    assert cache.ndim == 4 and cache.shape[2] == 1024
+                    key, value = cache[block].chunk(2, dim=-1)
+                    pieces = {"AK": key, "AV": value}
+                # Only diagnostic host reads are exempt, never production calls.
+                with gpu_sync_allowed():
+                    values.update(
+                        {
+                            f"{name}::{k}": v.detach().cpu().contiguous()
+                            for k, v in pieces.items()
+                        }
+                    )
+            return values
+
+        def entries(gpu, cpu):
+            assert sum(gpu.group_sizes) == len(gpu.block_ids) == len(cpu.block_ids)
+            offset = 0
+            for group, count in enumerate(gpu.group_sizes):
+                for i in range(count):
+                    yield (
+                        group,
+                        int(gpu.block_indices[group]) + i,
+                        int(gpu.block_ids[offset + i]),
+                        int(cpu.block_ids[offset + i]),
+                    )
+                offset += count
+
+        # Observe the connector jobs before their native block IDs are
+        # resolved to device pointers. Each process runs exactly one engine.
+        original_store = OffloadingConnectorWorker.prepare_store_kv
+
+        def store(worker, metadata):
+            for job_id, job in metadata.store_jobs.items():
+                for group, logical, block, slot in entries(job.src_spec, job.dst_spec):
+                    filename = f"g{group}-b{logical}-j{job_id}-r{rank}.pt"
+                    torch.save(snapshot(worker, group, block), directory / filename)
+                    self._gdn_records.append(
+                        dict(
+                            rank=rank,
+                            group=group,
+                            logical=logical,
+                            slot=slot,
+                            file=filename,
+                        )
+                    )
+            return original_store(worker, metadata)
+
+        if not source_tp:
+            OffloadingConnectorWorker.prepare_store_kv = store
+            return
+
+        provider = json.loads((directory / "provider.json").read_text())
+        pending = {}
+        original_start = OffloadingConnectorWorker.start_kv_transfers
+        original_finish = OffloadingConnectorWorker.build_connector_worker_meta
+
+        def start(worker, metadata):
+            pending.update(metadata.load_jobs)
+            return original_start(worker, metadata)
+
+        def finish(worker):
+            completed = original_finish(worker)
+            if completed is None:
+                return None
+            assert not completed.failed_jobs
+            for job_id in completed.completed_jobs:
+                job = pending.pop(job_id, None)
+                if job is None:
+                    continue
+                for group, logical, block, slot in entries(job.dst_spec, job.src_spec):
+                    key = (directory / f"load-slot{slot}.key").read_text()
+                    reference = provider[key]
+                    assert (reference["group"], reference["logical"]) == (
+                        group,
+                        logical,
+                    )
+                    assert len(reference["files"]) == source_tp
+                    shards = [
+                        torch.load(directory / f, weights_only=True)
+                        for f in reference["files"]
+                    ]
+                    actual = snapshot(worker, group, block)
+                    size = _assert_gdn_native_state(actual, shards, tp, rank)
+                    self._gdn_records.append(
+                        dict(
+                            key=key,
+                            group=group,
+                            bytes=size,
+                            components=sorted(
+                                {name.rsplit("::", 1)[1] for name in actual}
+                            ),
+                        )
+                    )
+            return completed
+
+        OffloadingConnectorWorker.start_kv_transfers = start
+        OffloadingConnectorWorker.build_connector_worker_meta = finish
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("source_tp,target_tp", [(1, 2), (2, 1), (2, 4), (4, 2)])
+@pytest.mark.parametrize("conv_dtype", [torch.bfloat16, torch.float16])
+def test_gdn_canonical_fs_cross_tp_oracle(source_tp, target_tp, conv_dtype):
+    """Distinct native markers catch matching-but-wrong canonical permutations."""
+    full = {}
+    for i, (name, shape) in enumerate(
+        [
+            ("Q", (8, 3)),
+            ("K", (8, 3)),
+            ("V", (16, 3)),
+            ("S", (8, 4, 2)),
+            ("AK", (4, 11, 6)),
+            ("AV", (4, 11, 6)),
+        ]
+    ):
+        dtype = torch.float32 if name == "S" else conv_dtype
+        full[name] = (
+            torch.arange(torch.tensor(shape).prod()).reshape(shape) % 29 + 32 * i
+        ).to(dtype)
+    shards = [
+        {k: v.chunk(source_tp)[r] for k, v in full.items()} for r in range(source_tp)
+    ]
+    for rank in range(target_tp):
+        actual = {k: v.chunk(target_tp)[rank].clone() for k, v in full.items()}
+        expected_bytes = sum(v.numel() * v.element_size() for v in actual.values())
+        assert (
+            _assert_gdn_native_state(actual, shards, target_tp, rank) == expected_bytes
+        )
+        for mutation in (
+            dict(actual, Q=actual["K"], K=actual["Q"]),
+            dict(actual, S=actual["S"].roll(1, 0)),
+            dict(actual, AK=actual["AV"], AV=actual["AK"]),
+        ):
+            with pytest.raises(AssertionError):
+                _assert_gdn_native_state(mutation, shards, target_tp, rank)
+    if source_tp > 1:
+        packed = torch.cat([torch.cat([s[k] for k in ("Q", "K", "V")]) for s in shards])
+        wrong = dict(full, **dict(zip(("Q", "K", "V"), packed.split((8, 8, 16)))))
+        with pytest.raises(AssertionError):
+            _assert_gdn_native_state(wrong, shards, 1, 0)
+
+
+def _gdn_fs_model_case(tmp_path, tp, source_tp):
+    """Run in a fresh process so no producer GPU/primary cache can survive."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+    from vllm.v1.engine.core_client import InprocClient
+    from vllm.v1.kv_offload.base import get_offload_group_idx
+    from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
+    from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
+
+    directory = Path(tmp_path)
+    os.environ["VLLM_TEST_GDN_ORACLE_DIR"] = tmp_path
+    os.environ["VLLM_TEST_GDN_SOURCE_TP"] = str(source_tp)
+    model = os.environ.get("VLLM_TEST_GDN_MODEL", "Qwen/Qwen3.5-0.8B")
+    revision = (
+        "2fc06364715b967f1860aea9cf38778875588b17"
+        if model == "Qwen/Qwen3.5-0.8B"
+        else None
+    )
+    llm = LLM(
+        model=model,
+        revision=revision,
+        tokenizer_revision=revision,
+        language_model_only=True,
+        dtype="bfloat16",
+        tensor_parallel_size=tp,
+        distributed_executor_backend="mp",
+        worker_extension_cls=(
+            "tests.v1.kv_connector.unit.test_offloading_connector._GDNStateOracle"
+        ),
+        max_model_len=4096,
+        max_num_seqs=1,
+        max_num_batched_tokens=1024,
+        num_gpu_blocks_override=32,
+        gpu_memory_utilization=0.25,
+        block_size=1024,
+        prefix_match_unit=16,
+        enable_prefix_caching=True,
+        mamba_cache_dtype="bfloat16",
+        mamba_ssm_cache_dtype="float32",
+        attention_config={"backend": "FLASH_ATTN"},
+        gdn_prefill_backend="triton",
+        enable_flashinfer_autotune=False,
+        async_scheduling=False,
+        enforce_eager=True,
+        disable_log_stats=False,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "spec_name": "TieringOffloadingSpec",
+                "canonical_layout": True,
+                "cpu_bytes_to_use": 1 << 30,
+                "blocks_per_chunk": 1,
+                "secondary_tiers": [
+                    {
+                        "type": "fs",
+                        "root_dir": str(directory / "shared"),
+                        "n_read_threads": 2,
+                        "n_write_threads": 2,
+                    }
+                ],
+            },
+        ),
+    )
+    patches = pytest.MonkeyPatch()
+    try:
+        engine = llm.llm_engine
+        client = engine.engine_core
+        assert isinstance(client, InprocClient)
+        core = client.engine_core
+        connector = core.scheduler.get_kv_connector()
+        assert isinstance(connector, OffloadingConnector)
+        manager = connector.scheduler.manager
+        assert isinstance(manager, TieringOffloadingManager)
+        (tier,) = manager.secondary_tiers
+        assert isinstance(tier, FileSystemTierManager)
+        fs_records = []
+        original_finish = TieringMetricsTracker.on_job_finished
+
+        # The manager pairs each FS result with its job here, before a
+        # promoted slot becomes readable by the worker.
+        def finish(tracker, metadata, result):
+            job = metadata.transfer_job
+            assert result.success and job.is_promotion == bool(source_tp)
+            assert result.transfer_bytes == tier.block_size_bytes * len(job.keys)
+            for key, slot in zip(job.keys, job.chunk_ids, strict=True):
+                group = get_offload_group_idx(key)
+                fs_records.append(dict(key=key.hex(), slot=int(slot), group=group))
+                if job.is_promotion:
+                    (directory / f"load-slot{slot}.key").write_text(key.hex())
+            original_finish(tracker, metadata, result)
+
+        patches.setattr(TieringMetricsTracker, "on_job_finished", finish)
+        result = llm.generate(
+            [TokensPrompt(prompt_token_ids=[785 + i % 97 for i in range(2049)])],
+            SamplingParams(
+                temperature=0,
+                max_tokens=64,
+                ignore_eos=True,
+                extra_args={
+                    "kv_transfer_params": {"max_offload_tokens": 0}
+                    if source_tp
+                    else {"max_load_tokens": 0}
+                },
+            ),
+            use_tqdm=False,
+        )[0]
+
+        def drained():
+            if not core.scheduler.has_requests() and not core.batch_queue:
+                return True
+            engine.step()
+            return False
+
+        _poll_until(drained, 30, "GDN filesystem transfers")
+        with manager.lock:
+            assert not manager.has_pending_work()
+        oracle = llm.collective_rpc("gdn_oracle_records")
+        if not source_tp:
+            provider = {}
+            for event in fs_records:
+                records = [
+                    [
+                        r
+                        for r in per_rank
+                        if (r["slot"], r["group"]) == (event["slot"], event["group"])
+                    ]
+                    for per_rank in oracle
+                ]
+                assert all(len(r) == 1 for r in records)
+                assert [r[0]["rank"] for r in records] == list(range(tp))
+                assert len({r[0]["logical"] for r in records}) == 1
+                provider[event["key"]] = dict(
+                    group=event["group"],
+                    logical=records[0][0]["logical"],
+                    files=[r[0]["file"] for r in records],
+                )
+            (directory / "provider.json").write_text(json.dumps(provider))
+        engine.do_log_stats()
+
+        def counter(name):
+            return sum(
+                metric.value
+                for metric in llm.get_metrics()
+                if isinstance(metric, Counter)
+                and metric.name.removesuffix("_total") == name
+            )
+
+        (directory / f"tp{tp}.json").write_text(
+            json.dumps(
+                {
+                    "num_tokens": len(result.outputs[0].token_ids),
+                    "cached_tokens": result.num_cached_tokens,
+                    "external_hits": counter("vllm:external_prefix_cache_hits"),
+                    "fs_read_bytes": counter("vllm:kv_offload_tiering_read_bytes"),
+                    "row_size": tier.block_size_bytes,
+                    "identity": tier.file_mapper.get_run_config(),
+                    "oracle": oracle,
+                    "fs_records": fs_records,
+                }
+            )
+        )
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+        patches.undo()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
+@pytest.mark.parametrize("producer_tp,consumer_tp", [(1, 2), (2, 1)])
+def test_gdn_canonical_fs_cross_tp(tmp_path, producer_tp, consumer_tp):
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    environment = dict(
+        os.environ,
+        VLLM_ENABLE_V1_MULTIPROCESSING="0",
+        VLLM_WORKER_MULTIPROC_METHOD="spawn",
+        VLLM_SSM_CONV_STATE_LAYOUT="DS",
+        VLLM_KV_CACHE_LAYOUT="LBNHC",
+        PYTHONHASHSEED="0",
+    )
+
+    def run(tp, source_tp=0):
+        command = (
+            "import sys; "
+            "from tests.v1.kv_connector.unit.test_offloading_connector "
+            "import _gdn_fs_model_case; "
+            "_gdn_fs_model_case(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]))"
+        )
+        subprocess.run(
+            [sys.executable, "-c", command, str(tmp_path), str(tp), str(source_tp)],
+            env=environment,
+            check=True,
+            timeout=300,
+        )
+        return json.loads((tmp_path / f"tp{tp}.json").read_text())
+
+    producer = run(producer_tp)
+    consumer = run(consumer_tp, producer_tp)
+    assert producer["cached_tokens"] == producer["external_hits"] == 0
+    assert consumer["cached_tokens"] == consumer["external_hits"] == 2048
+    assert consumer["fs_read_bytes"] >= consumer["row_size"] * 5
+    assert consumer["identity"] == producer["identity"]
+    assert consumer["identity"]["recurrent_schema"]["format"] == "gdn-ds-v1"
+    assert len(consumer["oracle"]) == consumer_tp
+    loaded_keys = {event["key"] for event in consumer["fs_records"]}
+    assert len(loaded_keys) == len(consumer["fs_records"]) == 5
+    assert {event["group"] for event in consumer["fs_records"]} == {0, 1, 2, 3}
+    for records in consumer["oracle"]:
+        assert {r["key"] for r in records} == loaded_keys
+        assert sum(r["bytes"] for r in records) > 0
+        assert {c for r in records for c in r["components"]} == {
+            "Q",
+            "K",
+            "V",
+            "S",
+            "AK",
+            "AV",
+        }
+    # Cross-TP arithmetic can change tokens even after a byte-exact restore.
+    assert producer["num_tokens"] == consumer["num_tokens"] == 64
 
 
 class MockSubscriber:

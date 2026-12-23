@@ -10207,7 +10207,7 @@ class TestMambaHybridOffloadServing:
     MAMBA_BLOCK = 16
     PROMPT_TOKENS = 28  # 7 hash blocks; 1 full mamba chunk
 
-    def _make_scheduler(self):
+    def _make_scheduler(self, mamba_groups=1):
         vllm_config = _make_vllm_config(
             extra_config={"self_describing_kv_events": True}
         )
@@ -10215,6 +10215,12 @@ class TestMambaHybridOffloadServing:
         vllm_config.cache_config.prefix_match_unit = self.BLOCK
         vllm_config.kv_events_config = KVEventsConfig(
             enable_kv_cache_events=True, publisher="null"
+        )
+        recurrent = mamba_layer(
+            block_size=self.MAMBA_BLOCK,
+            shapes=((1, 1),),
+            dtypes=(torch.float32,),
+            enable_prefix_caching=True,
         )
         kv_cache_config = KVCacheConfig(
             num_blocks=64,
@@ -10229,20 +10235,50 @@ class TestMambaHybridOffloadServing:
                         dtype=torch.float32,
                     ),
                 ),
-                make_kv_cache_group(
-                    ["mamba_layer"],
-                    mamba_layer(
-                        block_size=self.MAMBA_BLOCK,
-                        shapes=((1, 1),),
-                        dtypes=(torch.float32,),
-                        enable_prefix_caching=True,
-                    ),
+                *(
+                    make_kv_cache_group([f"mamba_layer{i}"], recurrent)
+                    for i in range(mamba_groups)
                 ),
             ],
         )
         kv_cache_config = as_single_stage(kv_cache_config)
         spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
         return OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+
+    @pytest.mark.parametrize("group", [1, 2, 3])
+    @pytest.mark.parametrize("state", ["complete", "missing", "pending", "earlier"])
+    @pytest.mark.parametrize("length", [32, 33])
+    def test_three_recurrent_groups_need_one_common_checkpoint(
+        self, group, state, length
+    ):
+        scheduler = self._make_scheduler(mamba_groups=3)
+        request = create_request(num_tokens=length, block_size=self.BLOCK)
+        scheduler.on_new_request(request)
+        first_checkpoint = request.block_hashes[self.MAMBA_BLOCK // self.BLOCK - 1]
+
+        def lookup(key, context):
+            if get_offload_group_idx(key) != group or state == "complete":
+                return LookupResult.HIT
+            if state == "missing":
+                return LookupResult.MISS
+            if state == "earlier":
+                return (
+                    LookupResult.HIT
+                    if get_offload_block_hash(key) == first_checkpoint
+                    else LookupResult.MISS
+                )
+            return LookupResult.HIT_PENDING
+
+        _as_mock(scheduler.manager.lookup).side_effect = lookup
+        hit, asynchronous = scheduler.get_num_new_matched_tokens(request, 0)
+        expected = {
+            "complete": 16 if length == 32 else 32,
+            "missing": 0,
+            "pending": None,
+            "earlier": 16,
+        }[state]
+        assert hit == expected
+        assert asynchronous is bool(expected)
 
     def _roundtrip_served_tokens(self, scheduler) -> int:
         """Request A: prompt-only store, finish; request A2: served tokens."""

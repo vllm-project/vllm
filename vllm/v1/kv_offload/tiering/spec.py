@@ -73,6 +73,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
+from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
@@ -393,6 +394,13 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         if not isinstance(self.secondary_tier_configs, list):
             raise ValueError("secondary_tiers must be a list of tier configurations")
 
+        # Only the built-in FS tier is certified for this namespace. Reject
+        # others before importing optional transports or mapping a region.
+        if config.recurrent_schema is not None and any(
+            tier.get("type") != "fs" for tier in self.secondary_tier_configs
+        ):
+            raise ValueError("GDN canonical format only supports the filesystem tier")
+
         if self.async_init:
             for _, tier_cls in self._get_secondary_tiers(self.extra_config):
                 if not tier_cls.allows_deferred_primary:
@@ -669,6 +677,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             runtime=runtime,
         )
         try:
+            if self.config.canonical_storage_layout is not None:
+                self._validate_canonical_rows(endpoint.cpu_rows, worker_mmap)
             return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
             endpoint.abort_startup_cleanup()
@@ -678,6 +688,26 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     def _scheduler_maps_region(self) -> bool:
         # Secondary tiers access KV bytes here. Per-rank schedulers rendezvous here.
         return bool(self.secondary_tier_configs) or self.config.parallel.per_rank_engine
+
+    def _validate_canonical_rows(
+        self, rows: list[TensorRows], region: SharedOffloadRegion
+    ) -> None:
+        """Check the live transfer addresses against the persisted slot layout."""
+        layout = self.config.canonical_storage_layout
+        assert layout is not None
+        if len(rows) != len(layout.segment_page_sizes):
+            raise ValueError("GDN canonical CPU segment count mismatch")
+        offset = 0
+        for row, page_size in zip(rows, layout.segment_page_sizes):
+            width = page_size * self.blocks_per_chunk
+            if offset + width > self.kv_bytes_per_chunk or row != TensorRows(
+                region.base_tensor.data_ptr() + offset,
+                self.kv_bytes_per_chunk,
+                width,
+                self.num_chunks,
+            ):
+                raise ValueError("GDN canonical CPU segment layout mismatch")
+            offset += width
 
     def _validate_canonical_refs(self, kv_caches: CanonicalKVCaches) -> None:
         """Require a mapping on every ref and record layer portability.
