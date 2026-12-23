@@ -189,10 +189,13 @@ class Sm100ChunkOKernel:
         epi_mbar = smem.allocate_array(Int64, 1)
         taddr = smem.allocate(Int32, 4)
 
-        qk_tmem = 0
-        p_tmem = 64
-        out_tmem = 128
-        qh_tmem = 256
+        TMEM_ALLOC_BAR = 3
+        TMEM_COLS = 512
+
+        qk_tmem_off = 0
+        p_tmem_off = 64
+        out_tmem_off = 128
+        qh_tmem_off = 256
 
         if warp_id == 0:
             with cute.arch.elect_one():
@@ -277,7 +280,14 @@ class Sm100ChunkOKernel:
 
         elif warp_id == 8:
             # MMA warp
-            _tcgen05.alloc(taddr)
+            _tcgen05.alloc(taddr, TMEM_COLS)
+            cute.arch.relinquish_tmem_alloc_permit()
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+            tmem_base = taddr[0]
+            qk_tmem = tmem_base + qk_tmem_off
+            p_tmem = tmem_base + p_tmem_off
+            out_tmem = tmem_base + out_tmem_off
+            qh_tmem = tmem_base + qh_tmem_off
 
             # LBO=BT*128 is ignored for K-major
             sdesc_template = _tcgen05.make_sdesc_128B_swizzle(BT * 128)
@@ -342,12 +352,16 @@ class Sm100ChunkOKernel:
                     tma_parity ^= 1
                 mask_parity ^= 1
 
-            # wait for epilogue to finish for deallocation
-            cute.arch.mbarrier_wait(epi_mbar, mask_parity ^ 1)
-            _tcgen05.dealloc()
+            # Wait for mask and epilogue warps to finish all TMEM accesses.
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+            _tcgen05.dealloc(tmem_base, TMEM_COLS)
 
         elif warp_id >= 4:
             # masking warps
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+            tmem_base = taddr[0]
+            qk_tmem = tmem_base + qk_tmem_off
+            p_tmem = tmem_base + p_tmem_off
             warp_id_ = warp_id % 4
             tid_ = tid % 128
             row0 = warp_id_ * 16 + lane_id // 4
@@ -416,8 +430,14 @@ class Sm100ChunkOKernel:
 
                 parity ^= 1
 
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+
         else:
             # epilogue warps
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+            tmem_base = taddr[0]
+            out_tmem = tmem_base + out_tmem_off
+            qh_tmem = tmem_base + qh_tmem_off
             # for ldmatrix layout later
             row0 = warp_id * 16 + lane_id // 4
             row1 = row0 + 8
@@ -549,6 +569,8 @@ class Sm100ChunkOKernel:
                 stage_id = (stage_id + 1) % num_stages
                 if stage_id == 0:
                     mma_parity ^= 1
+
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
 
     @cache
     @staticmethod
