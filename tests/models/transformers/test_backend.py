@@ -1203,13 +1203,10 @@ def test_mla_with_full_attention_layers_is_rejected(feature, monkeypatch):
         backend._create_attention_instances()
 
 
-@pytest.mark.parametrize(
-    "layer_type,is_cuda",
-    [("compressed_sparse_attention", True), ("heavily_compressed_attention", False)],
-)
-def test_unsupported_compressed_attention_is_rejected(monkeypatch, layer_type, is_cuda):
+def test_unsupported_compressed_attention_is_rejected(monkeypatch):
     """Full attention over a compressed layer's window would be silently wrong."""
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    layer_type = "heavily_compressed_attention"
     model = SimpleNamespace(
         text_config=SimpleNamespace(
             layer_types=[layer_type], compress_rates={layer_type: 4}
@@ -1310,6 +1307,15 @@ def compressed_backend(monkeypatch) -> Base:
     with torch.device("meta"):
         backend._create_attention_instances()
     return backend
+
+
+def test_compressed_sparse_attention_is_rejected(compressed_backend):
+    """The layers that run next to it don't exempt it from the layer type check."""
+    compressed_backend.text_config.layer_types[1] = "compressed_sparse_attention"
+    compressed_backend.model_config.max_model_len = 1
+    compressed_backend.fusers = {"model.layers.1.self_attn": []}
+    with pytest.raises(ValueError, match="Layer 1 uses `compressed_sparse_attention`"):
+        compressed_backend._create_attention_instances()
 
 
 def test_compressed_attention_gets_the_new_tokens_only(compressed_backend):

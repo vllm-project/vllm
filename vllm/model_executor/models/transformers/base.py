@@ -1059,12 +1059,10 @@ class Base(
             return EncoderOnlyAttention
         compress_rates = getattr(self.text_config, "compress_rates", None)
         # The sliding window layers of these models share the KV states as well
-        if compress_rates and layer_type in {*compress_rates, "sliding_attention"}:
-            if layer_type == "compressed_sparse_attention":
-                raise NotImplementedError(
-                    f"Layer {layer_idx} uses `{layer_type}`, which the Transformers "
-                    "modeling backend does not support yet."
-                )
+        if compress_rates and layer_type in (
+            "heavily_compressed_attention",
+            "sliding_attention",
+        ):
             if not current_platform.is_cuda():
                 raise NotImplementedError(
                     f"Layer {layer_idx} uses `{layer_type}` with compressed KV states, "
