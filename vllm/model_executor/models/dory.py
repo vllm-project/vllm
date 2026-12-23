@@ -13,6 +13,7 @@ from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -31,6 +32,8 @@ from vllm.model_executor.parameter import PerTensorScaleParameter
 from vllm.sequence import IntermediateTensors
 
 from .utils import maybe_prefix
+
+logger = init_logger(__name__)
 
 EPS = 1e-6
 
@@ -294,6 +297,16 @@ class DoryForCausalLM(nn.Module):
         config.validate()
         if get_tensor_model_parallel_world_size() != 1:
             raise ValueError("Dory currently supports tensor_parallel_size=1 only")
+        if (
+            config.recurrent_kv_cache_mode == "last_loop"
+            and config.n_recurrent_loops > 1
+        ):
+            logger.warning_once(
+                "Dory recurrent_kv_cache_mode='last_loop' with multiple loops can "
+                "make outputs depend on prefill chunk boundaries and prefix-cache "
+                "hits. Set recurrent_kv_cache_mode='per_loop' to use a separate KV "
+                "cache for each loop."
+            )
         self.backbone = DoryBackbone(
             config,
             vllm_config.cache_config,
