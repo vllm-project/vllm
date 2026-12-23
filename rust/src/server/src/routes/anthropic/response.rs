@@ -9,7 +9,7 @@ use vllm_llm::TokenUsage;
 
 use super::types::{
     ErrorDetail, ErrorResponse, ErrorType, MessagesStopReason, MessagesUsage, OutputContentBlock,
-    StopDelta,
+    OutputTokensDetails, StopDelta,
 };
 use crate::error::{ApiError, server_error};
 use crate::utils::Json;
@@ -130,7 +130,11 @@ pub(super) fn stop_delta(
     })
 }
 
-pub(super) fn convert_usage(usage: TokenUsage, include_cache: bool) -> MessagesUsage {
+pub(super) fn convert_usage(
+    usage: TokenUsage,
+    include_cache: bool,
+    reasoning_tokens: Option<usize>,
+) -> MessagesUsage {
     let cached = usage.prompt_cache_usage.cached_token_count;
     let created = usage.prompt_cache_usage.cache_creation_token_count;
     MessagesUsage {
@@ -142,5 +146,7 @@ pub(super) fn convert_usage(usage: TokenUsage, include_cache: bool) -> MessagesU
         output_tokens: usage.output_token_count,
         cache_read_input_tokens: include_cache.then_some(cached),
         cache_creation_input_tokens: include_cache.then_some(created),
+        output_tokens_details: reasoning_tokens
+            .map(|thinking_tokens| OutputTokensDetails { thinking_tokens }),
     }
 }

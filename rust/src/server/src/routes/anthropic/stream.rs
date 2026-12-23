@@ -25,8 +25,9 @@ pub(super) fn messages_stream(
     request_id: String,
     model: String,
     options: ApiServerOptions,
+    count_reasoning_tokens: bool,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
-    stream_events(stream, request_id, model, options).map(|event| {
+    stream_events(stream, request_id, model, options, count_reasoning_tokens).map(|event| {
         Ok(match event {
             Ok(event) => event.into_sse(),
             Err(error) => {
@@ -42,6 +43,7 @@ async fn stream_events(
     request_id: String,
     model: String,
     options: ApiServerOptions,
+    count_reasoning_tokens: bool,
     mut y: TryYielder<MessageStreamEvent, ApiError>,
 ) -> Result<(), ApiError> {
     // Chat tool indexes and text/thinking indexes are separate. The Anthropic
@@ -65,6 +67,7 @@ async fn stream_events(
                         prompt_cache_usage,
                     },
                     options.enable_prompt_tokens_details,
+                    count_reasoning_tokens.then_some(0),
                 );
                 y.yield_ok(MessageStreamEvent::MessageStart {
                     message: Box::new(MessagesResponse {
@@ -192,7 +195,11 @@ async fn stream_events(
                     LoggedOutput::StreamComplete,
                     None,
                 );
-                let usage = convert_usage(final_usage.engine, options.enable_prompt_tokens_details);
+                let usage = convert_usage(
+                    final_usage.engine,
+                    options.enable_prompt_tokens_details,
+                    count_reasoning_tokens.then_some(final_usage.reasoning_tokens),
+                );
                 if block_index == 0 {
                     let content_block = OutputContentBlock::Text {
                         text: String::new(),
