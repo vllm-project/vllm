@@ -44,7 +44,7 @@ What works with each offloading mode, for the KV cache layout vLLM picks by defa
 
 The packed-cache Tiered (direct) result is from [#57145](https://github.com/vllm-project/vllm/pull/57145): DeepSeek-V4.1-Flash at TP4 on 4x H200, eager mode, an 8 GiB CPU tier, `blocks_per_chunk: 1` and an `fs` tier, reloaded from the CPU tier and from the `fs` tier after a server restart.
 
-Instances that share a secondary tier in direct mode must use the same KV cache layout: direct mode does not record the layout in its storage namespace ([#55904](https://github.com/vllm-project/vllm/issues/55904)). Canonical blocks carry it.
+In direct mode the storage namespace includes the KV cache layout ([#55907](https://github.com/vllm-project/vllm/pull/55907)), so instances share a secondary tier only when their layouts match; otherwise they miss each other's blocks. Canonical blocks use the canonical format identity instead.
 
 ## Per-request load control
 
@@ -258,7 +258,7 @@ The connector copies KV cache blocks as raw bytes, so the physical KV cache layo
 
 The layout is chosen once at startup:
 
-- By default the connector asks for `LBHNC`, or `BLHNC` when HiSparse is enabled. If the attention backend doesn't support that layout, vLLM logs a warning and uses the backend's first choice.
+- By default the connector asks for `LBHNC`. With HiSparse it asks for the same layout as `HiSparseConnector`: `BLHNC` for MLA models and `BLNHC` for the others ([#73213](https://github.com/vllm-project/vllm/pull/73213)). If the attention backend doesn't support that layout, vLLM logs a warning and uses the backend's first choice.
 - `VLLM_KV_CACHE_LAYOUT` overrides the connector's choice. Startup fails if the attention backend doesn't support the layout you set.
 - With the extensible KV cache (`--enable-extensible-kv-cache`, on by default on CUDA and ROCm with the V2 model runner), any KV connector limits the choice to the layouts in which each layer's page of a block is one contiguous run: `LBHNC`, `LBNHC`, `BLHNC` and `BLNHC`. Setting `VLLM_KV_CACHE_LAYOUT` to `LHBNC` or `BHLNC` then fails at startup.
 
@@ -277,7 +277,7 @@ The `LHBNC` and `BHLNC` rows apply only with the extensible KV cache off.
 
 The `LHBNC` CPU result is from [#69883](https://github.com/vllm-project/vllm/pull/69883): Qwen3-4B on one H100 with `VLLM_KV_CACHE_LAYOUT=LHBNC`, `--no-enable-extensible-kv-cache` and the `TRITON_ATTN` backend (the attention backend must accept `LHBNC`). Tiered reload with `LHBNC` is not yet validated.
 
-Mamba/SSM and hybrid models with `BLHNC`, `BLNHC` or `BHLNC` are not supported: local store and restore checks found incorrect addressing. Layout support is tracked in [#63718](https://github.com/vllm-project/vllm/issues/63718).
+Mamba/SSM and hybrid models with `BLHNC`, `BLNHC` or `BHLNC` are not yet validated. [#74055](https://github.com/vllm-project/vllm/pull/74055) fixed the wrong block addresses that earlier store and restore checks found; the reload tests have not been repeated since. Layout support is tracked in [#63718](https://github.com/vllm-project/vllm/issues/63718).
 
 ## CPU cache occupancy metrics
 
