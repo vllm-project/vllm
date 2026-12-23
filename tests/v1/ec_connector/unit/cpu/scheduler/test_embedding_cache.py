@@ -196,6 +196,21 @@ def test_has_held_entries_true_while_pinned():
     assert cache.has_held_entries() is False
 
 
+def test_has_unready_entries_counts_only_fills_in_flight():
+    cache = _cache()
+    cache.alloc("a", 2)
+    cache.mark_ready("a")
+    cache.pin("a")
+    assert cache.has_unready_entries() is False
+    cache.alloc("b", 2)
+    cache.alloc("c", 2)
+    cache.reset()
+    cache.discard("b")
+    assert cache.has_unready_entries() is True
+    cache.mark_ready("c")
+    assert cache.has_unready_entries() is False
+
+
 # ── eviction ─────────────────────────────────────────────────────────────────
 
 
