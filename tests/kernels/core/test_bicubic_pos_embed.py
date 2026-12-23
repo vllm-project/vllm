@@ -53,19 +53,30 @@ def test_bicubic_aa_matches_native(
     torch.testing.assert_close(out, expected, atol=tol, rtol=tol)
 
 
-_CUDA_TRITON = pytest.mark.skipif(
-    not (HAS_TRITON and torch.cuda.is_available()), reason="CUDA + Triton required"
+# CPU takes the native interpolation path, so the cache tests run on every runner.
+_DEVICES = pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not (HAS_TRITON and torch.cuda.is_available()),
+                reason="CUDA + Triton required",
+            ),
+        ),
+    ],
 )
 
 
-@_CUDA_TRITON
-def test_cache_accepts_inference_tensor_weight() -> None:
+@_DEVICES
+def test_cache_accepts_inference_tensor_weight(device: str) -> None:
     # Parameters are inference tensors when the model is built under
     # torch.inference_mode (e.g. an engine core forked from such a context).
     torch.manual_seed(0)
-    layer = InterpolatedPosEmbed(num_prefix_tokens=1).cuda()
+    layer = InterpolatedPosEmbed(num_prefix_tokens=1).to(device)
     with torch.inference_mode():
-        pos = torch.randn(1, 16 * 16 + 1, 64, device="cuda", dtype=torch.bfloat16)
+        pos = torch.randn(1, 16 * 16 + 1, 64, device=device, dtype=torch.bfloat16)
         first = layer(pos, 10)
         second = layer(pos, 10)
         expected = interpolate_cls_abs_pos(pos, 10)
@@ -73,12 +84,12 @@ def test_cache_accepts_inference_tensor_weight() -> None:
     torch.testing.assert_close(second, expected, atol=1e-2, rtol=1e-2)
 
 
-@_CUDA_TRITON
-def test_refresh_sees_in_place_update_of_inference_weight() -> None:
+@_DEVICES
+def test_refresh_sees_in_place_update_of_inference_weight(device: str) -> None:
     torch.manual_seed(0)
-    layer = InterpolatedPosEmbed(num_prefix_tokens=1).cuda()
+    layer = InterpolatedPosEmbed(num_prefix_tokens=1).to(device)
     with torch.inference_mode():
-        pos = torch.randn(1, 16 * 16 + 1, 64, device="cuda", dtype=torch.bfloat16)
+        pos = torch.randn(1, 16 * 16 + 1, 64, device=device, dtype=torch.bfloat16)
         layer(pos, 10)
         pos.mul_(2)
         layer.refresh(pos)
@@ -87,11 +98,11 @@ def test_refresh_sees_in_place_update_of_inference_weight() -> None:
     torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
 
 
-@_CUDA_TRITON
-def test_in_place_update_of_normal_weight_invalidates_cache() -> None:
+@_DEVICES
+def test_in_place_update_of_normal_weight_invalidates_cache(device: str) -> None:
     torch.manual_seed(0)
-    layer = InterpolatedPosEmbed(num_prefix_tokens=1).cuda()
-    pos = torch.randn(1, 16 * 16 + 1, 64, device="cuda", dtype=torch.bfloat16)
+    layer = InterpolatedPosEmbed(num_prefix_tokens=1).to(device)
+    pos = torch.randn(1, 16 * 16 + 1, 64, device=device, dtype=torch.bfloat16)
     with torch.no_grad():
         layer(pos, 10)
         pos.mul_(2)
