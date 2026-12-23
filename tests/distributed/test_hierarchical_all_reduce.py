@@ -67,6 +67,50 @@ def test_pcie_links_only(monkeypatch, link, expected):
         monkeypatch.setattr(rocm, name, value)
     assert rocm.pcie_links_only([0, 1, 2, 3]) is expected
 
+    def failing_init():
+        raise QueryError
+
+    monkeypatch.setattr(rocm, "amdsmi_init", failing_init)
+    assert rocm.pcie_links_only([0, 1, 2, 3]) is False
+
+
+def _query_fails_on_one_rank_worker(rank, world_size, port):
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from vllm.distributed.device_communicators import hierarchical_all_reduce
+    from vllm.platforms import rocm
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    with (
+        patch.object(rocm, "on_gfx950", lambda: True),
+        patch.object(rocm, "pcie_links_only", lambda ids: rank != world_size - 1),
+        patch.object(hierarchical_all_reduce, "gpu_socket", lambda d: rank // 2),
+        patch.object(
+            type(current_platform),
+            "visible_device_id_to_physical_device_id",
+            lambda *args: rank,
+        ),
+    ):
+        layout = pcie_socket_layout(dist.group.WORLD, torch.device("cuda", rank))
+    assert layout is None
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+def test_ranks_agree_when_the_link_query_fails_on_one():
+    from torch.multiprocessing import spawn
+
+    from vllm.utils.network_utils import get_open_port
+
+    spawn(_query_fails_on_one_rank_worker, args=(4, get_open_port()), nprocs=4)
+
 
 @pytest.mark.parametrize("use_hier", [True, False])
 def test_dispatch(monkeypatch, use_hier):
@@ -118,7 +162,9 @@ def _layout_worker(rank, world_size, port):
     if not on_gfx950() or current_platform.is_fully_connected(physical_ids):
         # Every GPU but MI350P (other archs, xGMI MI355X) keeps the flat path.
         assert layout is None
-    elif layout is not None:
+    elif world_size == 8:
+        # All 8 GPUs of an MI350P host span both sockets.
+        assert layout is not None
         assert sorted(r for ranks in layout for r in ranks) == list(range(world_size))
     dist.destroy_process_group()
 

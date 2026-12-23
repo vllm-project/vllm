@@ -21,9 +21,7 @@ from .pynccl_wrapper import NCCLLibrary
 
 logger = init_logger(__name__)
 
-# The upper size limit on MI350P: from about 256 MiB the flat RCCL all-reduce is
-# as fast, and the per-call buffers here would only add allocations to eager
-# prefill.
+# The default upper size limit, which bounds the per-call buffers of eager prefill.
 MAX_BYTES = 192 * 1024 * 1024
 
 
@@ -69,8 +67,8 @@ def pcie_socket_layout(
 ) -> list[list[int]] | None:
     """The socket layout of `group`'s GPUs when they are gfx950 (MI350P) on one
     host, linked only over PCIe and spread evenly over two or more sockets;
-    else None, also when the link query fails. Collective over `group` (Gloo)
-    on gfx950."""
+    else None, also when the link query fails on any rank. The same on every
+    rank. Collective over `group` (Gloo) on gfx950."""
     from vllm.platforms.rocm import on_gfx950, pcie_links_only
 
     if not on_gfx950():
@@ -80,7 +78,13 @@ def pcie_socket_layout(
     infos: list = [None] * dist.get_world_size(group)
     dist.all_gather_object(infos, info, group=group)
     hosts, physical_ids, sockets = zip(*infos)
-    if len(set(hosts)) != 1 or not pcie_links_only(list(physical_ids)):
+    if len(set(hosts)) != 1:
+        return None
+    # The query can fail on some ranks only; a rank that skipped the collective
+    # init of `HierarchicalAllReduce` would hang the others.
+    links_ok: list = [None] * len(infos)
+    dist.all_gather_object(links_ok, pcie_links_only(list(physical_ids)), group=group)
+    if not all(links_ok):
         return None
     return socket_groups(list(sockets))
 

@@ -231,7 +231,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.hier_ar_comm: HierarchicalAllReduce | None = None
         if (
-            unique_name.split(":")[0] == "tp"
+            use_custom_allreduce
             and self.world_size >= 4
             and tcp_store_group is None
             and current_platform.is_rocm()
