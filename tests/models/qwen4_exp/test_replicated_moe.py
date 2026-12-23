@@ -48,6 +48,7 @@ from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.models.qwen4_exp.amd import hyperconnection as hc_module
 from vllm.models.qwen4_exp.amd import model as model_module
@@ -263,6 +264,12 @@ def _build(config: VllmConfig) -> nn.Module:
         for name, param in model.named_parameters():
             param.copy_(_seeded(name, param.shape))
         model.load_weights(iter(_checkpoint().items()))
+        # As the model loader does after loading; on CPU this sets the GEMM
+        # the linears' forward calls (`cpu_linear`).
+        for module in model.modules():
+            method = getattr(module, "quant_method", None)
+            if isinstance(method, UnquantizedLinearMethod):
+                method.process_weights_after_loading(module)
     (layer,) = model.layers
     return layer
 
