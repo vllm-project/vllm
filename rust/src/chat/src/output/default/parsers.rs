@@ -254,6 +254,12 @@ impl ResolvedParsers {
         }
     }
 
+    /// Whether the request's output is parsed, rather than all content.
+    pub(super) fn parses_output(&self, request: &ChatRequest) -> bool {
+        self.reasoning_parser_name().is_some()
+            || (self.tool_call_parser_name().is_some() && !request.callable_tools().is_empty())
+    }
+
     /// Build the parser for one request, given its tools.
     pub(super) fn create(&self, request: &ChatRequest) -> Result<Box<dyn UnifiedParser>> {
         match &self.parsers {

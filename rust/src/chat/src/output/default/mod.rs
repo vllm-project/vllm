@@ -6,14 +6,16 @@
 mod parsers;
 mod unified;
 
-use futures::StreamExt as _;
+use futures::{Stream, StreamExt as _};
 use vllm_parser::output_grammar::{BuiltOutputGrammar, OutputGrammarContext};
 use vllm_parser::unified::{CombinedParser, UnifiedParser};
+use vllm_text::output::{DecodedTextEvent, StopStringMatcher};
 use xgrammar_structural_tag::ToolChoice;
 use xgrammar_structural_tag::format::Format;
 
 pub use self::parsers::ResolvedParsers;
-use self::unified::unified_event_stream;
+pub use self::unified::UnifiedParserState;
+use self::unified::{ParsedUpdate, assistant_event_stream, unified_event_stream};
 use super::structural_tag::answer_format;
 use super::structured::structured_chat_event_stream;
 use crate::error::Result;
@@ -35,6 +37,9 @@ pub struct DefaultChatOutputProcessor {
     attach_logprobs: bool,
     /// Whether visible text keeps its phase, in blocks of its own.
     label_commentary: bool,
+    /// The request's stop strings, when the output is parsed: they match only
+    /// the content.
+    stop_strings: Option<StopStringMatcher>,
     /// Request facts the initialized parser needs to build its output grammar.
     /// Absent for the plain-text-only processor, which never builds one.
     grammar_inputs: Option<GrammarInputs>,
@@ -82,6 +87,9 @@ impl DefaultChatOutputProcessor {
             max_tool_calls: request.max_tool_calls(),
             attach_logprobs: request.attach_logprobs_to_blocks,
             label_commentary: request.label_commentary,
+            stop_strings: (parsers.parses_output(request))
+                .then(|| StopStringMatcher::new(&request.decode_options))
+                .flatten(),
             grammar_inputs: Some(GrammarInputs {
                 tools: request.callable_tools().to_vec(),
                 tool_choice: request.tool_choice().into(),
@@ -105,6 +113,7 @@ impl DefaultChatOutputProcessor {
             max_tool_calls: None,
             attach_logprobs: false,
             label_commentary: false,
+            stop_strings: None,
             grammar_inputs: None,
         }
     }
@@ -137,6 +146,20 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
             })
     }
 
+    fn matches_stop_strings(&self) -> bool {
+        self.stop_strings.is_some()
+    }
+
+    fn into_stage(self: Box<Self>) -> (UnifiedParserState, Option<usize>) {
+        let stage = UnifiedParserState::new(
+            self.parser,
+            self.attach_logprobs,
+            self.label_commentary,
+            self.stop_strings,
+        );
+        (stage, self.max_tool_calls)
+    }
+
     /// Transforms a raw generate-output token stream into structured chat
     /// events through two sequential stages once text decoding has
     /// already happened:
@@ -154,6 +177,16 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
 
         Ok(structured.boxed())
     }
+}
+
+/// Assemble the chat events of text that [`UnifiedParserState`] parsed while it
+/// was decoded.
+pub(crate) fn parsed_chat_event_stream(
+    parsed: impl Stream<Item = Result<DecodedTextEvent<ParsedUpdate>>> + Send + 'static,
+    max_tool_calls: Option<usize>,
+) -> DynChatEventStream {
+    let events = assistant_event_stream(parsed, |update, _, _| update);
+    structured_chat_event_stream(events, max_tool_calls).boxed()
 }
 
 #[cfg(test)]

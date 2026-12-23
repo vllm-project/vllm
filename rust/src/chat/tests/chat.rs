@@ -3,10 +3,12 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Arc;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::StreamExt as _;
+use futures::{StreamExt as _, stream};
+use tokio::sync::watch;
 use tokio::time::timeout;
 use vllm_chat::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessageExt as _, ChatBackend, ChatEvent,
@@ -27,7 +29,10 @@ use vllm_engine_core_client::test_utils::{
     IpcNamespace, decode_prompt_token_ids, spawn_mock_engine_task,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig};
-use vllm_llm::EngineCoreLlm;
+use vllm_llm::{
+    BoxGenerateOutputStream, EngineCoreLlm, GenerateOutput, GenerateRequest, GenerationTask, Llm,
+    LlmInfo, NotReady,
+};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{
     DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTokenLogprob, Prompt,
@@ -1616,4 +1621,168 @@ async fn processor_excludes_request_tools_for_tool_choice_none_when_configured()
         render(ChatToolChoice::Auto, true).await,
         "tools: get_weather,lookup"
     );
+}
+
+/// Replays one output for every sample, `chunk_len` tokens per update, and
+/// records the request.
+struct ReplayLlm {
+    info: LlmInfo,
+    up: watch::Sender<bool>,
+    token_ids: Vec<u32>,
+    chunk_len: usize,
+    request: Arc<Mutex<Option<GenerateRequest>>>,
+}
+
+#[async_trait::async_trait]
+impl Llm for ReplayLlm {
+    fn info(&self) -> &LlmInfo {
+        &self.info
+    }
+
+    fn subscribe_health(&self) -> watch::Receiver<bool> {
+        self.up.subscribe()
+    }
+
+    fn subscribe_readiness(&self) -> watch::Receiver<bool> {
+        self.up.subscribe()
+    }
+
+    async fn check_health_generate(&self, _timeout: Duration) -> Result<(), NotReady> {
+        Ok(())
+    }
+
+    async fn generate_n(
+        &self,
+        request: GenerateRequest,
+        n: NonZeroU32,
+    ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
+        let chunks = self.token_ids.chunks(self.chunk_len);
+        let last = chunks.len() - 1;
+        let outputs = chunks.enumerate().map(|(index, chunk)| {
+            GenerateOutput::for_test(
+                (index == 0).then(|| request.prompt_token_ids.clone().into()),
+                chunk.to_vec(),
+                (index == last).then_some(FinishReason::Length),
+            )
+        });
+        let outputs = outputs.collect::<Vec<_>>();
+        *self.request.lock().unwrap() = Some(request);
+        Ok((0..n.get()).map(|_| stream::iter(outputs.clone()).map(Ok).boxed()).collect())
+    }
+
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
+        Ok(())
+    }
+
+    async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
+        Ok(())
+    }
+}
+
+/// Run `output` through a model's parsers with the stop string `STOP`, and
+/// describe the message, the finish reason, the tokens kept, and whether the
+/// engine side was given the stop string. The result must not depend on the
+/// updates, on streaming, or on the sample.
+async fn run_with_stop(model_id: &str, output: &str, include_stop: bool) -> String {
+    let mut results = BTreeSet::new();
+    for chunk_len in [1, 2, 7, usize::MAX] {
+        for intermediate in [true, false] {
+            let sent = Arc::new(Mutex::new(None));
+            let llm = ReplayLlm {
+                info: LlmInfo {
+                    max_model_len: 4096,
+                    model_dtype: None,
+                    supports_lora: false,
+                    allow_missing_mm_embeddings: false,
+                    is_kv_consumer: false,
+                    writes_aux_objects: false,
+                    vllm_version: "test".to_string(),
+                    fingerprint: None,
+                    supported_tasks: vec![GenerationTask::Generate.into()],
+                    pooling_task: None,
+                },
+                up: watch::Sender::new(true),
+                token_ids: token_ids(output),
+                chunk_len,
+                request: Arc::clone(&sent),
+            };
+            let backend = Arc::new(FakeChatBackend::with_model_id(model_id));
+            let chat = ChatLlm::from_shared_backend(llm, backend);
+            let mut request = match model_id {
+                "test-model" => sample_request("stop"),
+                _ => sample_tool_request("stop"),
+            };
+            request.intermediate = intermediate;
+            request.decode_options.stop_strings = Some(vec!["STOP".to_string()]);
+            request.decode_options.include_stop_str_in_output = include_stop;
+
+            for stream in chat.chat_n(request, NonZeroU32::new(2).unwrap()).await.unwrap() {
+                let message = stream.collect_message().await.unwrap();
+                assert_eq!(message.usage.output_token_count, message.token_ids.len());
+                let blocks = message.message.content.iter().map(|block| match block {
+                    AssistantContentBlock::Reasoning { text } => format!("reasoning {text:?}"),
+                    AssistantContentBlock::Text { text, .. } => format!("text {text:?}"),
+                    AssistantContentBlock::ToolCall(call) => format!("call {}", call.arguments),
+                });
+                let kept = fake_chat_tokenizer().decode(&message.token_ids, false).unwrap();
+                results.insert(format!(
+                    "{}\n{:?}\nkept {kept:?}\nsent {}\n",
+                    blocks.collect::<Vec<_>>().join("\n"),
+                    message.finish_reason,
+                    sent.lock().unwrap().as_ref().unwrap().stop_strings.is_some(),
+                ));
+            }
+        }
+    }
+    assert_eq!(results.len(), 1, "{results:#?}");
+    results.pop_first().unwrap()
+}
+
+#[tokio::test]
+async fn stop_strings_match_only_the_content_of_a_parsed_output() {
+    const QWEN3: &str = "Qwen/Qwen3-0.6B";
+    let call = r#"<tool_call>
+{"name":"get_weather","arguments":{"city":"STOP"}}
+</tool_call>"#;
+
+    let elsewhere = format!("<think>a STOP</think>ok{call}");
+    expect_test::expect![[r#"
+        reasoning "a STOP"
+        text "ok"
+        call {"city":"STOP"}
+        Length
+        kept "<think>a STOP</think>ok<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"STOP\"}}\n</tool_call>"
+        sent false
+    "#]].assert_eq(&run_with_stop(QWEN3, &elsewhere, false).await);
+
+    let content = format!("<think>a STOP</think>ok STOP, b{call}");
+    expect_test::expect![[r#"
+        reasoning "a STOP"
+        text "ok "
+        Stop(Some(Text("STOP")))
+        kept "<think>a STOP</think>ok STOP"
+        sent false
+    "#]]
+    .assert_eq(&run_with_stop(QWEN3, &content, false).await);
+    expect_test::expect![[r#"
+        reasoning "a STOP"
+        text "ok STOP"
+        Stop(Some(Text("STOP")))
+        kept "<think>a STOP</think>ok STOP"
+        sent false
+    "#]]
+    .assert_eq(&run_with_stop(QWEN3, &content, true).await);
+}
+
+/// Without a parser all output is content, which the engine side may match.
+#[tokio::test]
+async fn stop_strings_match_all_of_an_unparsed_output() {
+    let output = "<think>a STOP</think>ok";
+    expect_test::expect![[r#"
+        text "<think>a "
+        Stop(Some(Text("STOP")))
+        kept "<think>a STOP"
+        sent true
+    "#]]
+    .assert_eq(&run_with_stop("test-model", output, false).await);
 }

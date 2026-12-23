@@ -9,20 +9,25 @@
 //! assistant events.
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use futures::{StreamExt as _, pin_mut};
+use futures::{Stream, StreamExt as _, pin_mut};
 use thiserror_ext::AsReport;
 use tracing::warn;
 use vllm_parser::unified::{Phase, UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
-use vllm_text::output::{DecodedLogprobs, DecodedText, DecodedTextEvent, SampledDelta};
+use vllm_text::output::{
+    DecodedLogprobs, DecodedText, DecodedTextEvent, SampledDelta, StopMatch, StopStringMatcher,
+    TextStage,
+};
 
 use crate::Result;
 use crate::error::Error;
 use crate::event::{AssistantBlockKind, ChatTokenUsage};
 use crate::output::pending_logprobs::PendingLogprobs;
-use crate::output::{AssistantEvent, DecodedTextEventStream, generate_tool_call_id};
+use crate::output::{
+    AssistantEvent, AssistantEventStream, DecodedTextEventStream, generate_tool_call_id,
+};
 
 /// Per-stream unified parsing state.
-struct UnifiedParserState {
+pub struct UnifiedParserState {
     /// Parser for the current request stream.
     parser: Box<dyn UnifiedParser>,
     /// Whether unified parsing has already failed for this stream.
@@ -47,11 +52,44 @@ struct UnifiedParserState {
     text_emitted: bool,
     /// The phase of the parser event before, if it was visible text.
     text_phase: Option<Phase>,
+    /// The stop strings to match on the content, if any.
+    stop_strings: Option<StopStringMatcher>,
+    /// The match that ends the output.
+    stop_match: Option<StopMatch>,
+}
+
+/// What one decoded update parses into.
+pub struct ParsedUpdate {
+    events: Result<Vec<AssistantEvent>>,
+    /// Running count of tokens attributed to reasoning.
+    reasoning_tokens: usize,
+}
+
+impl TextStage for UnifiedParserState {
+    type Output = ParsedUpdate;
+
+    fn process(
+        &mut self,
+        decoded: DecodedText,
+        logprobs: Option<&DecodedLogprobs>,
+        finished: bool,
+    ) -> (ParsedUpdate, Option<StopMatch>) {
+        let update = ParsedUpdate {
+            events: self.process_update(decoded, logprobs, finished),
+            reasoning_tokens: self.reasoning_tokens,
+        };
+        (update, self.stop_match.take())
+    }
 }
 
 impl UnifiedParserState {
     /// Create one fresh unified parsing state for a new streamed response.
-    fn new(parser: Box<dyn UnifiedParser>, attach_logprobs: bool, label_commentary: bool) -> Self {
+    pub(super) fn new(
+        parser: Box<dyn UnifiedParser>,
+        attach_logprobs: bool,
+        label_commentary: bool,
+        stop_strings: Option<StopStringMatcher>,
+    ) -> Self {
         Self {
             parser,
             parser_failed: false,
@@ -61,6 +99,8 @@ impl UnifiedParserState {
             label_commentary,
             text_emitted: false,
             text_phase: None,
+            stop_strings,
+            stop_match: None,
         }
     }
 
@@ -78,8 +118,9 @@ impl UnifiedParserState {
             pending.push(logprobs);
         }
         let mut events = self.process_delta(decoded)?;
-        if finished {
+        if finished && self.stop_match.is_none() {
             events.extend(self.finish()?);
+            self.flush_text(&mut events);
         }
         if let Some(pending) = &mut self.pending_logprobs {
             pending.trim();
@@ -92,15 +133,16 @@ impl UnifiedParserState {
         if self.parser_failed {
             self.open_call_index = None;
             let mut events = Vec::new();
-            self.push_piece_delta(&mut events, AssistantBlockKind::Text { phase: None }, delta);
+            self.push_text(&mut events, delta, None);
             return Ok(events);
         }
 
         // The parser consumes the delta; keep it for the fallback path that
-        // re-emits it as plain text, with its tokens only when they take rows.
-        let fallback = match self.pending_logprobs {
-            Some(_) => delta.clone(),
-            None => DecodedText::unattributed(delta.text.clone()),
+        // re-emits it as plain text, with its tokens only when they take rows
+        // or locate a stop string.
+        let fallback = match (&self.pending_logprobs, &self.stop_strings) {
+            (None, None) => DecodedText::unattributed(delta.text.clone()),
+            _ => delta.clone(),
         };
         let mut output = UnifiedParserOutput::default();
         match self.parser.parse_into(delta, &mut output) {
@@ -122,17 +164,9 @@ impl UnifiedParserState {
 
                 let recovered = self.parser.reset();
                 if recovered.text.is_empty() && events.is_empty() {
-                    self.push_piece_delta(
-                        &mut events,
-                        AssistantBlockKind::Text { phase: None },
-                        fallback,
-                    );
+                    self.push_text(&mut events, fallback, None);
                 } else {
-                    self.push_piece_delta(
-                        &mut events,
-                        AssistantBlockKind::Text { phase: None },
-                        recovered,
-                    );
+                    self.push_text(&mut events, recovered, None);
                 }
                 Ok(events)
             }
@@ -150,7 +184,7 @@ impl UnifiedParserState {
         match self.parser.finish() {
             Ok(output) => self.process_parser_output(output, &mut events)?,
             // The output stopped inside a tool call (`max_tokens`, a stop
-            // string): drop the unfinished markup like Python's parser engine
+            // token): drop the unfinished markup like Python's parser engine
             // instead of returning it as text. Earlier events stand.
             Err(error) if error.is_incomplete_tool_call() => {
                 self.open_call_index = None;
@@ -164,11 +198,7 @@ impl UnifiedParserState {
                 self.parser_failed = true;
                 self.open_call_index = None;
                 let recovered = self.parser.reset();
-                self.push_piece_delta(
-                    &mut events,
-                    AssistantBlockKind::Text { phase: None },
-                    recovered,
-                );
+                self.push_text(&mut events, recovered, None);
             }
         }
 
@@ -182,12 +212,16 @@ impl UnifiedParserState {
         events: &mut Vec<AssistantEvent>,
     ) -> Result<()> {
         for event in output.events {
+            if self.stop_match.is_some() {
+                break;
+            }
             match event {
                 UnifiedParserEvent::Text { text, phase } => {
                     self.open_call_index = None;
                     self.push_text(events, text, phase);
                 }
                 UnifiedParserEvent::Reasoning(piece) => {
+                    self.flush_text(events);
                     self.open_call_index = None;
                     self.text_phase = None;
                     // By construction this counts exactly the tokens emitted to
@@ -197,6 +231,7 @@ impl UnifiedParserState {
                     self.push_piece_delta(events, AssistantBlockKind::Reasoning, piece);
                 }
                 UnifiedParserEvent::ToolCall(item) => {
+                    self.flush_text(events);
                     self.text_phase = None;
                     self.process_tool_item(item, events)?;
                 }
@@ -211,14 +246,21 @@ impl UnifiedParserState {
     /// phase, as Chat Completions and Messages present it: text of a phase
     /// that does not continue the parser event before follows earlier text
     /// after `\n`, as consecutive messages of one phase do in the parser.
+    /// The text ends at a stop string, which ends the output.
     fn push_text(
         &mut self,
         events: &mut Vec<AssistantEvent>,
         text: DecodedText,
         phase: Option<Phase>,
     ) {
+        if self.stop_match.is_some() {
+            return;
+        }
+        if self.label_commentary && self.text_phase != phase {
+            self.flush_text(events);
+        }
         let continues = std::mem::replace(&mut self.text_phase, phase) == phase;
-        let (text, phase) = if self.label_commentary {
+        let (mut text, phase) = if self.label_commentary {
             (text, phase)
         } else if phase.is_some() && !continues && self.text_emitted {
             let mut joined = DecodedText::unattributed("\n");
@@ -228,7 +270,20 @@ impl UnifiedParserState {
             (text, None)
         };
         self.text_emitted |= !text.text.is_empty();
+        if let Some(stop_strings) = &mut self.stop_strings {
+            (text, self.stop_match) = stop_strings.push(text);
+        }
         self.push_piece_delta(events, AssistantBlockKind::Text { phase }, text);
+    }
+
+    /// Push the text held back as a possible stop string, before the parser
+    /// event after it.
+    fn flush_text(&mut self, events: &mut Vec<AssistantEvent>) {
+        if let Some(stop_strings) = &mut self.stop_strings {
+            let text = stop_strings.flush();
+            let phase = self.text_phase.filter(|_| self.label_commentary);
+            self.push_piece_delta(events, AssistantBlockKind::Text { phase }, text);
+        }
     }
 
     /// Push one delta of `kind` for `piece`, with the rows of the tokens whose
@@ -305,17 +360,28 @@ impl UnifiedParserState {
 }
 
 /// Wrap one decoded-text stream into the internal unified assistant stream.
-#[try_stream]
-pub(crate) async fn unified_event_stream(
+pub(crate) fn unified_event_stream(
     decoded_stream: impl DecodedTextEventStream,
     parser: Box<dyn UnifiedParser>,
     attach_logprobs: bool,
     label_commentary: bool,
+) -> impl AssistantEventStream {
+    let mut state = UnifiedParserState::new(parser, attach_logprobs, label_commentary, None);
+    assistant_event_stream(decoded_stream, move |decoded, logprobs, finished| {
+        state.process(decoded, logprobs, finished).0
+    })
+}
+
+/// Turn each update of `decoded_stream` into the assistant events that `parse`
+/// returns for its text, followed by its metadata.
+#[try_stream]
+pub(crate) async fn assistant_event_stream<T: Send + 'static>(
+    decoded_stream: impl Stream<Item = Result<DecodedTextEvent<T>>> + Send + 'static,
+    mut parse: impl for<'a> FnMut(T, Option<&'a DecodedLogprobs>, bool) -> ParsedUpdate + Send + 'static,
     mut y: TryYielder<AssistantEvent, Error>,
 ) -> Result<()> {
     pin_mut!(decoded_stream);
 
-    let mut state = UnifiedParserState::new(parser, attach_logprobs, label_commentary);
     let mut first_content_token_ts = None;
 
     while let Some(event) = decoded_stream.next().await.transpose()? {
@@ -347,9 +413,11 @@ pub(crate) async fn unified_event_stream(
             } => {
                 // The blocks take copies of the rows; the per-update event
                 // keeps the originals.
-                let events =
-                    state.process_update(decoded, logprobs.as_ref(), finished.is_some())?;
-                for next in events {
+                let ParsedUpdate {
+                    events,
+                    reasoning_tokens,
+                } = parse(decoded, logprobs.as_ref(), finished.is_some());
+                for next in events? {
                     next.record_first_content_token(timestamp, &mut first_content_token_ts);
                     y.yield_ok(next).await;
                 }
@@ -364,7 +432,7 @@ pub(crate) async fn unified_event_stream(
                     y.yield_ok(AssistantEvent::Done {
                         usage: ChatTokenUsage {
                             engine: finished.usage,
-                            reasoning_tokens: state.reasoning_tokens,
+                            reasoning_tokens,
                         },
                         timestamps: finished.timestamps,
                         first_content_token_ts,
@@ -703,6 +771,60 @@ mod tests {
                 panic!("missing final message: {events:?}");
             };
             expected.assert_debug_eq(&message.content);
+        }
+    }
+
+    /// Text held back as a possible stop string stays in the block of its
+    /// phase, so a stop string does not match across two blocks.
+    #[tokio::test]
+    async fn held_text_keeps_its_phase() {
+        use vllm_text::TextDecodeOptions;
+        use vllm_text::output::{StopStringMatcher, TextStage as _};
+
+        use super::{UnifiedParserState, assistant_event_stream};
+        use crate::event::{AssistantContentBlock, ChatEvent};
+        use crate::output::structured::structured_chat_event_stream;
+
+        let text = |text: &str, phase| AssistantContentBlock::Text {
+            text: text.to_string(),
+            phase,
+        };
+        for (label_commentary, stop, expected) in [
+            (
+                true,
+                "e.Do",
+                vec![
+                    text("One.", Some(Phase::Commentary)),
+                    text("Done.", Some(Phase::FinalAnswer)),
+                ],
+            ),
+            (false, "e.Do", vec![text("One.\nDone.", None)]),
+            (false, ".\nD", vec![text("One", None)]),
+        ] {
+            let parser = ScriptedParser::new([
+                ScriptedStep::Output(phased_text("One.", Phase::Commentary)),
+                ScriptedStep::Output(phased_text("Done.", Phase::FinalAnswer)),
+            ]);
+            let options = TextDecodeOptions {
+                stop_strings: Some(vec![stop.to_string()]),
+                ..Default::default()
+            };
+            let mut state = UnifiedParserState::new(
+                Box::new(parser),
+                false,
+                label_commentary,
+                StopStringMatcher::new(&options),
+            );
+            let updates = [decoded_delta("a"), finished_delta("b")];
+            let parsed = assistant_event_stream(
+                stream::iter(updates.map(Ok)),
+                move |decoded, logprobs, finished| state.process(decoded, logprobs, finished).0,
+            );
+            let events = structured_chat_event_stream(parsed, None).collect::<Vec<_>>().await;
+            let Some(Ok(ChatEvent::Done { message, .. })) = events.last() else {
+                panic!("missing final message: {events:?}");
+            };
+            assert_eq!(message.content, expected, "{label_commentary} {stop:?}");
         }
     }
 

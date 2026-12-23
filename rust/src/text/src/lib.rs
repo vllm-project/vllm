@@ -22,10 +22,12 @@ pub use lower::{
     EffectiveSampling, PreparedTextRequest, lower_sampling_params, lower_text_request,
     resolve_max_tokens,
 };
+use output::PlainText;
 pub use output::{
     CollectedTextOutput, DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs,
-    DecodedText, DecodedTextEvent, DecodedTokenLogprob, Finished, SampledDelta, TextDecodeOptions,
-    TextOutputStreamExt, TokenAnchor, TokenAttribution,
+    DecodedText, DecodedTextEvent, DecodedTokenLogprob, Finished, SampledDelta, StopMatch,
+    StopStringMatcher, TextDecodeOptions, TextOutputStreamExt, TextStage, TokenAnchor,
+    TokenAttribution,
 };
 pub use request::{Prompt, SamplingParams, TextRequest, normalize_top_k, validate_cache_salt};
 use trait_set::trait_set;
@@ -335,12 +337,24 @@ impl TextLlm {
     /// each sample's incrementally decoded text, in index order.
     pub async fn generate_prepared_n(
         &self,
+        prepared: PreparedTextRequest,
+        n: NonZeroU32,
+    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+        let stages = (0..n.get()).map(|_| PlainText).collect();
+        self.generate_prepared_staged(prepared, n, stages).await
+    }
+
+    /// Like [`Self::generate_prepared_n`], with one of the `n` stages per sample
+    /// processing its text as it is decoded.
+    pub async fn generate_prepared_staged<S: TextStage>(
+        &self,
         PreparedTextRequest {
             text_request,
             generate_request,
         }: PreparedTextRequest,
         n: NonZeroU32,
-    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+        stages: Vec<S>,
+    ) -> Result<Vec<impl Stream<Item = Result<DecodedTextEvent<S::Output>>> + Send + use<S>>> {
         // Like Python's `SamplingParams`, checked against the resolved
         // temperature, after model generation-config defaults. Python raises a
         // positive temperature below 0.01 to 0.01 first, so only zero is greedy.
@@ -352,13 +366,15 @@ impl TextLlm {
         let tokenizer = self.processor.tokenizer();
         Ok(raw_streams
             .into_iter()
-            .map(|raw_stream| {
-                output::decoded_text_event_stream(
+            .zip(stages)
+            .map(|(raw_stream, stage)| {
+                output::staged_text_event_stream(
                     text_request.request_id.clone(),
                     tokenizer.clone(),
                     raw_stream,
                     text_request.decode_options.clone(),
                     text_request.intermediate,
+                    stage,
                 )
             })
             .collect())

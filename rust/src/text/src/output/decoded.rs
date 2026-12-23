@@ -6,7 +6,7 @@ use std::sync::Arc;
 use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tracing::{Level, debug, trace};
+use tracing::{debug, trace};
 use vllm_engine_core_client::AbortCause;
 use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics, StopReason};
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
@@ -20,6 +20,8 @@ use vllm_tokenizer::{DecodedText, DynTokenizer, IncrementalDecoder};
 use super::logprobs::{
     DecodedLogprobs, DecodedPromptLogprobs, decode_position_logprobs, decode_prompt_logprobs,
 };
+use super::stage::{PlainText, TextStage};
+use crate::TextOutputStream;
 use crate::error::Error;
 
 /// Request-neutral options for incremental text decoding.
@@ -90,7 +92,7 @@ impl TextDecodeOptions {
     /// If we are excluding stop strings from output, we need to buffer
     /// the output so that we don't return the beginning of a stop string
     /// when streaming the outputs.
-    fn min_bytes_to_buffer(&self) -> usize {
+    pub(super) fn min_bytes_to_buffer(&self) -> usize {
         match self.include_stop_str_in_output {
             true => 0,
             false => self
@@ -147,10 +149,23 @@ pub struct SampledDelta {
     pub sampling_mask: Option<SamplingMask>,
 }
 
+impl SampledDelta {
+    /// Keep the first `num_tokens` tokens and their rows.
+    fn truncate(&mut self, num_tokens: usize) {
+        self.token_ids.truncate(num_tokens);
+        if let Some(logprobs) = &mut self.logprobs {
+            logprobs.positions.truncate(num_tokens);
+        }
+        if let Some(mask) = &mut self.sampling_mask {
+            mask.rows.truncate(num_tokens);
+        }
+    }
+}
+
 /// Internal decoded-text event emitted before higher-level assistant
-/// adaptation.
+/// adaptation. `T` is the output of the [`TextStage`] that ran on the text.
 #[derive(Debug, Clone, PartialEq)]
-pub enum DecodedTextEvent {
+pub enum DecodedTextEvent<T = DecodedText> {
     /// The request has reached the point where prompt-scoped decoding metadata
     /// is ready.
     Start {
@@ -183,7 +198,7 @@ pub enum DecodedTextEvent {
     ///
     /// When `finished` is `Some`, this is the terminal event for the request.
     TextDelta {
-        decoded: DecodedText,
+        decoded: T,
         sampled: SampledDelta,
         /// Heap-backed because terminal metadata is large and appears once per
         /// request, while every streaming event carries this enum variant.
@@ -222,14 +237,34 @@ impl IncrementalDecoder for TokenOnlyDecoder {
 
 /// Convert the output token stream from the `vllm_llm` layer into incrementally
 /// decoded text.
+pub fn decoded_text_event_stream(
+    request_id: String,
+    tokenizer: DynTokenizer,
+    raw_stream: impl Stream<Item = vllm_llm::Result<GenerateOutput>> + Unpin + Send + 'static,
+    decode_options: TextDecodeOptions,
+    intermediate: bool,
+) -> impl TextOutputStream {
+    staged_text_event_stream(
+        request_id,
+        tokenizer,
+        raw_stream,
+        decode_options,
+        intermediate,
+        PlainText,
+    )
+}
+
+/// Like [`decoded_text_event_stream`], with `stage` processing the text each
+/// event releases.
 #[try_stream]
-pub async fn decoded_text_event_stream(
+pub async fn staged_text_event_stream<S: TextStage>(
     request_id: String,
     tokenizer: DynTokenizer,
     mut raw_stream: impl Stream<Item = vllm_llm::Result<GenerateOutput>> + Unpin,
     mut decode_options: TextDecodeOptions,
     intermediate: bool,
-    mut y: TryYielder<DecodedTextEvent, Error>,
+    mut stage: S,
+    mut y: TryYielder<DecodedTextEvent<S::Output>, Error>,
 ) -> crate::Result<()> {
     let mut decoder: Option<Box<dyn IncrementalDecoder>> = None;
     let mut prompt_token_count = 0_usize;
@@ -312,7 +347,6 @@ pub async fn decoded_text_event_stream(
             &output.token_ids
         };
 
-        let mut decoded = DecodedText::default();
         let mut truncate_output_to = None;
         let mut truncate_tokens_to = None;
         let raw_positions = output.logprobs.as_ref().map(|logprobs| &logprobs.positions[..]);
@@ -355,14 +389,6 @@ pub async fn decoded_text_event_stream(
             }
         }
 
-        // Coalesce output per nonterminal engine update; terminal updates flush below.
-        if intermediate
-            && finish_reason.is_none()
-            && let Some(chunk) = decoder.next_chunk()
-        {
-            decoded.append(chunk);
-        }
-
         let mut new_token_ids = output.token_ids;
         // At a stop-string match, `positions` already ends at the matching token.
         let mut decoded_logprobs =
@@ -401,6 +427,57 @@ pub async fn decoded_text_event_stream(
             if let Some(mut mask) = new_sampling_mask.take() {
                 sampled_sampling_mask.get_or_insert_default().rows.append(&mut mask.rows);
             }
+            if finish_reason.is_none() {
+                continue;
+            }
+            new_token_ids = std::mem::take(&mut sampled_token_ids);
+            decoded_logprobs = sampled_logprobs.take();
+            new_sampling_mask = sampled_sampling_mask.take();
+        }
+        let mut sampled = SampledDelta {
+            timestamp: output.timestamps.last_token_ts,
+            token_ids: new_token_ids,
+            logprobs: decoded_logprobs,
+            sampling_mask: new_sampling_mask,
+        };
+
+        let (decoded, text_len) = if finish_reason.is_some() {
+            // Flush any remaining buffered text.
+            let (last_chunk, full_decoded) = decoder.flush(truncate_output_to)?;
+            let text_len = full_decoded.text.len();
+            trace!(
+                full_text = full_decoded.text,
+                "request finished with terminal decoded text"
+            );
+            let decoded = if intermediate {
+                last_chunk.unwrap_or_default()
+            } else {
+                full_decoded
+            };
+            (decoded, text_len)
+        } else {
+            // Coalesce output per nonterminal engine update.
+            let decoded = decoder.next_chunk().unwrap_or_default();
+            (decoded, decoder.output().len())
+        };
+
+        let (decoded, stage_stop) =
+            stage.process(decoded, sampled.logprobs.as_ref(), finish_reason.is_some());
+        if let Some(stop) = stage_stop {
+            // Tokens of earlier updates are already out, so the cut stays
+            // within this event.
+            let num_sampled = sampled.token_ids.len();
+            let num_cut = stop.token_position.map_or(0, |position| {
+                (output_token_count - 1 - position as usize).min(num_sampled)
+            });
+            sampled.truncate(num_sampled - num_cut);
+            output_token_count -= num_cut;
+            weight_versions.drop_trailing(num_cut);
+            routed_experts.drop_trailing(num_cut)?;
+            sampling_mask_row_count =
+                sampling_mask_row_count.map(|rows| rows.saturating_sub(num_cut));
+            finish_reason = Some(FinishReason::Stop(Some(StopReason::Text(stop.stop_string))));
+            stop_str_matched = true;
         }
 
         if let Some(reason) = finish_reason {
@@ -416,21 +493,6 @@ pub async fn decoded_text_event_stream(
             }
             let weight_versions = std::mem::take(&mut weight_versions).spans();
             let routed_experts = std::mem::take(&mut routed_experts).concat()?;
-            // Flush any remaining buffered text.
-            let (last_chunk, full_decoded) = decoder.flush(truncate_output_to)?;
-            let text_len = full_decoded.text.len();
-            let full_text = tracing::enabled!(Level::TRACE).then(|| full_decoded.text.clone());
-            let decoded = if intermediate {
-                if let Some(chunk) = last_chunk {
-                    decoded.append(chunk);
-                }
-                sampled_token_ids = new_token_ids;
-                sampled_logprobs = decoded_logprobs;
-                sampled_sampling_mask = new_sampling_mask;
-                decoded
-            } else {
-                full_decoded
-            };
 
             debug!(
                 finish_reason = ?reason,
@@ -438,9 +500,6 @@ pub async fn decoded_text_event_stream(
                 output_token_count = output_token_count,
                 "request finished with terminal output"
             );
-            if let Some(full_text) = full_text {
-                trace!(full_text, "request finished with terminal decoded text");
-            }
 
             // Intentionally drop the stream with explicit cause, so that the engine core
             // can distinguish between such normal completion vs an unexpected
@@ -451,12 +510,7 @@ pub async fn decoded_text_event_stream(
 
             y.yield_ok(DecodedTextEvent::TextDelta {
                 decoded,
-                sampled: SampledDelta {
-                    timestamp: output.timestamps.last_token_ts,
-                    token_ids: sampled_token_ids,
-                    logprobs: sampled_logprobs,
-                    sampling_mask: sampled_sampling_mask,
-                },
+                sampled,
                 finished: Some(Box::new(Finished {
                     usage: TokenUsage {
                         prompt_token_count,
@@ -477,19 +531,12 @@ pub async fn decoded_text_event_stream(
             return Ok(());
         }
 
-        if intermediate {
-            y.yield_ok(DecodedTextEvent::TextDelta {
-                decoded,
-                sampled: SampledDelta {
-                    timestamp: output.timestamps.last_token_ts,
-                    token_ids: new_token_ids,
-                    logprobs: decoded_logprobs,
-                    sampling_mask: new_sampling_mask,
-                },
-                finished: None,
-            })
-            .await;
-        }
+        y.yield_ok(DecodedTextEvent::TextDelta {
+            decoded,
+            sampled,
+            finished: None,
+        })
+        .await;
     }
 
     Err(Error::StreamClosedBeforeTerminalOutput { request_id })
@@ -504,7 +551,11 @@ pub async fn decoded_text_event_stream(
 /// characters), the stop string that completes earliest in the text is selected,
 /// so the result matches appending one character at a time. Ties are broken by
 /// stop-list order.
-fn matches_stop_string(stops: &[String], output: &str, new_bytes: usize) -> Option<(usize, usize)> {
+pub(super) fn matches_stop_string(
+    stops: &[String],
+    output: &str,
+    new_bytes: usize,
+) -> Option<(usize, usize)> {
     // We compare byte subslices to avoid utf8 boundary problem
     let output = output.as_bytes();
     let next_off = (output.len() + 1) - new_bytes;
@@ -542,7 +593,7 @@ mod tests {
     use super::*;
     use crate::backend::hf::{HfTextBackend, ResolvedModelFiles};
     use crate::backend::{GenerationConfigMode, TextBackend as _};
-    use crate::output::TextOutputStreamExt as _;
+    use crate::output::{StopMatch, StopStringMatcher, TextOutputStreamExt as _};
 
     /// Helper: run `decoded_text_event_stream` to completion and return the
     /// collected output.
@@ -1257,6 +1308,126 @@ mod tests {
         assert_eq!(output.text, "he");
         assert!(output.finish_reason.is_stop());
         assert_eq!(output.timestamps, timestamps);
+        assert_eq!(
+            *dropped_cause.lock().unwrap(),
+            Some(AbortCause::StopStringMatched)
+        );
+    }
+
+    /// Matches the stop strings on the whole decoded text.
+    struct MatchStops(StopStringMatcher);
+
+    impl TextStage for MatchStops {
+        type Output = DecodedText;
+
+        fn process(
+            &mut self,
+            decoded: DecodedText,
+            _logprobs: Option<&DecodedLogprobs>,
+            finished: bool,
+        ) -> (DecodedText, Option<StopMatch>) {
+            let (mut text, stop) = self.0.push(decoded);
+            if finished {
+                text.append(self.0.flush());
+            }
+            (text, stop)
+        }
+    }
+
+    /// A match in a stage ends the request as a match in the decode loop does,
+    /// with the same text, tokens, rows, usage and finish reason.
+    #[tokio::test]
+    async fn stage_stop_match_ends_the_request_like_a_decoded_one() {
+        let include = |stops| TextDecodeOptions {
+            include_stop_str_in_output: true,
+            ..opts(stops, 0)
+        };
+        for (text, options, expected) in [
+            ("hello world", opts(&["lo w", "world"], 0), "hel"),
+            ("hello world", include(&["lo w", "world"]), "hello w"),
+            // The first match is within `min_tokens`, the second one is not.
+            ("ab-cd-ef", opts(&["-"], 3), "ab-cd"),
+            ("가나다", opts(&["나"], 0), "가"),
+            ("hello", opts(&["lox"], 0), "hello"),
+        ] {
+            let token_ids: Vec<u32> = text.bytes().map(u32::from).collect();
+            for chunk_len in 1..=token_ids.len() {
+                let chunks = token_ids.chunks(chunk_len);
+                let last = chunks.len() - 1;
+                let outputs = chunks.enumerate().map(|(index, chunk)| {
+                    let mut output = GenerateOutput::for_test(
+                        (index == 0).then(|| Arc::from([])),
+                        chunk.to_vec(),
+                        (index == last).then_some(FinishReason::Length),
+                    );
+                    let rows = chunk.iter().map(|&token_id| vec![token_id]).collect();
+                    output.sampling_mask = Some(SamplingMask { rows });
+                    output.logprobs = Some(Logprobs {
+                        positions: (chunk.iter())
+                            .map(|&token_id| PositionLogprobs {
+                                entries: vec![TokenLogprob {
+                                    token_id,
+                                    logprob: -0.25,
+                                    rank: 1,
+                                }],
+                            })
+                            .collect(),
+                    });
+                    output.weight_versions =
+                        WeightVersions::new(Some(index.to_string().into()), chunk.len());
+                    output
+                });
+                let outputs = outputs.collect::<Vec<_>>();
+                let tokenizer: DynTokenizer = Arc::new(TestTokenizer::new());
+
+                let decoded = decoded_text_event_stream(
+                    "test".into(),
+                    tokenizer.clone(),
+                    stream::iter(outputs.clone().into_iter().map(Ok)),
+                    options.clone(),
+                    false,
+                );
+                let staged = staged_text_event_stream(
+                    "test".into(),
+                    tokenizer,
+                    stream::iter(outputs.into_iter().map(Ok)),
+                    TextDecodeOptions::default(),
+                    true,
+                    MatchStops(StopStringMatcher::new(&options).unwrap()),
+                );
+                let staged = staged.collect_output().await.unwrap();
+
+                assert_eq!(staged.text, expected);
+                assert_eq!(staged, decoded.collect_output().await.unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_stop_match_sets_the_abort_cause() {
+        let dropped_cause = Arc::new(Mutex::new(None));
+        let raw_stream = DropRecordingStream {
+            next: Some(Ok(GenerateOutput::for_test(
+                Some(Arc::from([])),
+                ascii_tokens("hello"),
+                None,
+            ))),
+            dropped_cause: Arc::clone(&dropped_cause),
+        };
+
+        let output = staged_text_event_stream(
+            "test".into(),
+            Arc::new(TestTokenizer::new()),
+            raw_stream,
+            TextDecodeOptions::default(),
+            true,
+            MatchStops(StopStringMatcher::new(&opts(&["ll"], 0)).unwrap()),
+        )
+        .collect_output()
+        .await
+        .unwrap();
+
+        assert_eq!(output.text, "he");
         assert_eq!(
             *dropped_cause.lock().unwrap(),
             Some(AbortCause::StopStringMatched)

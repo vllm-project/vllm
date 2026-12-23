@@ -24,7 +24,8 @@ mod pending_logprobs;
 mod structural_tag;
 mod structured;
 
-pub use default::{DefaultChatOutputProcessor, ResolvedParsers};
+pub(crate) use default::parsed_chat_event_stream;
+pub use default::{DefaultChatOutputProcessor, ResolvedParsers, UnifiedParserState};
 pub(crate) use structural_tag::apply_output_grammar;
 
 /// Internal assistant event before final assembly.
@@ -104,7 +105,7 @@ pub type DynChatEventStream = Pin<Box<dyn Stream<Item = Result<ChatEvent>> + Sen
 /// resolution can adjust the request, and then goes through two more phases
 /// once the final prompt token IDs are known: [`Self::initialize`] and
 /// [`Self::build_output_grammar`], in that order, both before
-/// [`Self::process`].
+/// [`Self::into_stage`] or [`Self::process`].
 pub trait ChatOutputProcessor: Send {
     /// Initialize request-scoped parser state from the final prompt token IDs.
     fn initialize(&mut self, _prompt_token_ids: &[u32]) -> Result<()> {
@@ -117,7 +118,16 @@ pub trait ChatOutputProcessor: Send {
         Ok(None)
     }
 
+    /// Whether the stage of [`Self::into_stage`] matches the request's stop
+    /// strings, so that text decoding must not.
+    fn matches_stop_strings(&self) -> bool;
+
+    /// Return the stage that parses the output while it is decoded, and the
+    /// maximum number of tool calls to surface.
+    fn into_stage(self: Box<Self>) -> (UnifiedParserState, Option<usize>);
+
     /// Consume decoded text stream and return the structured chat-event stream.
+    /// The text is final, so no stop strings are matched.
     fn process(self: Box<Self>, decoded: DynDecodedTextEventStream) -> Result<DynChatEventStream>;
 }
 

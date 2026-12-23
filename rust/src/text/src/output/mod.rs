@@ -5,14 +5,18 @@
 
 pub use decoded::{
     DecodedTextEvent, Finished, SampledDelta, TextDecodeOptions, decoded_text_event_stream,
+    staged_text_event_stream,
 };
 pub use logprobs::{
     DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTokenLogprob,
 };
+pub(crate) use stage::PlainText;
+pub use stage::{StopMatch, StopStringMatcher, TextStage};
 pub use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};
 
 mod decoded;
 mod logprobs;
+mod stage;
 
 use std::sync::Arc;
 

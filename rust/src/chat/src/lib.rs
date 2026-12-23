@@ -22,13 +22,13 @@ pub use event::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessage, AssistantMessageExt,
     AssistantToolCall, ChatEvent, ChatTokenUsage, Phase,
 };
-use futures::{StreamExt, TryStreamExt as _};
+use futures::TryStreamExt as _;
 pub use llm_multimodal::MediaContentPart;
 pub use multimodal::{InputAudioFormat, MultimodalRegistry, mm_request_span, mm_timing_layer};
-use output::apply_output_grammar;
 pub use output::{
     ChatOutputProcessor, DefaultChatOutputProcessor, DynChatOutputProcessor, ResolvedParsers,
 };
+use output::{apply_output_grammar, parsed_chat_event_stream};
 pub use parser::reasoning::{
     ReasoningDelta, ReasoningError, ReasoningParser, ReasoningParserRegistry,
 };
@@ -638,12 +638,17 @@ impl ChatLlm {
         let render_start = Instant::now();
         let mm_cache = self.mm_cache_pins();
         let PreparedChatRequest {
-            text_request,
+            mut text_request,
             output_processors,
             prompt_text,
         } = (self.processor)
             .prepare(request, n, self.text.request_processor(), mm_cache.as_ref())
             .await?;
+        if output_processors[0].matches_stop_strings() {
+            text_request.decode_options.stop_strings = None;
+            // A match has to end the request, so parse every update.
+            text_request.intermediate = true;
+        }
         let request_id = text_request.request_id.clone();
         let prepared = self.text.request_processor().prepare(text_request)?;
         METRICS.renderer.observe_request_render_duration(
@@ -652,20 +657,20 @@ impl ChatLlm {
             render_start.elapsed(),
         );
         let sampling = prepared.effective_sampling();
-        let decoded_streams = self.text.generate_prepared_n(prepared, n).await?;
+        let (stages, max_tool_calls): (Vec<_>, Vec<_>) =
+            output_processors.into_iter().map(|processor| processor.into_stage()).unzip();
+        let parsed_streams = self.text.generate_prepared_staged(prepared, n, stages).await?;
 
-        output_processors
+        Ok(parsed_streams
             .into_iter()
-            .zip(decoded_streams)
-            .map(|(output_processor, decoded_stream)| {
+            .zip(max_tool_calls)
+            .map(|(parsed_stream, max_tool_calls)| {
                 let structured_stream =
-                    output_processor.process(decoded_stream.map_err(Error::from).boxed())?;
-                Ok(
-                    ChatEventStream::new(request_id.clone(), sampling, structured_stream)
-                        .with_prompt_text(prompt_text.clone()),
-                )
+                    parsed_chat_event_stream(parsed_stream.map_err(Error::from), max_tool_calls);
+                ChatEventStream::new(request_id.clone(), sampling, structured_stream)
+                    .with_prompt_text(prompt_text.clone())
             })
-            .collect()
+            .collect())
     }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.

@@ -47,6 +47,7 @@ xgrammar-structural-tag.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 bytes.workspace = true
 clap.workspace = true
 expect-test.workspace = true
