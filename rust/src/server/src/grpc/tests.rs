@@ -1516,7 +1516,7 @@ fn tiny_png_bytes() -> Vec<u8> {
 
 /// `mm_hash` of the test PNG on the Qwen2-VL test model (policy
 /// `composite_over_white`), computed from the recipe documented on
-/// `MediaItem.mm_hash` without the worker's hasher.
+/// `ExpandedMedia.mm_hash` without the worker's hasher.
 const TINY_PNG_MM_HASH: &str =
     "content:9c686c296de044f0ff67ecc0a8d0fee99e01c5e42dce03213cde6e2743bb80f8";
 
@@ -1528,15 +1528,16 @@ fn png_media_at_placeholder(
     is_embed: Vec<bool>,
     mm_hash: Option<String>,
 ) -> pb::MediaItem {
-    pb::MediaItem {
-        placeholder: Some(pb::MediaPlaceholder {
+    image_media(
+        pb::media_item::Source::Expanded(pb::ExpandedMedia {
+            source: Some(pb::expanded_media::Source::RawBytes(tiny_png_bytes())),
             offset: offset as u64,
             length: length as u64,
             is_embed,
+            mm_hash,
         }),
-        mm_hash,
-        ..image_media(pb::media_item::Source::RawBytes(tiny_png_bytes()), "")
-    }
+        "",
+    )
 }
 
 /// A token-ID prompt with `media` that asks for its prompt token IDs and media
@@ -1598,35 +1599,6 @@ async fn generate_on_multimodal_engine(
     engine_task.await.expect("engine task");
     server_task.abort();
     (prompt_info, token_ids, features)
-}
-
-/// A multimodal model advertises media placeholders on `ModelInfo`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn multimodal_model_advertises_media_placeholder() {
-    let (inference_service, control_service, engine_health, _engine_task) =
-        setup_grpc_service_with_backend(
-            b"engine-grpc-media-placeholder-capability",
-            default_stream_output_specs(),
-            multimodal_backend(),
-            |_| {},
-        )
-        .await;
-    let (channel, server_task) = start_grpc_test_server(
-        inference_service,
-        control_service,
-        engine_health,
-        tokio_util::sync::CancellationToken::new(),
-    )
-    .await;
-    let model = ControlClient::new(channel)
-        .get_model_info(pb::GetModelInfoRequest {})
-        .await
-        .expect("get model info")
-        .into_inner();
-    assert!(model.supports_multimodal);
-    assert!(model.supports_media_placeholder);
-    server_task.abort();
 }
 
 /// Raw images at caller-expanded placeholders keep `token_ids` untouched,
@@ -3480,7 +3452,6 @@ async fn control_reports_server_and_model_info() {
     assert!(model.supports_text_input);
     assert!(model.supports_token_ids_input);
     assert!(!model.supports_multimodal);
-    assert!(!model.supports_media_placeholder);
     assert!(model.reasoning_parser.is_empty());
     assert!(model.tool_call_parser.is_empty());
 
