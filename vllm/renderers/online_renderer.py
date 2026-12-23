@@ -76,7 +76,9 @@ if TYPE_CHECKING:
 
 
 class _SupportsChatParams(Protocol):
-    def build_chat_params(self) -> RawChatParams: ...
+    def build_chat_params(
+        self, *, tools: list[dict[str, Any]] | None = None
+    ) -> RawChatParams: ...
 
 
 class _ChatRequest(_SupportsChatParams, Protocol):
@@ -255,7 +257,7 @@ class OnlineRenderer:
 
     @property
     def chat_template_config(self) -> ChatTemplateConfig:
-        return self.renderer.chat_template_config or ChatTemplateConfig()
+        return self.renderer.chat_template_config
 
     def warmup(self) -> None:
         self.renderer.warmup()
@@ -266,9 +268,7 @@ class OnlineRenderer:
         tool_dicts: list[dict[str, Any]] | None = None,
     ) -> ChatParams:
         return self.renderer.resolve_chat_params(
-            request.build_chat_params(),
-            template_kwargs={"tools": tool_dicts} if tool_dicts is not None else None,
-            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
+            request.build_chat_params(tools=tool_dicts)
         )
 
     def get_chat_response_role(
@@ -902,25 +902,22 @@ class OnlineRenderer:
             messages,
             enable_prompt_token_ids=self.enable_prompt_token_ids,
         )
+        cache_salt = getattr(request, "cache_salt", None)
         if reuse_ids:
             # Decode-side token reuse: feed the forwarded ids straight to the
             # engine, skipping templating and tokenization. ``messages`` are not
             # tokenized, so conversation is empty. The adjust_request tail below
             # still runs.
             conversation: list[ConversationMessage] = []
-            engine_input = tokens_input(
-                reuse_ids, cache_salt=getattr(request, "cache_salt", None)
-            )
+            engine_input = tokens_input(reuse_ids, cache_salt=cache_salt)
         else:
             (conversation,), (engine_input,) = await renderer.render_chat_async(
                 [messages],
                 chat_params,
                 tok_params,
-                prompt_extras={
-                    k: v
-                    for k in ("mm_processor_kwargs", "cache_salt")
-                    if (v := getattr(request, k, None)) is not None
-                },
+                prompt_extras=(
+                    {"cache_salt": cache_salt} if cache_salt is not None else None
+                ),
                 skip_mm_cache=skip_mm_cache,
             )
 

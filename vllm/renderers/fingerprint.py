@@ -306,10 +306,8 @@ def _builtin_chat_template(renderer: "BaseRenderer[Any]") -> str | None:
 def _flags(
     renderer: "BaseRenderer[Any]", settings: RenderFingerprintSettings
 ) -> dict[str, Any]:
-    from vllm.renderers.chat_utils import ChatTemplateConfig
-
     # The template settings as the renderer applies them.
-    template = renderer.chat_template_config or ChatTemplateConfig()
+    template = renderer.chat_template_config
     model_config = renderer.model_config
     mm_config = model_config.multimodal_config
     language_model_only = bool(mm_config and mm_config.language_model_only)

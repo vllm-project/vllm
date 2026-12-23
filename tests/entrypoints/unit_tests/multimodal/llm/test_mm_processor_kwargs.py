@@ -261,56 +261,20 @@ def test_preprocess_cmpl_keeps_prompt_mm_processor_kwargs_when_no_override(
     )
 
 
-def test_preprocess_chat_applies_mm_processor_kwargs_to_renderer() -> None:
-    llm = _make_mock_llm()
-    mm_processor_kwargs = {"num_crops": 8}
-    messages: list[list[ChatCompletionMessageParam]] = [
-        [{"role": "user", "content": "Describe this image."}]
-    ]
-
-    renderer = Mock(chat_template_config=ChatTemplateConfig())
-    renderer.tokenizer = object()
-    renderer.default_chat_tok_params = Mock()
-    renderer.default_chat_tok_params.with_kwargs.return_value = "tok-params"
-    renderer.render_chat.return_value = (messages, ["engine-input"])
-    llm.renderer = renderer
-
-    outputs = llm._preprocess_chat(
-        messages,
-        ChatParams(mm_processor_kwargs=mm_processor_kwargs),
-    )
-
-    assert outputs == ["engine-input"]
-    call_args = renderer.render_chat.call_args
-    assert call_args.args[0] == messages
-    assert call_args.args[1].mm_processor_kwargs == mm_processor_kwargs
-    assert call_args.args[2] == "tok-params"
-    assert call_args.kwargs["prompt_extras"] == {
-        "mm_processor_kwargs": mm_processor_kwargs
-    }
-
-
-def test_preprocess_chat_omits_mm_processor_kwargs_when_no_override() -> None:
+@pytest.mark.parametrize("mm_processor_kwargs", [None, {"num_crops": 8}])
+def test_preprocess_chat_passes_processor_kwargs_in_chat_params(mm_processor_kwargs):
     llm = _make_mock_llm()
     messages: list[list[ChatCompletionMessageParam]] = [
         [{"role": "user", "content": "Describe this image."}]
     ]
-
-    renderer = Mock(chat_template_config=ChatTemplateConfig())
-    renderer.tokenizer = object()
-    renderer.default_chat_tok_params = Mock()
+    renderer = Mock()
     renderer.default_chat_tok_params.with_kwargs.return_value = "tok-params"
     renderer.render_chat.return_value = (messages, ["engine-input"])
     llm.renderer = renderer
+    params = ChatParams(mm_processor_kwargs=mm_processor_kwargs)
 
-    outputs = llm._preprocess_chat(messages, ChatParams())
-
-    assert outputs == ["engine-input"]
-    call_args = renderer.render_chat.call_args
-    assert call_args.args[0] == messages
-    assert call_args.args[1].mm_processor_kwargs is None
-    assert call_args.args[2] == "tok-params"
-    assert call_args.kwargs["prompt_extras"] is None
+    assert llm._preprocess_chat(messages, params) == ["engine-input"]
+    renderer.render_chat.assert_called_once_with(messages, params, "tok-params")
 
 
 def test_preprocess_chat_defaults_add_special_tokens_to_false() -> None:

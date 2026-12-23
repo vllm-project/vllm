@@ -36,6 +36,10 @@ class TestChatTemplateConfigSource:
         with pytest.raises(VLLMValidationError, match="not a valid chat template type"):
             ChatTemplateConfig(chat_template={"default": "Hello"})
 
+    def test_invalid_nested_default_raises_at_startup(self) -> None:
+        with pytest.raises(VLLMValidationError, match="not a valid chat template type"):
+            ChatTemplateConfig(default_chat_template_kwargs={"chat_template": {}})
+
     def test_missing_template_file_raises_with_filename(self, tmp_path: Path) -> None:
         template = tmp_path / "missing.jinja"
         with pytest.raises(FileNotFoundError) as exc:
@@ -67,14 +71,18 @@ class TestChatTemplateConfigReasoningEffortMap:
 class TestResolveOfflineChatTemplateConfig:
     """Resolve startup templates and preserve their source across config reuse."""
 
-    def test_nested_plain_text_is_not_a_path(self) -> None:
+    def test_nested_template_path_overrides_legacy_template(self, tmp_path: Path):
+        template = tmp_path / "template.jinja"
+        template.write_text("Hello")
         config = ChatTemplateConfig(
-            default_chat_template_kwargs={"chat_template": "Hello"}
+            default_chat_template_kwargs={"chat_template": str(template)}
         )
-        resolved = ChatTemplateConfig.resolve_offline_chat_template_config(config)
+        resolved = ChatTemplateConfig.resolve_offline_chat_template_config(
+            config, legacy_chat_template="{{ legacy }}"
+        )
         assert resolved is not None
-        assert resolved.chat_template is None
-        assert resolved.default_chat_template_kwargs == {"chat_template": "Hello"}
+        assert resolved.chat_template == "Hello"
+        assert resolved.default_chat_template_kwargs == {}
 
     def test_missing_template_string_still_raises(self, tmp_path: Path) -> None:
         config = ChatTemplateConfig(chat_template=str(tmp_path / "missing.jinja"))

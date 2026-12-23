@@ -4,6 +4,9 @@
 import pytest
 
 from vllm.config.multimodal import MultiModalConfig
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.params import RawChatParams
 
@@ -76,37 +79,41 @@ class TestResolveChatParamsMediaIOKwargs:
         "defaults",
         [
             {},
-            {"template_kwargs": {"tools": []}},
-            {"mm_processor_kwargs": {"crop": True}},
+            {"tools": []},
+            {"mm_processor_kwargs": {"image": {"crop": None}, "detail": "auto"}},
         ],
-        ids=["none", "template", "processor"],
+        ids=["none", "tools", "processor"],
     )
     def test_video_request_drops_only_startup_options(
         self, make_renderer, defaults
     ) -> None:
         request = RawChatParams(
-            media_io_kwargs={"video": {"num_frames": 8, "max_width": 512}}
+            media_io_kwargs={"video": {"num_frames": 8, "max_width": 512}},
+            **defaults,
         )
-        resolved = make_renderer().resolve_chat_params(request, **defaults)
+        renderer = make_renderer()
+        params = request.resolve(renderer.chat_template_config)
+        assert params.media_io_kwargs == request.media_io_kwargs
+        assert params.mm_processor_kwargs == request.mm_processor_kwargs
 
+        resolved = renderer.resolve_chat_params(request)
+        assert resolved.mm_processor_kwargs == request.mm_processor_kwargs
         assert resolved.media_io_kwargs == {"video": {"num_frames": 8}}
         assert request.media_io_kwargs == {"video": {"num_frames": 8, "max_width": 512}}
 
 
-class TestResolveChatParamsMMProcessorKwargs:
-    """Request overrides and processor defaults are merged recursively."""
-
-    def test_mm_processor_kwargs_forwarded_when_unset(self, make_renderer) -> None:
-        renderer = make_renderer()
-        resolved = renderer.resolve_chat_params(
-            RawChatParams(), mm_processor_kwargs={"foo": 1}
-        )
-        assert resolved.mm_processor_kwargs == {"foo": 1}
-
-    def test_mm_processor_kwargs_explicit_not_clobbered(self, make_renderer) -> None:
-        renderer = make_renderer()
-        resolved = renderer.resolve_chat_params(
-            RawChatParams(mm_processor_kwargs={"image": {"size": 2}}),
-            mm_processor_kwargs={"image": {"size": 1, "crop": True}},
-        )
-        assert resolved.mm_processor_kwargs == {"image": {"size": 2, "crop": True}}
+@pytest.mark.parametrize(
+    ("request_cls", "payload"),
+    [
+        (ChatCompletionRequest, {"messages": [{"role": "user", "content": "Hi"}]}),
+        (ResponsesRequest, {"input": "Hi"}),
+        (TokenizeChatRequest, {"messages": [{"role": "user", "content": "Hi"}]}),
+    ],
+)
+def test_request_forwards_tools_and_processor_kwargs(request_cls, payload):
+    processor = {"image": {"size": 2}}
+    tools = [{"type": "function", "function": {"name": "weather"}}]
+    request = request_cls(model="test-model", mm_processor_kwargs=processor, **payload)
+    raw = request.build_chat_params(tools=tools)
+    assert raw.tools == tools
+    assert raw.mm_processor_kwargs == processor

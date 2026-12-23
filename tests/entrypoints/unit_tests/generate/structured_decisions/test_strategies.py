@@ -104,7 +104,7 @@ from vllm.outputs import (
     PoolingRequestOutput,
     RequestOutput,
 )
-from vllm.renderers import BaseRenderer
+from vllm.renderers import BaseRenderer, ChatParams
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
@@ -260,7 +260,7 @@ def test_next_token_takes_images_when_the_model_does(qwen, multimodal):
 
 def _prompt_renderer(tokenizer):
     renderer = SimpleNamespace(
-        chat_template_config=None, get_tokenizer=lambda: tokenizer
+        chat_template_config=ChatTemplateConfig(), get_tokenizer=lambda: tokenizer
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     return renderer
@@ -1795,12 +1795,14 @@ def knowline_tokenizer():
     return get_tokenizer("Qwen/Qwen3.5-0.8B")
 
 
-def render_knowline(tok, state, questions, cutoff=3000, **kwargs):
+def render_knowline(tok, state, questions, cutoff=3000, chat_template=None, **kwargs):
     return knowline.render_prompts(
         tok,
         state,
         questions,
-        template_kwargs={**KNOWLINE_KW, **kwargs},
+        chat_params=ChatParams(
+            chat_template=chat_template, chat_template_kwargs={**KNOWLINE_KW, **kwargs}
+        ),
         twice_max_tokens=cutoff,
     )
 
@@ -1934,7 +1936,8 @@ def test_knowline_confidence_and_score_legend():
 
 def test_knowline_label_vocabulary(knowline_tokenizer):
     tok = knowline_tokenizer
-    labels, ids = knowline.discover_labels(tok, KNOWLINE_KW)
+    params = ChatParams(chat_template_kwargs=KNOWLINE_KW)
+    labels, ids = knowline.discover_labels(tok, params)
     assert len(set(ids)) == len(labels) == 255
     assert labels[:26] == list(string.ascii_uppercase)
     assert labels[-1] == "JU"
@@ -1946,7 +1949,7 @@ def test_knowline_label_vocabulary(knowline_tokenizer):
             token,
         ]
     with pytest.raises(ValueError, match="single-token labels.*needs 703"):
-        knowline.discover_labels(tok, KNOWLINE_KW, n=703)
+        knowline.discover_labels(tok, params, n=703)
 
 
 def test_knowline_text_part_with_null_image_url(knowline_tokenizer):

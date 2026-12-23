@@ -4,6 +4,7 @@
 import numpy as np
 import pytest
 
+from vllm.entrypoints.common.offline import OfflineInferenceMixin
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from vllm.renderers.hf import HfRenderer
@@ -92,13 +93,13 @@ class TestResolveChatParamsReasoningEffort:
 
     @pytest.mark.parametrize(("effort", "expected"), [(None, "low"), ("high", "high")])
     def test_top_level_effort_overrides_template_effort_when_set(
-        self, make_renderer, effort: str | None, expected: str
+        self, effort: str | None, expected: str
     ) -> None:
         request = RawChatParams(
             reasoning_effort=effort,
             chat_template_kwargs={"reasoning_effort": "low"},
         )
-        resolved = make_renderer().resolve_chat_params(request)
+        resolved = request.resolve(ChatTemplateConfig())
 
         kwargs = resolved.get_apply_chat_template_kwargs()
         assert kwargs["reasoning_effort"] == expected
@@ -110,53 +111,63 @@ class TestResolveChatParamsTemplate:
     """Request template beats config template; config fills `None`."""
 
     @pytest.mark.parametrize(
-        "requested, server, nested, expected",
+        "requested, nested, expected",
         [
-            ("request", "server", "nested", "request"),
-            ("request", "server", {}, "request"),
-            ("", "server", "nested", ""),
-            (None, "server", "nested", "nested"),
-            (None, "server", "auto", "server"),
-            (None, "server", None, "server"),
-            (None, None, "nested", "nested"),
-            (None, None, None, None),
+            ("request", "nested", "request"),
+            ("request", {}, "request"),
+            ("", "nested", ""),
+            (None, "nested", "nested"),
+            (None, "auto", None),
+            (None, None, None),
         ],
     )
-    def test_chat_template_precedence(
-        self, make_renderer, requested, server, nested, expected
-    ):
-        renderer = make_renderer(
-            chat_template_config=ChatTemplateConfig(chat_template=server)
-        )
-        kwargs = {"chat_template": nested, "foo": "bar"}
+    def test_resolve_template_and_kwargs(self, requested, nested, expected):
+        kwargs = {"chat_template": nested, "foo": "bar", "mode": "auto"}
         request = RawChatParams(chat_template=requested, chat_template_kwargs=kwargs)
-        params = renderer.resolve_chat_params(request)
+        assert request.resolve_template_and_kwargs() == (expected, {"foo": "bar"})
+        assert kwargs == {"chat_template": nested, "foo": "bar", "mode": "auto"}
+
+    @pytest.mark.parametrize(
+        "requested, nested, expected",
+        [
+            ("", "nested", ""),
+            (None, "nested", "nested"),
+            (None, "auto", "server"),
+            (None, None, "server"),
+        ],
+    )
+    def test_request_before_server_default(self, requested, nested, expected):
+        config = ChatTemplateConfig(chat_template="server")
+        request = RawChatParams(
+            chat_template=requested, chat_template_kwargs={"chat_template": nested}
+        )
+        params = request.resolve(config)
         assert params.chat_template == expected
-        assert params.chat_template_kwargs == {"foo": "bar"}
-        applied = params.get_apply_chat_template_kwargs()
-        if expected is None:
-            assert "chat_template" not in applied
-        else:
-            assert applied["chat_template"] == expected
-        assert kwargs == {"chat_template": nested, "foo": "bar"}
+        assert params.get_apply_chat_template_kwargs()["chat_template"] == expected
+        assert "chat_template" not in params.chat_template_kwargs
 
     @pytest.mark.parametrize("template", [None, "", "server"])
-    def test_nested_default_template_is_fallback(self, make_renderer, template):
+    def test_nested_default_template_is_fallback(self, template):
         defaults = {"chat_template": "nested", "foo": "bar"}
         config = ChatTemplateConfig(
             chat_template=template, default_chat_template_kwargs=defaults
         )
-        renderer = make_renderer(chat_template_config=config)
-        params = renderer.resolve_chat_params(RawChatParams())
-        assert params.chat_template == ("nested" if template is None else template)
+        assert config.chat_template == ("nested" if template is None else template)
+        assert config.default_chat_template_kwargs == {"foo": "bar"}
+        params = config.to_chat_params()
+        assert params.chat_template == config.chat_template
         assert params.chat_template_kwargs == {"foo": "bar"}
         assert defaults == {"chat_template": "nested", "foo": "bar"}
 
-    def test_invalid_nested_template_rejected(self, make_renderer):
-        renderer = make_renderer()
+    @pytest.mark.parametrize("template", [None, "{{ messages }}"])
+    def test_resolved_params_reject_nested_template(self, template):
+        with pytest.raises(ValueError, match="chat_template"):
+            ChatParams(chat_template_kwargs={"chat_template": template})
+
+    def test_invalid_nested_template_rejected(self):
         request = RawChatParams(chat_template_kwargs={"chat_template": {}})
         with pytest.raises(VLLMValidationError, match="not a valid chat template type"):
-            renderer.resolve_chat_params(request)
+            request.resolve(ChatTemplateConfig())
 
 
 class TestResolveChatParamsContentFormat:
@@ -170,48 +181,38 @@ class TestResolveChatParamsContentFormat:
             ("string", "openai", "openai"),
         ],
     )
-    def test_content_format_precedence(
-        self, make_renderer, configured, requested, expected
-    ) -> None:
-        renderer = make_renderer(
-            chat_template_config=ChatTemplateConfig(
-                chat_template_content_format=configured
-            )
-        )
-        resolved = renderer.resolve_chat_params(
-            RawChatParams(chat_template_content_format=requested)
-        )
+    def test_content_format_precedence(self, configured, requested, expected) -> None:
+        config = ChatTemplateConfig(chat_template_content_format=configured)
+        resolved = RawChatParams(chat_template_content_format=requested).resolve(config)
         assert resolved.chat_template_content_format == expected
 
-    def test_invalid_request_format_rejected(self, make_renderer) -> None:
-        renderer = make_renderer()
+    def test_invalid_request_format_rejected(self) -> None:
         params = RawChatParams(chat_template_content_format="invalid")
         with pytest.raises(ValueError, match="chat_template_content_format"):
-            renderer.resolve_chat_params(params)
+            params.resolve(ChatTemplateConfig())
 
 
 class TestResolveChatParamsTemplateKwargs:
-    """Request kwargs override resolver kwargs and config defaults when set."""
+    """Request kwargs take precedence over caller-provided tools and server defaults."""
 
-    def test_implicit_flags_do_not_change_template_kwargs(self, make_renderer) -> None:
-        request = RawChatParams(chat_template_kwargs=None)
-        resolved = make_renderer().resolve_chat_params(request)
+    def test_implicit_flags_do_not_change_template_kwargs(self) -> None:
+        resolved = RawChatParams().resolve(ChatTemplateConfig())
 
         assert isinstance(resolved, ChatParams)
         assert resolved.chat_template_kwargs == {}
         assert resolved.add_generation_prompt is True
         assert resolved.continue_final_message is False
         kwargs = resolved.get_apply_chat_template_kwargs()
+        assert "chat_template" not in kwargs
         assert "add_generation_prompt" not in kwargs
         assert "continue_final_message" not in kwargs
 
-    def test_flags_use_merged_kwargs(self, make_renderer) -> None:
+    def test_flags_use_merged_kwargs(self) -> None:
         defaults = {"add_generation_prompt": True, "continue_final_message": True}
         config = ChatTemplateConfig(default_chat_template_kwargs=defaults)
-        renderer = make_renderer(chat_template_config=config)
         overrides = {"add_generation_prompt": False, "continue_final_message": None}
         request = RawChatParams(chat_template_kwargs=overrides)
-        resolved = renderer.resolve_chat_params(request)
+        resolved = request.resolve(config)
 
         assert resolved.add_generation_prompt is False
         assert resolved.continue_final_message is True
@@ -220,39 +221,39 @@ class TestResolveChatParamsTemplateKwargs:
         assert kwargs["continue_final_message"] is True
         assert overrides["continue_final_message"] is None
 
-    def test_template_kwargs_precedence(self, make_renderer) -> None:
-        renderer = make_renderer(
-            chat_template_config=ChatTemplateConfig(
-                default_chat_template_kwargs={"a": "server", "b": "server"}
-            )
+    @pytest.mark.parametrize(
+        "requested, tools, expected",
+        [
+            (None, None, [{"name": "server"}]),
+            (None, [{"name": "caller"}], [{"name": "caller"}]),
+            (None, [], []),
+            ([{"name": "request"}], [], [{"name": "request"}]),
+            ([], [{"name": "caller"}], []),
+        ],
+    )
+    def test_tools_precedence(self, requested, tools, expected):
+        config = ChatTemplateConfig(
+            default_chat_template_kwargs={"tools": [{"name": "server"}]}
         )
-        resolved = renderer.resolve_chat_params(
-            RawChatParams(chat_template_kwargs={"c": "request"}),
-            template_kwargs={"b": "resolver", "c": "resolver"},
-        )
-        assert resolved.chat_template_kwargs == {
-            "a": "server",
-            "b": "resolver",
-            "c": "request",
-        }
+        raw = RawChatParams(chat_template_kwargs={"tools": requested}, tools=tools)
+        resolved = raw.resolve(config)
+        assert resolved.chat_template_kwargs == {"tools": expected}
 
-    @pytest.mark.parametrize("template", [None, "{{ messages }}"])
-    def test_template_kwargs_reject_chat_template(self, make_renderer, template):
-        renderer = make_renderer()
-        with pytest.raises(ValueError, match="template_kwargs.*chat_template"):
-            renderer.resolve_chat_params(
-                RawChatParams(), template_kwargs={"chat_template": template}
-            )
+    def test_explicit_offline_tools_override_template_kwargs(self, make_renderer):
+        llm = OfflineInferenceMixin()
+        llm.renderer = make_renderer()
+        kwargs = {"tools": [{"name": "nested"}]}
+        params = llm._resolve_chat_params(chat_template_kwargs=kwargs, tools=[])
+        assert params.chat_template_kwargs["tools"] == []
+        assert kwargs == {"tools": [{"name": "nested"}]}
 
-    def test_array_kwarg_overrides_config_default(self, make_renderer) -> None:
-        renderer = make_renderer(
-            chat_template_config=ChatTemplateConfig(
-                default_chat_template_kwargs={"suffix": ["default"]}
-            )
+    def test_array_kwarg_overrides_config_default(self) -> None:
+        config = ChatTemplateConfig(
+            default_chat_template_kwargs={"suffix": ["default"]}
         )
         suffix = np.array(["explicit", "override"])
-        resolved = renderer.resolve_chat_params(
-            RawChatParams(chat_template_kwargs={"suffix": suffix})
+        resolved = RawChatParams(chat_template_kwargs={"suffix": suffix}).resolve(
+            config
         )
         assert resolved.chat_template_kwargs["suffix"] is suffix
 
@@ -262,24 +263,20 @@ class TestResolveChatParamsTemplateKwargs:
         ids=["none_inherits", "false_overrides"],
     )
     def test_request_thinking_flag_overrides_default_when_set(
-        self, make_renderer, value: bool | None, expected: bool
+        self, value: bool | None, expected: bool
     ) -> None:
-        renderer = make_renderer(
-            chat_template_config=ChatTemplateConfig(
-                default_chat_template_kwargs={"enable_thinking": True}
-            )
+        config = ChatTemplateConfig(
+            default_chat_template_kwargs={"enable_thinking": True}
         )
-        resolved = renderer.resolve_chat_params(
-            RawChatParams(chat_template_kwargs={"enable_thinking": value})
-        )
+        raw = RawChatParams(chat_template_kwargs={"enable_thinking": value})
+        resolved = raw.resolve(config)
         assert resolved.chat_template_kwargs["enable_thinking"] is expected
 
     @pytest.mark.parametrize("value", [None, "auto"])
     def test_unset_request_kwarg_dropped_without_defaults(
-        self, make_renderer, value: str | None
+        self, value: str | None
     ) -> None:
-        renderer = make_renderer()
-        resolved = renderer.resolve_chat_params(
-            RawChatParams(chat_template_kwargs={"mode": value})
+        resolved = RawChatParams(chat_template_kwargs={"mode": value}).resolve(
+            ChatTemplateConfig()
         )
         assert resolved.chat_template_kwargs == {}

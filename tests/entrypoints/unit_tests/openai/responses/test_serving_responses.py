@@ -95,7 +95,9 @@ pytestmark = pytest.mark.skip_global_cleanup
 def _mock_responses_renderer(
     *, chat_template_config: ChatTemplateConfig | None = None, **kwargs
 ) -> MagicMock:
-    renderer = MagicMock(chat_template_config=chat_template_config, **kwargs)
+    renderer = MagicMock(
+        chat_template_config=chat_template_config or ChatTemplateConfig(), **kwargs
+    )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     return renderer
 
@@ -533,7 +535,9 @@ async def _render_responses_with_reuse(
 ):
     online_renderer = OnlineRenderer(
         model_config=MockModelConfig(),
-        renderer=MagicMock(chat_template_config=None, is_mistral_tokenizer=False),
+        renderer=MagicMock(
+            chat_template_config=ChatTemplateConfig(), is_mistral_tokenizer=False
+        ),
         request_logger=None,
     )
     online_renderer.renderer.config.kv_transfer_config = KVTransferConfig(

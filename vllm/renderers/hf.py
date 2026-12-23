@@ -844,11 +844,10 @@ def resolve_chat_template_kwargs(
     chat_template_kwargs: dict[str, Any],
     raise_on_unexpected: bool = True,
 ) -> dict[str, Any]:
-    # We exclude chat_template from kwargs here, because
-    # chat template has been already resolved at this stage
     unexpected_vars = {"chat_template", "tokenize"}
-    if raise_on_unexpected and (
-        unexpected_in_kwargs := unexpected_vars & chat_template_kwargs.keys()
+    unexpected_in_kwargs = unexpected_vars & chat_template_kwargs.keys()
+    if unexpected_in_kwargs and (
+        raise_on_unexpected or "chat_template" in unexpected_in_kwargs
     ):
         raise ValueError(
             "Found unexpected chat template kwargs from request: "
@@ -1189,10 +1188,9 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self, tools: list[dict[str, Any]] | None = None
     ) -> str | None:
         """Resolve the configured HF template for the given tool definitions."""
-        config = self.chat_template_config
         return resolve_chat_template(
             self.get_tokenizer(),
-            config.chat_template if config is not None else None,
+            self.chat_template_config.chat_template,
             tools,
             model_config=self.model_config,
         )
