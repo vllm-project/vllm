@@ -87,6 +87,20 @@ Draft sampling defaults to `greedy`; set `draft_sample_method` to
 Set `enable_adaptive_verification` to `true` in the speculative config to
 enable [adaptive verification](adaptive_verification.md).
 
+## KV-sharing fast prefill with auxiliary hidden states
+
+On targets that support both KV-sharing fast prefill and auxiliary hidden
+states, add `--kv-sharing-fast-prefill` to a DFlash or EAGLE3 deployment
+that drafts from those states. For example, Gemma 4 keeps every prompt
+token through the last requested layer. Subsequent KV-sharing layers run
+only on rows that need logits. Requesting the last layer leaves no work
+to skip.
+
+Speculators that need final hidden states for every prompt token remain
+incompatible with fast prefill. Batches with active LoRA adapters, sharded
+decode context, multimodal attention ranges or breakable piecewise CUDA
+graphs use regular prefill. Gemma 4 requires a single pipeline stage.
+
 ## Custom Speculators (Experimental)
 
 You can plug in your own speculator by registering it as a speculative method

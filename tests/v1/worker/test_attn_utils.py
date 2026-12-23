@@ -30,12 +30,14 @@ from tests.v1.core.utils import (
     new_kv_cache_group,
     new_kv_cache_spec,
 )
-from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+from vllm.model_executor.layers.attention import Attention
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
 from vllm.utils import host_memory
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, MultipleOf
+from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -646,7 +648,7 @@ def test_dsv41_sparse_builders_keep_varlen_decode_graphs_only(
     )
 
 
-def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyPatch):
+def test_get_kv_sharing_fast_prefill_eligible_layers():
     """Fast prefill applies to the contiguous suffix of KV-sharing layers.
 
     Draft-model layers register after the target model's and may share KV, so
@@ -657,16 +659,24 @@ def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyP
         layer_names: list[str],
         shared: dict[str, str],
         draft_layer_names: set[str] | None = None,
+        full_prefill: str | None = None,
+        enabled: bool = True,
+        draft_layer: str | None = None,
     ) -> set[str]:
-        monkeypatch.setattr(
-            attn_utils,
-            "get_layers_from_vllm_config",
-            lambda *a, **k: {name: None for name in layer_names},
-        )
-        monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda *a: shared)
-        vllm_config = SimpleNamespace(
-            cache_config=SimpleNamespace(kv_sharing_fast_prefill=True)
-        )
+        vllm_config = VllmConfig()
+        vllm_config.cache_config.kv_sharing_fast_prefill = enabled
+        with set_current_vllm_config(vllm_config):
+            for name in layer_names:
+                layer = Attention(
+                    num_heads=8,
+                    head_size=64,
+                    scale=1.0,
+                    prefix=name,
+                    attn_backend=TritonAttentionBackend,
+                    kv_sharing_target_layer_name=shared.get(name),
+                )
+                layer.requires_full_prefill = name == full_prefill
+                layer.is_draft_layer = name == draft_layer
         return attn_utils.get_kv_sharing_fast_prefill_eligible_layers(
             vllm_config, draft_layer_names
         )
@@ -694,22 +704,19 @@ def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyP
         draft_layer_names={"d0", "d1"},
     ) == {"t2", "t3"}
 
-    # Feature flag off: nothing is eligible even with sharing layers.
-    monkeypatch.setattr(
-        attn_utils, "get_layers_from_vllm_config", lambda *a, **k: {"t0": None}
-    )
-    monkeypatch.setattr(
-        attn_utils, "get_shared_kv_cache_layers", lambda *a: {"t0": "t0"}
-    )
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False)
-    )
-    assert attn_utils.get_kv_sharing_fast_prefill_eligible_layers(vllm_config) == set()
+    # A capture needs all rows through that layer, even if it shares KV.
+    names = ["t0", "t1", "t2", "t3", "d0"]
+    shared = {"t1": "t0", "t2": "t0", "t3": "t0", "d0": "t0"}
+    assert check(names, shared, {"d0"}, full_prefill="t2") == {"t3"}
+    assert check(names, shared, draft_layer="d0", full_prefill="t2") == {"t3"}
+    assert check(names, shared, {"d0"}, full_prefill="t3") == set()
+    assert check(names, shared, enabled=False) == set()
 
 
-def test_fast_prefill_skips_lora_batches():
-    """LoRA batches fall back, and subsequent base batches still use fast prefill."""
-    manager = MagicMock(device="cpu")
+@pytest.mark.parametrize("breakable", [False, True])
+def test_fast_prefill_skips_lora_and_breakable_graphs(breakable: bool):
+    """Only batches whose decoder can gather logits rows use fast prefill."""
+    manager = MagicMock(device="cpu", use_breakable_cg=breakable)
     manager.dispatch.return_value = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=4, num_reqs=None
     )
@@ -731,7 +738,7 @@ def test_fast_prefill_skips_lora_batches():
             num_active_loras=num_active_loras,
         )
 
-        if num_active_loras:
+        if num_active_loras or breakable:
             assert metadata is None
             manager.dispatch.assert_not_called()
         else:
@@ -1413,8 +1420,6 @@ def test_kernel_block_table_sized_for_pcp_local_rows(
 ):
     """Each prefill can occupy up to two rows per PCP rank."""
     from transformers import DeepseekV3Config
-
-    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 
     DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"]).save_pretrained(tmp_path)
     vllm_config = create_vllm_config(

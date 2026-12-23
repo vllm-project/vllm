@@ -2348,12 +2348,11 @@ class VllmConfig:
             if (
                 self.speculative_config is not None
                 and self.speculative_config.uses_target_hidden_states
+                and not self.speculative_config.uses_aux_hidden_states
             ):
                 raise ValueError(
-                    "Fast prefill optimization for KV sharing is not "
-                    "compatible with EAGLE as EAGLE requires correct logits "
-                    "for all tokens while fast prefill gives incorrect logits "
-                    "for prompt tokens."
+                    "--kv-sharing-fast-prefill cannot provide final hidden "
+                    "states for every prompt token to the speculator."
                 )
 
             logger.warning_once(
