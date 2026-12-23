@@ -232,7 +232,7 @@ def test_ring_scratch_group_is_accepted_and_never_offloaded() -> None:
     )
     scheduler = connector.scheduler_manager
     assert scheduler is not None
-    assert scheduler.fa_gidx == 0
+    assert list(scheduler.prefix_cacheable_group_ids) == [0]
     cpu_groups = scheduler.cpu_kv_cache_config.kv_cache_groups
     assert [g.prefix_cacheable for g in cpu_groups] == [True, False]
     # Only the paged group takes part in CPU-side hit lookup.

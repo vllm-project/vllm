@@ -41,7 +41,6 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
-    FullAttentionManager,
     SlidingWindowManager,
     get_kv_cache_kind,
 )
@@ -184,6 +183,11 @@ class SimpleCPUOffloadScheduler:
         self.prefix_cacheable_group_ids = (
             self.cpu_kv_cache_config.prefix_cacheable_group_ids
         )
+        if not self.prefix_cacheable_group_ids:
+            raise ValueError(
+                "SimpleCPUOffloadScheduler requires at least one "
+                "prefix-cacheable KV cache group."
+            )
         self.kv_event_medium = MEDIUM_STORAGE if disk_capacity_bytes > 0 else MEDIUM_CPU
         # Must track kv_event_medium.
         self._info_labelvalues: tuple[str, ...] = (
@@ -192,13 +196,6 @@ class SimpleCPUOffloadScheduler:
             str(lazy_offload).lower(),
             str(self.num_cpu_blocks),
         )
-        # Find the full attention kv group for prefix cache matching.
-        self.fa_gidx = -1
-        for g_idx, g in enumerate(self.cpu_kv_cache_config.kv_cache_groups):
-            if issubclass(g.manager_cls, FullAttentionManager):
-                self.fa_gidx = g_idx
-                break
-        assert 0 <= self.fa_gidx < len(self.cpu_kv_cache_config.kv_cache_groups)
         logger.info(
             "SimpleCPUOffloadScheduler: Allocating %d offload blocks "
             "(%.2f GB, mode=%s, backend=%s)",
@@ -221,10 +218,10 @@ class SimpleCPUOffloadScheduler:
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
         self.group_block_sizes = self.cpu_coordinator.group_block_sizes
-        # FA group's own resolved block_size; divides scheduler_block_size (the
-        # LCM) but is NOT assumed to equal it.
-        self.fa_block_size: int = self.group_block_sizes[self.fa_gidx]
-        assert self.block_size % self.fa_block_size == 0
+        assert all(
+            self.block_size % self.group_block_sizes[g] == 0
+            for g in self.prefix_cacheable_group_ids
+        )
         self.cpu_block_pool: BlockPool = self.cpu_coordinator.block_pool
         # GPU KV cache manager reference - bound after scheduler builds it
         self._kv_cache_manager: KVCacheManager | None = None
