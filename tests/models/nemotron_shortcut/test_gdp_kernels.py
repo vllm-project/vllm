@@ -22,7 +22,12 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
-from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast, gdp_recur, gdp_series
+from vllm.models.nemotron_shortcut.nvidia import (
+    gdp,
+    gdp_prefill_fast,
+    gdp_recur,
+    gdp_series,
+)
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
     gdp_prefill,
@@ -343,7 +348,9 @@ def test_fp16_prefill_rejects_unsupported_householder_count(monkeypatch):
 @pytest.mark.parametrize(
     "prefill_dtype,cache_dtype", [("float32", "float16"), ("float16", "float32")]
 )
-def test_mixed_prefill_state_handoff(prefill_dtype, cache_dtype, num_decodes):
+def test_mixed_prefill_state_handoff(
+    prefill_dtype, cache_dtype, num_decodes, monkeypatch
+):
     """The decode slot contains the prefill checkpoint in the cache dtype."""
     cfg = get_current_vllm_config()
     cfg.cache_config.enable_prefix_caching = True
@@ -423,7 +430,13 @@ def test_mixed_prefill_state_handoff(prefill_dtype, cache_dtype, num_decodes):
     ]
     prefill_inputs = [x[:num_tokens] for x in inputs]
     actual = run(mixer, prefill, prefill_inputs)
-    expected = run(reference, prefill, prefill_inputs)
+
+    def unexpected_copy(*args, **kwargs):
+        pytest.fail("matching prefill and cache dtypes must bypass state conversion")
+
+    with monkeypatch.context() as m:
+        m.setattr(gdp, "_copy_mixed_prefill_state", unexpected_copy)
+        expected = run(reference, prefill, prefill_inputs)
     torch.testing.assert_close(actual, expected)
     actual_conv, actual_state = mixer.kv_cache
     expected_conv, expected_state = reference.kv_cache

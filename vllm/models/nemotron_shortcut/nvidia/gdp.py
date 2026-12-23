@@ -289,15 +289,6 @@ def _copy_mixed_prefill_state(
     )
 
 
-def _store_prefill_state(
-    cache: torch.Tensor, slots: torch.Tensor, state: torch.Tensor, pdl: bool
-) -> None:
-    if state.dtype != cache.dtype:
-        _copy_mixed_prefill_state(cache, state, slots, pdl=pdl)
-    elif not (pdl and gdp_pdl.scatter_rows(cache, slots, state)):
-        cache.index_put_((slots,), state)
-
-
 def gdp_prefill(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -795,11 +786,13 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         if prefill_dtype not in ("auto", "float16", "float32"):
             raise ValueError("gdp_prefill_state_dtype must be auto, float16 or float32")
-        self.prefill_state_dtype = (
-            None if prefill_dtype == "auto" else getattr(torch, prefill_dtype)
-        )
         fp16_prefill = prefill_dtype == "float16" or (
             prefill_dtype == "auto" and fp16_state
+        )
+        # Cache allocation uses the configured dtype for the lifetime of the
+        # mixer. Resolve conversion once, including explicit same-dtype options.
+        self._prefill_conversion_dtype = (
+            getattr(torch, prefill_dtype) if fp16_prefill != fp16_state else None
         )
         # Match the backend selection in gdp_prefill.
         cake_prefill = fp16_prefill or current_platform.is_device_capability(90)
@@ -1582,8 +1575,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 ).sigmoid()
             has_initial_state = attn_metadata.has_initial_state
             assert has_initial_state is not None
-            prefill_dtype = self.prefill_state_dtype or ssm_state.dtype
-            if prefill_dtype == ssm_state.dtype == torch.float16:
+            conversion_dtype = self._prefill_conversion_dtype
+            if conversion_dtype is None and ssm_state.dtype == torch.float16:
                 core_out, _ = gdp_prefill(
                     query,
                     key,
@@ -1600,10 +1593,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 )
                 return core_out
             initial_state = None
-            if prefill_dtype != ssm_state.dtype:
+            if conversion_dtype is not None:
                 initial_state = torch.empty(
                     (state_indices.numel(), *ssm_state.shape[1:]),
-                    dtype=prefill_dtype,
+                    dtype=conversion_dtype,
                     device=ssm_state.device,
                 )
                 _copy_mixed_prefill_state(
@@ -1669,7 +1662,12 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 cu_seqlens_cpu=attn_metadata.non_spec_query_start_loc_cpu,
                 philox_rounds=self.philox_rounds,
             )
-            _store_prefill_state(ssm_state, state_indices, last_state, pdl)
+            if conversion_dtype is not None:
+                _copy_mixed_prefill_state(ssm_state, last_state, state_indices, pdl=pdl)
+            elif not (
+                pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_state)
+            ):
+                ssm_state.index_put_((state_indices,), last_state)
             return core_out
 
         # Decode applies the gating itself, so it takes the raw logits in the
@@ -1794,7 +1792,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             ssm_state=ssm_state,
             rows=split.series_rows if pdl else None,
         )
-        _store_prefill_state(ssm_state, state_indices, res[1], pdl)
+        if initial_state.dtype != ssm_state.dtype:
+            _copy_mixed_prefill_state(ssm_state, res[1], state_indices, pdl=pdl)
+        elif not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, res[1])):
+            ssm_state.index_put_((state_indices,), res[1])
         return out
 
     def _split_prefill(
@@ -1911,10 +1912,14 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
             out.index_copy_(0, split.tokens_1, core_1)
         last_1 = last_1.contiguous()
+        convert_state = initial_state.dtype != ssm_state.dtype
         all_rows_continue = split.rows_2.numel() == last_1.size(0)
         if not all_rows_continue:
             # Phase 2 overwrites the running slots of the checkpointed rows.
-            _store_prefill_state(ssm_state, state_indices, last_1, pdl)
+            if convert_state:
+                _copy_mixed_prefill_state(ssm_state, last_1, state_indices, pdl=pdl)
+            elif not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_1)):
+                ssm_state.index_put_((state_indices,), last_1)
         # Publish each checkpoint: phase 1's state there and the conv window
         # before it. Skips rows without one and null slots.
         self._export_checkpoints(
@@ -1982,7 +1987,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
         else:
             rows_2_slots = state_indices.index_select(0, split.rows_2)
-        _store_prefill_state(ssm_state, rows_2_slots, last_2, pdl)
+        if convert_state:
+            _copy_mixed_prefill_state(ssm_state, last_2, rows_2_slots, pdl=pdl)
+        elif not (pdl and gdp_pdl.scatter_rows(ssm_state, rows_2_slots, last_2)):
+            ssm_state.index_put_((rows_2_slots,), last_2)
         return out
 
 
