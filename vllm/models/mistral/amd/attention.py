@@ -51,6 +51,7 @@ def _indexer_only_shardq(vllm_config: VllmConfig, attn: MLAAttention) -> bool:
         and get_pcp_group(ParallelGroup.ATTENTION).world_size > 1
         and parallel.decode_context_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
+        and not envs.VLLM_DISABLE_PYNCCL
         and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
     )
 
