@@ -7,7 +7,7 @@ vLLM contains pre-compiled C++ and CUDA (13.0) binaries.
 --8<-- [start:requirements]
 
 - GPU: compute capability 7.5 or higher (e.g., T4, RTX20xx, A100, L4, H100, B200, etc.)
-- A C/C++ compiler such as `gcc` and `g++`, which kernels compiled at runtime need even with precompiled binaries
+- C/C++ compiler (e.g., `gcc` and `g++`), used to compile some kernels at runtime
 
 --8<-- [end:requirements]
 --8<-- [start:set-up-using-python]
@@ -48,9 +48,6 @@ For CUDA overrides and nightly kernels, use the
 [FlashInfer CLI](https://docs.flashinfer.ai/cli.html#download-kernels) directly.
 
 We recommend leveraging `uv` to [automatically select the appropriate PyTorch index at runtime](https://docs.astral.sh/uv/guides/integration/pytorch/#automatic-backend-selection) by inspecting the installed CUDA driver version via `--torch-backend=auto` (or `UV_TORCH_BACKEND=auto`). To select a specific backend (e.g., `cu132`), set `--torch-backend=cu132` (or `UV_TORCH_BACKEND=cu132`). If this doesn't work, try running `uv self update` to update `uv` first.
-
-!!! warning "Installing without an NVIDIA driver"
-    On a machine without an NVIDIA driver, such as a login node or an image builder, `--torch-backend=auto` selects CPU PyTorch. Set the backend explicitly to the CUDA version of the vLLM binaries: `--torch-backend=cu130` for releases, or `cu132` for nightly and Python-only builds. If CPU PyTorch is already installed, recreate the virtual environment first.
 
 !!! note
     NVIDIA Blackwell GPUs (B200, GB200) require a minimum of CUDA 12.8, so make sure you are installing PyTorch wheels with at least that version. PyTorch itself offers a [dedicated interface](https://pytorch.org/get-started/locally/) to determine the appropriate pip command to run for a given target configuration.

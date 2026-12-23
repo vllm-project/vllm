@@ -166,7 +166,7 @@ def test_download_kernels_explains_non_cuda_torch(
     monkeypatch.setattr(subprocess, "run", pytest.fail)
 
     assert download_kernels._download_flashinfer_kernels(dry_run=False) == 0
-    assert "recreate the virtual environment" in caplog_vllm.text
+    assert "is not a CUDA build" in caplog_vllm.text
 
 
 def test_download_kernels_skips_without_flashinfer(monkeypatch: pytest.MonkeyPatch):

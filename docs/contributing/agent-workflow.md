@@ -17,16 +17,13 @@ source .venv/bin/activate
 uv pip install -r requirements/lint.txt
 pre-commit install
 
-# Editable install with precompiled artifacts:
+# Editable install with precompiled artifacts (without an NVIDIA driver, `auto`
+# installs for CPU; pass a CUDA backend such as `cu132` to target GPUs):
 VLLM_USE_PRECOMPILED=1 uv pip install -e . --torch-backend=auto
 
-# Precompiled FlashInfer kernels:
+# Precompiled FlashInfer kernels; rerun whenever the FlashInfer version changes:
 vllm download-kernels
 ```
-
-- Without an NVIDIA driver (login nodes, image builds), `--torch-backend=auto` installs CPU PyTorch and a CPU build of vLLM. To prepare an environment for NVIDIA GPUs there, pass a CUDA backend such as `--torch-backend=cu132`. An environment that already has CPU PyTorch must be recreated.
-- After pulling or switching commits, reread this section, then rerun the editable install and `vllm download-kernels`.
-- Give each git worktree its own `.venv` and install. Do not point another checkout's environment at it with `PYTHONPATH`.
 
 If FlashInfer reports missing kernels or `nvcc`, run `vllm download-kernels` rather than installing a CUDA toolkit or looking for kernel wheels elsewhere.
 
