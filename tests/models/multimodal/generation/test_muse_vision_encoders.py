@@ -12,9 +12,9 @@ import torch.nn.functional as F
 from PIL import Image
 from transformers import MuseGlimmerConfig
 
-import vllm.model_executor.models.muse_glimmer as muse_glimmer_mod
+import vllm.models.muse_glimmer.common.model as muse_glimmer_mod
 import vllm.utils.gpu_sync_debug as gpu_sync_debug
-from vllm.model_executor.models.muse_glimmer import (
+from vllm.models.muse_glimmer.common.model import (
     MuseGlimmerForCausalLM,
     MuseGlimmerVisionEncoder,
     _resize_video_frames,
