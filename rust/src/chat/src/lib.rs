@@ -211,6 +211,7 @@ impl ChatRequestProcessor {
         media: multimodal::MultimodalInput,
         token_ids: &mut Vec<u32>,
         mm_cache: Option<&multimodal::MmCachePins>,
+        cache_salt: Option<&str>,
     ) -> Result<Option<MmFeatures>> {
         if media.is_empty() {
             return Ok(None);
@@ -231,6 +232,7 @@ impl ChatRequestProcessor {
                 model_dtype,
                 self.max_model_len,
                 mm_cache,
+                cache_salt,
             )
             .await?;
         }
@@ -543,11 +545,14 @@ impl ChatLlm {
     /// need an engine that allows missing multimodal embeddings.
     ///
     /// Raw content goes through `mm_cache`, as in [`ChatRequestProcessor::prepare`].
+    /// `cache_salt` scopes the cache keys of raw content; inline features keep
+    /// the identifiers their producer bound to them.
     pub async fn prepare_media(
         &self,
         media: impl Into<multimodal::MultimodalInput>,
         token_ids: &mut Vec<u32>,
         mm_cache: Option<&multimodal::MmCachePins>,
+        cache_salt: Option<&str>,
     ) -> Result<Option<MmFeatures>> {
         let mut media = media.into();
         // A language-model-only server has no multimodal processor, but an
@@ -564,7 +569,7 @@ impl ChatLlm {
             return Ok(Some(media.preprocessed));
         }
         self.check_encoder_inputs(&mut media.preprocessed)?;
-        self.processor.prepare_media(media, token_ids, mm_cache).await
+        self.processor.prepare_media(media, token_ids, mm_cache, cache_salt).await
     }
 
     /// Mark inline features without an encoder input as metadata-only, and
