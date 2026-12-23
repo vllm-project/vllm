@@ -30,10 +30,14 @@ def _dflash2_grouped_conv_kernel(
     base_ptr,
     output_ptr,
     x_stride_row,
+    x_stride_col,
     delta_stride_row,
     delta_stride_tap,
+    delta_stride_group,
     base_stride_tap,
+    base_stride_col,
     output_stride_row,
+    output_stride_col,
     NUM_CHANNELS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
@@ -49,31 +53,34 @@ def _dflash2_grouped_conv_kernel(
 
     delta_row = delta_ptr + row * delta_stride_row
     x_row = x_ptr + row * x_stride_row
+    channel_offsets = channels * x_stride_col
+    base_offsets = channels * base_stride_col
+    delta_offsets = groups * delta_stride_group
     accumulator = (
-        tl.load(base_ptr + channels, mask=mask, other=0.0).to(tl.float32)
-        + tl.load(delta_row + groups, mask=mask, other=0.0).to(tl.float32)
-    ) * tl.load(x_row + channels, mask=mask, other=0.0).to(tl.float32)
+        tl.load(base_ptr + base_offsets, mask=mask, other=0.0).to(tl.float32)
+        + tl.load(delta_row + delta_offsets, mask=mask, other=0.0).to(tl.float32)
+    ) * tl.load(x_row + channel_offsets, mask=mask, other=0.0).to(tl.float32)
 
     for tap in tl.static_range(1, TAPS):
         tap_mask = mask & (position >= tap)
         coefficient = tl.load(
-            base_ptr + tap * base_stride_tap + channels,
+            base_ptr + tap * base_stride_tap + base_offsets,
             mask=tap_mask,
             other=0.0,
         ).to(tl.float32) + tl.load(
-            delta_row + tap * delta_stride_tap + groups,
+            delta_row + tap * delta_stride_tap + delta_offsets,
             mask=tap_mask,
             other=0.0,
         ).to(tl.float32)
         x = tl.load(
-            x_ptr + (row - tap) * x_stride_row + channels,
+            x_ptr + (row - tap) * x_stride_row + channel_offsets,
             mask=tap_mask,
             other=0.0,
         ).to(tl.float32)
         accumulator += coefficient * x
 
     tl.store(
-        output_ptr + row * output_stride_row + channels,
+        output_ptr + row * output_stride_row + channels * output_stride_col,
         accumulator,
         mask=mask,
     )
@@ -88,7 +95,7 @@ def dflash2_grouped_conv_impl(
 ) -> torch.Tensor:
     """DFlash2 grouped convolution adapted from LightSeek TokenSpeed PR #1399."""
     num_rows, num_channels = x.shape
-    output = torch.empty_like(x)
+    output = torch.empty_like(x, memory_format=torch.contiguous_format)
     if num_rows == 0:
         return output
 
@@ -100,10 +107,14 @@ def dflash2_grouped_conv_impl(
         base,
         output,
         x.stride(0),
+        x.stride(1),
         delta.stride(0),
         delta.stride(1),
+        delta.stride(2),
         base.stride(0),
+        base.stride(1),
         output.stride(0),
+        output.stride(1),
         NUM_CHANNELS=num_channels,
         BLOCK_SIZE=block_size,
         GROUP_SIZE=group_size,
@@ -121,7 +132,7 @@ def dflash2_grouped_conv_fake(
     block_size: int,
     group_size: int,
 ) -> torch.Tensor:
-    return torch.empty_like(x)
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
 
 
 direct_register_custom_op(
