@@ -9,6 +9,7 @@ from vllm.config import ModelConfig
 
 from .direct import begin_direct_reload, finish_direct_reload, reloads_directly
 from .layerwise import finalize_layerwise_reload, initialize_layerwise_reload
+from .staging import check_not_staging
 
 __all__ = [
     "finish_reload",
@@ -55,6 +56,7 @@ def maybe_rewrap_lora(model: torch.nn.Module) -> None:
 def start_reload(model: torch.nn.Module) -> None:
     """Begin a weight update in the configured mode."""
     global _weight_update_active
+    check_not_staging("start_reload")
     maybe_unwrap_lora(model)
     if reloads_directly(model):
         begin_direct_reload(model)
@@ -64,13 +66,16 @@ def start_reload(model: torch.nn.Module) -> None:
 
 
 def finish_reload(
-    model: torch.nn.Module, model_config: ModelConfig, device: torch.device
+    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device,
+    allow_partial: bool = False,
 ) -> None:
     """Complete the weight update `start_reload` began."""
     global _weight_update_active
     _weight_update_active = False
     if reloads_directly(model):
-        finish_direct_reload(model, model_config, device)
+        finish_direct_reload(model, model_config, device, allow_partial)
     else:
         finalize_layerwise_reload(model, model_config)
     maybe_rewrap_lora(model)

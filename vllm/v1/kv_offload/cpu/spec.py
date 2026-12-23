@@ -4,6 +4,7 @@ from typing import Any
 
 from typing_extensions import override
 
+from vllm import envs
 from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_space
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -14,6 +15,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingMetricMetadata,
+    OffloadingParent,
     OffloadingSpec,
     OffloadingWorker,
     StoreTrigger,
@@ -35,14 +37,21 @@ _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
 
 
 def _all_workers_barrier() -> None:
-    """Block until every worker rank has reached this point (gloo cpu group).
-
-    A superset of the node-local mmap openers suffices: once the barrier
-    releases, every worker sharing the region file has mapped it."""
+    """Wait for the workers sharing an offload region during startup."""
     from vllm.distributed.parallel_state import (
         get_inner_dp_world_group,
+        get_pcp_group,
+        get_tp_group,
         get_world_group,
     )
+
+    if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+        # Serving replicas never enter this barrier. With PP=1, TP x PCP
+        # covers every worker in the joining replica.
+        for group in (get_tp_group(), get_pcp_group()):
+            if group.world_size > 1:
+                group.barrier()
+        return
 
     try:
         group = get_inner_dp_world_group()
@@ -54,6 +63,7 @@ def _all_workers_barrier() -> None:
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
+    _shared_region_barrier = staticmethod(_all_workers_barrier)
     STORE_TRIGGERS_ALLOWED = (
         StoreTrigger.ON_COMPUTE,
         StoreTrigger.ON_PREEMPTION,
@@ -124,9 +134,9 @@ class CPUOffloadingSpec(OffloadingSpec):
             CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC: OffloadingGaugeMetadata(
                 documentation=(
                     "Fraction of the CPU KV-cache pool that holds KV at all: "
-                    "allocated chunks minus the free ones, whether they are "
-                    "leased or idle (0.0 = empty, 1.0 = the pool is full). A "
-                    "full pool with a falling "
+                    "allocated chunks minus free and quarantined ones, whether "
+                    "they are leased or idle (0.0 = empty, 1.0 = the pool is "
+                    "full). A full pool with a falling "
                     "vllm:kv_offload_cpu_cache_retained_perc means leased KV "
                     "is being evicted to make room."
                 ),
@@ -298,7 +308,9 @@ class CPUOffloadingSpec(OffloadingSpec):
         }
 
     @override
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         if not self._manager:
             self._manager = CPUOffloadingManager(
                 num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
@@ -314,11 +326,29 @@ class CPUOffloadingSpec(OffloadingSpec):
         return self._runtime.capabilities.shared_region
 
     @property
+    def _workers_per_engine(self) -> int:
+        parallel = self.config.parallel
+        return parallel.tp_size * parallel.pp_size * parallel.pcp_size
+
+    @property
+    def worker_rank(self) -> int:
+        """Return this worker's rank within its local engine topology."""
+        from vllm.distributed.parallel_state import get_world_group
+
+        try:
+            local_rank = get_world_group().local_rank
+        except AssertionError:
+            local_rank = self.config.parallel.rank
+        return local_rank % self._workers_per_engine
+
+    @property
     def _replicated_prefault_shard(self) -> tuple[int, int] | None:
         if not self.replicated_layout:
             return None
-        parallel = self.config.parallel
-        return parallel.rank % parallel.local_world_size, parallel.local_world_size
+        local_size = min(
+            self.config.parallel.local_world_size, self._workers_per_engine
+        )
+        return self.worker_rank % local_size, local_size
 
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         runtime = self._runtime
@@ -327,13 +357,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         # num_chunks == 0 would size the region to zero bytes, which cannot be
         # mmap'd; fall back to the tensor path (empty tensors) as before.
         if self._uses_shared_region() and self.num_chunks > 0:
-            # Replicated workers share one region per host. Otherwise they use
-            # independent regions keyed by their logical rank.
             engine_id = self.config.engine_id
             row_bytes = self.kv_bytes_per_chunk
             prefault_shard = self._replicated_prefault_shard
             if not self.replicated_layout:
-                engine_id += f"_{self.config.parallel.rank}"
+                engine_id += f"_{self.worker_rank}"
                 row_bytes = round_up(
                     self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
                 )
@@ -346,7 +374,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                         allocation_name="CPU KV offload regions in /dev/shm",
                     )
                 finally:
-                    _all_workers_barrier()
+                    self._shared_region_barrier()
 
             mmap_region = SharedOffloadRegion(
                 engine_id=engine_id,
@@ -354,9 +382,10 @@ class CPUOffloadingSpec(OffloadingSpec):
                 rank=0,
                 kv_bytes_per_chunk=row_bytes,
                 cpu_page_size=self.cpu_page_size_per_worker,
-                barrier=_all_workers_barrier if self.replicated_layout else None,
+                barrier=self._shared_region_barrier if self.replicated_layout else None,
                 num_segments=REGION_SEGMENTS,
                 private=not self.replicated_layout,
+                unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
                 registrar=runtime,
@@ -374,7 +403,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         try:
             return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
-            endpoint.cleanup()
+            endpoint.abort_startup_cleanup()
             raise
 
     @override

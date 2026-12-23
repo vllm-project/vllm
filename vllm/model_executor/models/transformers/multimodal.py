@@ -29,7 +29,6 @@ import transformers
 from torch.nn.utils.rnn import pad_sequence
 
 import vllm.envs as envs
-from vllm.compilation.decorators import should_torch_compile_mm_encoder
 from vllm.config.utils import getattr_iter
 from vllm.inputs import MultiModalDataBuiltins, MultiModalDataDict
 from vllm.logger import init_logger
@@ -65,7 +64,6 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
 
 from .base import Base
-from .utils import infer_dynamic_arg_dims
 
 if TYPE_CHECKING:
     from transformers import BatchFeature, PreTrainedModel
@@ -219,16 +217,23 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         return ids[0] if len(ids) == 1 else None
 
     @cached_property
-    def _template_placeholders(self) -> dict[str, _TemplatePlaceholder]:
-        """For each modality, the text the chat template writes for one item and the
-        part of it the HF processor replaces. Both can be more than
-        `<modality>_token`: HunYuanVL requires its image start/end markers, and
-        Qwen3-VL replaces the whole `<|vision_start|><|video_pad|><|vision_end|>`."""
-        return {
-            modality: placeholder
-            for modality in self._get_supported_modalities()
-            if (placeholder := self._render_placeholder(modality))
-        }
+    def _template_placeholders(self) -> dict[str, _TemplatePlaceholder | None]:
+        """Filled by `_get_template_placeholder`, one modality at a time, because the
+        chat frontend builds a processor for each request and asks for one."""
+        return {}
+
+    def _get_template_placeholder(self, modality: str) -> _TemplatePlaceholder | None:
+        """The text the chat template writes for one `modality` item and the part of
+        it the HF processor replaces. Both can be more than `<modality>_token`:
+        HunYuanVL requires its image start/end markers, and Qwen3-VL replaces the
+        whole `<|vision_start|><|video_pad|><|vision_end|>`."""
+        if modality not in self._template_placeholders:
+            self._template_placeholders[modality] = (
+                self._render_placeholder(modality)
+                if modality in self._get_supported_modalities()
+                else None
+            )
+        return self._template_placeholders[modality]
 
     def _render_placeholder(self, modality: str) -> _TemplatePlaceholder | None:
         processor = self.get_hf_processor()
@@ -279,12 +284,16 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         return f"{start}{matched}{end}"
 
     def _get_placeholder_text(self, modality: str) -> str:
-        if placeholder := self._template_placeholders.get(modality):
+        if placeholder := self._get_template_placeholder(modality):
             return placeholder.text
         return getattr(self.get_hf_processor(), f"{modality}_token", "")
 
+    def get_placeholder_str(self, modality: str, i: int) -> str | None:
+        # Embedding inputs take the same placeholder as the media they replace
+        return self._get_placeholder_text(modality.removesuffix("_embeds")) or None
+
     def _get_prompt_target(self, modality: str) -> list[int]:
-        if placeholder := self._template_placeholders.get(modality):
+        if placeholder := self._get_template_placeholder(modality):
             tokenizer, target = self.get_tokenizer(), placeholder.target
             return cached_encode(tokenizer, target, add_special_tokens=False)
         return self._get_placeholder_ids(modality)
@@ -815,6 +824,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             # Only read to drop padding, which would sync if this was on the GPU
             keep_on_cpu = key == "padding_mask"
             return MultiModalFieldConfig.batched(modality, keep_on_cpu=keep_on_cpu)
+
+        # `num_image_patches` only counts the global views, not the crops
+        if key == "pixel_values_local":
+            sizes = torch.as_tensor(hf_inputs["num_local_patches"])
 
         total = int(sizes.sum())
         dim = self._get_slice_dim(data, total)
@@ -1415,42 +1428,6 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                 stack.enter_context(tower)
             yield
 
-    def _decorate_for_torch_compile(self):
-        """Decorate the model's decoder and encoder classes to indicate to vLLM
-        that they support torch compile if `can_enable_torch_compile` and
-        `should_torch_compile_mm_encoder` are True respectively.
-        """
-        super()._decorate_for_torch_compile()
-        # Decorate the encoder model classes to support torch compile if needed
-        if self.compilation_config.compile_mm_encoder:
-            encoder_classes = self._pre_trained_model_classes.encoders
-            if not encoder_classes:
-                raise ValueError(
-                    "Unable to infer any encoder classes from the model. "
-                    "You must either: update the model so that "
-                    "https://huggingface.co/docs/transformers/en/main_classes/model#transformers.PreTrainedModel.get_encoder"
-                    " can detect the encoders correctly, or remove "
-                    "'compile_mm_encoder'."
-                )
-            logger.warning_once(
-                "Multimodal encoder compilation with the Transformers modeling backend "
-                "is an experimental feature. It relies on:\n"
-                "- The encoder being torch compilable.\n"
-                "- The encoder's non-tensor inputs being type hinted, because "
-                "unannotated inputs are assumed to be tensors.\n"
-                "- The 0-th dimension of all tensor inputs to the encoder being the "
-                "dynamic dimension (e.g. sequence length, number of patches).\n"
-                "Please report any issues you encounter to help us improve it."
-            )
-            # One encoder can serve several modalities, and must only be decorated once
-            for encoder_cls in dict.fromkeys(encoder_classes.values()):
-                self._decorate_cls_for_torch_compile(
-                    cls=encoder_cls,
-                    dynamic_arg_dims=infer_dynamic_arg_dims(encoder_cls),
-                    enable_if=should_torch_compile_mm_encoder,
-                    is_encoder=True,
-                )
-
     def get_language_model(self) -> torch.nn.Module:
         """Transformers modeling backend multimodal classes do not contain a separate
         vLLM language model class. Therefore, in order to return a language model vLLM
@@ -1598,6 +1575,11 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
             return None
 
         kwargs.pop("num_image_patches")
+        # Transformers takes `None`, not an empty tensor, if no image has crops
+        # TODO: Remove once the minimum Transformers version accepts an empty tensor
+        crops = kwargs.get("pixel_values_local")
+        if crops is not None and len(crops) == 0:
+            del kwargs["pixel_values_local"]
         return self._process_vision_input(
             "image", pixel_values, kwargs.pop("num_image_tokens"), **kwargs
         )

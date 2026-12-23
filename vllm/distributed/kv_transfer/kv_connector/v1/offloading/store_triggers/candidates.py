@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from typing import NamedTuple
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -20,8 +22,10 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
+    LoadStoreSpec,
     OffloadKey,
     PrepareStoreOutput,
+    SupportsChunkSelection,
 )
 from vllm.v1.request import Request, RequestStatus
 
@@ -39,6 +43,7 @@ class StoreCandidates(NamedTuple):
 
     num_offloadable_tokens: int
     keys: list[OffloadKey]
+    positions: list[int]
     # the chunk of each key
     key_chunks: list[KeyChunk]
     # (start_chunk_idx, end_chunk_idx) of each group
@@ -82,6 +87,7 @@ def select_store_candidates(
     # Filter out chunks skipped due to sliding window attention / SSM
     # or unreachable by the load path's alignment constraints.
     new_offload_keys: list[OffloadKey] = []
+    positions: list[int] = []
     new_offload_key_chunks: list[KeyChunk] = []
     group_store_ranges: list[tuple[int, int]] = []
 
@@ -156,43 +162,51 @@ def select_store_candidates(
                 ):
                     continue
             new_offload_keys.append(group_state.offload_keys[abs_chunk_idx])
+            positions.append((abs_chunk_idx + 1) * group_config.tokens_per_chunk)
             new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
 
     return StoreCandidates(
         num_offloadable_tokens,
         new_offload_keys,
+        positions,
         new_offload_key_chunks,
         group_store_ranges,
     )
 
 
-def add_store_job(
+@dataclass(slots=True)
+class _StoreBucket:
+    chunks: list[list[tuple[int, OffloadKey]]]
+    positions: dict[OffloadKey, int]
+    spec_indices: list[int]
+
+    @classmethod
+    def empty(cls, num_groups: int) -> "_StoreBucket":
+        return cls(
+            chunks=[[] for _ in range(num_groups)],
+            positions={},
+            spec_indices=[],
+        )
+
+
+def _emit_store_job(
     config: SchedulerOffloadConfig,
     events_tracker: OffloadingEventsTracker,
     req_status: RequestOffloadState,
-    offered_keys: Sequence[OffloadKey],
-    offered_chunks: Sequence[KeyChunk],
-    store_output: PrepareStoreOutput,
+    store_chunks: Sequence[Sequence[tuple[int, OffloadKey]]],
+    positions: Mapping[OffloadKey, int],
+    dst_spec: LoadStoreSpec,
     sink: StoreJobSink,
 ) -> None:
-    """Build the GPU spec and fencing lists for accepted keys and add the job."""
+    """Build the GPU spec and fencing lists for one job and add it to the sink."""
     req = req_status.req
     blocks_per_chunk = config.blocks_per_chunk
-    ordered_keys = tuple(dict.fromkeys(store_output.keys_to_store))
-    keys_to_store = set(ordered_keys)
-
-    store_chunks: list[list[tuple[int, OffloadKey]]] = [
-        [] for _ in config.kv_group_configs
-    ]
-    for key, (group_idx, chunk_idx) in zip(offered_keys, offered_chunks, strict=True):
-        if key in keys_to_store:
-            store_chunks[group_idx].append((chunk_idx, key))
-
     group_sizes: list[int] = []
     block_indices: list[int] = []
     src_block_ids: list[int] = []
     fenced_block_ids: list[int] = []
     deferred_fence_block_ids: list[int] = []
+
     for group_config, group_state, chunks in zip(
         config.kv_group_configs,
         req_status.group_states,
@@ -227,15 +241,94 @@ def add_store_job(
 
     sink.add_job(
         req.request_id,
-        ordered_keys,
+        positions,
         GPULoadStoreSpec(
             src_block_ids,
             group_sizes=group_sizes,
             block_indices=block_indices,
         ),
-        store_output.store_spec,
+        dst_spec,
         fenced_block_ids=fenced_block_ids or None,
         deferred_fence_block_ids=deferred_fence_block_ids or None,
+    )
+
+
+def add_store_job(
+    config: SchedulerOffloadConfig,
+    events_tracker: OffloadingEventsTracker,
+    req_status: RequestOffloadState,
+    offered_keys: Sequence[OffloadKey],
+    offered_positions: Sequence[int],
+    offered_chunks: Sequence[KeyChunk],
+    store_output: PrepareStoreOutput,
+    sink: StoreJobSink,
+    *,
+    write_candidate_block_ids: AbstractSet[int] = frozenset(),
+) -> None:
+    """Build GPU spec(s) and fencing lists for accepted keys and add job(s).
+
+    When `write_candidate_block_ids` is non-empty and `store_output.store_spec`
+    implements `SupportsChunkSelection`, accepted chunks whose source GPU
+    blocks intersect `write_candidate_block_ids` are emitted in a separate job
+    from untouched chunks so only conflicting chunks need an immediate flush.
+    """
+    # The manager can accept a subset. Keep its order and deduplicate keys.
+    offered = {
+        key: (pos, chunk)
+        for key, pos, chunk in zip(
+            offered_keys, offered_positions, offered_chunks, strict=True
+        )
+    }
+    can_split = bool(
+        write_candidate_block_ids
+        and isinstance(store_output.store_spec, SupportsChunkSelection)
+    )
+    num_groups = len(config.kv_group_configs)
+    blocks_per_chunk = config.blocks_per_chunk
+    bg = _StoreBucket.empty(num_groups)
+    urgent = _StoreBucket.empty(num_groups) if can_split else None
+
+    for spec_idx, key in enumerate(store_output.keys_to_store):
+        if key in bg.positions or (urgent is not None and key in urgent.positions):
+            continue
+        pos, (group_idx, chunk_idx) = offered[key]
+        bucket = bg
+        if urgent is not None:
+            block_ids = req_status.group_states[group_idx].block_ids
+            start = chunk_idx * blocks_per_chunk
+            if any(
+                bid != 0 and bid in write_candidate_block_ids
+                for bid in block_ids[start : start + blocks_per_chunk]
+            ):
+                bucket = urgent
+        bucket.chunks[group_idx].append((chunk_idx, key))
+        bucket.positions[key] = pos
+        bucket.spec_indices.append(spec_idx)
+
+    if urgent is not None and urgent.positions and bg.positions:
+        store_spec = store_output.store_spec
+        assert isinstance(store_spec, SupportsChunkSelection)
+        for bucket in (urgent, bg):
+            _emit_store_job(
+                config,
+                events_tracker,
+                req_status,
+                bucket.chunks,
+                bucket.positions,
+                store_spec.select_chunks(bucket.spec_indices),
+                sink,
+            )
+        return
+
+    only = urgent if urgent is not None and urgent.positions else bg
+    _emit_store_job(
+        config,
+        events_tracker,
+        req_status,
+        only.chunks,
+        only.positions,
+        store_output.store_spec,
+        sink,
     )
 
 

@@ -10,13 +10,11 @@ from torch import nn
 from torch.nn import functional as F
 from transformers import Siglip2VisionConfig
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
+from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
+from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -33,9 +31,14 @@ from .vision import (
 
 
 class Siglip2VisionEmbeddings(nn.Module):
-    def __init__(self, config: Siglip2VisionConfig):
+    def __init__(
+        self,
+        config: Siglip2VisionConfig,
+        input_norm: nn.Module | None = None,
+    ):
         super().__init__()
         self.config = config
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
         self.embed_dim = config.hidden_size
         self.patch_size = config.patch_size
         self.patch_embedding = ReplicatedLinear(
@@ -131,7 +134,11 @@ class Siglip2VisionEmbeddings(nn.Module):
             packed_pos_embeds = pos_embeds
 
         target_dtype = self.patch_embedding.weight.dtype
-        patch_embeds = self.patch_embedding(pixel_values_flat.to(dtype=target_dtype))
+        # Patches are channel-last, so normalize per pixel.
+        pixel_values_flat = self.input_norm(
+            pixel_values_flat.reshape(-1, self.config.num_channels), target_dtype
+        ).view(pixel_values_flat.shape)
+        patch_embeds = self.patch_embedding(pixel_values_flat)
         embeddings = patch_embeds + packed_pos_embeds
         return embeddings.unsqueeze(0)
 
@@ -312,15 +319,6 @@ class Siglip2MLP(nn.Module):
         return hidden_states
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "hidden_states": [0, 1],
-        "cu_seqlens": 0,
-        "sequence_lengths": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Siglip2EncoderLayer(nn.Module):
     def __init__(
         self,
@@ -330,13 +328,17 @@ class Siglip2EncoderLayer(nn.Module):
     ):
         super().__init__()
         self.embed_dim = config.hidden_size
-        self.layer_norm1 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps)
+        self.layer_norm1 = LayerNorm(
+            self.embed_dim, eps=config.layer_norm_eps, enforce_enable=True
+        )
         self.self_attn = Siglip2Attention(
             config,
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
         )
-        self.layer_norm2 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps)
+        self.layer_norm2 = LayerNorm(
+            self.embed_dim, eps=config.layer_norm_eps, enforce_enable=True
+        )
         self.mlp = Siglip2MLP(
             config,
             quant_config=quant_config,
@@ -366,10 +368,7 @@ class Siglip2EncoderLayer(nn.Module):
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.layer_norm2(hidden_states)
+        hidden_states, residual = self.layer_norm2(hidden_states, residual=residual)
         hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
         return hidden_states
@@ -443,11 +442,12 @@ class Siglip2VisionTransformer(nn.Module):
         num_hidden_layers_override: int | None = None,
         require_post_norm: bool | None = None,
         prefix: str = "",
+        input_norm: nn.Module | None = None,
     ):
         super().__init__()
         embed_dim = config.hidden_size
         self.config = config
-        self.embeddings = Siglip2VisionEmbeddings(config)
+        self.embeddings = Siglip2VisionEmbeddings(config, input_norm=input_norm)
         self.encoder = Siglip2Encoder(
             config,
             quant_config=quant_config,
@@ -531,6 +531,7 @@ class Siglip2Model(torch.nn.Module):
         num_hidden_layers_override: int | None = None,
         require_post_norm: bool | None = None,
         prefix: str = "",
+        input_norm: nn.Module | None = None,
     ):
         super().__init__()
 
@@ -540,6 +541,7 @@ class Siglip2Model(torch.nn.Module):
             num_hidden_layers_override=num_hidden_layers_override,
             require_post_norm=require_post_norm,
             prefix=maybe_prefix(prefix, "vision_model"),
+            input_norm=input_norm,
         )
         if self.vision_model.post_layernorm is None:
             self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | WeightsMapper(
