@@ -22,9 +22,10 @@ use super::error::TemplateError;
 use super::template::TemplateContext;
 use super::{
     TemplateContent, TemplateContentPart, TemplateMessage, TemplateTool, TemplateToolCall,
-    TemplateToolDefinition, TemplateToolFunction,
+    TemplateToolDefinition, TemplateToolFunction, effective_template_kwargs,
 };
-use crate::request::{ChatContent, ChatContentPart, ChatMessage};
+use crate::EffortValue;
+use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatOptions};
 
 /// Chat template content format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -351,6 +352,49 @@ pub(super) fn renders_tool_references(
     ]));
     let unreferenced = descriptions(text_parts(&[PROBE_TOOL]));
     matches!((referenced, unreferenced), (Some(referenced), Some(unreferenced)) if referenced > unreferenced)
+}
+
+/// The effort to use for `none` if the template cannot turn reasoning off with
+/// it, as Python resolves Anthropic disabled thinking: `low` if a user turn in
+/// `content_format` fails to render with `none` or renders as with a thinking
+/// effort (GLM-5.3 renders unknown efforts as `max`).
+pub(super) fn none_effort_fallback(
+    render: &impl Fn(TemplateContext<'_>) -> Result<String, TemplateError>,
+    ctx: &ProbeContext<'_>,
+    content_format: ChatTemplateContentFormat,
+) -> Option<&'static str> {
+    let content = match content_format {
+        ChatTemplateContentFormat::String => TemplateContent::String(PROBE_USER.to_string()),
+        ChatTemplateContentFormat::OpenAi => text_parts(&[PROBE_USER]),
+    };
+    let messages = [probe_message("user", content)];
+    let defaults = ctx.template_kwargs.cloned().unwrap_or_default();
+    let render_with = |effort: &str| {
+        let chat_options = ChatOptions {
+            reasoning_effort: Some(EffortValue::from(effort)),
+            ..Default::default()
+        };
+        let template_kwargs = effective_template_kwargs(&defaults, &chat_options);
+        render(TemplateContext {
+            messages: &messages,
+            add_generation_prompt: true,
+            continue_final_message: false,
+            tools: None,
+            documents: None,
+            template_kwargs: Some(&template_kwargs),
+            special_tokens: ctx.special_tokens,
+        })
+        .ok()
+    };
+    let none = render_with("none");
+    let keeps_reasoning = none.is_none()
+        || ["low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .any(|effort| render_with(effort) == none);
+    keeps_reasoning.then(|| {
+        debug!("chat template does not turn reasoning off with reasoning_effort=none");
+        "low"
+    })
 }
 
 /// A user turn, an assistant call of the probe tool, and the call's result.
