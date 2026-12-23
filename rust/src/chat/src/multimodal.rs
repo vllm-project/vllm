@@ -1434,14 +1434,15 @@ impl MultimodalModelInfo {
                     "image placeholder[{index}] cannot carry both mm_hash and uuid"
                 );
             }
-            preprocessed::validate_placeholder_range(
+            preprocessed::validate_placeholder_span(
                 modality,
-                &item.placeholder,
+                item.offset,
+                item.length,
                 prompt_token_ids.len(),
             )?;
-            total_media_tokens = total_media_tokens.saturating_add(item.placeholder.length);
+            total_media_tokens = total_media_tokens.saturating_add(item.length);
             parts.push(item.part);
-            expectations.push((item.placeholder, item.expected_mm_hash));
+            expectations.push((item.offset, item.length, item.expected_mm_hash));
         }
 
         self.validate_modality_limits(
@@ -1463,7 +1464,7 @@ impl MultimodalModelInfo {
         // Check hashes before preprocessing, so a mismatched item writes
         // nothing to the processor cache. An item with `mm_hash` carries no
         // uuid, so the tracker keyed it by the `content:` hash of its bytes.
-        for (index, ((_, key), (_, expected_mm_hash))) in
+        for (index, ((_, key), (_, _, expected_mm_hash))) in
             fetched.images.iter().zip(&expectations).enumerate()
         {
             if let Some(expected) = expected_mm_hash
@@ -1493,10 +1494,11 @@ impl MultimodalModelInfo {
             .iter()
             .zip(expectations)
             .enumerate()
-            .map(|(index, (expansion, (declared, _)))| {
+            .map(|(index, (expansion, (offset, length, _)))| {
                 verify_placeholder_tokens(
                     index,
-                    &declared,
+                    offset,
+                    length,
                     expansion,
                     images.placeholder.embed_token_id,
                     prompt_token_ids,
@@ -1777,36 +1779,29 @@ impl MultimodalModelInfo {
 ///
 /// Nothing is replaced here. Marker expansion writes `expansion.tokens` in
 /// place of the image's marker; a caller that sends a placeholder has already
-/// written its own tokens at `declared`, so the declared length, the
-/// `is_embed` mask, and the prompt tokens in the span must be exactly what
-/// that expansion would have produced.
+/// written its own tokens at `[offset, offset + length)`, so the length and
+/// the prompt tokens in the span must be exactly what that expansion would
+/// have produced. The range's `is_embed` mask follows from those tokens.
 fn verify_placeholder_tokens(
     index: usize,
-    declared: &PlaceholderRange,
+    offset: usize,
+    length: usize,
     expansion: &PromptReplacement,
     embed_token_id: u32,
     prompt_token_ids: &[u32],
 ) -> Result<PlaceholderRange> {
-    let expected = replacement_range(declared.offset, expansion, embed_token_id)?;
-    if declared.length != expected.length {
+    let expected = replacement_range(offset, expansion, embed_token_id)?;
+    if length != expected.length {
         bail_invalid_preprocessed_multimodal!(
-            "image placeholder[{index}] length {} does not match expected {}",
-            declared.length,
+            "image placeholder[{index}] length {length} does not match expected {}",
             expected.length
-        );
-    }
-    if (0..expected.length)
-        .any(|i| preprocessed::embeds(declared, i) != preprocessed::embeds(&expected, i))
-    {
-        bail_invalid_preprocessed_multimodal!(
-            "image placeholder[{index}] is_embed mask does not match the model's expansion"
         );
     }
 
     // The structural prefix is the caller's own template output; only the
     // expansion tokens after it are the model's to check.
-    let token_start = declared.offset + expansion.structural_prefix;
-    let token_end = declared.offset + expected.length;
+    let token_start = offset + expansion.structural_prefix;
+    let token_end = offset + length;
     if prompt_token_ids[token_start..token_end]
         .iter()
         .zip(&expansion.tokens)
@@ -2178,7 +2173,8 @@ mod tests {
         let media = MultimodalInput {
             raw: RawMedia::AtPlaceholders(vec![RawMediaAtPlaceholder {
                 part: png_640x480(),
-                placeholder: expanded[0].mm_position.clone(),
+                offset: expanded[0].mm_position.offset,
+                length: expanded[0].mm_position.length,
                 expected_mm_hash: None,
             }]),
             ..Default::default()
@@ -2558,13 +2554,12 @@ mod tests {
         assert!(!prepared[0].has_encoder_input());
     }
 
-    /// A caller-expanded Llama 4 image is checked against the worker's own
-    /// expansion, whose structural tokens (`<|image_start|>`, the tile
-    /// separators, `<|image|>`, `<|image_end|>`) take no embedding: the
-    /// worker's mask is accepted and yields the features its own expansion
-    /// does, while an absent or all-true `is_embed` is rejected.
+    /// The structural tokens of a caller-expanded Llama 4 image
+    /// (`<|image_start|>`, the tile separators, `<|image|>`, `<|image_end|>`)
+    /// take no embedding. The caller declares only the span: the worker masks
+    /// them as its own expansion does, and rejects a span where one is wrong.
     #[tokio::test]
-    async fn llama4_image_at_placeholder_requires_the_structural_mask() {
+    async fn llama4_image_at_placeholder_gets_the_structural_mask() {
         let info = llama4_info();
         let mut expanded = vec![11; 100];
         expanded.push(LLAMA4_IMAGE_ID);
@@ -2579,23 +2574,22 @@ mod tests {
             .await
             .unwrap();
         let span = baseline[0].mm_position.clone();
-        assert!(
-            (0..span.length).any(|i| !preprocessed::embeds(&span, i)),
-            "the Llama 4 replacement should mask its structural tokens"
-        );
-        let at_placeholder = |is_embed| RawMediaAtPlaceholder {
-            part: png_640x480(),
-            placeholder: PlaceholderRange {
-                is_embed,
-                ..span.clone()
-            },
-            expected_mm_hash: Some(baseline[0].identifier.clone()),
+        let structural = (0..span.length)
+            .find(|&i| !preprocessed::embeds(&span, i))
+            .expect("the Llama 4 replacement should mask its structural tokens");
+        let at_placeholder = || {
+            vec![RawMediaAtPlaceholder {
+                part: png_640x480(),
+                offset: span.offset,
+                length: span.length,
+                expected_mm_hash: Some(baseline[0].identifier.clone()),
+            }]
         };
 
         let mut features = MmFeatures::new();
         info.append_raw_at_placeholders(
             &mut features,
-            vec![at_placeholder(span.is_embed.clone())],
+            at_placeholder(),
             &expanded,
             ModelDtype::Float32,
             None,
@@ -2605,28 +2599,22 @@ mod tests {
         .unwrap();
         assert_eq!(features, baseline);
 
-        let all_true = vllm_engine_core_client::protocol::tensor::WireTensor::from_bool(
-            vec![span.length],
-            vec![true; span.length],
-        )
-        .unwrap();
-        for is_embed in [None, Some(all_true)] {
-            let error = info
-                .append_raw_at_placeholders(
-                    &mut MmFeatures::new(),
-                    vec![at_placeholder(is_embed)],
-                    &expanded,
-                    ModelDtype::Float32,
-                    None,
-                    None,
-                )
-                .await
-                .unwrap_err();
-            assert!(
-                error.to_report_string().contains("is_embed mask does not match"),
-                "{error:?}"
-            );
-        }
+        expanded[span.offset + structural] = 11;
+        let error = info
+            .append_raw_at_placeholders(
+                &mut MmFeatures::new(),
+                at_placeholder(),
+                &expanded,
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_report_string().contains("prompt token_ids"),
+            "{error:?}"
+        );
     }
 
     /// A 640x480 image, which keeps a 30x40 patch grid (300 tokens inside
@@ -2710,7 +2698,8 @@ mod tests {
         let at_placeholder = || {
             vec![RawMediaAtPlaceholder {
                 part: png_640x480(),
-                placeholder: expanded[0].mm_position.clone(),
+                offset: expanded[0].mm_position.offset,
+                length: expanded[0].mm_position.length,
                 expected_mm_hash: None,
             }]
         };

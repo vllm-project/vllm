@@ -110,14 +110,6 @@ fn expanded_from_proto(
             "media[{index}]: expanded.length exceeds platform limits"
         ))
     })?;
-    let is_embed = if expanded.is_embed.is_empty() {
-        None
-    } else {
-        Some(
-            WireTensor::from_bool(vec![length], expanded.is_embed)
-                .map_err(|error| Status::invalid_argument(format!("media[{index}]: {error}")))?,
-        )
-    };
     if expanded.mm_hash.as_ref().is_some_and(String::is_empty) {
         return Err(Status::invalid_argument(format!(
             "media[{index}]: mm_hash must be nonempty"
@@ -136,11 +128,8 @@ fn expanded_from_proto(
     let part = raw_part_from_proto(index, item, None)?;
     Ok(RawMediaAtPlaceholder {
         part,
-        placeholder: PlaceholderRange {
-            offset,
-            length,
-            is_embed,
-        },
+        offset,
+        length,
         expected_mm_hash: expanded.mm_hash,
     })
 }
@@ -672,7 +661,6 @@ mod tests {
             source: Some(pb::expanded_media::Source::RawBytes(vec![1, 2, 3])),
             offset,
             length,
-            is_embed: Vec::new(),
             mm_hash: Some("content:deadbeef".to_owned()),
         }
     }
@@ -693,8 +681,8 @@ mod tests {
             panic!("expanded media should keep its placeholder");
         };
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].placeholder.offset, 5);
-        assert_eq!(items[0].placeholder.length, 4);
+        assert_eq!(items[0].offset, 5);
+        assert_eq!(items[0].length, 4);
         assert_eq!(
             items[0].expected_mm_hash.as_deref(),
             Some("content:deadbeef")
@@ -730,10 +718,6 @@ mod tests {
             source: None,
             ..expanded(0, 2)
         });
-        let bad_mask = expanded_image(pb::ExpandedMedia {
-            is_embed: vec![true],
-            ..expanded(0, 2)
-        });
         let empty_hash = expanded_image(pb::ExpandedMedia {
             mm_hash: Some(String::new()),
             ..expanded(0, 2)
@@ -743,7 +727,6 @@ mod tests {
             vec![unexpanded.clone(), expanded_image(expanded(2, 2))],
             vec![expanded_image(expanded(2, 2)), unexpanded],
             vec![missing_source],
-            vec![bad_mask],
             vec![empty_hash],
         ] {
             let error = from_proto(media, None).unwrap_err();
