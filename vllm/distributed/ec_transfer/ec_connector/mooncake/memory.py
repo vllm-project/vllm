@@ -307,7 +307,7 @@ class ProducerMemoryPool:
         regions: list[tuple[int, int]] = []
         with self._lock:
             if self._poisoned:
-                raise RuntimeError("Producer pool has unconfirmed I/O")
+                return None
             allocator.prepare(tensors[0].device, self._transfer)
             pool = allocator.tensor
             if pool is None:
