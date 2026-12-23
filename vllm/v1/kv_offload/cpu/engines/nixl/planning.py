@@ -4,14 +4,15 @@
 
 `RegionIndex` owns the region table, the prepped descriptor lists and the
 address mapping. Given a batch it returns requests that each pair one local and
-one remote region within the descriptor and byte bounds; the engine never sees
-raw addresses.
+one remote descriptor list within the descriptor and byte bounds; the engine
+never sees raw addresses.
 """
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -28,18 +29,53 @@ logger = init_logger(__name__)
 
 
 @dataclass(slots=True)
-class PreppedRegion:
-    region: NixlRegion
+class PreppedList:
+    """A prepped descriptor list: every entry of the regions sharing a peer and
+    memory type."""
+
     handle: Any
-    local: bool
+    peer: str | None
+
+
+class RegionArrays(NamedTuple):
+    """One side's region table as parallel arrays, in base order."""
+
+    bases: np.ndarray  # uint64
+    strides: np.ndarray  # uint64
+    entry_sizes: np.ndarray  # uint64
+    counts: np.ndarray  # uint64
+    list_indices: np.ndarray  # int64: index of the region's PreppedList on its side
+    first_ids: np.ndarray  # int64: descriptor id of the region's entry 0
+
+
+class RegionRow(NamedTuple):
+    """One region of a side: its geometry and where its entries sit in a
+    prepped list."""
+
+    base: int
+    stride: int
+    entry_size: int
+    count: int
+    list_index: int  # index of the region's PreppedList on its side
+    first_id: int  # descriptor id of the region's entry 0
+
+
+class RegionTable(NamedTuple):
+    """One side's regions in base order: rows for the scalar path, columns for the
+    vector path."""
+
+    bases: list[int]
+    rows: list[RegionRow]
+    arrays: RegionArrays
 
 
 @dataclass(slots=True)
 class Request:
-    """One NIXL request: ops sharing a local and a remote region, within bounds."""
+    """One NIXL request: ops sharing a local and a remote descriptor list,
+    within bounds."""
 
-    local: PreppedRegion
-    remote: PreppedRegion
+    local: PreppedList
+    remote: PreppedList
     local_ids: list[int]
     remote_ids: list[int]
     num_bytes: int
@@ -60,17 +96,15 @@ class RegionIndex:
         self._agent = agent
         self._max_request_bytes = max_request_bytes
         self._max_descriptors = max_descriptors
-        self._local, self._remote = self._split_regions(regions)
-        self._local_prepped: list[PreppedRegion] = []
-        self._remote_prepped: list[PreppedRegion] = []
+        local, remote = self._split_regions(regions)
+        self._local_prepped: list[PreppedList] = []
+        self._remote_prepped: list[PreppedList] = []
         try:
-            self._local_prepped = self._prep(self._local, local=True)
-            self._remote_prepped = self._prep(self._remote, local=False)
+            self._local_prepped, self._local_table = self._prep(local, local=True)
+            self._remote_prepped, self._remote_table = self._prep(remote, local=False)
         except BaseException:
             self.close()
             raise
-        self._local_arrays = self._region_arrays(self._local)
-        self._remote_arrays = self._region_arrays(self._remote)
 
     @staticmethod
     def _split_regions(
@@ -99,38 +133,72 @@ class RegionIndex:
         return local, remote
 
     @staticmethod
-    def _region_arrays(
-        regions: list[NixlRegion],
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        return (
-            np.array([r.base for r in regions], dtype=np.uint64),
-            np.array([r.stride for r in regions], dtype=np.uint64),
-            np.array([r.entry_size for r in regions], dtype=np.uint64),
-            np.array([r.count for r in regions], dtype=np.int64),
+    def _region_arrays(rows: list[RegionRow]) -> RegionArrays:
+        return RegionArrays(
+            bases=np.array([r.base for r in rows], dtype=np.uint64),
+            strides=np.array([r.stride for r in rows], dtype=np.uint64),
+            entry_sizes=np.array([r.entry_size for r in rows], dtype=np.uint64),
+            counts=np.array([r.count for r in rows], dtype=np.uint64),
+            list_indices=np.array([r.list_index for r in rows], dtype=np.int64),
+            first_ids=np.array([r.first_id for r in rows], dtype=np.int64),
         )
 
-    def _prep(self, regions: list[NixlRegion], *, local: bool) -> list[PreppedRegion]:
-        prepped: list[PreppedRegion] = []
+    def _prep(
+        self, regions: list[NixlRegion], *, local: bool
+    ) -> tuple[list[PreppedList], RegionTable]:
+        group_of: dict[tuple[str | None, str], int] = {}
+        descs_per_group: list[list[tuple[int, int, int, int, int]]] = []
+        entries_per_group: list[int] = []
+        rows: list[RegionRow] = []
+        for region in regions:
+            key = (region.peer, region.mem_type)
+            index = group_of.get(key)
+            if index is None:
+                index = len(group_of)
+                group_of[key] = index
+                descs_per_group.append([])
+                entries_per_group.append(0)
+            first_id = entries_per_group[index]
+            rows.append(
+                RegionRow(
+                    region.base,
+                    region.stride,
+                    region.entry_size,
+                    region.count,
+                    index,
+                    first_id,
+                )
+            )
+            base = region.base if local else region.remote_base
+            assert base is not None
+            descs_per_group[index].append(
+                (
+                    base,
+                    region.entry_size,
+                    region.device_id,
+                    region.stride,
+                    region.count,
+                )
+            )
+            entries_per_group[index] = first_id + region.count
+
+        prepped: list[PreppedList] = []
         try:
-            for region in regions:
-                base = region.base if local else region.remote_base
-                assert base is not None
-                descs = [
-                    (base + i * region.stride, region.entry_size, region.device_id)
-                    for i in range(region.count)
-                ]
+            for (peer, mem_type), descs in zip(group_of, descs_per_group):
+                xfer_descs = np.array(descs, dtype=np.uint64)
                 with self._agent.lock:
-                    xfer = self._agent.agent.get_xfer_descs(descs, region.mem_type)
                     handle = self._agent.agent.prep_xfer_dlist(
-                        _INIT_AGENT if local else region.peer, xfer
+                        _INIT_AGENT if local else peer, xfer_descs, mem_type=mem_type
                     )
-                prepped.append(PreppedRegion(region, handle, local))
+                prepped.append(PreppedList(handle, peer))
         except BaseException:
             self._release(prepped)
             raise
-        return prepped
+        return prepped, RegionTable(
+            [r.base for r in rows], rows, self._region_arrays(rows)
+        )
 
-    def _release(self, prepped: list[PreppedRegion]) -> None:
+    def _release(self, prepped: list[PreppedList]) -> None:
         for entry in prepped:
             try:
                 with self._agent.lock:
@@ -148,7 +216,7 @@ class RegionIndex:
     def plan(
         self, batch: CopyBatch, num_ops: int, device_to_cpu: bool
     ) -> list[Request]:
-        """Group ops by (local region, remote region) and by the request bounds."""
+        """Group ops by (local list, remote list) and by the request bounds."""
         src = batch.src_ptrs[:num_ops]
         dst = batch.dst_ptrs[:num_ops]
         sizes = batch.sizes[:num_ops]
@@ -166,16 +234,18 @@ class RegionIndex:
         for local_address, remote_address, size in zip(
             local.tolist(), remote.tolist(), sizes.tolist()
         ):
-            local_index, local_id = self._entry(self._local, local_address, size)
-            remote_index, remote_id = self._entry(self._remote, remote_address, size)
-            groups.setdefault((local_index, remote_index), []).append(
+            local_list, local_id = self._entry(self._local_table, local_address, size)
+            remote_list, remote_id = self._entry(
+                self._remote_table, remote_address, size
+            )
+            groups.setdefault((local_list, remote_list), []).append(
                 (local_id, remote_id, size)
             )
 
         requests: list[Request] = []
-        for (local_index, remote_index), ops in groups.items():
-            local_region = self._local_prepped[local_index]
-            remote_region = self._remote_prepped[remote_index]
+        for (local_list, remote_list), ops in groups.items():
+            local_prepped = self._local_prepped[local_list]
+            remote_prepped = self._remote_prepped[remote_list]
             local_ids: list[int] = []
             remote_ids: list[int] = []
             num_bytes = 0
@@ -186,8 +256,8 @@ class RegionIndex:
                 ):
                     requests.append(
                         Request(
-                            local_region,
-                            remote_region,
+                            local_prepped,
+                            remote_prepped,
                             local_ids,
                             remote_ids,
                             num_bytes,
@@ -198,16 +268,16 @@ class RegionIndex:
                 remote_ids.append(remote_id)
                 num_bytes += size
             requests.append(
-                Request(local_region, remote_region, local_ids, remote_ids, num_bytes)
+                Request(local_prepped, remote_prepped, local_ids, remote_ids, num_bytes)
             )
         return requests
 
     def _plan_vectorized(
         self, local: np.ndarray, remote: np.ndarray, sizes: np.ndarray
     ) -> list[Request]:
-        local_index, local_id = self._entries(self._local_arrays, local, sizes)
-        remote_index, remote_id = self._entries(self._remote_arrays, remote, sizes)
-        group = local_index * len(self._remote) + remote_index
+        local_list, local_id = self._entries(self._local_table.arrays, local, sizes)
+        remote_list, remote_id = self._entries(self._remote_table.arrays, remote, sizes)
+        group = local_list * len(self._remote_prepped) + remote_list
         order = np.argsort(group, kind="stable")
         grouped = group[order]
         starts = np.flatnonzero(np.concatenate(([True], grouped[1:] != grouped[:-1])))
@@ -219,8 +289,8 @@ class RegionIndex:
             ops = order[starts[position] : ends[position]]
             requests.extend(
                 self._split(
-                    self._local_prepped[int(local_index[ops[0]])],
-                    self._remote_prepped[int(remote_index[ops[0]])],
+                    self._local_prepped[int(local_list[ops[0]])],
+                    self._remote_prepped[int(remote_list[ops[0]])],
                     local_id[ops],
                     remote_id[ops],
                     sizes[ops],
@@ -229,25 +299,25 @@ class RegionIndex:
         return requests
 
     @staticmethod
-    def _entry(regions: list[NixlRegion], address: int, size: int) -> tuple[int, int]:
-        for index, region in enumerate(regions):
-            delta = address - region.base
-            if delta < 0 or size != region.entry_size:
-                continue
-            entry_id, remainder = divmod(delta, region.stride)
-            if remainder == 0 and entry_id < region.count:
-                return index, entry_id
+    def _entry(table: RegionTable, address: int, size: int) -> tuple[int, int]:
+        index = bisect_right(table.bases, address) - 1
+        if index >= 0:
+            row = table.rows[index]
+            if size == row.entry_size:
+                entry, remainder = divmod(address - row.base, row.stride)
+                if remainder == 0 and entry < row.count:
+                    return row.list_index, row.first_id + entry
         raise ValueError(f"address {address:#x} is outside every NIXL region")
 
     def _split(
         self,
-        local: PreppedRegion,
-        remote: PreppedRegion,
+        local: PreppedList,
+        remote: PreppedList,
         local_ids: np.ndarray,
         remote_ids: np.ndarray,
         sizes: np.ndarray,
     ) -> list[Request]:
-        """Split one region pair's ops within the descriptor and byte bounds."""
+        """Split one list pair's ops within the descriptor and byte bounds."""
         cumulative = np.cumsum(sizes)
         requests: list[Request] = []
         start = 0
@@ -277,38 +347,29 @@ class RegionIndex:
 
     @staticmethod
     def _entries(
-        arrays: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        arrays: RegionArrays,
         addresses: np.ndarray,
         sizes: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Map each address to its region index and entry id."""
-        bases, strides, entry_sizes, counts = arrays
-        # Keep the sum in uint64: uint64 + int64 would promote to float64 and
-        # lose address precision above 2**53.
+        """Map each address to its descriptor list and descriptor id."""
+        # Keep the comparison in uint64: uint64 vs int64 would promote to
+        # float64 and lose precision above 2**53.
         sizes = sizes.astype(np.uint64, copy=False)
-        indices = np.full(len(addresses), -1, dtype=np.int64)
-        ids = np.zeros(len(addresses), dtype=np.int64)
-        for index in range(len(bases)):
-            unassigned = indices < 0
-            if not unassigned.any():
-                break
-            base = int(bases[index])
-            stride = int(strides[index])
-            end = base + (int(counts[index]) - 1) * stride + int(entry_sizes[index])
-            matches = (
-                unassigned
-                & (addresses >= base)
-                & (addresses + sizes <= end)
-                & (sizes == entry_sizes[index])
-            )
-            if not matches.any():
-                continue
-            delta = np.where(matches, addresses - base, 0)
-            entries = delta // stride
-            aligned = matches & (delta % stride == 0)
-            indices[aligned] = index
-            ids[aligned] = entries[aligned]
-        if (indices < 0).any():
-            bad = int(addresses[indices < 0][0])
+        region = np.searchsorted(arrays.bases, addresses, side="right") - 1
+        found = region >= 0
+        region = np.maximum(region, 0)
+        base = arrays.bases[region]
+        stride = arrays.strides[region]
+        delta = addresses - base
+        entry = delta // stride
+        valid = (
+            found
+            & (sizes == arrays.entry_sizes[region])
+            & (delta % stride == 0)
+            & (entry < arrays.counts[region])
+        )
+        if not valid.all():
+            bad = int(addresses[~valid][0])
             raise ValueError(f"address {bad:#x} is outside every NIXL region")
-        return indices, ids
+        entry = entry.astype(np.int64)
+        return arrays.list_indices[region], arrays.first_ids[region] + entry

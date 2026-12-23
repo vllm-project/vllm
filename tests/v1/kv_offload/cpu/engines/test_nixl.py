@@ -35,6 +35,7 @@ class FakeAgent:
         self.released: list[dict] = []
         self.released_dlists: list[dict] = []
         self.mem_types: list[str] = []
+        self.raw_descs: list[np.ndarray] = []
         self.polls_until_done = 1
         self.fail_check = False
         self.fail_setup = False
@@ -60,12 +61,18 @@ class FakeAgent:
                 return array[offset : offset + size]
         return None
 
-    def get_xfer_descs(self, descs, mem_type):
-        self.mem_types.append(mem_type)
-        return list(descs)
+    def _expand_descs(self, descs):
+        array = np.asarray(descs)
+        self.raw_descs.append(array)
+        expanded: list[tuple[int, int, int]] = []
+        for base, size, device_id, stride, count in array.tolist():
+            expanded.extend((base + i * stride, size, device_id) for i in range(count))
+        return expanded
 
-    def prep_xfer_dlist(self, agent_name, xfer):
-        handle = {"agent": agent_name, "descs": list(xfer)}
+    def prep_xfer_dlist(self, agent_name, xfer, mem_type=None):
+        if mem_type is not None:
+            self.mem_types.append(mem_type)
+        handle = {"agent": agent_name, "descs": self._expand_descs(xfer)}
         self.prepped.append(handle)
         return handle
 
@@ -691,6 +698,63 @@ def test_address_outside_every_region_is_fatal() -> None:
         stream.submit(_batch(0, PEER_B_BASE, 8), 1)
 
 
+@pytest.mark.parametrize("vector", [False, True])
+@pytest.mark.parametrize("case", ["gap", "misaligned", "past_end", "wrong_size"])
+def test_out_of_region_ops_are_rejected(case: str, vector: bool) -> None:
+    agent = FakeAgent()
+    local = np.zeros(65 * 8, dtype=np.uint8)
+    agent.register(local)
+    regions = [_local(local, count=65)]
+    if case == "gap":
+        host_a = np.zeros(32 * 8, dtype=np.uint8)
+        host_b = np.zeros(32 * 8, dtype=np.uint8)
+        for array in (host_a, host_b):
+            agent.register(array)
+        regions.append(_remote(host_a, "peer", PEER_A_BASE, count=32))
+        regions.append(_remote(host_b, "peer", PEER_A_BASE + 0x1000, count=32))
+        valid = [PEER_A_BASE + i * 8 for i in range(32)]
+        valid += [PEER_A_BASE + 0x1000 + i * 8 for i in range(32)]
+        bad = PEER_A_BASE + 32 * 8
+    elif case == "wrong_size":
+        host = np.zeros(64 * 8, dtype=np.uint8)
+        wide = np.zeros(16, dtype=np.uint8)
+        for array in (host, wide):
+            agent.register(array)
+        regions.append(_remote(host, "peer", PEER_A_BASE, count=64))
+        wide_base = PEER_A_BASE + 0x1000
+        regions.append(
+            NixlRegion(
+                base=wide_base,
+                stride=16,
+                entry_size=16,
+                count=1,
+                mem_type="DRAM",
+                peer="peer",
+                remote_base=wide.ctypes.data,
+            )
+        )
+        valid = [PEER_A_BASE + i * 8 for i in range(64)]
+        bad = wide_base
+    else:
+        host = np.zeros(64 * 8, dtype=np.uint8)
+        agent.register(host)
+        regions.append(_remote(host, "peer", PEER_A_BASE, count=64))
+        valid = [PEER_A_BASE + i * 8 for i in range(64)]
+        bad = PEER_A_BASE + (4 if case == "misaligned" else 64 * 8)
+    engine = _engine(agent, regions, device_to_cpu=True)
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    if vector:
+        srcs = [local.ctypes.data + i * 8 for i in range(64)]
+        srcs.append(local.ctypes.data + 64 * 8)
+        dsts = valid + [bad]
+    else:
+        srcs, dsts = [local.ctypes.data], [bad]
+    with pytest.raises(ValueError, match="outside every NIXL region"):
+        stream.submit(_batch(srcs, dsts, [8] * len(srcs)), len(srcs))
+    assert agent.xfers == []
+
+
 def test_invalid_regions_are_rejected() -> None:
     agent = FakeAgent()
     host = np.zeros(8, dtype=np.uint8)
@@ -784,6 +848,290 @@ def test_large_batch_maps_two_remote_regions() -> None:
 
     assert [x["agent"] for x in agent.xfers] == ["a", "a", "b"]
     assert [len(x["local_ids"]) for x in agent.xfers] == [32, 1, 32]
+    assert [x["remote_ids"] for x in agent.xfers] == [
+        list(range(32)),
+        [32],
+        list(range(32)),
+    ]
+    entries = device.reshape(count, 8)
+    np.testing.assert_array_equal(host_a, entries[::2].reshape(-1))
+    np.testing.assert_array_equal(host_b, entries[1::2].reshape(-1))
+
+
+@pytest.mark.parametrize("count", [2, 65])
+def test_one_request_spans_remote_regions_of_one_peer(count: int) -> None:
+    agent = FakeAgent()
+    device = np.arange(count * 8, dtype=np.uint8)
+    first = (count + 1) // 2
+    host_a = np.zeros(first * 8, dtype=np.uint8)
+    host_b = np.zeros((count - first) * 8, dtype=np.uint8)
+    for array in (device, host_a, host_b):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=count),
+            _remote(host_a, "peer", PEER_A_BASE, count=first),
+            _remote(host_b, "peer", PEER_B_BASE, count=count - first),
+        ],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + i * 8 for i in range(count)],
+            [
+                (PEER_A_BASE if i % 2 == 0 else PEER_B_BASE) + (i // 2) * 8
+                for i in range(count)
+            ],
+            [8] * count,
+        ),
+        count,
+    )
+    stream.synchronize()
+
+    # Both regions share a peer and memory type, so they share one list.
+    assert sum(p["agent"] == "peer" for p in agent.prepped) == 1
+    assert len(agent.xfers) == 1
+    xfer = agent.xfers[0]
+    assert xfer["agent"] == "peer"
+    assert xfer["local_ids"] == list(range(count))
+    assert xfer["remote_ids"] == [
+        (i // 2) if i % 2 == 0 else first + i // 2 for i in range(count)
+    ]
+    entries = device.reshape(count, 8)
+    np.testing.assert_array_equal(host_a, entries[::2].reshape(-1))
+    np.testing.assert_array_equal(host_b, entries[1::2].reshape(-1))
+
+
+def test_merged_local_list_keeps_each_regions_device_id() -> None:
+    agent = FakeAgent()
+    first = np.zeros(4 * 8, dtype=np.uint8)
+    second = np.zeros(4 * 8, dtype=np.uint8)
+    host = np.zeros(8 * 8, dtype=np.uint8)
+    engine = _engine(
+        agent,
+        [
+            NixlRegion(
+                base=first.ctypes.data,
+                stride=8,
+                entry_size=8,
+                count=4,
+                mem_type="VRAM",
+                device_id=0,
+            ),
+            NixlRegion(
+                base=second.ctypes.data,
+                stride=8,
+                entry_size=8,
+                count=4,
+                mem_type="VRAM",
+                device_id=1,
+            ),
+            _remote(host, "peer", PEER_A_BASE, count=8),
+        ],
+        device_to_cpu=True,
+    )
+
+    # Both regions share a mem_type, so one local list holds both and each
+    # descriptor keeps the device id of the region it came from.
+    (local,) = (p["descs"] for p in agent.prepped if p["agent"] == "NIXL_INIT_AGENT")
+    assert {desc[0]: desc[2] for desc in local} == {
+        **{first.ctypes.data + i * 8: 0 for i in range(4)},
+        **{second.ctypes.data + i * 8: 1 for i in range(4)},
+    }
+    engine.close()
+
+
+def test_padded_region_preps_one_strided_row() -> None:
+    agent = FakeAgent()
+    device = np.arange(4 * 16, dtype=np.uint8)
+    host = np.zeros(4 * 16, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [
+            NixlRegion(
+                base=device.ctypes.data,
+                stride=16,
+                entry_size=8,
+                count=4,
+                mem_type="VRAM",
+                device_id=2,
+            ),
+            NixlRegion(
+                base=PEER_A_BASE,
+                stride=16,
+                entry_size=8,
+                count=4,
+                mem_type="DRAM",
+                peer="peer",
+                remote_base=host.ctypes.data,
+            ),
+        ],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + 16, device.ctypes.data + 48],
+            [PEER_A_BASE + 16, PEER_A_BASE + 48],
+            [8, 8],
+        ),
+        2,
+    )
+    stream.synchronize()
+
+    local_descs, remote_descs = agent.raw_descs
+    for descs in (local_descs, remote_descs):
+        assert descs.dtype == np.uint64
+        assert descs.shape == (1, 5)
+    np.testing.assert_array_equal(local_descs, [[device.ctypes.data, 8, 2, 16, 4]])
+    np.testing.assert_array_equal(remote_descs, [[host.ctypes.data, 8, 0, 16, 4]])
+    assert [x["local_ids"] for x in agent.xfers] == [[1, 3]]
+    assert [x["remote_ids"] for x in agent.xfers] == [[1, 3]]
+    np.testing.assert_array_equal(host[16:24], device[16:24])
+    np.testing.assert_array_equal(host[48:56], device[48:56])
+    assert not host[:16].any()
+    assert not host[24:32].any()
+    assert not host[32:48].any()
+    assert not host[56:].any()
+
+
+@pytest.mark.parametrize("count", [3, 65])
+def test_group_members_need_not_be_adjacent_in_base_order(count: int) -> None:
+    agent = FakeAgent()
+    device = np.arange(count * 8, dtype=np.uint8)
+    host_a = np.zeros(8, dtype=np.uint8)
+    host_b = np.zeros((count - 2) * 8, dtype=np.uint8)
+    host_c = np.zeros(8, dtype=np.uint8)
+    for array in (device, host_a, host_b, host_c):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=count),
+            _remote(host_a, "p", PEER_A_BASE),
+            _remote(host_b, "q", PEER_A_BASE + 0x1000, count=count - 2),
+            _remote(host_c, "p", PEER_B_BASE),
+        ],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + i * 8 for i in range(count)],
+            [PEER_A_BASE]
+            + [PEER_A_BASE + 0x1000 + i * 8 for i in range(count - 2)]
+            + [PEER_B_BASE],
+            [8] * count,
+        ),
+        count,
+    )
+    stream.synchronize()
+
+    # "p" sits on both sides of "q" in base order: its list must number the
+    # second region's entry after the first region's.
+    assert [(x["agent"], x["remote_ids"]) for x in agent.xfers] == [
+        ("p", [0, 1]),
+        ("q", list(range(count - 2))),
+    ]
+    np.testing.assert_array_equal(host_a, device[:8])
+    np.testing.assert_array_equal(host_b, device[8 : 8 * (count - 1)])
+    np.testing.assert_array_equal(host_c, device[8 * (count - 1) :])
+
+
+def test_local_regions_of_different_memory_types_use_separate_lists() -> None:
+    agent = FakeAgent()
+    buffer = np.zeros(16, dtype=np.uint8)
+    buffer[:8] = 1
+    buffer[8:] = 2
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(buffer)
+    agent.register(host)
+    vram_base = buffer.ctypes.data
+    engine = _engine(
+        agent,
+        [
+            NixlRegion(
+                base=vram_base, stride=8, entry_size=8, count=1, mem_type="VRAM"
+            ),
+            NixlRegion(
+                base=vram_base + 8, stride=8, entry_size=8, count=1, mem_type="DRAM"
+            ),
+            _remote(host, "peer", PEER_A_BASE),
+        ],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch([vram_base, vram_base + 8], [PEER_A_BASE, PEER_A_BASE], [8, 8]), 2
+    )
+    stream.synchronize()
+
+    # Each memory type is its own list, so each op is its own request even
+    # though both regions share the remote list.
+    assert agent.mem_types == ["VRAM", "DRAM", "DRAM"]
+    assert [p["agent"] for p in agent.prepped] == [
+        "NIXL_INIT_AGENT",
+        "NIXL_INIT_AGENT",
+        "peer",
+    ]
+    assert [x["local"][0][0] for x in agent.xfers] == [vram_base, vram_base + 8]
+    np.testing.assert_array_equal(host, np.full(8, 2, dtype=np.uint8))
+
+
+def test_vector_path_maps_ops_across_sixteen_local_regions() -> None:
+    agent = FakeAgent()
+    entries = 5
+    region_count = 16
+    sources = [
+        np.full(entries * 8, r * entries + 1, dtype=np.uint8)
+        for r in range(region_count)
+    ]
+    hosts = [np.zeros(entries * 8, dtype=np.uint8) for _ in range(region_count)]
+    for array in sources + hosts:
+        agent.register(array)
+    regions = [_local(array, count=entries) for array in sources]
+    regions += [
+        _remote(hosts[r], "peer", PEER_A_BASE + r * entries * 8, count=entries)
+        for r in range(region_count)
+    ]
+    engine = _engine(agent, regions, device_to_cpu=True)
+    srcs: list[int] = []
+    dsts: list[int] = []
+    for k in range(entries):
+        for r in range(region_count):
+            srcs.append(sources[r].ctypes.data + k * 8)
+            dsts.append(PEER_A_BASE + r * entries * 8 + k * 8)
+    assert len(srcs) > 64
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(srcs, dsts, [8] * len(srcs)), len(srcs))
+    stream.synchronize()
+
+    local_descs = next(
+        p["descs"] for p in agent.prepped if p["agent"] == "NIXL_INIT_AGENT"
+    )
+    remote_descs = next(p["descs"] for p in agent.prepped if p["agent"] == "peer")
+    expected = {
+        sources[r].ctypes.data + k * 8: hosts[r].ctypes.data + k * 8
+        for r in range(region_count)
+        for k in range(entries)
+    }
+    mapped = 0
+    for xfer in agent.xfers:
+        for local_id, remote_id in zip(xfer["local_ids"], xfer["remote_ids"]):
+            assert expected[local_descs[local_id][0]] == remote_descs[remote_id][0]
+            mapped += 1
+    assert mapped == region_count * entries
+    for source, host in zip(sources, hosts):
+        np.testing.assert_array_equal(host, source)
 
 
 def test_zero_ops_completes_immediately() -> None:
@@ -859,11 +1207,11 @@ def test_prep_failure_releases_prepared_descriptors() -> None:
     original = agent.prep_xfer_dlist
     calls: list[str] = []
 
-    def prep(agent_name, xfer):
+    def prep(agent_name, xfer, mem_type=None):
         calls.append(agent_name)
         if len(calls) == 2:
             raise RuntimeError("prep failed")
-        return original(agent_name, xfer)
+        return original(agent_name, xfer, mem_type=mem_type)
 
     agent.prep_xfer_dlist = prep  # type: ignore[method-assign]
     regions = (_local(device), _remote(host, "peer", PEER_A_BASE))
