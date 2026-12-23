@@ -45,7 +45,6 @@ class MooncakeEmbeddingStoreBackend:
         *,
         max_pending_items: int | None = None,
         max_pending_bytes: int,
-        defer_saves: bool = False,
         max_put_pool_bytes: int | None = None,
     ) -> None:
         if max_pending_items is not None and (
@@ -62,7 +61,6 @@ class MooncakeEmbeddingStoreBackend:
         self.store_client = store_client
         self.namespace = namespace
         self.max_pending_bytes = max_pending_bytes
-        self._defer_saves = defer_saves
         self._deferred: set[str] = set()
         self._executor = ThreadPoolExecutor(
             max_workers=1,
@@ -163,13 +161,8 @@ class MooncakeEmbeddingStoreBackend:
                 _record_tensor_ready_event(tensor),
                 storage_ptr,
             )
-            if self._defer_saves:
-                future = Future()
-                self._deferred.add(identifier)
-            else:
-                future = self._executor.submit(
-                    self._save, make_embedding_key(self.namespace, identifier), save
-                )
+            future: Future[None] = Future()
+            self._deferred.add(identifier)
             self._pending[identifier] = (future, save)
             # Keep the storage alive until reaping so its address cannot be reused.
             self._pending_storages[storage_ptr] = (storage, ref_count + 1)
