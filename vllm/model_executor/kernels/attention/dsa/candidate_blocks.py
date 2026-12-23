@@ -3,14 +3,18 @@
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import has_deep_select
 from vllm.model_executor.layers.indexer_topk import (
     deep_select_topk,
     get_deep_select_stride_requirement,
+    get_indexer_topk,
     is_deep_select_supported,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
+from vllm.v1.worker.workspace import is_workspace_manager_initialized
 
 
 @triton.jit
@@ -87,6 +91,30 @@ def _store_candidates_kernel(
         output + row * out_stride_row + cols * out_stride_col,
         tl.where(value != -float("inf"), index, -1),
         cols < OUT_K,
+    )
+
+
+@triton.jit(do_not_specialize=["nblocks"])
+def _finalize_candidates_kernel(
+    out,
+    scores,
+    lengths,
+    nblocks,
+    K: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    index = tl.load(out + row * K + cols, cols < K, other=-1)
+    valid = (index >= 0) & (index < tl.load(lengths + row))
+    value = tl.load(
+        scores + row * nblocks + index, (cols < K) & valid, other=-float("inf")
+    )
+    # Only -inf blocks become padding, as in select_candidate_blocks.
+    tl.store(
+        out + row * K + cols,
+        tl.where(valid & (value != -float("inf")), index, -1),
+        cols < K,
     )
 
 
@@ -179,11 +207,25 @@ def select_candidate_blocks(
     nblocks = triton.cdiv(width, block_size)
     score_dtype = score_dtype or logits.dtype
     # Logits are max_model_len wide (CUDA-graph static) but rows are shorter:
-    # DeepSelect and XPU per-row top-k stop at each row's valid block count.
+    # Length-aware selectors stop at each row's valid block count.
     # Order does not matter.
     use_deep_select = has_deep_select() and nblocks >= topk_blocks
     use_xpu_per_row = (
         logits.is_xpu and score_dtype == torch.float32 and out.is_contiguous()
+    )
+    # Hopper's persistent selector refines crowded bins at FP32 precision.
+    use_persistent = (
+        row_ks is None
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(90)
+        and not envs.VLLM_BATCH_INVARIANT
+        and score_dtype == torch.float32
+        and topk_blocks in (512, 1024, 2048)
+        and nblocks >= topk_blocks
+        and out.dtype == torch.int32
+        and out.shape == (rows, topk_blocks)
+        and out.is_contiguous()
+        and is_workspace_manager_initialized()
     )
     if use_deep_select:
         in_align, out_align = get_deep_select_stride_requirement()
@@ -213,10 +255,18 @@ def select_candidate_blocks(
         row_ks is not None,
         row_repeat,
         TILE=128,
-        FULL_WIDTH=not (use_deep_select or use_xpu_per_row),
+        FULL_WIDTH=not (use_deep_select or use_xpu_per_row or use_persistent),
     )
     if use_deep_select:
         deep_select_topk(scores, topk_blocks, end=valid_blocks, output_idx=out)
+        return
+    if use_persistent:
+        get_indexer_topk("persistent")(
+            scores, valid_blocks, 1, out, topk_blocks, nblocks
+        )
+        _finalize_candidates_kernel[(rows, triton.cdiv(topk_blocks, 1024))](
+            out, scores, valid_blocks, nblocks, topk_blocks, 1024
+        )
         return
     if use_xpu_per_row:
         from vllm import _custom_ops as ops

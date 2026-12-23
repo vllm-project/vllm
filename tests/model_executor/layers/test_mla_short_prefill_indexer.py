@@ -1400,7 +1400,8 @@ def test_candidate_logits_large_page_stride(large_page_stride: bool):
     reason="SM90 WGMMA required",
 )
 @pytest.mark.parametrize(
-    "next_n,ratio,ragged", [(1, 1, False), (2, 2, True), (4, 1, False), (6, 1, True)]
+    "next_n,ratio,ragged",
+    [(1, 1, False), (2, 2, True), (4, 1, False), (6, 1, True), (8, 1, False)],
 )
 @pytest.mark.parametrize(
     "batch_kind",
@@ -1504,7 +1505,7 @@ def test_candidate_indexer_matches_dense(
         ]
     )
     candidates = _make_candidates(row_lens, 128, 8).cuda()
-    out = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    out = torch.empty((rows + 1, 512), dtype=torch.int32, device=device)
     hidden = torch.empty((rows, 128), device=device)
     q = (torch.randn(rows, 32, 128, device=device) * 16).to(torch.float8_e4m3fn)
     weights = torch.randn(rows, 32, device=device) / 16
@@ -1545,7 +1546,10 @@ def test_candidate_indexer_matches_dense(
                 # The previous 1 MiB logits window must not survive into the next.
                 assert len(live_before_window) > 1
                 assert max(live_before_window) - live_before_window[0] < 512 * 1024
+            # Poison the active rows and one unused row of the shared buffer.
+            out.fill_(123456)
             actual = indexer(hidden, q, None, weights).clone()
+            assert (actual[rows:] == 123456).all()
             # A later consumer reuses the prepared pages but has different Q.
             actual_second = indexer(hidden, q.flip(0), None, weights).clone()
             expected_second = sparse_indexer.SparseAttnIndexer.forward_cuda(
@@ -1581,8 +1585,8 @@ def test_candidate_indexer_matches_dense(
             row_lens[:, None], 64 // ratio, get_num_sms()
         )
         for query, actual_topk, expected_topk in (
-            (q, actual, expected),
-            (q.flip(0), actual_second, expected_second),
+            (q, actual[:rows], expected[:rows]),
+            (q.flip(0), actual_second[:rows], expected_second[:rows]),
         ):
             logits = fp8_fp4_paged_mqa_logits(
                 (query[:, None], None),
