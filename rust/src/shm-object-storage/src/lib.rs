@@ -13,10 +13,11 @@
 //! Rust port of `SingleWriterShmRingBuffer` / `SingleWriterShmObjectStorage`
 //! from `vllm/distributed/device_communicators/shm_object_storage.py`.
 
+mod auth;
 mod error;
 mod object_storage;
 mod ring_buffer;
 
 pub use error::{Error, Result};
-pub use object_storage::{PutFailure, SingleWriterShmObjectStorage};
+pub use object_storage::{PutFailure, SignedHandle, SingleWriterShmObjectStorage};
 pub use ring_buffer::SingleWriterShmRingBuffer;

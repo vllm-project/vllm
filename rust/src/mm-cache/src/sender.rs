@@ -9,8 +9,8 @@
 //! processes.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
@@ -22,8 +22,9 @@ use crate::{Error, Result};
 use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmKwargValue, MmKwargsItem,
 };
+use vllm_metrics::MmCacheHandles;
 use vllm_shm_object_storage::{
-    PutFailure, SingleWriterShmObjectStorage, SingleWriterShmRingBuffer,
+    PutFailure, SignedHandle, SingleWriterShmObjectStorage, SingleWriterShmRingBuffer,
 };
 
 /// Configuration for the writer-side multimodal processor shm cache.
@@ -80,6 +81,8 @@ pub struct MmProcessorShmCache<Entry: MmCacheEntry> {
     /// Per-engine world size (TP*PP); 0 until `set_n_readers` is called.
     n_readers: AtomicU32,
     warned_oversize: AtomicBool,
+    /// Lookup counters of the engine that reads this cache.
+    metrics: OnceLock<MmCacheHandles>,
 }
 
 impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
@@ -95,6 +98,7 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
             )?),
             n_readers: AtomicU32::new(0),
             warned_oversize: AtomicBool::new(false),
+            metrics: OnceLock::new(),
         })
     }
 
@@ -112,6 +116,12 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         let mut inner = self.inner.lock();
         inner.set_n_readers(n_readers);
         self.n_readers.store(n_readers, Ordering::Release);
+    }
+
+    /// Set the counters that [`MmCachePins::record_lookups`] records in; only the
+    /// first call takes effect.
+    pub fn set_metrics(&self, metrics: MmCacheHandles) {
+        let _ = self.metrics.set(metrics);
     }
 
     /// Remove the segment's name once every reader has opened it, so a crash
@@ -139,6 +149,9 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
     /// Clear the cache (used by /reset_mm_cache).
     pub fn clear(&self) {
         self.inner.lock().clear();
+        if let Some(metrics) = self.metrics.get() {
+            metrics.reset_recent();
+        }
     }
 
     /// Number of cached multimodal items.
@@ -218,22 +231,22 @@ impl<Entry: MmCacheEntry> MmCachePins<Entry> {
         self.cache.is_cached(hash)
     }
 
+    /// Record that the request looked up `queries` media items in this cache
+    /// and `hits` of them were cached.
+    pub fn record_lookups(&self, queries: usize, hits: usize) {
+        if let Some(metrics) = self.cache.metrics.get() {
+            metrics.record(queries as u64, hits as u64);
+        }
+    }
+
     /// Pin the item and return the entry with a signed address in place of its payload.
     pub fn get_cached(&self, hash: &str) -> Option<Entry> {
         if self.cache.n_readers() == 0 {
             return None;
         }
-        let (address, monotonic_id, signature, local) = {
-            let mut inner = self.cache.inner.lock();
-            let (address, monotonic_id, local) = inner.get_cached(hash)?;
-            let signature = inner.make_signature(hash, address, monotonic_id);
-            (address, monotonic_id, signature, local)
-        };
-        self.ids.lock().push(monotonic_id);
-        Some(Entry::from((
-            address_as_item(address, monotonic_id, signature),
-            local,
-        )))
+        let (handle, local) = self.cache.inner.lock().get_cached(hash)?;
+        self.ids.lock().push(handle.monotonic_id);
+        Some(Entry::from((address_as_item(handle), local)))
     }
 
     /// Store the payload in SHM, pin it, and return the entry with its signed
@@ -259,23 +272,17 @@ impl<Entry: MmCacheEntry> MmCachePins<Entry> {
         };
 
         let stored_local = local.clone();
-        let put_result = {
-            let mut inner = self.cache.inner.lock();
-            inner
-                .put_with(hash, payload_len, stored_local, |buf| {
-                    serialize_mm_item_into(&item, buf)
-                })
-                .map(|res| {
-                    res.map(|(address, monotonic_id)| {
-                        let signature = inner.make_signature(hash, address, monotonic_id);
-                        (address, monotonic_id, signature)
-                    })
-                })
-        };
+        let put_result = self.cache.inner.lock().put_with(hash, payload_len, stored_local, |buf| {
+            serialize_mm_item_into(&item, buf)
+        });
         let item = match put_result {
-            Ok(Ok((address, monotonic_id, signature))) => {
-                self.ids.lock().push(monotonic_id);
-                address_as_item(address, monotonic_id, signature)
+            Ok(Ok(handle)) => {
+                self.ids.lock().push(handle.monotonic_id);
+                address_as_item(handle)
+            }
+            Ok(Err(PutFailure::Signing(error))) => {
+                warn!(%error, "failed to sign shm handle; sending inline");
+                item
             }
             Err(error) => {
                 warn!(
@@ -356,7 +363,12 @@ fn handle_of(item: &MmKwargsItem) -> Option<(usize, u32, [u8; 32])> {
 ///
 /// The signature is the HMAC-SHA256 handle signature as a list of 32 ints
 /// (0-255), which workers verify in get/touch before reading shared memory.
-fn address_as_item(address: usize, monotonic_id: u32, signature: [u8; 32]) -> MmKwargsItem {
+fn address_as_item(handle: SignedHandle) -> MmKwargsItem {
+    let SignedHandle {
+        address,
+        monotonic_id,
+        signature,
+    } = handle;
     fn elem(value: MmKwargValue) -> MmFieldElem {
         MmFieldElem {
             data: Some(value),
@@ -500,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn address_items_are_signed_over_the_key() {
+    fn address_items_carry_the_handle_signature() {
         let cache = create_cache(1 << 20, 1 << 16);
         cache.set_n_readers(1);
 
@@ -508,10 +520,7 @@ mod tests {
         let signature = signature_of(&item);
 
         let inner = cache.inner.lock();
-        assert_eq!(signature, inner.make_signature("hash-a", 0, 0));
-        // Not over another key, and not over another handle.
-        assert_ne!(signature, inner.make_signature("hash-b", 0, 0));
-        assert_ne!(signature, inner.make_signature("hash-a", 0, 1));
+        assert_eq!(signature.as_slice(), inner.get_signature("hash-a").unwrap());
     }
 
     #[test]
