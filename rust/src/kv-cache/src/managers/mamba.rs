@@ -319,6 +319,10 @@ impl SingleTypeManager for MambaManager {
         self.block_size
     }
 
+    fn max_admission_blocks(&self) -> usize {
+        self.max_admission_blocks
+    }
+
     fn get_num_blocks_to_allocate(
         &self,
         pool: &BlockPool,
@@ -326,7 +330,8 @@ impl SingleTypeManager for MambaManager {
         p: &AllocCheckContext<'_>,
     ) -> Result<usize> {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
-        let table_len = req_opt.map_or(0, |r| r.table.total_len());
+        let held = req_opt.map_or(&[][..], |r| r.table.as_slice());
+        let table_len = held.len();
 
         if !self.enable_prefix_caching {
             let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
@@ -336,7 +341,7 @@ impl SingleTypeManager for MambaManager {
                 pool,
                 self.block_size,
                 self.max_admission_blocks,
-                table_len,
+                held,
                 is_cached_tracked,
                 eff_tokens,
                 0,

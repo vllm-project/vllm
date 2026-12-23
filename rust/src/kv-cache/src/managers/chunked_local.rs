@@ -62,6 +62,10 @@ impl SingleTypeManager for ChunkedLocalManager {
         self.block_size
     }
 
+    fn max_admission_blocks(&self) -> usize {
+        self.max_admission_blocks
+    }
+
     fn get_num_blocks_to_allocate(
         &self,
         pool: &BlockPool,
@@ -69,14 +73,14 @@ impl SingleTypeManager for ChunkedLocalManager {
         p: &AllocCheckContext<'_>,
     ) -> Result<usize> {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
-        let table_len = req_opt.map_or(0, |r| r.table.total_len());
+        let held = req_opt.map_or(&[][..], |r| r.table.as_slice());
         let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
         let num_skipped = self.skipped_tokens(p.total_computed_tokens) / self.block_size;
         standard_blocks_to_allocate(
             pool,
             self.block_size,
             self.max_admission_blocks,
-            table_len,
+            held,
             is_cached_tracked,
             p.num_tokens,
             0,

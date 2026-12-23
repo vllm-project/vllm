@@ -1594,7 +1594,7 @@ class RustKVCacheManager:
         full_num_tokens = min(request.num_tokens, self.max_model_len)
         return self._core.get_num_blocks_to_allocate(
             request.request_id,
-            full_num_tokens + num_extra_tokens,
+            min(full_num_tokens + num_extra_tokens, self.max_model_len),
             full_num_tokens,
             0,
             request.num_computed_tokens,
@@ -1604,6 +1604,16 @@ class RustKVCacheManager:
             request.num_prompt_tokens,
             True,
         )
+
+    def num_recyclable_hit_blocks(self, new_computed_blocks: KVCacheBlocks) -> int:
+        if new_computed_blocks is self.empty_kv_cache_blocks:
+            return 0
+        computed: _NativeBlockView | Sequence[Sequence[int]] = (
+            new_computed_blocks._view
+            if isinstance(new_computed_blocks, _NativeKVCacheBlocks)
+            else new_computed_blocks.get_block_ids()
+        )
+        return self._core.num_recyclable_hit_blocks(computed)
 
     def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool:
         return self._core.get_cached_block(block_hash, [group_id]) is not None
@@ -1698,7 +1708,14 @@ class RustKVCacheManager:
             request.block_hashes, max_len, request.num_tokens
         )
         fa_hit = per_group_hits[fa_group_id]
-        if any(hit > fa_hit for hit in per_group_hits):
+        if any(hit > fa_hit for hit in per_group_hits) or any(
+            hit < fa_hit
+            for hit, group in zip(
+                per_group_hits, self.kv_cache_config.kv_cache_groups, strict=True
+            )
+            if group.prefix_cacheable
+            and not issubclass(group.manager_cls, MambaManager)
+        ):
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
         return self._wrap_view(view), fa_hit, 0, min(per_group_hits) < fa_hit
@@ -1717,6 +1734,7 @@ class RustKVCacheManager:
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        num_decode_step_tokens: int = 0,
     ) -> KVCacheBlocks | None:
         computed: _NativeBlockView | Sequence[Sequence[int]] | None
         if (
@@ -1750,6 +1768,7 @@ class RustKVCacheManager:
             reserved_blocks,
             watermark_blocks,
             skip_zeroing_group_ids or None,
+            num_decode_step_tokens,
         )
         if self._has_post_hooks:
             self._flush_post_hooks(request)

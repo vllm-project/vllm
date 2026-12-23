@@ -5022,3 +5022,217 @@ def test_rust_block_ids_from_token_first_of_and_evict_by_group_parity():
         )
 
     assert run(RustKVCacheManager) == run(KVCacheManager)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "evicted_group", [None, 1, 2], ids=["intact", "draft", "mamba"]
+)
+def test_rust_connector_lookup_reconciles_lagging_attention_group_parity(evicted_group):
+    """Verify #66132: get_computed_blocks_for_connector falls back to reconciled
+    lookup whenever any non-Mamba prefix-cacheable group lags full attention,
+    while still allowing a lagging Mamba group with hit_diverged=True."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    def run(mgr_cls):
+        cfg = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(
+                    ["full"],
+                    AttentionSpec(
+                        block_size=32,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float16,
+                    ),
+                ),
+                new_kv_cache_group(
+                    ["draft_full"],
+                    AttentionSpec(
+                        block_size=16,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float16,
+                    ),
+                ),
+                new_kv_cache_group(
+                    ["mamba"],
+                    MambaManager.layer_config(
+                        MambaSpec(
+                            shapes=((2, 2),),
+                            dtypes=(torch.float32,),
+                            block_size=32,
+                        ),
+                        enable_prefix_caching=True,
+                    ),
+                ),
+            ],
+        )
+        mgr = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=256,
+            scheduler_block_size=32,
+            hash_block_size=16,
+            enable_caching=True,
+        )
+        tokens = list(range(65))
+        r0 = make_request("r0", tokens, 16, sha256)
+        assert mgr.allocate_slots(r0, 64) is not None
+        r0.num_computed_tokens = 64
+        ids = mgr.get_block_ids("r0")
+        mgr.free(r0)
+
+        if evicted_group is not None:
+            mgr.evict_blocks({ids[evicted_group][-1]})
+        r1 = make_request("r1", tokens, 16, sha256)
+        blocks, num_local, boundary, diverged = mgr.get_computed_blocks_for_connector(
+            r1
+        )
+        truncated = mgr.truncate_computed_blocks(blocks, num_local)
+        return (
+            blocks.get_block_ids(),
+            truncated.get_block_ids(),
+            num_local,
+            boundary,
+            diverged,
+        )
+
+    py_res = run(KVCacheManager)
+    rs_res = run(RustKVCacheManager)
+    assert rs_res == py_res
+    if evicted_group == 1:
+        assert py_res[2] == 0 and py_res[4] is False
+    else:
+        assert py_res[2] == 64 and py_res[4] is (evicted_group == 2)
+
+
+@pytest.mark.cpu_test
+def test_rust_admission_cap_recyclable_and_decode_step_parity():
+    """Verify #75724 parity: recyclable-block admission cap accounting,
+    num_recyclable_hit_blocks, max_model_len clamping, reserved_blocks on
+    full_sequence_must_fit, and num_decode_step_tokens."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    def run_swa_recyclable(mgr_cls):
+        cfg = KVCacheConfig(
+            num_blocks=32,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(
+                    ["swa"],
+                    SlidingWindowManager.layer_config(
+                        AttentionSpec(
+                            block_size=16,
+                            num_kv_heads=1,
+                            head_size=1,
+                            dtype=torch.float16,
+                        ),
+                        sliding_window=32,
+                    ),
+                ),
+            ],
+        )
+        mgr = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=128,
+            scheduler_block_size=16,
+            hash_block_size=16,
+            enable_caching=True,
+            max_in_flight_tokens=16,
+        )
+        tokens = list(range(120))
+        r0 = make_request("r0", tokens, 16, sha256)
+        assert mgr.allocate_slots(r0, 64) is not None
+        r0.num_computed_tokens = 64
+        mgr.remove_skipped_blocks("r0", 64)
+        mgr.new_step_starts()
+
+        rem_exclusive = mgr.get_request_remaining_blocks(r0)
+        rem_clamped = mgr.get_request_remaining_blocks(r0, num_extra_tokens=50)
+        empty_rec = mgr.num_recyclable_hit_blocks(mgr.empty_kv_cache_blocks)
+
+        r1 = make_request("r1", tokens, 16, sha256)
+        hits, n_hit, _ = mgr.get_computed_blocks(r1)
+        hit_rec = mgr.num_recyclable_hit_blocks(hits)
+        assert (
+            mgr.allocate_slots(
+                r1,
+                num_new_tokens=16,
+                num_new_computed_tokens=n_hit,
+                new_computed_blocks=hits,
+            )
+            is not None
+        )
+        r1.num_computed_tokens = n_hit + 16
+        # After r1 shares r0's suffix blocks (ref_cnt=2), r0 can recycle fewer
+        # blocks, raising its capped remaining-blocks estimate.
+        rem_shared = mgr.get_request_remaining_blocks(r0)
+        hit_rec_after_share = mgr.num_recyclable_hit_blocks(hits)
+        return (
+            empty_rec,
+            hit_rec,
+            hit_rec_after_share,
+            rem_exclusive,
+            rem_clamped,
+            rem_shared,
+        )
+
+    py_swa = run_swa_recyclable(KVCacheManager)
+    rs_swa = run_swa_recyclable(RustKVCacheManager)
+    assert rs_swa == py_swa
+    assert py_swa[0] == 0 and py_swa[1] > 0 and py_swa[2] == 0
+    assert py_swa[5] > py_swa[3]
+
+    def run_admission_gates(mgr_cls):
+        cfg = make_kv_cache_config(16, 4)  # 3 usable blocks after null block.
+        mgr = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=48,
+            scheduler_block_size=16,
+            hash_block_size=16,
+            enable_caching=False,
+        )
+        # 30-token prompt needs 2 blocks; +4 decode-step tokens needs 3 blocks.
+        r_reserved_fail = make_request("r_res_fail", list(range(30)), 16, sha256)
+        res_fail = (
+            mgr.allocate_slots(
+                r_reserved_fail,
+                16,
+                full_sequence_must_fit=True,
+                reserved_blocks=2,
+            )
+            is not None
+        )
+        # With reserved_blocks=1 (2 free left), 30 tokens alone fits, but
+        # +4 decode-step tokens requires 3 blocks -> fails.
+        r_step_fail = make_request("r_step_fail", list(range(30)), 16, sha256)
+        step_fail = (
+            mgr.allocate_slots(
+                r_step_fail,
+                16,
+                full_sequence_must_fit=True,
+                reserved_blocks=1,
+                num_decode_step_tokens=4,
+            )
+            is not None
+        )
+        # 46 + 10 decode-step tokens clamps to max_model_len=48 (3 blocks) -> fits.
+        r_clamp_ok = make_request("r_clamp_ok", list(range(46)), 16, sha256)
+        clamp_ok = (
+            mgr.allocate_slots(
+                r_clamp_ok,
+                16,
+                full_sequence_must_fit=True,
+                num_decode_step_tokens=10,
+            )
+            is not None
+        )
+        return res_fail, step_fail, clamp_ok
+
+    py_gates = run_admission_gates(KVCacheManager)
+    rs_gates = run_admission_gates(RustKVCacheManager)
+    assert rs_gates == py_gates == (False, False, True)

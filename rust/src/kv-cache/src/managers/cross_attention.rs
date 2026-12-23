@@ -10,7 +10,7 @@ use crate::block_pool::BlockPool;
 use crate::block_table::{BlockTable, ReqId};
 use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{
-    AllocCheckContext, CoordConfig, SingleTypeManager, StepOutputs, capped_required_blocks,
+    AllocCheckContext, CoordConfig, SingleTypeManager, StepOutputs, num_recyclable_blocks,
     record_table_blocks_for_zeroing,
 };
 
@@ -44,27 +44,31 @@ impl SingleTypeManager for CrossAttentionManager {
         self.block_size
     }
 
+    fn max_admission_blocks(&self) -> usize {
+        self.max_admission_blocks
+    }
+
     fn is_cross_attention(&self) -> bool {
         true
     }
 
     fn get_num_blocks_to_allocate(
         &self,
-        _pool: &BlockPool,
+        pool: &BlockPool,
         _coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
     ) -> Result<usize> {
-        let table_len = p
+        let held = p
             .req_id
             .and_then(|id| self.req_to_blocks.get(&id))
-            .map_or(0, BlockTable::total_len);
-        Ok(capped_required_blocks(
-            self.block_size,
-            self.max_admission_blocks,
-            p.num_encoder_tokens,
-            p.apply_admission_cap,
-        )
-        .saturating_sub(table_len))
+            .map_or(&[][..], BlockTable::as_slice);
+        let uncapped = p.num_encoder_tokens.div_ceil(self.block_size).saturating_sub(held.len());
+        if p.apply_admission_cap && self.max_admission_blocks > 0 {
+            Ok(uncapped
+                .min(self.max_admission_blocks.saturating_sub(num_recyclable_blocks(pool, held))))
+        } else {
+            Ok(uncapped)
+        }
     }
 
     fn add_local_computed_blocks(

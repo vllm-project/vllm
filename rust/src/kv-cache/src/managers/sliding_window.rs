@@ -194,6 +194,10 @@ impl SingleTypeManager for SlidingWindowManager {
         self.block_size
     }
 
+    fn max_admission_blocks(&self) -> usize {
+        self.max_admission_blocks
+    }
+
     fn defers_hit(&self, computed: &BlockTable) -> bool {
         if self.cached_block_ids_this_step.is_empty() || computed.is_empty() {
             return false;
@@ -228,14 +232,14 @@ impl SingleTypeManager for SlidingWindowManager {
             return Ok(pool.num_blocks() + 1);
         }
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
-        let table_len = req_opt.map_or(0, |r| r.table.total_len());
+        let held = req_opt.map_or(&[][..], |r| r.table.as_slice());
         let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
         let num_skipped = self.skipped_tokens(p.total_computed_tokens) / self.block_size;
         standard_blocks_to_allocate(
             pool,
             self.block_size,
             self.max_admission_blocks,
-            table_len,
+            held,
             is_cached_tracked,
             p.num_tokens,
             0,
@@ -673,6 +677,10 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
         self.tb.inner.block_size
     }
 
+    fn max_admission_blocks(&self) -> usize {
+        self.tb.inner.max_admission_blocks
+    }
+
     fn defers_hit(&self, computed: &BlockTable) -> bool {
         self.tb.inner.defers_hit(computed)
     }
@@ -698,7 +706,7 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
             return Ok(self.tb.reserve_blocks(p.req_id, p.num_tokens));
         }
         let req_opt = p.req_id.and_then(|id| self.tb.inner.requests.get(&id));
-        let table_len = req_opt.map_or(0, |r| r.table.total_len());
+        let held = req_opt.map_or(&[][..], |r| r.table.as_slice());
         let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
         let unbacked = self.unbacked_leading_blocks(p.num_tokens_main_model);
         let num_skipped =
@@ -707,7 +715,7 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
             pool,
             self.tb.inner.block_size,
             self.tb.inner.max_admission_blocks,
-            table_len,
+            held,
             is_cached_tracked,
             p.num_tokens,
             unbacked,
@@ -1025,6 +1033,10 @@ impl SparseSlidingWindowManager {
 impl SingleTypeManager for SparseSlidingWindowManager {
     fn block_size(&self) -> usize {
         self.tb.inner.block_size
+    }
+
+    fn max_admission_blocks(&self) -> usize {
+        self.tb.inner.max_admission_blocks
     }
 
     fn defers_hit(&self, computed: &BlockTable) -> bool {

@@ -369,14 +369,29 @@ pub(crate) fn remove_blocks_in_range_early_stop(
     Ok(())
 }
 
+/// Count live (non-null suffix) blocks that one request holds alone.
+pub(crate) fn num_recyclable_blocks(pool: &BlockPool, blocks: &[u32]) -> usize {
+    let mut count = 0usize;
+    for &bid in blocks.iter().rev() {
+        if bid == 0 {
+            break;
+        }
+        if pool.ref_count(bid) == 1 {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Standard `blocks_to_allocate` formula shared by `FullAttention`, `Rswa`,
 /// `SlidingWindow`, `DFlashSlidingWindow` (non-capped), `ChunkedLocal`, and
 /// non-cached `Mamba`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn standard_blocks_to_allocate(
     pool: &BlockPool,
     block_size: usize,
     max_admission_blocks: usize,
-    table_len: usize,
+    held_blocks: &[u32],
     is_cached_tracked: bool,
     eff_tokens: usize,
     unbacked: usize,
@@ -384,17 +399,13 @@ pub(crate) fn standard_blocks_to_allocate(
     count_partial_cow: bool,
     p: &AllocCheckContext<'_>,
 ) -> Result<usize> {
-    let req = capped_required_blocks(
-        block_size,
-        max_admission_blocks,
-        eff_tokens,
-        p.apply_admission_cap,
-    );
-    if is_cached_tracked {
+    let req = eff_tokens.div_ceil(block_size);
+    let table_len = held_blocks.len();
+    let uncapped = if is_cached_tracked {
         if !p.computed_blocks.is_empty() {
             bail_invariant!("a running request cannot add prefix-cache hits");
         }
-        Ok(req.saturating_sub(table_len.max(unbacked)))
+        req.saturating_sub(table_len.max(unbacked))
     } else {
         let mut new_blocks = req.saturating_sub(
             num_skipped_blocks.max(p.computed_blocks.total_len() + table_len).max(unbacked),
@@ -407,7 +418,13 @@ pub(crate) fn standard_blocks_to_allocate(
         {
             new_blocks += 1;
         }
-        Ok(new_blocks + evictable)
+        new_blocks + evictable
+    };
+    if p.apply_admission_cap && max_admission_blocks > 0 {
+        Ok(uncapped
+            .min(max_admission_blocks.saturating_sub(num_recyclable_blocks(pool, held_blocks))))
+    } else {
+        Ok(uncapped)
     }
 }
 
@@ -620,6 +637,10 @@ pub(crate) fn record_table_blocks_for_zeroing(
 /// default no-op behavioral stubs.
 pub(crate) trait SingleTypeManager: Send + Sync {
     fn block_size(&self) -> usize;
+
+    fn max_admission_blocks(&self) -> usize {
+        0
+    }
 
     fn is_cross_attention(&self) -> bool {
         false

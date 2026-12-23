@@ -40,6 +40,7 @@ pub struct AllocSlots<'a> {
     pub reserved_blocks: usize,
     pub watermark_blocks: usize,
     pub skip_zeroing_group_ids: &'a [usize],
+    pub num_decode_step_tokens: usize,
 }
 
 #[derive(Debug)]
@@ -70,6 +71,7 @@ impl KVCacheCoordinator {
             reserved_blocks,
             watermark_blocks,
             skip_zeroing_group_ids,
+            num_decode_step_tokens,
         } = args;
         if num_new_tokens == 0 && num_external_computed_tokens == 0 && num_new_computed_tokens == 0
         {
@@ -125,7 +127,7 @@ impl KVCacheCoordinator {
             let full_num_tokens = request.num_tokens()?.min(self.max_model_len);
             let full_required = self.get_num_blocks_to_allocate(&CoordAllocCheck {
                 req_id: req_id_opt,
-                num_tokens: full_num_tokens,
+                num_tokens: (full_num_tokens + num_decode_step_tokens).min(self.max_model_len),
                 num_tokens_main_model: full_num_tokens,
                 num_encoder_tokens,
                 total_computed_tokens: clamped_total,
@@ -136,7 +138,8 @@ impl KVCacheCoordinator {
                 apply_admission_cap: true,
                 reachable_boundaries: boundaries,
             })?;
-            if full_required + watermark_blocks > self.pool.num_free_blocks() {
+            let available = self.pool.num_free_blocks() as isize - reserved_blocks as isize;
+            if (full_required + watermark_blocks) as isize > available {
                 return Ok(AllocOutcome::DoesNotFit);
             }
         }

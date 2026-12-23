@@ -127,6 +127,7 @@ endif()
 define_extension_target(
   spinloop
   DESTINATION vllm
+  NO_TORCH
   LANGUAGE CXX
   SOURCES ${VLLM_SPINLOOP_EXT_SRC}
   COMPILE_FLAGS ${SPINLOOP_COMPILE_FLAGS}
@@ -141,6 +142,7 @@ define_extension_target(
 define_extension_target(
   fs_io_C
   DESTINATION vllm
+  NO_TORCH
   LANGUAGE CXX
   SOURCES csrc/fs_io.cpp
   USE_SABI 3.11
@@ -193,52 +195,9 @@ else()
   message(FATAL_ERROR "Can't find CUDA or HIP installation.")
 endif()
 
-
 if(VLLM_GPU_LANG STREQUAL "CUDA")
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8)
-    message(FATAL_ERROR
-      "Building vLLM from source requires CUDA Toolkit 12.8 or newer "
-      "(found ${CMAKE_CUDA_COMPILER_VERSION}).")
-  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.9)
-    message(DEPRECATION
-      "CUDA 12.8 support will be removed in a future release. "
-      "Upgrade to CUDA 12.9 or newer to build DeepGEMM, FlashMLA and DeepSelect.")
-  endif()
-
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4)
-    # Rubin can run SM100 family code and can also be targeted directly.
-    set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.7;11.0;12.0")
-  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-    set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;11.0;12.0")
-  else()
-    set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
-  endif()
-
-  #
-  # For cuda we want to be able to control which architectures we compile for on
-  # a per-file basis in order to cut down on compile time. So here we extract
-  # the set of architectures we want to compile for and remove the from the
-  # CMAKE_CUDA_FLAGS so that they are not applied globally.
-  #
-  # `+PTX` in TORCH_CUDA_ARCH_LIST is not preserved here. If a kernel really
-  # needs PTX, add `+PTX` to that kernel's component-specific arch list below.
-  #
-  clear_cuda_gencode_flags(CUDA_ARCH_FLAGS)
-  warn_if_ptx_arch_requested("${CUDA_ARCH_FLAGS}")
-  extract_unique_cuda_archs_ascending(CUDA_ARCHS "${CUDA_ARCH_FLAGS}")
-  message(STATUS "CUDA target architectures: ${CUDA_ARCHS}")
-  # Filter the target architectures by the supported supported archs
-  # since for some files we will build for all CUDA_ARCHS.
-  cuda_archs_loose_intersection(CUDA_ARCHS
-    "${CUDA_SUPPORTED_ARCHS}" "${CUDA_ARCHS}")
-  message(STATUS "CUDA supported target architectures: ${CUDA_ARCHS}")
-  if(NOT CUDA_ARCHS)
-    message(FATAL_ERROR
-      "No supported CUDA architectures; the build would produce a binary "
-      "with no usable kernels. Detected gencode flags: ${CUDA_ARCH_FLAGS}; "
-      "supported: ${CUDA_SUPPORTED_ARCHS}. "
-      "Set TORCH_CUDA_ARCH_LIST for your GPU (e.g. 12.0).")
-  endif()
+  vllm_check_cuda_toolchain()
+  vllm_configure_cuda_archs()
 else()
   #
   # For other GPU targets override the GPU architectures detected by cmake/torch
@@ -250,52 +209,39 @@ else()
     "${${VLLM_GPU_LANG}_SUPPORTED_ARCHS}")
 endif()
 
-#
-# Query torch for additional GPU compilation flags for the given
-# `VLLM_GPU_LANG`.
-# The final set of arches is stored in `VLLM_GPU_FLAGS`.
-#
+# Start with PyTorch's GPU compiler flags, then apply backend-specific options.
 get_torch_gpu_compiler_flags(VLLM_GPU_FLAGS ${VLLM_GPU_LANG})
-
-#
-# Set nvcc parallelism.
-#
-if(NVCC_THREADS AND VLLM_GPU_LANG STREQUAL "CUDA")
-  list(APPEND VLLM_GPU_FLAGS "--threads=${NVCC_THREADS}")
-endif()
-
-#
-# Set compression mode for CUDA >=13.x.
-#
-if(VLLM_GPU_LANG STREQUAL "CUDA" AND
-   CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-  list(APPEND VLLM_GPU_FLAGS "--compress-mode=size")
-endif()
-
-#
-# Compress the offloaded device binaries for ROCm.
-#
-# The 9-arch release build packed ~2 GiB of .hip_fatbin into _rocm_C.abi3.so
-# (whose kernels are now in _C_stable_libtorch.abi3.so), which pushed the
-# module past the 2 GiB reach of the 32-bit PC-relative relocations in
-# crtbegin's .text and made both mold and lld fail with
-# "relocation R_X86_64_PC32 against .eh_frame out of range". Every ROCm
-# extension has the same limit. --offload-compress keeps the device debug info
-# (so the RelWithDebInfo build type is unchanged) while shrinking the fatbin
-# ~20x (2103 MiB -> 95.8 MiB, module ~2200 MiB -> 125.9 MiB).
-#
-if(VLLM_GPU_LANG STREQUAL "HIP")
-  list(APPEND VLLM_GPU_FLAGS "--offload-compress")
-endif()
-
-#
-# Set CUDA include flags for CXX compiler.
-#
 if(VLLM_GPU_LANG STREQUAL "CUDA")
+  # Control parallelism within each nvcc invocation.
+  if(NVCC_THREADS)
+    list(APPEND VLLM_GPU_FLAGS "--threads=${NVCC_THREADS}")
+  endif()
+
+  # Favor smaller fatbins when building for multiple GPU architectures.
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    list(APPEND VLLM_GPU_FLAGS "--compress-mode=size")
+  endif()
+
+  # Host C++ sources also include CUDA headers. CUDA 13 moved CCCL headers
+  # into a separate include directory.
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include")
   if(CUDA_VERSION VERSION_GREATER_EQUAL 13.0)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include/cccl")
   endif()
+elseif(VLLM_GPU_LANG STREQUAL "HIP")
+  #
+  # Compress the offloaded device binaries for ROCm.
+  #
+  # The 9-arch release build packed ~2 GiB of .hip_fatbin into _rocm_C.abi3.so
+  # (whose kernels are now in _C_stable_libtorch.abi3.so), which pushed the
+  # module past the 2 GiB reach of the 32-bit PC-relative relocations in
+  # crtbegin's .text and made both mold and lld fail with
+  # "relocation R_X86_64_PC32 against .eh_frame out of range". Every ROCm
+  # extension has the same limit. --offload-compress keeps the device debug info
+  # (so the RelWithDebInfo build type is unchanged) while shrinking the fatbin
+  # ~20x (2103 MiB -> 95.8 MiB, module ~2200 MiB -> 125.9 MiB).
+  #
+  list(APPEND VLLM_GPU_FLAGS "--offload-compress")
 endif()
 
 #
@@ -341,13 +287,6 @@ endif()
 # cumem_allocator extension
 #
 
-set(VLLM_CUMEM_EXT_SRC
-  "csrc/cumem_allocator.cpp")
-
-set_gencode_flags_for_srcs(
-  SRCS "${VLLM_CUMEM_EXT_SRC}"
-  CUDA_ARCHS "${CUDA_ARCHS}")
-
 if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   message(STATUS "Enabling cumem allocator extension.")
   if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -372,11 +311,16 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   define_extension_target(
     cumem_allocator
     DESTINATION vllm
+    NO_TORCH
     LANGUAGE CXX
-    SOURCES ${VLLM_CUMEM_EXT_SRC}
+    SOURCES "csrc/cumem_allocator.cpp"
     LIBRARIES ${CUMEM_LIBS}
     USE_SABI 3.8
     WITH_SOABI)
+  if(VLLM_GPU_LANG STREQUAL "HIP")
+    target_compile_definitions(cumem_allocator PRIVATE USE_ROCM __HIP_PLATFORM_AMD__)
+    target_include_directories(cumem_allocator SYSTEM PRIVATE "${ROCM_PATH}/include")
+  endif()
 endif()
 
 # TORCH_TARGET_VERSION of _C_stable_libtorch, _moe_C_stable_libtorch and the
@@ -479,37 +423,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/attention/dcp_utils/dcp_direct_kv_gather.cu"
       "csrc/attention/dcp_utils/dcp_direct_q_gather.cu")
 
-    SET(CUTLASS_ENABLE_HEADERS_ONLY ON CACHE BOOL "Enable only the header library")
-
-    # Set CUTLASS_REVISION. Used for FetchContent. Also fixes some bogus messages when building.
-    set(CUTLASS_REVISION "v4.8.1")
-
-    # Use the specified CUTLASS source directory for compilation if VLLM_CUTLASS_SRC_DIR is provided
-    if (DEFINED ENV{VLLM_CUTLASS_SRC_DIR})
-      set(VLLM_CUTLASS_SRC_DIR $ENV{VLLM_CUTLASS_SRC_DIR})
-    endif()
-
-    if(VLLM_CUTLASS_SRC_DIR)
-      if(NOT IS_ABSOLUTE VLLM_CUTLASS_SRC_DIR)
-        get_filename_component(VLLM_CUTLASS_SRC_DIR "${VLLM_CUTLASS_SRC_DIR}" ABSOLUTE)
-      endif()
-      message(STATUS "The VLLM_CUTLASS_SRC_DIR is set, using ${VLLM_CUTLASS_SRC_DIR} for compilation")
-      FetchContent_Declare(cutlass SOURCE_DIR ${VLLM_CUTLASS_SRC_DIR})
-    else()
-      FetchContent_Declare(
-          cutlass
-          GIT_REPOSITORY https://github.com/nvidia/cutlass.git
-          # Please keep this in sync with CUTLASS_REVISION line above.
-          GIT_TAG ${CUTLASS_REVISION}
-          GIT_PROGRESS TRUE
-
-          # Speed up CUTLASS download by retrieving only the specified GIT_TAG instead of the history.
-          # Important: If GIT_SHALLOW is enabled then GIT_TAG works only with branch names and tags.
-          # So if the GIT_TAG above is updated to a commit hash, GIT_SHALLOW must be set to FALSE
-          GIT_SHALLOW TRUE
-      )
-    endif()
-    FetchContent_MakeAvailable(cutlass)
+    include(cmake/external_projects/cutlass.cmake)
 
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/quantization/w8a8/cutlass/scaled_mm_entry.cu"
@@ -517,19 +431,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/quantization/fp4/nvfp4_scaled_mm_entry.cu"
       "csrc/quantization/awq/gemm_kernels.cu"
       "csrc/minimax_reduce_rms_kernel.cu")
-
-    # Arch sets shared by the kernels below, see cuda_archs_for_compiler.
-    set(SM100_ARCHS
-      12.8: 10.0a 10.1a 10.3a
-      13.0: 10.0f 11.0f # 10.0f overrides 10.0a and 10.3a
-      13.4: 10.7f
-    )
-    set(SM120_ARCHS
-      12.8: 12.0a 12.1a
-      13.0: 12.0f # overrides 12.0a 12.1a
-    )
-    set(SM90_PLUS_ARCHS 12.8: 9.0a ${SM100_ARCHS} ${SM120_ARCHS})
-    set(NVLINK_MULTICAST_ARCHS 9.0a 10.0a 10.3a 13.0: 10.0f 10.3f)
 
     #
     # Machete kernels (Hopper only)
@@ -581,7 +482,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
     # Marlin is also built for 9.0, since Machete does not support all of its
     # group sizes and shapes.
-    set(MARLIN_ARCHS 7.5 8.0+PTX)
     cuda_archs_for_compiler(MARLIN_OTHER_ARCHS "${CUDA_ARCHS}" ${MARLIN_ARCHS})
     if(MARLIN_OTHER_ARCHS)
       # Sources are generated for preselected input type pairs and schedules.
@@ -601,7 +501,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       file(GLOB MARLIN_BF16_SRCS
         "csrc/quantization/marlin/sm80_kernel_*_bfloat16.cu")
       optional_cuda_sources(marlin_bf16
-        ARCHS 8.0+PTX 9.0+PTX
+        ARCHS ${SM80_SM90_ARCHS}
         SRCS ${MARLIN_BF16_SRCS}
         COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
       )
@@ -635,10 +535,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SRCS "csrc/fp32_router_gemm_entry.cu" "csrc/fp32_router_gemm.cu"
   )
 
-  # HY V4 iHC boundary (mma.sync BF16).
-  optional_cuda_sources(hy_v4_ihc_boundary
+  # iHC boundary (mma.sync BF16).
+  optional_cuda_sources(ihc_boundary
     ARCHS ${SM90_PLUS_ARCHS}
-    SRCS "csrc/hy_v4_ihc_kernels.cu"
+    SRCS "csrc/ihc_boundary_kernels.cu"
   )
 
   #
@@ -675,13 +575,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   )
 
   optional_cuda_sources(scaled_mm_c2x
-    ARCHS 7.5 8.0 8.7 8.9+PTX
+    ARCHS 7.5 8.0 8.7 8.9
     SRCS "csrc/quantization/w8a8/cutlass/scaled_mm_c2x.cu"
     DEFINES ENABLE_SCALED_MM_C2X=1
   )
   # The SM89 kernels in scaled_mm_c2x.cu trap on any other arch, so only
-  # dispatch to them when that file gets an sm_89 (or compute_89 PTX) image.
-  cuda_archs_for_compiler(SCALED_MM_SM89_ARCHS "${CUDA_ARCHS}" 8.9+PTX)
+  # dispatch to them when that file gets an sm_89 image.
+  cuda_archs_for_compiler(SCALED_MM_SM89_ARCHS "${CUDA_ARCHS}" 8.9)
   if(SCALED_MM_SM89_ARCHS)
     list(APPEND VLLM_STABLE_EXT_DEFINES ENABLE_SCALED_MM_SM89=1)
   endif()
@@ -824,7 +724,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   )
 
   optional_cuda_sources(hadacore
-    ARCHS 8.0+PTX 9.0+PTX
+    ARCHS ${SM80_SM90_ARCHS}
     SRCS "csrc/quantization/hadamard/hadacore/hadamard_transform_cuda.cu"
   )
 
@@ -892,8 +792,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       )
     endif()
 
-    # RDNA4 Octave ops: bindings here, kernels in the octave_rdna4 object
-    # library below.
+    # RDNA4 Octave ops: bindings and host code here, kernels in the
+    # octave_rdna4 object library below.
     set(VLLM_OCTAVE_RDNA4_ARCHES)
     foreach(_arch IN LISTS VLLM_GPU_ARCHES)
       if(_arch STREQUAL "gfx1200" OR _arch STREQUAL "gfx1201")
@@ -902,7 +802,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     endforeach()
     if(VLLM_OCTAVE_RDNA4_ARCHES)
       list(APPEND VLLM_STABLE_EXT_SRC
-        "csrc/attention/octave_rdna4/torch_bindings.cpp")
+        "csrc/attention/octave_rdna4/torch_bindings.cpp"
+        "csrc/attention/octave_rdna4/ops.cu")
     endif()
 
     # The paged attention instantiations are split over one generated translation
@@ -1039,7 +940,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
     # Registrations of the ROCm ops built into _C_stable_libtorch, in the
     # _rocm_C namespace.
-    list(APPEND VLLM_STABLE_EXT_SRC "csrc/rocm/torch_bindings_stable.cpp")
+    list(APPEND VLLM_STABLE_EXT_SRC "csrc/rocm/torch_bindings.cpp")
   endif()
 
   message(STATUS "Enabling C_stable extension.")
@@ -1080,7 +981,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     message(STATUS
       "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
   endif()
-  # These gate the RDNA registrations in rocm/torch_bindings_stable.cpp.
+  # These gate the RDNA registrations in rocm/torch_bindings.cpp.
   if(VLLM_ROCM_HAS_GFX1100)
     target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_GFX1100)
   endif()
@@ -1179,22 +1080,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   list(APPEND VLLM_MOE_EXT_SRC
     "csrc/moe/moe_wna16.cu"
     "csrc/moe/grouped_topk_kernels.cu"
-    "csrc/moe/fused_globalize_align_block_size.cu")
-endif()
+    "csrc/moe/fused_globalize_align_block_size.cu"
+    "csrc/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu"
+    "csrc/moe/moe_permute_unpermute_op.cu")
 
-if(VLLM_GPU_LANG STREQUAL "CUDA")
-  set(MOE_PERMUTE_SRC
-      "csrc/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu"
-      "csrc/moe/moe_permute_unpermute_op.cu")
+  set_gencode_flags_for_srcs(
+    SRCS "${VLLM_MOE_EXT_SRC}"
+    CUDA_ARCHS "${CUDA_ARCHS}")
 
-  list(APPEND VLLM_MOE_EXT_SRC "${MOE_PERMUTE_SRC}")
-endif()
-
-set_gencode_flags_for_srcs(
-  SRCS "${VLLM_MOE_EXT_SRC}"
-  CUDA_ARCHS "${CUDA_ARCHS}")
-
-if(VLLM_GPU_LANG STREQUAL "CUDA")
   # Prefer native FP32 warp-max on the SM100 family.
   optional_cuda_sources(muse_spark_routing
     ARCHS ALL
@@ -1202,15 +1095,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
     SRCS "csrc/moe/muse_spark_routing.cu"
     EXT VLLM_MOE_EXT
   )
-
-  set(VLLM_MOE_WNA16_SRC
-    "csrc/moe/moe_wna16.cu")
-
-  set_gencode_flags_for_srcs(
-    SRCS "${VLLM_MOE_WNA16_SRC}"
-    CUDA_ARCHS "${CUDA_ARCHS}")
-
-  list(APPEND VLLM_MOE_EXT_SRC "${VLLM_MOE_WNA16_SRC}")
 
   # Rubin LUT-B MoE GEMM; tcgen05 decompress::lut::b needs CUDA 13.4.
   optional_cuda_sources(lut_b_moe
@@ -1372,7 +1256,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_int8_n4.cu"
     "csrc/rocm/skinny_gemms_int8_n5.cu")
   # All families are built into _rocm_C_skinny below. Their op registrations
-  # are in rocm/torch_bindings_stable.cpp, built into _C_stable_libtorch.
+  # are in rocm/torch_bindings.cpp, built into _C_stable_libtorch.
   list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC} ${VLLM_SKINNY_INT8_SRC})
 
   # skinny_gemms*.cu are built on gfx9/gfx11 ISA (MFMA, dot2/dot4, legacy
@@ -1415,18 +1299,6 @@ endif()
 # For CUDA and HIP builds also build the triton_kernels external package.
 if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     include(cmake/external_projects/triton_kernels.cmake)
-endif()
-
-# DeepGEMM and DeepSelect host code uses C++20 <format>, which libstdc++
-# provides only from GCC 13 onward.
-if (VLLM_GPU_LANG STREQUAL "CUDA"
-    AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
-    AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "13")
-  message(FATAL_ERROR
-    "GCC >= 13 is required to build vLLM with CUDA (found ${CMAKE_CXX_COMPILER_VERSION}). "
-    "The DeepGEMM and DeepSelect dependencies use C++20 <format> in host code, "
-    "which libstdc++ does not provide before GCC 13. "
-    "See: https://github.com/vllm-project/vllm/issues/58158")
 endif()
 
 # For CUDA we also build and ship some external projects.

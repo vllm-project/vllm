@@ -585,7 +585,9 @@ impl KVCacheManagerCore {
         reserved_blocks=0,
         watermark_blocks=0,
         skip_zeroing_group_ids=None,
+        num_decode_step_tokens=0,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn allocate_slots(
         &mut self,
         py: Python<'_>,
@@ -601,6 +603,7 @@ impl KVCacheManagerCore {
         reserved_blocks: usize,
         watermark_blocks: usize,
         skip_zeroing_group_ids: Option<Vec<usize>>,
+        num_decode_step_tokens: usize,
     ) -> Result<Py<PyAny>> {
         let computed = new_computed_blocks.map(ComputedBlocks::resolve);
         let outcome = self.coordinator.allocate_slots(
@@ -618,6 +621,7 @@ impl KVCacheManagerCore {
                 reserved_blocks,
                 watermark_blocks,
                 skip_zeroing_group_ids: skip_zeroing_group_ids.as_deref().unwrap_or_default(),
+                num_decode_step_tokens,
             },
         )?;
         Self::wrap_alloc_result(py, outcome)
@@ -1012,6 +1016,11 @@ impl KVCacheManagerCore {
     fn defers_hit(&self, computed_blocks: ComputedBlocks<'_>) -> Result<bool> {
         let resolved = computed_blocks.resolve();
         Ok(self.coordinator.defers_hit(resolved.as_groups())?)
+    }
+
+    fn num_recyclable_hit_blocks(&self, computed_blocks: ComputedBlocks<'_>) -> Result<usize> {
+        let resolved = computed_blocks.resolve();
+        Ok(self.coordinator.num_recyclable_hit_blocks(resolved.as_groups())?)
     }
 
     fn estimate_cached_tokens(&self, request_id: &str) -> usize {

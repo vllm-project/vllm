@@ -19,7 +19,8 @@ use crate::error::{
 use crate::managers::mamba::{MambaManager, PendingCheckpointGroup};
 use crate::managers::{
     AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, ManagerConfig,
-    PrefixCacheManager, SingleTypeManager, StepOutputs, create_manager, truncate_computed_table,
+    PrefixCacheManager, SingleTypeManager, StepOutputs, create_manager, num_recyclable_blocks,
+    truncate_computed_table,
 };
 
 struct LookupGroup {
@@ -488,6 +489,17 @@ impl KVCacheCoordinator {
     pub fn defers_hit(&self, computed_groups: &[BlockTable]) -> Result<bool> {
         self.validate_group_count(computed_groups.len())?;
         Ok(self.managers.iter().zip(computed_groups).any(|(mgr, tbl)| mgr.defers_hit(tbl)))
+    }
+
+    pub fn num_recyclable_hit_blocks(&self, computed_groups: &[BlockTable]) -> Result<usize> {
+        self.validate_group_count(computed_groups.len())?;
+        Ok(self
+            .managers
+            .iter()
+            .zip(computed_groups)
+            .filter(|(mgr, _)| mgr.max_admission_blocks() > 0)
+            .map(|(_, tbl)| num_recyclable_blocks(&self.pool, tbl.as_slice()))
+            .sum())
     }
 
     pub fn get_num_blocks_to_allocate(&self, p: &CoordAllocCheck<'_>) -> Result<usize> {
