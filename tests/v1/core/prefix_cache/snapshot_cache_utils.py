@@ -28,7 +28,9 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
             assert seqs == sorted(set(seqs)), "order out of seq"
     for node, order in eviction.parked.items():
         assert node not in order and any(order is o for o in orders)
-        assert cache._child_holds_window(node), "a parked snapshot can free blocks"
+        assert cache.selector._child_holds_window(node), (
+            "a parked snapshot can free blocks"
+        )
     holds: Counter[int] = Counter()
     g = cache.alignment
     for key, node in cache.nodes.items():

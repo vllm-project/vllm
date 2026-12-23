@@ -1,20 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Eviction order for prefix caching. The cache owns eligibility and release."""
+"""Eviction policy for prefix caching: an order over the snapshots, and a choice
+of victims in that order. The cache evicts them and keeps the tree correct."""
 
 from __future__ import annotations
 
 import heapq
 import itertools
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from operator import attrgetter
 from typing import TYPE_CHECKING, Final
 
-from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 
 if TYPE_CHECKING:
-    from vllm.v1.core.snapshot import Snapshot
+    from vllm.v1.core.snapshot import Snapshot, SnapshotLayout
 
 
 # Sentinel value in `MambaManager._tips` marking a cached tip that has already
@@ -212,3 +213,114 @@ class SupersededLRU(SnapshotLRU):
                 for k, v in tips.items()
                 if (entry := nodes.get(k)) is not None and entry.state is not None
             }
+
+
+class VictimSelector:
+    """Choose which snapshots to evict, in the given order. Changes neither the
+    tree nor the blocks."""
+
+    def __init__(
+        self, layout: SnapshotLayout, nodes: Mapping[BlockHash, Snapshot]
+    ) -> None:
+        self.layout = layout
+        self.nodes = nodes
+
+    def candidates(
+        self, order: Iterable[Snapshot]
+    ) -> Iterator[tuple[Snapshot, Iterable[KVCacheBlock]]]:
+        """Pair each snapshot with the blocks it would release. A branch can
+        lose its state, but its children still need its KV."""
+        for node in order:
+            blocks = node.state if node.children else node.iter_blocks()
+            assert blocks is not None
+            yield node, blocks
+
+    def select(self, order: SnapshotLRU, num_blocks: int) -> list[Snapshot]:
+        """Return the next snapshots to evict, or none if no eviction can free
+        a block. Batch independent victims in order. Reconsider earlier
+        candidates as soon as dropping a shared block or a child can make one
+        eligible.
+        """
+        batch: list[Snapshot] = []
+        blocked = []
+        for node, blocks in self.candidates(order):
+            independent = node.parent is None and not node.children
+            freed = 0
+            for block in blocks:
+                if block.ref_cnt:
+                    continue
+                if block.cache_ref_cnt == 1:
+                    freed += 1
+                    if not independent or freed >= num_blocks:
+                        break
+                else:
+                    independent = False
+            if freed:
+                batch.append(node)
+                num_blocks -= freed
+                if num_blocks <= 0 or not independent:
+                    break
+            elif node.children and self._child_holds_window(node):
+                blocked.append(node)
+        for node in blocked:
+            order.park(node)
+        if batch:
+            return batch
+
+        # Nothing frees a block directly, so every idle block here is shared.
+        shared = next(
+            (
+                node
+                for node, blocks in self.candidates(order.iter_all())
+                if any(not block.ref_cnt for block in blocks)
+            ),
+            None,
+        )
+        if shared is None:
+            return []
+        if not self.layout.composable or self.layout.sub_block or not shared.children:
+            return [shared]
+
+        # No idle block can be freed directly. Each aligned window holds a
+        # block at most once. With k holds, at most k - 1 drops are safe
+        # before we must reconsider a newly unique block in policy order.
+        limit = len(self.nodes)
+        for node, blocks in self.candidates(order.iter_all()):
+            holds = min((b.cache_ref_cnt for b in blocks if not b.ref_cnt), default=0)
+            if not holds:
+                continue
+            batch.append(node)
+            limit = min(limit, holds - 1)
+            # Removing a leaf can also expose its parent.
+            if not node.children or len(batch) >= limit:
+                break
+        return batch
+
+    def _child_holds_window(self, node: Snapshot) -> bool:
+        """Whether a child also holds every window block of `node`. Then `node`
+        cannot free a block until that child goes or loses its state."""
+        # A recurrent state belongs to one snapshot.
+        if self.layout.pending_group_ids:
+            return False
+        children = (self.nodes[key] for key in node.children)
+        return any(self._holds_window(child, node) for child in children)
+
+    def _holds_window(self, child: Snapshot, node: Snapshot) -> bool:
+        if child.state is None or node.state is None:
+            return False
+        # Both states list the windows of the same groups in the same order.
+        # Comparing slices is much faster than comparing sets of blocks.
+        at_child = at_node = 0
+        for group in self.layout.state_groups.values():
+            window = group.get_required_context_block_range
+            start, end = window(node.position, node.position)
+            first, last = window(child.position, child.position)
+            i, size = at_child + start - first, end - start
+            if (
+                not first <= start <= end <= last
+                or child.state[i : i + size] != node.state[at_node : at_node + size]
+            ):
+                return False
+            at_child += last - first
+            at_node += size
+        return at_child == len(child.state) and at_node == len(node.state)

@@ -401,7 +401,7 @@ def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
     # The oldest snapshot cannot free anything until its reader is done.
     readers = list(roots[0].iter_blocks())
     pool.touch(readers)
-    assert cache._victims(3) == roots[1:3]
+    assert cache.selector.select(cache.eviction, 3) == roots[1:3]
     pool.release_cache_held(cache.evict(3))
     assert list(cache.nodes.values()) == [roots[0], roots[3]]
     pool.free_blocks(readers)
@@ -461,7 +461,7 @@ def test_shared_window_eviction_avoids_repeated_scans():
 
 def _without_parking(scheduler: Scheduler) -> Scheduler:
     """The same cache scanning every snapshot, as before parking existed."""
-    _cache(scheduler)._child_holds_window = lambda node: False
+    _cache(scheduler).selector._child_holds_window = lambda node: False
     return scheduler
 
 
@@ -483,7 +483,7 @@ def _window_chain(scheduler: Scheduler, n: int, scan_pinned: bool = False) -> Re
             state_blocks=swa[:i],
         )
     if scan_pinned:
-        cache._victims(1)
+        cache.selector.select(cache.eviction, 1)
     released = cache.finish_request(req.request_id, sparse_prompt_end=n * BS)
     pool.release_cache_held(released)
     pool.free_blocks([*fa, *swa])
@@ -569,7 +569,7 @@ def test_parked_snapshots_keep_their_order(event: str):
             _without_parking(scheduler)
         cache = _cache(scheduler)
         req = _window_chain(scheduler, 6)
-        (leaf,) = cache._victims(1)
+        (leaf,) = cache.selector.select(cache.eviction, 1)
         assert leaf.position == 6 * BS
         parked = sorted(node.position for node in cache.eviction.parked)
         assert parked == ([BS * i for i in range(1, 6)] if parking else [])
@@ -616,14 +616,14 @@ def test_parking_matches_full_scans_under_pressure(layout: str):
             _without_parking(scheduler)
         cache = _cache(scheduler)
         log: list = []
-        victims = cache._victims
+        select = cache.selector.select
 
-        def record(num_blocks: int, victims=victims, log=log) -> list[Snapshot]:
-            batch = victims(num_blocks)
+        def record(order, num_blocks: int, select=select, log=log) -> list[Snapshot]:
+            batch = select(order, num_blocks)
             log.append([node.key for node in batch])
             return batch
 
-        cache._victims = record
+        cache.selector.select = record
         parks = 0
         for scheduler in trace:
             log.append(sorted(cache.nodes))
