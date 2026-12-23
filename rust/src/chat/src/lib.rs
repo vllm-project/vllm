@@ -234,15 +234,30 @@ impl ChatRequestProcessor {
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
             let _permit = self.acquire_media_permit().await;
-            info.append_multimodal(
-                &mut features,
-                raw,
-                token_ids,
-                model_dtype,
-                self.max_model_len,
-                mm_cache,
-            )
-            .await?;
+            match raw {
+                multimodal::RawMedia::Unexpanded(parts) => {
+                    info.append_multimodal(
+                        &mut features,
+                        parts,
+                        token_ids,
+                        model_dtype,
+                        self.max_model_len,
+                        mm_cache,
+                    )
+                    .await?;
+                }
+                multimodal::RawMedia::AtPlaceholders(items) => {
+                    info.append_raw_at_placeholders(
+                        &mut features,
+                        items,
+                        token_ids,
+                        model_dtype,
+                        self.max_model_len,
+                        mm_cache,
+                    )
+                    .await?;
+                }
+            }
         }
         Ok(Some(features))
     }
