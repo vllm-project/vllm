@@ -1682,7 +1682,7 @@ def _derender_serving(engine, parser_cls=_StubParser, **kwargs):
     """Serving whose derenderer builds real stream processors around
     `parser_cls`, or plain ones when it is None."""
     serving = _build_serving_tokens(engine, **kwargs)
-    serving.online_derenderer.parser = parser_cls
+    serving.online_renderer.parser = parser_cls
     return serving
 
 

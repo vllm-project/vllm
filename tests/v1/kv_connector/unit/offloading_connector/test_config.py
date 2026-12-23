@@ -1648,10 +1648,13 @@ def test_cpu_capacity_reserves_one_group_per_key(head_sizes, blocks_per_chunk):
     manager = spec.get_manager(None)
     ctx = ReqContext("capacity")
     trigger = StoreTrigger.ON_COMPUTE
-    store = manager.prepare_store(keys, ctx, trigger=trigger)
+    chunk_tokens = groups[0].block_size * blocks_per_chunk
+    positions = [chunk_tokens, 2 * chunk_tokens] * len(groups)
+    store = manager.prepare_store(keys, positions, ctx, trigger=trigger)
     assert store is not None and store.keys_to_store == keys
     assert not store.evicted_keys
-    manager.on_step_end(StepEndContext([CompletedTransfer(keys, ctx, trigger=trigger)]))
+    completed = CompletedTransfer(keys, positions, ctx, trigger=trigger)
+    manager.on_step_end(StepEndContext([completed]))
     assert all(manager.lookup(key, ctx) is LookupResult.HIT for key in keys)
 
 

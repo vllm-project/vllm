@@ -373,6 +373,13 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 labelnames=(TIER_LABEL,),
             )
         )
+        metrics[TieringOffloadingMetrics.TIER_READY] = OffloadingGaugeMetadata(
+            documentation=(
+                "1 once the secondary tier takes lookups and stores, else 0, "
+                "labeled by tier."
+            ),
+            labelnames=(TIER_LABEL,),
+        )
 
         return metrics
 
