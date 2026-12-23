@@ -1753,9 +1753,7 @@ class CuteDslHighBDecodeAttnKernel:
 
                 elif warp == Int32(7):
                     # --- WARP 7: Dedicated tcgen05 UMMA Issuer ---
-                    if lane == Int32(0):
-                        mbar_wait(bar_q_ready, Int32(0))
-                    syncwarp()
+                    mbar_wait(bar_q_ready, Int32(0))
                     tc_fence_after()
 
                     if cutlass.const_expr(MODE != MODE_TF_VERIFY):  # noqa: SIM102
@@ -1781,9 +1779,7 @@ class CuteDslHighBDecodeAttnKernel:
                             umma_commit(bar_own_s)
 
                     if num_iters > Int32(0):
-                        if lane == Int32(0):
-                            mbar_wait(bar_kv_full, Int32(0))
-                        syncwarp()
+                        mbar_wait(bar_kv_full, Int32(0))
                         tc_fence_after()
                         self.issue_qk_mma(
                             tmem_base + Uint32(COL_S0),
@@ -1798,9 +1794,7 @@ class CuteDslHighBDecodeAttnKernel:
 
                     if cutlass.const_expr(MODE != MODE_TF_VERIFY):  # noqa: SIM102
                         if do_own != Int32(0):
-                            if lane == Int32(0):
-                                mbar_wait(bar_own_p, Int32(0))
-                            syncwarp()
+                            mbar_wait(bar_own_p, Int32(0))
                             tc_fence_after()
                             if cutlass.const_expr(MODE == MODE_SF):
                                 b_desc = make_sdesc_mn_sw128(cv_smem, 128)
@@ -1839,9 +1833,7 @@ class CuteDslHighBDecodeAttnKernel:
                                     if n_sb == Int32(0)
                                     else Uint32(COL_S1)
                                 )
-                                if lane == Int32(0):
-                                    mbar_wait(bar_kv_full + n_slot * Int32(8), n_fphase)
-                                syncwarp()
+                                mbar_wait(bar_kv_full + n_slot * Int32(8), n_fphase)
                                 tc_fence_after()
                                 self.issue_qk_mma(
                                     tmem_base + n_s_col,
@@ -1858,13 +1850,9 @@ class CuteDslHighBDecodeAttnKernel:
                             v_slot = v_idx % Int32(RSLOTS)
                             v_fphase = (v_idx // Int32(RSLOTS)) & Int32(1)
                             p_col = Uint32(COL_S0) if sb == Int32(0) else Uint32(COL_S1)
-                            if lane == Int32(0):
-                                mbar_wait(
-                                    bar_o_ready + sb * Int32(8), s_phase ^ Int32(1)
-                                )
-                                mbar_wait(bar_p_ready + sb * Int32(8), s_phase)
-                                mbar_wait(bar_kv_full + v_slot * Int32(8), v_fphase)
-                            syncwarp()
+                            mbar_wait(bar_o_ready + sb * Int32(8), s_phase ^ Int32(1))
+                            mbar_wait(bar_p_ready + sb * Int32(8), s_phase)
+                            mbar_wait(bar_kv_full + v_slot * Int32(8), v_fphase)
                             tc_fence_after()
 
                             accum = (
@@ -1885,23 +1873,17 @@ class CuteDslHighBDecodeAttnKernel:
 
                         # Drain final bar_o_ready arrivals (even when rescales are
                         # skipped) before the next unit reinitializes mbarriers.
-                        if lane == Int32(0):
-                            o_parity = (num_iters >> Int32(1)) & Int32(1)
-                            o_rem = num_iters & Int32(1)
-                            for sb in cutlass.range_constexpr(2):
-                                d_phase = (
-                                    o_parity
-                                    if Int32(sb) < o_rem
-                                    else (o_parity ^ Int32(1))
-                                )
-                                mbar_wait(bar_o_ready + Int32(sb * 8), d_phase)
-                        syncwarp()
+                        o_parity = (num_iters >> Int32(1)) & Int32(1)
+                        o_rem = num_iters & Int32(1)
+                        for sb in cutlass.range_constexpr(2):
+                            d_phase = (
+                                o_parity if Int32(sb) < o_rem else (o_parity ^ Int32(1))
+                            )
+                            mbar_wait(bar_o_ready + Int32(sb * 8), d_phase)
 
                     if cutlass.const_expr(MODE != MODE_TF_VERIFY):  # noqa: SIM102
                         if do_own != Int32(0):
-                            if lane == Int32(0):
-                                mbar_wait(bar_own_o, Int32(0))
-                            syncwarp()
+                            mbar_wait(bar_own_o, Int32(0))
 
                 else:
                     # --- Softmax + Half-O Rescale & Epilogue Warps ---
@@ -1977,9 +1959,7 @@ class CuteDslHighBDecodeAttnKernel:
                         if cutlass.const_expr(MODE == MODE_SF):
                             if do_own != Int32(0):
                                 if w_grp == Int32(0):
-                                    if lane == Int32(0):
-                                        mbar_wait(bar_own_s, Int32(0))
-                                    syncwarp()
+                                    mbar_wait(bar_own_s, Int32(0))
                                     tc_fence_after()
 
                                     if w_loc < Int32(2):
@@ -2040,9 +2020,7 @@ class CuteDslHighBDecodeAttnKernel:
                         elif cutlass.const_expr(MODE == MODE_TF_DRAFT):  # noqa: SIM102
                             if do_own != Int32(0):
                                 if w_grp == Int32(0):
-                                    if lane == Int32(0):
-                                        mbar_wait(bar_own_s, Int32(0))
-                                    syncwarp()
+                                    mbar_wait(bar_own_s, Int32(0))
                                     tc_fence_after()
 
                                     is_c16 = w_loc < Int32(2)
@@ -2134,9 +2112,7 @@ class CuteDslHighBDecodeAttnKernel:
                             s_col = Uint32(COL_S0) if sb == Int32(0) else Uint32(COL_S1)
                             s_tmem = lane_tmem + s_col
 
-                            if lane == Int32(0):
-                                mbar_wait(bar_s_full + sb * Int32(8), s_phase)
-                            syncwarp()
+                            mbar_wait(bar_s_full + sb * Int32(8), s_phase)
                             tc_fence_after()
 
                             s_raw = tmem_ld_x32(s_tmem + col_s_off)
@@ -2251,18 +2227,15 @@ class CuteDslHighBDecodeAttnKernel:
                                 need_rescale = Int32(1) if do_rescale else Int32(0)
                                 if warp_any_ne(need_rescale) != Int32(0):
                                     if it == Int32(0):
-                                        if lane == Int32(0):
-                                            mbar_wait(bar_own_o, Int32(0))
+                                        mbar_wait(bar_own_o, Int32(0))
                                     else:
                                         prev_it = it - Int32(1)
                                         prev_sb = prev_it & Int32(1)
                                         prev_phase = (prev_it >> Int32(1)) & Int32(1)
-                                        if lane == Int32(0):
-                                            mbar_wait(
-                                                bar_o_ready + prev_sb * Int32(8),
-                                                prev_phase,
-                                            )
-                                    syncwarp()
+                                        mbar_wait(
+                                            bar_o_ready + prev_sb * Int32(8),
+                                            prev_phase,
+                                        )
                                     tc_fence_after()
                                     self.rescale_tmem_o_half(lane_o_half_tmem, alpha)
 
@@ -2279,14 +2252,10 @@ class CuteDslHighBDecodeAttnKernel:
                             last_it = num_iters - Int32(1)
                             last_sb = last_it & Int32(1)
                             last_phase = (last_it >> Int32(1)) & Int32(1)
-                            if lane == Int32(0):
-                                mbar_wait(bar_o_ready + last_sb * Int32(8), last_phase)
-                            syncwarp()
+                            mbar_wait(bar_o_ready + last_sb * Int32(8), last_phase)
                             tc_fence_after()
                         elif do_own != Int32(0):
-                            if lane == Int32(0):
-                                mbar_wait(bar_own_o, Int32(0))
-                            syncwarp()
+                            mbar_wait(bar_own_o, Int32(0))
                             tc_fence_after()
 
                         # 5. EPILOGUE: normalize into O_smem (reuses Q_smem)
