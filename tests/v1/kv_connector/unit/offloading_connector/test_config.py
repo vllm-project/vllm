@@ -19,6 +19,7 @@ from tests.v1.kv_connector.unit.utils import (
     as_pipeline_stage,
     as_single_stage,
     create_vllm_config,
+    gdn_spec,
     make_stage_configs,
 )
 from vllm.config import AuxOutputConfig, KVTransferConfig, ParallelConfig, VllmConfig
@@ -35,6 +36,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -42,7 +44,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
 )
-from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
@@ -1323,7 +1324,7 @@ _GDN_HF = SimpleNamespace(
 
 def _gdn_mamba_spec(tp_size: int) -> MambaSpec:
     widths = (8 * 4 // tp_size, 8 * 4 // tp_size, 16 * 4 // tp_size)
-    return MambaSpec(
+    return gdn_spec(
         block_size=16,
         shapes=((sum(widths), 4), (16 // tp_size, 4, 4)),
         dtypes=(torch.float16, torch.float16),
@@ -1354,9 +1355,29 @@ def test_canonical_layout_certifies_gdn(tp_size):
     assert off_config.canonical_gdn_tp_candidates == (1, 2, 4, 8)
     assert off_config.canonical_gdn_rank_major
     assert any(
-        fmt.startswith("gdn-v3-rankmajor")
-        for fmt in off_config.canonical_state_formats
+        fmt.startswith("gdn-v4-rankmajor") for fmt in off_config.canonical_state_formats
     )
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+def test_gdn_never_shares_rows_with_replicated_attention(tp_size):
+    config = _make_vllm_config(
+        extra_config={"canonical_layout": True}, tensor_parallel_size=tp_size
+    )
+    config.model_config.hf_text_config = _GDN_HF
+    # Four KV heads require replication at TP8, doubling the physical row.
+    full = replace(_full_attention_spec(), num_kv_heads=max(1, 4 // tp_size))
+    groups = [
+        make_kv_cache_group(
+            ["gdn"], _gdn_mamba_spec(tp_size), MambaManager, _MAMBA_ALIGN
+        ),
+        make_kv_cache_group(["attn"], full),
+    ]
+    cache = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=groups)
+    resolved = build_offloading_config(config, cache)
+    assert not resolved.parallel.is_parallelism_agnostic
+    assert resolved.canonical_gdn_rank_major == (tp_size <= 4)
+    assert resolved.canonical_gdn_tp_candidates == ((1, 2, 4) if tp_size <= 4 else ())
 
 
 def test_canonical_layout_gdn_spec_for_other_tp_is_not_certified():
@@ -1366,9 +1387,7 @@ def test_canonical_layout_gdn_spec_for_other_tp_is_not_certified():
     )
     config.model_config.hf_text_config = _GDN_HF
     # A TP=4 shaped spec read at TP=2 does not match the model's head layout.
-    group = make_kv_cache_group(
-        ["gdn"], _gdn_mamba_spec(4), MambaManager, _MAMBA_ALIGN
-    )
+    group = make_kv_cache_group(["gdn"], _gdn_mamba_spec(4), MambaManager, _MAMBA_ALIGN)
     kv_cache_config = KVCacheConfig(
         num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[group]
     )
