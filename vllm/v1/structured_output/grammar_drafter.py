@@ -148,8 +148,12 @@ class GrammarDrafter:
         self.fast = fast
         self.structured_output_manager = structured_output_manager
         self._masked_token_ids = self._load_masked_token_ids(structured_output_manager)
-        # req_id -> (planned tokens, per-slot flags) for the current round.
+        # req_id -> (planned tokens, per-slot flags) pending scheduling (mirrors
+        # `request.spec_token_ids` lifetime).
         self._rows: dict[str, tuple[list[int], list[int]]] = {}
+        # Snapshot of rows scheduled in the most recent `schedule()` call,
+        # retained through `force_grammar_slots()`.
+        self._scheduled_rows: dict[str, tuple[list[int], list[int]]] = {}
 
     @staticmethod
     def _load_masked_token_ids(
@@ -163,8 +167,14 @@ class GrammarDrafter:
         return frozenset(int(t) for t in masked)
 
     def begin_round(self) -> None:
-        """Discard planned rows from the previous step so each row is used once."""
+        """Discard all pending and scheduled planned rows."""
         self._rows.clear()
+        self._scheduled_rows.clear()
+
+    def discard(self, req_id: str) -> None:
+        """Invalidate any pending or scheduled planned row for `req_id`."""
+        self._rows.pop(req_id, None)
+        self._scheduled_rows.pop(req_id, None)
 
     def _is_sampling_params_eligible(
         self, request: Request, params: SamplingParams | None
@@ -281,6 +291,8 @@ class GrammarDrafter:
         returned, `request.spec_token_ids` is left untouched so the caller
         can fall back to standard grammar trimming.
         """
+        # Any re-plan supersedes a prior pending row for this request.
+        self._rows.pop(request.request_id, None)
         start = self._cursor(request)
         if start is None:
             return False
@@ -306,14 +318,15 @@ class GrammarDrafter:
             self._rows[request.request_id] = (normalized_tokens, flags)
         return True
 
-    def _match_planned_flags(
-        self,
+    @staticmethod
+    def _match_row_flags(
+        rows: Mapping[str, tuple[list[int], list[int]]],
         req_id: str,
         scheduled: Sequence[int] | None,
     ) -> list[int] | None:
         if not scheduled:
             return None
-        planned = self._rows.get(req_id)
+        planned = rows.get(req_id)
         if planned is None:
             return None
         tokens, flags = planned
@@ -328,15 +341,40 @@ class GrammarDrafter:
         scheduled_spec_decode_tokens: Mapping[str, Sequence[int]],
     ) -> dict[str, list[int]] | None:
         """Return per-slot draft source flags aligned with
-        `scheduled_spec_decode_tokens` for GaaD-planned requests, or `None`
-        when no GaaD-planned rows are scheduled in this step."""
+        `scheduled_spec_decode_tokens` for pending GaaD-planned requests, or
+        `None` when no GaaD-planned rows are present."""
         if not self._rows or not scheduled_spec_decode_tokens:
             return None
         scheduled_flags: dict[str, list[int]] = {}
         for req_id, scheduled in scheduled_spec_decode_tokens.items():
-            flags = self._match_planned_flags(req_id, scheduled)
+            flags = self._match_row_flags(self._rows, req_id, scheduled)
             if flags is not None:
                 scheduled_flags[req_id] = flags
+        return scheduled_flags or None
+
+    def consume_scheduled_flags(
+        self,
+        scheduled_spec_decode_tokens: Mapping[str, Sequence[int]],
+        consumed_req_ids: Collection[str],
+    ) -> dict[str, list[int]] | None:
+        """Consume pending planned rows for requests scheduled in this step.
+
+        Deferred requests not in `consumed_req_ids` keep their pending planned
+        rows across rounds. Consumed rows with scheduled draft tokens are
+        snapshotted in `_scheduled_rows` until `force_grammar_slots()` or the
+        next `consume_scheduled_flags()` call.
+        """
+        self._scheduled_rows.clear()
+        if not self._rows:
+            return None
+        scheduled_flags: dict[str, list[int]] = {}
+        for req_id, scheduled in scheduled_spec_decode_tokens.items():
+            flags = self._match_row_flags(self._rows, req_id, scheduled)
+            if flags is not None:
+                scheduled_flags[req_id] = flags
+                self._scheduled_rows[req_id] = (list(scheduled), flags)
+        for req_id in consumed_req_ids:
+            self._rows.pop(req_id, None)
         return scheduled_flags or None
 
     def force_grammar_slots(
@@ -344,6 +382,7 @@ class GrammarDrafter:
         grammar_bitmask: np.ndarray | None,
         structured_output_request_ids: Sequence[str],
         scheduled_spec_decode_tokens: dict[str, list[int]],
+        scheduled_spec_decode_flags: Mapping[str, Sequence[int]] | None = None,
     ) -> int:
         """Fast mode: restrict each scheduled `GRAMMAR` slot's bitmask row to
         its drafted token so target verification accepts it unconditionally.
@@ -353,7 +392,14 @@ class GrammarDrafter:
         draft slot `i` and row `base + len(scheduled)` masks the bonus
         token (left untouched). Returns the number of forced slots.
         """
-        if not self.fast or not self._rows or grammar_bitmask is None:
+        if not self.fast or grammar_bitmask is None:
+            self._scheduled_rows.clear()
+            return 0
+        if (
+            scheduled_spec_decode_flags is None
+            and not self._scheduled_rows
+            and not self._rows
+        ):
             return 0
         words: Any = grammar_bitmask.view(np.uint32)
         stride = self.num_speculative_tokens + 1
@@ -361,9 +407,19 @@ class GrammarDrafter:
         num_forced = 0
         for index, req_id in enumerate(structured_output_request_ids):
             scheduled = scheduled_spec_decode_tokens.get(req_id)
-            flags = self._match_planned_flags(req_id, scheduled)
-            if flags is None or scheduled is None:
+            if not scheduled:
                 continue
+            flags: Sequence[int] | None
+            if scheduled_spec_decode_flags is not None:
+                flags = scheduled_spec_decode_flags.get(req_id)
+                if flags is None or len(flags) != len(scheduled):
+                    continue
+            else:
+                flags = self._match_row_flags(
+                    self._scheduled_rows, req_id, scheduled
+                ) or self._match_row_flags(self._rows, req_id, scheduled)
+                if flags is None:
+                    continue
             base = index * stride
             for slot, (token, flag) in enumerate(zip(scheduled, flags)):
                 if flag != DRAFT_FLAG_GRAMMAR:
@@ -381,4 +437,5 @@ class GrammarDrafter:
                 row[:] = 0
                 row[word_idx] = np.uint32(1 << (token_id & 31))
                 num_forced += 1
+        self._scheduled_rows.clear()
         return num_forced

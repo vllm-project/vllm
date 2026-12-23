@@ -1640,9 +1640,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_reqs, dtype=torch.int32, device=self.device
             )
         else:
-            if self.gaad_draft_tokens is not None and draft_tokens:
+            if (
+                self.gaad_draft_tokens is not None
+                and draft_tokens
+                and scheduler_output.scheduled_spec_decode_flags
+            ):
                 self._write_scheduled_draft_tokens(
-                    req_ids, idx_mapping, idx_mapping_np, draft_tokens
+                    req_ids,
+                    idx_mapping,
+                    idx_mapping_np,
+                    draft_tokens,
+                    scheduler_output.scheduled_spec_decode_flags,
                 )
             num_draft_tokens_per_req = batch_req_state.num_draft_tokens_np
             if num_draft_tokens_per_req is None:
@@ -2685,16 +2693,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
         scheduled_spec_decode_tokens: dict[str, list[int]],
+        scheduled_spec_decode_flags: dict[str, list[int]] | None = None,
     ) -> None:
-        """Copy scheduler-materialized draft rows into `req_states.draft_tokens`.
+        """Copy scheduler-materialized GaaD draft rows into `req_states.draft_tokens`.
 
         Model Runner V2 builds verification inputs from device-resident
         `req_states.draft_tokens`. With GaaD, the scheduler plans concrete
         token IDs (up to `num_speculative_steps`) for eligible structured
-        requests, which must overwrite those rows before
-        `combine_sampled_and_draft_tokens`. Rows consisting solely
-        of `-1` placeholders (emitted by `DraftTokensHandler` for
-        unstructured requests whose drafts remain on-device) are skipped.
+        requests (identified by `scheduled_spec_decode_flags`), which must
+        overwrite those rows before `combine_sampled_and_draft_tokens`.
+        Unstructured and non-GaaD requests keep their drafts on-device and are
+        skipped, as are rows consisting solely of `-1` placeholders.
         """
         draft_buffer = self.req_states.draft_tokens
         max_drafts = draft_buffer.shape[1]
@@ -2709,6 +2718,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         rows = np.full((len(req_ids), max_drafts), -1, dtype=rows_dtype)
         has_row: np.ndarray = np.zeros(len(req_ids), dtype=bool)
         for i, req_id in enumerate(req_ids):
+            if (
+                scheduled_spec_decode_flags is not None
+                and req_id not in scheduled_spec_decode_flags
+            ):
+                continue
             tokens = scheduled_spec_decode_tokens.get(req_id)
             if not tokens or all(
                 not isinstance(t, bool)

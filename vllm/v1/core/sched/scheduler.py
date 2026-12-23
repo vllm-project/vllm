@@ -2009,7 +2009,10 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.drafter_num_spec_tokens
 
         scheduled_spec_decode_flags = (
-            self.grammar_drafter.get_scheduled_flags(scheduled_spec_decode_tokens)
+            self.grammar_drafter.consume_scheduled_flags(
+                scheduled_spec_decode_tokens,
+                consumed_req_ids=num_scheduled_tokens.keys(),
+            )
             if self.grammar_drafter is not None
             else None
         )
@@ -2135,6 +2138,8 @@ class Scheduler(SchedulerInterface):
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
+        if self.grammar_drafter is not None:
+            self.grammar_drafter.discard(request.request_id)
         # Async scheduling: mark all in-flight output as stale. Its tokens are
         # still delivered on return (dropping them would perturb spec-decode
         # acceptance) but must not mutate the reset counters; each step drains
@@ -2704,6 +2709,7 @@ class Scheduler(SchedulerInterface):
                 bitmask,
                 structured_output_request_ids,
                 scheduler_output.scheduled_spec_decode_tokens,
+                scheduled_spec_decode_flags=scheduler_output.scheduled_spec_decode_flags,
             )
         return GrammarOutput(structured_output_request_ids, bitmask)
 
@@ -3355,6 +3361,8 @@ class Scheduler(SchedulerInterface):
         assert safe_frontier >= 0
         request.num_computed_tokens = safe_frontier
         request.spec_token_ids = []
+        if self.grammar_drafter is not None:
+            self.grammar_drafter.discard(request.request_id)
         request.drop_stale_output = True
         request.num_stale_output_tokens = request.num_in_flight_tokens
         request.num_output_placeholders = 0
@@ -3480,8 +3488,6 @@ class Scheduler(SchedulerInterface):
 
     def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
         grammar_drafter = self.grammar_drafter
-        if grammar_drafter is not None:
-            grammar_drafter.begin_round()
         for req_id, spec_token_ids in zip(
             draft_token_ids.req_ids,
             draft_token_ids.draft_token_ids,
@@ -3489,12 +3495,16 @@ class Scheduler(SchedulerInterface):
             request = self.requests.get(req_id)
             if request is None or request.is_finished():
                 # The request may have been finished. Skip.
+                if grammar_drafter is not None:
+                    grammar_drafter.discard(req_id)
                 continue
 
             if request.is_prefill_chunk:
                 # Ignore draft tokens for prefill chunks.
                 if request.spec_token_ids:
                     request.spec_token_ids = []
+                if grammar_drafter is not None:
+                    grammar_drafter.discard(req_id)
                 continue
 
             if grammar_drafter is not None:
@@ -3503,11 +3513,7 @@ class Scheduler(SchedulerInterface):
                     if grammar_drafter.plan(request):
                         continue
                 else:
-                    # Plain requests keep their drafts on-device; preserve only
-                    # -1 slot markers so MRV2 does not overwrite their device
-                    # draft buffer (and num_drafted counts) in mixed batches.
-                    request.spec_token_ids = [-1] * len(spec_token_ids)
-                    continue
+                    grammar_drafter.discard(req_id)
 
             # Add newly generated spec token ids to the request.
             request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
@@ -3693,6 +3699,8 @@ class Scheduler(SchedulerInterface):
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
+        if self.grammar_drafter is not None:
+            self.grammar_drafter.discard(request.request_id)
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
