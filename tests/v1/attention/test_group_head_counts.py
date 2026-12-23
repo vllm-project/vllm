@@ -56,7 +56,10 @@ def _build(
     vllm_config.model_config.get_num_attention_heads.return_value = MODEL_WIDE_NUM_HEADS
     vllm_config.cache_config.cache_dtype = cache_dtype
     kv_cache_spec = SimpleNamespace(
-        num_kv_heads=num_kv_heads, head_size=head_size, block_size=block_size
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        head_size_v=head_size,
+        block_size=block_size,
     )
 
     with (

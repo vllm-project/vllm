@@ -232,7 +232,6 @@ class StringDecoratorMLAPrefillBackend(MLAPrefillBackend):
     the auto-generated class path (local classes are not importable)."""
 
     supported_dtypes = [torch.bfloat16]
-    requires_r1_mla_dimensions = False
 
     @staticmethod
     def get_name() -> str:

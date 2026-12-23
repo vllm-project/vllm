@@ -920,6 +920,16 @@ def is_method(node: object, name: str) -> TypeIs[fx.Node]:
     )
 
 
+def fixes_head_count(node: fx.Node) -> bool:
+    """Is node a `.view` / `.reshape` with a constant head count instead of `-1`?"""
+    if not (is_method(node, "view") or is_method(node, "reshape")):
+        return False
+    shape = node.args[1:]
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+        shape = shape[0]
+    return len(shape) >= 2 and isinstance(shape[-2], int) and shape[-2] != -1
+
+
 def is_op(node: object, name: str) -> TypeIs[fx.Node]:
     """Is node `<mod>.<name>()` for torch, F, operator, or Tensor."""
     return any(

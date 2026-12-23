@@ -142,7 +142,7 @@ impl SchedulerStatsRecorder {
         if let Some(spec_decoding_stats) = &stats.spec_decoding_stats {
             handles.spec_decode.record(spec_decoding_stats);
             handles.log_stats.observe_spec_decode(
-                spec_decoding_stats.num_drafts,
+                &spec_decoding_stats.num_draft_tokens_per_pos,
                 &spec_decoding_stats.num_accepted_tokens_per_pos,
             );
         }
@@ -152,12 +152,7 @@ impl SchedulerStatsRecorder {
         }
 
         if let Some(cudagraph_stats) = &stats.cudagraph_stats {
-            handles.log_stats.observe_cudagraph(
-                cudagraph_stats.num_unpadded_tokens,
-                cudagraph_stats.num_padded_tokens,
-                cudagraph_stats.num_paddings,
-                &cudagraph_stats.runtime_mode,
-            );
+            handles.cudagraph.record(cudagraph_stats);
         }
 
         if let Some(kv_cache_residency) = &handles.kv_cache_residency {
