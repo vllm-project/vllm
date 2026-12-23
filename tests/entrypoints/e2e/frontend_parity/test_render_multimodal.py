@@ -234,7 +234,11 @@ CHECKPOINTS = [
     Checkpoint(
         "tencent/HunyuanOCR",
         ("image",),
-        known={"image num_image_tokens: only in Python": PROMPT_ONLY},
+        known={
+            "image num_image_tokens: only in Python": (
+                "the engine takes it from the placeholder range"
+            )
+        },
     ),
     Checkpoint(
         "tencent/Hy4-flash",

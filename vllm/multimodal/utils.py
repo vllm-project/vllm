@@ -18,6 +18,7 @@ from vllm.utils.import_utils import LazyLoader
 
 from .inputs import (
     BatchedTensorInputs,
+    MultiModalBatchedField,
     MultiModalFeatureSpec,
     MultiModalFieldElem,
     MultiModalKwargsItem,
@@ -302,6 +303,20 @@ def group_and_batch_mm_items(
         start_idx = end_idx
 
     assert start_idx == len(items)
+
+
+def with_num_mm_tokens(feature: MultiModalFeatureSpec) -> MultiModalKwargsItem:
+    """The data of `feature`, with `num_{modality}_tokens` taken from its
+    placeholder range if missing."""
+    assert feature.data is not None
+    key = f"num_{feature.modality}_tokens"
+    if key in feature.data:
+        return feature.data
+    num_tokens = MultiModalFieldElem(
+        data=torch.tensor(feature.mm_position.get_num_embeds()),
+        field=MultiModalBatchedField(keep_on_cpu=True),
+    )
+    return MultiModalKwargsItem({**feature.data, key: num_tokens})
 
 
 def group_and_batch_mm_kwargs(

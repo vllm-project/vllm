@@ -256,6 +256,12 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
     in their raw form and not input embeddings.
     """
 
+    requires_num_mm_tokens: ClassVar[bool] = False
+    """
+    A flag that indicates `embed_multimodal` needs the number of embeddings of
+    each item as `num_{modality}_tokens`.
+    """
+
     _processor_factory: ClassVar["_ProcessorFactories"]
     """
     Set internally by `MultiModalRegistry.register_processor`.
@@ -655,6 +661,10 @@ def supports_multimodal_raw_input_only(model: type[object] | object) -> bool:
 
 def requires_raw_input_tokens(model: type[object] | object) -> bool:
     return getattr(model, "requires_raw_input_tokens", False)
+
+
+def requires_num_mm_tokens(model: type[object] | object) -> bool:
+    return getattr(model, "requires_num_mm_tokens", False)
 
 
 def supports_multimodal_encoder_tp_data(model: type[object] | object) -> bool:

@@ -20,7 +20,9 @@ import torch
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
+from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
     MultiModalFeatureSpec,
     MultiModalFieldElem,
     MultiModalKwargsItem,
@@ -468,6 +470,41 @@ def test_prepare_mm_inputs_skips_cached_prompt_embeds():
 
     assert mm_hashes == [] and mm_kwargs == []
     assert runner.encoder_cache.encoder_outputs["hash_pe"] is sentinel
+
+
+@pytest.mark.parametrize(
+    "modality,key",
+    [
+        ("image", "pixel_values"),
+        ("video", "pixel_values_videos"),
+        ("audio", "input_features"),
+    ],
+)
+def test_token_counts_from_placeholders(modality, key):
+    """The Transformers backend splits the encoder output by token counts that the
+    Rust frontend doesn't send."""
+    elem = MultiModalFieldElem(torch.ones(1), MultiModalBatchedField())
+    features = [
+        MultiModalFeatureSpec(
+            data=MultiModalKwargsItem({key: elem}),
+            modality=modality,
+            identifier=f"hash_{length}",
+            mm_position=PlaceholderRange(
+                offset=0, length=length, is_embed=torch.arange(length) > 0
+            ),
+        )
+        for length in (3, 4)
+    ]
+    runner = _make_runner(features, cached=[])
+    runner.model = model = MultiModalMixin.__new__(MultiModalMixin)
+    torch.nn.Module.__init__(model)
+    model.deepstack_num_levels = 0
+    output = SimpleNamespace(pooler_output=torch.ones(5, HIDDEN))
+    encode = {f"get_{modality}_features": lambda *args, **kwargs: output}
+    model.model = SimpleNamespace(**encode)
+
+    _, mm_kwargs = runner.prepare_mm_inputs({"req0": [0, 1]})
+    assert [len(out) for out in runner.execute_mm_encoder(mm_kwargs)] == [2, 3]
 
 
 def test_execute_mm_encoder_skips_encoder_for_prompt_embeds_only():
