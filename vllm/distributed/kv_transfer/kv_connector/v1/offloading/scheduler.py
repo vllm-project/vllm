@@ -273,6 +273,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
+        self._reserve_full_isl = vllm_config.scheduler_config.scheduler_reserve_full_isl
         self._group_configs_by_id = {
             config.group_idx: config for config in self.config.kv_group_configs
         }
@@ -1163,7 +1164,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             max_num_new_tokens (int | None): cap on the number of tokens that
                 may be loaded beyond `num_computed_tokens`, if any.
             num_free_gpu_blocks (int | None): free GPU blocks, if known. A
-                hit they cannot hold is returned without committing it.
+                hit that cannot be admitted is returned without committing it.
 
         Returns:
             A tuple with the following elements:
@@ -1261,7 +1262,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         Returns the hit count once the committed set is readable, None while
         pending, and 0 if nothing can be committed. A readable hit whose
-        full-attention blocks exceed `num_free_gpu_blocks` is returned
+        required full-attention blocks exceed `num_free_gpu_blocks` is returned
         uncommitted: its GPU allocation fails, so the request keeps its place
         without pinning. An unreadable one is committed, so its promotion
         starts while the request waits.
@@ -1280,10 +1281,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if num_free_gpu_blocks is not None:
             start = req_status.num_locally_computed_tokens
             end = start + num_hit_tokens
+            required_end = req_status.req.num_tokens if self._reserve_full_isl else end
             # One block of slack per group keeps this a lower bound, as the
             # scheduler may round the accepted hit down to a block.
             min_new_blocks = sum(
-                cdiv(end, group.tokens_per_block) - start // group.tokens_per_block - 1
+                cdiv(required_end, group.tokens_per_block)
+                - start // group.tokens_per_block
+                - 1
                 for group in self.config.kv_group_configs
                 if issubclass(group.manager_cls, FullAttentionManager)
             )

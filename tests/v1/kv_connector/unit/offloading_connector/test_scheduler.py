@@ -55,6 +55,7 @@ from vllm.config import (
     KVEventsConfig,
     KVTransferConfig,
     ParallelConfig,
+    SchedulerConfig,
     SpeculativeConfig,
 )
 from vllm.distributed.kv_events import MEDIUM_CPU, BlockRemoved, BlockStored
@@ -319,6 +320,7 @@ def test_swa_offload_window_covers_unaligned_hit(
     )
     config = SimpleNamespace(
         num_hash_lookahead_tokens=0,
+        scheduler_config=SchedulerConfig.default_factory(),
         speculative_config=None,
         kv_transfer_config=None,
         cache_config=SimpleNamespace(
@@ -3449,9 +3451,11 @@ class RecordingLRUCachePolicy(LRUCachePolicy):
 @pytest.mark.parametrize(
     "secondary_tiers", [[], [{"type": "example"}]], ids=["cpu", "cpu_and_secondary"]
 )
-def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
-    """A CPU hit the free GPU blocks cannot hold is not committed, so the
-    request waits without pinning its chunks; the load commits once it fits."""
+@pytest.mark.parametrize("num_blocks, num_tokens", [(12, 17), (15, 29)])
+def test_waiting_cpu_hit_is_not_pinned(
+    secondary_tiers, num_blocks, num_tokens, tmp_path, monkeypatch
+):
+    """A CPU hit stays unpinned until the full input fits."""
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
     )
@@ -3459,7 +3463,7 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
     OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
     scheduler, manager = _make_tiering_engine_scheduler(
         secondary_tiers,
-        num_blocks=12,
+        num_blocks=num_blocks,
         model=str(model),
         eviction_policy="RecordingLRUCachePolicy",
         cache_policy_module_path=__name__,
@@ -3481,8 +3485,8 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
         output, _ = schedule()
         scheduler.update_from_output(output, create_model_runner_output([blocker]))
 
-        reader = create_request(request_id=2, num_tokens=17, block_size=4)
-        keys = [make_offload_key(h, 0) for h in reader.block_hashes]
+        reader = create_request(request_id=2, num_tokens=num_tokens, block_size=4)
+        keys = [make_offload_key(h, 0) for h in reader.block_hashes[:4]]
         positions = [4 * (i + 1) for i in range(len(keys))]
         assert len(keys) == 4
         writer = ReqContext("writer")
