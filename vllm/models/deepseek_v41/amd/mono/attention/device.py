@@ -21,11 +21,7 @@ from flydsl.expr.typing import T, as_ir_value
 
 from ..common.arch import GFX942
 from ..common.gfx942 import bf16_hi_pair, fp8x2_f32, mfma_bf16_k32
-
-# The execution model: one CTA a CU of an MI355X, all resident.
-BLOCKS = 256
-THREADS = 512
-WAVES = THREADS // 64
+from ..common.plan import BLOCKS, THREADS, WAVES  # noqa: F401 (re-exported)
 
 # gfx95x cache policy bits (LLVM CPol): SC0 = 1, SC1 = 16, NT = 2. SC1 alone is
 # device scope (past the per-XCD L2s); NT streams data read once.

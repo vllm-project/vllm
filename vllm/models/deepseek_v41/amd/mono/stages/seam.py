@@ -53,7 +53,11 @@ from vllm.models.deepseek_v41.amd.mono.common.ops import (
     xshfl,
 )
 from vllm.models.deepseek_v41.amd.mono.common.plan import THREADS, WAVES, pair_layout
-from vllm.models.deepseek_v41.amd.mono.common.sync import dense_poll, dense_put, preg
+from vllm.models.deepseek_v41.amd.mono.common.sync import (
+    dense_poll,
+    dense_put,
+    preg,
+)
 from vllm.models.deepseek_v41.amd.mono.stages.gemv import (
     ld_bf,
     ld_f32,
@@ -1265,7 +1269,8 @@ def reduce_attn_pair(c, task, idx):
 def stage_push(c, task, part):
     """This rank's attention partial (`part`: bf16 [S, HIDDEN], wo_b's
     unreduced output) at this slice's 32 columns, every token, to every rank's
-    ATTN region: the pairs `stage_reduce` polls, as the bits vLLM wrote."""
+    ATTN region: the pairs `stage_reduce` polls, as the bits vLLM wrote. The
+    caller writes them back (`sync.peer_flush_shared`)."""
     s, tid, tp = c["S"], c["tid"], c["d"].tp
     dense = c.get("dense_peers")
     for pas in range_constexpr(0, s * COLS // 2, THREADS):

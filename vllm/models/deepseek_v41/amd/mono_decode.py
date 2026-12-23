@@ -96,6 +96,17 @@ MERGE_WIDTHS: dict[tuple[int, bool], tuple[int, ...]] = {
 }
 MERGE_WIDTHS[(2, False)] = (6, 12, 18, 24)
 
+
+def _target_merge_widths(tp: int) -> tuple[int, ...]:
+    """The target's merge widths; on 128 CTAs also one row, a single request."""
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
+    widths = MERGE_WIDTHS.get((tp, False), ())
+    if BLOCKS < 256 and tp in (4, 8) and not _on_gfx942():
+        widths = tuple(sorted({1, *widths}))
+    return widths
+
+
 _runner = None
 _draft_runner = None
 
@@ -155,7 +166,7 @@ def _mono_runner(
             get_tp_group().cpu_group,
             device,
             plain_fp8_kv=plain_fp8_kv,
-            merge_widths=MERGE_WIDTHS.get((tp, False), ()),
+            merge_widths=_target_merge_widths(tp),
         )
     return _runner
 
@@ -227,7 +238,16 @@ def _on_gfx942() -> bool:
 
 @functools.cache
 def _max_rows() -> int:
-    return MAX_ROWS_GFX942 if _on_gfx942() else MAX_ROWS
+    if _on_gfx942():
+        return MAX_ROWS_GFX942
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
+    if BLOCKS < 256:
+        # 128 CTAs: the routed down stage runs by queue units only
+        # (`moe_plan.down_y`), up to 24 rows at TP4 and 12 at TP8
+        tp = get_tensor_model_parallel_world_size()
+        return {4: 24, 8: 12}.get(tp, MAX_ROWS)
+    return MAX_ROWS
 
 
 def _capture_plain_experts(experts, ffn_only: bool = False) -> None:
@@ -650,7 +670,10 @@ class MonoDecodeLayer:
 
         # The indexer that _select drives. The MXFP4 indexer cache needs CDNA4,
         # so gfx942 has vLLM's FP8 indexer, whose wq_b also reads K1's bf16 qr.
-        indexer_cls = DeepseekV4Indexer if gfx942 else DeepseekV41RocmMxfp4Indexer
+        # A 128-CTA gfx950 (MI350P) takes either: `index_select.select` calls only
+        # what the two share.
+        fp8_indexer = gfx942 or BLOCKS < 256
+        indexer_cls = DeepseekV4Indexer if fp8_indexer else DeepseekV41RocmMxfp4Indexer
         if attn.compressor is not None and attn.indexer is None:
             why = "a compressor without an indexer"
         elif attn.indexer is not None and not isinstance(attn.indexer, indexer_cls):

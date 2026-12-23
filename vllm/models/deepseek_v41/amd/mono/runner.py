@@ -29,7 +29,7 @@ from .attention.front import FRONT_POINTS
 from .attention.plan import HEAD_DIM, HIDDEN, KEYS, PLAIN_ROW, Q_RANK, WINDOW, Dims
 from .common.arch import GFX942, k2_ctas
 from .common.numa import numa_k
-from .common.plan import BLOCKS
+from .common.plan import BLOCKS, DUAL_IOD
 from .layer import (
     DUAL_EXTRA,
     EPOCH_WORDS,
@@ -461,7 +461,8 @@ class DSV41MonoLayer:
                 tokens, self.tp, self.experts, self.topk, ug, tuned, front, ctas
             )
             buf = torch.zeros(n + DUAL_EXTRA, dtype=torch.uint8, device=self.device)
-            _calibrate_numa(buf, n)
+            if DUAL_IOD:
+                _calibrate_numa(buf, n)
             self._scratch[key] = buf
         return buf
 

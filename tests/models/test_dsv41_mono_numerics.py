@@ -37,7 +37,7 @@ from ..utils import (
     multi_process_parallel,
 )
 
-MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
+MODEL = os.environ.get("DSV41_MONO_TEST_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash")
 HIDDEN, Q_RANK, HEAD_DIM, NOPE, ROPE = 5120, 1280, 512, 448, 64
 N_HEADS, O_GROUPS, O_RANK = 64, 8, 1024
 WINDOW, TOPK, SWA_BLOCK, CACHE_BLOCK = 128, 512, 32, 128
@@ -475,6 +475,7 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.models.common.ops import fused_q_kv_rmsnorm
     from vllm.models.deepseek_v41.amd.model import DeepseekV4MoE
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
     from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild, scratch_layout
     from vllm.models.deepseek_v41.amd.mono.runner import (
         AttnWeights,
@@ -595,7 +596,7 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     # ``hot``: the router's bias on six experts, so every row picks the same six:
     # a down round's rows then overflow its LDS block (``fits`` false in
     # ``moe.down_round_pipe``, which the random routing never reaches)
-    for ratio, R, T, hot in (
+    cases = [
         (0, 2, 6, False),
         (0, 6, 6, False),
         (1, 1, 6, False),
@@ -604,7 +605,15 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         (2, 6, 6, False),
         (2, 8, 6, False),
         (2, 6, 6, True),
-    ):
+    ]
+    if BLOCKS < 256:
+        # a 128-CTA grid takes the widths `mono_decode._max_rows` lets through,
+        # and the 1-row steps of a single request
+        limit = {4: 24, 8: 12}.get(tp, 48)
+        cases = [(r, 1, 1, False) for r in (0, 1, 2)] + [
+            c for c in cases if c[1] * c[2] <= limit
+        ]
+    for ratio, R, T, hot in cases:
         saved_bias = gate_bias.detach().clone()
         if hot:
             gate_bias.data[:6] += 100.0

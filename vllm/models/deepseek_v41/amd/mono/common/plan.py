@@ -15,11 +15,33 @@ sources, in FlyDSL's JIT cache key)."""
 import enum
 import functools
 import hashlib
+import os
 from dataclasses import dataclass, fields
 from pathlib import Path
 
 # ---------------------------------------------------------------- execution model
-BLOCKS = 256
+
+
+def _grid_ctas() -> int:
+    """CTAs of a launch, one a CU: 256 (MI355X, MI300X), or 128 on a 128-CU
+    gfx950 (MI350P), where K2's registers and LDS leave room for one CTA a CU.
+    `DSV41_MONO_CTAS` sets it where no GPU is visible (an AOT build)."""
+    env = os.environ.get("DSV41_MONO_CTAS")
+    if env:
+        return int(env)
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            cus = torch.cuda.get_device_properties(0).multi_processor_count
+            if cus == 128:
+                return 128
+    except Exception:  # noqa: BLE001
+        pass
+    return 256
+
+
+BLOCKS = _grid_ctas()
 THREADS = 512
 WAVES = THREADS // 64
 # An MI300X's compute units: K2's CTAs of a gfx942 TP8 build on that GPU
@@ -161,9 +183,42 @@ def source_digest(*paths: str) -> str:
     return h.hexdigest()[:16]
 
 
+def _peer_memory() -> str:
+    """The peer buffers' memory (`peer_memory.PeerBuffer`): "uncached" where
+    the GPUs share xGMI links, "finegrained" over PCIe, where uncached peer
+    stores go out a few bytes at a time and whole L2 lines written back
+    (`sync.peer_flush`) do not. `DSV41_MONO_PEER_MEMORY` sets it."""
+    env = os.environ.get("DSV41_MONO_PEER_MEMORY")
+    if env:
+        assert env in ("uncached", "finegrained"), env
+        return env
+    try:
+        from aiter.ops.flydsl.comm_collectives_host_shared import (
+            probe_xgmi_peer_links,
+        )
+
+        if probe_xgmi_peer_links() is False:
+            return "finegrained"
+    except Exception:  # noqa: BLE001
+        pass
+    return "uncached"
+
+
+PEER_MEMORY = _peer_memory()
+PEER_FINE = PEER_MEMORY == "finegrained"
+# CTAs of an XCD that share one L2 writeback (`sync.peer_flush_shared`), a divisor
+# of the XCD_CTAS an XCD runs. 1: every CTA writes back itself.
+XCD_CTAS = 32
+FLUSH_GROUP = int(os.environ.get("DSV41_MONO_FLUSH_GROUP", "8"))
+assert FLUSH_GROUP > 0 and XCD_CTAS % FLUSH_GROUP == 0, FLUSH_GROUP
+# Two copies of the hand-off regions, one an I/O die (`layer.DUAL`): MI355X only
+DUAL_IOD = os.environ.get("DSV41_MONO_DUAL", "1" if BLOCKS >= 256 else "0") == "1"
+
+
 def key_tuple(key, sources: str) -> tuple:
     """`key`'s (field name, value) pairs, every value a scalar, then
-    ("sources", `sources`): the model's `source_digest`."""
+    ("sources", `sources`): the model's `source_digest`, and the grid and peer
+    memory, which the kernels' code depends on."""
     out = []
     for f in fields(key):
         value = getattr(key, f.name)
@@ -174,4 +229,6 @@ def key_tuple(key, sources: str) -> tuple:
             )
         out.append((f.name, value))
     out.append(("sources", sources))
+    out += [("blocks", BLOCKS), ("peer", PEER_MEMORY)]
+    out += [("flush", FLUSH_GROUP), ("dual", DUAL_IOD)]
     return tuple(out)

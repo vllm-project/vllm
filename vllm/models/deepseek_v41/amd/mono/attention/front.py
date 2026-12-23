@@ -934,6 +934,13 @@ def stage_wqb(c, task0, bops, t0, n, rope, settle=False):
 # ---------------------------------------------------------------- kernel
 
 
+def wqkv_ctas() -> int:
+    """CTAs with wqkv work: one (row tile, K half) part a CTA, or, on a grid
+    of fewer CTAs than parts, a row tile's every K half a CTA."""
+    n_parts = WQKV_TASKS * WQKV_KPARTS
+    return n_parts if n_parts <= BLOCKS else WQKV_TASKS
+
+
 def front_lds(s: int, d: Dims, q_words: int = 0):
     """K1's LDS (the attention front's stages). `q_words`: `xl` holds at
     least that many words (`stage_q_k1`'s row of q)."""
@@ -1006,17 +1013,19 @@ def run_front(
     wqb_per_cta = wqb_tasks // BLOCKS
     assert wqb_tasks % BLOCKS == 0
     n_wqkv = WQKV_TASKS * WQKV_KPARTS  # 224
-    assert n_wqkv <= BLOCKS
-    n_free = BLOCKS - n_wqkv  # CTAs without a wqkv part: xq, kt
+    n_busy = wqkv_ctas()
+    whole_rows = n_busy < n_wqkv  # a CTA takes both K halves of its row tile
+    n_free = BLOCKS - n_busy  # CTAs without a wqkv part: xq, kt
     # The q / kv norms run on wqkv CTAs, their partials' wait behind the wq_b
     # weights that are due by then anyway; tuned on the CTAs without a wqkv
     # part, whose wq_b weights land long before the partials.
-    QKV0 = n_wqkv if key.tuned else 0
+    QKV0 = n_busy if key.tuned else 0
     WQB0 = 0
     in_cta_quant = s <= TILE and not x8_given
     xq_stage = s > TILE and not x8_given
     xq_units = WQKV_KPARTS * s
     xq_per = (xq_units + n_free - 1) // n_free
+    assert not (whole_rows and (in_cta_quant or xq_stage)), "whole rows take X8"
     stamp(c, 0)
 
     # ---- Loads complete in issue order, so every CTA issues its latency-
@@ -1026,11 +1035,16 @@ def run_front(
     # Tuned, the wq_b weights are issued once a CTA's wqkv part is done (past
     # one token tile): any earlier wait would also take them.
     wqkv_unit = first_task(bid, 0)
-    has_wqkv = wqkv_unit < n_wqkv
-    task = fx.min(wqkv_unit, n_wqkv - 1) % WQKV_TASKS
-    part = fx.min(wqkv_unit, n_wqkv - 1) // WQKV_TASKS
+    has_wqkv = wqkv_unit < n_busy
+    if const_expr(whole_rows):
+        task = fx.min(wqkv_unit, n_busy - 1)
+        parts = list(range(WQKV_KPARTS))
+    else:
+        task = fx.min(wqkv_unit, n_wqkv - 1) % WQKV_TASKS
+        parts = [fx.min(wqkv_unit, n_wqkv - 1) // WQKV_TASKS]
+    part = parts[0]
     wqb_task = first_task(bid, WQB0)
-    free = bid - n_wqkv
+    free = bid - n_busy
     is_free = free >= 0
     if const_expr(in_cta_quant):
         xregs = [x_half_loads(c, part, has_wqkv, *tiles[0])]
@@ -1048,18 +1062,22 @@ def run_front(
         # the split plan: the wqkv weights a chunk at a time (`wqkv_chunk`),
         # the first here, the rest past `after_wqkv`, each once this wave's
         # last one landed, so the seam's hops queue behind a third of the stream
-        kops = wqkv_chunk(c, task, part, 0, has_wqkv)
+        kops_of = [wqkv_chunk(c, task, part, 0, has_wqkv)]
     else:
-        kops = gemv_loads(
-            c,
-            a["wqkv"],
-            a["wqkv_s"],
-            HIDDEN,
-            task * ROWS,
-            kbeg=part * KSTEPS,
-            nsteps=KSTEPS,
-            pred=has_wqkv,
-        )
+        kops_of = [
+            gemv_loads(
+                c,
+                a["wqkv"],
+                a["wqkv_s"],
+                HIDDEN,
+                task * ROWS,
+                kbeg=p * KSTEPS,
+                nsteps=KSTEPS,
+                pred=has_wqkv,
+            )
+            for p in parts
+        ]
+    kops = kops_of[0]
     if const_expr(after_wqkv is not None):
         after_wqkv()
     if const_expr(split is not None):
@@ -1067,6 +1085,7 @@ def run_front(
             if has_wqkv:
                 rocdl.s_waitcnt(vmcnt=0)
             kops = kops + wqkv_chunk(c, task, part, j, has_wqkv)
+        kops_of = [kops]
     if const_expr(xq_stage):  # noqa: SIM102 (a build-time and a run-time test)
         if is_free:
             for i in range_constexpr(xq_per):
@@ -1137,45 +1156,55 @@ def run_front(
         # order, so the rows' or the wqkv weights' wait would also take them
         if has_wqkv:
             xcopy = flag_copy(c, bid, flag_stride(xq_units))
-            await_flags(
-                c, c["xrdy"], s, lambda u: on_copy(xcopy, WQKV_KPARTS * u) + part
+            for pi in range_constexpr(len(parts)):
+                part = parts[pi]
+                await_flags(
+                    c,
+                    c["xrdy"],
+                    s,
+                    lambda u, part=part: on_copy(xcopy, WQKV_KPARTS * u) + part,
+                )
+                xw = (c["x8"], c["x8s"], X_WORDS, part * KWORDS)
+                xg = (KWORDS, X_GROUPS, part * KGROUPS, KGROUPS)
+                regs = rows_loads(c, *xw, *xg, tiles[0][0], tiles[0][1], pred=has_wqkv)
+                for ti in range_constexpr(len(tiles)):
+                    t0, n = tiles[ti]
+                    rows_store(c, regs, KWORDS, KGROUPS, c["xl"], c["xsl"], n)
+                    if const_expr(ti + 1 < len(tiles)):
+                        t1, n1 = tiles[ti + 1]
+                        regs = rows_loads(c, *xw, *xg, t1, n1, pred=has_wqkv)
+                    settle = ti + 1 < len(tiles)
+                    stage_wqkv(
+                        c, task, part, kops_of[pi], t0, n, has_wqkv, settle=settle
+                    )
+        bops = wqb_weights()
+    else:
+        for pi in range_constexpr(len(parts)):
+            part = parts[pi]
+            await_flags(c, c["xrdy"], s, lambda u, part=part: WQKV_KPARTS * u + part)
+            xr = (
+                c["x8"],
+                c["x8s"],
+                X_WORDS,
+                part * KWORDS,
+                KWORDS,
+                X_GROUPS,
+                part * KGROUPS,
+                KGROUPS,
             )
-            xw = (c["x8"], c["x8s"], X_WORDS, part * KWORDS)
-            xg = (KWORDS, X_GROUPS, part * KGROUPS, KGROUPS)
-            regs = rows_loads(c, *xw, *xg, tiles[0][0], tiles[0][1], pred=has_wqkv)
+            last = pi + 1 == len(parts)
+            regs = rows_loads(c, *xr, tiles[0][0], tiles[0][1], pred=has_wqkv)
+            if const_expr(last and len(tiles) == 1):
+                bops = wqb_weights()
             for ti in range_constexpr(len(tiles)):
                 t0, n = tiles[ti]
                 rows_store(c, regs, KWORDS, KGROUPS, c["xl"], c["xsl"], n)
                 if const_expr(ti + 1 < len(tiles)):
                     t1, n1 = tiles[ti + 1]
-                    regs = rows_loads(c, *xw, *xg, t1, n1, pred=has_wqkv)
-                settle = ti + 1 < len(tiles)
-                stage_wqkv(c, task, part, kops, t0, n, has_wqkv, settle=settle)
-        bops = wqb_weights()
-    else:
-        await_flags(c, c["xrdy"], s, lambda u: WQKV_KPARTS * u + part)
-        xr = (
-            c["x8"],
-            c["x8s"],
-            X_WORDS,
-            part * KWORDS,
-            KWORDS,
-            X_GROUPS,
-            part * KGROUPS,
-            KGROUPS,
-        )
-        regs = rows_loads(c, *xr, tiles[0][0], tiles[0][1], pred=has_wqkv)
-        if const_expr(len(tiles) == 1):
-            bops = wqb_weights()
-        for ti in range_constexpr(len(tiles)):
-            t0, n = tiles[ti]
-            rows_store(c, regs, KWORDS, KGROUPS, c["xl"], c["xsl"], n)
-            if const_expr(ti + 1 < len(tiles)):
-                t1, n1 = tiles[ti + 1]
-                regs = rows_loads(c, *xr, t1, n1, pred=has_wqkv)
-            if const_expr(ti + 2 == len(tiles)):
-                bops = wqb_weights()
-            stage_wqkv(c, task, part, kops, t0, n, has_wqkv)
+                    regs = rows_loads(c, *xr, t1, n1, pred=has_wqkv)
+                if const_expr(last and ti + 2 == len(tiles)):
+                    bops = wqb_weights()
+                stage_wqkv(c, task, part, kops_of[pi], t0, n, has_wqkv)
     stamp(c, 2)
     if const_expr(after_wqkv_stage is not None):
         cast("Callable[[], None]", after_wqkv_stage)()

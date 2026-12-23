@@ -16,12 +16,18 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from vllm.models.deepseek_v41.amd.mono.common.arch import GFX942
 from vllm.models.deepseek_v41.amd.mono.common.ops import (
     CM_DEV,
     CM_SYS,
     bf16_pair,
     rsrc,
     traced,
+)
+from vllm.models.deepseek_v41.amd.mono.common.plan import (
+    BLOCKS,
+    FLUSH_GROUP,
+    PEER_FINE,
 )
 
 POLL_MAX = 12  # mailbox specs polled per batch (bounds live registers)
@@ -80,8 +86,76 @@ def preg(base, offset, region):
     return Addr(region, Space.PEER, base + fx.Int64(offset))
 
 
-# the store / load cache policy of a hand-off in each space
+# the store / load cache policy of a hand-off in each space. On fine-grained
+# peer memory a peer store is plain: it lands in this XCD's L2 and goes out
+# with its line at `peer_flush`.
 _SCOPE_CM = {Space.SCRATCH: CM_DEV, Space.PEER: CM_SYS}
+_PEER_STORE_CM = 0 if PEER_FINE else CM_SYS
+# one L2 writeback for FLUSH_GROUP CTAs of an XCD (`peer_flush_shared`)
+SHARED_FLUSH = PEER_FINE and not GFX942 and FLUSH_GROUP > 1 and BLOCKS == 128
+
+
+def xcc_id():
+    """The XCD this CTA runs on (HW_REG_XCC_ID)."""
+    return fx.Int32(
+        llvm.inline_asm(
+            T.i32,
+            [],
+            "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID)",
+            "=s",
+            has_side_effects=True,
+        )
+    )
+
+
+@traced
+def peer_flush_shared(counter):
+    """`peer_flush` once per FLUSH_GROUP CTAs of an XCD: the writeback covers the
+    XCD's whole L2, so the last CTA of a group to arrive does it for all.
+    `counter`: the byte address of this launch's word (0 at its start), a
+    byte-wide arrival count an XCD. Every CTA of the launch must come here the
+    same number of times, and none may wait on a peer in between: on 128 CTAs
+    an XCD runs 32 (one a CU), so the last arrival always ends a group. Only
+    where `SHARED_FLUSH`; elsewhere `peer_flush`."""
+    if const_expr(SHARED_FLUSH):
+        rocdl.s_waitcnt(vmcnt=0)
+        gpu.barrier()
+        if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+            sh = (xcc_id() & fx.Int32(3)) << fx.Int32(3)
+            ptr = fx.inttoptr(
+                fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), counter
+            )
+            old = fx.Int32(
+                fx.llvm.atomic_add(ptr, fx.Int32(1) << sh, syncscope="agent")
+            )
+            n = ((old >> sh) & fx.Int32(255)) + fx.Int32(1)
+            if (n & fx.Int32(FLUSH_GROUP - 1)) == fx.Int32(0):
+                fx.memory_fence(
+                    ordering=fx.AtomicOrdering.Release,
+                    syncscope=rocdl.SyncScope.OneAs,
+                )
+
+
+def _store_cm(a):
+    return _PEER_STORE_CM if a.space is Space.PEER else _SCOPE_CM[a.space]
+
+
+@traced
+def peer_flush():
+    """This CTA's peer stores so far made visible to the peers polling them:
+    on fine-grained peer memory, a system-scope release, which writes this
+    XCD's whole L2 back. Every thread of a CTA that pushed calls it after its
+    last push of a stage and before it waits on anything (a poll would
+    otherwise wait on peers that wait on the lines still in this L2). The
+    waves' stores reach L2 first (vmcnt, then the barrier), so one wave's
+    writeback covers them all. No-op on uncached memory."""
+    if const_expr(PEER_FINE):
+        rocdl.s_waitcnt(vmcnt=0)
+        gpu.barrier()
+        if fx.Int32(fx.thread_idx.x) < fx.Int32(64):
+            fx.memory_fence(
+                ordering=fx.AtomicOrdering.Release, syncscope=rocdl.SyncScope.OneAs
+            )
 
 
 class Mailbox:
@@ -143,7 +217,7 @@ class Mailbox:
             a,
             i * 2,
             fx.Vector.from_elements([bits, self.tag], fx.Int32),
-            _SCOPE_CM[a.space],
+            _store_cm(a),
         )
 
     def put_bf(self, a, i, vs):
@@ -152,7 +226,7 @@ class Mailbox:
         words = []
         for j in range_constexpr(len(vs) // 2):
             words += [bf16_pair(vs[2 * j], vs[2 * j + 1]).bitcast(fx.Int32), self.tag]
-        self._store(a, i, fx.Vector.from_elements(words, fx.Int32), _SCOPE_CM[a.space])
+        self._store(a, i, fx.Vector.from_elements(words, fx.Int32), _store_cm(a))
 
     def put_words(self, a, i, words):
         """Raw 32-bit words (1 or 2) at pairs i.. as (word, tag). Integer payloads
@@ -161,9 +235,7 @@ class Mailbox:
         vals = []
         for w in words:
             vals += [fx.Int32(w), self.tag]
-        self._store(
-            a, i * 2, fx.Vector.from_elements(vals, fx.Int32), _SCOPE_CM[a.space]
-        )
+        self._store(a, i * 2, fx.Vector.from_elements(vals, fx.Int32), _store_cm(a))
 
     def poll(self, specs, batch=POLL_MAX, mixed=False, between=None):
         """Batched poll of pairs `specs` = [(Addr, pair index, npairs in {1, 2})],
@@ -240,10 +312,11 @@ class Mailbox:
 #   holding it, and the parity double buffer (`layer`) orders the reset before the
 #   next same-parity launch's writes, as it does the tags of the tagged regions.
 def dense_put(a, i, words):
-    """Words (1 or 2) at word `i` of tag-free region `a`, inverted, system scope."""
+    """Words (1 or 2) at word `i` of tag-free region `a`, inverted, system scope
+    (fine-grained peer memory: plain, then `peer_flush`)."""
     enc = [fx.Int32(w) ^ fx.Int32(-1) for w in words]
     v = enc[0] if len(enc) == 1 else fx.Vector.from_elements(enc, fx.Int32)
-    bo.buffer_store(v, rsrc(a.value), i, cache_modifier=CM_SYS)
+    bo.buffer_store(v, rsrc(a.value), i, cache_modifier=_PEER_STORE_CM)
 
 
 # Re-polls (back to back, `s_sleep 1` apart) before a tag-free wait gives up: the

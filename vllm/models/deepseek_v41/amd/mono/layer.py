@@ -63,8 +63,18 @@ from .common.ops import (
     uniform,
     xshfl,
 )
-from .common.plan import FAST_CTAS, first_task, key_tuple
-from .common.sync import Mailbox, dense_put, preg, publish, sreg
+from .common.plan import DUAL_IOD, FAST_CTAS, first_task, key_tuple
+from .common.sync import (
+    PEER_FINE,
+    SHARED_FLUSH,
+    Mailbox,
+    dense_put,
+    peer_flush,
+    peer_flush_shared,
+    preg,
+    publish,
+    sreg,
+)
 from .sources import SOURCES
 from .stages import gemv as stages_gemv
 from .stages import moe, seam
@@ -97,11 +107,13 @@ SLICES = seam.SLICES  # 160
 SHARED_REGIONS = ("x8", "x8s")
 # the MoE's ug queue, down arrival count and down unit queue, a word a slot
 COUNTERS = ("ugq", "dq") if GFX942 else ("ugq", "dq", "dnq")
+if SHARED_FLUSH:  # the arrivals at the attention and FFN pushes' L2 writebacks
+    COUNTERS += ("afq", "ffq")
 COUNTER_WORDS = len(COUNTERS) * 256
 # the epoch buffer, in words: the epoch, a mark a CTA (back.EPOCH_MARKS), then on
 # lines of their own the MoE's counters
 EPOCH_COUNTERS = -(-(mb_back.EPOCH_MARKS + BLOCKS) // 64) * 64
-assert mb_back.EPOCH_MARKS + FAST_CTAS <= EPOCH_COUNTERS
+assert not GFX942 or mb_back.EPOCH_MARKS + FAST_CTAS <= EPOCH_COUNTERS
 EPOCH_WORDS = EPOCH_COUNTERS + COUNTER_WORDS
 # A timeline build of K2 stamps the clock into one record of K2_POINTS i64 a
 # CTA. The attention back uses points 0 .. BACK_POINTS - 1. The FFN seam's
@@ -503,10 +515,7 @@ def _late_gates(key: MonoBuild) -> bool:
     """K1's FFN-seam gates (read by K2 only) run on their CTAs after the wqkv part
     where they do not fit on CTAs without one (`_k1_tasks`: past 16 rows): ahead
     of the part they held up its partials, and the norms and wq_b behind them."""
-    return (
-        key.tp4_tuned
-        and mb_front.WQKV_TASKS * mb_front.WQKV_KPARTS + 2 * key.tokens > BLOCKS
-    )
+    return key.tp4_tuned and mb_front.wqkv_ctas() + 2 * key.tokens > BLOCKS
 
 
 def attn_rsag(key: MonoBuild) -> bool:
@@ -670,12 +679,15 @@ def _k1_tasks(key: MonoBuild):
     s = key.tokens
     NORM0 = SLICES  # the norms on the CTAs past the slices: the wqkv waits on them
     GATE0 = SLICES + s
-    n_wqkv = mb_front.WQKV_TASKS * mb_front.WQKV_KPARTS
+    n_wqkv = mb_front.wqkv_ctas()
     if key.tuned_front and n_wqkv + 2 * s <= BLOCKS:
         # the gates on CTAs without a wqkv part (past the front's key-table /
         # qkv CTAs) while they fit: on a wqkv CTA a gate holds up its partials
         GATE0 = n_wqkv + s
-    assert GATE0 + s <= BLOCKS
+    # a CTA runs its norms before its gates, and a norm waits on its gate: no CTA
+    # may hold both (placements past the grid wrap, `first_task`)
+    norms = {(NORM0 + t) % BLOCKS for t in range(s)}
+    assert 2 * s <= BLOCKS and not norms & {(GATE0 + t) % BLOCKS for t in range(s)}
     return NORM0, GATE0
 
 
@@ -1277,8 +1289,8 @@ def _seam_task(key: MonoBuild, b, base):
 # reads the one homed on its CTA's die (XCD = bid % 8; dies = XCDs 0-3 / 4-7). Which
 # copy is homed on which die depends on the page: the runner calibrates it once
 # (`common.numa.numa_k`) into the word past the layout; a wrong value costs speed only.
-# MI355X only: gfx942's fast build keeps single copies.
-DUAL = not GFX942
+# MI355X only: gfx942's fast build and other CU counts keep single copies.
+DUAL = DUAL_IOD and not GFX942
 # The TPs the dual-copy mailbox serves.
 DUAL_TPS = (4, 8)
 DUAL_REGIONS = (
@@ -1535,12 +1547,21 @@ def run_ffn(
         j = bid - BLOCKS
         if (j >= 0) & (j < seam.RS_TASKS // tp):
             seam.stage_rs_owner(ca, j)
+    push_first = part is not None and PEER_FINE
+    if const_expr(push_first):
+        # every push ahead of the first reduce, so one writeback carries them all
+        for task in range(first_task(bid, 0), SLICES, BLOCKS):
+            seam.stage_push(ca, task, part)
+        if const_expr(SHARED_FLUSH):
+            peer_flush_shared(cb["afq"].value + fx.Int64(cb["tag"] * 4))
+        else:
+            peer_flush()
     if const_expr(key.tuned_seam):
         # reduce and slice fused, then the norms (the MoE waits on them), then
         # the gates, whose outputs nothing in this launch waits on: past one
         # router group on the route CTAs after the route (``after_route``)
         for task in range(first_task(bid, 0), SLICES, BLOCKS):
-            if const_expr(part is not None):
+            if const_expr(part is not None and not push_first):
                 seam.stage_push(ca, task, part)
             if const_expr(sq):
                 seam.stage_reduce_slice_sq(ca, task)
@@ -1578,7 +1599,7 @@ def run_ffn(
                     seam.stage_gate(ca, t)
     else:
         for task in range(first_task(bid, 0), SLICES, BLOCKS):
-            if const_expr(part is not None):
+            if const_expr(part is not None and not push_first):
                 seam.stage_push(ca, task, part)
             seam.stage_reduce(ca, task)
             seam.stage_slice(ca, task)
@@ -1733,6 +1754,13 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
                 amb.put_bf(dst, 2 * seam.attn_region_pair(rank, t, s, col), [v0, v1])
 
     c["wob_out"] = push
+    if const_expr(SHARED_FLUSH):
+        # the arrival count of the push's shared L2 writeback, this launch's word
+        c["push_count"] = (
+            A["epoch"]
+            + fx.Int64(4 * (EPOCH_COUNTERS + COUNTERS.index("afq") * moe.TAGS))
+            + fx.Int64((ep & 255) * 4)
+        )
     if const_expr(key.timeline):
         c["tl"], c["tl_points"] = tl, K2_POINTS
     if const_expr(not ahead):
@@ -1834,7 +1862,8 @@ def build_mono_k2(key: MonoBuild):
     BackM = mb_back.back_lds_members(s, Dims(tp))
     SplitLds, GemvLds = BackM["split"], BackM["gemv"]
     MoeLds = moe.moe_smem(s, rs, False)
-    assert SLICES + 2 * s <= BLOCKS
+    # the FFN seam's gates and norms on CTAs of their own (past the grid: wrapped)
+    assert 2 * s <= BLOCKS
     SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp), _k2_sq(key))
 
     @fx.union
@@ -2112,7 +2141,8 @@ def build_mono_ffn(key: MonoBuild):
     assert rs.experts // 64 in SORT_NETS
     MoeLds = moe.moe_smem(s, rs, False)
     half = peer_half_bytes(tp)
-    assert SLICES + 2 * s <= BLOCKS
+    # the FFN seam's gates and norms on CTAs of their own (past the grid: wrapped)
+    assert 2 * s <= BLOCKS
     SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
 
     @fx.union
@@ -2353,7 +2383,8 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
     BackM = mb_back.back_lds_members(s, Dims(tp))
     SplitLds, GemvLds = BackM["split"], BackM["gemv"]
     MoeLds = moe.moe_smem(s, rs, False)
-    assert SLICES + 2 * s <= BLOCKS
+    # the FFN seam's gates and norms on CTAs of their own (past the grid: wrapped)
+    assert 2 * s <= BLOCKS
     SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
     Seam1Lds, FrontLds = _k1_lds(nkey)
     _k1_tasks(nkey)

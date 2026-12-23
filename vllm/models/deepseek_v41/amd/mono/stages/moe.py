@@ -116,8 +116,11 @@ from vllm.models.deepseek_v41.amd.mono.common.plan import (
     pair_layout,
 )
 from vllm.models.deepseek_v41.amd.mono.common.sync import (
+    SHARED_FLUSH,
     dense_poll,
     dense_put,
+    peer_flush,
+    peer_flush_shared,
     preg,
     publish,
     sreg,
@@ -3809,6 +3812,7 @@ def down_combine(c, task, j, t0, n):
             for p in range_constexpr(d.tp):
                 dst = preg(c["peer_addr"](p), c["ffn_off"], "ffn")
                 c["put_bf"](dst, 2 * pair(c["rank"], t, s, col), [v0, v1])
+    peer_flush()
     gpu.barrier()
 
 
@@ -4054,6 +4058,10 @@ def run_down_y(c, tasks, unit):
     c = dict(c, peer_addr=c["push_bases"]().__getitem__) if c["push_bases"] else c
     for pas in range_constexpr(0, len(tasks) * c["S"] * (ROWS // 2), THREADS):
         down_y_combine(c, tasks, plus(pas, c["tid"]))
+    if const_expr(SHARED_FLUSH):
+        peer_flush_shared(c["ffq"].value + fx.Int64(c["tag"] * 4))
+    else:
+        peer_flush()
     gpu.barrier()
 
 
@@ -4276,8 +4284,13 @@ def down_y_combine(c, tasks, idx):
         task = tasks[0]
         live = j == 0
         if const_expr(len(tasks) > 1):
-            task = (j == 0).select(tasks[0], tasks[1])
-            live = (j == 0) | c["second_live"]
+            # `task_live` is monotone: the last task's needs no slot test
+            task = tasks[-1]
+            for k in reversed(range(len(tasks) - 1)):
+                task = (j == k).select(tasks[k], task)
+            for k in range_constexpr(1, len(tasks) - 1):
+                live = live | ((j == k) & c["task_live"][k])
+            live = live | c["task_live"][-1]
         col = task * ROWS + 2 * rp
         got = c["poll"](
             [
@@ -4660,22 +4673,29 @@ def run_moe(c, key, bid, tls, tl0):
             loaded = fx.Int32(1)
             stage_ug(c, task)
     stamp(timeline, tls, tid, tl0 + 5)
-    assert ctas < DOWN_TASKS <= 2 * ctas
+    assert ctas < DOWN_TASKS
+    assert c["rs"].down_y or 2 * ctas >= DOWN_TASKS
     # the route table is in LDS already past one token tile (every CTA loads it
     # for the ug queue) or when every CTA ran an ug iteration (more ug task
     # slots than CTAs), whose first loads it; else load it
     if const_expr(not multi and ug_tasks <= ctas):
         load_route(c, c["tab"])
     # every CTA its tile; the first DOWN_TASKS - BLOCKS to get here an extra
-    # one too: the CTAs whose ug ended first (by bid, those ending last held
+    # one too (on 128 CTAs: every CTA a second, the first DOWN_TASKS - 256 a
+    # third): the CTAs whose ug ended first (by bid, those ending last held
     # two tiles and ended the stage)
     down_task = launch_task(bid, DOWN0, ctas)
     if const_expr(c["rs"].down_y):
         rank, unit0 = take_down_rank_unit(c)
-        has_second = rank < DOWN_TASKS - BLOCKS
+        lives = [None] + [
+            rank < DOWN_TASKS - BLOCKS * k for k in range(1, -(-DOWN_TASKS // BLOCKS))
+        ]
         cy = dict(c)
-        cy["second_live"] = has_second
-        run_down_y(cy, [down_task, has_second.select(BLOCKS + rank, down_task)], unit0)
+        cy["task_live"] = lives
+        tasks = [down_task] + [
+            lv.select(BLOCKS * k + rank, down_task) for k, lv in enumerate(lives) if k
+        ]
+        run_down_y(cy, tasks, unit0)
     else:
         rank = take_down_rank(c)
         dsh = rank if key.tuned else None
