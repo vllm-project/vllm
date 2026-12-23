@@ -6,7 +6,7 @@ use thiserror_ext::AsReport as _;
 use vllm_chat::{
     AssistantContentBlock, AssistantMessageExt as _, AssistantToolCall, ChatContent,
     ChatContentPart, ChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice, EffortValue,
-    GenerationPromptMode, OperatorRole, ResolvedToolContext, SamplingParams,
+    GenerationPromptMode, ResolvedToolContext, SamplingParams,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
