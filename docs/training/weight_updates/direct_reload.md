@@ -159,12 +159,13 @@ VLLM_RELOAD_MODE=direct vllm serve Qwen/Qwen3-30B-A3B --quantization fp8_per_blo
 | - | - | - |
 | `fp8_per_tensor`, `fp8_per_block`, `fp8_per_channel`, `mxfp8` | Supported | Supported |
 | `mxfp4` (`--quantization-config.moe mxfp4`) | Refused | Supported |
-| `nvfp4_per_token` | Stay BF16 | Supported |
+| `nvfp4_per_token` | Refused | Supported |
+| `nvfp4_per_token_moe` | Stay BF16 | Supported |
 
 Every other online configuration is an error at model load under
-`VLLM_RELOAD_MODE=direct`: `mxfp4` and `mxfp4_hadamard32` linear layers,
-`nvfp4_weight_only`, `int8_per_channel_weight_only`, `lut_b_moe`, a quantized
-lm_head, activation overrides, `hadamard_size`, re-quantization of
+`VLLM_RELOAD_MODE=direct`: `mxfp4`, `mxfp4_hadamard32` and `nvfp4_per_token`
+linear layers, `nvfp4_weight_only`, `int8_per_channel_weight_only`,
+`lut_b_moe`, a quantized lm_head, activation overrides, `hadamard_size`, re-quantization of
 checkpoint-quantized layers, gpt-oss models, and `fp8_per_block` linear layers
 whose tensor-parallel shards are not multiples of 128. Under `auto`, every
 online configuration reloads layerwise.

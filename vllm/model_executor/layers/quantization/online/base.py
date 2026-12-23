@@ -430,8 +430,8 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 "lm_head (not validated on its padded, sharded vocab), use "
                 "`fp8_per_channel` (or `fp8_per_channel_static` "
                 "with `activation: null`), `nvfp4_weight_only`, "
-                "`int4_per_group_32_asym`, `int8_per_channel_static` or "
-                "`int8_per_group_32`."
+                "`nvfp4_per_token`, `int4_per_group_32_asym`, "
+                "`int8_per_channel_static` or `int8_per_group_32`."
             )
         explicit = "activation" in quant_spec.fields_set
         quant_spec = QuantSpec(

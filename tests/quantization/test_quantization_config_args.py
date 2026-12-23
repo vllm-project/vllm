@@ -121,7 +121,7 @@ def test_args_lm_head_fields_take_linear_values(field):
         quant_config_args(**{field: "int8_per_group_32"}), field
     ) == QuantSpec(weight=kInt8Static32Sym)
     with pytest.raises(ValueError, match="does not define a linear spec"):
-        quant_config_args(**{field: "nvfp4_per_token"})
+        quant_config_args(**{field: "nvfp4_per_token_moe"})
 
 
 def test_args_reject_lm_head_with_draft_lm_head():
@@ -140,10 +140,14 @@ def test_args_accepts_dict_form(activation, expected):
 
 
 def test_online_shorthands_do_not_set_activation_defaults():
-    for args in _ONLINE_SHORTHANDS.values():
-        for spec in (args.linear, args.moe):
-            if spec is not None:
-                assert "activation" not in spec.fields_set
+    # Except for NVFP4 linears, whose default activation is unquantized.
+    explicit = {
+        name
+        for name, args in _ONLINE_SHORTHANDS.items()
+        for spec in (args.linear, args.moe)
+        if spec is not None and "activation" in spec.fields_set
+    }
+    assert explicit == {"nvfp4_per_token"}
 
 
 def test_targets_reject_non_string_keys():
@@ -176,7 +180,7 @@ def test_resolve_colliding_shorthand_is_deferred(quantization: str):
     "shorthand,weight",
     [
         ("int8_per_channel_weight_only", kInt8StaticChannelSym),
-        ("nvfp4_per_token", kNvfp4Static),
+        ("nvfp4_per_token_moe", kNvfp4Static),
         ("lut_b_moe", kLutBStatic),
     ],
 )
@@ -214,6 +218,23 @@ def test_resolve_merges_explicit_over_shorthand():
     assert args.linear == QuantSpec(weight=kFp8Static128BlockSym)
     assert args.moe == QuantSpec(weight=kFp8StaticTensorSym)
     assert "activation" not in args.linear.fields_set
+
+
+@pytest.mark.parametrize(
+    "linear,expected",
+    [
+        ("nvfp4_weight_only", QuantSpec(weight=kNvfp4Static)),
+        ("mxfp8", QuantSpec(weight=kMxfp8Static)),
+        ({"activation": None}, QuantSpec(weight=kNvfp4Static, activation=None)),
+    ],
+)
+def test_resolve_linear_scheme_replaces_shorthand_activation(linear, expected):
+    """A new linear scheme does not inherit the shorthand's activation."""
+    args = resolve_quantization_config("nvfp4_per_token", {"linear": linear})
+    assert args is not None
+    assert args.linear == expected
+    assert args.linear.fields_set == expected.fields_set
+    assert args.moe == QuantSpec(weight=kNvfp4Static)
 
 
 def test_resolve_preserves_explicit_null_activation():
@@ -307,7 +328,7 @@ def test_targets_reject_fused_shards_with_different_schemes():
 def test_targets_reject_moe_only_shorthand_for_linear_layer():
     config = OnlineQuantizationConfig(
         QuantizationConfigArgs(
-            targets={"model.layers.0.self_attn.o_proj": "nvfp4_per_token"}
+            targets={"model.layers.0.self_attn.o_proj": "nvfp4_per_token_moe"}
         )
     )
 

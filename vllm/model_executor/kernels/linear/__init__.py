@@ -1168,8 +1168,8 @@ def init_nvfp4_linear_kernel(
     current platform.
 
     Args:
-        activation_quant_key: `kNvfp4Dynamic` for W4A4, `None` for
-            weight-only (W4A16).
+        activation_quant_key: `kNvfp4Dynamic` or `kNvfp4DynamicToken` for
+            W4A4, `None` for weight-only (W4A16).
         act_dtype: Activation dtype of a W4A16 layer, so that BF16-only
             kernels are skipped for FP16 models. None if unknown.
 

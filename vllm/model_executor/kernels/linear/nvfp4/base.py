@@ -31,7 +31,8 @@ class NvFp4LinearLayerConfig:
     byte), FP8-E4M3 per-block weight scales (group size 16), and scalar global
     scales for both weights and activations. `act_dtype` is the activation
     dtype of weight-only layers, when the caller knows it.
-    `activation_quant_key` is `kNvfp4Dynamic` for W4A4, `None` for W4A16.
+    `activation_quant_key` is `kNvfp4Dynamic` for W4A4, `kNvfp4DynamicToken` for
+    W4A4 with a dynamic global scale per token, `None` for W4A16.
     """
 
     act_dtype: torch.dtype | None = None

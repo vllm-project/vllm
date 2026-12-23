@@ -327,20 +327,21 @@ _ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
     "int8_per_channel_weight_only": QuantizationConfigArgs(
         moe=QuantSpec(weight=kInt8StaticChannelSym),
     ),
-    # Online NVFP4 on MoE with per-token dynamic activation scales (Blackwell +
-    # FlashInfer TRTLLM only); linear stays unquantized (no `linear` field).
+    # NVFP4 weights and activations, with a dynamic global activation scale per
+    # token. The linear spec names the activation because NVFP4 linear weights
+    # default to unquantized activations.
     "nvfp4_per_token": QuantizationConfigArgs(
+        linear=QuantSpec(weight=kNvfp4Static, activation=kNvfp4DynamicToken),
+        moe=QuantSpec(weight=kNvfp4Static),
+    ),
+    # `nvfp4_per_token` on MoE only; linear stays unquantized (no `linear` field).
+    "nvfp4_per_token_moe": QuantizationConfigArgs(
         moe=QuantSpec(weight=kNvfp4Static),
     ),
     # Weight-only NVFP4 (W4A16) linear on the platform's W4A16 kernel; MoE
     # stays unquantized (no `moe` field).
     "nvfp4_weight_only": QuantizationConfigArgs(
         linear=QuantSpec(weight=kNvfp4Static),
-    ),
-    # NVFP4 linear with per-token dynamic NVFP4 activations (W4A4) on the native
-    # FP4 GEMM (Blackwell SM100/SM120); MoE stays unquantized (no `moe` field).
-    "nvfp4_w4a4": QuantizationConfigArgs(
-        linear=QuantSpec(weight=kNvfp4Static, activation=kNvfp4DynamicToken),
     ),
     # LUT-B routed experts with MXFP8 activations; native on Rubin (SM107),
     # emulated elsewhere. Dense layers stay unquantized.
@@ -431,8 +432,12 @@ def merge_quantization_config(
                 "use --quantization online and set `hadamard_size` on the spec "
                 "instead."
             )
+        base_fields = base_spec.fields_set
+        if "weight" in override_spec.fields_set:
+            # The base activation belongs to the scheme being replaced.
+            base_fields -= {"activation"}
         return QuantSpec(
-            **{name: getattr(base_spec, name) for name in base_spec.fields_set}
+            **{name: getattr(base_spec, name) for name in base_fields}
             | {name: getattr(override_spec, name) for name in override_spec.fields_set}
         )
 

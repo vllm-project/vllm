@@ -1204,19 +1204,34 @@ if has_flashinfer():
 
     def _flashinfer_nvfp4_quantize_per_token(
         a: torch.Tensor,
+        base_scale: torch.Tensor | None = None,
+        out_scale: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Quantize each row of `a` with its own global scale. Returns the packed
+        values, the 128x4-swizzled block scales and the row dequantization scales.
+
+        With `out_scale` (SM10x only) the row scales are multiplied by it, and
+        `base_scale` must hold `NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE` on the device:
+        FlashInfer's cute-dsl backend would copy a float from the host."""
         from flashinfer import SfLayout, nvfp4_quantize
 
-        # Base global scale: 1 / (E4M3 max * E2M1 max).
+        from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+            NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE,
+        )
+
         return nvfp4_quantize(
             a,
-            1.0 / (448.0 * 6.0),
+            NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE if base_scale is None else base_scale,
             sfLayout=SfLayout.layout_128x4,
             per_token_activation=True,
+            backend="auto" if out_scale is None else "cute-dsl",
+            out_scale=out_scale,
         )
 
     def _flashinfer_nvfp4_quantize_per_token_fake(
         a: torch.Tensor,
+        base_scale: torch.Tensor | None = None,
+        out_scale: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         m, k = a.shape
         return (
