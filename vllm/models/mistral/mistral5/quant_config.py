@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Quantization config for Mistral 5."""
 
+import os
 from typing import Any
 
 import torch
@@ -15,6 +16,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.model_executor.layers.quantization.modelopt import build_linear_method
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+from vllm.platforms import current_platform
 
 
 class Mistral5QuantConfig(QuantizationConfig):
@@ -51,6 +53,13 @@ class Mistral5QuantConfig(QuantizationConfig):
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
         if isinstance(layer, RoutedExperts):
+            raw = os.environ.get("VLLM_MISTRAL5_COLD_EXPERTS", "0").strip()
+            if current_platform.is_rocm() and raw and raw != "0":
+                from vllm.models.mistral.mistral5.nvidia.rocm_cold_experts import (
+                    _make_cold_method,
+                )
+
+                return _make_cold_method()(layer.moe_config)
             return Mxfp4MoEMethod(layer.moe_config)
         if isinstance(layer, LinearBase):
             if self.mxfp8_linears:

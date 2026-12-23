@@ -283,6 +283,26 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
         assert w2.dtype == torch.uint8
 
         w1_scale, w2_scale = self.w1_scale_val, self.w2_scale_val
+        cold_plan = getattr(w1, "_ml5_hot_cold_plan", None)
+        if cold_plan is not None:
+            from vllm.models.mistral.mistral5.nvidia.rocm_cold_experts import (
+                apply_cold_moe,
+            )
+
+            apply_cold_moe(
+                self,
+                output,
+                hidden_states,
+                cold_plan,
+                topk_weights,
+                topk_ids,
+                activation,
+                expert_map,
+                workspace13,
+                workspace2,
+                apply_router_weight_on_input,
+            )
+            return
         if (
             HAS_TRITON
             and w1.is_cuda

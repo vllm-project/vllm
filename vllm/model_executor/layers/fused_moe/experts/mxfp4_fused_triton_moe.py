@@ -44,6 +44,9 @@ def _fused_mxfp4_moe_gemv_kernel(
     topk_ids_ptr,
     topk_w_ptr,
     expert_map_ptr,
+    b_cold_ptr,
+    bs_cold_ptr,
+    n_cold,
     N,
     K,
     stride_am,
@@ -60,6 +63,7 @@ def _fused_mxfp4_moe_gemv_kernel(
     A_IS_EXPANDED: tl.constexpr,
     MUL_ROUTED_WEIGHT: tl.constexpr,
     HAS_EXPERT_MAP: tl.constexpr,
+    HAS_COLD: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -83,10 +87,33 @@ def _fused_mxfp4_moe_gemv_kernel(
 
     a_row = slot if A_IS_EXPANDED else (slot // top_k)
     a_base = a_ptr + a_row.to(tl.int64) * stride_am
-    b_base = b_ptr + expert_id * stride_be + offs_n[:, None].to(tl.int64) * stride_bn
-    bs_base = (
-        bs_ptr + expert_id * stride_bse + offs_n[:, None].to(tl.int64) * stride_bsn
-    )
+    if HAS_COLD:
+        if expert_id < n_cold:
+            b_base = (
+                b_cold_ptr
+                + expert_id * stride_be
+                + offs_n[:, None].to(tl.int64) * stride_bn
+            )
+            bs_base = (
+                bs_cold_ptr
+                + expert_id * stride_bse
+                + offs_n[:, None].to(tl.int64) * stride_bsn
+            )
+        else:
+            hot_id = expert_id - n_cold
+            b_base = (
+                b_ptr + hot_id * stride_be + offs_n[:, None].to(tl.int64) * stride_bn
+            )
+            bs_base = (
+                bs_ptr + hot_id * stride_bse + offs_n[:, None].to(tl.int64) * stride_bsn
+            )
+    else:
+        b_base = (
+            b_ptr + expert_id * stride_be + offs_n[:, None].to(tl.int64) * stride_bn
+        )
+        bs_base = (
+            bs_ptr + expert_id * stride_bse + offs_n[:, None].to(tl.int64) * stride_bsn
+        )
 
     HALF_K: tl.constexpr = BLOCK_K // 2
     NUM_SCALES: tl.constexpr = BLOCK_K // 32
@@ -149,6 +176,10 @@ def _fused_mxfp4_moe_gemm_kernel(
     sorted_token_ids_ptr,
     expert_ids_ptr,
     num_tokens_post_padded_ptr,
+    expert_map_ptr,
+    b_cold_ptr,
+    bs_cold_ptr,
+    n_cold,
     N,
     K,
     EM,
@@ -165,6 +196,8 @@ def _fused_mxfp4_moe_gemm_kernel(
     stride_cn,
     top_k_div: tl.constexpr,
     MUL_ROUTED_WEIGHT: tl.constexpr,
+    MAP_EXPERTS: tl.constexpr,
+    HAS_COLD: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -189,6 +222,8 @@ def _fused_mxfp4_moe_gemm_kernel(
     token_mask = offs_token < num_valid_tokens
 
     off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+    if MAP_EXPERTS and off_experts >= 0:
+        off_experts = tl.load(expert_map_ptr + off_experts).to(tl.int64)
     offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
 
@@ -212,10 +247,35 @@ def _fused_mxfp4_moe_gemm_kernel(
         + (offs_token[:, None] // top_k_div) * stride_am
         + offs_k[None, :] * stride_ak
     )
-    b_base = b_ptr + off_experts * stride_be + offs_n[:, None].to(tl.int64) * stride_bn
-    bs_base = (
-        bs_ptr + off_experts * stride_bse + offs_n[:, None].to(tl.int64) * stride_bsn
-    )
+    if HAS_COLD:
+        if off_experts < n_cold:
+            b_base = (
+                b_cold_ptr
+                + off_experts * stride_be
+                + offs_n[:, None].to(tl.int64) * stride_bn
+            )
+            bs_base = (
+                bs_cold_ptr
+                + off_experts * stride_bse
+                + offs_n[:, None].to(tl.int64) * stride_bsn
+            )
+        else:
+            hot_id = off_experts - n_cold
+            b_base = (
+                b_ptr + hot_id * stride_be + offs_n[:, None].to(tl.int64) * stride_bn
+            )
+            bs_base = (
+                bs_ptr + hot_id * stride_bse + offs_n[:, None].to(tl.int64) * stride_bsn
+            )
+    else:
+        b_base = (
+            b_ptr + off_experts * stride_be + offs_n[:, None].to(tl.int64) * stride_bn
+        )
+        bs_base = (
+            bs_ptr
+            + off_experts * stride_bse
+            + offs_n[:, None].to(tl.int64) * stride_bsn
+        )
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
@@ -273,6 +333,9 @@ def invoke_fused_mxfp4_moe_gemv(
     a_is_expanded: bool,
     mul_routed_weight: bool,
     expert_map: torch.Tensor | None = None,
+    cold_b: torch.Tensor | None = None,
+    cold_b_scale: torch.Tensor | None = None,
+    n_cold: int = 0,
 ) -> None:
     num_tokens, top_k = topk_ids.shape
     num_slots = num_tokens * top_k
@@ -301,6 +364,9 @@ def invoke_fused_mxfp4_moe_gemv(
         flat_ids,
         flat_w,
         expert_map if expert_map is not None else flat_ids,
+        cold_b if cold_b is not None else b,
+        cold_b_scale if cold_b_scale is not None else b_scale,
+        n_cold,
         N,
         K,
         a_2d.stride(0),
@@ -317,6 +383,7 @@ def invoke_fused_mxfp4_moe_gemv(
         A_IS_EXPANDED=a_is_expanded,
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         HAS_EXPERT_MAP=expert_map is not None,
+        HAS_COLD=cold_b is not None,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         num_warps=4,
@@ -339,11 +406,17 @@ def invoke_fused_mxfp4_moe_gemm(
     block_size_m: int = 16,
     block_size_n: int = 64,
     block_size_k: int = 64,
+    expert_map: torch.Tensor | None = None,
+    cold_b: torch.Tensor | None = None,
+    cold_b_scale: torch.Tensor | None = None,
+    n_cold: int = 0,
 ) -> None:
     N = b.shape[1]
     K = b.shape[2] * 2
     if b_scale.ndim == 2:
         b_scale = b_scale.view(b.shape[0], N, K // 32)
+    if cold_b is not None and cold_b_scale is not None and cold_b_scale.ndim == 2:
+        cold_b_scale = cold_b_scale.view(cold_b.shape[0], N, K // 32)
     em = sorted_token_ids.shape[0]
     c_2d = c.view(-1, N)
     a_2d = a.view(-1, K)
@@ -358,6 +431,10 @@ def invoke_fused_mxfp4_moe_gemm(
         sorted_token_ids,
         expert_ids,
         num_tokens_post_padded,
+        expert_map if expert_map is not None else expert_ids,
+        cold_b if cold_b is not None else b,
+        cold_b_scale if cold_b_scale is not None else b_scale,
+        n_cold,
         N,
         K,
         em,
@@ -374,6 +451,8 @@ def invoke_fused_mxfp4_moe_gemm(
         c_2d.stride(1),
         top_k_div=top_k_div,
         MUL_ROUTED_WEIGHT=mul_routed_weight,
+        MAP_EXPERTS=expert_map is not None,
+        HAS_COLD=cold_b is not None,
         BLOCK_SIZE_M=block_size_m,
         BLOCK_SIZE_N=block_size_n,
         BLOCK_SIZE_K=block_size_k,
