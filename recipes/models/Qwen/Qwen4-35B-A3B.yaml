@@ -5,7 +5,7 @@ meta:
   provider: "Qwen"
   description: "Qwen4 multimodal MoE (35B with 3B active, plus 20B N-gram embeddings and 2B MTP) with a native NVFP4 KV cache, built-in MTP and a 1M-token context window"
   date_added: 2026-12-04
-  date_updated: 2026-12-15
+  date_updated: 2026-12-23
   tasks:
     - multimodal
     - text
@@ -263,6 +263,54 @@ strategy_overrides:
           - "0.75"
 
 presets:
+  b300_tp2_16k:
+    label: "16K prompts on two B300s"
+    hardware: b300
+    strategy: single_node_tp
+    variants: [default]
+    workload: "32 text requests with 16,384 input and 512 output tokens each"
+    description: >-
+      Match the prefill CUDA graph to a 16,384-token batch budget so a full
+      prompt can fit in one step when no other requests need the budget.
+    source:
+      label: "vLLM benchmark revision"
+      href: "https://github.com/vllm-project/vllm/commit/0b4382cd0162d252e7cd3a74c7dca7762b942790"
+      key: b300_tp2_16k
+      revision: "0b4382cd01"
+    tp: 2
+    select:
+      frontend: python
+      features:
+        text_only: true
+        spec_decoding: false
+        tool_calling: false
+        reasoning: false
+    remove_args: ["--enable-prefix-caching"]
+    args:
+      - "--disable-prefix-caching"
+      - "--max-model-len"
+      - "16896"
+      - "--max-num-seqs"
+      - "32"
+      - "--max-num-batched-tokens"
+      - "16384"
+      - "--kv-cache-memory-bytes"
+      - "6442450944"
+    json_args:
+      "--compilation-config":
+        cudagraph_mode: FULL_AND_PIECEWISE
+        prefill_cudagraph_capture_token_sizes: [16384]
+        decode_cudagraph_capture_request_sizes: [1, 2, 4, 8, 16, 32]
+    runbook: |
+      On two B300s with the FP8 checkpoint, increasing both the token budget
+      and the prefill graph size from 8,192 to 16,384 reduced median batch
+      time from 6.92 s to 6.51 s. Output throughput rose from 2,367 to 2,518
+      tokens/s. A single request took 1.64 s with either setting.
+
+      These are medians of three warm offline batches per setting with random
+      token IDs, greedy decoding, no MTP and no prefix caching. The preset
+      reserves 6 GiB of KV cache per GPU. For shorter or mixed prompts, check
+      graph padding and inter-token latency before using a single large graph.
   mi355x_agentic:
     label: "Agentic: prefill graphs + probabilistic MTP drafts"
     hardware: mi355x
