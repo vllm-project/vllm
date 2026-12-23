@@ -21,6 +21,7 @@ import time
 
 import numpy as np
 
+from vllm.distributed.nixl_utils import check_nixl_version
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
@@ -133,6 +134,8 @@ class NixlCopyEngine(CopyEngine):
     """NIXL implementation of `CopyEngine` over one local agent and N regions."""
 
     def __init__(self, config: NixlEngineConfig, *, device_to_cpu: bool):
+        # Descriptor lists are prepared in NIXL's strided (Nx5) form.
+        check_nixl_version("1.5.0")
         self.config = config
         self.device_to_cpu = device_to_cpu
         self._index = RegionIndex(

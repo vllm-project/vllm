@@ -24,6 +24,9 @@ class NixlRegion:
     Entry i starts at `base + i * stride`. For a remote region, `peer` names the
     remote agent and `remote_base` is the region's address on that peer; the
     transfer addresses the peer at `remote_base + i * stride`.
+
+    One memory registration must cover the whole region, including the gaps between
+    entries.
     """
 
     base: int
@@ -46,6 +49,11 @@ class NixlAgent:
 
 @dataclass(frozen=True, slots=True)
 class NixlEngineConfig:
+    """What a `NixlCopyEngine` copies between, and its limits.
+
+    Every region, local and remote, must be registered with one common NIXL backend.
+    """
+
     agent: NixlAgent
     regions: tuple[NixlRegion, ...]
     record_compute_fence: Callable[[], ComputeFence]
