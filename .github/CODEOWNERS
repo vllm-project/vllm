@@ -159,12 +159,11 @@
 
 # CI & building
 /.buildkite @khluu
+/.buildkite/scripts/generate-nightly-index.py @Harry-Chen @khluu
+/.buildkite/scripts/generate-and-upload-nightly-index.sh @Harry-Chen @khluu
 /docker/Dockerfile @Harry-Chen @khluu
 /pyproject.toml @khluu
 /setup.py @khluu @Harry-Chen
-/tests/standalone_tests/test_precompiled_wheel.py @Harry-Chen
-/tests/standalone_tests/python_only_compile.sh @Harry-Chen
-/tools/check_wheel_deepgemm.py @Harry-Chen
 
 # Test ownership
 /.buildkite/lm-eval-harness @mgoin
