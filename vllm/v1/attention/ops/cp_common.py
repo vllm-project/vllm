@@ -101,6 +101,20 @@ def direct_cp_multicast_enabled(
     ) and _symm_mem_spans_group(group)
 
 
+def resolve_cp_device(device: torch.device) -> torch.device:
+    """Replace a meta device with the worker's current device.
+
+    Online quantization keeps linear weights on meta until loading, so a
+    parameter device taken during model construction may not be real.
+    """
+    device = torch.device(device)
+    if device.type != "meta":
+        return device
+    return torch.device(
+        current_platform.device_type, torch.accelerator.current_device_index()
+    )
+
+
 class DirectCPWorkspace:
     def __init__(
         self,
