@@ -268,6 +268,7 @@ def _suffix_finalize_kernel(
     table_ptr,  # *int64  [2, NUM_BUCKETS, SLOTS]
     drafts_ptr,  # *int64  [B, K]  (output)
     num_valid_ptr,  # *int32  [B]  (output)
+    match_len_ptr,  # *int32  [B]  (output)
     stats_ptr,  # *int64  [2 * _NUM_LEN_BUCKETS, K, 2]  (accepted, observed)
     last_bucket_ptr,  # *int32  [max_num_reqs]  (output)
     last_valid_ptr,  # *int32  [max_num_reqs]  (output)
@@ -337,6 +338,10 @@ def _suffix_finalize_kernel(
     out = tl.where(draft_ok, draft, last_tok)
     tl.store(drafts_ptr + b * K + k_iota, out, mask=k_mask)
     tl.store(num_valid_ptr + b, num_valid)
+    tl.store(
+        match_len_ptr + b,
+        tl.where(num_sampled > 0, match_len, 0).to(tl.int32),
+    )
 
     if ADAPTIVE:
         # Per-position confidence for adaptive verification: the observed
@@ -576,6 +581,10 @@ class SuffixSpeculator(BaseSpeculator):
         self.num_valid = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
         )
+        # Longest matched suffix length (in tokens) per batch row.
+        self.match_len = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
 
         # Adaptive verification (optional): per-slot confidences from
         # acceptance statistics learned online.
@@ -758,6 +767,7 @@ class SuffixSpeculator(BaseSpeculator):
             self.table,
             self.drafts,
             self.num_valid,
+            self.match_len,
             self.accept_stats,
             self.last_bucket,
             self.last_valid,
