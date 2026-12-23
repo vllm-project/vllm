@@ -302,9 +302,14 @@ fn completion_echo_text(
         return Ok(None);
     }
 
+    // With `return_token_ids` the prompt goes back as `prompt_token_ids` and is
+    // left out of `text`, whether the caller sent text or token IDs.
+    if return_token_ids {
+        return Ok(Some(String::new()));
+    }
+
     match &request.prompt {
         Prompt::Text(prompt) => return Ok(Some(prompt.clone())),
-        Prompt::TokenIds(_) if return_token_ids => return Ok(Some(String::new())),
         Prompt::TokenIds(_) => {}
     }
     // Truncation decides which prompt tokens the engine receives, so apply it
@@ -838,6 +843,30 @@ mod tests {
             prepared.text_request().prompt,
             Prompt::TokenIds(vec![104, 101, 108, 108, 111])
         );
+    }
+
+    #[test]
+    fn prepare_completion_request_drops_text_echo_with_return_token_ids() {
+        let request: CompletionRequest = serde_json::from_value(json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "prompt": "hello",
+            "stream": true,
+            "echo": true,
+            "return_token_ids": true
+        }))
+        .expect("parse request");
+
+        let prepared = prepare_completion_request(
+            request,
+            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+            ResolvedRequestContext::default(),
+            &test_processors(),
+        )
+        .expect("prepare");
+
+        // The prompt goes back as `prompt_token_ids`, so it stays out of `text`.
+        assert_eq!(prepared.echo(), Some(String::new()));
+        assert!(prepared.options.return_token_ids);
     }
 
     #[test]

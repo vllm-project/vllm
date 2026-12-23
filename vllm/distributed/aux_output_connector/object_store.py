@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import partial
@@ -445,8 +445,83 @@ def read_aux_spans(
     return rows, token_ids, positions
 
 
+def _tensor_out_to_numpy(
+    buf: torch.Tensor | np.ndarray,
+) -> tuple[np.ndarray, bool | None]:
+    """View a caller-provided CPU `torch.Tensor` (including `bfloat16`) or
+    NumPy array as a C-contiguous, writable NumPy destination buffer expected
+    by `_read_aux_fields_batch`.
+
+    Also returns a `bfloat16` expectation for 16-bit integer-backed buffers:
+    `True` for `torch.bfloat16`, `False` for `torch.int16`, and `None`
+    otherwise.
+    """
+    if isinstance(buf, np.ndarray):
+        if not buf.flags.c_contiguous or not buf.flags.writeable:
+            raise ValueError(
+                "Pre-allocated `out` array must be C-contiguous and writable."
+            )
+        return buf, None
+    import torch
+
+    if buf.device.type != "cpu" or not buf.is_contiguous():
+        raise ValueError("Pre-allocated `out` tensor must be contiguous on CPU.")
+    if buf.dtype == torch.bfloat16:
+        return buf.view(torch.int16).numpy(), True
+    return buf.numpy(), (False if buf.dtype == torch.int16 else None)
+
+
+def _rows_to_tensor(
+    rows: np.ndarray,
+    metadata: dict[str, str],
+    field: str,
+    *,
+    orig_out: torch.Tensor | np.ndarray | None = None,
+) -> torch.Tensor:
+    import torch
+
+    if len(rows) == 0 and isinstance(orig_out, torch.Tensor):
+        return orig_out[:0]
+    tensor = torch.from_numpy(np.ascontiguousarray(rows))
+    target = getattr(torch, metadata.get(f"{field}_dtype", ""), None)
+    if isinstance(target, torch.dtype) and tensor.dtype != target:
+        if target.itemsize != tensor.element_size():
+            raise AuxObjectCorrupted(
+                f"auxiliary-output field {field!r} metadata dtype {target} "
+                f"is incompatible with stored dtype {tensor.dtype}"
+            )
+        return tensor.view(target)
+    return tensor
+
+
+def read_aux_tensors(
+    store: AuxObjectStore,
+    spans: Sequence[tuple[str, int, int]],
+    field: str,
+    timeout_s: float = 600.0,
+    *,
+    out: torch.Tensor | np.ndarray | None = None,
+    token_ranges: Sequence[tuple[int, int]] | None = None,
+) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
+    """Read `field` spans as a CPU `torch.Tensor` with its original dtype
+    restored from `f"{field}_dtype"` metadata (e.g. `bfloat16` stored as
+    `int16` bit patterns), plus bound `token_ids` and `positions`."""
+    return read_aux_tensors_batch(
+        store,
+        [spans],
+        field,
+        timeout_s=timeout_s,
+        out=[out] if out is not None else None,
+        token_ranges_list=[token_ranges] if token_ranges is not None else None,
+    )[0]
+
+
 def _validate_abutting_spans(spans: Sequence[tuple[str, int, int]]) -> None:
-    for index, (key, start, _end) in enumerate(spans):
+    for index, (key, start, end) in enumerate(spans):
+        if end < start:
+            raise ValueError(
+                f"auxiliary-output span {key!r} has invalid range [{start}, {end})"
+            )
         if index and start != spans[index - 1][2]:
             raise ValueError(
                 f"auxiliary-output span {key!r} starts at {start}, not at the "
@@ -454,12 +529,12 @@ def _validate_abutting_spans(spans: Sequence[tuple[str, int, int]]) -> None:
             )
 
 
-def _validate_token_object(
+def _validate_token_object_fields(
     key: str,
     fields: dict[str, np.ndarray],
     metadata: dict[str, str],
-    field: str,
-) -> tuple[np.ndarray, np.ndarray, int, int]:
+    field_names: Sequence[str],
+) -> tuple[np.ndarray, int, int]:
     if (
         _metadata_checksum_algo(metadata) is None
         or "start" not in metadata
@@ -468,19 +543,29 @@ def _validate_token_object(
         raise AuxObjectCorrupted(
             f"auxiliary-output object {key!r} has no token ids or checksum"
         )
-    if field not in fields:
-        raise AuxObjectCorrupted(
-            f"auxiliary-output object {key!r} has no field {field!r}"
-        )
-    arr = fields[field]
     tids = fields["token_ids"]
-    if len(arr) != len(tids):
+    if tids.ndim != 1:
         raise AuxObjectCorrupted(
-            f"auxiliary-output object {key!r} holds {len(arr)} rows "
-            f"of {field!r} for {len(tids)} token ids"
+            f"auxiliary-output object {key!r} has {tids.ndim}D token_ids; expected 1D"
         )
+    for name in field_names:
+        if name not in fields:
+            raise AuxObjectCorrupted(
+                f"auxiliary-output object {key!r} has no field {name!r}"
+            )
+        arr = fields[name]
+        if arr.ndim < 1:
+            raise AuxObjectCorrupted(
+                f"auxiliary-output object {key!r} has 0D field {name!r}; "
+                f"expected at least 1D"
+            )
+        if len(arr) != len(tids):
+            raise AuxObjectCorrupted(
+                f"auxiliary-output object {key!r} holds {len(arr)} rows of "
+                f"{name!r} for {len(tids)} token ids"
+            )
     first = int(metadata["start"])
-    return arr, tids, first, first + len(tids)
+    return tids, first, first + len(tids)
 
 
 _MR_ITER_STOP = object()
@@ -570,24 +655,40 @@ def _iter_mr_chunks(
         ft.join()
 
 
-def _empty_span_result() -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, str]]:
-    return np.empty(0), np.empty(0, np.int32), np.empty(0, np.int64), {}
+def _empty_fields_result(
+    field_names: Sequence[str],
+    out_map: Mapping[str, np.ndarray] | None = None,
+) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, dict[str, str]]:
+    return (
+        {
+            name: (
+                out_map[name][:0]
+                if out_map is not None and name in out_map
+                else np.empty(0)
+            )
+            for name in field_names
+        },
+        np.empty(0, np.int32),
+        np.empty(0, np.int64),
+        {},
+    )
 
 
-def read_aux_spans_batch(
+def _read_aux_fields_batch(
     store: AuxObjectStore,
     spans_list: Sequence[Sequence[tuple[str, int, int]]],
-    *,
-    field: str,
+    field_names: tuple[str, ...],
     timeout_s: float = 600.0,
-    out: Sequence[np.ndarray] | np.ndarray | None = None,
+    *,
+    out: Sequence[Mapping[str, np.ndarray] | None] | None = None,
+    out_bf16: Sequence[Mapping[str, bool | None] | None] | None = None,
+    flat_out: bool = False,
     token_ranges_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
-) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, str]]]:
-    """Batch-read `field` for one or more sequences using double-buffered RDMA
-    `batch_get_into` pipelined with parallel decode, optional CP `token_ranges`
-    pruning, and scatter-copy into optional pre-allocated `out` buffers."""
-    if not spans_list:
-        return []
+) -> list[tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, dict[str, str]]]:
+    """Batch-read one or more `field_names` per sequence in a single object-store
+    fetch and decode pass."""
+    if not field_names:
+        raise ValueError("fields must be non-empty.")
     if token_ranges_list is not None and len(token_ranges_list) != len(spans_list):
         raise ValueError(
             f"token_ranges_list length ({len(token_ranges_list)}) must match "
@@ -597,6 +698,8 @@ def read_aux_spans_batch(
         raise ValueError(
             f"out length ({len(out)}) must match spans_list length ({len(spans_list)})"
         )
+    if not spans_list:
+        return []
     key_targets: dict[str, list[tuple[int, int, int, int]]] = {}
     seq_total_rows: list[int] = []
     all_keys: list[str] = []
@@ -608,6 +711,8 @@ def read_aux_spans_batch(
         eff = slice_aux_spans(spans, seq_ranges) if seq_ranges is not None else spans
         cur = 0
         for key, start, end in eff:
+            if end == start:
+                continue
             if key not in key_targets:
                 all_keys.append(key)
                 key_targets[key] = []
@@ -615,48 +720,109 @@ def read_aux_spans_batch(
             cur += end - start
         seq_total_rows.append(cur)
 
-    if not all_keys:
-        return [_empty_span_result() for _ in spans_list]
-
-    seq_rows: list[np.ndarray | None] = [
-        out[i] if out is not None else None for i in range(len(spans_list))
+    seq_rows: list[dict[str, np.ndarray]] = [
+        {name: out_i[name] for name in field_names if name in out_i}
+        if out_i is not None
+        else {}
+        for out_i in (out if out is not None else (None,) * len(spans_list))
     ]
-    seq_tids: list[np.ndarray | None] = [None] * len(spans_list)
-    seq_pos: list[np.ndarray | None] = [None] * len(spans_list)
+    if not all_keys:
+        return [_empty_fields_result(field_names, r_map) for r_map in seq_rows]
+
+    # Each sequence publishes an immutable (r_map, t_buf, p_buf, field_dtypes)
+    # tuple under alloc_lock once validated/allocated, avoiding unlocked races.
+    seq_ready: list[
+        tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, dict[str, str | None]]
+        | None
+    ] = [None] * len(spans_list)
     seq_meta: list[dict[str, str]] = [{} for _ in spans_list]
     alloc_lock = threading.Lock()
     fetched_tokens_by_key: dict[str, int] = {}
 
     def _ensure_seq_buffers(
         seq_idx: int,
-        row_dtype: np.dtype[Any],
-        row_tail: tuple[int, ...],
+        key: str,
+        fields: dict[str, np.ndarray],
+        metadata: dict[str, str],
         tid_dtype: np.dtype[Any],
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        r_buf, t_buf, p_buf = seq_rows[seq_idx], seq_tids[seq_idx], seq_pos[seq_idx]
-        if r_buf is not None and t_buf is not None and p_buf is not None:
-            return r_buf, t_buf, p_buf
-        with alloc_lock:
-            n_rows = seq_total_rows[seq_idx]
-            if (r_buf := seq_rows[seq_idx]) is None:
-                r_buf = seq_rows[seq_idx] = np.empty(
-                    (n_rows, *row_tail), dtype=row_dtype
-                )
-            elif (
-                r_buf.ndim != 1 + len(row_tail)
-                or r_buf.shape[0] < n_rows
-                or r_buf.shape[1:] != row_tail
-                or r_buf.dtype != row_dtype
+    ) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
+        ready = seq_ready[seq_idx]
+        if ready is None:
+            with alloc_lock:
+                ready = seq_ready[seq_idx]
+                if ready is None:
+                    n_rows = seq_total_rows[seq_idx]
+                    r_map = seq_rows[seq_idx]
+                    bf16_map = out_bf16[seq_idx] if out_bf16 is not None else None
+                    field_dtypes: dict[str, str | None] = {}
+                    for name in field_names:
+                        val_arr = fields[name]
+                        row_dtype = val_arr.dtype
+                        row_tail = val_arr.shape[1:]
+                        meta_dtype = metadata.get(f"{name}_dtype")
+                        field_dtypes[name] = meta_dtype
+                        r_buf = r_map.get(name)
+                        if r_buf is None:
+                            r_map[name] = np.empty((n_rows, *row_tail), dtype=row_dtype)
+                        else:
+                            label = (
+                                f"out[{seq_idx}]"
+                                if flat_out
+                                else f"out[{seq_idx}][{name!r}]"
+                            )
+                            if not r_buf.flags.writeable:
+                                raise ValueError(f"{label} must be writable.")
+                            if (
+                                r_buf.ndim != 1 + len(row_tail)
+                                or r_buf.shape[0] < n_rows
+                                or r_buf.shape[1:] != row_tail
+                                or r_buf.dtype != row_dtype
+                            ):
+                                raise ValueError(
+                                    f"{label} has shape {r_buf.shape} and dtype "
+                                    f"{r_buf.dtype}, expected "
+                                    f"(>= {n_rows}, *{row_tail}) and {row_dtype}"
+                                )
+                            expect_bf16 = (
+                                bf16_map.get(name) if bf16_map is not None else None
+                            )
+                            if expect_bf16 is True and meta_dtype != "bfloat16":
+                                raise ValueError(
+                                    f"{label} has dtype bfloat16, expected "
+                                    f"{meta_dtype or row_dtype}"
+                                )
+                            if expect_bf16 is False and meta_dtype == "bfloat16":
+                                raise ValueError(
+                                    f"{label} has dtype int16, expected bfloat16"
+                                )
+                    t_buf = np.empty(n_rows, dtype=tid_dtype)
+                    p_buf = np.empty(n_rows, dtype=np.int64)
+                    ready = seq_ready[seq_idx] = (r_map, t_buf, p_buf, field_dtypes)
+                    return r_map, t_buf, p_buf
+
+        r_map, t_buf, p_buf, field_dtypes = ready
+        if tid_dtype != t_buf.dtype:
+            raise AuxObjectCorrupted(
+                f"auxiliary-output object {key!r} has token_ids dtype "
+                f"{tid_dtype}, expected {t_buf.dtype}"
+            )
+        for name in field_names:
+            val_arr = fields[name]
+            r_buf = r_map[name]
+            if (
+                val_arr.ndim != r_buf.ndim
+                or val_arr.shape[1:] != r_buf.shape[1:]
+                or val_arr.dtype != r_buf.dtype
+                or metadata.get(f"{name}_dtype") != field_dtypes[name]
             ):
-                raise ValueError(
-                    f"out[{seq_idx}] has shape {r_buf.shape} and dtype {r_buf.dtype}, "
-                    f"expected (>= {n_rows}, *{row_tail}) and {row_dtype}"
+                raise AuxObjectCorrupted(
+                    f"auxiliary-output object {key!r} field {name!r} has "
+                    f"shape {val_arr.shape}, dtype {val_arr.dtype}, "
+                    f"metadata dtype {metadata.get(f'{name}_dtype')!r}; "
+                    f"expected trailing shape {r_buf.shape[1:]}, "
+                    f"dtype {r_buf.dtype}, metadata dtype {field_dtypes[name]!r}"
                 )
-            if (t_buf := seq_tids[seq_idx]) is None:
-                t_buf = seq_tids[seq_idx] = np.empty(n_rows, dtype=tid_dtype)
-            if (p_buf := seq_pos[seq_idx]) is None:
-                p_buf = seq_pos[seq_idx] = np.empty(n_rows, dtype=np.int64)
-            return r_buf, t_buf, p_buf
+        return r_map, t_buf, p_buf
 
     deadline = time.monotonic() + timeout_s
     use_mr_pipe = (
@@ -672,8 +838,8 @@ def read_aux_spans_batch(
 
         def _decode_and_scatter(k: str, raw_map: dict[str, bytes] = raw_map) -> None:
             fields, metadata = _load(k, raw_map[k])
-            val_arr, tid_arr, first, last = _validate_token_object(
-                k, fields, metadata, field
+            tid_arr, first, last = _validate_token_object_fields(
+                k, fields, metadata, field_names
             )
             fetched_tokens_by_key[k] = len(tid_arr)
             for seq_idx, dst_off, start, end in key_targets[k]:
@@ -682,20 +848,22 @@ def read_aux_spans_batch(
                         f"positions [{start}, {end}) are not in "
                         f"auxiliary-output object {k!r}, which holds [{first}, {last})"
                     )
-                r_buf, t_buf, p_buf = _ensure_seq_buffers(
-                    seq_idx, val_arr.dtype, val_arr.shape[1:], tid_arr.dtype
+                r_map, t_buf, p_buf = _ensure_seq_buffers(
+                    seq_idx, k, fields, metadata, tid_arr.dtype
                 )
                 n = end - start
-                if n:
+                for name in field_names:
                     np.copyto(
-                        r_buf[dst_off : dst_off + n],
-                        val_arr[start - first : end - first],
+                        r_map[name][dst_off : dst_off + n],
+                        fields[name][start - first : end - first],
+                        casting="no",
                     )
-                    np.copyto(
-                        t_buf[dst_off : dst_off + n],
-                        tid_arr[start - first : end - first],
-                    )
-                    p_buf[dst_off : dst_off + n] = np.arange(start, end, dtype=np.int64)
+                np.copyto(
+                    t_buf[dst_off : dst_off + n],
+                    tid_arr[start - first : end - first],
+                    casting="no",
+                )
+                p_buf[dst_off : dst_off + n] = np.arange(start, end, dtype=np.int64)
                 if dst_off == 0:
                     seq_meta[seq_idx] = metadata
 
@@ -711,14 +879,205 @@ def read_aux_spans_batch(
     _AUX_METRICS.record_cp_read(
         sum(fetched_tokens_by_key.values()), sum(seq_total_rows)
     )
+    results: list[
+        tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, dict[str, str]]
+    ] = []
+    for ready, r_orig, meta, n_rows in zip(
+        seq_ready, seq_rows, seq_meta, seq_total_rows, strict=True
+    ):
+        if ready is None:
+            results.append(_empty_fields_result(field_names, r_orig))
+        else:
+            r_map, t_buf, p_buf, _ = ready
+            results.append(
+                (
+                    {name: r_map[name][:n_rows] for name in field_names},
+                    t_buf,
+                    p_buf,
+                    meta,
+                )
+            )
+    return results
+
+
+def read_aux_spans_batch(
+    store: AuxObjectStore,
+    spans_list: Sequence[Sequence[tuple[str, int, int]]],
+    *,
+    field: str,
+    timeout_s: float = 600.0,
+    out: Sequence[np.ndarray] | np.ndarray | None = None,
+    token_ranges_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, str]]]:
+    """Batch-read `field` for one or more sequences using double-buffered RDMA
+    `batch_get_into` pipelined with parallel decode, optional CP `token_ranges`
+    pruning, and scatter-copy into optional pre-allocated `out` buffers."""
+    out_maps = [{field: b} for b in out] if out is not None else None
+    raw = _read_aux_fields_batch(
+        store,
+        spans_list,
+        (field,),
+        timeout_s=timeout_s,
+        out=out_maps,
+        flat_out=True,
+        token_ranges_list=token_ranges_list,
+    )
+    return [(rows[field], tids, pos, meta) for rows, tids, pos, meta in raw]
+
+
+def read_aux_tensors_batch(
+    store: AuxObjectStore,
+    spans_list: Sequence[Sequence[tuple[str, int, int]]],
+    field: str,
+    timeout_s: float = 600.0,
+    *,
+    out: Sequence[torch.Tensor | np.ndarray] | torch.Tensor | np.ndarray | None = None,
+    token_ranges_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
+) -> list[tuple[torch.Tensor, np.ndarray, np.ndarray]]:
+    """Batch-read `field` as CPU `torch.Tensor`s using double-buffered RDMA
+    `batch_get_into`, optional CP `token_ranges_list`, and pre-allocated
+    CPU `torch.Tensor` (including `bfloat16`) or NumPy `out` buffers."""
+    out_maps: list[dict[str, np.ndarray]] | None = None
+    bf16_maps: list[dict[str, bool | None]] | None = None
+    if out is not None:
+        out_maps = []
+        bf16_maps = []
+        for b in out:
+            arr, is_bf16 = _tensor_out_to_numpy(b)
+            out_maps.append({field: arr})
+            bf16_maps.append({field: is_bf16})
+    raw = _read_aux_fields_batch(
+        store,
+        spans_list,
+        (field,),
+        timeout_s=timeout_s,
+        out=out_maps,
+        out_bf16=bf16_maps,
+        flat_out=True,
+        token_ranges_list=token_ranges_list,
+    )
     return [
-        _empty_span_result()
-        if r_buf is None or t_buf is None or p_buf is None
-        else (r_buf[:n_rows], t_buf, p_buf, meta)
-        for r_buf, t_buf, p_buf, meta, n_rows in zip(
-            seq_rows, seq_tids, seq_pos, seq_meta, seq_total_rows, strict=True
+        (
+            _rows_to_tensor(
+                rows[field],
+                meta,
+                field,
+                orig_out=out[i] if out is not None else None,
+            ),
+            tids,
+            pos,
         )
+        for i, (rows, tids, pos, meta) in enumerate(raw)
     ]
+
+
+def read_aux_fields(
+    store: AuxObjectStore,
+    spans: Sequence[tuple[str, int, int]],
+    fields: Iterable[str],
+    timeout_s: float = 600.0,
+    *,
+    out: Mapping[str, torch.Tensor | np.ndarray] | None = None,
+    token_ranges: Sequence[tuple[int, int]] | None = None,
+) -> tuple[dict[str, torch.Tensor], np.ndarray, np.ndarray]:
+    """Read multiple `fields` as CPU `torch.Tensor`s in a single object-store
+    fetch and decode pass (e.g. `(TOPK_TOKEN_IDS, TOPK_LOGPROBS)`), restoring
+    dtypes from `f"{field}_dtype"` metadata. Duplicate field names are
+    deduplicated, and `out` may pre-allocate all or a subset of `fields`."""
+    return read_aux_fields_batch(
+        store,
+        [spans],
+        fields,
+        timeout_s=timeout_s,
+        out=[out] if out is not None else None,
+        token_ranges_list=[token_ranges] if token_ranges is not None else None,
+    )[0]
+
+
+def read_aux_fields_batch(
+    store: AuxObjectStore,
+    spans_list: Sequence[Sequence[tuple[str, int, int]]],
+    fields: Iterable[str],
+    timeout_s: float = 600.0,
+    *,
+    out: Sequence[Mapping[str, torch.Tensor | np.ndarray] | None] | None = None,
+    token_ranges_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
+) -> list[tuple[dict[str, torch.Tensor], np.ndarray, np.ndarray]]:
+    """Batch-read multiple `fields` as CPU `torch.Tensor`s in a single RDMA
+    fetch and decode pass, with optional CP `token_ranges_list` pruning and
+    per-field pre-allocated CPU `out` buffers (all or a subset of `fields`)."""
+    if isinstance(fields, (str, bytes, bytearray)):
+        raise TypeError(
+            "fields must be an iterable of field names, not a str; "
+            "use read_aux_tensors_batch for a single field."
+        )
+    field_names = tuple(dict.fromkeys(fields))
+    if not field_names:
+        raise ValueError("fields must be non-empty.")
+    if any(not isinstance(f, str) or not f for f in field_names):
+        raise TypeError("Every entry in fields must be a non-empty str.")
+    if isinstance(out, Mapping):
+        raise TypeError(
+            "out must be a sequence of per-sequence mappings, not a mapping; "
+            "use read_aux_fields for a single sequence."
+        )
+    if out is not None and len(out) != len(spans_list):
+        raise ValueError(
+            f"out length ({len(out)}) must match spans_list length ({len(spans_list)})"
+        )
+    allowed = set(field_names)
+    np_out: list[dict[str, np.ndarray] | None] | None = None
+    bf16_out: list[dict[str, bool | None] | None] | None = None
+    if out is not None:
+        np_out = []
+        bf16_out = []
+        for idx, m in enumerate(out):
+            if m is None:
+                np_out.append(None)
+                bf16_out.append(None)
+                continue
+            if not isinstance(m, Mapping):
+                raise TypeError(
+                    f"out[{idx}] must be a mapping or None, got {type(m).__name__}."
+                )
+            if unknown := set(m) - allowed:
+                raise ValueError(
+                    f"out[{idx}] contains unknown field(s): {sorted(unknown)}"
+                )
+            arr_map: dict[str, np.ndarray] = {}
+            bf16_map: dict[str, bool | None] = {}
+            for k, v in m.items():
+                arr_map[k], bf16_map[k] = _tensor_out_to_numpy(v)
+            np_out.append(arr_map)
+            bf16_out.append(bf16_map)
+    raw = _read_aux_fields_batch(
+        store,
+        spans_list,
+        field_names,
+        timeout_s=timeout_s,
+        out=np_out,
+        out_bf16=bf16_out,
+        token_ranges_list=token_ranges_list,
+    )
+    results: list[tuple[dict[str, torch.Tensor], np.ndarray, np.ndarray]] = []
+    for i, (rows, tids, pos, meta) in enumerate(raw):
+        out_i = out[i] if out is not None else None
+        results.append(
+            (
+                {
+                    name: _rows_to_tensor(
+                        rows[name],
+                        meta,
+                        name,
+                        orig_out=out_i.get(name) if out_i is not None else None,
+                    )
+                    for name in field_names
+                },
+                tids,
+                pos,
+            )
+        )
+    return results
 
 
 _PARALLEL_OBJECT_MIN_COUNT = 4
@@ -1012,6 +1371,8 @@ class AuxObjectWriter:
         self._pending: deque[_Batch] = deque()
         self._in_flight: deque[_Batch] = deque()
         self._active: _Batch | None = None
+        self._flush_waiters: list[threading.Event] = []
+        self._stopped = False
         self._closing = False
         self._failing = False
         self._markers: dict[str, bytes] = {}
@@ -1024,7 +1385,10 @@ class AuxObjectWriter:
         self._use_mr_pipeline = bool(getattr(store, "_supports_mr_put", False))
         self._free_mr_slots: queue.Queue[int] | None = None
         self._send_queue: (
-            queue.Queue[_PreparedBatch | dict[str, bytes] | None] | None
+            queue.Queue[
+                _PreparedBatch | dict[str, bytes] | list[threading.Event] | None
+            ]
+            | None
         ) = None
         self._sender_thread: threading.Thread | None = None
         if self._use_mr_pipeline:
@@ -1087,6 +1451,17 @@ class AuxObjectWriter:
                     self._markers.pop(_drop_marker(key), None)
                 self._pending.append(_Batch(chunk, deadline, on_done=chunk_done))
             self._cond.notify_all()
+
+    def flush(self, timeout_s: float | None = None) -> None:
+        """Wait until all previously queued writes and drop markers settle."""
+        event = threading.Event()
+        with self._cond:
+            if self._stopped:
+                return
+            self._flush_waiters.append(event)
+            self._cond.notify_all()
+        if not event.wait(timeout=timeout_s):
+            raise TimeoutError(f"AuxObjectWriter.flush timed out after {timeout_s:g}s")
 
     def _num_queued(self) -> int:
         return len(self._pending) + len(self._in_flight)
@@ -1218,6 +1593,9 @@ class AuxObjectWriter:
                 return
             if isinstance(item, dict):
                 self._write_markers(item)
+            elif isinstance(item, list):
+                for ev in item:
+                    ev.set()
             else:
                 self._finish_send(item)
 
@@ -1263,10 +1641,16 @@ class AuxObjectWriter:
             while True:
                 batch: _Batch | None = None
                 markers: dict[str, bytes] = {}
+                waiters: list[threading.Event] = []
                 closing = False
                 with self._cond:
                     self._expire(time.monotonic())
-                    while not self._pending and not self._markers and not self._closing:
+                    while (
+                        not self._pending
+                        and not self._markers
+                        and not self._flush_waiters
+                        and not self._closing
+                    ):
                         self._cond.wait()
                         self._expire(time.monotonic())
                     if self._pending:
@@ -1277,17 +1661,22 @@ class AuxObjectWriter:
                             self._markers.pop(_drop_marker(key), None)
                     else:
                         markers, self._markers = self._markers, {}
+                        waiters, self._flush_waiters = self._flush_waiters, []
                         closing = self._closing
                 if batch is None:
                     if self._send_queue is not None:
                         if markers:
                             self._send_queue.put(markers)
+                        if waiters:
+                            self._send_queue.put(waiters)
                     else:
                         if closing:
                             markers = self._unwritten_markers | markers
                             self._unwritten_markers = {}
                         if markers:
                             self._write_markers(markers)
+                        for ev in waiters:
+                            ev.set()
                     if closing:
                         break
                     continue
@@ -1316,10 +1705,17 @@ class AuxObjectWriter:
                 else:
                     self._finish_send(prepared)
         finally:
-            if self._send_queue is not None and self._sender_thread is not None:
-                self._send_queue.put(None)
-                self._sender_thread.join()
-            self._store.close()
+            try:
+                if self._send_queue is not None and self._sender_thread is not None:
+                    self._send_queue.put(None)
+                    self._sender_thread.join()
+                self._store.close()
+            finally:
+                with self._cond:
+                    self._stopped = True
+                    remaining, self._flush_waiters = self._flush_waiters, []
+                for ev in remaining:
+                    ev.set()
 
     def _settle_batch(
         self, batch: _Batch, error: str | None, *, from_prepare: bool = False

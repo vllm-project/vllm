@@ -46,9 +46,13 @@ use vllm_engine_core_client::protocol::output::{
     RequestError, StopReason, UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
-use vllm_engine_core_client::protocol::stats::PrefillStats;
+use vllm_engine_core_client::protocol::stats::{
+    PrefillStats, QueuedWorkload, SchedulerIterationDetails, SchedulerStats,
+};
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
-use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
+use vllm_engine_core_client::protocol::utility::{
+    EngineCoreUtilityRequest, UtilityOutput, UtilityResultEnvelope,
+};
 use vllm_engine_core_client::test_utils::{
     IpcNamespace, decode_add_request, decode_prompt_token_ids, spawn_mock_engine_task,
     spawn_mock_engine_task_with_ready,
@@ -57,7 +61,8 @@ use vllm_engine_core_client::{
     ENGINE_CORE_DEAD_SENTINEL, EngineCoreClient, EngineCoreClientConfig, EngineId,
 };
 use vllm_llm::{
-    BoxGenerateOutputStream, EngineCoreLlm, GenerateRequest, Llm, LlmFingerprint, LlmInfo,
+    BoxGenerateOutputStream, EngineCoreLlm, GenerateRequest, GenerationTask, Llm, LlmFingerprint,
+    LlmInfo,
 };
 use vllm_metrics::METRICS;
 use vllm_mm_cache::{MmCacheConfig, MmHandouts, MmProcessorShmCache};
@@ -690,13 +695,9 @@ fn render_fake_message_content(
     message: &ChatMessage,
     placeholder: &str,
 ) -> vllm_chat::Result<String> {
-    match message {
-        ChatMessage::System { content }
-        | ChatMessage::Developer { content, .. }
-        | ChatMessage::User { content }
-        | ChatMessage::ToolResponse { content, .. }
-        | ChatMessage::Custom { content, .. } => render_fake_content(content, placeholder),
-        ChatMessage::Assistant { .. } => message.text_content(),
+    match message.content() {
+        Some(content) => render_fake_content(content, placeholder),
+        None => message.text_content(),
     }
 }
 
@@ -1627,8 +1628,8 @@ async fn generative_scoring_reads_label_logprobs_with_plain_sampling_params() {
         .collect::<Vec<_>>();
     expect_test::expect![[r#"
         [
-            "generative-scoring-req-0: prompt [256, 81, 58, 97], temperature 1, top_p 1, top_k 0, min_p 0, penalties 1/0/0, watermarking false, max_tokens 1, logprobs Some(2), logprob_token_ids Some([89, 78]), cache_salt Some(\"salt\"), priority 3",
-            "generative-scoring-req-1: prompt [256, 81, 58, 98], temperature 1, top_p 1, top_k 0, min_p 0, penalties 1/0/0, watermarking false, max_tokens 1, logprobs Some(2), logprob_token_ids Some([89, 78]), cache_salt Some(\"salt\"), priority 3",
+            "generative-scoring-req-0: prompt [256, 81, 58, 97], temperature 1, top_p 1, top_k 0, min_p 0, penalties 1/0/0, watermarking false, max_tokens 1, logprobs None, logprob_token_ids Some([89, 78]), cache_salt Some(\"salt\"), priority 3",
+            "generative-scoring-req-1: prompt [256, 81, 58, 98], temperature 1, top_p 1, top_k 0, min_p 0, penalties 1/0/0, watermarking false, max_tokens 1, logprobs None, logprob_token_ids Some([89, 78]), cache_salt Some(\"salt\"), priority 3",
         ]
     "#]].assert_debug_eq(&engine_requests);
     expect_test::expect![[r#"
@@ -1657,6 +1658,41 @@ async fn generative_scoring_reads_label_logprobs_with_plain_sampling_params() {
           }
         }"#]]
     .assert_eq(&serde_json::to_string_pretty(&json).unwrap());
+}
+
+/// Like Python, labels are read by ID without `logprobs`, so a request may
+/// have more labels than `--max-logprobs` (20 by default).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generative_scoring_reads_more_labels_than_max_logprobs() {
+    let requests = Arc::default();
+    let logprobs: Vec<f32> = (0..21).map(|i| -0.1 * i as f32).collect();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::new()),
+        |state| state,
+        generative_scoring_script(vec![logprobs.clone()], Arc::clone(&requests)),
+    )
+    .await;
+    let (status, json) = post_json(
+        &mut build_router(state),
+        "/generative_scoring",
+        json!({
+            "query": "q",
+            "items": ["a"],
+            "label_token_ids": (32..53).collect::<Vec<u32>>(),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+    let expected = 1.0 / logprobs.iter().map(|&logprob| f64::from(logprob).exp()).sum::<f64>();
+    let score = json["data"][0]["score"].as_f64().expect("score");
+    assert!((score - expected).abs() < 1e-6, "{score} != {expected}");
+    let requests = requests.lock().unwrap();
+    let params = requests[0].sampling_params.as_ref().unwrap();
+    assert_eq!(params.logprobs, None);
+    assert_eq!(params.logprob_token_ids.as_ref().map(Vec::len), Some(21));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1729,8 +1765,6 @@ async fn generative_scoring_rejects_invalid_requests_before_submission() {
         json!({"model": "missing"}),
         json!({"label_token_ids": []}),
         json!({"items": []}),
-        // More labels than `max_logprobs`.
-        json!({"label_token_ids": (0..21).collect::<Vec<u32>>()}),
         json!({"cache_salt": "a/b"}),
     ] {
         let mut body = json!({"query": "q", "items": ["a"], "label_token_ids": [1]});
@@ -1743,7 +1777,6 @@ async fn generative_scoring_rejects_invalid_requests_before_submission() {
             "{\"model\":\"missing\"} -> 404 Not Found: \"The model `missing` does not exist. Valid aliases: Qwen/Qwen1.5-0.5B-Chat.\"",
             "{\"label_token_ids\":[]} -> 400 Bad Request: \"label_token_ids must contain at least one token ID.\"",
             "{\"items\":[]} -> 400 Bad Request: \"items must contain at least one item.\"",
-            "{\"label_token_ids\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]} -> 400 Bad Request: \"requested logprobs of 21, which is greater than max allowed: 20\"",
             "{\"cache_salt\":\"a/b\"} -> 400 Bad Request: \"Parameter 'cache_salt' must be a non-empty string of at most 128 characters and must not contain '@', '/', '\\\\', or NUL.\"",
         ]
     "#]].assert_debug_eq(&errors);
@@ -2140,7 +2173,9 @@ async fn test_app_with_api_keys(api_keys: Vec<String>) -> (axum::Router, MockEng
     )
     .await;
     let app = build_router(Arc::new(
-        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat).with_api_keys(api_keys),
+        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+            .with_api_keys(api_keys)
+            .expect("hash configured API keys"),
     ));
     (app, engine_task)
 }
@@ -2158,7 +2193,8 @@ async fn test_app_with_cors_and_keys(
     let app = build_router(Arc::new(
         AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
             .with_cors(cors)
-            .with_api_keys(api_keys),
+            .with_api_keys(api_keys)
+            .expect("hash configured API keys"),
     ));
     (app, engine_task)
 }
@@ -2732,6 +2768,201 @@ async fn static_lora_module_rejects_empty_name_or_path() {
             "{error:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn static_dp_lora_rejects_eviction_and_replacement_over_http() {
+    let mut ready = default_ready_response();
+    ready.supports_lora = true;
+    ready.effective_data_parallel_size = 2;
+    ready.max_loras = 1;
+    let (mut app, engine_task) =
+        test_admin_app_with_ready_and_engine_script(ready, add_lora_script(true, |_| {})).await;
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/load_lora_adapter",
+        json!({"lora_name": "alice", "lora_path": "org/alice"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (uri, body, message) in [
+        (
+            "/v1/load_lora_adapter",
+            json!({"lora_name": "alice", "lora_path": "org/replacement", "load_inplace": true}),
+            "load_inplace",
+        ),
+        (
+            "/v1/load_lora_adapter",
+            json!({"lora_name": "bob", "lora_path": "org/bob"}),
+            "slots are full",
+        ),
+        (
+            "/v1/unload_lora_adapter",
+            json!({"lora_name": "alice"}),
+            "cannot be unloaded",
+        ),
+        (
+            "/v1/load_lora_adapter",
+            json!({"lora_name": "alice", "lora_path": "org/alice"}),
+            "already been loaded",
+        ),
+    ] {
+        let (status, json) =
+            tokio::time::timeout(Duration::from_secs(5), post_json(&mut app, uri, body))
+                .await
+                .expect("static DP rejection must not reach the engine");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            json["error"]["message"].as_str().unwrap().contains(message),
+            "{json}"
+        );
+    }
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn static_dp_lora_load_failure_recovers_only_when_no_rank_kept_the_adapter() {
+    for (partial, retry_status) in [(false, StatusCode::OK), (true, StatusCode::BAD_REQUEST)] {
+        let mut ready = default_ready_response();
+        ready.supports_lora = true;
+        ready.effective_data_parallel_size = 2;
+        ready.max_loras = 1;
+        let (mut app, engine_task) =
+            test_admin_app_with_ready_and_engine_script(ready, move |dealer, push| {
+                boxed_test_future(async move {
+                    let results = [
+                        ("add_lora", utility_result_value(false)),
+                        (
+                            "list_loras",
+                            utility_result_value(if partial { vec![1] } else { vec![] }),
+                        ),
+                        ("add_lora", utility_result_value(true)),
+                    ];
+                    for (method, result) in results.into_iter().take(if partial { 2 } else { 3 }) {
+                        let frames = recv_engine_message(dealer).await;
+                        let value = decode_value(&frames[1]).unwrap();
+                        let call = value.as_array().unwrap();
+                        assert_eq!(call[2], Value::from(method));
+                        send_outputs(push, utility_outputs(call[1].as_u64().unwrap(), result))
+                            .await;
+                    }
+                })
+            })
+            .await;
+        for (name, expected) in [
+            ("alice", StatusCode::INTERNAL_SERVER_ERROR),
+            ("bob", retry_status),
+        ] {
+            let (status, body) = tokio::time::timeout(
+                Duration::from_secs(5),
+                post_json(
+                    &mut app,
+                    "/v1/load_lora_adapter",
+                    json!({"lora_name": name, "lora_path": format!("org/{name}")}),
+                ),
+            )
+            .await
+            .expect("DP load reconciliation must complete");
+            assert_eq!(status, expected, "{body}");
+            if partial && name == "bob" {
+                assert!(body["error"]["message"].as_str().unwrap().contains("Restart"));
+            }
+        }
+        engine_task.finish().await;
+    }
+}
+
+/// A LoRA load whose caller goes away still finishes on the engines, so the
+/// registry records it, with or without static DP (where an unrecorded load
+/// would also block every later one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn lora_load_completes_after_the_caller_goes_away() {
+    for data_parallel_size in [1, 2] {
+        let mut ready = default_ready_response();
+        ready.supports_lora = true;
+        ready.effective_data_parallel_size = data_parallel_size;
+        ready.max_loras = 2;
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (state, engine_task) =
+            test_admin_state_with_ready_and_engine_script(ready, move |dealer, push| {
+                boxed_test_future(async move {
+                    let mut hold = Some((received_tx, release_rx));
+                    for name in ["alice", "bob"] {
+                        let frames = recv_engine_message(dealer).await;
+                        let value = decode_value(&frames[1]).unwrap();
+                        let call = value.as_array().unwrap();
+                        assert_eq!(call[2], Value::from("add_lora"), "{name}");
+                        if let Some((received, release)) = hold.take() {
+                            received.send(()).unwrap();
+                            release.await.unwrap();
+                        }
+                        send_outputs(
+                            push,
+                            utility_outputs(call[1].as_u64().unwrap(), utility_result_value(true)),
+                        )
+                        .await;
+                    }
+                })
+            })
+            .await;
+        let app = build_router_with_gates(
+            state.clone(),
+            RouteGates {
+                runtime_lora_updating: true,
+                ..RouteGates::default()
+            },
+        );
+
+        let load = |name: &str| {
+            let body = json!({"lora_name": name, "lora_path": format!("org/{name}")});
+            let mut app = app.clone();
+            async move { post_json(&mut app, "/v1/load_lora_adapter", body).await }
+        };
+        // Drop the first load's handler once the engine holds its `add_lora`.
+        let first = tokio::spawn(load("alice"));
+        received_rx.await.unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        release_tx.send(()).unwrap();
+
+        // The update lock orders `bob` after the dropped `alice` load.
+        let (status, body) = load("bob").await;
+        assert_eq!(status, StatusCode::OK, "DP={data_parallel_size}: {body}");
+        let names = (state.served_loras().await.into_iter())
+            .map(|adapter| adapter.lora_name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["alice", "bob"], "DP={data_parallel_size}");
+        engine_task.finish().await;
+    }
+}
+
+/// Static DP LoRA keeps every rank's adapter slots equal, so a frontend that
+/// reaches only some of the DP ranks (external or hybrid load balancing)
+/// fails startup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn static_dp_lora_requires_every_rank_at_startup() {
+    let mut ready = default_ready_response();
+    ready.supports_lora = true;
+    ready.effective_data_parallel_size = 2;
+    ready.max_loras = 1;
+    let (state, _engine_task) =
+        test_admin_state_with_ready_and_engine_script(ready, |_dealer, _push| {
+            boxed_test_future(async {})
+        })
+        .await;
+
+    let error = crate::lora::load_static_loras(&state, &[], &Default::default())
+        .await
+        .expect_err("one of two DP ranks");
+    assert!(
+        error.to_string().contains("internal load balancing"),
+        "{error:#}"
+    );
 }
 
 async fn test_app_with_engine_handle() -> (axum::Router, MockEngineTask) {
@@ -4639,7 +4870,7 @@ async fn version_returns_engine_vllm_version() {
         json,
         json!({
             "version": "test-vllm-version",
-            "rust_frontend_version": vllm_build_info::VERSION,
+            "rust_frontend_version": vllm_build_info::version(),
         })
     );
 }
@@ -7224,10 +7455,43 @@ async fn skip_special_tokens_defaults_to_generation_config() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn non_stream_chat_image_url_reaches_engine_mm_features() {
+async fn non_stream_chat_retries_image_url_before_sending_mm_features() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::get;
+    use base64::Engine as _;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let media = axum::Router::new().route(
+        "/image.png",
+        get({
+            let attempts = Arc::clone(&attempts);
+            async move || {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Vec::new());
+                }
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1)
+                    .unwrap();
+                (StatusCode::OK, png)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+    let origin = tokio::spawn(async move { axum::serve(listener, media).await.unwrap() });
+
     let (app, engine_task) = test_app_with_backend_and_engine_request_check(
         Arc::new(FakeChatBackend::with_multimodal_model_info(
-            qwen_multimodal_model_info(),
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                Default::default(),
+                &vllm_chat::multimodal::MediaAccess {
+                    allowed_domains: Some(vec!["127.0.0.1".to_string()]),
+                    fetch_max_retries: 1,
+                    ..Default::default()
+                },
+            ),
         )),
         |request| {
             let prompt_token_ids = decode_prompt_token_ids(request).expect("prompt token ids");
@@ -7267,7 +7531,7 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
                                 {
                                     "type": "image_url",
                                     "image_url": {
-                                        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                                        "url": url,
                                         "detail": "original"
                                     },
                                     "uuid": "image-1"
@@ -7282,6 +7546,8 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
         .await
         .expect("call app");
 
+    origin.abort();
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     engine_task.await.expect("mock engine task");
@@ -11534,10 +11800,10 @@ async fn chat_logprob_bytes_are_raw_token_bytes_with_real_qwen3_tokenizer() {
     );
     expect_test::expect![[r#"
         as_token_ids=false stream=false
-        "" [225,158], "" [225,158], "ធ" [225,158,146], "" [146,225,158]
-        "ធ" [146], "ធ" [146], "" [225,158], "ធ" [146,225,158]
-        "" [239,191,189], "" [239,191,189], "Hi" [72,105], "!" [33]
-        "�Hi" [72,105], "�Hi" [72,105], "<|im_end|>" [60,124,105,109,95,101,110,100,124,62], "� world" [32,119,111,114,108,100]
+        "" [225,158], "" [225,158], "ធ" [225,158,146], "�" [146,225,158]
+        "ធ" [146], "ធ" [146], "�" [225,158], "ធ" [146,225,158]
+        "�" [239,191,189], "�" [239,191,189], "Hi" [72,105], "!" [33]
+        "Hi" [72,105], "Hi" [72,105], "<|im_end|>" [60,124,105,109,95,101,110,100,124,62], " world" [32,119,111,114,108,100]
         as_token_ids=true stream=false
         "token_id:20879" [225,158], "token_id:20879" [225,158], "token_id:149314" [225,158,146], "token_id:72496" [146,225,158]
         "token_id:240" [146], "token_id:240" [146], "token_id:20879" [225,158], "token_id:72496" [146,225,158]
@@ -12099,6 +12365,164 @@ async fn non_stream_completions_still_succeed() {
 
     assert_eq!(response.status(), StatusCode::OK);
     engine_task.await.expect("mock engine task");
+}
+
+/// A non-streaming chat or completions response carries an ORCA
+/// `endpoint-load-metrics` header in the format the request names, built from
+/// the engine's latest scheduler stats; it is left out when there are none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_non_stream_responses_report_orca_load_metrics() {
+    struct Case {
+        format: Option<&'static str>,
+        stream: bool,
+        send_stats: bool,
+        engine_core_client: bool,
+        status: StatusCode,
+        header: Option<&'static str>,
+    }
+    let ok = |format, header| Case {
+        format,
+        stream: false,
+        send_stats: true,
+        engine_core_client: true,
+        status: StatusCode::OK,
+        header,
+    };
+    let cases = [
+        ok(None, None),
+        ok(
+            Some("TEXT"),
+            Some(
+                "TEXT named_metrics.num_requests_running=4, \
+                 named_metrics.num_requests_waiting=3, \
+                 named_metrics.kv_cache_usage_perc=0.25, named_metrics.step_latency_ms=12.5, \
+                 named_metrics.prefill_tokens_queued=300",
+            ),
+        ),
+        ok(
+            Some("json"),
+            Some(
+                r#"JSON {"named_metrics":{"num_requests_running":4,"num_requests_waiting":3,"kv_cache_usage_perc":0.25,"step_latency_ms":12.5,"prefill_tokens_queued":300}}"#,
+            ),
+        ),
+        Case {
+            stream: true,
+            ..ok(Some("TEXT"), None)
+        },
+        Case {
+            send_stats: false,
+            ..ok(Some("TEXT"), None)
+        },
+        // A provided `Llm`, whose engines the server does not see.
+        Case {
+            engine_core_client: false,
+            ..ok(Some("TEXT"), None)
+        },
+        Case {
+            status: StatusCode::BAD_REQUEST,
+            ..ok(Some("xml"), None)
+        },
+    ];
+    for endpoint in ["/v1/chat/completions", "/v1/completions"] {
+        for case in &cases {
+            let ipc = IpcNamespace::new().expect("create ipc namespace");
+            let handshake_address = ipc.handshake_endpoint();
+            let submits = case.status == StatusCode::OK;
+            let send_stats = case.send_stats;
+            let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+                handshake_address.clone(),
+                // Engine index 0, so the client records this engine's stats.
+                0u16.to_le_bytes().to_vec(),
+                move |dealer, push| {
+                    boxed_test_future(async move {
+                        if !submits {
+                            return;
+                        }
+                        let add = recv_engine_message(dealer).await;
+                        let request = decode_add_request(&add);
+                        if send_stats {
+                            let stats = SchedulerStats {
+                                num_running_reqs: 4,
+                                num_waiting_reqs: 2,
+                                num_skipped_waiting_reqs: 1,
+                                kv_cache_usage: 0.25,
+                                iteration_records: vec![SchedulerIterationDetails {
+                                    elapsed_ms: Some(12.5),
+                                    ..Default::default()
+                                }],
+                                queued_workload: Some(QueuedWorkload {
+                                    sum_prefill_tokens: 300,
+                                }),
+                                ..Default::default()
+                            };
+                            let outputs = RequestBatchOutputs {
+                                scheduler_stats: Some(Box::new(stats)),
+                                ..Default::default()
+                            };
+                            send_outputs(push, outputs.into()).await;
+                        }
+                        send_outputs(
+                            push,
+                            engine_outputs_for_request(
+                                &request.request_id,
+                                default_stream_output_specs(),
+                            ),
+                        )
+                        .await;
+                    })
+                },
+            ));
+            let client = EngineCoreClient::connect(
+                EngineCoreClientConfig::new_single(handshake_address)
+                    .with_model_name("test-model")
+                    .with_local_input_output_addresses(
+                        Some(ipc.input_endpoint()),
+                        Some(ipc.output_endpoint()),
+                    ),
+            )
+            .await
+            .expect("connect client");
+            let chat =
+                ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
+            let mut state = AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat);
+            if case.engine_core_client {
+                state = state.with_engine_core_client();
+            }
+            let mut app = build_router(Arc::new(state));
+
+            let mut body = json!({"stream": case.stream});
+            if endpoint == "/v1/chat/completions" {
+                body["messages"] = json!([{"role": "user", "content": "hi"}]);
+            } else {
+                body["prompt"] = json!("hi");
+            }
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(endpoint)
+                .header("content-type", "application/json");
+            if let Some(format) = case.format {
+                request = request.header("endpoint-load-metrics-format", format);
+            }
+            let response = app
+                .call(request.body(Body::from(body.to_string())).expect("build request"))
+                .await
+                .expect("call app");
+            let status = response.status();
+            let header = response
+                .headers()
+                .get("endpoint-load-metrics")
+                .map(|value| value.to_str().expect("ascii header").to_string());
+            to_bytes(response.into_body(), usize::MAX).await.expect("drain response");
+            engine_task.await.expect("mock engine task");
+            let context = format!(
+                "{endpoint} format={:?} stream={} stats={} engine_core_client={}",
+                case.format, case.stream, case.send_stats, case.engine_core_client
+            );
+            assert_eq!(status, case.status, "{context}");
+            assert_eq!(header.as_deref(), case.header, "{context}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14236,6 +14660,15 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
         .expect("create shm cache"),
     );
     cache.set_n_readers(1);
+    let metrics = vllm_metrics::Metrics::new();
+    cache.set_metrics(metrics.mm_cache.resolve("model", 0));
+    let logged_hit_rate = || {
+        let recent = metrics.mm_cache.recent.get_or_create_owned(&vllm_metrics::EngineLabels {
+            model_name: "model".to_string(),
+            engine: 0,
+        });
+        vllm_metrics::CachingMetrics::hit_rate_percent([&recent])
+    };
     let item: MmKwargsItem = [(
         "image_grid_thw".to_string(),
         MmFieldElem {
@@ -14249,11 +14682,10 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     )]
     .into_iter()
     .collect();
-    let replacement = Arc::new(PromptReplacement::repeated(
+    let replacement = Arc::new(PromptReplacement::sequence(
         Modality::Image,
         "<image>",
-        1,
-        2,
+        vec![1; 2],
     ));
     let cached_replacement = Arc::downgrade(&replacement);
     let stored = cache
@@ -14271,6 +14703,8 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
         "item should be stored in shm"
     );
     assert!(cache.is_cached("mm-hash-0"));
+    cache.pins().record_lookups(2, 1);
+    assert_eq!(logged_hit_rate(), Some(50.0));
 
     let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
         default_ready_response(),
@@ -14318,6 +14752,7 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert!(!cache.is_cached("mm-hash-0"), "shm cache should be cleared");
     assert!(cached_replacement.upgrade().is_none());
+    assert_eq!(logged_hit_rate(), None);
     engine_task.await.expect("mock engine task");
 }
 
@@ -14445,34 +14880,56 @@ async fn collective_rpc_route_sends_expected_utility_call_and_returns_results() 
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn weight_checker_route_merges_worker_checksums_and_compares() {
-    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+async fn admin_app_with_utility_replies(
+    calls: Vec<(serde_json::Value, serde_json::Value)>,
+) -> (axum::Router, MockEngineTask) {
+    test_admin_app_with_engine_script(move |dealer, push| {
         boxed_test_future(async move {
-            let workers = Value::Array(vec![
-                Value::Map(vec![(Value::from("tp0:a"), Value::from("1"))]),
-                Value::Map(vec![(Value::from("tp1:a"), Value::from("2"))]),
-            ]);
-            for (method, result) in [
-                ("compute_weight_checksums", workers.clone()),
-                ("compute_weight_checksums", workers),
-                ("reset_weights", Value::Array(vec![Value::Nil, Value::Nil])),
-            ] {
-                let utility = recv_engine_message(dealer).await;
-                let payload = decode_value(&utility[1]).expect("decode utility payload");
-                let array = payload.as_array().expect("utility payload array");
-                assert_eq!(array[2], Value::from("collective_rpc"));
-                assert_eq!(
-                    array[3].as_array().expect("rpc args")[0],
-                    Value::from(method)
-                );
-                let call_id = array[1].as_u64().expect("call id");
-                let envelope = UtilityResultEnvelope::without_type_info(result);
-                send_outputs(push, utility_outputs(call_id, envelope)).await;
+            for (args, reply) in calls {
+                let frames = recv_engine_message(dealer).await;
+                let request: EngineCoreUtilityRequest =
+                    rmp_serde::from_slice(&frames[1]).expect("decode utility request");
+                assert_eq!(request.method_name, "collective_rpc");
+                assert_eq!(request.args, rmpv::ext::to_value(args).unwrap());
+                let call_id = request.call_id.as_u64().expect("call id");
+                send_outputs(push, utility_outputs(call_id, utility_result_value(reply))).await;
             }
         })
     })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_checker_route_merges_worker_checksums_and_compares() {
+    let conflict = "Weight checker requires a resident speculative draft model.";
+    let (mut app, engine_task) = admin_app_with_utility_replies(vec![
+        (
+            json!(["compute_weight_checksums", null, ["target"], {}]),
+            json!([{"tp0:a": "1"}, {"tp1:a": "2"}]),
+        ),
+        (
+            json!(["weight_checker_conflict", null, ["both", false], {}]),
+            json!([null, null]),
+        ),
+        (
+            json!(["compute_weight_checksums", null, ["both"], {}]),
+            json!([{"tp0:a": "1", "draft:tp0:a": "2"}]),
+        ),
+        (
+            json!(["reset_weights", null, ["target"], {}]),
+            json!([null]),
+        ),
+        (
+            json!(["weight_checker_conflict", null, ["draft", true], {}]),
+            json!([null]),
+        ),
+        (json!(["reset_weights", null, ["draft"], {}]), json!([null])),
+        (
+            json!(["weight_checker_conflict", null, ["both", true], {}]),
+            json!([null, conflict]),
+        ),
+    ])
     .await;
 
     let (status, body) =
@@ -14480,51 +14937,43 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({"checksums": {"tp0:a": "1", "tp1:a": "2"}}));
 
-    let baseline = json!({"tp0:a": "1", "tp1:a": "9", "tp2:a": "3"});
+    let baseline = json!({"tp0:a": "1", "draft:tp0:a": "9", "draft:tp2:a": "3"});
     let (status, body) = post_json(
         &mut app,
         "/weight_checker",
-        json!({"action": "compare", "baseline": baseline}),
+        json!({"action": "compare", "model": "both", "baseline": baseline}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body,
-        json!({"match": false, "mismatches": ["tp1:a", "tp2:a"]})
+        json!({"match": false, "mismatches": ["draft:tp0:a", "draft:tp2:a"]})
     );
 
-    let (status, body) = post_json(&mut app, "/weight_checker", json!({"action": "reset"})).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"status": "reset"}));
+    for model in ["target", "draft"] {
+        let request = json!({"action": "reset", "model": model});
+        let (status, body) = post_json(&mut app, "/weight_checker", request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"status": "reset"}));
+    }
+
+    let request = json!({"action": "reset", "model": "both"});
+    let (status, body) = post_json(&mut app, "/weight_checker", request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["message"], conflict);
     engine_task.abort_and_join().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn finish_weight_update_compares_weights_against_baseline() {
-    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
-        boxed_test_future(async move {
-            let workers = Value::Array(vec![Value::Map(vec![(
-                Value::from("tp0:a"),
-                Value::from("1"),
-            )])]);
-            for (method, result) in [
-                ("finish_weight_update", Value::Array(vec![Value::Nil])),
-                ("compute_weight_checksums", workers),
-            ] {
-                let utility = recv_engine_message(dealer).await;
-                let payload = decode_value(&utility[1]).expect("decode utility payload");
-                let array = payload.as_array().expect("utility payload array");
-                assert_eq!(
-                    array[3].as_array().expect("rpc args")[0],
-                    Value::from(method)
-                );
-                let call_id = array[1].as_u64().expect("call id");
-                let envelope = UtilityResultEnvelope::without_type_info(result);
-                send_outputs(push, utility_outputs(call_id, envelope)).await;
-            }
-        })
-    })
+    let (mut app, engine_task) = admin_app_with_utility_replies(vec![
+        (json!(["finish_weight_update", null, [], {}]), json!([null])),
+        (
+            json!(["compute_weight_checksums", null, ["target"], {}]),
+            json!([{"tp0:a": "1"}]),
+        ),
+    ])
     .await;
 
     let (status, body) = post_json(
@@ -14556,6 +15005,7 @@ async fn weight_checker_route_rejects_invalid_requests_before_engine_calls() {
         json!({"action": "frobnicate"}),
         json!({"action": "compare"}),
         json!({"action": "compare", "baseline": {"k": 1}}),
+        json!({"action": "checksum", "model": "invalid"}),
     ] {
         let (status, _) = post_json(&mut app, "/weight_checker", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -15548,6 +15998,8 @@ fn test_llm_info() -> LlmInfo {
             data_parallel_size: 1,
             enable_expert_parallel: false,
         }),
+        supported_tasks: vec![GenerationTask::Generate.into()],
+        pooling_task: None,
     }
 }
 
@@ -17695,6 +18147,7 @@ async fn access_log_lines(
     let app = build_router(Arc::new(
         AppState::new(vec!["test-model".to_string()], chat)
             .with_api_keys(vec!["secret".to_string()])
+            .expect("hash configured API keys")
             .with_access_log(access_log),
     ));
     let capture = AccessLogCapture::default();

@@ -5,14 +5,13 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import product as iprod
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import torch
 
 from vllm.config import CacheConfig
 from vllm.logger import init_logger
-from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.utils import warmup_rocm_skinny_gemm_workspaces
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
@@ -35,16 +34,13 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCacheMemory,
     KVCacheSpec,
-    KVCacheTensor,
+    KVCacheViews,
     MambaSpec,
     create_kv_cache_views,
     get_block_table_width,
 )
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.cpu.input_batch import InputBatch as CPUInputBatch
-    from vllm.v1.worker.gpu.input_batch import InputBatch as GPUInputBatch
 
 logger = init_logger(__name__)
 
@@ -59,71 +55,6 @@ def raise_if_nan_logits(num_nans_in_logits: Mapping[str, int]) -> None:
         if num_nans > 0
     }
     raise RuntimeError(f"NaNs detected in logits: {corrupted_requests}")
-
-
-NO_LORA_ID = 0
-
-
-class LoraState:
-    def __init__(self, max_num_reqs: int):
-        self.lora_ids = np.zeros(max_num_reqs, dtype=np.int32)
-        self.lora_ids.fill(NO_LORA_ID)
-        # req_id -> lora_request
-        self.lora_requests: dict[str, LoRARequest] = {}
-
-    def add_request(
-        self, req_id: str, req_index: int, lora_request: LoRARequest | None
-    ) -> None:
-        if lora_request is not None:
-            self.lora_requests[req_id] = lora_request
-            self.lora_ids[req_index] = lora_request.lora_int_id
-        else:
-            self.lora_ids[req_index] = NO_LORA_ID
-
-    def remove_request(self, req_id: str) -> None:
-        self.lora_requests.pop(req_id, None)
-
-    def make_lora_inputs(
-        self,
-        req_ids: list[str],
-        idx_mapping: np.ndarray,
-        num_scheduled_tokens: np.ndarray,
-        num_logits: np.ndarray,
-    ) -> tuple[tuple[int, ...], tuple[int, ...], set[LoRARequest]]:
-        lora_ids = self.lora_ids[idx_mapping]
-        # One lm_head id per logits row: 1 + num_drafts rows per request
-        # under spec decode.
-        prompt_lora_mapping = tuple(lora_ids.repeat(num_logits))
-        token_lora_mapping = tuple(lora_ids.repeat(num_scheduled_tokens))
-        active_lora_requests: set[LoRARequest] = self.get_activate_loras(req_ids)
-        return prompt_lora_mapping, token_lora_mapping, active_lora_requests
-
-    def get_activate_loras(self, req_ids: list[str]) -> set[LoRARequest]:
-        active_lora_requests: set[LoRARequest] = set()
-        for req_id in req_ids:
-            lora_request = self.lora_requests.get(req_id)
-            if lora_request is not None:
-                active_lora_requests.add(lora_request)
-        return active_lora_requests
-
-
-def compute_need_sampled_mask(
-    input_batch: "CPUInputBatch | GPUInputBatch",
-) -> np.ndarray | None:
-    """Return a bool array of shape `[input_batch.num_reqs]` marking requests
-    with outputs that might be needed in a subsequent (decode) step.
-    Returns None if no sampled outputs are needed in the requests' next step."""
-    old_computed = input_batch.num_computed_tokens_np
-    prefill_len = input_batch.prefill_len_np
-    # Exclude non-final prefill chunks (they don't produce a sample).
-    need_sampled_mask = old_computed + input_batch.num_scheduled_tokens >= prefill_len
-    if input_batch.max_seq_len_np is not None:
-        # Also exclude final prefill chunks whose single sampled token reaches
-        # the request's length cap.
-        finished_prefill = prefill_len + 1 >= input_batch.max_seq_len_np
-        finished_prefill &= input_batch.is_prefilling_np
-        need_sampled_mask &= ~finished_prefill
-    return need_sampled_mask if need_sampled_mask.any() else None
 
 
 @triton.jit
@@ -385,9 +316,13 @@ class AttentionGroup:
             if builder_cls.requires_block_table_width:
                 builder_kwargs["block_table_width"] = width
         if self.kernel_block_size is not None:
+            pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+            max_num_reqs = vllm_config.scheduler_config.max_num_seqs * (
+                2 if pcp_size > 1 else 1
+            )
             self.kernel_block_table = torch.zeros(
                 num_metadata_builders,
-                vllm_config.scheduler_config.max_num_seqs,
+                max_num_reqs,
                 width,
                 dtype=torch.int32,
                 device=device,
@@ -537,17 +472,6 @@ def groups_with_metadata_builders(
     return [group for group in groups if group.metadata_builders]
 
 
-def build_slot_mappings_by_layer(
-    slot_mappings: torch.Tensor, kv_cache_config: KVCacheConfig
-) -> dict[str, torch.Tensor]:
-    slot_mappings_by_layer: dict[str, torch.Tensor] = {}
-    kv_cache_groups = kv_cache_config.kv_cache_groups
-    for slot_mapping, kv_cache_group in zip(slot_mappings, kv_cache_groups):
-        for layer_name in kv_cache_group.layer_names:
-            slot_mappings_by_layer[layer_name] = slot_mapping
-    return slot_mappings_by_layer
-
-
 def map_kv_caches_to_kernel_blocks(
     kv_caches: dict[str, torch.Tensor], attn_groups: Iterable[AttentionGroup]
 ) -> dict[str, torch.Tensor]:
@@ -680,7 +604,7 @@ def allocate_kv_cache(
     layout: KVCacheLayout,
     kernel_block_sizes: list[int] | None = None,
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, torch.Tensor]:
+) -> KVCacheViews:
     """Allocate the KV cache and view it as `[B, H, N, C]` per layer.
 
     Every KVCacheTensor places its layers in the same backing allocation: layer `l` of
@@ -690,8 +614,15 @@ def allocate_kv_cache(
     allocate replaces the default zeroed backing allocation: it takes the
     size in bytes and returns a one-byte-per-element tensor.
     """
+    segments = kv_cache_config.segments(layout)
+    layer_spans = kv_cache_config.layer_spans(layout)
+    group_kernel_block_sizes = tuple(
+        layer_kernel_block_size(group_id, kernel_block_sizes) or group.block_size
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+    )
     if not kv_cache_config.kv_cache_tensors:
-        return {}
+        memory = KVCacheMemory((), (), segments, layer_spans)
+        return KVCacheViews({}, memory, group_kernel_block_sizes)
 
     sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
     assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
@@ -706,7 +637,9 @@ def allocate_kv_cache(
 
     kv_caches: dict[str, torch.Tensor] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
-        group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+        first_layer = tensor.layers[0]
+        group_id = kv_cache_config.group_id_by_layer[first_layer]
+        spec = kv_cache_config.kv_cache_groups[group_id].kv_cache_specs[first_layer]
         if not spec.has_layer_views:
             kv_caches.update((name, buf) for name in tensor.layers)
             continue
@@ -717,23 +650,11 @@ def allocate_kv_cache(
             kv_cache_config.num_blocks_of(tensor),
             layout,
             tensor,
-            kernel_block_size=layer_kernel_block_size(group_id, kernel_block_sizes),
+            kernel_block_size=group_kernel_block_sizes[group_id],
         )
         kv_caches.update(zip(tensor.layers, views))
-    return kv_caches
-
-
-def layer_spec_for_tensor(
-    kv_cache_config: KVCacheConfig, tensor: KVCacheTensor
-) -> tuple[int, KVCacheSpec]:
-    """Cache group index and per-layer spec of the layers tensor places."""
-    layer_name = tensor.layers[0]
-    group_id, group = next(
-        (group_id, group)
-        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
-        if layer_name in group.layer_names
-    )
-    return group_id, group.kv_cache_specs[layer_name]
+    memory = KVCacheMemory((buf,), ((buf,),), segments, layer_spans)
+    return KVCacheViews(kv_caches, memory, group_kernel_block_sizes)
 
 
 def layer_kernel_block_size(

@@ -71,18 +71,11 @@ class DFlashSpeculator(DraftModelSpeculator):
                 )
             )
             if not draft_uses_eplb:
-                # Apply draft-only settings before validating PCP=1.
                 draft_speculative_config = copy.copy(speculative_config)
                 draft_speculative_config.draft_enable_eplb = False
                 vllm_config = draft_speculative_config.apply_draft_eplb_overrides(
                     vllm_config
                 )
-        vllm_config = copy.copy(vllm_config)
-        vllm_config.parallel_config = replace(
-            vllm_config.parallel_config,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=speculative_config.draft_decode_context_parallel_size,
-        )
         super().__init__(vllm_config, device)
         # The draft may run in its own dtype (see
         # DFlashSpeculatorConfig.resolve_draft_dtype).
@@ -537,9 +530,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
 
     def supports_batch_sharded_draft_logits(self) -> bool:
-        # PCPManager.sync_drafts indexes draft logits by request slot, and
-        # __init__ resets parallel_config.prefill_context_parallel_size to 1
-        # before DraftModelSpeculator._init_draft_logits runs.
+        # PCPManager.sync_drafts indexes draft logits by request slot.
         return not self._has_target_pcp
 
     @torch.inference_mode()

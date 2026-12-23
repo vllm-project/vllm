@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections.abc import Callable, Iterable, Sequence
+from operator import attrgetter
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -33,6 +34,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+_GET_BLOCK_ID = attrgetter("block_id")
 
 
 class BlockHashToBlockMap:
@@ -740,6 +742,10 @@ class BlockPool:
                 block.ref_cnt = 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
+        # Return blocks in ascending block_id order so P/D KV transfers
+        # coalesce contiguous (+1, +1) ranges without changing evicted victims.
+        if len(ret) > 1:
+            ret.sort(key=_GET_BLOCK_ID)
         return ret
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:

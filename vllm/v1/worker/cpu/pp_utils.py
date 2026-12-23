@@ -10,7 +10,6 @@ import torch
 
 from vllm.distributed.parallel_state import get_pp_broadcast_group, get_pp_group
 from vllm.v1.worker.cpu.input_batch import InputBatch
-from vllm.v1.worker.utils import compute_need_sampled_mask
 
 
 @dataclass(slots=True)
@@ -25,6 +24,23 @@ class PendingRecv:
     # Snapshot of slot generation counters at receive time, used to
     # detect requests aborted since then.
     gen_at_receive_np: np.ndarray  # [num_reqs]
+
+
+def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
+    """Return a bool array of shape `[input_batch.num_reqs]` marking requests
+    with outputs that might be needed in a subsequent (decode) step.
+    Returns None if no sampled outputs are needed in the requests' next step."""
+    old_computed = input_batch.num_computed_tokens_np
+    prefill_len = input_batch.prefill_len_np
+    # Exclude non-final prefill chunks (they don't produce a sample).
+    need_sampled_mask = old_computed + input_batch.num_scheduled_tokens >= prefill_len
+    if input_batch.max_seq_len_np is not None:
+        # Also exclude final prefill chunks whose single sampled token reaches
+        # the request's length cap.
+        finished_prefill = prefill_len + 1 >= input_batch.max_seq_len_np
+        finished_prefill &= input_batch.is_prefilling_np
+        need_sampled_mask &= ~finished_prefill
+    return need_sampled_mask if need_sampled_mask.any() else None
 
 
 class PPHandler:

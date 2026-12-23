@@ -33,6 +33,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsMultiModalPruning,
@@ -847,14 +848,6 @@ class NemotronShortcutDummyInputsBuilder(Mistral3DummyInputsBuilder):
 
 
 class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
-    def _apply_prompt_updates_via_text(
-        self, token_ids, mm_prompt_updates, *, encode_segments_separately=False
-    ):
-        # Keep BPE merges across chat text from changing the video header.
-        return super()._apply_prompt_updates_via_text(
-            token_ids, mm_prompt_updates, encode_segments_separately=True
-        )
-
     def _get_cache_missing_items(self, cache, mm_data_items, mm_hashes):
         """Keep the loader metadata of the videos that miss the processor cache.
 
@@ -1178,6 +1171,7 @@ class NemotronShortcutForConditionalGeneration(
     SupportsPP,
     SupportsLoRA,
     IsHybrid,
+    SupportsEagle3,
 ):
     is_non_gated_moe = True
     # Adapters apply to the language model only.
@@ -1352,7 +1346,7 @@ class NemotronShortcutForConditionalGeneration(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.language_model(
             input_ids,
             positions,
