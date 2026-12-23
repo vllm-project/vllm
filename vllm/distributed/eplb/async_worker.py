@@ -189,12 +189,8 @@ def _transfer_cycle(
                     new_physical_to_logical_map.numpy(),
                 )
 
-        # Execute one EPLB layer transfer per model forward pass. Each iteration
-        # of this loop will copy the new set of expert weights into
-        # model_state.expert_buffer, which will be consumed by the main thread in
-        # move_to_workspace.
-        # We sync the rebalanced flag across ranks before each iteration so
-        # all ranks make a coordinated decision to continue or stop.
+        # Vote on the CPU snapshots in the existing stop collective. Even a
+        # rank with no local changes must participate if any peer needs a move.
         transferred_layers = 0
         while layer_idx < num_layers:
             # Preserve the rearrangement epoch and group so stale work joins
@@ -235,7 +231,8 @@ def _transfer_cycle(
                 raise EplbPolicyProcessError(
                     "EPLB policy process failed on at least one rank"
                 ) from policy_error
-            if int(flag[0].item()) != eplb_cpu_group.size():
+            group_size = eplb_cpu_group.size()
+            if int(flag[0].item()) != group_size:
                 log = (
                     logger.debug if state.async_worker_stop.is_set() else logger.warning
                 )
@@ -245,7 +242,7 @@ def _transfer_cycle(
                     ep_rank,
                     layer_idx,
                     int(flag[0].item()),
-                    eplb_cpu_group.size(),
+                    group_size,
                 )
                 if state.ft_reset_epoch == reset_epoch:
                     for cancelled_model in state.model_states.values():
@@ -254,9 +251,9 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
-            if int(flag[2].item()) == 0:
-                # Skip unchanged layers; keep a final-layer sentinel so
-                # _move_to_workspace resets rebalanced cleanly.
+            # Singleton extensions use communicator completion as a lifecycle
+            # hook. Distributed EPLB only needs the final acknowledgement.
+            if group_size > 1 and not flag[2].item():
                 if layer_idx < num_layers - 1:
                     layer_idx += 1
                     continue
@@ -324,7 +321,7 @@ def _transfer_cycle(
             and not state.async_worker_stop.is_set()
         ):
             logger.info(
-                "Async EPLB rearranged %d/%d layers (%d changed) of %s in %.2f s.",
+                "Async EPLB rearranged %d/%d layers (%d transferred) of %s in %.2f s.",
                 layer_idx,
                 num_layers,
                 transferred_layers,

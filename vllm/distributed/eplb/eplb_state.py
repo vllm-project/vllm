@@ -1213,8 +1213,12 @@ class EplbState:
                     old_physical_to_logical_map,
                 )
 
-                skip_rearrange = not is_profile and torch.equal(
-                    new_physical_to_logical_map, old_physical_to_logical_map
+                skip_rearrange = (
+                    not is_profile
+                    and rank_mapping is None
+                    and torch.equal(
+                        new_physical_to_logical_map, old_physical_to_logical_map
+                    )
                 )
                 if (
                     not skip_rearrange
