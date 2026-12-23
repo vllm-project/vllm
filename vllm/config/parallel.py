@@ -220,6 +220,11 @@ class EPLBConfig:
     persistent CPU subprocess per worker. The policy and its CPU inputs must
     be serializable. Synchronous and profiling calls stay in the worker."""
 
+    scale_up_policy: Literal["rebalance", "restore_capacity"] = "rebalance"
+    """Async Elastic EP scale-up placement. The default rebalances from load.
+    "restore_capacity" fills vacant slots without moving existing replicas.
+    Periodic rearrangements always use the configured load-balancing policy."""
+
     policy: EPLBPolicyOption | str | None = None
     """Built-in or platform-defined policy name. None selects the platform default
     ("default" on built-in platforms). Validated by the platform. "lpt_2d"

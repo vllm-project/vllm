@@ -265,6 +265,8 @@ class EplbModelState:
     """
     The communicator for expert weight transfers; None without rebalancing.
     """
+    restore_capacity: bool = False
+    """Fill vacant slots only for the current asynchronous scale-up cycle."""
     pending_result: AsyncEplbLayerResult | None = None
     """
     Set by the async worker after all writes to expert_buffer are done. Consumed
@@ -1282,6 +1284,12 @@ class EplbState:
             else:
                 # Snapshot the windows on the main thread so that the async
                 # worker can read them safely while the main thread runs.
+                eplb_model_state.restore_capacity = (
+                    use_last_expert_load
+                    and rank_mapping is None
+                    and self.parallel_config.eplb_config.scale_up_policy
+                    == "restore_capacity"
+                )
                 eplb_model_state.eplb_stats = _planning_stats(
                     global_expert_load_window.clone(),
                     topology,
