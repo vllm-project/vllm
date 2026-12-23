@@ -742,6 +742,7 @@ async def test_request_reaching_draining_engine_is_retryable():
 
 
 @pytest.mark.asyncio
+@pytest.mark.skip_rust_frontend("runs one API server whatever --api-server-count says")
 async def test_multi_api_server_shutdown():
     """Verify shutdown works with multiple API servers."""
     server_args = [
