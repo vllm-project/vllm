@@ -13,10 +13,11 @@ from vllm.models.hy_v4_flash.configs import (
     HYV4FlashConfig,
 )
 from vllm.platforms import current_platform
+from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm.v1.metrics.reader import Counter
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="Flash adaptive DFly requires NVIDIA"
+    not current_platform.is_cuda(), reason="Adaptive HY4 DFly requires NVIDIA"
 )
 
 
@@ -60,17 +61,24 @@ def _num_verified_tokens(model):
     "kv_cache_dtype,draft_sample_method,engram",
     [("auto", "greedy", True), ("fp8_ds_mla", "probabilistic", False)],
 )
-def test_flash_dfly_adaptive_matches_target(
-    vllm_runner, tmp_path, enable_pickle, kv_cache_dtype, draft_sample_method, engram
+@pytest.mark.parametrize("flash", [False, True], ids=["hy4", "flash"])
+def test_dfly_adaptive_matches_target(
+    vllm_runner,
+    tmp_path,
+    enable_pickle,
+    kv_cache_dtype,
+    draft_sample_method,
+    engram,
+    flash,
 ):
-    """Adaptive DFly must preserve target logits across sparse/SWA graph replays."""
-    config = HYV4FlashConfig(
+    """Adaptive DFly preserves target logits across variable-length graph replays."""
+    config = (HYV4FlashConfig if flash else HYV4Config)(
         vocab_size=128,
         hidden_size=256,
         intermediate_size=512,
         num_hidden_layers=3,
-        num_attention_heads=16,
-        num_key_value_heads=16,
+        num_attention_heads=16 if flash else 32,
+        num_key_value_heads=16 if flash else 32,
         q_lora_rank=128,
         qk_nope_head_dim=128,
         v_head_dim=128,
@@ -78,10 +86,11 @@ def test_flash_dfly_adaptive_matches_target(
         layer_types=[SPARSE_ATTENTION, SPARSE_ATTENTION, SLIDING_ATTENTION],
         mlp_layer_types=["dense"] * 3,
         sliding_window=32,
-        index_topk=128,
+        index_topk=128 if flash else 2048,
+        index_n_heads=16 if flash else 32,
         compressed_indexer_group_topk=32,
         compressed_indexer_candidate_topk=128,
-        engram_layer_ids=[2] if engram else None,
+        engram_layer_ids=[2] if flash and engram else None,
         engram_pad_id=0,
         engram_n_head_per_ngram=2,
         engram_n_embed_per_ngram=16,
@@ -90,7 +99,10 @@ def test_flash_dfly_adaptive_matches_target(
         bos_token_id=1,
         eos_token_id=2,
     )
-    config.architectures = ["HYV4FlashForCausalLM"]
+    if not flash:
+        config.layer_types = [SPARSE_ATTENTION] * 3
+        config.sliding_window = None
+    config.architectures = ["HYV4FlashForCausalLM" if flash else "HYV4ForCausalLM"]
     config.update(
         dict(
             dfly_num_hidden_layers=1,
