@@ -369,32 +369,35 @@ class CPUOffloadingManager(OffloadingManager):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> CommittedHits | None:
-        keys = list(dict.fromkeys(keys))
-        results = [self.lookup(key, req_context) for key in keys]
-        pins = self._commit_pins.pop(req_context.req_id, set())
-        if not keys or LookupResult.MISS in results:
-            # A refused set holds nothing: the request prefills instead.
-            self._drop_refs(pins)
+        if not keys:
+            self._release_commit_pins(req_context.req_id)
             return None
-        # A key the re-commit dropped needs no protection.
-        self._drop_refs(pins.difference(keys))
-        pins.intersection_update(keys)
-        # A pending chunk is not evictable before its store lands.
-        to_pin = [
-            key
-            for key, result in zip(keys, results)
-            if result is LookupResult.HIT and key not in pins
-        ]
-        if to_pin:
-            # A pin is not a request access; prepare_load records that.
-            self._prepare_load(to_pin, {}, req_context, record_access=False)
-            pins.update(to_pin)
-        if pins:
-            self._commit_pins[req_context.req_id] = pins
-        return CommittedHits(
-            dict.fromkeys(keys, CacheHitSource.HOST),
-            readable=all(result is LookupResult.HIT for result in results),
-        )
+
+        sources = dict.fromkeys(keys, CacheHitSource.HOST)
+        ready: dict[OffloadKey, ChunkStatus] = {}
+        for key in sources:
+            chunk = self._policy.get(key)
+            if chunk is None or chunk.invalidated:
+                self._release_commit_pins(req_context.req_id)
+                return None
+            if chunk.is_ready:
+                ready[key] = chunk
+
+        pins = self._commit_pins.pop(req_context.req_id, set())
+        self._drop_refs(pins.difference(ready))
+        for key, chunk in ready.items():
+            if key not in pins:
+                self._pin(key, chunk)
+        if ready:
+            self._commit_pins[req_context.req_id] = set(ready)
+        return CommittedHits(sources, readable=len(ready) == len(sources))
+
+    def _pin(self, key: OffloadKey, chunk: ChunkStatus) -> None:
+        if chunk.ref_cnt == 0:
+            self._policy.mark_non_evictable(key)
+            self._num_evictable_cache_chunks -= 1
+            assert self._num_evictable_cache_chunks >= 0
+        chunk.ref_cnt += 1
 
     def _release_commit_pins(self, req_id: str) -> None:
         """Release every chunk the request's commit holds."""
@@ -412,7 +415,6 @@ class CPUOffloadingManager(OffloadingManager):
         spec = self._prepare_load(
             keys, key_positions(keys, positions), req_context, record_access=True
         )
-        # The load holds its own references now, so the commit's can go.
         self._release_commit_pins(req_context.req_id)
         return spec
 
@@ -424,6 +426,7 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         record_access: bool,
     ) -> LoadStoreSpec:
+        pins = self._commit_pins.get(req_context.req_id) if record_access else None
         chunks = []
         for key in keys:
             chunk = self._policy.get(key)
@@ -431,11 +434,10 @@ class CPUOffloadingManager(OffloadingManager):
             assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
             if record_access:
                 self._mark_demand(chunk, monotonic())
-            if chunk.ref_cnt == 0:
-                self._policy.mark_non_evictable(key)
-                self._num_evictable_cache_chunks -= 1  # ref_cnt 0 -> 1
-                assert self._num_evictable_cache_chunks >= 0
-            chunk.ref_cnt += 1
+            if pins and key in pins:
+                pins.remove(key)
+            else:
+                self._pin(key, chunk)
             chunks.append(chunk)
         if record_access:
             self._record_request_cache_access(

@@ -700,6 +700,30 @@ def test_commit_pins_last_until_the_plan_ends(end_plan):
     assert manager.is_evictable(key) is True
 
 
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_commit_pins_pass_to_a_partial_load(policy):
+    class CountingManager(CPUOffloadingManager):
+        specs = 0
+
+        def _get_load_store_spec(self, keys, chunks):
+            self.specs += 1
+            return super()._get_load_store_spec(keys, chunks)
+
+    manager = CountingManager(num_chunks=4, cache_policy=policy)
+    kept, dropped, extra = to_keys([1, 2, 3])
+    _store_ready(manager, [kept, dropped, extra])
+    ctx = make_req_context("reader")
+    before = manager.specs
+    assert manager.commit_hits([kept, dropped], [16, 32], ctx) is not None
+    loaded = [kept, extra, kept]
+    verify_load_output(manager.prepare_load(loaded, [16, 48, 16], ctx), [0, 2, 0])
+    assert manager.is_evictable(dropped)
+    assert not manager.is_evictable(kept)
+    manager.complete_load(loaded, ctx)
+    assert manager.is_evictable(kept) and manager.is_evictable(extra)
+    assert manager.specs == before + 1
+
+
 def test_commit_pins_follow_a_repeat_commit():
     """A repeat commit releases the keys it drops and pins a kept key once; a
     chunk still being stored is pinned by the first commit after it lands."""

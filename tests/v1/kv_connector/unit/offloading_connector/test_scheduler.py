@@ -3037,6 +3037,30 @@ def _record_key_reports(manager: OffloadingManager) -> list[Any]:
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("external_tokens", [16, 32])
+def test_cpu_load_reuses_committed_keys(external_tokens: int):
+    manager = CPUOffloadingManager(num_chunks=4)
+    scheduler, request, status, keys = _make_connector_over(manager)
+    producer = ReqContext("producer")
+    positions = [16, 32, 48]
+    trigger = StoreTrigger.ON_COMPUTE
+    assert manager.prepare_store(keys, positions, producer, trigger=trigger) is not None
+    manager.complete_store(keys, positions, producer, trigger=trigger)
+
+    assert scheduler.get_num_new_matched_tokens(request, 16)[0] == 32
+    plan = status.committed_plan
+    assert plan is not None
+    blocks = KVCacheBlocks(([KVCacheBlock(i) for i in (1, 2, 3)],))
+    scheduler.update_state_after_alloc(request, blocks, external_tokens)
+
+    assert status.num_reported_hashes == 0
+    loaded = [key for _, _, key in status.load_key_ranges]
+    assert loaded == keys[1 : 1 + external_tokens // 16]
+    if external_tokens == 32:
+        assert loaded[0] is plan.keys[0]
+
+
+@pytest.mark.cpu_test
 def test_gpu_hit_keys_are_reported_once_before_a_waiting_load():
     """The manager gets the keys of the GPU prefix, which the load leaves out,
     and committing the waiting plan again does not repeat any key."""
