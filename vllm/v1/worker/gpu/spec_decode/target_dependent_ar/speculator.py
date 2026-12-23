@@ -171,6 +171,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             last_sampled,
             next_prefill_tokens,
             self.max_num_reqs,
+            input_vocab_size=None if self.supports_mm_inputs else self.vocab_size,
         )
 
         if self.pcp_manager is not None:
@@ -457,6 +458,7 @@ def _prepare_prefill_inputs_kernel(
     query_start_loc_ptr,
     seq_lens_ptr,
     max_num_reqs,
+    INPUT_VOCAB_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
@@ -480,11 +482,20 @@ def _prepare_prefill_inputs_kernel(
         # Get the next prefill token.
         next_token = tl.load(next_prefill_tokens_ptr + req_state_idx)
 
+    if INPUT_VOCAB_SIZE is not None:
+        next_token = tl.where(
+            (next_token >= 0) & (next_token < INPUT_VOCAB_SIZE), next_token, 0
+        )
+
     # Shift target_input_ids by one.
     for i in range(1, query_len, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
         mask = block < query_len
         input_ids = tl.load(target_input_ids_ptr + query_start + block, mask=mask)
+        if INPUT_VOCAB_SIZE is not None:
+            input_ids = tl.where(
+                (input_ids >= 0) & (input_ids < INPUT_VOCAB_SIZE), input_ids, 0
+            )
         tl.store(draft_input_ids_ptr + query_start + block - 1, input_ids, mask=mask)
 
     last_token_index = query_start + query_len - 1
@@ -537,6 +548,8 @@ def prepare_prefill_inputs(
     # [max_num_reqs]
     next_prefill_tokens: torch.Tensor,
     max_num_reqs,
+    *,
+    input_vocab_size: int | None = None,
 ) -> torch.Tensor:
     num_reqs = input_batch.num_reqs
     _prepare_prefill_inputs_kernel[(num_reqs,)](
@@ -556,6 +569,7 @@ def prepare_prefill_inputs(
         input_batch.query_start_loc,
         input_batch.seq_lens,
         max_num_reqs,
+        INPUT_VOCAB_SIZE=input_vocab_size,
         BLOCK_SIZE=1024,
     )
     return last_token_indices
