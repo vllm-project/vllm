@@ -238,10 +238,11 @@ def _replay_mixer(
     name = f"model.layers.0.{prefix}"
     mixer = _mixer(True, name, heads, g_clamp)
     _load(mixer, weights)
-    mixer.kv_cache = _page(1 + batch, heads)
-    assert mixer.gdp_replay_trackers is not None
-    mixer.gdp_replay_trackers.bind(mixer.kv_cache.conv)
-    mixer.gdp_replay_trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
+    mixer.kv_cache = tuple(_page(1 + batch, heads))
+    trackers = mixer.gdp_replay_trackers
+    assert trackers is not None
+    page = trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
+    trackers.bind(page.conv)
     return mixer
 
 
