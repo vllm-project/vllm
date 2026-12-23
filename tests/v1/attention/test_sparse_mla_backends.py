@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.attention.test_mla_backends import (
     BATCH_SPECS,
     BatchSpec,
@@ -32,13 +33,20 @@ from vllm.config import (
     CUDAGraphMode,
     HiSparseConfig,
     SpeculativeConfig,
-    VllmConfig,
     set_current_vllm_config,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+    HiSparseConnectorMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
     HiSparseConnectorWorker,
+    _uniform_decode_step_shape,
 )
-from vllm.forward_context import set_forward_context
+from vllm.forward_context import (
+    ForwardContext,
+    override_forward_context,
+    set_forward_context,
+)
 from vllm.model_executor.layers.attention import mla_attention
 from vllm.model_executor.layers.attention import (
     sparse_mla_attention as sparse_mla_module,
@@ -276,6 +284,9 @@ ROCM_GFX950_TESTS = {
     "test_hisparse_staged_prefill_cache_backs_min_attention_rows",
     "test_hisparse_resolve_residency_preserves_rows_across_eviction",
     "test_hisparse_rplru_retains_reused_rows_through_one_off_flood",
+    "test_hisparse_rplru_initial_age_boundary",
+    "test_hisparse_rplru_microbatch_reorder_and_takeover",
+    "test_hisparse_rplru_takeover_with_partial_prefix",
     "test_hisparse_rplru_step_advances_once_per_forward",
     "test_hisparse_rplru_step_advances_per_microbatch",
     "test_hisparse_rplru_reader_sharing_owner_state_does_not_advance_step",
@@ -3473,7 +3484,7 @@ def test_hisparse_speculative_rows_resolve_host_misses_consistently(
 
 
 @requires_hisparse_ops
-def test_hisparse_microbatches_resolve_their_own_requests(monkeypatch):
+def test_hisparse_microbatches_resolve_their_own_requests():
     """Each DBO microbatch numbers its requests from zero over tables and swap
     rows the whole step shares.
 
@@ -3497,7 +3508,7 @@ def test_hisparse_microbatches_resolve_their_own_requests(monkeypatch):
     cache.all_context_pages_on_device = False
     block_table = torch.tensor([[1], [2]], dtype=torch.int32, device=device)
     topk = torch.tensor([[3, 7]], dtype=torch.int32, device=device)
-    hot_indices = _resolve_hisparse_microbatches(monkeypatch, cache, block_table, topk)
+    hot_indices = _resolve_hisparse_microbatches(cache, block_table, topk)
 
     hot_rows = runtime.hot.attention_cache.reshape(-1, row_width)
     for request, indices in enumerate(hot_indices):
@@ -3508,41 +3519,39 @@ def test_hisparse_microbatches_resolve_their_own_requests(monkeypatch):
         )
 
 
-def _resolve_hisparse_microbatches(monkeypatch, cache, block_table, topk):
+def _resolve_hisparse_microbatches(cache, block_table, topk):
     import threading
 
-    from vllm.v1.worker import ubatching
+    from vllm.v1.worker.ubatching import make_ubatch_contexts
 
-    device = topk.device
-    monkeypatch.setattr(
-        ubatching,
-        "_CURRENT_CONTEXTS",
-        [SimpleNamespace(id=i, token_offset=i, request_offset=i) for i in range(2)],
+    num_tokens = topk.shape[0]
+    step = _uniform_decode_step_shape(num_tokens, 1, topk.device)
+    contexts = make_ubatch_contexts(
+        num_micro_batches=2,
+        compute_stream=current_stream(),
+        comm_stream=current_stream(),
+        forward_contexts=[ForwardContext({}, {}, {}) for _ in range(2)],
+        ready_barrier=threading.Barrier(1, timeout=5),
+        token_offsets=[0, num_tokens],
+        request_offsets=[0, 1],
     )
 
     hot_indices = []
-    for ubatch_id in range(2):
-        monkeypatch.setitem(
-            ubatching._THREAD_ID_TO_CONTEXT, threading.get_ident(), ubatch_id
-        )
-        cache.prepare_group_for_batch(
-            SimpleNamespace(
-                num_actual_tokens=1,
-                num_decode_tokens=1,
-                num_reqs=1,
-                max_query_len=1,
-                req_id_per_token=torch.zeros(1, dtype=torch.int32, device=device),
-            )
-        )
-        result = cache.resolve_residency(
-            req_id_per_token=torch.zeros(1, dtype=torch.int32, device=device),
-            block_table=block_table,
-            logical_topk_indices=topk.clone(),
-            block_size=cache.runtime.hot.block_size,
-            num_valid_rows=_valid_rows(1),
-        )
-        assert isinstance(result, torch.Tensor)
-        hot_indices.append(result)
+    with override_forward_context(None):
+        contexts[0].cpu_wait_event.set()
+        for context in contexts:
+            assert context.cpu_wait_event.is_set()
+            with context:
+                cache.prepare_group_for_batch(step)
+                result = cache.resolve_residency(
+                    req_id_per_token=step.req_id_per_token,
+                    block_table=block_table,
+                    logical_topk_indices=topk.clone(),
+                    block_size=cache.runtime.hot.block_size,
+                    num_valid_rows=_valid_rows(num_tokens),
+                )
+                assert isinstance(result, torch.Tensor)
+                hot_indices.append(result)
     torch.accelerator.synchronize()
     return hot_indices
 
@@ -3976,6 +3985,13 @@ def test_hisparse_rplru_retains_reused_rows_through_one_off_flood():
 
 
 @requires_hisparse_ops
+def test_hisparse_rplru_initial_age_boundary():
+    """At step 4, a new load ties the step-2 hits at age 2 and is older at 3."""
+    assert _run_rplru_scan_scenario("rplru", 2)[-1] == (0, 8)
+    assert _run_rplru_scan_scenario("rplru", 3)[-1] == (8, 0)
+
+
+@requires_hisparse_ops
 def test_hisparse_rplru_zero_initial_age_matches_lru():
     """rplru_initial_age=0 reproduces LRU hit/miss behavior exactly."""
     assert _run_rplru_scan_scenario("rplru", 0) == _run_rplru_scan_scenario("lru", 8)
@@ -4009,7 +4025,7 @@ def _make_rplru_cache(max_num_reqs=1):
 
 def _resolve_rplru(cache, positions, req_ids, block_table):
     topk = torch.tensor([positions], dtype=torch.int32, device=DEVICE_TYPE)
-    cache.resolve_residency(
+    result = cache.resolve_residency(
         req_id_per_token=req_ids,
         block_table=block_table,
         logical_topk_indices=topk,
@@ -4017,6 +4033,7 @@ def _resolve_rplru(cache, positions, req_ids, block_table):
         num_valid_rows=_valid_rows(req_ids.numel()),
     )
     torch.accelerator.synchronize()
+    return result
 
 
 @requires_hisparse_ops
@@ -4038,7 +4055,7 @@ def test_hisparse_rplru_step_advances_once_per_forward():
 
 
 @requires_hisparse_ops
-def test_hisparse_rplru_step_advances_per_microbatch(monkeypatch):
+def test_hisparse_rplru_step_advances_per_microbatch():
     """Each microbatch advances its own clock and detects state row reuse."""
     cache, _, block_table = _make_rplru_cache(max_num_reqs=2)
     group = cache.runtime.index_group
@@ -4050,12 +4067,12 @@ def test_hisparse_rplru_step_advances_per_microbatch(monkeypatch):
     assert group.state_request_hashes is not None
 
     for step in range(1, 4):
-        _resolve_hisparse_microbatches(monkeypatch, cache, block_table, topk)
+        _resolve_hisparse_microbatches(cache, block_table, topk)
         assert group.request_steps.tolist() == [step, step]
         assert group.state_request_hashes.tolist() == [7, 9]
 
     hashes[1] = 11
-    _resolve_hisparse_microbatches(monkeypatch, cache, block_table, topk)
+    _resolve_hisparse_microbatches(cache, block_table, topk)
     assert group.request_steps.tolist() == [4, 1]
     assert group.state_request_hashes.tolist() == [7, 11]
 
@@ -4134,6 +4151,34 @@ def test_hisparse_rplru_takeover_resets_state_row():
 
 
 @requires_hisparse_ops
+def test_hisparse_rplru_takeover_with_partial_prefix():
+    """Reset a full buffer's priorities while keeping shared prefix hits."""
+    cache, req_ids, block_table = _make_rplru_cache()
+    runtime = cache.runtime
+    group = runtime.index_group
+    runtime.request_hashes = torch.tensor([7], dtype=torch.int64, device=runtime.device)
+    for start in (0, 8):
+        runtime.begin_forward()
+        _resolve_rplru(cache, list(range(start, start + 8)), req_ids, block_table)
+
+    priorities = group.slot_priorities
+    assert priorities is not None
+    reset_priority = torch.iinfo(torch.int32).min
+    assert (priorities != reset_priority).all()
+    hits, misses = group.swap_stats.tolist()
+
+    runtime.request_hashes.fill_(9)
+    runtime.begin_forward()
+    positions = [0, 1, 2, 3, 64, 65, 66, 67]
+    indices = _resolve_rplru(cache, positions, req_ids, block_table)[0].long()
+    assert group.swap_stats.tolist() == [hits + 4, misses + 4]
+    assert priorities[0, indices].tolist() == [1] * 4 + [-7] * 4
+    assert (priorities == reset_priority).sum() == 8
+    hot = runtime.hot.attention_cache.reshape(-1, 8)
+    assert torch.equal(hot[indices].cpu(), runtime.host_cache[64:][positions])
+
+
+@requires_hisparse_ops
 def test_hisparse_rplru_absent_step_does_not_reset_state_row():
     """An unscheduled request keeps its clock and priorities."""
     cache, req_ids, block_table = _make_rplru_cache()
@@ -4159,6 +4204,56 @@ def test_hisparse_rplru_absent_step_does_not_reset_state_row():
     assert (group.slot_priorities >= priorities_before).all()
 
 
+def _make_rplru_worker(cache):
+    runtime = cache.runtime
+    cache.view = runtime.hot
+    cache.slot_mapping = torch.full(
+        (runtime.max_swap_rows,), -1, dtype=torch.int64, device=runtime.device
+    )
+    cache.mirror_slot_mapping = torch.full_like(cache.slot_mapping, -1)
+    hisparse_runtime.initialize_hisparse_runtime_buffers([cache], max_num_reqs=2)
+    worker = HiSparseConnectorWorker(
+        create_test_vllm_config(),
+        KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[]),
+    )
+    worker.initialize([cache], ["layer"], 2, 3, runtime.device, pinned_host_pools=[])
+    return worker
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_microbatch_reorder_and_takeover():
+    """Clocks follow requests across batch reordering and reset only on takeover."""
+    cache, _, block_table = _make_rplru_cache(max_num_reqs=2)
+    worker = _make_rplru_worker(cache)
+    runtime = cache.runtime
+    steps = runtime.index_group.request_steps
+    assert steps is not None
+    metadata = HiSparseConnectorMetadata(None, (), (), {}, False, {})
+    hot_blocks = runtime.hot_block_table.clone()
+    host_blocks = block_table.view(2, 1)
+    topk = torch.arange(16, dtype=torch.int32, device=runtime.device).view(2, 8)
+    hot = runtime.hot.attention_cache.reshape(-1, 8)
+
+    # C reuses B's prefix and state row, but starts its own clock.
+    for names, rows, expected in [
+        (["A", "B"], [0, 1], [1, 1]),
+        (["B", "A"], [1, 0], [2, 2]),
+        (["C", "A"], [1, 0], [3, 1]),
+        (["A", "C"], [0, 1], [4, 2]),
+    ]:
+        states = torch.tensor(rows, dtype=torch.int32, device=runtime.device)
+        worker.start_step(metadata, states, names, num_tokens=4)
+        worker.prepare_forward(None, num_tokens=4, num_reqs=2)
+        runtime.hot_block_table.copy_(hot_blocks[rows])
+        indices = _resolve_hisparse_microbatches(cache, host_blocks[rows], topk)
+        worker.finish_forward()
+
+        assert steps.tolist() == expected
+        for row, result in zip(rows, indices, strict=True):
+            host_rows = (row + 1) * 64 + topk.cpu()
+            assert torch.equal(hot[result.long()].cpu(), runtime.host_cache[host_rows])
+
+
 @requires_hisparse_ops
 def test_hisparse_rplru_request_hashes_drive_takeover():
     """Request hashes survive batch churn and detect a reused state row."""
@@ -4166,14 +4261,7 @@ def test_hisparse_rplru_request_hashes_drive_takeover():
     block_table = block_table.view(2, 1)
     runtime = cache.runtime
     group = runtime.index_group
-    cache.view = runtime.hot
-    cache.slot_mapping = req_ids
-    hisparse_runtime.initialize_hisparse_runtime_buffers([cache], max_num_reqs=2)
-    worker = HiSparseConnectorWorker(
-        VllmConfig(),
-        KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[]),
-    )
-    worker.initialize([cache], ["layer"], 2, 3, runtime.device, pinned_host_pools=[])
+    worker = _make_rplru_worker(cache)
     worker.set_request_state_indices(
         torch.tensor([1, 0], dtype=torch.int32, device=runtime.device)
     )
