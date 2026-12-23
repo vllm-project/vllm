@@ -537,6 +537,18 @@ def _topk_topp_sample_fake(
     return
 
 
+def _topk_topp_filter_impl(
+    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+) -> None:
+    torch.ops._xpu_C.topk_topp_filter_(logits, k, p)
+
+
+def _topk_topp_filter_fake(
+    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+) -> None:
+    return
+
+
 def _xpu_deepseek_fused_indexer_q_rope_fp8_impl(
     index_q: torch.Tensor,
     positions: torch.Tensor,
@@ -1499,6 +1511,13 @@ class xpu_ops:
                 op_name="xpu_topk_topp_sampler",
                 op_func=_topk_topp_sample_impl,
                 fake_impl=_topk_topp_sample_fake,
+            )
+
+            direct_register_custom_op(
+                op_name="xpu_topk_topp_filter",
+                op_func=_topk_topp_filter_impl,
+                mutates_args=["logits"],
+                fake_impl=_topk_topp_filter_fake,
             )
 
             direct_register_custom_op(
