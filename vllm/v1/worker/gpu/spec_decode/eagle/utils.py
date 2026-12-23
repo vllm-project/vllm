@@ -6,6 +6,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig, replace
 from vllm.config.quantization import QuantSpec
 from vllm.lora.layers.base import BaseLayerWithLoRA
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
 )
@@ -52,6 +53,10 @@ def share_target_lm_head(
     """Install the target lm_head, or its quantized copy, on a drafter that
     shares it. Returns the installed head, or None if the drafter keeps its own.
     """
+    if quantization is not None:
+        for module in draft_model.modules():
+            if isinstance(module, LogitsProcessor):
+                module.allow_quantized_head = True
     if quantization is not None and getattr(
         draft_model, "quantizes_own_lm_head", False
     ):
