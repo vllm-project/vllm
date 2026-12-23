@@ -105,28 +105,20 @@ def test_aiter_unified_attention_uses_dedicated_metadata_builder():
     )
 
 
-def test_rocm_backends_do_not_support_mm_prefix():
-    """Regression test: ROCm backends must not claim mm_prefix support.
+def test_rocm_attn_does_not_support_mm_prefix():
+    """Regression test: ROCM_ATTN must not claim mm_prefix support.
 
-    If they do, prefix-LM multimodal models that attend vision tokens
+    If it does, prefix-LM multimodal models that attend vision tokens
     bidirectionally (e.g. Gemma3 4B) will use bidirectional attention
     via the ROCm backend instead of falling back to Triton, producing
     incorrect results. Remove this test only if support is properly added.
     """
-    from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
-        RocmAiterUnifiedAttentionBackend,
-    )
     from vllm.v1.attention.backends.rocm_attn import RocmAttentionBackend
 
     assert not RocmAttentionBackend.supports_mm_prefix(), (
         "RocmAttentionBackend does not support mm_prefix — "
         "defer to Triton unified attention instead for now"
         "See https://github.com/vllm-project/vllm/issues/48172"
-    )
-    assert not RocmAiterUnifiedAttentionBackend.supports_mm_prefix(), (
-        "RocmAiterUnifiedAttentionBackend does not support mm_prefix — "
-        "defer to Triton unified attention instead for now"
-        "See https://github.com/ROCm/aiter/issues/4168"
     )
 
 
@@ -1154,6 +1146,30 @@ def test_auto_selection_for_kv_connector(
         )
 
     assert backend_path == expected_backend.get_path()
+
+
+def test_auto_selection_keeps_mm_prefix_layers_on_triton_attn(
+    mock_vllm_config, mock_get_cdna_version
+):
+    """Image-mask layers are not auto-routed to unified attn, even with AITER found."""
+    from vllm.platforms.rocm import RocmPlatform
+
+    with patch("vllm._aiter_ops.is_aiter_found_and_supported", return_value=True):
+        backend_path = RocmPlatform.get_attn_backend_cls(
+            selected_backend=None,
+            attn_selector_config=AttentionSelectorConfig(
+                head_size=256,
+                dtype=torch.bfloat16,
+                kv_cache_dtype="auto",
+                block_size=16,
+                use_mla=False,
+                has_sink=False,
+                use_sparse=False,
+                use_mm_prefix=True,
+            ),
+        )
+
+    assert backend_path == AttentionBackendEnum.TRITON_ATTN.get_path()
 
 
 def test_unified_attn_prefers_block_contiguous_layout():
