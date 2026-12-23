@@ -226,4 +226,5 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             key_chunks,
             store_output,
             sink,
+            write_candidate_block_ids=sink.write_candidate_block_ids,
         )
