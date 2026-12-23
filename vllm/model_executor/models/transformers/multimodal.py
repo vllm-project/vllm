@@ -825,6 +825,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             keep_on_cpu = key == "padding_mask"
             return MultiModalFieldConfig.batched(modality, keep_on_cpu=keep_on_cpu)
 
+        # `num_image_patches` only counts the global views, not the crops
+        if key == "pixel_values_local":
+            sizes = torch.as_tensor(hf_inputs["num_local_patches"])
+
         total = int(sizes.sum())
         dim = self._get_slice_dim(data, total)
         if modality != "video":
@@ -1571,6 +1575,11 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
             return None
 
         kwargs.pop("num_image_patches")
+        # Transformers takes `None`, not an empty tensor, if no image has crops
+        # TODO: Remove once the minimum Transformers version accepts an empty tensor
+        crops = kwargs.get("pixel_values_local")
+        if crops is not None and len(crops) == 0:
+            del kwargs["pixel_values_local"]
         return self._process_vision_input(
             "image", pixel_values, kwargs.pop("num_image_tokens"), **kwargs
         )
