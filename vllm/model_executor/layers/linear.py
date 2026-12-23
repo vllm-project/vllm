@@ -10,11 +10,7 @@ import torch
 from torch.nn.parameter import Parameter
 
 import vllm.envs as envs
-from vllm.config import (
-    ParallelConfig,
-    get_current_vllm_config,
-    get_current_vllm_config_or_none,
-)
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
@@ -670,25 +666,6 @@ class DCPGroupColumnParallelLinear(ColumnParallelLinear):
     `forward` returns the group's full head set. `_local_view`
     extracts this rank's TP shard for prefill.
     """
-
-    @classmethod
-    def get_layer_cls(
-        cls, parallel_config: ParallelConfig, *, cuda_only: bool = False
-    ) -> type[ColumnParallelLinear]:
-        # The env var predates the config field and still wins if set explicitly.
-        qrep = (
-            envs.VLLM_DCP_Q_REPLICATE
-            if envs.is_set("VLLM_DCP_Q_REPLICATE")
-            else parallel_config.dcp_q_replicate
-        )
-        if (
-            qrep
-            and parallel_config.decode_context_parallel_size > 1
-            and parallel_config.prefill_context_parallel_size == 1
-            and (not cuda_only or current_platform.is_cuda())
-        ):
-            return cls
-        return ColumnParallelLinear
 
     def __init__(self, *args, **kwargs):
         dcp_world_size = (
