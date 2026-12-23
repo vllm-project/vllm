@@ -120,6 +120,7 @@ def test_cpu_kv_connector_preserves_transfer_phase_order(
     input_batch = _input_batch()
     attn_metadata = {"layer": object()}
 
+    connector.handle_preemptions(scheduler_output)
     connector.pre_forward(scheduler_output, input_batch, attn_metadata)
     connector.finish_forward()
     output = connector.post_forward({"finished"})
@@ -149,7 +150,9 @@ def test_cpu_kv_connector_preserves_transfer_phase_order(
     assert output.failed_recving == {"failed"}
     assert output.invalid_block_ids == {7}
 
-    connector.no_forward(_scheduler_output(False))
+    empty_step = _scheduler_output(False)
+    connector.handle_preemptions(empty_step)
+    connector.no_forward(empty_step)
     assert backend.load_calls[-1] == (forward_context, {})
 
 
@@ -160,6 +163,7 @@ def test_cpu_kv_connector_empty_step_does_not_reuse_batch_inputs(
     connector, backend, forward_context = _make_connector(monkeypatch, events)
     scheduler_output = _scheduler_output(False)
 
+    connector.handle_preemptions(scheduler_output)
     output = connector.no_forward(scheduler_output)
 
     assert events == [
