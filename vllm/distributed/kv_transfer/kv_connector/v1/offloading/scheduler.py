@@ -37,12 +37,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _TransferMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.prefetch import (
-    PREFETCH_REQ_ID,
-    PrefetchHint,
-    PrefetchPlan,
     decode_prefetch_hashes,
     plan_prefetch,
-    truncate_plan,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     CommittedLoadPlan,
@@ -444,11 +440,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._draining_req_ids: set[ReqId] = set()
         # Prefetch hints name chunks to bring into the primary tier ahead of
         # the request that will hit them. Queued hints wait here until a step
-        # drains them; open ones are keyed by their own request id.
+        # hands them to the manager, which owns the job from then on.
         self._pending_prefetch_hints: list[tuple[bytes, ...]] = []
-        self._prefetch_hints: dict[str, PrefetchHint] = {}
-        self._retry_prefetch_hints: dict[str, PrefetchHint] = {}
-        self._prefetch_seq = 0  # Unique per hint: see PREFETCH_REQ_ID.
 
         # block_id -> pending store job_ids. Used to track jobs that need
         # flushing in case a block is re-allocated by the KV cache manager.
@@ -2647,8 +2640,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             bool(self._job_statuses)
             or bool(self._reset_fence)
             or bool(self._pending_prefetch_hints)
-            or bool(self._retry_prefetch_hints)
-            or bool(self._prefetch_hints)
             or self._manager_results.pending
         )
 
@@ -2821,107 +2812,34 @@ class OffloadingConnectorScheduler(OffloadingParent):
         with self._manager_locked():
             self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
-    def _drain_prefetch_hints(self) -> None:
-        """Settle the open hints, then commit the queued ones.
+    def _prefetch_load_window(self, group_idx: int, num_tokens: int) -> int | None:
+        """Trailing chunks of the group a load ending at `num_tokens` reads."""
+        group_config = self._group_configs_by_id[group_idx]
+        return group_config.load_window_size_in_chunks(num_tokens)
 
-        Runs inside a step's metadata build, so promotions queued here are
-        submitted to their tiers at the end of the same step.
+    def _drain_prefetch_hints(self) -> None:
+        """Hand the queued hints to the manager.
+
+        Runs inside a step's metadata build, so promotions the manager queues
+        are submitted to their tiers at the end of the same step.
         """
-        self._settle_prefetch_hints()
         hints, self._pending_prefetch_hints = self._pending_prefetch_hints, []
         if not self._offloading_enabled:
             return
         for hashes in hints:
-            self._start_prefetch_hint(hashes)
-        for hint_id, hint in list(self._retry_prefetch_hints.items()):
-            if self._try_prefetch_hint(hint):
-                del self._retry_prefetch_hints[hint_id]
-
-    def _settle_prefetch_hints(self) -> None:
-        """Finish a hint whose outcome is known: every key readable, or one gone.
-
-        A hint stays open only while a chunk of its plan is on its way into the
-        primary tier; finishing it releases whatever the manager holds for it.
-        """
-        for hint_id, hint in list(self._prefetch_hints.items()):
-            keys, _ = hint.plan.commits()
-            results = [self.manager.lookup(key, hint.req_context) for key in keys]
-            if any(result is LookupResult.MISS for result in results) or all(
-                result is LookupResult.HIT for result in results
-            ):
-                del self._prefetch_hints[hint_id]
-                self.manager.on_request_finished(hint.req_context)
-
-    def _start_prefetch_hint(self, hashes: tuple[bytes, ...]) -> None:
-        """Commit one hint's chunks under a context of its own.
-
-        Committing is all a hint does: the manager promotes the chunks it has
-        to promote into the primary tier and keeps them readable while the
-        hint's plan is open. The request that follows loads through the
-        ordinary path and finds them resident.
-        """
-        plan = plan_prefetch(
-            hashes,
-            tokens_per_hash=self.config.tokens_per_hash,
-            hashes_per_chunk={
-                group_idx: config.hashes_per_chunk
-                for group_idx, config in self._group_configs_by_id.items()
-            },
-        )
-        if plan is None:
-            logger.debug("Prefetch declined: the hint names no whole chunk")
-            return
-        self._prefetch_seq += 1
-        req_context = ReqContext(req_id=f"{PREFETCH_REQ_ID}-{self._prefetch_seq}")
-        self.manager.on_new_request(req_context)
-        hint = PrefetchHint(plan=plan, req_context=req_context)
-        if not self._try_prefetch_hint(hint):
-            self._retry_prefetch_hints[req_context.req_id] = hint
-
-    def _try_prefetch_hint(self, hint: PrefetchHint) -> bool:
-        """Commit the part of `hint` the tiers can serve; False while looking up.
-
-        A hint whose lookups have not converged keeps its context open and is
-        tried again on the next step, so a secondary tier that answers
-        asynchronously does not decline the hint before it has answered.
-        """
-        req_context = hint.req_context
-        plan, converged = self._servable_prefix(hint.plan, req_context)
-        if not converged:
-            return False
-        committed = None
-        if plan is not None:
-            committed = self.manager.commit_hits(*plan.commits(), req_context)
-            if committed is None:
-                logger.debug("Prefetch declined: the manager will not commit")
-        if committed is None or committed.readable:
-            self.manager.on_request_finished(req_context)
-        else:
-            self._prefetch_hints[req_context.req_id] = PrefetchHint(plan, req_context)
-        return True
-
-    def _servable_prefix(
-        self, plan: PrefetchPlan, req_context: ReqContext
-    ) -> tuple[PrefetchPlan | None, bool]:
-        """The leading chunks of `plan` every group can serve now.
-
-        A hint may name a longer prefix than the tiers hold; the part they have
-        is committed, rather than declining the hint whole. A RETRY leaves the
-        answer unknown: the second value is False and the hint is tried again
-        on a later step instead of committing a prefix that may be too short.
-        """
-        num_hashes = plan.num_hashes
-        for group_idx, keys in plan.keys_by_group.items():
-            stride = plan.hashes_per_chunk[group_idx]
-            for chunk, key in enumerate(keys):
-                result = self.manager.lookup(key, req_context)
-                if result is LookupResult.RETRY:
-                    return None, False
-                if result in (LookupResult.HIT, LookupResult.HIT_PENDING):
-                    continue
-                num_hashes = min(num_hashes, chunk * stride)
-                break
-        return truncate_plan(plan, num_hashes), True
+            plan = plan_prefetch(
+                hashes,
+                tokens_per_hash=self.config.tokens_per_hash,
+                hashes_per_chunk={
+                    group_idx: config.hashes_per_chunk
+                    for group_idx, config in self._group_configs_by_id.items()
+                },
+                load_window=self._prefetch_load_window,
+            )
+            if plan is None:
+                logger.debug("Prefetch declined: the hint names no whole chunk")
+                continue
+            self.manager.prefetch(*plan.commits())
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats: OffloadingConnectorStats | None = None
@@ -3085,14 +3003,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         # Reset offloading manager cache
         self.manager.reset_cache()
-        # A reset settles the manager's plans but leaves its request states;
-        # close the hints whose promotions the reset just dropped.
-        for hint in list(self._prefetch_hints.values()) + list(
-            self._retry_prefetch_hints.values()
-        ):
-            self.manager.on_request_finished(hint.req_context)
-        self._prefetch_hints.clear()
-        self._retry_prefetch_hints.clear()
 
         for req_id, status in self._req_status.items():
             status.transfer_jobs.clear()

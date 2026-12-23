@@ -503,6 +503,31 @@ class OffloadingManager(ABC):
         """
         pass
 
+    def prefetch(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+    ) -> None:
+        """Warm the offloaded cache for a request that has not arrived yet.
+
+        A hint, not a request: the caller names the keys a future load will
+        read, and the manager owns whatever bookkeeping that needs. Keys and
+        positions are parallel, as for commit_hits(), and may name a longer
+        prefix than the tiers can serve.
+
+        The manager converges lookups that answer RETRY, commits the longest
+        prefix every KV cache group can serve once they converge, promotes
+        it, and closes the job once that prefix is readable, once a key of it
+        is gone, once its promotion has settled, or on cache reset. A manager
+        with nothing to promote may do nothing.
+
+        Args:
+            keys: Keys to warm, in load order.
+            positions: Each key's end-token position, parallel to `keys`.
+
+        """
+        return
+
     @abstractmethod
     def prepare_load(
         self,

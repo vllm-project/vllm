@@ -125,6 +125,16 @@ class RequestState:
     promotion_job_ids: set[JobId] = field(default_factory=set)
 
 
+@dataclass(slots=True)
+class PrefetchJob:
+    """A hint's job: its synthetic request and the keys it promotes."""
+
+    req_context: ReqContext
+    keys: tuple[OffloadKey, ...]
+    positions: tuple[int, ...]
+    committed_keys: tuple[OffloadKey, ...] | None = None
+
+
 PrimaryAllocFn = Callable[
     [Collection[OffloadKey], Mapping[OffloadKey, int], ReqContext],
     tuple[list[OffloadKey], np.ndarray] | None,
@@ -585,6 +595,9 @@ class TieringOffloadingManager(OffloadingManager):
         # Requests whose promotion failed to allocate primary slots
         # atleast once. Request discarded in _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
+        # Open prefetch hints, keyed by the synthetic request id owning each.
+        self._prefetch_jobs: dict[str, PrefetchJob] = {}
+        self._prefetch_seq: int = 0
 
     @override
     def on_workers_ready(self) -> None:
@@ -1215,6 +1228,77 @@ class TieringOffloadingManager(OffloadingManager):
             {key: state.plan_sources[key] for key in wanted},
             readable=len(state.commit_pins) == len(wanted),
         )
+
+    @override
+    def prefetch(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+    ) -> None:
+        """Start a hint's job; on_schedule_end() advances it each step."""
+        if not keys or not self.secondary_tiers:
+            return
+        assert len(keys) == len(positions)
+        self._prefetch_seq += 1
+        req_context = ReqContext(req_id=f"kv-prefetch-{self._prefetch_seq}")
+        self.on_new_request(req_context)
+        self._prefetch_jobs[req_context.req_id] = PrefetchJob(
+            req_context=req_context,
+            keys=tuple(keys),
+            positions=tuple(positions),
+        )
+
+    def _advance_prefetch_jobs(self) -> None:
+        """Converge, commit, promote, and close every open hint's job."""
+        for req_id, job in list(self._prefetch_jobs.items()):
+            if job.committed_keys is None:
+                self._resolve_prefetch_job(req_id, job)
+            elif self._prefetch_job_done(req_id, job):
+                self._close_prefetch_job(req_id)
+
+    def _resolve_prefetch_job(self, req_id: str, job: PrefetchJob) -> None:
+        """Look the hint's keys up and commit them all or none.
+
+        The hint names the key set one load to its end reads, load windows
+        included, so that set is what the job promotes: a shorter prefix
+        could need window chunks the hint never named. A RETRY keeps the job
+        open for a later step; a key that is gone closes it.
+        """
+        ctx = job.req_context
+        results = [self.lookup(key, ctx) for key in job.keys]
+        if any(result is LookupResult.MISS for result in results):
+            self._close_prefetch_job(req_id)
+            return
+        if any(result is LookupResult.RETRY for result in results):
+            return
+        committed = self.commit_hits(job.keys, job.positions, ctx)
+        if committed is None or committed.readable:
+            self._close_prefetch_job(req_id)
+            return
+        job.committed_keys = tuple(job.keys)
+
+    def _prefetch_job_done(self, req_id: str, job: PrefetchJob) -> bool:
+        """Whether the hint's keys are readable now, gone, or have settled.
+
+        A key that missed is gone, and all keys readable means the promotion
+        landed. A promotion that finished without landing its key leaves
+        nothing pending behind, so the hint closes instead of promoting the
+        same keys forever.
+        """
+        assert job.committed_keys is not None
+        results = [
+            self.lookup(key, job.req_context, record_sync=False)
+            for key in job.committed_keys
+        ]
+        if any(result is LookupResult.MISS for result in results) or all(
+            result is LookupResult.HIT for result in results
+        ):
+            return True
+        return not self._plan_has_pending_key(self._req_state[req_id])
+
+    def _close_prefetch_job(self, req_id: str) -> None:
+        job = self._prefetch_jobs.pop(req_id)
+        self.on_request_finished(job.req_context)
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
         """Pin the plan's `keys` that are readable and not pinned yet."""
@@ -2231,6 +2315,7 @@ class TieringOffloadingManager(OffloadingManager):
         # so a promotion finds the space those pins held.
         try:
             self._process_ready_lookups()
+            self._advance_prefetch_jobs()
             flushed = self._flush_pending_promotions()
             self._issued_lookups.difference_update(flushed)
         finally:
@@ -2270,11 +2355,14 @@ class TieringOffloadingManager(OffloadingManager):
             if thread is None or not thread.is_alive() or len(self.secondary_tiers) > 1:
                 return True
             # Promotions emit stored events; see StepResult.pending.
-            return any(
-                state.pending_cascade_keys for state in self._req_state.values()
-            ) or any(job.transfer_job.is_promotion for job in self._jobs.values())
+            return (
+                bool(self._prefetch_jobs)
+                or any(state.pending_cascade_keys for state in self._req_state.values())
+                or any(job.transfer_job.is_promotion for job in self._jobs.values())
+            )
         return (
-            bool(self._jobs)
+            bool(self._prefetch_jobs)
+            or bool(self._jobs)
             or bool(self._deferred_releases)
             or any(state.pending_cascade_keys for state in self._req_state.values())
             or any(tier.has_pending_work() for tier in self.secondary_tiers)
@@ -2344,6 +2432,9 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.clear()
             state.commit_pins.clear()
         self._promotion_failed_requests.clear()
+        for req_id in self._prefetch_jobs:
+            self._req_state[req_id].is_finished = True
+        self._prefetch_jobs.clear()
         self._metrics.assert_idle()
 
         finished_req_ids = []
