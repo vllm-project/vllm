@@ -901,7 +901,11 @@ class Base(
 
             layer_type = layer_types[i] if layer_types else None
             # Any other type would silently run as full attention
-            if layer_type not in (None, "full_attention", "sliding_attention"):
+            if not issubclass(attn_cls, CompressedAttention) and layer_type not in (
+                None,
+                "full_attention",
+                "sliding_attention",
+            ):
                 field = FULL_ATTENTION_UP_TO.get(layer_type)
                 max_len = getattr(text_config, field, 0) if field else 0
                 if self.model_config.max_model_len > max_len:

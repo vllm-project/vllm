@@ -1503,13 +1503,15 @@ def test_unsupported_layer_type_is_rejected(layer_type: str, limit: int, caplog_
     model.text_config = SimpleNamespace(
         layer_types=[layer_type], index_topk=32, attention_chunk_size=64
     )
-    model.model_config.max_model_len = limit
+    model.model_config = MagicMock(use_mla=False, max_model_len=limit)
     Base._create_attention_instances(model)
 
     model.model_config.max_model_len += 1
     hint = f"--max-model-len {limit}" if limit else "support.$"
-    with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`.*{hint}"):
-        Base._create_attention_instances(model)
+    for attn_cls in (Attention, MLAAttention):
+        model._get_attn_cls.return_value = attn_cls
+        with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`.*{hint}"):
+            Base._create_attention_instances(model)
     assert f"`{layer_type}` layers as full attention" in caplog_vllm.text
 
 
