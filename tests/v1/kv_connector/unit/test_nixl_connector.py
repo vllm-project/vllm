@@ -786,7 +786,8 @@ class TestNixlHandshake:
             ),
         )
         results = connector.get_transfer_results(set())
-        assert results.finished_sending == ({"sent"} if expected_tracked else set())
+        # Replicated ranks > 0 report their sends so the aggregation completes.
+        assert results.finished_sending == {"sent"}
 
     @patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
@@ -5584,3 +5585,57 @@ def test_agent_is_synchronized(dist_init, transfer_mode):
         connector.shutdown()
     assert config.num_threads == (0 if transfer_mode == "push" else 4)
     assert config.sync_mode is rw
+
+
+@pytest.mark.parametrize(
+    "mode, supported, host_buffer, extensible, uses_pool",
+    [
+        ("auto", True, False, False, True),
+        ("auto", False, False, False, False),
+        (False, True, False, False, False),
+        (True, False, False, False, True),
+        ("auto", True, True, False, False),
+        ("auto", True, False, True, False),
+        (True, True, False, True, True),
+    ],
+)
+def test_kv_cache_fabric_memory_pool(
+    monkeypatch, mode, supported, host_buffer, extensible, uses_pool
+):
+    """On fabric-capable GPUs (NVL72) the KV cache comes from the cuMem pool,
+    whose fabric handles let UCX read it from other nodes over NVLink, unless
+    the extensible KV cache allocates (and exports) it."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector as mod
+
+    monkeypatch.setattr(mod, "fabric_handles_supported", lambda: supported)
+    conn = object.__new__(NixlConnector)
+    conn.connector_worker = SimpleNamespace(use_host_buffer=host_buffer)
+    conn._vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=extensible)
+    )
+    conn._kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"kv_cache_fabric_memory": mode},
+    )
+    assert (conn.get_mem_pool_context() is not None) == uses_pool
+
+
+@pytest.mark.parametrize(("use_mla", "layout"), [(True, "BLHNC"), (False, "LBHNC")])
+def test_required_kv_cache_layout(use_mla, layout):
+    """MLA prefers block-outermost rows: one NIXL descriptor per block."""
+    config = MagicMock()
+    config.model_config.use_mla = use_mla
+    assert NixlConnector.get_required_kvcache_layout(config) == layout
+
+
+def test_kv_cache_fabric_memory_rejects_unknown_mode():
+    conn = object.__new__(NixlConnector)
+    conn.connector_worker = SimpleNamespace(use_host_buffer=False)
+    conn._kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"kv_cache_fabric_memory": "on"},
+    )
+    with pytest.raises(ValueError, match="kv_cache_fabric_memory"):
+        conn.get_mem_pool_context()

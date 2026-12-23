@@ -508,3 +508,179 @@ def test_cp_gather_fp8_large_uneven_sequences_with_starts():
         dst[:, :NOPE_DIM], expected[:, :NOPE_DIM], atol=1e-3, rtol=1e-2
     )
     assert torch.equal(dst[:, NOPE_DIM:], expected[:, NOPE_DIM:])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="nvfp4_ds_mla needs SM100",
+)
+@pytest.mark.parametrize(
+    ("seq_lens", "block_size", "shuffle"),
+    [
+        ([1], 64, False),
+        ([37, 300], 64, False),
+        ([4097, 64], 64, False),
+        ([45, 97, 33], 32, True),
+    ],
+)
+def test_triton_gather_nvfp4_to_e4m3_matches_bf16(seq_lens, block_size, shuffle):
+    """Triton inline-PTX e4m3 gather matches C++ bf16 gather rounded once to e4m3."""
+    from vllm.v1.attention.ops.nvfp4_kv_gather import triton_gather_nvfp4_to_e4m3
+
+    blocks = [math.ceil(s / block_size) for s in seq_lens]
+    starts = [sum(seq_lens[:r]) for r in range(len(seq_lens))]
+    total = sum(seq_lens)
+    num_blocks = sum(blocks)
+    g_cpu = torch.Generator().manual_seed(total + block_size)
+    phys = (
+        torch.randperm(num_blocks, dtype=torch.int32, generator=g_cpu)
+        if shuffle
+        else torch.arange(num_blocks, dtype=torch.int32)
+    )
+    cache = torch.zeros(num_blocks, block_size, 352, dtype=torch.uint8, device="cuda")
+    # Allocate an extra leading row so we also exercise an offset block-table view.
+    full_bt = torch.zeros(
+        len(seq_lens) + 1, max(blocks), dtype=torch.int32, device="cuda"
+    )
+    block_table = full_bt[1:]
+    slots = []
+    b0 = 0
+    for r, (s, nb) in enumerate(zip(seq_lens, blocks)):
+        r_phys = phys[b0 : b0 + nb]
+        block_table[r, :nb] = r_phys.to("cuda")
+        req_slots = (
+            r_phys.to(torch.int64).unsqueeze(1) * block_size
+            + torch.arange(block_size, dtype=torch.int64).unsqueeze(0)
+        ).reshape(-1)[:s]
+        slots.append(req_slots)
+        b0 += nb
+    g = torch.Generator(device="cuda").manual_seed(total)
+    kv_c = torch.randn(
+        total, NOPE_DIM, dtype=torch.bfloat16, device="cuda", generator=g
+    ) * (600.0 if shuffle else 4.0)
+    k_pe = torch.randn(
+        total, ROPE_DIM, dtype=torch.bfloat16, device="cuda", generator=g
+    )
+    ops.concat_and_cache_mla(
+        kv_c,
+        k_pe,
+        cache,
+        torch.cat(slots).to("cuda"),
+        "nvfp4_ds_mla",
+        torch.ones(1, device="cuda"),
+    )
+    ws = torch.tensor(starts, dtype=torch.int32, device="cuda")
+    dim = NOPE_DIM + ROPE_DIM
+    bf16 = torch.empty(total, dim, dtype=torch.bfloat16, device="cuda")
+    e4m3 = torch.empty(total, dim, dtype=torch.float8_e4m3fn, device="cuda")
+    ops.cp_gather_and_upconvert_nvfp4_kv_cache(
+        cache, bf16, block_table, ws, len(seq_lens)
+    )
+    triton_gather_nvfp4_to_e4m3(cache, e4m3, block_table, ws, len(seq_lens))
+    torch.testing.assert_close(
+        e4m3.view(torch.uint8),
+        bf16.to(torch.float8_e4m3fn).view(torch.uint8),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="nvfp4_ds_mla needs SM100",
+)
+def test_triton_gather_nvfp4_window_and_remap():
+    """Verify gather_req_ids, tok_starts (window span), fused flat-topk remap,
+    and sparse empty-row zeroing match eager PyTorch reference."""
+    from vllm.v1.attention.ops.nvfp4_kv_gather import (
+        triton_gather_nvfp4_to_e4m3,
+        triton_remap_nvfp4_flat_topk,
+        triton_zero_empty_rows,
+    )
+
+    block_size = 64
+    seq_lens = [150, 220]
+    blocks = [math.ceil(s / block_size) for s in seq_lens]
+    total = sum(seq_lens)
+    cache = torch.zeros(sum(blocks), block_size, 352, dtype=torch.uint8, device="cuda")
+    # Rows 0 & 1 duplicate req 0 (PCP head/tail); row 2 is req 1.
+    bt = torch.zeros(3, max(blocks), dtype=torch.int32, device="cuda")
+    bt[0, : blocks[0]] = torch.arange(blocks[0], dtype=torch.int32, device="cuda")
+    bt[1, : blocks[0]] = bt[0, : blocks[0]]
+    bt[2, : blocks[1]] = torch.arange(
+        blocks[0], sum(blocks), dtype=torch.int32, device="cuda"
+    )
+    slots = torch.cat(
+        [
+            torch.arange(seq_lens[0], dtype=torch.int64, device="cuda"),
+            torch.arange(
+                blocks[0] * block_size,
+                blocks[0] * block_size + seq_lens[1],
+                dtype=torch.int64,
+                device="cuda",
+            ),
+        ]
+    )
+    g = torch.Generator(device="cuda").manual_seed(77)
+    kv_c = torch.randn(
+        total, NOPE_DIM, dtype=torch.bfloat16, device="cuda", generator=g
+    )
+    k_pe = torch.randn(
+        total, ROPE_DIM, dtype=torch.bfloat16, device="cuda", generator=g
+    )
+    ops.concat_and_cache_mla(
+        kv_c, k_pe, cache, slots, "nvfp4_ds_mla", torch.ones(1, device="cuda")
+    )
+
+    # Full reference gather for req 0 and req 1.
+    full_e4m3 = torch.empty(
+        total, NOPE_DIM + ROPE_DIM, dtype=torch.float8_e4m3fn, device="cuda"
+    )
+    triton_gather_nvfp4_to_e4m3(
+        cache,
+        full_e4m3,
+        bt,
+        torch.tensor([0, seq_lens[0]], dtype=torch.int32, device="cuda"),
+        2,
+        gather_req_ids=torch.tensor([1, 2], dtype=torch.int32, device="cuda"),
+    )
+
+    # Window gather: [70, 150) of req 0 (80 tok) and [100, 220) of req 1 (120 tok).
+    tok_starts = torch.tensor([70, 100], dtype=torch.int32, device="cuda")
+    win_ws = torch.tensor([0, 80], dtype=torch.int32, device="cuda")
+    win_e4m3 = torch.empty(
+        200, NOPE_DIM + ROPE_DIM, dtype=torch.float8_e4m3fn, device="cuda"
+    )
+    triton_gather_nvfp4_to_e4m3(
+        cache,
+        win_e4m3,
+        bt,
+        win_ws,
+        2,
+        gather_req_ids=torch.tensor([1, 2], dtype=torch.int32, device="cuda"),
+        tok_starts=tok_starts,
+    )
+    expected_win = torch.cat(
+        [full_e4m3[70:150], full_e4m3[seq_lens[0] + 100 : seq_lens[0] + 220]], dim=0
+    )
+    assert torch.equal(win_e4m3.view(torch.uint8), expected_win.view(torch.uint8))
+
+    # Fused flat-topk remap with tok_starts + out-of-range req + empty row.
+    topk = torch.full((4, 128), -1, dtype=torch.int32, device="cuda")
+    topk[0, :3] = torch.tensor([69, 70, 149], dtype=torch.int32, device="cuda")
+    topk[1, :3] = torch.tensor([100, 219, 220], dtype=torch.int32, device="cuda")
+    topk[2, :2] = torch.tensor([10, 50], dtype=torch.int32, device="cuda")
+    topk[3, :2] = torch.tensor([100, 101], dtype=torch.int32, device="cuda")
+    req_ids = torch.tensor([1, 2, 1, 5], dtype=torch.int32, device="cuda")
+    seq_lens_t = torch.tensor([150, 220], dtype=torch.int32, device="cuda")
+    flat, has_valid = triton_remap_nvfp4_flat_topk(
+        topk, req_ids, win_ws, seq_lens_t, req_offset=1, tok_starts=tok_starts
+    )
+    assert flat[0, :3].tolist() == [-1, 0, 79]
+    assert flat[1, :3].tolist() == [80, 199, -1]
+    assert (flat[2] == -1).all() and (flat[3] == -1).all()
+    assert has_valid.tolist() == [1, 1, 0, 0]
+
+    out = torch.ones((4, 4, 512), dtype=torch.bfloat16, device="cuda")
+    triton_zero_empty_rows(out, has_valid)
+    assert (out[:2] == 1).all() and (out[2:] == 0).all()

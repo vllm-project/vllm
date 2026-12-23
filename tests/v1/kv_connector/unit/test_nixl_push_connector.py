@@ -382,6 +382,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w.tp_rank = 0
         w.pcp_rank = 0
         w.pcp_dcp_sharded = False
+        w._replicated_pcp_done_sending = set()
         w.world_size = 1
         w.pp_size = 1
         w.engine_id = "test-decode-engine"
@@ -684,6 +685,7 @@ class TestPushWriterStartLoadKv:
         assert w._push_writer_wake.is_set() is sharded
         assert isinstance(w._send_heartbeats, MagicMock)
         assert w._send_heartbeats.called is sharded
+        assert w._replicated_pcp_done_sending == (set() if sharded else {"req"})
 
 
 # The P→D handshake must run on the base worker's background executor, never

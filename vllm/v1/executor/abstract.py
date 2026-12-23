@@ -157,6 +157,11 @@ class Executor(ABC):
         """Why the extensible KV cache cannot be used on some worker, if so."""
         if not any(layer_configs):
             return "the model has no KV cache"
+        from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+
+        builder = get_kv_cache_config_builder(self.vllm_config)
+        if not builder.supports_extensible_kv_cache:
+            return "the KV cache placement requires a fully allocated backing buffer"
         unsupported: list[str | None] = self.collective_rpc(
             "extensible_kv_cache_unsupported_reason"
         )

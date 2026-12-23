@@ -12,6 +12,7 @@ and worker classes; the connector classes here only forward calls.
 * `NixlConnector` – backward-compatible alias for `NixlPullConnector`.
 """
 
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -54,6 +55,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
     NixlPromMetrics,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
+    fabric_handles_supported,
 )
 from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
@@ -177,12 +181,11 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
                 "Fallback to default kv cache layout."
             )
             return None
-        use_mla = vllm_config.model_config.use_mla
-        if use_mla:
-            # return None when we have mla
-            # as the layout should not matter in that case,
-            # which fallback to the default behavior.
-            return None
+        if vllm_config.model_config.use_mla:
+            # Block-outermost rows hold every layer's page of a block back to
+            # back, so one descriptor moves a block instead of one per layer
+            # (and cache kind); ignored where the backends cannot use it.
+            return "BLHNC"
         logger.info_once(
             "NixlConnector setting KV cache layout to LBHNC for "
             "better xfer performance."
@@ -267,6 +270,36 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     ############################################################
     # Worker Side Methods
     ############################################################
+    def get_mem_pool_context(self) -> AbstractContextManager | None:
+        """Allocate the KV cache with fabric-exportable cuMem handles where
+        the GPU supports them (e.g. GB200/GB300 NVL72), so UCX reads it from
+        other nodes of the NVLink domain over NVLink instead of the NIC.
+        ``kv_cache_fabric_memory`` (default "auto") turns this on or off."""
+        if self.connector_worker is None or self.connector_worker.use_host_buffer:
+            return None
+        mode = self._kv_transfer_config.get_from_extra_config(
+            "kv_cache_fabric_memory", "auto"
+        )
+        if mode not in ("auto", True, False):
+            raise ValueError(
+                f"kv_cache_fabric_memory must be 'auto', true or false, got {mode!r}"
+            )
+        if mode is False or (mode == "auto" and not fabric_handles_supported()):
+            return None
+        if mode == "auto" and self._vllm_config.cache_config.enable_extensible_kv_cache:
+            # The extensible KV cache exports its segments as fabric handles
+            # itself (KVCacheAccess.EXPORTS_FABRIC).
+            return None
+        from vllm.device_allocator.cumem import CuMemAllocator, cumem_available
+
+        if not cumem_available:
+            if mode is True:
+                raise RuntimeError("kv_cache_fabric_memory needs the cuMem allocator")
+            return None
+
+        logger.info_once("Allocating the KV cache with fabric memory handles.")
+        return CuMemAllocator.get_instance().use_memory_pool(tag="kv_cache")
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
@@ -284,14 +317,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
         assert self.connector_worker is not None
-        results = self.connector_worker.get_transfer_results()
-        if (
-            self.kv_transfer_config.kv_role == "kv_producer"
-            and self.connector_worker.pcp_rank > 0
-            and not self.connector_worker.pcp_dcp_sharded
-        ):
-            results.finished_sending.clear()
-        return results
+        # Replicated-KV PCP: D sees and reads from rank 0 only. Ranks > 0 report
+        # each request as sent at once, and the aggregation over all world_size
+        # workers needs those reports, so pass them through.
+        return self.connector_worker.get_transfer_results()
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get block IDs that failed to load via NIXL."""

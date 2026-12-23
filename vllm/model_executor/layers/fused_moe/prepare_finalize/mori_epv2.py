@@ -44,6 +44,9 @@ class MoriEPv2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return mk.FusedMoEActivationFormat.Standard
 
     def post_init_setup(self, fused_experts: mk.FusedMoEExperts):
+        from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp8_moe import (
+            AiterMxfp8Experts,
+        )
         from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
             AiterExperts,
         )
@@ -73,7 +76,9 @@ class MoriEPv2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
 
         # AITER computes only the first expert_num_tokens rows.
-        self._experts_read_recv_rows_only = isinstance(fused_experts, AiterExperts)
+        self._experts_read_recv_rows_only = isinstance(
+            fused_experts, (AiterExperts, AiterMxfp8Experts)
+        )
 
     def allocate_fused_expert_output(
         self,

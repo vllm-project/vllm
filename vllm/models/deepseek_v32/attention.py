@@ -45,6 +45,7 @@ from vllm.v1.attention.ops.pcp import (
 )
 from vllm.v1.attention.ops.shardq import shard_q, unshard_out
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
 
 class DeepseekV32Indexer(nn.Module):
     indexer_cache_cls = DeepseekV32IndexerCache
+    defer_k_projections: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -82,8 +84,8 @@ class DeepseekV32Indexer(nn.Module):
             prefix=f"{prefix}.wq_b",
         )
 
-        # wk + weights_proj run as one BF16 GEMM (wk_weights_proj)
-        init_indexer_wk_weights_proj(self, hidden_size, quant_config, prefix)
+        if not self.defer_k_projections:
+            init_indexer_wk_weights_proj(self, hidden_size, quant_config, prefix)
         self.k_norm = LayerNorm(self.head_dim, eps=1e-6, dtype=torch.float32)
         self.softmax_scale = self.head_dim**-0.5
 
@@ -125,6 +127,7 @@ class DeepseekV32Attention(MLAAttention):
     indexer: "DeepseekV32Indexer | None"
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
     supports_pcp_dcp: ClassVar[bool] = True
+    supports_shardq: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -211,7 +214,7 @@ class DeepseekV32Attention(MLAAttention):
             attn_backend=attn_backend,
             # MTP draft steps reuse each token slot's top-k, which ShardQ's
             # compact per-rank layout would break.
-            shardq_eligible=not is_mtp_layer,
+            shardq_eligible=self.supports_shardq and not is_mtp_layer,
         )
 
         self.num_local_heads = num_local_heads
@@ -308,6 +311,9 @@ class DeepseekV32Attention(MLAAttention):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        rope_positions, rope_cache, indexer_rope_cache = self._get_rope_inputs(
+            positions
+        )
         # Captured: A-projections (+ indexer A-GEMM on indexer layers).
         qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
         if self.indexer is not None and not self.skip_topk:
@@ -316,10 +322,11 @@ class DeepseekV32Attention(MLAAttention):
             kw = None
 
         # SP-MoE also shards one-token batches, whose row counts are equal.
-        if self.sequence_parallel_moe or hidden_states.shape[0] < positions.shape[0]:
+        num_pos_tokens = rope_positions.shape[0]
+        if self.sequence_parallel_moe or hidden_states.shape[0] < num_pos_tokens:
             # Gather the smaller replicated projections, keeping TP weights intact.
             projected = qkv_lora if kw is None else torch.cat((qkv_lora, kw), dim=-1)
-            projected = sp_all_gather(projected.contiguous())[: positions.shape[0]]
+            projected = sp_all_gather(projected.contiguous())[:num_pos_tokens]
             if kw is None:
                 qkv_lora = projected
             else:
@@ -365,7 +372,7 @@ class DeepseekV32Attention(MLAAttention):
             indexer_k_norm_w = self.indexer.k_norm.weight
             indexer_k_norm_bias = self.indexer.k_norm.bias
             indexer_k_norm_eps = self.indexer.k_norm.eps
-            indexer_k_rope_cos_sin_cache = self.indexer_rope_emb.cos_sin_cache
+            indexer_k_rope_cos_sin_cache = indexer_rope_cache
             indexer_cache_shuffled = self.indexer.k_cache.uses_shuffled_layout
             indexer_k_cache = None if self.use_pcp else self.indexer.k_cache.kv_cache
             index_k_out = torch.empty_like(index_k) if self.use_pcp else None
@@ -396,7 +403,7 @@ class DeepseekV32Attention(MLAAttention):
         kv_c_out = torch.empty_like(kv_c)
         k_pe_out = torch.empty_like(k_pe)
         q_c = fused_norm_rope(
-            positions,
+            rope_positions,
             q_c,
             self.q_a_layernorm.weight,
             self.q_a_layernorm.variance_epsilon,
@@ -404,7 +411,7 @@ class DeepseekV32Attention(MLAAttention):
             self.kv_a_layernorm.weight,
             self.kv_a_layernorm.variance_epsilon,
             k_pe,
-            self.rotary_emb.cos_sin_cache,
+            rope_cache,
             index_k,
             indexer_k_norm_w,
             indexer_k_norm_bias,
@@ -451,11 +458,11 @@ class DeepseekV32Attention(MLAAttention):
             index_q = None
 
         index_q_fp8, index_weights_out, mqa_q = fused_q(
-            positions,
+            rope_positions,
             q_pe,
-            self.rotary_emb.cos_sin_cache,
+            rope_cache,
             index_q,
-            self.indexer_rope_emb.cos_sin_cache if has_indexer else None,
+            indexer_rope_cache if has_indexer else None,
             ql_nope,
             self._q_scale,
             index_weights,
@@ -481,6 +488,15 @@ class DeepseekV32Attention(MLAAttention):
             output,
         )
         return self.o_proj(output)[0]
+
+    def _get_rope_inputs(
+        self, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            positions,
+            self.rotary_emb.cos_sin_cache,
+            self.indexer_rope_emb.cos_sin_cache,
+        )
 
     @eager_break_during_capture
     def _sparse_indexer_and_attn(
@@ -539,6 +555,8 @@ class DeepseekV32Attention(MLAAttention):
             )
         self.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
+        if (generic_kvp := get_generic_kvp()) is not None:
+            generic_kvp.acquire(self.layer_name)
         attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
             self.layer_name
         )
@@ -573,6 +591,8 @@ class DeepseekV32Attention(MLAAttention):
 
         num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
         if num_actual == 0:
+            if generic_kvp is not None:
+                generic_kvp.release(self.layer_name)
             output.zero_()
             return
 
@@ -592,6 +612,8 @@ class DeepseekV32Attention(MLAAttention):
                 attn_metadata,
                 output,
             )
+            if generic_kvp is not None:
+                generic_kvp.release(self.layer_name)
             return
 
         if self._fp8_kv_needs_view:
@@ -687,3 +709,5 @@ class DeepseekV32Attention(MLAAttention):
         torch.bmm(x, self.W_UV, out=out)
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()
+        if generic_kvp is not None:
+            generic_kvp.release(self.layer_name)

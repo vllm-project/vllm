@@ -106,6 +106,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     group_kernel_blocks,
 )
+from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp_rank, get_generic_kvp_size
 
 from .metrics import MooncakeStoreConnectorStats
 
@@ -1606,6 +1607,13 @@ class MooncakeStoreWorker:
         ) % self.pp_size
         self.dcp_size = get_dcp_group().world_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
+        # DCP gather: rank r stores page r of every scheduler block.
+        self.generic_kvp = get_generic_kvp_size() > 1
+        if self.generic_kvp:
+            self.dcp_size, self.dcp_rank = (
+                get_generic_kvp_size(),
+                get_generic_kvp_rank(),
+            )
 
         assert vllm_config.kv_transfer_config is not None
         kv_role = vllm_config.kv_transfer_config.kv_role
@@ -2069,9 +2077,16 @@ class MooncakeStoreWorker:
     def _init_lookup_key_prefixes(self) -> None:
         def rank_namespaces(factor: int) -> tuple[tuple[int, int, int, int], ...]:
             if self.dcp_size > 1:
-                # DCP is a TP subdivision: dcp_rank == tp_rank % dcp_size.
+                # DCP is a TP subdivision: dcp_rank == tp_rank % dcp_size. DCP
+                # gather shards over PCP x TP instead, with TP innermost.
+                pcp_stride = self.tp_size if self.generic_kvp else 0
                 return tuple(
-                    (tp_rank, pcp_rank, tp_rank % self.dcp_size, self.pp_rank)
+                    (
+                        tp_rank,
+                        pcp_rank,
+                        (pcp_rank * pcp_stride + tp_rank) % self.dcp_size,
+                        self.pp_rank,
+                    )
                     for pcp_rank in range(self.pcp_size)
                     for tp_rank in range(self.tp_size)
                 )
@@ -2153,14 +2168,13 @@ class MooncakeStoreWorker:
                 if register_kv:
                     ret = self.store.register_buffer(base_addr, region_len)
                     if ret != 0:
-                        logger.error(
-                            "register_buffer failed for addr %#x len %d: %d",
-                            base_addr,
-                            region_len,
-                            ret,
+                        raise RuntimeError(
+                            "Mooncake register_buffer failed for addr "
+                            f"{base_addr:#x} len {region_len} (device): {ret}. "
+                            "Every Store transfer would fail: the configured "
+                            "protocol cannot access this GPU memory."
                         )
-                    else:
-                        self._device_regions[base_addr] = region_len
+                    self._device_regions[base_addr] = region_len
             for group_id, (group, db) in enumerate(
                 zip(self._kv_cache_groups, self.token_dbs, strict=True)
             ):

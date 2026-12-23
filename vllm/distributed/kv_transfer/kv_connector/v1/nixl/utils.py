@@ -3,10 +3,13 @@
 """Shared constants, lazy imports and helpers for the NIXL connector."""
 
 import contextlib
+import ctypes
+import functools
 from collections.abc import Generator, Sequence
 from typing import Any
 
 import regex as re
+import torch
 import zmq
 
 from vllm.platforms import current_platform
@@ -16,6 +19,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MLAAttentionSpec,
 )
+
+# CUdevice_attribute value (cuda.h).
+_CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED = 128
 
 # Supported platforms and types of kv transfer buffer.
 # {device: tuple of supported kv buffer types}
@@ -81,3 +87,22 @@ def kv_lease_extension(kv_lease_duration: int) -> int:
 def get_base_request_id(request_id: str) -> str:
     """Strip the per-request `-<8 hex>` randomization suffix, if present."""
     return _RANDOM_SUFFIX_RE.sub("", request_id)
+
+
+@functools.cache
+def fabric_handles_supported() -> bool:
+    """Whether the current CUDA device can export cuMem allocations as fabric
+    handles (multi-node NVLink, e.g. GB200/GB300 NVL72)."""
+    if not current_platform.is_cuda():
+        return False
+    try:
+        libcuda = ctypes.CDLL("libcuda.so.1")
+        value = ctypes.c_int(0)
+        ret = libcuda.cuDeviceGetAttribute(
+            ctypes.byref(value),
+            _CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED,
+            torch.accelerator.current_device_index(),
+        )
+    except OSError:
+        return False
+    return ret == 0 and value.value == 1

@@ -39,6 +39,151 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_PACK_AG_TRITON = None
+_UNPACK_MXFP8_TRITON = None
+
+
+def _get_unpack_mxfp8_kernel():
+    global _UNPACK_MXFP8_TRITON
+    if _UNPACK_MXFP8_TRITON is not None:
+        return _UNPACK_MXFP8_TRITON
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _unpack_mxfp8_4_kernel(
+        in_i32_ptr,
+        q_i32_ptr,
+        s_i32_ptr,
+        w_i32_ptr,
+        id_i32_ptr,
+    ):
+        row = tl.program_id(0)
+        blk = tl.program_id(1)
+        base_in = row * 1600
+        if blk < 3:
+            off = blk * 512 + tl.arange(0, 512)
+            v = tl.load(in_i32_ptr + base_in + off)
+            tl.store(q_i32_ptr + row * 1536 + off, v)
+        else:
+            t = tl.arange(0, 64)
+            ms = t < 48
+            vs = tl.load(in_i32_ptr + base_in + 1536 + t, mask=ms)
+            tl.store(s_i32_ptr + row * 48 + t, vs, mask=ms)
+            mw = t < 8
+            vw = tl.load(in_i32_ptr + base_in + 1584 + t, mask=mw)
+            tl.store(w_i32_ptr + row * 8 + t, vw, mask=mw)
+            vi = tl.load(in_i32_ptr + base_in + 1592 + t, mask=mw)
+            tl.store(id_i32_ptr + row * 8 + t, vi, mask=mw)
+
+    _UNPACK_MXFP8_TRITON = _unpack_mxfp8_4_kernel
+    return _UNPACK_MXFP8_TRITON
+
+
+def _get_pack_ag_kernels():
+    global _PACK_AG_TRITON
+    if _PACK_AG_TRITON is not None:
+        return _PACK_AG_TRITON
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _pack_ag_3_kernel(
+        h_ptr,
+        w_ptr,
+        id_ptr,
+        out_ptr,
+        H: tl.constexpr,
+        W_COLS: tl.constexpr,
+        OUT_COLS: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        blk = tl.program_id(1)
+        off = blk * BLOCK_H + tl.arange(0, BLOCK_H)
+        if blk * BLOCK_H < H:
+            m = off < H
+            v = tl.load(h_ptr + row * H + off, mask=m)
+            tl.store(out_ptr + row * OUT_COLS + off, v, mask=m)
+        else:
+            # Tail block copies both topk_weights (as bf16 view) and topk_ids (as bf16 view)
+            t = tl.arange(0, 64)
+            mw = t < W_COLS
+            vw = tl.load(w_ptr + row * W_COLS + t, mask=mw)
+            tl.store(out_ptr + row * OUT_COLS + H + t, vw, mask=mw)
+            vi = tl.load(id_ptr + row * W_COLS + t, mask=mw)
+            tl.store(out_ptr + row * OUT_COLS + H + W_COLS + t, vi, mask=mw)
+
+    @triton.jit
+    def _unpack_ag_3_kernel(
+        in_ptr,
+        h_ptr,
+        w_ptr,
+        id_ptr,
+        H: tl.constexpr,
+        W_COLS: tl.constexpr,
+        IN_COLS: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        blk = tl.program_id(1)
+        off = blk * BLOCK_H + tl.arange(0, BLOCK_H)
+        if blk * BLOCK_H < H:
+            m = off < H
+            v = tl.load(in_ptr + row * IN_COLS + off, mask=m)
+            tl.store(h_ptr + row * H + off, v, mask=m)
+        else:
+            t = tl.arange(0, 64)
+            mw = t < W_COLS
+            vw = tl.load(in_ptr + row * IN_COLS + H + t, mask=mw)
+            tl.store(w_ptr + row * W_COLS + t, vw, mask=mw)
+            vi = tl.load(in_ptr + row * IN_COLS + H + W_COLS + t, mask=mw)
+            tl.store(id_ptr + row * W_COLS + t, vi, mask=mw)
+
+    _PACK_AG_TRITON = (_pack_ag_3_kernel, _unpack_ag_3_kernel)
+    return _PACK_AG_TRITON
+
+
+def _can_pack_ag_dispatch(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    extra_tensors: list[torch.Tensor] | None,
+    sizes: list[int],
+) -> bool:
+    if extra_tensors is not None:
+        return False
+    # All ranks must make the exact same collective decision based on global sizes.
+    if not sizes or sizes[0] <= 0 or sizes[0] > 128 or not all(s == sizes[0] for s in sizes):
+        return False
+    if (
+        hidden_states.dim() != 2
+        or hidden_states.dtype != torch.bfloat16
+        or not hidden_states.is_contiguous()
+    ):
+        return False
+    if (
+        topk_weights.dim() != 2
+        or topk_weights.dtype != torch.float32
+        or not topk_weights.is_contiguous()
+    ):
+        return False
+    if (
+        topk_ids.dim() != 2
+        or topk_ids.dtype != torch.int32
+        or not topk_ids.is_contiguous()
+    ):
+        return False
+    M, H = hidden_states.shape
+    K = topk_weights.shape[1]
+    return (
+        M > 0
+        and topk_weights.shape[0] == M
+        and topk_ids.shape == (M, K)
+        and 2 * K <= 64
+        and (H + 4 * K) % 8 == 0
+    )
+
 
 class PassThroughAll2AllManager(All2AllManagerBase):
     """Placeholder for `all2all_backend="passthrough"`.
@@ -62,6 +207,7 @@ class AgRsAll2AllManager(All2AllManagerBase):
     def __init__(self, cpu_group, tcp_store_group=None):
         super().__init__(cpu_group, tcp_store_group)
         self.use_ep = get_current_vllm_config().parallel_config.enable_expert_parallel
+        self._pack_ag = os.environ.get("VLLM_ROCM_PACK_AG_DISPATCH", "0") == "1"
 
     def _get_comm_group(self, is_sequence_parallel: bool) -> Any:
         if is_sequence_parallel:
@@ -131,6 +277,54 @@ class AgRsAll2AllManager(All2AllManagerBase):
         sizes = self._get_sizes(hidden_states.shape[0], dist_group)
         assert sizes[dist_group.rank_in_group] == hidden_states.shape[0]
 
+        if self._pack_ag and _can_pack_ag_dispatch(
+            hidden_states, topk_weights, topk_ids, extra_tensors, sizes
+        ):
+            pack_k, unpack_k = _get_pack_ag_kernels()
+            M, H = hidden_states.shape
+            K = topk_weights.shape[1]
+            w_cols = 2 * K  # float32 / int32 viewed as bfloat16
+            out_cols = H + 2 * w_cols
+            block_h = 1024
+            n_blks = (H + block_h - 1) // block_h + 1
+            packed = torch.empty(
+                (M, out_cols), dtype=torch.bfloat16, device=hidden_states.device
+            )
+            pack_k[(M, n_blks)](
+                hidden_states,
+                topk_weights.view(torch.bfloat16),
+                topk_ids.view(torch.bfloat16),
+                packed,
+                H=H,
+                W_COLS=w_cols,
+                OUT_COLS=out_cols,
+                BLOCK_H=block_h,
+                num_warps=4,
+            )
+            gathered = dist_group.all_gatherv(packed, dim=0, sizes=sizes)
+            M_tot = gathered.shape[0]
+            h_out = torch.empty(
+                (M_tot, H), dtype=torch.bfloat16, device=gathered.device
+            )
+            w_out = torch.empty(
+                (M_tot, K), dtype=torch.float32, device=gathered.device
+            )
+            id_out = torch.empty(
+                (M_tot, K), dtype=torch.int32, device=gathered.device
+            )
+            unpack_k[(M_tot, n_blks)](
+                gathered,
+                h_out,
+                w_out.view(torch.bfloat16),
+                id_out.view(torch.bfloat16),
+                H=H,
+                W_COLS=w_cols,
+                IN_COLS=out_cols,
+                BLOCK_H=block_h,
+                num_warps=4,
+            )
+            return h_out, w_out, id_out
+
         tensors_to_gather = [hidden_states, topk_weights, topk_ids]
         if extra_tensors is not None:
             tensors_to_gather.extend(extra_tensors)
@@ -149,6 +343,57 @@ class AgRsAll2AllManager(All2AllManagerBase):
             return hidden_states, topk_weights, topk_ids
 
         return hidden_states, topk_weights, topk_ids, gathered_tensors[3:]
+
+    def dispatch_mxfp8_packed(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        is_sequence_parallel: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Quantize local BF16 [M, 6144] -> MXFP8 + pack with top-8 routing,
+        run ONE half-bandwidth all_gatherv (6400 B/row vs 12352 B/row), and
+        unpack (xq, xs, topk_ids, topk_weights)."""
+        from amd_kernels.moe.mxfp8_h6144_i2048_e32_top8.quant import (
+            mxfp8_quant_and_pack,
+        )
+
+        dist_group = self._get_comm_group(is_sequence_parallel)
+        sizes = self._get_sizes(hidden_states.shape[0], dist_group)
+        assert sizes[dist_group.rank_in_group] == hidden_states.shape[0]
+
+        x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+        wt = (
+            topk_weights
+            if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous())
+            else topk_weights.float().contiguous()
+        )
+        ids = (
+            topk_ids
+            if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous())
+            else topk_ids.int().contiguous()
+        )
+        packed_u8 = mxfp8_quant_and_pack(x, wt, ids)
+        gathered_bf16 = dist_group.all_gatherv(
+            packed_u8.view(torch.bfloat16), dim=0, sizes=sizes
+        )
+        M_tot = gathered_bf16.shape[0]
+        dev = gathered_bf16.device
+        xq = torch.empty((M_tot, 6144), dtype=torch.uint8, device=dev)
+        xs = torch.empty((M_tot, 192), dtype=torch.uint8, device=dev)
+        w_out = torch.empty((M_tot, 8), dtype=torch.float32, device=dev)
+        id_out = torch.empty((M_tot, 8), dtype=torch.int32, device=dev)
+        if M_tot:
+            unpack_k = _get_unpack_mxfp8_kernel()
+            unpack_k[(M_tot, 4)](
+                gathered_bf16.view(torch.int32),
+                xq.view(torch.int32),
+                xs.view(torch.int32),
+                w_out.view(torch.int32),
+                id_out,
+                num_warps=4,
+            )
+        return xq, xs, id_out, w_out
 
     def combine(
         self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False

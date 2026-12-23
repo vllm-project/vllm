@@ -329,6 +329,8 @@ class ModelArchConfigConvertorBase:
             "k3_dspark",
             "glm5_next",
             "glm5_next_text",
+            "glm_loop_text",
+            "glm_loop_mtp",
             "glm_moe_dsa",
             "glm4_moe_lite",
             "glm4_moe_lite_mtp",
@@ -572,6 +574,52 @@ class NemotronNasModelArchConfigConvertor(ModelArchConfigConvertorBase):
 class DeepSeekMTPModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def get_num_hidden_layers(self) -> int:
         return getattr(self.hf_text_config, "num_nextn_predict_layers", 0)
+
+
+class GlmLoopModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def get_quantization_config(self):
+        quant_cfg = super().get_quantization_config()
+        if (
+            quant_cfg is not None
+            and quant_cfg.get("quant_method") == "mxfp8"
+            and quant_cfg.get("weight_block_size") is not None
+        ):
+            from vllm.platforms import current_platform
+
+            if current_platform.is_rocm() and quant_cfg.get("weight_block_size") == [
+                1,
+                32,
+            ]:
+                # On ROCm, native 1x32 UE8M0 MXFP8 checkpoints run through
+                # ModelOptMxFp8Config, which reads `ignored_layers`. GLM-5.4
+                # stores exclusions in `modules_to_not_convert` under
+                # `model.language_model.*`.
+                raw_excluded = list(quant_cfg.get("ignored_layers") or []) + list(
+                    quant_cfg.get("modules_to_not_convert") or []
+                )
+                if raw_excluded:
+                    normalized: list[str] = []
+                    for name in raw_excluded:
+                        normalized.append(name)
+                        if name.startswith("model.language_model."):
+                            rest = name.removeprefix("model.language_model.")
+                            normalized.append(f"model.{rest}")
+                            normalized.append(f"language_model.model.{rest}")
+                    quant_cfg = {
+                        **quant_cfg,
+                        "ignored_layers": list(dict.fromkeys(normalized)),
+                    }
+                return quant_cfg
+            # The block-FP8 schema selects DeepGEMM and validates 1x32 scales.
+            # Plain MXFP8 metadata uses the native ModelOpt loader instead.
+            quant_cfg = {**quant_cfg, "quant_method": "fp8"}
+        return quant_cfg
+
+
+class GlmLoopMTPModelArchConfigConvertor(
+    GlmLoopModelArchConfigConvertor, DeepSeekMTPModelArchConfigConvertor
+):
+    pass
 
 
 class DeepseekV4ModelArchConfigConvertor(ModelArchConfigConvertorBase):
@@ -869,6 +917,8 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "gemma4_unified_text": Gemma4ModelArchConfigConvertor,
     "glm4_moe_mtp": GLM4MoeMTPModelArchConfigConvertor,
     "glm_ocr_mtp": GLM4MoeMTPModelArchConfigConvertor,
+    "glm_loop": GlmLoopModelArchConfigConvertor,
+    "glm_loop_mtp": GlmLoopMTPModelArchConfigConvertor,
     "longcat_flash": LongCatFlashModelArchConfigConvertor,
     "longcat_flash_mtp": LongCatFlashMTPModelArchConfigConvertor,
     "mamba": MambaModelArchConfigConvertor,

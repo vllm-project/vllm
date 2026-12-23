@@ -362,12 +362,19 @@ def maybe_make_prepare_finalize(
         # MXFP4 activations are dispatched as packed FP4 with their e8m0
         # block scales, which the experts consume without re-quantizing.
         use_fp4_dispatch = quant_config.use_mxfp4_w4a4
+        # MXFP8 (1x32 e8m0 block scales) experts quantize BF16 inputs inside
+        # AITER fused_moe; dispatch raw BF16 rather than 1x128 FP8.
+        is_mxfp8 = quant_config.block_shape == [1, 32]
         # Note: We may want to use FP8 dispatch just to reduce
         # data movement.
-        use_fp8_dispatch = not use_fp4_dispatch and (
-            quant_config.is_per_act_token
-            or quant_config.is_block_quantized
-            or quant_config.is_per_tensor
+        use_fp8_dispatch = (
+            not use_fp4_dispatch
+            and not is_mxfp8
+            and (
+                quant_config.is_per_act_token
+                or quant_config.is_block_quantized
+                or quant_config.is_per_tensor
+            )
         )
         if use_fp4_dispatch:
             # One e8m0 scale per 32-element block. token_hidden_size stays
