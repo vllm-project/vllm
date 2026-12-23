@@ -42,14 +42,12 @@ repos:
   hooks:
   - id: shellcheck
     args: ["-s", "bash", "--format=gcc", "--rcfile=tools/pre_commit/.shellcheckrc"]
-- repo: https://github.com/pre-commit/mirrors-mypy
-  rev: fc0f09a29bb495f4a91f00266155d6282d52485d  # frozen: v1.20.2
+- repo: https://github.com/astral-sh/ty-pre-commit
+  rev: 4f95673fcf4d78d223a13c134eb6b1a4415ff877  # frozen: v1.1.0
   hooks:
-  - id: mypy
-    name: Run mypy for the oldest supported Python version
-    args: [--python-version, "3.11"]
-    files: ^(vllm|tests)/
-    additional_dependencies: [types-cachetools, types-setuptools, types-PyYAML, types-requests, types-torch, "pydantic==2.13.5"]
+  - id: ty
+    args: [--no-project, --python, "3.11"] # Don't build vLLM, check the oldest supported Python
+    additional_dependencies: [types-cachetools, types-setuptools, types-PyYAML, types-requests, "pydantic==2.13.5"]
 - repo: https://github.com/astral-sh/uv-pre-commit
   rev: 46787482b9fb2003c56e0f7592e312ef381829d9  # frozen: 0.13.6
   hooks:
@@ -80,7 +78,8 @@ repos:
         --generate-hashes,
         # nixl pulls both CUDA variants; the CUDA 13 image keeps only nixl-cu13.
         --no-emit-package, nixl-cu12,
-        # The image pins NCCL itself (NCCL_VERSION + UV_OVERRIDE).
+        # The image pins cuBLAS and NCCL itself (CUBLAS_VERSION, NCCL_VERSION + UV_OVERRIDE).
+        --no-emit-package, nvidia-cublas,
         --no-emit-package, nvidia-nccl-cu13,
         --index-strategy, unsafe-best-match,
         --torch-backend, cu132,
@@ -202,6 +201,23 @@ repos:
         --python-version, "3.14",
       ]
       files: ^(requirements/(common|xpu|test/xpu)\.(in|txt)|pyproject\.toml|\.pre-commit-config\.yaml)$
+    - id: pip-compile
+      alias: pip-compile-kv-connectors-xpu
+      name: pip-compile-kv-connectors-xpu
+      args: [
+        requirements/test/kv_connectors_xpu.in,
+        -c, requirements/xpu.txt,
+        -c, requirements/test/xpu.txt,
+        --override, requirements/test/kv_connectors_xpu.overrides,
+        -o, requirements/test/kv_connectors_xpu.txt,
+        --generate-hashes,
+        # lmcache pulls in the CUDA 13 bindings through cuda-python; keep them out of the XPU image.
+        --no-emit-package, cuda-bindings,
+        --index-strategy, unsafe-best-match,
+        --python-platform, x86_64-manylinux_2_39,
+        --python-version, "3.14",
+      ]
+      files: ^requirements/(common|xpu|test/(xpu|kv_connectors_xpu))\.(in|txt|overrides)$
     - id: pip-compile
       alias: pip-compile-cpu
       name: pip-compile-cpu
@@ -379,6 +395,21 @@ repos:
     language: python
     types: [python]
     files: ^vllm/
+  - id: check-e2e-server-tests
+    name: Check API server tests live under tests/entrypoints/e2e
+    entry: python tools/pre_commit/check_e2e_server_tests.py
+    language: python
+    types: [python]
+    files: ^tests/entrypoints/(?!e2e/)
+  - id: check-dead-code
+    name: Check for unused Python code (unref)
+    entry: python tools/pre_commit/check_dead_code.py
+    language: python
+    files: (\.py$|^tools/pre_commit/dead_code_allowlist\.txt$)
+    pass_filenames: false
+    require_serial: true
+    verbose: true # `note:` lines for stale allowlist entries are advisory
+    additional_dependencies: ["unref==0.6.2", regex]
   # Rust hooks. These shell out to `cargo`; tools/pre_commit/rust-check.sh
   # skips with a warning when cargo is not installed.
   - id: rust-cargo-autoinherit
