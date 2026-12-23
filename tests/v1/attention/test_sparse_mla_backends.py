@@ -58,6 +58,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 
 # The sparse-backend correctness tests support CUDA, ROCm and XPU. On ROCm
@@ -132,6 +133,7 @@ from vllm.v1.hisparse import runtime as hisparse_runtime
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
+    HiSparseForwardState,
     HiSparseRuntime,
     HiSparseSlotInvalidator,
     ResolvedHiSparseConfig,
@@ -611,15 +613,15 @@ def test_prefill_route(seq_len, overrides, expected):
     assert route is expected
 
 
-@pytest.mark.parametrize(
-    "cache_dtype, expected", [("auto", _MASKED), ("fp8_ds_mla", _MQA)]
-)
-def test_masked_route_needs_layer_masked_mha(
-    default_vllm_config, dist_init, workspace_init, cache_dtype, expected
+def _configure_fp8_cute_dsl(attention_config):
+    attention_config.mla_prefill_backend = MLAPrefillBackendEnum.TRTLLM_RAGGED
+    attention_config.trtllm_ragged_backend = "cute-dsl"
+    attention_config.use_prefill_query_quantization = True
+
+
+def _build_mla_batch(
+    backend, cache_dtype, batch_spec, *, fp8_cute_dsl=False, workspace_size=None
 ):
-    """A quantized layer cache rules out masked MHA despite the global workspace."""
-    if not _is_masked_mha_available(128, 512, 128, 64, 128, "auto"):
-        pytest.skip("masked MHA needs SM100 and FA4")
     vllm_config = create_vllm_config(
         model_name="deepseek-ai/DeepSeek-V3.2",
         max_model_len=4096,
@@ -627,6 +629,8 @@ def test_masked_route_needs_layer_masked_mha(
         block_size=64,
         dtype="bfloat16",
     )
+    if fp8_cute_dsl:
+        _configure_fp8_cute_dsl(vllm_config.attention_config)
     with set_current_vllm_config(vllm_config), torch.device(DEVICE_TYPE):
         layer = mla_attention.MLAAttention(
             num_heads=128,
@@ -639,28 +643,91 @@ def test_masked_route_needs_layer_masked_mha(
             kv_b_proj=ColumnParallelLinear(512, 128 * 256, bias=False),
             cache_config=CacheConfig(block_size=64, cache_dtype=cache_dtype),
             prefix="placeholder",
-            attn_backend=FlashMLASparseBackend,
-            use_sparse=True,
-            topk_indices_buffer=torch.empty((4096, 2048), dtype=torch.int32),
+            attn_backend=backend,
+            use_sparse=backend.is_sparse(),
+            topk_indices_buffer=(
+                torch.empty((4096, 2048), dtype=torch.int32)
+                if backend.is_sparse()
+                else None
+            ),
         )
-        builder = FlashMLASparseBackend.get_builder_cls()(
+        builder = backend.get_builder_cls()(
             layer.get_kv_cache_config(vllm_config).spec,
             ["placeholder"],
             vllm_config,
             torch.device(DEVICE_TYPE),
         )
+        if workspace_size is not None:
+            builder.chunked_prefill_workspace_size = workspace_size
         metadata = builder.build(
             common_prefix_len=0,
             common_attn_metadata=create_common_attn_metadata(
-                BatchSpec(seq_lens=[4096], query_lens=[4096]),
+                batch_spec,
                 64,
                 torch.device(DEVICE_TYPE),
                 arange_block_indices=True,
             ),
         )
+    return builder, metadata
+
+
+@pytest.mark.parametrize(
+    "cache_dtype, expected", [("auto", _MASKED), ("fp8_ds_mla", _MQA)]
+)
+def test_masked_route_needs_layer_masked_mha(
+    default_vllm_config, dist_init, workspace_init, cache_dtype, expected
+):
+    """A quantized layer cache rules out masked MHA despite the global workspace."""
+    if not _is_masked_mha_available(128, 512, 128, 64, 128, "auto"):
+        pytest.skip("masked MHA needs SM100 and FA4")
+    builder, metadata = _build_mla_batch(
+        FlashMLASparseBackend,
+        cache_dtype,
+        BatchSpec(seq_lens=[4096], query_lens=[4096]),
+    )
     assert builder.topk_mask_workspace is not None
     assert metadata.prefill is not None
     assert metadata.prefill.route is expected
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="CuTe DSL context prefill requires SM100-family kernels",
+)
+@pytest.mark.parametrize("sparse", [True, False], ids=["sparse", "dense"])
+def test_mla_fp8_cute_dsl_metadata(
+    default_vllm_config, dist_init, workspace_init, sparse
+):
+    """Both builders need layer-local FP8 queries and aligned context chunks."""
+    from vllm.v1.attention.backends.mla.flashinfer_mla import FlashInferMLABackend
+
+    # Keep the global cache dtype at auto. Only this layer uses FP8.
+    decode_len = 1024 if sparse else 1
+    _, metadata = _build_mla_batch(
+        FlashInferMLASparseTRTLLMBackend if sparse else FlashInferMLABackend,
+        "fp8",
+        BatchSpec(
+            seq_lens=[512 + decode_len, 1537, 1792],
+            query_lens=[decode_len, 1025, 1280],
+        ),
+        fp8_cute_dsl=True,
+        workspace_size=512,
+    )
+    assert metadata.num_decode_tokens == decode_len
+    prefill = metadata.prefill
+    assert prefill is not None
+    if sparse:
+        assert prefill.route is _DENSE
+    assert prefill.q_data_type == current_platform.fp8_dtype()
+    context = prefill.chunked_context
+    assert context is not None and context.workspace.dtype == prefill.q_data_type
+    # One cached prefix per chunk. Without padding the second pair of
+    # int32 indptrs starts at byte 8.
+    assert context.context_lens_list == [512, 512]
+    assert len(context.chunks) == 2
+    for chunk in context.chunks:
+        assert chunk.cu_seq_lens.data_ptr() % 16 == 0
+        assert chunk.query_start_loc.data_ptr() % 16 == 0
 
 
 def test_hisparse_skips_sliding_window_sparse_layers(
@@ -1249,6 +1316,7 @@ def test_sparse_backend_decode_correctness(
     )
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
+            kv_cache_dtype=kv_cache_dtype,
             prefill_backend=prefill_backend,
             impl=SimpleNamespace(
                 masked_mha_available=True,
@@ -1614,6 +1682,46 @@ def test_triton_convert_req_index_to_global_index_decode_only(
     )
 
     torch.testing.assert_close(result, reference_result, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+@pytest.mark.parametrize("hisparse", [False, True])
+def test_index_group_streams_are_not_pooled_streams(monkeypatch, hisparse):
+    """Each index group's side stream, and each HiSparse group's prefill
+    stream, must be its own stream: torch's 32-stream pool can hand out the
+    stream that runs the forward pass."""
+    vllm_config = None
+    if hisparse:
+        vllm_config = SimpleNamespace(
+            attention_config=SimpleNamespace(hisparse_config=object())
+        )
+        monkeypatch.setattr(
+            index_group_module,
+            "create_hisparse_cache_handle",
+            lambda *args, **kwargs: SimpleNamespace(),
+        )
+    builder = SparseMLAIndexGroupBuilder(
+        torch.zeros((4, 8), dtype=torch.int32, device="cuda")
+    )
+    groups = [
+        builder.register_layer(
+            is_index_producing_layer=True,
+            vllm_config=vllm_config,
+            row_width=656,
+            kv_cache_dtype="fp8_ds_mla",
+        )[0]
+        for _ in range(40)
+    ]
+    streams = [group.side_stream for group in groups]
+    if hisparse:
+        for group in groups:
+            assert isinstance(group, HiSparseMLAIndexGroup)
+            assert group.prefill_stream is not None
+            streams.append(group.prefill_stream)
+    handles = {stream.native_handle for stream in streams}
+    assert len(handles) == len(streams)
+    pooled = {torch.cuda.Stream().native_handle for _ in range(64)}
+    assert not handles & pooled
 
 
 def test_index_group_convert_during_piecewise_capture():
@@ -2043,6 +2151,11 @@ class _StubHiSparseCacheHandle(HiSparseCacheHandle):
     """
 
     def __init__(self, **attrs: Any) -> None:
+        forward = {
+            name: attrs.pop(name)
+            for name in HiSparseForwardState.__dataclass_fields__.keys() & attrs.keys()
+        }
+        self._forwards = {None: HiSparseForwardState(**forward)}
         for name, value in attrs.items():
             setattr(self, name, value)
 
@@ -2212,22 +2325,46 @@ PREFILL_BATCH_SPECS = {
     "masked_mha_chunked_context": BatchSpec(seq_lens=[448, 384], query_lens=[256, 256]),
 }
 
+PREFILL_HEAD_DIMS = {
+    "deepseek_hd192_v128": (128, 128, 64, 128),
+    "glm5_hd256_v256": (64, 192, 64, 256),
+    "glm53_flash_nope_hd256_v256": (64, 256, 0, 256),
+}
+
 
 @pytest.mark.skipif(
     current_platform.is_cuda() and torch.cuda.get_device_capability()[0] < 10,
     reason="Sparse MLA forward_mha requires SM100+ on CUDA",
 )
-@pytest.mark.parametrize("batch_name", list(PREFILL_BATCH_SPECS.keys()))
 @pytest.mark.parametrize(
     "kv_cache_dtype", (["auto", "fp8"] if current_platform.is_rocm() else ["auto"])
 )
 @pytest.mark.parametrize(
-    ("num_heads", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim"),
+    (
+        "batch_name",
+        "num_heads",
+        "qk_nope_head_dim",
+        "qk_rope_head_dim",
+        "v_head_dim",
+        "fp8_cute_dsl",
+    ),
     [
-        pytest.param(128, 128, 64, 128, id="deepseek_hd192_v128"),
-        pytest.param(64, 192, 64, 256, id="glm5_hd256_v256"),
-        pytest.param(64, 256, 0, 256, id="glm53_flash_nope_hd256_v256"),
-    ],
+        pytest.param(batch, *dims, False, id=f"{shape}-{batch}")
+        for shape, dims in PREFILL_HEAD_DIMS.items()
+        for batch in PREFILL_BATCH_SPECS
+    ]
+    + (
+        [
+            pytest.param(
+                "short_context_dense_mha",
+                *PREFILL_HEAD_DIMS["deepseek_hd192_v128"],
+                True,
+                id="fp8_cute_dsl_chunked_context",
+            ),
+        ]
+        if current_platform.is_device_capability_family(100)
+        else []
+    ),
 )
 def test_sparse_backend_prefill_correctness(
     default_vllm_config,
@@ -2238,6 +2375,7 @@ def test_sparse_backend_prefill_correctness(
     qk_nope_head_dim,
     qk_rope_head_dim,
     v_head_dim,
+    fp8_cute_dsl,
     workspace_init,
     monkeypatch,
 ):
@@ -2249,6 +2387,8 @@ def test_sparse_backend_prefill_correctness(
         backend_cls = ROCMAiterMLASparseBackend
     elif is_sm120:
         backend_cls = FlashInferMLASparseSM120Backend
+    elif fp8_cute_dsl:
+        backend_cls = FlashInferMLASparseTRTLLMBackend
     else:
         backend_cls = FlashMLASparseBackend
     if current_platform.is_rocm() and (
@@ -2317,6 +2457,10 @@ def test_sparse_backend_prefill_correctness(
     if is_sm120:
         kv_cache_dtype = "fp8_ds_mla"
         vllm_config.cache_config.cache_dtype = kv_cache_dtype
+    if fp8_cute_dsl:
+        kv_cache_dtype = "fp8"
+        vllm_config.cache_config.cache_dtype = kv_cache_dtype
+        _configure_fp8_cute_dsl(vllm_config.attention_config)
     kv_cache_spec = create_standard_kv_cache_spec(vllm_config)
     scale = 1.0 / math.sqrt(qk_nope_head_dim + qk_rope_head_dim)
 
@@ -2326,6 +2470,11 @@ def test_sparse_backend_prefill_correctness(
         kv_lora_rank, num_heads, qk_nope_head_dim, dtype=dtype, device=device
     )
     W_UV = torch.rand(kv_lora_rank, num_heads, v_head_dim, dtype=dtype, device=device)
+    if fp8_cute_dsl:
+        # Keep the projection centered and scaled for the quantized inputs.
+        projection_scale = kv_lora_rank**-0.5
+        W_UK.sub_(0.5).mul_(projection_scale)
+        W_UV.sub_(0.5).mul_(projection_scale)
 
     seq_lens = batch_spec.seq_lens
     query_lens = batch_spec.query_lens
@@ -2427,21 +2576,25 @@ def test_sparse_backend_prefill_correctness(
         randomize_blocks=False,
         kv_cache_dtype=kv_cache_dtype,
     )
+    if fp8_cute_dsl:
+        kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
-    # The sparse builder clones the layer's dense-MHA prefill backend from
-    # static_forward_context; register a mock layer carrying one.
-    prefill_backend = get_mla_prefill_backend(vllm_config)(
-        num_heads=num_heads,
-        scale=scale,
-        kv_lora_rank=kv_lora_rank,
-        qk_nope_head_dim=qk_nope_head_dim,
-        qk_rope_head_dim=qk_rope_head_dim,
-        v_head_dim=v_head_dim,
-        vllm_config=vllm_config,
-    )
+    def make_prefill_backend():
+        return get_mla_prefill_backend(vllm_config)(
+            num_heads=num_heads,
+            scale=scale,
+            kv_lora_rank=kv_lora_rank,
+            qk_nope_head_dim=qk_nope_head_dim,
+            qk_rope_head_dim=qk_rope_head_dim,
+            v_head_dim=v_head_dim,
+            vllm_config=vllm_config,
+        )
+
+    # The sparse builder clones the layer's prefill backend.
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
-            prefill_backend=prefill_backend,
+            kv_cache_dtype=kv_cache_dtype,
+            prefill_backend=make_prefill_backend(),
             impl=SimpleNamespace(
                 masked_mha_available=True,
                 fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, False, False),
@@ -2472,6 +2625,9 @@ def test_sparse_backend_prefill_correctness(
         metadata.prefill.route = SparseMLAPrefillRoute.MASKED_MHA
     else:
         assert metadata.prefill.route is SparseMLAPrefillRoute.DENSE_MHA
+    if fp8_cute_dsl:
+        assert metadata.prefill.q_data_type == current_platform.fp8_dtype()
+        assert metadata.prefill.chunked_context is not None
 
     mock_indexer = SimpleNamespace(topk_indices_buffer=sparse_indices)
 
@@ -2514,7 +2670,7 @@ def test_sparse_backend_prefill_correctness(
         total_query_tokens, num_heads * v_head_dim, dtype=dtype, device=device
     )
 
-    with torch.inference_mode():
+    def run_prefill(output: torch.Tensor) -> None:
         impl.forward_mha(
             q=query_cat,
             kv_c_normed=kv_c_cat,
@@ -2523,12 +2679,25 @@ def test_sparse_backend_prefill_correctness(
             kv_c_and_k_pe_cache=kv_cache.squeeze(1),
             attn_metadata=metadata,
             k_scale=torch.tensor(1.0, device=device),
-            output=out_buffer,
+            output=output,
         )
+
+    with torch.inference_mode():
+        run_prefill(out_buffer)
+        if fp8_cute_dsl:
+            # Compare the context backends at the same precision.
+            vllm_config.attention_config.trtllm_ragged_backend = "trtllm-gen"
+            reference_backend = make_prefill_backend()
+            metadata.prefill.prefill_backend = reference_backend
+            reference_backend.prepare_metadata(metadata.prefill)
+            ref_output = torch.empty_like(out_buffer)
+            run_prefill(ref_output)
 
     assert out_buffer.shape == ref_output.shape
     assert torch.isfinite(out_buffer).all(), "Non-finite values in output"
-    if kv_cache_dtype.startswith("fp8"):
+    if fp8_cute_dsl:
+        torch.testing.assert_close(out_buffer, ref_output, rtol=0.02, atol=0.006)
+    elif kv_cache_dtype.startswith("fp8"):
         torch.testing.assert_close(out_buffer, ref_output, rtol=0.065, atol=0.05)
     elif batch_name == "masked_mha_chunked_context":
         # Each context-chunk merge rounds the running partial to bf16.
@@ -3330,6 +3499,75 @@ def test_hisparse_speculative_rows_resolve_host_misses_consistently(
 
 
 @requires_hisparse_ops
+def test_hisparse_microbatches_resolve_their_own_requests(monkeypatch):
+    """Each DBO microbatch numbers its requests from zero over tables and swap
+    rows the whole step shares.
+
+    The second microbatch read the first one's block tables and request state,
+    and resolved into its swap rows, so both attended to the wrong KV.
+    """
+    import threading
+
+    from vllm.v1.worker import ubatching
+
+    device = torch.device(DEVICE_TYPE)
+    block_size, row_width, top_k = 64, 64, 2
+    kv_pool = torch.randn((3, block_size, row_width), dtype=torch.float32).pin_memory()
+    flat_pool = kv_pool.reshape(-1, row_width)
+    runtime = _make_hisparse_runtime(
+        top_k=top_k,
+        device_buffer_size=2 * top_k,
+        max_num_reqs=2,
+        row_width=row_width,
+        block_size=block_size,
+        max_swap_rows=2,
+    )
+    runtime.bind_host_cache(kv_pool)
+    cache = HiSparseCacheHandle(runtime)
+    cache.all_context_pages_on_device = False
+    block_table = torch.tensor([[1], [2]], dtype=torch.int32, device=device)
+    topk = torch.tensor([[3, 7]], dtype=torch.int32, device=device)
+    monkeypatch.setattr(
+        ubatching,
+        "_CURRENT_CONTEXTS",
+        [SimpleNamespace(id=i, token_offset=i, request_offset=i) for i in range(2)],
+    )
+
+    hot_indices = []
+    for ubatch_id in range(2):
+        monkeypatch.setitem(
+            ubatching._THREAD_ID_TO_CONTEXT, threading.get_ident(), ubatch_id
+        )
+        cache.prepare_group_for_batch(
+            SimpleNamespace(
+                num_actual_tokens=1,
+                num_decode_tokens=1,
+                num_reqs=1,
+                max_query_len=1,
+                req_id_per_token=torch.zeros(1, dtype=torch.int32, device=device),
+            )
+        )
+        result = cache.resolve_residency(
+            req_id_per_token=torch.zeros(1, dtype=torch.int32, device=device),
+            block_table=block_table,
+            logical_topk_indices=topk.clone(),
+            block_size=block_size,
+            num_valid_rows=_valid_rows(1),
+        )
+        assert isinstance(result, torch.Tensor)
+        hot_indices.append(result)
+    torch.accelerator.synchronize()
+
+    hot_rows = runtime.hot.attention_cache.reshape(-1, row_width)
+    for request, indices in enumerate(hot_indices):
+        host_rows = block_table[request, 0].item() * block_size + topk[0].cpu()
+        torch.testing.assert_close(
+            hot_rows[indices[0].to(torch.long)].cpu(),
+            flat_pool[host_rows.to(torch.long)],
+        )
+
+
+@requires_hisparse_ops
 def test_hisparse_speculative_rows_count_a_shared_load_once():
     """A host row two verification rows select loads once; the reuse is a hit."""
     device = torch.device(DEVICE_TYPE)
@@ -3842,8 +4080,9 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
         leader.prepare_group_for_batch(metadata)
         for cache in caches:
             assert cache.view is not None
-            assert cache.prefetch_decode_group and not cache.decode_batch
-            assert cache.host_mirror_required
+            assert cache.forward.prefetch_decode_group
+            assert not cache.forward.decode_batch
+            assert cache.forward.host_mirror_required
         assert leader.view is not None
         leader.view.cache[1, :query_len].copy_(current_rows[0])
         leader_result = leader.resolve_residency(
@@ -3853,9 +4092,10 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
             block_size=block_size,
             num_valid_rows=valid_rows,
         )
-        assert follower.runtime._swap_staged
+        assert follower.runtime._swap_staged[None]
         assert (
-            follower.runtime._layer_ready_event is not leader.runtime._layer_ready_event
+            follower.runtime._layer_ready_events[None]
+            is not leader.runtime._layer_ready_events[None]
         )
         # The follower produces its current KV after the leader starts prefetch.
         assert follower.view is not None
@@ -3889,13 +4129,13 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
         )
         torch.testing.assert_close(selected[physical[:, 2].to(torch.long)], current)
         assert torch.all(physical[:, 3] == -1)
-    assert not follower.runtime._swap_staged
+    assert not follower.runtime._swap_staged[None]
     metadata.num_decode_tokens = 2
     leader.prepare_group_for_batch(metadata)
-    assert all(not cache.prefetch_decode_group for cache in caches)
-    assert all(cache.host_mirror_required for cache in caches)
+    assert all(not cache.forward.prefetch_decode_group for cache in caches)
+    assert all(cache.forward.host_mirror_required for cache in caches)
     leader.prepare_group_for_batch(None)
-    assert all(not cache.prefetch_decode_group for cache in caches)
+    assert all(not cache.forward.prefetch_decode_group for cache in caches)
 
 
 @requires_hisparse_ops
@@ -4089,8 +4329,7 @@ def test_hisparse_kv_update_writes_device_cache():
     slots = torch.tensor([3, 7, -1], dtype=torch.int64, device=device)
     kv_c = torch.randn(8, row_width - 2, device=device)
     k_pe = torch.randn(8, 1, 2, device=device)
-    cache_handle.num_actual_tokens = slots.numel()
-    cache_handle.decode_batch = False
+    cache_handle._forwards[None] = HiSparseForwardState(num_actual_tokens=slots.numel())
     attention_cache = torch.zeros_like(cache_handle.view.cache)
     impl = object.__new__(FlashMLASparseImpl)
     layer = SimpleNamespace(
@@ -4105,7 +4344,7 @@ def test_hisparse_kv_update_writes_device_cache():
         k_pe,
         attention_cache,
         slots,
-        SimpleNamespace(num_decode_tokens=0),
+        SimpleNamespace(num_decode_tokens=0, pcp_partitioned=False),
         "auto",
         torch.tensor(1.0, device=device),
     )
@@ -4304,7 +4543,9 @@ def test_hisparse_newest_write_and_recycled_slot_invalidation():
     kv_c = torch.randn(3, row_width - 2, device=device)
     k_pe = torch.randn(3, 1, 2, device=device)
     cache_handle.runtime.bind_host_cache(kv_pool)
-    cache_handle.num_actual_tokens = slot_mapping.numel()
+    cache_handle._forwards[None] = HiSparseForwardState(
+        num_actual_tokens=slot_mapping.numel()
+    )
     ops.concat_and_cache_mla(
         kv_c[:1],
         k_pe[:1, 0],
@@ -4375,6 +4616,7 @@ def test_hisparse_invalidation_covers_every_index_group():
         SimpleNamespace(
             index_group=SimpleNamespace(device_global_indices=table),
             cache_ops=torch.ops._C_cache_ops,
+            rows_per_unit=1,
         )
         for table in tables[:2]
     ]
@@ -4516,6 +4758,7 @@ def test_hisparse_mixed_batch_bf16_row_split(
     )
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
+            kv_cache_dtype="auto",
             prefill_backend=prefill_backend,
             impl=SimpleNamespace(
                 masked_mha_available=True,
@@ -5400,6 +5643,7 @@ def test_hisparse_mixed_single_token_batch_is_not_decode_only():
             eager_host_mirror=True,
             max_swap_rows=4,
         ),
+        _forwards={},
     )
     metadata = SimpleNamespace(
         num_decode_tokens=1,
@@ -5411,7 +5655,7 @@ def test_hisparse_mixed_single_token_batch_is_not_decode_only():
 
     HiSparseCacheHandle._prepare_for_batch(cache, metadata)
 
-    assert not cache.decode_batch
+    assert not cache._forwards[None].decode_batch
 
 
 def _fa4_impl(topk_indices_buffer, **fields):
@@ -6025,6 +6269,7 @@ def _build_sparse_dcp_vllm_config(
     # static_forward_context; the guard tests never run prefill.
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
+            kv_cache_dtype=cache_dtype,
             prefill_backend=None,
             impl=SimpleNamespace(
                 fp8_use_mixed_batch=use_fp8_mixed_batch(local_heads, False, False)
@@ -6456,6 +6701,7 @@ def test_hisparse_prefill_staging_plan_without_dense_prefill_backend(
     # The layer dropped its dense-MHA prefill path (as fp8_ds_mla NoPE does).
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
+            kv_cache_dtype="fp8_ds_mla",
             prefill_backend=None,
             impl=SimpleNamespace(masked_mha_available=False, fp8_use_mixed_batch=False),
             get_attn_backend=lambda: FlashMLASparseBackend,
@@ -6614,6 +6860,30 @@ def test_sparse_mla_common_impl_resolves_buffer_lazily():
     assert isinstance(SparseMLACommonImpl.topk_indices_buffer, property), (
         "topk_indices_buffer must stay a lazily-resolved property"
     )
+
+
+@pytest.mark.parametrize("ubatch_rows", [False, True])
+def test_topk_buffer_microbatch_rows_follow_opt_in(monkeypatch, ubatch_rows):
+    """Under DBO only models that opt in, and so also write through this
+    property, see their microbatch's rows; others keep the whole buffer."""
+    from vllm.model_executor.layers.attention import sparse_mla_attention
+
+    buffer = torch.arange(8, dtype=torch.int32).view(8, 1)
+    impl = object.__new__(FlashInferMLASparseImpl)
+    impl.init_topk_indices_buffer(None, buffer)
+    impl._ubatch_topk_rows = SparseMLAIndexGroupBuilder(
+        buffer, ubatch_rows=ubatch_rows
+    ).ubatch_rows
+    monkeypatch.setattr(
+        sparse_mla_attention,
+        "dbo_current_ubatch_context",
+        lambda: SimpleNamespace(token_offset=3, request_offset=1),
+    )
+
+    rows = impl.topk_indices_buffer
+
+    assert rows is not None
+    assert rows.data_ptr() == buffer[3 if ubatch_rows else 0].data_ptr()
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm model implementation")
