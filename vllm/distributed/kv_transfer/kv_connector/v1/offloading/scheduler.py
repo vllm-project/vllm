@@ -11,6 +11,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import Set as AbstractSet
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
@@ -221,6 +222,10 @@ class _StoreJobSink:
     def may_free_room(self) -> bool:
         return self._scheduler._has_pending_work()
 
+    @property
+    def write_candidate_block_ids(self) -> AbstractSet[int]:
+        return self._scheduler._current_batch_write_candidate_block_ids
+
     def record_allocation_failure(self) -> None:
         self._scheduler._connector_stats.increase_counter(
             _ConnectorMetricName.ALLOCATION_FAILURE
@@ -380,11 +385,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # it runs before the pass that refreshes it.
         self._draining_req_ids: set[ReqId] = set()
 
-        # block_id -> pending store job_ids. Used to track jobs that needs
+        # block_id -> pending store job_ids. Used to track jobs that need
         # flushing in case a block is re-allocated by the KV cache manager.
-        # Populated only for finished requests (running-request blocks are
-        # protected by their ref_cnt) and for sliding window blocks (which can
-        # be freed before a request finishes).
+        # Populated for finished requests (running-request blocks are
+        # protected by their ref_cnt), preempted requests (whose blocks are
+        # already freed), and sliding window blocks (which can be freed before
+        # a request finishes).
         self._block_id_to_pending_jobs: dict[int, set[int]] = {}
 
         self._events_tracker = OffloadingEventsTracker(
@@ -1949,6 +1955,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
         deferred_fence_block_ids: list[int] | None,
     ) -> int:
         """Give a store job a job ID, track it, and return the ID."""
+        if trigger is StoreTrigger.ON_PREEMPTION and deferred_fence_block_ids:
+            # A preempted request no longer protects its source blocks; track
+            # all of them from store creation (cleaned up on completion).
+            fenced_block_ids = (
+                [*fenced_block_ids, *deferred_fence_block_ids]
+                if fenced_block_ids
+                else deferred_fence_block_ids
+            )
+            deferred_fence_block_ids = None
+
         job_status = TransferJobStatus(
             req_id=req_id,
             pending_count=self.config.num_workers,
@@ -1968,8 +1984,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             assert any_job.is_store or any_job.is_sync_load
         req_status.transfer_jobs.add(job_id)
 
-        # Watch sliding window blocks as they may get evicted
-        # before the request finishes
+        # Watch blocks that may be evicted or reused before request finish.
         for bid in job_status.fenced_block_ids or ():
             self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
 
@@ -1981,8 +1996,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
             job_id,
         )
 
-        if trigger is StoreTrigger.ON_PREEMPTION:
-            # Flush before this step's forward can overwrite the freed GPU blocks.
+        # This step's pending-job scan ran before these stores were created;
+        # flush any conflicting ON_PREEMPTION store now. Future steps fence on
+        # reuse via _block_id_to_pending_jobs.
+        if (
+            trigger is StoreTrigger.ON_PREEMPTION
+            and job_status.fenced_block_ids
+            and not self._current_batch_write_candidate_block_ids.isdisjoint(
+                job_status.fenced_block_ids
+            )
+        ):
             self._current_batch_jobs_to_flush.add(job_id)
 
         if req_status.req.is_finished():
@@ -2296,11 +2319,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 if self._chunks_being_loaded:
                     self._chunks_being_loaded.difference_update(job_status.keys)
             if self._block_id_to_pending_jobs:
-                # Sliding window blocks are tracked from store creation
-                # and must be cleaned up unconditionally.
+                # Blocks tracked from store creation (sliding-window and
+                # preempted-request blocks) must be cleaned up unconditionally.
                 self._remove_pending_job(job_id, job_status.fenced_block_ids)
-                # Non-sliding-window blocks are only tracked after
-                # request_finished, so only clean up for finished requests.
+                # Deferred-fence blocks are tracked only after request_finished.
                 if req_status.req.is_finished():
                     self._remove_pending_job(
                         job_id, job_status.deferred_fence_block_ids
