@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The `preload` subcommand for the vLLM CLI.
 
-Starts a lightweight zero-CUDA `WeightVault` process that holds VMM POSIX file
-descriptors deposited by engines running with `--load-format ipc_cache`, so
-restarting engines can map post-processed weights zero-copy without reloading
-from disk.
+Starts a lightweight zero-CUDA `WeightVault` process that holds VMM/memfd file
+descriptors across engine restarts so engines using `--enable-weight-vault`
+map post-processed weights zero-copy without reloading from disk.
 """
 
 import argparse
@@ -13,9 +12,6 @@ import signal
 import sys
 import threading
 import typing
-
-from fastapi import FastAPI
-from fastapi.responses import Response
 
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
@@ -27,28 +23,6 @@ else:
     FlexibleArgumentParser = argparse.ArgumentParser
 
 logger = init_logger(__name__)
-
-
-def _start_health_server(
-    host: str, port: int, ready: threading.Event
-) -> tuple[typing.Any, threading.Thread]:
-    import uvicorn
-
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
-
-    @app.get("/health", include_in_schema=False)
-    @app.get("/ready", include_in_schema=False)
-    async def health() -> Response:
-        return Response(status_code=200 if ready.is_set() else 503)
-
-    server = uvicorn.Server(
-        uvicorn.Config(app, host=host, port=port, log_level="error", access_log=False)
-    )
-    thread = threading.Thread(
-        target=server.run, name="vllm-weight-vault-health", daemon=True
-    )
-    thread.start()
-    return server, thread
 
 
 class PreloadSubcommand(CLISubcommand):
@@ -63,18 +37,6 @@ class PreloadSubcommand(CLISubcommand):
             type=str,
             default=None,
             help="Directory for the WeightVault Unix socket (default: tempdir).",
-        )
-        parser.add_argument(
-            "--weight-cache-health-host",
-            type=str,
-            default="127.0.0.1",
-            help="Host for the /health and /ready endpoints (default: 127.0.0.1).",
-        )
-        parser.add_argument(
-            "--weight-cache-health-port",
-            type=int,
-            default=None,
-            help="Port for the /health and /ready endpoints; disabled by default.",
         )
 
     @staticmethod
@@ -92,29 +54,12 @@ class PreloadSubcommand(CLISubcommand):
         signal.signal(signal.SIGINT, _on_signal)
         signal.signal(signal.SIGTERM, _on_signal)
 
-        ready = threading.Event()
-        health_server = None
-        health_thread = None
-        try:
-            with WeightVault(socket_dir=args.weight_cache_socket_dir) as vault:
-                ready.set()
-                if args.weight_cache_health_port is not None:
-                    health_server, health_thread = _start_health_server(
-                        args.weight_cache_health_host,
-                        args.weight_cache_health_port,
-                        ready,
-                    )
-                logger.info_once(
-                    "===== Weight Vault READY: serving on %s =====",
-                    vault.socket_path,
-                )
-                shutdown_event.wait()
-        finally:
-            ready.clear()
-            if health_server is not None:
-                health_server.should_exit = True
-            if health_thread is not None:
-                health_thread.join()
+        with WeightVault(socket_dir=args.weight_cache_socket_dir) as vault:
+            logger.info_once(
+                "===== Weight Vault READY: serving on %s =====",
+                vault.socket_path,
+            )
+            shutdown_event.wait()
         sys.exit(exit_code)
 
     def subparser_init(

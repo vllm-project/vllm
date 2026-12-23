@@ -2,12 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """L1 read-through GPU weight cache backed by a local zero-CUDA WeightVault."""
 
-import contextlib
 import dataclasses
 import gc
 import socket
-import threading
-import time
 from copy import copy
 from typing import Any
 
@@ -63,7 +60,6 @@ logger = init_logger(__name__)
 
 _CONNECT_TIMEOUT_S = 5.0
 _STATE_TIMEOUT_S = 300.0
-_STARTUP_RETRY_INTERVAL_S = 0.5
 
 
 def _materialize_for_vault(model: nn.Module) -> dict[str, Any]:
@@ -234,7 +230,6 @@ class IpcWeightCacheLoader(BaseModelLoader):
             return model
 
         model = self._build_model(vllm_config, model_config, prefix, state)
-        self._watch_vault()
         logger.info(
             "Mapped %d tensors from the weight vault via zero-copy sharing",
             len(state.manifest["tensors"]),
@@ -243,9 +238,7 @@ class IpcWeightCacheLoader(BaseModelLoader):
 
     def _query_memory(self) -> int:
         try:
-            resp = self._rpc(
-                "get_memory", timeout=self.connect_timeout_s, wait=not self.fallback
-            )
+            resp = self._rpc("get_memory", timeout=self.connect_timeout_s)
         except (WeightCacheUnavailableError, ConnectionError, OSError) as e:
             if not self.fallback:
                 raise
@@ -262,12 +255,7 @@ class IpcWeightCacheLoader(BaseModelLoader):
         return memory_bytes
 
     def _get_state(self, cache_key: WeightCacheKey) -> WeightCacheState | None:
-        resp = self._rpc(
-            "get_state",
-            timeout=self.state_timeout_s,
-            wait=not self.fallback,
-            cache_key=cache_key,
-        )
+        resp = self._rpc("get_state", timeout=self.state_timeout_s, cache_key=cache_key)
         status = resp.get("status")
         if status == "miss":
             return None
@@ -316,7 +304,6 @@ class IpcWeightCacheLoader(BaseModelLoader):
         gc.collect()
         torch.accelerator.empty_cache()
         record_external_weight_charge(self.charge_key, memory_bytes)
-        self._watch_vault()
         logger.info(
             "Deposited %d tensors into the weight vault via VMM read-through",
             num_tensors,
@@ -367,66 +354,18 @@ class IpcWeightCacheLoader(BaseModelLoader):
             ) from e
         return sock
 
-    def _rpc(
-        self,
-        cmd: str,
-        *,
-        timeout: float,
-        wait: bool = False,
-        **payload: Any,
-    ) -> dict[str, Any]:
+    def _rpc(self, cmd: str, *, timeout: float, **payload: Any) -> dict[str, Any]:
         request = {
             "cmd": cmd,
             "gpu_uuid": get_current_device_uuid(),
             "role": self.role,
             **payload,
         }
-        deadline = time.monotonic() + self.state_timeout_s
-        while True:
-            try:
-                with self._connect(timeout) as conn:
-                    send_msg(conn, request)
-                    return recv_msg(conn)
-            except (WeightCacheUnavailableError, ConnectionError, OSError) as e:
-                if not wait or time.monotonic() >= deadline:
-                    raise WeightCacheUnavailableError(
-                        f"Weight vault unreachable at {self.socket_path}: {e}"
-                    ) from e
-                logger.info_once(
-                    "Waiting up to %.1fs for the weight vault to start",
-                    self.state_timeout_s,
-                )
-                time.sleep(
-                    max(
-                        0.0, min(_STARTUP_RETRY_INTERVAL_S, deadline - time.monotonic())
-                    )
-                )
-
-    def _watch_vault(self) -> threading.Thread | None:
-        conn: socket.socket | None = None
         try:
-            conn = self._connect(self.connect_timeout_s)
-            send_msg(conn, {"cmd": "watch"})
-            resp = recv_msg(conn)
-            if resp.get("status") != "ok":
-                raise WeightCacheUnavailableError(resp.get("message", resp))
-        except Exception as e:
-            if conn is not None:
-                conn.close()
-            logger.warning("Cannot watch weight vault at %s: %s", self.socket_path, e)
-            return None
-        conn.settimeout(None)
-
-        def _wait() -> None:
-            with conn, contextlib.suppress(OSError):
-                while conn.recv(1):
-                    pass
-            logger.warning(
-                "Weight vault at %s exited; mapped weights stay alive until "
-                "this engine exits, but subsequent restarts will miss the cache.",
-                self.socket_path,
-            )
-
-        thread = threading.Thread(target=_wait, daemon=True, name="WeightVaultWatch")
-        thread.start()
-        return thread
+            with self._connect(timeout) as conn:
+                send_msg(conn, request)
+                return recv_msg(conn)
+        except (ConnectionError, OSError) as e:
+            raise WeightCacheUnavailableError(
+                f"Weight vault RPC {cmd!r} failed on {self.socket_path}: {e}"
+            ) from e

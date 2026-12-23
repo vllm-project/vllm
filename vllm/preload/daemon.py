@@ -4,7 +4,6 @@
 
 import fcntl
 import os
-import selectors
 import socket
 import threading
 from contextlib import suppress
@@ -49,8 +48,6 @@ class WeightVault:
         auto_socket = socket_path is None and socket_dir is None
         self.strict_perms = auto_socket if strict_perms is None else strict_perms
         self.entries: dict[tuple[str, str], dict[str, Any]] = {}
-        self._watchers: list[socket.socket] = []
-        self._selector: selectors.BaseSelector | None = None
         self._server: socket.socket | None = None
         self._lock_fd: int | None = None
         self._thread: threading.Thread | None = None
@@ -85,16 +82,14 @@ class WeightVault:
             server.bind(self.socket_path)
             os.chmod(self.socket_path, 0o600)
             server.listen()
+            server.settimeout(0.5)
         except BaseException:
             server.close()
             os.close(lock_fd)
             raise
 
-        selector = selectors.DefaultSelector()
-        selector.register(server, selectors.EVENT_READ, data="accept")
         self._lock_fd = lock_fd
         self._server = server
-        self._selector = selector
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._serve_loop, name="vllm-weight-vault", daemon=True
@@ -103,29 +98,14 @@ class WeightVault:
         return self.socket_path
 
     def _serve_loop(self) -> None:
-        with suppress(OSError):
-            while (
-                not self._stop.is_set()
-                and self._selector is not None
-                and self._server is not None
-            ):
-                for key, _ in self._selector.select(timeout=0.5):
-                    if key.data == "accept":
-                        conn, _ = self._server.accept()
-                        self.handle_connection(conn)
-                    else:
-                        watcher = key.fileobj
-                        assert isinstance(watcher, socket.socket)
-                        self._drop_watcher(watcher)
-
-    def _drop_watcher(self, watcher: socket.socket) -> None:
-        if self._selector is not None:
-            with suppress(KeyError, ValueError):
-                self._selector.unregister(watcher)
-        with suppress(ValueError):
-            self._watchers.remove(watcher)
-        with suppress(OSError):
-            watcher.close()
+        while not self._stop.is_set() and self._server is not None:
+            try:
+                conn, _ = self._server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            self.handle_connection(conn)
 
     def _dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         gpu_uuid = request.get("gpu_uuid")
@@ -162,28 +142,16 @@ class WeightVault:
                 return {"status": "error", "message": f"Unknown command {cmd!r}"}
 
     def handle_connection(self, conn: socket.socket) -> None:
-        keep_open = False
-        try:
-            verify_peer_is_owner(conn)
-            request = recv_msg(conn)
-            if request.get("cmd") == "watch":
-                send_msg(conn, {"status": "ok"})
-                self._watchers.append(conn)
-                if self._selector is not None:
-                    self._selector.register(conn, selectors.EVENT_READ, data="watch")
-                keep_open = True
-                return
-            send_msg(conn, self._dispatch(request))
-        except (ConnectionError, EOFError):
-            logger.warning("Weight vault client disconnected mid-request")
-        except Exception as exc:
-            logger.exception("Error handling weight vault client; continuing")
-            with suppress(OSError):
-                send_msg(conn, {"status": "error", "message": str(exc)})
-        finally:
-            if not keep_open:
+        with conn:
+            try:
+                verify_peer_is_owner(conn)
+                send_msg(conn, self._dispatch(recv_msg(conn)))
+            except (ConnectionError, EOFError):
+                logger.warning("Weight vault client disconnected mid-request")
+            except Exception as exc:
+                logger.exception("Error handling weight vault client; continuing")
                 with suppress(OSError):
-                    conn.close()
+                    send_msg(conn, {"status": "error", "message": str(exc)})
 
     def close(self) -> None:
         """Stop serving and release all held VMM file descriptors."""
@@ -193,20 +161,17 @@ class WeightVault:
                 self._server.shutdown(socket.SHUT_RDWR)
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=2.0)
-        for handle in (self._selector, self._server, *self._watchers):
-            if handle is not None:
-                with suppress(OSError):
-                    handle.close()
+        if self._server is not None:
+            with suppress(OSError):
+                self._server.close()
         for entry in self.entries.values():
             _close_entry(entry)
         self.entries.clear()
-        self._watchers.clear()
         if self._lock_fd is not None:
             with suppress(OSError):
                 os.unlink(self.socket_path)
             with suppress(OSError):
                 os.close(self._lock_fd)
-        self._selector = None
         self._server = None
         self._thread = None
         self._lock_fd = None

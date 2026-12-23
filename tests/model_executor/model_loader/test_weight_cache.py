@@ -1567,15 +1567,10 @@ def test_weight_vault_never_initializes_cuda(tmp_path):
 
 
 def test_weight_vault_lifecycle(tmp_path):
-    """WeightVault serves put/get/mismatch/overwrite/evict and closes watch/FDs."""
+    """WeightVault serves put/get/mismatch/overwrite/evict and closes replaced FDs."""
     import errno
-    import socket
     from dataclasses import replace
 
-    from vllm.config import LoadConfig
-    from vllm.model_executor.model_loader.ipc_weight_cache_loader import (
-        IpcWeightCacheLoader,
-    )
     from vllm.preload.daemon import WeightVault
     from vllm.preload.ipc_backends.memfd_storage import MemfdStorageEntry
     from vllm.preload.ipc_backends.serial_utils import SharedFileDescriptor
@@ -1662,30 +1657,6 @@ def test_weight_vault_lifecycle(tmp_path):
         with pytest.raises(OSError) as exc:
             os.fstat(held_fd)
         assert exc.value.errno == errno.EBADF
-
-        loader = IpcWeightCacheLoader(
-            LoadConfig(
-                load_format="ipc_cache",
-                model_loader_extra_config={"socket_path": sock},
-            )
-        )
-        watch_thread = loader._watch_vault()
-        assert watch_thread is not None and watch_thread.is_alive()
-
-        # Verify disconnected watch sockets are auto-pruned.
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as extra:
-            extra.connect(sock)
-            from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
-
-            send_msg(extra, {"cmd": "watch"})
-            assert recv_msg(extra) == {"status": "ok"}
-        deadline = time.monotonic() + 5.0
-        while len(vault._watchers) != 1 and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert len(vault._watchers) == 1
-
-    watch_thread.join(timeout=5)
-    assert not watch_thread.is_alive()
 
 
 def _vmm_vault_test_config(model_dir: str):
