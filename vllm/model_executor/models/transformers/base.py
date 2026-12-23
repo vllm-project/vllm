@@ -148,6 +148,12 @@ NESTED_ATTN_SCALE_MAPPER = WeightsMapper(
 checkpoint KV-cache scales belong to the nested vLLM `Attention`, but the cache scale
 mapper skips them because they already end in `.attn.k_scale`."""
 
+FULL_ATTENTION_UP_TO = {
+    "chunked_attention": "attention_chunk_size",
+    "indexed_attention": "index_topk",
+}
+"""Layer type -> config field with the length up to which it equals full attention."""
+
 
 class PPMissingScalar(PPMissingLayer):
     """A `PPMissingLayer` that returns a scalar zero instead of its input.
@@ -856,6 +862,30 @@ class Base(
             attn_prefix, attn_fuser = self.attention_fusers[i]
             attn_module = self.get_submodule(attn_prefix)
 
+            layer_type = layer_types[i] if layer_types else None
+            # Any other type would silently run as full attention
+            if layer_type not in (None, "full_attention", "sliding_attention"):
+                field = FULL_ATTENTION_UP_TO.get(layer_type)
+                max_len = getattr(text_config, field, 0) if field else 0
+                if self.model_config.max_model_len > max_len:
+                    hint = (
+                        f" It is the same as full attention up to {max_len} tokens, "
+                        f"so `--max-model-len {max_len}` avoids this error."
+                        if max_len
+                        else ""
+                    )
+                    raise ValueError(
+                        f"Layer {i} uses `{layer_type}`, which the Transformers "
+                        f"modeling backend does not support.{hint}"
+                    )
+                logger.warning_once(
+                    "The Transformers modeling backend runs `%s` layers as full "
+                    "attention, which is the same up to %d tokens. `--max-model-len` "
+                    "can't be higher than that for this model.",
+                    layer_type,
+                    max_len,
+                )
+
             # `[i]` is the whole-model config unless the checkpoint is
             # heterogeneous, in which case it is this layer's own geometry.
             arch_config = self.model_config.model_arch_config[i]
@@ -904,7 +934,7 @@ class Base(
                 )
 
                 # Handle interleaved sliding window attention
-                if layer_types and layer_types[i] == "sliding_attention":
+                if layer_type == "sliding_attention":
                     kwargs["per_layer_sliding_window"] = text_config.sliding_window
                 # Handle attention sinks
                 if (sinks := attn_fuser.sinks(attn_module)) is not None:
