@@ -249,7 +249,7 @@ impl EngineCoreOutput {
     /// `remaining_prefill_tokens` and no token, pooling output, or finish.
     ///
     /// The scheduler sends such an output for a prefill step that produces
-    /// nothing else; otherwise the progress rides on the step's output.
+    /// nothing else.
     pub fn is_progress_only(&self) -> bool {
         self.remaining_prefill_tokens.is_some()
             && self.new_token_ids.is_empty()
