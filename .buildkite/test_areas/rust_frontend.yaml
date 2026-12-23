@@ -224,6 +224,9 @@ steps:
   timeout_in_minutes: 40
   device: cpu-small
   working_dir: "/vllm-workspace/"
+  env:
+    # Not read by the test: ci-selector needs it to pick this step for rust/ changes.
+    VLLM_USE_RUST_FRONTEND: "1"
   source_file_dependencies:
   - rust/
   - vllm/entrypoints/scale_out/
