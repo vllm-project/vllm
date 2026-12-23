@@ -540,6 +540,9 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
 
             while let Some(output) = stream.next().await.transpose()? {
                 prompt_cache_usage.merge(output.prompt_cache_usage);
+                if output.is_progress_only() {
+                    continue;
+                }
                 weight_versions.append(output.weight_versions);
                 routed_experts.append(output.routed_experts);
                 let sampling_mask = output.sampling_mask;
