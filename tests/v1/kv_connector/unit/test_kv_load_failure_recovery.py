@@ -187,7 +187,7 @@ def test_prompt_embeds_of_loaded_tokens_sent_unless_recomputing(policy, override
         assert retry.prompt_embeds_offset == 0
         torch.testing.assert_close(retry.prompt_embeds, request.prompt_embeds)
         scheduler.connector.get_kv_load_failure_policy.assert_called_once_with(
-            request, end_token=2 * block_size
+            request, 2 * block_size
         )
 
 
@@ -741,8 +741,8 @@ def test_delayed_invalid_block_recovers_local_reader_of_optional_load():
     scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
         matches.pop(req.request_id, (0, False))
     )
-    scheduler.connector.get_kv_load_failure_policy.side_effect = lambda r, end_token: (
-        "recompute" if r is loader else None
+    scheduler.connector.get_kv_load_failure_policy.side_effect = lambda req, _: (
+        "recompute" if req is loader else None
     )
 
     scheduler.add_request(loader)
@@ -786,8 +786,8 @@ def test_delayed_invalid_block_fails_closed_when_reader_shares_required_load():
     scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
         matches.pop(req.request_id, (0, False))
     )
-    scheduler.connector.get_kv_load_failure_policy.side_effect = lambda r, end_token: (
-        policies.get(r.request_id)
+    scheduler.connector.get_kv_load_failure_policy.side_effect = lambda req, _: (
+        policies.get(req.request_id)
     )
 
     # Step 1: req_req loads [0..16) with policy "fail" and runs chunk 1
@@ -988,8 +988,8 @@ def test_async_kv_checksum_and_defer_async_loads_honor_policy():
     scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
         matches.pop(req.request_id, (0, False))
     )
-    scheduler.connector.get_kv_load_failure_policy.side_effect = lambda r, end_token: (
-        policies.get(r.request_id)
+    scheduler.connector.get_kv_load_failure_policy.side_effect = lambda req, _: (
+        policies.get(req.request_id)
     )
 
     scheduler.add_request(anchor)

@@ -729,6 +729,25 @@ def test_unmatched_load_inherits_policy(mode):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("mode", [None, "range_aware"])
+@pytest.mark.parametrize("first, second, expected", [(0, 0, 0), (32, None, None)])
+def test_repeated_lookup_clears_stale_policy(mode, first, second, expected):
+    connector = _range_connector(
+        [
+            {"lookup_responses": [32, first], "failure_policy": "fail"},
+            {"lookup_responses": [0, second]},
+        ],
+        policy=mode,
+    )
+    request = create_request(num_tokens=64)
+    assert connector.get_num_new_matched_tokens(request, 0) == (32, True)
+    assert connector.get_kv_load_failure_policy(request, 32) == "fail"
+    # A miss or a pending lookup must not retain the previous load source.
+    assert connector.get_num_new_matched_tokens(request, 16) == (expected, False)
+    assert connector.get_kv_load_failure_policy(request, 16) is None
+
+
+@pytest.mark.cpu_test
 def test_mandatory_window_only_load():
     config = _range_config(
         [
@@ -1779,7 +1798,7 @@ def test_multi_example_connector_consistency():
         "on_new_request",
         "get_num_new_matched_tokens 0",
         f"get_loaded_kv_cache_group_ids_for_prefix {expected_num_matched_tokens}",
-        "get_kv_load_failure_policy",
+        f"get_kv_load_failure_policy {expected_num_matched_tokens}",
         (
             "update_state_after_alloc "
             f"num_blocks=[{expected_num_blocks}] {expected_num_matched_tokens}"
@@ -1824,7 +1843,7 @@ def test_multi_example_connector_consistency():
         "on_new_request",
         "get_num_new_matched_tokens 0",
         f"get_loaded_kv_cache_group_ids_for_prefix {expected_num_matched_tokens}",
-        "get_kv_load_failure_policy",
+        f"get_kv_load_failure_policy {expected_num_matched_tokens}",
         (
             "update_state_after_alloc "
             f"num_blocks=[{expected_num_blocks}] {expected_num_matched_tokens}"

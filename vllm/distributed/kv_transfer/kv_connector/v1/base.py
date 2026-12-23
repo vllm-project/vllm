@@ -1027,7 +1027,7 @@ def resolve_kv_load_failure_policy(
     connector: KVConnectorBase_V1, request: "Request", end_token: int
 ) -> KVLoadFailurePolicy | None:
     """Validate a connector's override before combining it with other sources."""
-    policy = connector.get_kv_load_failure_policy(request, end_token=end_token)
+    policy = connector.get_kv_load_failure_policy(request, end_token)
     if policy not in (None, "fail", "recompute"):
         raise ValueError(
             f"{type(connector).__name__}.get_kv_load_failure_policy "

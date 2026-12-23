@@ -812,20 +812,23 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
+        req_id = request.request_id
         if not self._range_load:
-            to_return = (0, False)
+            to_return: tuple[int | None, bool] = (0, False)
             for i, c in enumerate(self._connectors):
                 toks, load_async = c.get_num_new_matched_tokens(
                     request, num_computed_tokens
                 )
                 if toks is None:
-                    return (None, False)
+                    to_return = (None, False)
+                    break
                 if to_return[0] == 0 and toks > 0:
-                    self._requests_to_connector[request.request_id] = i
+                    self._requests_to_connector[req_id] = i
                     to_return = (toks, load_async)
+            if not to_return[0]:
+                self._requests_to_connector.pop(req_id, None)
             return to_return
 
-        req_id = request.request_id
         self._load_plans.pop(req_id, None)
         raw_matches = [
             c.get_num_new_matched_tokens(request, num_computed_tokens)
