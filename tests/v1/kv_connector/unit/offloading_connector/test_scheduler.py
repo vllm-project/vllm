@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import mmap
 import threading
+import time
 import weakref
 from array import array
 from collections.abc import Callable, Iterable
@@ -110,7 +111,9 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    DFlashSlidingWindowManager,
     HiSparseHostManager,
+    RSWAManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
 )
@@ -124,6 +127,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     GPULoadStoreSpec,
     LookupResult,
     Medium,
@@ -148,6 +152,8 @@ from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.manager import FSOffloadingManager
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
@@ -1735,9 +1741,9 @@ def test_shared_prefix_junction_is_not_lowered():
     assert request.shared_prefix_boundary == 24
 
 
-def _make_pending_attention_scheduler():
-    """Full attention readable to 32 with its third chunk pending; two
-    window-16 sparse groups cut the converged hit to 16."""
+def _make_pending_attention_scheduler(pending_chunk: int = 2):
+    """Full attention stored to 32 with one chunk pending (the third by
+    default); two window-16 sparse groups cut the converged hit to 16."""
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
@@ -1767,9 +1773,11 @@ def _make_pending_attention_scheduler():
         [make_offload_key(block_hash, group) for block_hash in request.block_hashes]
         for group in range(3)
     ]
-    ready = [keys[0][0], keys[0][1], keys[1][0], keys[1][2], keys[2][0], keys[2][1]]
-    positions = [16, 32, 16, 48, 16, 32]
-    pending = [keys[0][2]]
+    ready_chunks = [chunk for chunk in (0, 1) if chunk != pending_chunk]
+    ready = [keys[0][chunk] for chunk in ready_chunks]
+    ready += [keys[1][0], keys[1][2], keys[2][0], keys[2][1]]
+    positions = [16 * (chunk + 1) for chunk in ready_chunks] + [16, 48, 16, 32]
+    pending = [keys[0][pending_chunk]]
     manager = spec.get_manager(None)
     assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
@@ -1781,7 +1789,12 @@ def _make_pending_attention_scheduler():
     )
     manager.complete_store(ready, positions, producer, trigger=StoreTrigger.ON_COMPUTE)
     assert (
-        manager.prepare_store(pending, [48], producer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            pending,
+            [16 * (pending_chunk + 1)],
+            producer,
+            trigger=StoreTrigger.ON_COMPUTE,
+        )
         is not None
     )
     assert manager.lookup(pending[0], producer) is LookupResult.HIT_PENDING
@@ -1795,6 +1808,20 @@ def test_pending_attention_outside_hit_keeps_shared_prefix_junction():
     assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
     assert request.shared_prefix_boundary == 32
     assert manager.lookup(pending[0], producer) is LookupResult.HIT_PENDING
+
+
+def test_plan_readable_after_waiting_registers_the_stored_junction():
+    """A plan that waited on a full-attention chunk registers the junction
+    that chunk extends once it is stored."""
+    scheduler, request, manager, producer, pending = _make_pending_attention_scheduler(
+        pending_chunk=0
+    )
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    assert request.shared_prefix_boundary == 0
+
+    manager.complete_store(pending, [16], producer, trigger=StoreTrigger.ON_COMPUTE)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
+    assert request.shared_prefix_boundary == 32
 
 
 def test_pending_attention_bounds_the_junction_not_the_tail_search():
@@ -2374,7 +2401,7 @@ def test_refused_commit_loads_the_primary_tier_hit():
     def commit_hits(keys, positions, req_context):
         if any(resident(key, req_context) is not LookupResult.HIT for key in keys):
             return None
-        return dict.fromkeys(keys, CacheHitSource.HOST)
+        return CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable=True)
 
     manager = scheduler.manager
     _as_mock(manager.lookup).side_effect = lookup
@@ -2397,15 +2424,16 @@ def test_refused_commit_loads_the_primary_tier_hit():
 @pytest.mark.cpu_test
 def test_committed_set_must_be_readable_before_the_hit_is_reported():
     """A committed key the walk saw pending defers the request without any
-    extra lookup; the next walk that sees the set readable loads it."""
+    extra lookup; the plan is then committed again, not re-walked, until the
+    commit reports it readable, which walks again."""
     scheduler = _make_partial_tail_scheduler()
-    request, _ = _make_anchored_partial_tail_request(
+    request, req_status = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
     )
     manager = scheduler.manager
     readable = False
 
-    def walk(req_status, max_new=None, *, probe):
+    def walk_prefix(req_status, max_new=None, *, probe):
         if readable:
             local = req_status.num_locally_computed_tokens
             probe.readable_keys.update(
@@ -2413,18 +2441,29 @@ def test_committed_set_must_be_readable_before_the_hit_is_reported():
             )
         return 10
 
+    walk = MagicMock(side_effect=walk_prefix)
     scheduler._lookup = walk  # type: ignore[method-assign]
-    _as_mock(manager.commit_hits).return_value = {
-        make_offload_key(b"h3", 0): CacheHitSource.HOST
-    }
+    commit_hits = _as_mock(manager.commit_hits)
+    sources = {make_offload_key(b"h3", 0): CacheHitSource.HOST}
+    commit_hits.return_value = CommittedHits(sources, readable=False)
     _as_mock(manager.lookup).reset_mock()
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-    _as_mock(manager.commit_hits).assert_called_once()
+    commit_hits.assert_called_once()
     _as_mock(manager.lookup).assert_not_called()
+    plan = req_status.committed_plan
+    assert plan is not None
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    walk.assert_called_once()
+    assert commit_hits.call_args_list[1:] == [
+        call(plan.keys, plan.positions, req_status.make_req_context())
+    ]
 
     readable = True
+    commit_hits.return_value = CommittedHits(sources, readable=True)
     assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 10
+    assert walk.call_count == 2
 
 
 @pytest.mark.cpu_test
@@ -2463,16 +2502,28 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
     assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
 
 
-@pytest.mark.cpu_test
-def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
-    """A zero-hit lookup after a deferred commit releases committed pins."""
+def _make_connector_over(manager: OffloadingManager):
+    """A connector over manager, and a new 48-token request of three keys."""
     vllm_config = _make_vllm_config()
     vllm_config.speculative_config = None
     vllm_config.num_hash_lookahead_tokens = 0
     vllm_config.kv_events_config = None
     kv_config = _make_kv_cache_config()
     kv_config.cache_hit_alignment_tokens = None
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_config))
+    spec.manager = manager
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_config)
+    request = create_request(num_tokens=48, block_size=16, max_tokens=1)
+    scheduler.on_new_request(request)
+    req_status = scheduler._req_status[request.request_id]
+    keys = list(req_status.group_states[0].offload_keys)
+    assert len(keys) == 3
+    return scheduler, request, req_status, keys
 
+
+def _make_tiering_env(tmp_path):
+    """A connector over a real tiering manager, and a 48-token request whose
+    three keys a producer is storing."""
     page = mmap.PAGESIZE
     region = SharedOffloadRegion(
         engine_id="zero-hit-release-test",
@@ -2491,25 +2542,40 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
         primary_tier=primary,
         secondary_tiers=[],
     )
-    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_config))
-    spec.manager = manager
-    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_config)
-
-    try:
-        request = create_request(num_tokens=48, block_size=16, max_tokens=1)
-        scheduler.on_new_request(request)
-        req_status = scheduler._req_status[request.request_id]
-        keys = list(req_status.group_states[0].offload_keys)
-        assert len(keys) == 3
-
-        producer = ReqContext("producer")
-        trigger = StoreTrigger.ON_COMPUTE
-        manager.on_new_request(producer)
-        for key, position in zip(keys, [16, 32, 48], strict=True):
-            assert (
-                manager.prepare_store([key], [position], producer, trigger=trigger)
-                is not None
+    scheduler, request, req_status, keys = _make_connector_over(manager)
+    producer = ReqContext("producer")
+    manager.on_new_request(producer)
+    for key, position in zip(keys, [16, 32, 48], strict=True):
+        assert (
+            manager.prepare_store(
+                [key], [position], producer, trigger=StoreTrigger.ON_COMPUTE
             )
+            is not None
+        )
+    return SimpleNamespace(
+        scheduler=scheduler,
+        manager=manager,
+        primary=primary,
+        request=request,
+        req_status=req_status,
+        keys=keys,
+        producer=producer,
+    )
+
+
+_NO_LIVE_PLANS = ScheduleEndContext(
+    new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+)
+
+
+@pytest.mark.cpu_test
+def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
+    """A zero-hit lookup after a deferred commit releases committed pins."""
+    env = _make_tiering_env(tmp_path)
+    scheduler, manager, primary = env.scheduler, env.manager, env.primary
+    request, req_status, keys = env.request, env.req_status, env.keys
+    producer, trigger = env.producer, StoreTrigger.ON_COMPUTE
+    try:
         # Leave k0 and k2 pending while k1 is readable so step 1 commits all
         # three and pins k1, then defers on HIT_PENDING.
         manager.complete_store(keys[1:2], [32], producer, trigger=trigger, success=True)
@@ -2527,19 +2593,124 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
         assert primary.is_evictable(keys[1])
         scheduler._release_step()
 
-        manager.on_schedule_end(
-            ScheduleEndContext(
-                new_req_ids=(),
-                preempted_req_ids=(),
-                live_plan_req_ids=(),
-            )
-        )
+        manager.on_schedule_end(_NO_LIVE_PLANS)
         manager.complete_store(keys[2:], [48], producer, trigger=trigger, success=True)
         assert primary.is_evictable(keys[2])
         manager.on_request_finished(producer)
     finally:
         scheduler._release_step()
         manager.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_waiting_plan_is_committed_again_without_lookups(tmp_path):
+    """A deferred request commits its plan again each step instead of walking
+    while a key is pending."""
+    env = _make_tiering_env(tmp_path)
+    scheduler, manager = env.scheduler, env.manager
+    request, keys, trigger = env.request, env.keys, StoreTrigger.ON_COMPUTE
+    try:
+        manager.complete_store(keys[:2], [16, 32], env.producer, trigger=trigger)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        scheduler._release_step()
+        manager.on_schedule_end(_NO_LIVE_PLANS)
+
+        with patch.object(manager, "lookup", wraps=manager.lookup) as lookup:
+            assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+            scheduler._release_step()
+            manager.on_schedule_end(_NO_LIVE_PLANS)
+            lookup.assert_not_called()
+
+        manager.complete_store(keys[2:], [48], env.producer, trigger=trigger)
+        assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 48
+    finally:
+        scheduler._release_step()
+        manager.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_plan_readable_after_waiting_picks_up_a_longer_hit(tmp_path):
+    """Chunks stored while a plan waits extend the hit it reports."""
+    env = _make_tiering_env(tmp_path)
+    scheduler, manager = env.scheduler, env.manager
+    request, keys, trigger = env.request, env.keys, StoreTrigger.ON_COMPUTE
+    try:
+        manager.complete_store(keys[:1], [16], env.producer, trigger=trigger)
+        manager.complete_store(
+            keys[2:], [48], env.producer, trigger=trigger, success=False
+        )
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        scheduler._release_step()
+        manager.on_schedule_end(_NO_LIVE_PLANS)
+
+        assert manager.prepare_store(keys[2:], [48], env.producer, trigger=trigger)
+        manager.complete_store(keys[1:], [32, 48], env.producer, trigger=trigger)
+        assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 48
+    finally:
+        scheduler._release_step()
+        manager.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_plan_readable_after_a_failed_store_reports_only_stored_chunks(tmp_path):
+    """A failed store under a waiting plan shortens the hit to the chunks
+    stored before it, even on a tier that commits without checking presence."""
+    manager = FSOffloadingManager(
+        FileMapper(
+            root_dir=str(tmp_path),
+            model_name="test",
+            tokens_per_hash=16,
+            blocks_per_file=1,
+            tp_size=1,
+            pp_size=1,
+            pcp_size=1,
+            dcp_size=1,
+            rank=0,
+            dtype="float16",
+            kv_cache_layout="LBNHC",
+        )
+    )
+    scheduler, request, _, keys = _make_connector_over(manager)
+    producer, trigger = ReqContext("producer"), StoreTrigger.ON_COMPUTE
+    try:
+        assert manager.prepare_store(keys, [16, 32, 48], producer, trigger=trigger)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        scheduler._release_step()
+
+        manager.complete_store(keys[1:2], producer, trigger=trigger, success=False)
+        manager.complete_store(keys[::2], producer, trigger=trigger)
+        deadline = time.monotonic() + 10
+        # The failed chunk is probed on disk before the walk can settle.
+        while (hit := scheduler.get_num_new_matched_tokens(request, 0)[0]) is None:
+            assert time.monotonic() < deadline, "disk lookup did not resolve"
+            scheduler._release_step()
+            manager.on_schedule_end(_NO_LIVE_PLANS)
+            time.sleep(0.01)
+        assert hit == 16
+    finally:
+        scheduler._release_step()
+        manager.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_refused_recommit_plans_again():
+    """A waiting plan whose commit is refused is re-walked and committed anew."""
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    )
+    walk = MagicMock(return_value=10)
+    scheduler._lookup = walk  # type: ignore[method-assign]
+    sources = {make_offload_key(b"h3", 0): CacheHitSource.HOST}
+    pending = CommittedHits(sources, readable=False)
+    commit_hits = _as_mock(scheduler.manager.commit_hits)
+    commit_hits.return_value = pending
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+
+    commit_hits.side_effect = [None, pending]
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    assert walk.call_count == 2
+    assert req_status.committed_plan is not None
 
 
 @pytest.mark.cpu_test
@@ -2550,9 +2721,9 @@ def test_skip_reading_after_deferred_commit_releases_commit():
     )
     manager = scheduler.manager
     scheduler._lookup = lambda rs, max_new=None, *, probe: 10  # type: ignore[method-assign]
-    _as_mock(manager.commit_hits).return_value = {
-        make_offload_key(b"h3", 0): CacheHitSource.HOST
-    }
+    _as_mock(manager.commit_hits).return_value = CommittedHits(
+        {make_offload_key(b"h3", 0): CacheHitSource.HOST}, readable=False
+    )
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
     assert req_status.load_sources
@@ -2565,6 +2736,7 @@ def test_skip_reading_after_deferred_commit_releases_commit():
         (), (), req_status.make_req_context()
     )
     assert req_status.load_sources == {}
+    assert req_status.committed_plan is None
     assert req_status.partial_tail_boundary is None
 
 
@@ -2577,11 +2749,15 @@ def test_empty_commit_keys_after_deferred_commit_releases_commit():
     manager = scheduler.manager
     commit_key = make_offload_key(b"h3", 0)
     scheduler._lookup = lambda rs, max_new=None, *, probe: 10  # type: ignore[method-assign]
-    _as_mock(manager.commit_hits).return_value = {commit_key: CacheHitSource.HOST}
+    _as_mock(manager.commit_hits).return_value = CommittedHits(
+        {commit_key: CacheHitSource.HOST}, readable=False
+    )
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
     assert req_status.load_sources
 
+    # A changed input releases the plan and walks again.
+    req_status.max_load_tokens = 1000
     scheduler._keys_to_commit = lambda rs, num_cached: scheduler_module._LoadKeys(
         [], []
     )  # type: ignore[method-assign]
@@ -2607,16 +2783,22 @@ def test_cold_zero_hit_and_deferred_none_preserve_commit_contract():
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     _as_mock(manager.commit_hits).assert_not_called()
 
-    # Pending commit followed by deferred None keeps committed plan intact.
+    # A pending commit followed by a pending re-commit keeps the plan intact.
     commit_sources = {make_offload_key(b"h3", 0): CacheHitSource.HOST}
     scheduler._lookup = lambda rs, max_new=None, *, probe: 10  # type: ignore[method-assign]
-    _as_mock(manager.commit_hits).return_value = commit_sources
+    _as_mock(manager.commit_hits).return_value = CommittedHits(
+        commit_sources, readable=False
+    )
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    plan = req_status.committed_plan
+    assert plan is not None
 
     _as_mock(manager.commit_hits).reset_mock()
-    scheduler._lookup = lambda rs, max_new=None, *, probe: None  # type: ignore[method-assign]
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-    _as_mock(manager.commit_hits).assert_not_called()
+    _as_mock(manager.commit_hits).assert_called_once_with(
+        plan.keys, plan.positions, req_status.make_req_context()
+    )
+    assert req_status.committed_plan is plan
     assert req_status.load_sources == commit_sources
 
 
@@ -2730,9 +2912,9 @@ def test_deferred_load_keeps_its_plan_live():
     request, req_status = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
     )
-    _as_mock(scheduler.manager.commit_hits).return_value = {
-        make_offload_key(b"h3", 0): CacheHitSource.HOST
-    }
+    _as_mock(scheduler.manager.commit_hits).return_value = CommittedHits(
+        {make_offload_key(b"h3", 0): CacheHitSource.HOST}, readable=True
+    )
     assert scheduler.get_num_new_matched_tokens(request, 0)[0]
     assert req_status.load_sources
     output = MagicMock()
@@ -2755,7 +2937,9 @@ def test_commit_map_becomes_the_load_sources():
         scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
     )
     sources = {make_offload_key(b"h3", 0): CacheHitSource.DISK}
-    _as_mock(scheduler.manager.commit_hits).return_value = sources
+    _as_mock(scheduler.manager.commit_hits).return_value = CommittedHits(
+        sources, readable=True
+    )
 
     assert scheduler.get_num_new_matched_tokens(request, 0)[0]
     assert req_status.load_sources == sources
@@ -2771,7 +2955,9 @@ def test_zero_external_tokens_releases_plan_without_prepare_load():
     prepare_load = MagicMock(wraps=scheduler.manager.prepare_load)
     _as_mock(scheduler.manager).prepare_load = prepare_load
     commit_hits = _as_mock(scheduler.manager.commit_hits)
-    commit_hits.return_value = {make_offload_key(b"h3", 0): CacheHitSource.HOST}
+    commit_hits.return_value = CommittedHits(
+        {make_offload_key(b"h3", 0): CacheHitSource.HOST}, readable=True
+    )
 
     assert scheduler.get_num_new_matched_tokens(request, 0)[0]
     commit_hits.reset_mock()
@@ -4476,7 +4662,7 @@ def test_refresh_request_resolves_deferred_lookup(request_runner):
     )
     runner.manager.lookup.return_value = LookupResult.RETRY
     runner.manager.commit_hits.side_effect = lambda keys, positions, req_context: (
-        dict.fromkeys(keys, CacheHitSource.HOST)
+        CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable=True)
     )
 
     runner.new_request(token_ids=[1] * 8)
@@ -6852,7 +7038,9 @@ def test_async_load_fences_block_writes(
                 mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
             ),
         )
-        prefix_tokens, producer_tokens = 8, 20
+        # The producer's prompt and first decode step (with MTP lookahead) fill
+        # the pool.
+        prefix_tokens, producer_tokens = 8, 17
     else:
         swa_spec = (
             replace(spec, dtype=torch.bfloat16) if layout == "mixed-swa" else spec
@@ -8438,6 +8626,132 @@ def test_stale_sliding_window_block_after_prepare_store_failure(
     )
 
 
+def _rswa_runner(request_runner, async_scheduling: bool, block_size: int):
+    return request_runner(
+        block_size=block_size,
+        # With 5 blocks, freed gap blocks are reused by the same request at once.
+        num_gpu_blocks=5,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer0"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                manager_cls=RSWAManager,
+                manager_config=RSWAManager.config(rswa_window=2 * block_size),
+            ),
+        ],
+    )
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_rswa_gap_block_after_prepare_store_failure(
+    request_runner, async_scheduling: bool
+):
+    """R-SWA frees decode blocks between the prompt and the window.
+    While stores are delayed, a freed and reused block must not be stored at
+    its old position.
+    """
+    block_size = 4
+    runner = _rswa_runner(request_runner, async_scheduling, block_size)
+    runner.new_request(token_ids=[0] * block_size)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: None
+    )
+    # Offsets 1 and 2 leave the window, and their blocks are reused.
+    runner.run(decoded_tokens=[0] * block_size * 5)
+
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    block_hashes = runner.scheduler.requests["0"].block_hashes
+    live = (0, 3, 4) if async_scheduling else (0, 3, 4, 5)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=live)
+    for i in live:
+        key = make_offload_key(block_hashes[i], 0)
+        assert runner.offloaded[(key, 0)] == GPUBlock(0, i)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_rswa_gap_block_not_counted_as_dropped(request_runner, async_scheduling: bool):
+    """Gap blocks that left the R-SWA window before the drain are not dropped
+    stores.
+    """
+    block_size = 4
+    runner = _rswa_runner(request_runner, async_scheduling, block_size)
+    # Only the drain stores, so the gap chunks are still pending when it runs.
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, drain=False, **_: (
+            generate_store_output(keys) if drain else None
+        )
+    )
+    runner.new_request(token_ids=[0] * block_size)
+    runner.run(
+        decoded_tokens=[0] * block_size * 5 + [EOS_TOKEN_ID],
+        expected_stored=(0, 3, 4) if async_scheduling else (0, 3, 4, 5),
+    )
+    reduced = _reduce_kv_connector_stats(runner)
+    assert not reduced.get(_ConnectorMetricName.DROPPED_CHUNKS)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_rswa_gap_block_fenced_while_stored(request_runner, async_scheduling: bool):
+    """A store of an R-SWA gap block that is still in flight when the block is
+    freed and reused must be flushed first.
+    """
+    block_size = 4
+    runner = _rswa_runner(request_runner, async_scheduling, block_size)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=[0] * block_size)
+    # The stores of offsets 1 and 2 are flushed when their blocks are reused
+    # for offsets 4 and 5.
+    runner.run(
+        decoded_tokens=[0] * block_size * 5,
+        complete_transfers=False,
+        expected_stored=(4, 5),
+        expected_flushed=(4, 5),
+    )
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_rswa_gap_block_after_cache_reset(request_runner, async_scheduling: bool):
+    """A connector cache reset restarts stores from chunk 0 for running
+    requests.
+    The restarted store must skip the R-SWA gap blocks, which now hold other
+    offsets, and store the blocks the request still holds.
+    """
+    block_size = 4
+    runner = _rswa_runner(request_runner, async_scheduling, block_size)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=[0] * block_size)
+    # Offsets 1 and 2 are stored, then leave the window, and their blocks are
+    # reused for offsets 4 and 5.
+    # Without async scheduling, the block of offset 3 is also reused, for offset 6.
+    runner.run(
+        decoded_tokens=[0] * (block_size * 5 + 2),
+        expected_stored=(0, 3, 4, 5) if async_scheduling else (0, 4, 5, 6),
+    )
+
+    # The GPU prefix cache is busy, but the connector cache is still reset.
+    runner.scheduler.reset_prefix_cache(reset_connector=True)
+    runner.offloaded.clear()
+
+    live = (0, 3, 4, 5) if async_scheduling else (0, 4, 5)
+    runner.run(decoded_tokens=[0, 0], expected_stored=live)
+    block_hashes = runner.scheduler.requests["0"].block_hashes
+    assert runner.offloaded == {
+        (make_offload_key(block_hashes[i], 0), 0): GPUBlock(0, i) for i in live
+    }
+
+
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_stale_sliding_window_block_after_cache_reset(
     request_runner, async_scheduling: bool
@@ -9604,6 +9918,110 @@ def test_sparse_swa_stores_and_loads_only_reachable_tails(
     )
 
 
+@pytest.mark.parametrize("async_scheduling", [True, False])
+@pytest.mark.parametrize(
+    (
+        "blocks_per_chunk",
+        "num_speculative_tokens",
+        "fa_block",
+        "draft_block",
+        "fa_stop",
+        "fa_loaded",
+        "draft_run1",
+        "draft_loaded",
+        "draft_run2",
+    ),
+    [
+        # Stored from chunk 69; a full window before the hit needs [68, 100).
+        pytest.param(
+            1, 1, 16, 4, 25, 25, (69, 101), (69, 100), ((100, 101),), id="bpc1-mixed"
+        ),
+        # The request reads from block 69, in the stored chunk 34.
+        pytest.param(
+            2, 7, 4, 4, 100, 100, (68, 100), (68, 100), (), id="bpc2-chunk-stored"
+        ),
+        # Block 68 is null, so chunk 34 is not stored and the hit ends below it.
+        pytest.param(
+            2,
+            1,
+            4,
+            4,
+            100,
+            68,
+            (70, 100),
+            (0, 0),
+            ((70, 100),),
+            id="bpc2-chunk-not-stored",
+        ),
+    ],
+)
+def test_dflash_tail_anchored_offload_lookup(
+    request_runner,
+    async_scheduling: bool,
+    blocks_per_chunk: int,
+    num_speculative_tokens: int,
+    fa_block: int,
+    draft_block: int,
+    fa_stop: int,
+    fa_loaded: int,
+    draft_run1: tuple[int, int],
+    draft_loaded: tuple[int, int],
+    draft_run2: tuple[tuple[int, int], ...],
+):
+    """A hit needs only the drafter's stored tail, not a full window before it."""
+
+    def grp_blocks(group: int, rng: tuple[int, int]) -> tuple:
+        return tuple((group, i) for i in range(*rng))
+
+    spec_kwargs: dict[str, Any] = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    # 5 past the hit boundary (400); up to 4 past, the full window is stored.
+    prompt = list(range(405))
+    runner = request_runner(
+        block_size=draft_block,
+        num_gpu_blocks=256,
+        blocks_per_chunk=blocks_per_chunk,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["full"], AttentionSpec(block_size=fa_block, **spec_kwargs)
+            ),
+            make_kv_cache_group(
+                ["draft"],
+                DFlashSlidingWindowManager.layer_config(
+                    AttentionSpec(block_size=draft_block, **spec_kwargs),
+                    sliding_window=128,
+                    num_speculative_tokens=num_speculative_tokens,
+                    max_in_flight_steps=1,
+                ),
+            ),
+        ],
+    )
+    stored_keys: set[OffloadKey] = set()
+
+    def store(keys, *_, **__):
+        stored_keys.update(keys)
+        return generate_store_output(keys)
+
+    runner.manager.prepare_store.side_effect = store
+    runner.new_request(token_ids=prompt)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_stored=grp_blocks(0, (0, fa_stop)) + grp_blocks(1, draft_run1),
+    )
+
+    runner.scheduler.reset_prefix_cache()
+    runner.manager.lookup.side_effect = lambda key, req_context, **_: (
+        LookupResult.HIT if key in stored_keys else LookupResult.MISS
+    )
+    runner.new_request(token_ids=prompt)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=grp_blocks(0, (0, fa_loaded)) + grp_blocks(1, draft_loaded),
+        expected_stored=grp_blocks(0, (fa_loaded, fa_stop))
+        + tuple(b for rng in draft_run2 for b in grp_blocks(1, rng)),
+    )
+
+
 def _mtp_config():
     """Speculative config for single-module MTP (L = 1)."""
     spec = MagicMock(name="mtp_spec")
@@ -10426,3 +10844,228 @@ def test_sparse_mamba_decode_checkpoint_roundtrip_async_mtp(
         assert recomputed_tokens == followup.num_prompt_tokens - external_tokens
     finally:
         engine.shutdown()
+
+
+def test_sibling_loaded_prefix_starts_store_after_prefix(request_runner):
+    """A decode instance does not store a prefix its own tier can serve."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+    prompt_chunks = 3
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
+    req = runner.scheduler.requests["0"]
+    req_status = runner.connector_scheduler._req_status["0"]
+    (group_state,) = req_status.group_states
+
+    # This connector's own lookup sees the first two prompt chunks in its
+    # tiers. A sibling connector (the prefill side of PD) loads them into the
+    # GPU cache, so this connector's load is never scheduled.
+    hit_keys = set(group_state.offload_keys[:2])
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT if key in hit_keys else LookupResult.MISS
+    )
+    hit_tokens, _ = runner.connector_scheduler.get_num_new_matched_tokens(req, 0)
+    assert hit_tokens == 2 * tokens_per_chunk
+    assert req_status.num_offload_hit_tokens == 2 * tokens_per_chunk
+
+    req.num_computed_tokens = 2 * tokens_per_chunk
+    group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["0"] = tokens_per_chunk
+    jobs = _store_jobs(runner.connector_scheduler, output)
+
+    assert len(jobs) == 1
+    [(job_id, job)] = jobs.items()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [5, 6]
+    assert runner.connector_scheduler._job_statuses[job_id].keys == (
+        group_state.offload_keys[2],
+    )
+
+
+def test_prefix_absent_from_own_tier_still_stores_from_chunk_zero(request_runner):
+    """A sibling-loaded prefix is stored when this connector's lookup misses."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+    prompt_chunks = 3
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
+    req = runner.scheduler.requests["0"]
+    req_status = runner.connector_scheduler._req_status["0"]
+    (group_state,) = req_status.group_states
+
+    # The prefix was stored only in a tier this connector cannot read (e.g. a
+    # per-instance CPU tier on decode), so its own lookup misses.
+    runner.manager.lookup.return_value = LookupResult.MISS
+    assert runner.connector_scheduler.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert req_status.num_offload_hit_tokens == 0
+
+    req.num_computed_tokens = 2 * tokens_per_chunk
+    group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["0"] = tokens_per_chunk
+    jobs = _store_jobs(runner.connector_scheduler, output)
+
+    assert len(jobs) == 1
+    [(_, job)] = jobs.items()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def test_re_admission_lookup_miss_restores_prompt_store(request_runner):
+    """A preempted request re-admitted without a hit stores its prefix again."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+    prompt_chunks = 3
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
+    req = runner.scheduler.requests["0"]
+    req_status = runner.connector_scheduler._req_status["0"]
+    (group_state,) = req_status.group_states
+
+    hit_keys = set(group_state.offload_keys[:2])
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT if key in hit_keys else LookupResult.MISS
+    )
+    hit_tokens, _ = runner.connector_scheduler.get_num_new_matched_tokens(req, 0)
+    assert hit_tokens == 2 * tokens_per_chunk
+
+    # Preempted and re-admitted: the re-admission lookup confirms nothing.
+    runner.manager.lookup.side_effect = None
+    runner.manager.lookup.return_value = LookupResult.MISS
+    assert runner.connector_scheduler.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert req_status.num_offload_hit_tokens == 0
+
+    req.num_computed_tokens = 2 * tokens_per_chunk
+    group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["0"] = tokens_per_chunk
+    jobs = _store_jobs(runner.connector_scheduler, output)
+
+    assert len(jobs) == 1
+    [(_, job)] = jobs.items()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.parametrize("external_hit", [False, True])
+def test_local_gpu_prefix_hit_still_stores_prefix(request_runner, external_hit):
+    """A hit after the local prefix says nothing about that prefix's availability."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+    prompt_chunks = 3
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
+    req = runner.scheduler.requests["0"]
+    req_status = runner.connector_scheduler._req_status["0"]
+    (group_state,) = req_status.group_states
+
+    # A sibling loads the second chunk on a hit. The first chunk is GPU-only.
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT
+        if external_hit and key == group_state.offload_keys[1]
+        else LookupResult.MISS
+    )
+    local_tokens = (1 if external_hit else 2) * tokens_per_chunk
+    scheduler = runner.connector_scheduler
+    hit_tokens, _ = scheduler.get_num_new_matched_tokens(req, local_tokens)
+    assert hit_tokens == (tokens_per_chunk if external_hit else 0)
+    blocks = runner.scheduler.kv_cache_manager.block_pool.blocks
+    scheduler.update_state_after_alloc(req, KVCacheBlocks((blocks[1:7],)), 0)
+
+    req.num_computed_tokens = 2 * tokens_per_chunk
+    group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["0"] = tokens_per_chunk
+    jobs = _store_jobs(runner.connector_scheduler, output)
+
+    assert len(jobs) == 1
+    [(_, job)] = jobs.items()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
+    """A prefix cache reset drops the recorded own offload hit and its skip."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+    prompt_chunks = 3
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
+    req = runner.scheduler.requests["0"]
+    req_status = runner.connector_scheduler._req_status["0"]
+    (group_state,) = req_status.group_states
+
+    hit_keys = set(group_state.offload_keys[:2])
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT if key in hit_keys else LookupResult.MISS
+    )
+    hit_tokens, _ = runner.connector_scheduler.get_num_new_matched_tokens(req, 0)
+    assert hit_tokens == 2 * tokens_per_chunk
+    assert req_status.num_offload_hit_tokens == 2 * tokens_per_chunk
+
+    # The reset evicts every chunk, including the ones the lookup confirmed.
+    runner.connector_scheduler._release_step()
+    runner.connector_scheduler.reset_cache()
+    assert req_status.num_offload_hit_tokens == 0
+
+    req.num_computed_tokens = 2 * tokens_per_chunk
+    group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["0"] = tokens_per_chunk
+    jobs = _store_jobs(runner.connector_scheduler, output)
+
+    assert len(jobs) == 1
+    [(_, job)] = jobs.items()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
