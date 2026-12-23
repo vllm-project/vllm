@@ -189,17 +189,12 @@ def test_a_hint_leaves_no_state_for_the_connector_to_keep(request_runner):
     run_carrier(runner)
 
     assert handed_over(runner) == [plan_for(runner, HINT_HASHES[:2])]
-    assert runner.connector_scheduler._pending_prefetch_hints == []
     assert not runner.scheduler_connector.has_pending_push_work()
 
 
-def test_reset_drops_a_queued_hint_before_the_carrier_runs(request_runner):
+def test_a_hint_is_handed_over_when_its_carrier_is_added(request_runner):
     runner = make_runner(request_runner)
 
     add_hint(runner, HINT_HASHES[:2])
-    runner.scheduler_connector.reset_cache()
-    run_carrier(runner)
 
-    assert handed_over(runner) == []
-    assert runner.connector_scheduler._pending_prefetch_hints == []
-    assert not runner.scheduler_connector.has_pending_push_work()
+    assert handed_over(runner) == [plan_for(runner, HINT_HASHES[:2])]

@@ -15,8 +15,11 @@ offload keys a hint names, and where each chunk ends.
 
 from collections.abc import Callable, Mapping
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+    _ChunkKeys,
+)
 from vllm.v1.kv_hints import KvHintsEnvelope
-from vllm.v1.kv_offload.base import OffloadKey, make_offload_key
+from vllm.v1.kv_offload.base import OffloadKey
 from vllm.v1.kv_offload.cpu.hints import parse_cpu_actions
 
 
@@ -80,7 +83,9 @@ def plan_prefetch(
         num_chunks = num_hashes // stride
         window = load_window(group_idx, prefix_tokens) if load_window else None
         first_chunk = max(0, num_chunks - window) if window is not None else 0
-        ends = range((first_chunk + 1) * stride, num_hashes + 1, stride)
-        keys.extend(make_offload_key(kept[end - 1], group_idx) for end in ends)
-        positions.extend(end * tokens_per_hash for end in ends)
+        keys.extend(_ChunkKeys(kept, group_idx, stride)[first_chunk:])
+        positions.extend(
+            (chunk_idx + 1) * stride * tokens_per_hash
+            for chunk_idx in range(first_chunk, num_chunks)
+        )
     return tuple(keys), tuple(positions)
