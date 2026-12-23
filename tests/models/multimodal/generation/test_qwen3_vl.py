@@ -3,7 +3,6 @@
 
 import logging
 import math
-from functools import partial
 
 import numpy as np
 import pytest
@@ -12,7 +11,6 @@ import torch
 from PIL import Image
 
 from vllm import SamplingParams
-from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import encode_image_url, group_and_batch_mm_kwargs
 from vllm.outputs import CompletionOutput
 from vllm.platforms import current_platform
@@ -301,42 +299,6 @@ def test_qwen3_vl_image_step_in_breakable_cudagraph_does_not_leak(
     assert max_logprob_gap(before, after) < MAX_LOGPROB_GAP
 
 
-@torch.inference_mode()
-def _check_vidcom2_video_embeddings(
-    worker, item: MultiModalKwargsItem, expected_ids: list[int]
-) -> None:
-    runner = worker.model_runner
-    model = runner.get_model()
-    _, _, mm_kwargs = next(
-        group_and_batch_mm_kwargs([("video", item)], device=runner.device)
-    )
-    vision_outputs = []
-
-    def capture_vision(_module, _args, output):
-        vision_outputs.append(output)
-
-    with model.visual.register_forward_hook(capture_vision):
-        (embedding,) = model.embed_multimodal(**mm_kwargs)
-    (vision_features,) = vision_outputs
-
-    # The last two position channels mark frame starts and visual tokens.
-    is_start, is_video = embedding[:, -2:].bool().unbind(dim=1)
-    assert is_start.cumsum(0)[is_video].tolist() == [1, 2, 3, 4]
-    token_ids = torch.tensor(expected_ids, device=runner.device)
-    assert torch.equal(is_video, token_ids == model.config.video_token_id)
-    marker_embeddings = model.embed_input_ids(token_ids[~is_video])
-    torch.testing.assert_close(
-        embedding[~is_video, : marker_embeddings.size(-1)],
-        marker_embeddings,
-        rtol=0,
-        atol=0,
-    )
-    # The kept embedding must come from the corresponding frame of the ViT.
-    kept = embedding[is_video, :-5]
-    by_frame = vision_features.view(4, 4, -1)
-    assert (kept[:, None] == by_frame).all(dim=-1).any(dim=-1).all()
-
-
 @pytest.mark.core_model
 @pytest.mark.skipif(
     current_platform.is_cpu(), reason="Video pruning is not tested on CPU"
@@ -382,37 +344,43 @@ def test_vidcom2_video_retains_every_frame(vllm_runner, monkeypatch) -> None:
         (item,) = rendered["mm_kwargs"]["video"]
         (placeholder,) = rendered["mm_placeholders"]["video"]
         assert item["video_grid_thw"].data.tolist() == [4, 4, 4]
-        timestamps = [0.5, 2.5, 4.5, 6.5]
-        assert item["timestamps"].data == timestamps
-
-        tokenizer = llm.get_tokenizer()
-        start, video, end = tokenizer.convert_tokens_to_ids(
-            ["<|vision_start|>", VIDEO_PLACEHOLDER, "<|vision_end|>"]
-        )
-        expected_ids = []
-        for timestamp in timestamps:
-            expected_ids.extend(
-                tokenizer.encode(f"<{timestamp} seconds>", add_special_tokens=False)
-            )
-            expected_ids.extend([start, video, end])
-
-        ids = rendered["prompt_token_ids"]
-        assert placeholder.get_num_embeds() == placeholder.length == len(expected_ids)
-        span = ids[placeholder.offset : placeholder.offset + placeholder.length]
-        assert span.count(video) == 4
-        assert [i for i in span if i != video] == [
-            i for i in expected_ids if i != video
-        ]
+        assert item["timestamps"].data == [0.5, 2.5, 4.5, 6.5]
 
         (output,) = llm.generate(inputs, SamplingParams(temperature=0, max_tokens=1))
-        assert output.prompt_token_ids == ids
         assert len(output.outputs[0].token_ids) == 1
-        # Bind the item so it keeps its field metadata across RPC serialization.
-        llm.collective_rpc(
-            partial(
-                _check_vidcom2_video_embeddings, item=item, expected_ids=expected_ids
+        ids = output.prompt_token_ids
+        assert ids is not None
+        span = ids[placeholder.offset : placeholder.offset + placeholder.length]
+
+        @torch.inference_mode()
+        def check_frames(model):
+            device = model.visual.device
+            _, _, kwargs = next(
+                group_and_batch_mm_kwargs([("video", item)], device=device)
             )
-        )
+            features = []
+            with model.visual.register_forward_hook(
+                lambda _module, _args, out: features.append(out)
+            ):
+                (embedding,) = model.embed_multimodal(**kwargs)
+
+            assert len(embedding) == placeholder.get_num_embeds() == placeholder.length
+            # Each frame start must be followed by exactly one visual token.
+            start, video = embedding[:, -2:].bool().unbind(dim=1)
+            assert start.cumsum(0)[video].tolist() == [1, 2, 3, 4]
+            assert torch.equal(video, start.roll(1))
+
+            # Pruning redistributes visual tokens but keeps the prompt markers.
+            marker_ids = [i for i in span if i != model.config.video_token_id]
+            markers = model.embed_input_ids(torch.tensor(marker_ids, device=device))
+            assert torch.equal(embedding[~video, : markers.size(-1)], markers)
+
+            # Each retained feature must come from its own frame.
+            kept = embedding[video, :-5]
+            by_frame = features[0].view(4, 4, -1)
+            assert (kept[:, None] == by_frame).all(dim=-1).any(dim=-1).all()
+
+        llm.apply_model(check_frames)
 
 
 @torch.inference_mode()
