@@ -681,9 +681,9 @@ class SimpleCPUOffloadScheduler:
         new_cpu_held: list[KVCacheBlock] = []
         safe = 0
         for node in gpu_pool.free_block_queue.iter_blocks_after(None):
-            if (safe >= num_safe and safe + len(gpu_ids) >= num_blocks) or len(
-                gpu_ids
-            ) + len(new_cpu_held) >= num_cpu_free:
+            if len(gpu_ids) + len(new_cpu_held) >= num_cpu_free:
+                break
+            if safe >= num_safe and safe + len(gpu_ids) >= num_blocks:
                 break
             if node.block_hash is None or node.is_null:
                 safe += 1
