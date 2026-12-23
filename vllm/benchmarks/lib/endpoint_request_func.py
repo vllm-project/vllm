@@ -85,6 +85,16 @@ class RequestFuncInput:
     # uses this list directly and skips building messages from `prompt` and
     # `multi_modal_content`.
     chat_messages: list[dict[str, Any]] | None = None
+    # For the openai-audio backend: when set, request `verbose_json` timestamps
+    # at these granularities (e.g. ["word"]). Forces a non-streaming request
+    # because the server rejects streaming `verbose_json`.
+    audio_timestamp_granularities: list[str] | None = None
+    # For the openai-audio backend: explicit `response_format` ("json" or
+    # "verbose_json"). "verbose_json" switches to the non-streaming request
+    # path; without timestamp granularities it is the no-timestamp baseline for
+    # isolating the cost of timestamping. Leave None for the default streaming
+    # behavior.
+    audio_response_format: str | None = None
 
 
 @dataclass(slots=True)
@@ -722,17 +732,39 @@ async def async_request_openai_audio(
     api_url = request_func_input.api_url
     _validate_api_url(api_url, "OpenAI Audio API", {"transcriptions", "translations"})
 
+    # Resolve response_format + streaming.
+    #   * --audio-timestamp-granularities: timestamps are only returned on the
+    #     non-streaming `verbose_json` path, so requesting them implies
+    #     verbose_json.
+    #   * --audio-response-format: pick the transcription format explicitly.
+    # Streaming is only forced OFF when the server cannot stream the request:
+    # `verbose_json` (server rejects streaming verbose_json) or when timestamps
+    # are requested (which imply verbose_json). `json`/`text` stream normally,
+    # matching the server. The non-streaming, no-timestamp baseline is therefore
+    # `--audio-response-format verbose_json` (without granularities): it holds
+    # the streaming variable fixed against the timestamp run while doing no
+    # timestamp work.
+    granularities = request_func_input.audio_timestamp_granularities or []
+    want_timestamps = bool(granularities)
+    response_format = request_func_input.audio_response_format
+    if want_timestamps and response_format is None:
+        response_format = "verbose_json"
+    stream = not (response_format == "verbose_json" or want_timestamps)
+
     payload = {
         "model": request_func_input.model_name
         if request_func_input.model_name
         else request_func_input.model,
         "max_completion_tokens": request_func_input.output_len,
-        "stream": True,
+        "stream": stream,
         "language": "en",
-        # Flattened due to multipart/form-data
-        "stream_include_usage": True,
-        "stream_continuous_usage_stats": True,
     }
+    if stream:
+        # Flattened due to multipart/form-data
+        payload["stream_include_usage"] = True
+        payload["stream_continuous_usage_stats"] = True
+    if response_format is not None:
+        payload["response_format"] = response_format
     _update_payload_common(payload, request_func_input)
 
     headers = _get_headers()
@@ -761,6 +793,10 @@ async def async_request_openai_audio(
         form.add_field("file", audio_file, **add_field_kwargs)
         for key, value in payload.items():
             form.add_field(key, str(value))
+        # `timestamp_granularities[]` is a repeated field; emit one entry per
+        # granularity rather than str()-ing the list into a single field.
+        for granularity in granularities:
+            form.add_field("timestamp_granularities[]", granularity)
 
         output = RequestFuncOutput()
         output.prompt_len = request_func_input.prompt_len
@@ -774,7 +810,18 @@ async def async_request_openai_audio(
             async with session.post(
                 url=api_url, data=form, headers=headers
             ) as response:
-                if response.status == 200:
+                if response.status == 200 and not stream:
+                    # Non-streaming (`verbose_json`): a single JSON body, no SSE
+                    # deltas. TTFT/ITL are not meaningful here (there is only
+                    # one response), so set ttft == latency and leave itl empty.
+                    body = await response.json()
+                    output.generated_text = body.get("text", "") or ""
+                    output.latency = time.perf_counter() - st
+                    output.ttft = output.latency
+                    # No token usage on this path; serve.py falls back to
+                    # tokenizing `generated_text` for output-token counts.
+                    output.success = True
+                elif response.status == 200:
                     first_chunk_received = False
                     stream_error: str | None = None
                     handler = StreamedResponseHandler()
