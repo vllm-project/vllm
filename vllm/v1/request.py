@@ -82,9 +82,9 @@ class Request:
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         abort_immediately: bool = False,
-        external_req_id: str | None = None,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        external_req_id: str | None = None,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
