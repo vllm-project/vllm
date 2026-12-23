@@ -1361,17 +1361,6 @@ def test_unsupported_compressed_attention_is_rejected(compressed_backend, monkey
         compressed_backend._create_attention_instances()
 
 
-def test_unknown_compressed_attention_is_rejected(compressed_backend):
-    """The layers that run next to it don't exempt it from the layer type check."""
-    config, layer_type = compressed_backend.text_config, "other_compressed_attention"
-    config.layer_types[1] = layer_type
-    config.compress_rates[layer_type] = 4
-    compressed_backend.model_config.max_model_len = 1
-    compressed_backend.fusers = {"model.layers.1.self_attn": []}
-    with pytest.raises(ValueError, match=f"Layer 1 uses `{layer_type}`"):
-        compressed_backend._create_attention_instances()
-
-
 def test_compressed_attention_gets_the_new_tokens_only(compressed_backend):
     """VLLM's compressor fills the cache that its attention reads."""
     num_tokens, config = 3, compressed_backend.text_config
@@ -1585,6 +1574,7 @@ def test_unsupported_layer_type_is_rejected(
     backend = build_mla_backend([512] * NUM_LAYERS, unfused=[1])
     config, model_config = backend.text_config, backend.model_config
     config.index_topk, config.attention_chunk_size = 32, 64
+    config.compress_rates = {layer_type: 4}
     hint = f"--max-model-len {limit}" if limit else "support.$"
     # Layer 0 uses MLA, layer 1 full attention
     for i in range(2):
