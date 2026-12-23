@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from typing import Any, cast
 
 import torch
@@ -877,7 +877,7 @@ class KimiDecoderLayer(nn.Module):
 
     @staticmethod
     @contextlib.contextmanager
-    def _output_unreduced(proj: RowParallelLinear) -> Iterator[None]:
+    def _output_unreduced(proj: RowParallelLinear) -> Generator[None]:
         # Row-parallel outputs stay partial so the caller can reduce-scatter.
         assert isinstance(proj, RowParallelLinear) and proj.reduce_results
         proj.reduce_results = False
