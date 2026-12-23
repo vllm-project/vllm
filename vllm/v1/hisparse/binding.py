@@ -531,17 +531,20 @@ def bind_hisparse_kv_caches(
             .view(num_slots, unit * first_rt.row_width)
         )
         num_host_units = int(first_rt.residency_host_cache.shape[0])
+        hisparse_cfg = (
+            vllm_config.attention_config.hisparse_config
+            if vllm_config is not None
+            else None
+        )
         pool = HiSparseSharedLRUPool(
             shared_hot_slab=shared_hot_slab,
             num_layers=len(owner_handles),
             num_host_units=num_host_units,
             max_batch_keys=max_batch_keys,
             unit_bytes=unit_bytes,
-        )
-        hisparse_cfg = (
-            vllm_config.attention_config.hisparse_config
-            if vllm_config is not None
-            else None
+            use_copy_engine_prefetch=(
+                hisparse_cfg.prefetch_copy_engine if hisparse_cfg is not None else True
+            ),
         )
         if hisparse_cfg is not None and hisparse_cfg.nvme_offload_dir is not None:
             from vllm.v1.hisparse.nvme_tier import DirectNVMeMissFiller

@@ -76,6 +76,13 @@ class HiSparseConfig:
     """Number of worker threads issuing concurrent 4 KiB-aligned NVMe reads
     when `nvme_offload_dir` is configured."""
 
+    prefetch_copy_engine: bool = True
+    """Use the GPU hardware Copy Engine (parallel DDR5 staging pack + single
+    contiguous `cudaMemcpyAsync` H2D DMA + HBM D2D scatter) for asynchronous
+    lookahead prefetch instead of SM-based gather kernels. Eliminates SM
+    contention with concurrent GDN + MoE `cuBLASLt` GEMMs when
+    `lookahead_layers > 0`. Set to False to fall back to SM gather kernels."""
+
 
 @config
 class AttentionConfig:

@@ -148,6 +148,7 @@ class ResolvedHiSparseConfig:
     lookahead_mode: str = "speculative"
     nvme_offload_dir: str | None = None
     nvme_io_threads: int = 16
+    prefetch_copy_engine: bool = True
 
     @classmethod
     def from_vllm_config(
@@ -218,6 +219,7 @@ class ResolvedHiSparseConfig:
             lookahead_mode=config.lookahead_mode,
             nvme_offload_dir=config.nvme_offload_dir,
             nvme_io_threads=config.nvme_io_threads,
+            prefetch_copy_engine=config.prefetch_copy_engine,
         )
 
     def in_units(self, rows_per_unit: int) -> ResolvedHiSparseConfig:
@@ -1240,9 +1242,6 @@ class HiSparseRuntime:
         if num_tokens == 0:
             return
         compute_stream = torch.accelerator.current_stream()
-        self._prefetch_input_event.record(compute_stream)
-        pool_stream = self.shared_pool.copy_stream
-        pool_stream.wait_event(self._prefetch_input_event)
         ubatch = dbo_current_ubatch_context()
         first_request = 0 if ubatch is None else ubatch.request_offset
         host_block_units = block_size // self.rows_per_unit
@@ -1251,6 +1250,33 @@ class HiSparseRuntime:
             if device_handle is not None and device_handle.view is not None
             else 0
         )
+        # In Copy-Engine mode without an external miss filler, run PureLRU +
+        # compaction directly on compute_stream (~12 us) so the cooperative
+        # kernel never competes with cuBLASLt GEMMs; H2D DMA runs on its own
+        # dedicated hardware Copy Engine stream completely asynchronously.
+        if (
+            self.shared_pool.use_copy_engine_prefetch
+            and self.shared_pool.miss_filler is None
+        ):
+            self.shared_pool.prefetch_and_gather(
+                binding=self.shared_pool_binding,
+                host_cache=self.residency_host_cache,
+                logical_units=logical_topk_indices,
+                req_id_per_token=req_id_per_token[:num_tokens].contiguous(),
+                req_state_indices=request_state_indices[first_request:],
+                host_block_table=block_table[first_request:],
+                device_block_table=(
+                    device_handle.block_table if device_handle is not None else None
+                ),
+                num_valid_rows=num_valid_rows,
+                host_block_units=host_block_units,
+                dev_block_units=dev_block_units,
+                dev_attn_block_stride=self.residency_hot.attention_block_stride,
+            )
+            return
+        self._prefetch_input_event.record(compute_stream)
+        pool_stream = self.shared_pool.copy_stream
+        pool_stream.wait_event(self._prefetch_input_event)
         with pool_stream:
             self.shared_pool.prefetch_and_gather(
                 binding=self.shared_pool_binding,

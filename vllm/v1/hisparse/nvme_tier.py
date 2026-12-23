@@ -401,7 +401,9 @@ class DirectNVMeMissFiller:
 
         with pool_stream:
             self.pool.scatter_staged_units(
-                self._staging_scatter_view, async_prefetch=async_prefetch
+                self._staging_scatter_view,
+                async_prefetch=async_prefetch,
+                num_units=n,
             )
 
     def wait_pending(self) -> None:

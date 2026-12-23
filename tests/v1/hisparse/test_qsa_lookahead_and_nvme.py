@@ -63,7 +63,8 @@ def test_hisparse_config_validation_lookahead_and_nvme():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_prefetch_and_gather_reduces_critical_path_misses():
+@pytest.mark.parametrize("use_copy_engine", [False, True])
+def test_prefetch_and_gather_reduces_critical_path_misses(use_copy_engine: bool):
     """Verify async prefetch warms PureLRU and reduces critical-path misses."""
     device = torch.device("cuda:0")
     num_layers = 4
@@ -97,6 +98,7 @@ def test_prefetch_and_gather_reduces_critical_path_misses():
         num_host_units=num_host_units,
         max_batch_keys=max_batch_keys,
         unit_bytes=unit_bytes,
+        use_copy_engine_prefetch=use_copy_engine,
     )
     bindings = [pool.register_layer(layer_idx, 0) for layer_idx in range(num_layers)]
 
@@ -214,6 +216,101 @@ def test_prefetch_and_gather_reduces_critical_path_misses():
                 + u % host_block_units
             )
             assert int(slab_cpu[out_phys_cpu[r, c], 0]) == (1 << 20) + hu
+
+    pool.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_copy_engine_prefetch_large_batch_byte_exact():
+    """Verify Hardware Copy-Engine prefetch path (n >= 512) byte-exactness."""
+    device = torch.device("cuda:0")
+    num_layers = 2
+    num_reqs = 32
+    top_k = 32  # n = 1024 cold misses >= 512 -> exercises Copy Engine DMA path
+    host_block_units = 4
+    blocks_per_req = 16
+    num_host_units = (num_reqs * blocks_per_req + 1) * host_block_units
+    unit_width = 1024  # 4 KiB
+    unit_bytes = unit_width * 4
+    num_slots = 2048
+    max_batch_keys = num_reqs * top_k
+
+    host_cache = torch.empty(
+        (num_host_units, unit_width), dtype=torch.int32, pin_memory=True
+    )
+    vals = (torch.arange(num_host_units, dtype=torch.int32) + 0x3C000000).unsqueeze(1)
+    host_cache.copy_(vals.expand(-1, unit_width))
+
+    shared_hot_slab = torch.zeros(
+        (num_slots, unit_width), dtype=torch.int32, device=device
+    )
+    pool = HiSparseSharedLRUPool(
+        shared_hot_slab=shared_hot_slab,
+        num_layers=num_layers,
+        num_host_units=num_host_units,
+        max_batch_keys=max_batch_keys,
+        unit_bytes=unit_bytes,
+        use_copy_engine_prefetch=True,
+    )
+    binding0 = pool.register_layer(0, 0)
+    host_bt = torch.arange(
+        1, num_reqs * blocks_per_req + 1, dtype=torch.int32, device=device
+    ).view(num_reqs, blocks_per_req)
+    req_ids = torch.arange(num_reqs, dtype=torch.int32, device=device)
+    num_valid = torch.tensor([num_reqs], dtype=torch.int32, device=device)
+    logical = torch.arange(top_k, dtype=torch.int32, device=device).repeat(num_reqs, 1)
+    out_phys = torch.full((num_reqs, top_k), -1, dtype=torch.int32, device=device)
+    swap_stats = torch.zeros(2, dtype=torch.uint64, device=device)
+
+    # Launch Copy-Engine async prefetch on compute stream, then resolve on copy_stream.
+    pool.prefetch_and_gather(
+        binding=binding0,
+        host_cache=host_cache,
+        logical_units=logical,
+        req_id_per_token=req_ids,
+        req_state_indices=req_ids,
+        host_block_table=host_bt,
+        device_block_table=None,
+        num_valid_rows=num_valid,
+        host_block_units=host_block_units,
+        dev_block_units=0,
+        dev_attn_block_stride=0,
+    )
+    with pool.copy_stream:
+        pool.resolve_and_gather(
+            binding=binding0,
+            host_cache=host_cache,
+            logical_units=logical,
+            req_id_per_token=req_ids,
+            req_state_indices=req_ids,
+            host_block_table=host_bt,
+            device_block_table=None,
+            num_valid_rows=num_valid,
+            out_physical_units=out_phys,
+            valid_counts=None,
+            swap_stats=swap_stats,
+            host_block_units=host_block_units,
+            dev_block_units=0,
+            dev_attn_block_stride=0,
+        )
+    torch.accelerator.synchronize()
+
+    assert int(pool.prefetch_stats[1].item()) == num_reqs * top_k
+    assert int(swap_stats[0].item()) == num_reqs * top_k
+    assert int(swap_stats[1].item()) == 0
+
+    host_bt_cpu = host_bt.cpu().numpy()
+    out_phys_cpu = out_phys.cpu().numpy()
+    slab_cpu = shared_hot_slab.cpu().numpy()
+    for r in range(num_reqs):
+        for c in range(top_k):
+            hu = (
+                int(host_bt_cpu[r, c // host_block_units]) * host_block_units
+                + c % host_block_units
+            )
+            expected = 0x3C000000 + hu
+            assert int(slab_cpu[out_phys_cpu[r, c], 0]) == expected
+            assert int(slab_cpu[out_phys_cpu[r, c], -1]) == expected
 
     pool.close()
 

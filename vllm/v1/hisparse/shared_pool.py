@@ -56,6 +56,7 @@ class HiSparseSharedLRUPool:
         max_batch_keys: int,
         unit_bytes: int,
         miss_filler: MissFiller | None = None,
+        use_copy_engine_prefetch: bool = True,
     ) -> None:
         if shared_hot_slab.ndim != 2 or not shared_hot_slab.is_cuda:
             raise ValueError(
@@ -78,6 +79,7 @@ class HiSparseSharedLRUPool:
         self.max_batch_keys = max_batch_keys
         self.unit_bytes = unit_bytes
         self.miss_filler = miss_filler
+        self.use_copy_engine_prefetch = use_copy_engine_prefetch
         self._handle: int = self._ext.create_pool(num_keys, num_slots, max_batch_keys)
         self._layer_bindings: dict[int, SharedPoolLayerBinding] = {}
         # Single pool-owned copy stream serializes async lookahead prefetches
@@ -191,11 +193,33 @@ class HiSparseSharedLRUPool:
     ) -> None:
         """Asynchronously warm predicted units into the shared PureLRU slab.
 
-        Skips writing attention physical index tables so it can overlap with
-        earlier layers on `self.copy_stream`.
+        When `use_copy_engine_prefetch=True` and no external `miss_filler` is
+        configured, runs PureLRU + miss compaction on the caller stream (~12 us)
+        and offloads H2D data movement to the GPU hardware Copy Engine (0% SM
+        contention with concurrent GDN + MoE GEMMs).
         """
         self.wait_pending_miss_filler()
         use_custom_filler = self.miss_filler is not None
+        if not use_custom_filler and self.use_copy_engine_prefetch:
+            self._ext.prefetch_copy_engine(
+                self._handle,
+                host_cache,
+                self.shared_hot_slab,
+                logical_units,
+                req_id_per_token,
+                req_state_indices,
+                host_block_table,
+                device_block_table,
+                num_valid_rows,
+                self.prefetch_stats,
+                binding.layer_id,
+                self.num_host_units,
+                host_block_units,
+                dev_block_units,
+                dev_attn_block_stride,
+                binding.layer_shared_base_unit,
+            )
+            return
         self._ext.resolve_and_gather(
             self._handle,
             host_cache,
@@ -241,12 +265,25 @@ class HiSparseSharedLRUPool:
         """Return zero-copy CUDA views `(miss_host_units, miss_dst_slots, num_copy)`."""
         return self._ext.get_miss_tensors(self._handle)
 
+    def wait_copy_engine(self) -> None:
+        """Wait on the current CUDA stream for any in-flight Copy Engine DMA."""
+        if self._handle:
+            self._ext.wait_copy_engine(self._handle)
+
     def scatter_staged_units(
-        self, staging_units: torch.Tensor, *, async_prefetch: bool = False
+        self,
+        staging_units: torch.Tensor,
+        *,
+        async_prefetch: bool = False,
+        num_units: int = -1,
     ) -> None:
         """Scatter externally staged miss units into their assigned HBM slots."""
         self._ext.scatter_staged_units(
-            self._handle, staging_units, self.shared_hot_slab, async_prefetch
+            self._handle,
+            staging_units,
+            self.shared_hot_slab,
+            async_prefetch,
+            num_units,
         )
 
     def mark_dirty(self, written_units: torch.Tensor) -> None:

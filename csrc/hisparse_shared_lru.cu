@@ -18,6 +18,7 @@
 #include <climits>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <errno.h>
 #include <memory>
 #include <mutex>
@@ -466,6 +467,29 @@ __global__ void scatter_staged_units_kernel(
     }
 }
 
+// Fast HBM-to-HBM scatter after Hardware Copy Engine H2D DMA lands a contiguous
+// staging chunk in GPU memory (runs at ~4 TB/s HBM bandwidth, ~3 us for 8 MiB).
+__global__ void d2d_scatter_chunk_kernel(
+    const char* __restrict__ d_stage,
+    char* __restrict__ shared_hot_slab,
+    const int32_t* __restrict__ miss_dst_slots,
+    const int32_t count,
+    const int64_t unit_bytes,
+    const int64_t hot_num_slots) {
+    const int warps_per_block = blockDim.x / kWarpSize;
+    const int warp_global = blockIdx.x * warps_per_block + (threadIdx.x / kWarpSize);
+    const int total_warps = gridDim.x * warps_per_block;
+    const int lane = threadIdx.x & 31;
+
+    for (int idx = warp_global; idx < count; idx += total_warps) {
+        const int32_t slot = miss_dst_slots[idx];
+        if (slot >= 0 && slot < hot_num_slots) {
+            copy_unit_warp(lane, d_stage + int64_t(idx) * unit_bytes,
+                           shared_hot_slab + int64_t(slot) * unit_bytes, unit_bytes);
+        }
+    }
+}
+
 // Stage 3b: Load-balanced gather of missed/dirty units from pinned host pool into shared HBM slab.
 // Fixed grid-stride launch: 100% CUDA Graph capturable with dynamic *num_to_copy_ptr.
 __global__ void gather_units_kernel(
@@ -513,6 +537,200 @@ __global__ void mark_dirty_kernel(
     }
 }
 
+// Persistent CPU worker pool for GIL-free parallel O_DIRECT pread batches and
+// parallel DDR5 staging packs for Hardware Copy Engine H2D DMA.
+// Eliminates per-step Linux thread clone/join overhead (~1.5-2 ms).
+class PersistentCpuPool {
+public:
+    static PersistentCpuPool& instance() {
+        static PersistentCpuPool pool;
+        return pool;
+    }
+
+    void ensure_workers(int desired) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int target = std::min(std::max(1, desired), 64);
+        while (static_cast<int>(workers_.size()) < target) {
+            int wid = static_cast<int>(workers_.size());
+            workers_.emplace_back([this, wid]() { worker_loop(wid); });
+        }
+    }
+
+    int run_pread_batch(int fd, char* base, const int64_t* offsets, int64_t n,
+                        int64_t aligned_unit_bytes, int num_threads) {
+        ensure_workers(num_threads);
+        std::unique_lock<std::mutex> lk(mu_);
+        job_kind_ = JobKind::kPread;
+        job_fd_ = fd;
+        job_dst_base_ = base;
+        job_offsets_ = offsets;
+        job_n_ = n;
+        job_unit_bytes_ = aligned_unit_bytes;
+        job_active_workers_ = std::min<int>(
+            std::min<int>(std::max(1, num_threads), static_cast<int>(workers_.size())),
+            static_cast<int>(n));
+        next_idx_.store(0, std::memory_order_relaxed);
+        first_err_.store(0, std::memory_order_relaxed);
+        remaining_workers_.store(job_active_workers_, std::memory_order_release);
+        ++epoch_;
+        lk.unlock();
+        cv_start_.notify_all();
+
+        std::unique_lock<std::mutex> done_lk(done_mu_);
+        cv_done_.wait(done_lk, [this]() {
+            return remaining_workers_.load(std::memory_order_acquire) == 0;
+        });
+        return first_err_.load(std::memory_order_relaxed);
+    }
+
+    void run_pack_batch(const char* src_base, char* dst_base, const int32_t* src_ids,
+                        int64_t n, int64_t unit_bytes, int64_t src_num_units,
+                        int num_threads) {
+        if (n <= 0) return;
+        if (n <= 16 || num_threads <= 1) {
+            for (int64_t i = 0; i < n; ++i) {
+                const int32_t hu = src_ids[i];
+                if (hu >= 0 && hu < src_num_units) {
+                    std::memcpy(dst_base + i * unit_bytes,
+                                src_base + int64_t(hu) * unit_bytes,
+                                static_cast<size_t>(unit_bytes));
+                }
+            }
+            return;
+        }
+        ensure_workers(num_threads);
+        std::unique_lock<std::mutex> lk(mu_);
+        job_kind_ = JobKind::kPack;
+        job_src_base_ = src_base;
+        job_dst_base_ = dst_base;
+        job_src_ids_ = src_ids;
+        job_n_ = n;
+        job_unit_bytes_ = unit_bytes;
+        job_src_num_units_ = src_num_units;
+        job_active_workers_ = std::min<int>(
+            std::min<int>(std::max(1, num_threads), static_cast<int>(workers_.size())),
+            static_cast<int>((n + 7) / 8));
+        next_idx_.store(0, std::memory_order_relaxed);
+        first_err_.store(0, std::memory_order_relaxed);
+        remaining_workers_.store(job_active_workers_, std::memory_order_release);
+        ++epoch_;
+        lk.unlock();
+        cv_start_.notify_all();
+
+        std::unique_lock<std::mutex> done_lk(done_mu_);
+        cv_done_.wait(done_lk, [this]() {
+            return remaining_workers_.load(std::memory_order_acquire) == 0;
+        });
+    }
+
+    ~PersistentCpuPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++epoch_;
+        }
+        cv_start_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+private:
+    enum class JobKind { kPread, kPack };
+
+    void worker_loop(int wid) {
+        uint64_t seen_epoch = 0;
+        while (true) {
+            JobKind kind = JobKind::kPread;
+            int fd = -1;
+            const char* src_base = nullptr;
+            char* dst_base = nullptr;
+            const int64_t* offsets = nullptr;
+            const int32_t* src_ids = nullptr;
+            int64_t n = 0;
+            int64_t unit_bytes = 0;
+            int64_t src_num_units = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [&]() { return stop_ || epoch_ != seen_epoch; });
+                if (stop_) return;
+                seen_epoch = epoch_;
+                if (wid >= job_active_workers_) continue;
+                kind = job_kind_;
+                fd = job_fd_;
+                src_base = job_src_base_;
+                dst_base = job_dst_base_;
+                offsets = job_offsets_;
+                src_ids = job_src_ids_;
+                n = job_n_;
+                unit_bytes = job_unit_bytes_;
+                src_num_units = job_src_num_units_;
+            }
+            if (kind == JobKind::kPread) {
+                while (true) {
+                    int64_t i = next_idx_.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= n || first_err_.load(std::memory_order_relaxed) != 0) break;
+                    char* dst = dst_base + i * unit_bytes;
+                    int64_t off = offsets[i];
+                    int64_t done = 0;
+                    while (done < unit_bytes) {
+                        ssize_t r = ::pread(fd, dst + done,
+                                            static_cast<size_t>(unit_bytes - done),
+                                            static_cast<off_t>(off + done));
+                        if (r <= 0) {
+                            if (r < 0 && errno == EINTR) continue;
+                            first_err_.store(r < 0 ? errno : EIO, std::memory_order_relaxed);
+                            break;
+                        }
+                        done += r;
+                    }
+                }
+            } else {
+                constexpr int64_t kPackChunk = 8;
+                while (true) {
+                    int64_t start = next_idx_.fetch_add(kPackChunk, std::memory_order_relaxed);
+                    if (start >= n) break;
+                    int64_t end = std::min(start + kPackChunk, n);
+                    for (int64_t i = start; i < end; ++i) {
+                        const int32_t hu = src_ids[i];
+                        if (hu >= 0 && hu < src_num_units) {
+                            std::memcpy(dst_base + i * unit_bytes,
+                                        src_base + int64_t(hu) * unit_bytes,
+                                        static_cast<size_t>(unit_bytes));
+                        }
+                    }
+                }
+            }
+            if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> dlk(done_mu_);
+                cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::mutex done_mu_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> workers_;
+    bool stop_ = false;
+    uint64_t epoch_ = 0;
+
+    JobKind job_kind_ = JobKind::kPread;
+    int job_fd_ = -1;
+    const char* job_src_base_ = nullptr;
+    char* job_dst_base_ = nullptr;
+    const int64_t* job_offsets_ = nullptr;
+    const int32_t* job_src_ids_ = nullptr;
+    int64_t job_n_ = 0;
+    int64_t job_unit_bytes_ = 0;
+    int64_t job_src_num_units_ = 0;
+    int job_active_workers_ = 0;
+    std::atomic<int64_t> next_idx_{0};
+    std::atomic<int> first_err_{0};
+    std::atomic<int> remaining_workers_{0};
+};
+
 struct SharedHotPoolHandle {
     PureLRU* lru = nullptr;
     int num_keys = 0;
@@ -530,7 +748,126 @@ struct SharedHotPoolHandle {
     int32_t* d_miss_dst_slots = nullptr;
     int32_t* d_num_to_copy = nullptr;
 
+    // Hardware Copy-Engine zero-SM async prefetch state (lazily initialized).
+    bool ce_initialized = false;
+    int ce_device = 0;
+    int64_t ce_unit_bytes = 0;
+    int ce_stage_cap = 0;
+    char* h_ce_stage = nullptr;
+    char* d_ce_stage = nullptr;
+    int32_t* h_ce_num_copy = nullptr;
+    int32_t* h_ce_miss_host = nullptr;
+    cudaStream_t ce_dma_stream = nullptr;
+    cudaEvent_t ce_compact_event = nullptr;
+    cudaEvent_t ce_dma_done_event = nullptr;
+
+    // Persistent background coordinator thread for zero-SM Copy Engine prefetch.
+    std::mutex ce_mu;
+    std::condition_variable ce_cv_job;
+    std::condition_variable ce_cv_done;
+    std::thread ce_thread;
+    bool ce_stop = false;
+    bool ce_has_job = false;
+    bool ce_has_event = false;
+    cudaError_t ce_last_err = cudaSuccess;
+    const char* ce_job_host_ptr = nullptr;
+    char* ce_job_slab_ptr = nullptr;
+    int64_t ce_job_host_units = 0;
+    int64_t ce_job_hot_slots = 0;
+    int64_t ce_job_unit_bytes = 0;
+    int ce_pack_threads = 16;
+
+    void ce_worker_loop() {
+        while (true) {
+            const char* host_ptr = nullptr;
+            char* slab_ptr = nullptr;
+            int64_t host_units = 0;
+            int64_t hot_slots = 0;
+            int64_t unit_bytes = 0;
+            int pack_threads = 16;
+            {
+                std::unique_lock<std::mutex> lk(ce_mu);
+                ce_cv_job.wait(lk, [&]() { return ce_stop || ce_has_job; });
+                if (ce_stop) return;
+                host_ptr = ce_job_host_ptr;
+                slab_ptr = ce_job_slab_ptr;
+                host_units = ce_job_host_units;
+                hot_slots = ce_job_hot_slots;
+                unit_bytes = ce_job_unit_bytes;
+                pack_threads = ce_pack_threads;
+            }
+            cudaError_t err = cudaSetDevice(ce_device);
+            if (err == cudaSuccess) {
+                err = cudaEventSynchronize(ce_compact_event);
+            }
+            if (err == cudaSuccess) {
+                const int n = std::min(*h_ce_num_copy, max_batch_keys);
+                if (n > 0) {
+                    if (n < 512) {
+                        // Small miss count (<2 MiB): avoid host pack overhead and use
+                        // a 12-CTA gather on ce_dma_stream (leaves >80% SMs free).
+                        gather_units_kernel<<<12, 256, 0, ce_dma_stream>>>(
+                            host_ptr, slab_ptr, d_miss_host_units, d_miss_dst_slots,
+                            d_num_to_copy, unit_bytes, host_units, hot_slots);
+                        err = cudaGetLastError();
+                    } else {
+                        err = cudaMemcpyAsync(h_ce_miss_host, d_miss_host_units,
+                                              size_t(n) * sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, ce_dma_stream);
+                        if (err == cudaSuccess) {
+                            err = cudaStreamSynchronize(ce_dma_stream);
+                        }
+                        for (int start = 0; start < n && err == cudaSuccess; start += ce_stage_cap) {
+                            const int chunk = std::min(ce_stage_cap, n - start);
+                            PersistentCpuPool::instance().run_pack_batch(
+                                host_ptr, h_ce_stage, h_ce_miss_host + start,
+                                chunk, unit_bytes, host_units, pack_threads);
+                            err = cudaMemcpyAsync(d_ce_stage, h_ce_stage,
+                                                  size_t(chunk) * size_t(unit_bytes),
+                                                  cudaMemcpyHostToDevice, ce_dma_stream);
+                            if (err != cudaSuccess) break;
+                            const int blocks = std::min(32, std::max(1, (chunk + 7) / 8));
+                            d2d_scatter_chunk_kernel<<<blocks, 256, 0, ce_dma_stream>>>(
+                                d_ce_stage, slab_ptr, d_miss_dst_slots + start,
+                                chunk, unit_bytes, hot_slots);
+                            err = cudaGetLastError();
+                            if (start + chunk < n && err == cudaSuccess) {
+                                err = cudaStreamSynchronize(ce_dma_stream);
+                            }
+                        }
+                    }
+                }
+                if (err == cudaSuccess) {
+                    err = cudaEventRecord(ce_dma_done_event, ce_dma_stream);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(ce_mu);
+                ce_last_err = err;
+                ce_has_job = false;
+                ce_has_event = (err == cudaSuccess);
+            }
+            ce_cv_done.notify_all();
+        }
+    }
+
     ~SharedHotPoolHandle() {
+        if (ce_initialized) {
+            {
+                std::lock_guard<std::mutex> lk(ce_mu);
+                ce_stop = true;
+            }
+            ce_cv_job.notify_all();
+            if (ce_thread.joinable()) ce_thread.join();
+            if (ce_dma_stream) cudaStreamSynchronize(ce_dma_stream);
+            if (ce_compact_event) cudaEventDestroy(ce_compact_event);
+            if (ce_dma_done_event) cudaEventDestroy(ce_dma_done_event);
+            if (ce_dma_stream) cudaStreamDestroy(ce_dma_stream);
+            if (h_ce_stage) cudaFreeHost(h_ce_stage);
+            if (d_ce_stage) cudaFree(d_ce_stage);
+            if (h_ce_num_copy) cudaFreeHost(h_ce_num_copy);
+            if (h_ce_miss_host) cudaFreeHost(h_ce_miss_host);
+        }
         if (lru) destroy_pure_lru(lru);
         cudaFree(d_seen_epoch);
         cudaFree(d_dirty);
@@ -553,6 +890,47 @@ struct SharedHotPoolHandle {
                                      cudaGetErrorString(_err));                  \
         }                                                                        \
     } while (0)
+
+void ensure_ce_initialized(SharedHotPoolHandle* h, int64_t unit_bytes) {
+    if (h->ce_initialized) {
+        if (h->ce_unit_bytes != unit_bytes) {
+            throw std::invalid_argument("CopyEngine prefetch unit_bytes changed across calls");
+        }
+        return;
+    }
+    CHECK_CUDA_THROW(cudaGetDevice(&h->ce_device));
+    h->ce_unit_bytes = unit_bytes;
+    h->ce_stage_cap = std::min(h->max_batch_keys, 4096);
+    const size_t stage_bytes = size_t(h->ce_stage_cap) * size_t(unit_bytes);
+    CHECK_CUDA_THROW(cudaHostAlloc(&h->h_ce_stage, stage_bytes, cudaHostAllocDefault));
+    CHECK_CUDA_THROW(cudaMalloc(&h->d_ce_stage, stage_bytes));
+    CHECK_CUDA_THROW(cudaHostAlloc(&h->h_ce_num_copy, sizeof(int32_t), cudaHostAllocDefault));
+    CHECK_CUDA_THROW(cudaHostAlloc(&h->h_ce_miss_host, size_t(h->max_batch_keys) * sizeof(int32_t),
+                                   cudaHostAllocDefault));
+    CHECK_CUDA_THROW(cudaStreamCreateWithFlags(&h->ce_dma_stream, cudaStreamNonBlocking));
+    CHECK_CUDA_THROW(cudaEventCreateWithFlags(&h->ce_compact_event, cudaEventDisableTiming));
+    CHECK_CUDA_THROW(cudaEventCreateWithFlags(&h->ce_dma_done_event, cudaEventDisableTiming));
+    h->ce_thread = std::thread([h]() { h->ce_worker_loop(); });
+    h->ce_initialized = true;
+}
+
+void wait_ce_on_stream(SharedHotPoolHandle* h, cudaStream_t stream) {
+    if (!h->ce_initialized) return;
+    bool need_event_wait = false;
+    cudaError_t err = cudaSuccess;
+    {
+        std::unique_lock<std::mutex> lk(h->ce_mu);
+        h->ce_cv_done.wait(lk, [h]() { return !h->ce_has_job; });
+        err = h->ce_last_err;
+        h->ce_last_err = cudaSuccess;
+        need_event_wait = h->ce_has_event;
+        h->ce_has_event = false;
+    }
+    CHECK_CUDA_THROW(err);
+    if (need_event_wait) {
+        CHECK_CUDA_THROW(cudaStreamWaitEvent(stream, h->ce_dma_done_event, 0));
+    }
+}
 
 } // namespace
 
@@ -593,6 +971,7 @@ void destroy_pool(int64_t handle_ptr) {
 void reset_pool(int64_t handle_ptr) {
     auto* h = reinterpret_cast<SharedHotPoolHandle*>(handle_ptr);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    wait_ce_on_stream(h, stream);
     CHECK_CUDA_THROW(seed_lru_empty(h->lru, stream));
     CHECK_CUDA_THROW(cudaMemsetAsync(h->d_dirty, 0, size_t(h->num_keys) * sizeof(int32_t), stream));
     CHECK_CUDA_THROW(cudaMemsetAsync(h->d_seen_epoch, 0, size_t(h->num_keys) * sizeof(uint32_t), stream));
@@ -606,6 +985,7 @@ void mark_dirty(int64_t handle_ptr, const torch::Tensor& written_units,
     if (n == 0 || num_layers <= 0) return;
     TORCH_CHECK(written_units.is_cuda() && written_units.dtype() == torch::kInt32);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    wait_ce_on_stream(h, stream);
     const int total = n * static_cast<int>(num_layers);
     const int threads = 256;
     const int blocks = std::min(128, (total + threads - 1) / threads);
@@ -657,6 +1037,7 @@ void resolve_and_gather(
         out_physical_units.has_value() ? out_physical_units->stride(0) : 0;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    wait_ce_on_stream(h, stream);
 
     // 0. Increment epoch & reset per-step device counters.
     init_step_counters_kernel<<<1, 1, 0, stream>>>(h->d_epoch, h->d_num_unique, h->d_num_to_copy);
@@ -740,11 +1121,88 @@ void resolve_and_gather(
     CHECK_CUDA_THROW(cudaGetLastError());
 }
 
+// Zero-SM Hardware Copy-Engine async prefetch:
+// Runs prepare -> PureLRU -> compact on the caller stream (~12 us), then hands
+// off parallel DDR5 staging pack + contiguous cudaMemcpyAsync H2D DMA (Copy
+// Engine, 0% SM occupancy, ~47 GB/s on H20) + 4 TB/s HBM D2D scatter (~3 us)
+// to a persistent C++ coordinator thread on a dedicated DMA stream.
+void prefetch_copy_engine(
+    int64_t handle_ptr,
+    const torch::Tensor& host_cache,
+    torch::Tensor& shared_hot_slab,
+    const torch::Tensor& logical_units,
+    const torch::Tensor& req_id_per_token,
+    const torch::Tensor& req_state_indices,
+    const torch::Tensor& host_block_table,
+    const std::optional<torch::Tensor>& device_block_table,
+    const std::optional<torch::Tensor>& num_valid_rows,
+    const std::optional<torch::Tensor>& swap_stats,
+    int64_t layer_id,
+    int64_t num_host_units,
+    int64_t host_block_units,
+    int64_t dev_block_units,
+    int64_t dev_attn_block_stride,
+    int64_t layer_shared_base_unit) {
+    auto* h = reinterpret_cast<SharedHotPoolHandle*>(handle_ptr);
+    const int num_tokens = static_cast<int>(logical_units.size(0));
+    const int top_k = static_cast<int>(logical_units.size(1));
+    if (num_tokens == 0 || top_k == 0) return;
+
+    const int64_t unit_bytes = shared_hot_slab.size(1) * shared_hot_slab.element_size();
+    ensure_ce_initialized(h, unit_bytes);
+
+    // 1. Run prepare -> PureLRU -> compact (skip_gather=true) on caller stream.
+    resolve_and_gather(
+        handle_ptr,
+        host_cache,
+        shared_hot_slab,
+        logical_units,
+        req_id_per_token,
+        req_state_indices,
+        host_block_table,
+        device_block_table,
+        num_valid_rows,
+        std::nullopt,
+        std::nullopt,
+        swap_stats,
+        layer_id,
+        num_host_units,
+        host_block_units,
+        dev_block_units,
+        dev_attn_block_stride,
+        layer_shared_base_unit,
+        true);
+
+    // 2. Async D2H miss count and signal persistent Copy-Engine coordinator.
+    //    Keep compute_stream free of extra D2H transfers so cuBLASLt GEMMs start immediately.
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    CHECK_CUDA_THROW(cudaMemcpyAsync(h->h_ce_num_copy, h->d_num_to_copy, sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA_THROW(cudaEventRecord(h->ce_compact_event, stream));
+    {
+        std::lock_guard<std::mutex> lk(h->ce_mu);
+        h->ce_job_host_ptr = reinterpret_cast<const char*>(host_cache.data_ptr());
+        h->ce_job_slab_ptr = reinterpret_cast<char*>(shared_hot_slab.data_ptr());
+        h->ce_job_host_units = host_cache.size(0);
+        h->ce_job_hot_slots = shared_hot_slab.size(0);
+        h->ce_job_unit_bytes = unit_bytes;
+        h->ce_has_job = true;
+    }
+    h->ce_cv_job.notify_one();
+}
+
+void wait_copy_engine(int64_t handle_ptr) {
+    auto* h = reinterpret_cast<SharedHotPoolHandle*>(handle_ptr);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    wait_ce_on_stream(h, stream);
+}
+
 void scatter_staged_units(
     int64_t handle_ptr,
     const torch::Tensor& staging_units,  // [cap, unit_bytes] pinned CPU (or CUDA) uint8
     torch::Tensor& shared_hot_slab,      // [num_slots, unit_width] CUDA
-    bool async_prefetch) {
+    bool async_prefetch,
+    int64_t num_units) {
     auto* h = reinterpret_cast<SharedHotPoolHandle*>(handle_ptr);
     TORCH_CHECK(shared_hot_slab.is_cuda());
     const int64_t unit_bytes = shared_hot_slab.size(1) * shared_hot_slab.element_size();
@@ -752,6 +1210,30 @@ void scatter_staged_units(
                 staging_units.size(1) * staging_units.element_size() == unit_bytes,
                 "staging_units must be [cap, unit_bytes] matching shared_hot_slab unit_bytes");
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    wait_ce_on_stream(h, stream);
+
+    // Fast path: when caller knows exact num_units on host (e.g. DirectNVMeMissFiller),
+    // transfer contiguous pinned staging via Hardware Copy Engine H2D DMA (0% SM)
+    // followed by 4 TB/s HBM D2D scatter (~3 us).
+    if (num_units > 0 && !staging_units.is_cuda()) {
+        ensure_ce_initialized(h, unit_bytes);
+        const int n = static_cast<int>(std::min<int64_t>(num_units, staging_units.size(0)));
+        const char* h_src = reinterpret_cast<const char*>(staging_units.data_ptr());
+        char* d_slab = reinterpret_cast<char*>(shared_hot_slab.data_ptr());
+        for (int start = 0; start < n; start += h->ce_stage_cap) {
+            const int chunk = std::min(h->ce_stage_cap, n - start);
+            CHECK_CUDA_THROW(cudaMemcpyAsync(
+                h->d_ce_stage, h_src + int64_t(start) * unit_bytes,
+                size_t(chunk) * size_t(unit_bytes), cudaMemcpyHostToDevice, stream));
+            const int blocks = std::min(32, std::max(1, (chunk + 7) / 8));
+            d2d_scatter_chunk_kernel<<<blocks, 256, 0, stream>>>(
+                h->d_ce_stage, d_slab, h->d_miss_dst_slots + start,
+                chunk, unit_bytes, shared_hot_slab.size(0));
+            CHECK_CUDA_THROW(cudaGetLastError());
+        }
+        return;
+    }
+
     const int scatter_blocks = async_prefetch ? 12 : 64;
     scatter_staged_units_kernel<<<scatter_blocks, 256, 0, stream>>>(
         reinterpret_cast<const char*>(staging_units.data_ptr()),
@@ -763,131 +1245,6 @@ void scatter_staged_units(
         shared_hot_slab.size(0));
     CHECK_CUDA_THROW(cudaGetLastError());
 }
-
-namespace {
-
-// Persistent worker pool for GIL-free parallel O_DIRECT pread batches.
-// Eliminates per-step Linux thread clone/join overhead (~1.5-2 ms).
-class PersistentNvmePool {
-public:
-    static PersistentNvmePool& instance() {
-        static PersistentNvmePool pool;
-        return pool;
-    }
-
-    void ensure_workers(int desired) {
-        std::lock_guard<std::mutex> lk(mu_);
-        const int target = std::min(std::max(1, desired), 64);
-        while (static_cast<int>(workers_.size()) < target) {
-            int wid = static_cast<int>(workers_.size());
-            workers_.emplace_back([this, wid]() { worker_loop(wid); });
-        }
-    }
-
-    int run_batch(int fd, char* base, const int64_t* offsets, int64_t n,
-                  int64_t aligned_unit_bytes, int num_threads) {
-        ensure_workers(num_threads);
-        std::unique_lock<std::mutex> lk(mu_);
-        job_fd_ = fd;
-        job_base_ = base;
-        job_offsets_ = offsets;
-        job_n_ = n;
-        job_unit_bytes_ = aligned_unit_bytes;
-        job_active_workers_ = std::min<int>(
-            std::min<int>(std::max(1, num_threads), static_cast<int>(workers_.size())),
-            static_cast<int>(n));
-        next_idx_.store(0, std::memory_order_relaxed);
-        first_err_.store(0, std::memory_order_relaxed);
-        remaining_workers_.store(job_active_workers_, std::memory_order_release);
-        ++epoch_;
-        lk.unlock();
-        cv_start_.notify_all();
-
-        std::unique_lock<std::mutex> done_lk(done_mu_);
-        cv_done_.wait(done_lk, [this]() {
-            return remaining_workers_.load(std::memory_order_acquire) == 0;
-        });
-        return first_err_.load(std::memory_order_relaxed);
-    }
-
-    ~PersistentNvmePool() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-            ++epoch_;
-        }
-        cv_start_.notify_all();
-        for (auto& t : workers_) {
-            if (t.joinable()) t.join();
-        }
-    }
-
-private:
-    void worker_loop(int wid) {
-        uint64_t seen_epoch = 0;
-        while (true) {
-            int fd = -1;
-            char* base = nullptr;
-            const int64_t* offsets = nullptr;
-            int64_t n = 0;
-            int64_t unit_bytes = 0;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_start_.wait(lk, [&]() { return stop_ || epoch_ != seen_epoch; });
-                if (stop_) return;
-                seen_epoch = epoch_;
-                if (wid >= job_active_workers_) continue;
-                fd = job_fd_;
-                base = job_base_;
-                offsets = job_offsets_;
-                n = job_n_;
-                unit_bytes = job_unit_bytes_;
-            }
-            while (true) {
-                int64_t i = next_idx_.fetch_add(1, std::memory_order_relaxed);
-                if (i >= n || first_err_.load(std::memory_order_relaxed) != 0) break;
-                char* dst = base + i * unit_bytes;
-                int64_t off = offsets[i];
-                int64_t done = 0;
-                while (done < unit_bytes) {
-                    ssize_t r = ::pread(fd, dst + done,
-                                        static_cast<size_t>(unit_bytes - done),
-                                        static_cast<off_t>(off + done));
-                    if (r <= 0) {
-                        if (r < 0 && errno == EINTR) continue;
-                        first_err_.store(r < 0 ? errno : EIO, std::memory_order_relaxed);
-                        break;
-                    }
-                    done += r;
-                }
-            }
-            if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard<std::mutex> dlk(done_mu_);
-                cv_done_.notify_one();
-            }
-        }
-    }
-
-    std::mutex mu_;
-    std::condition_variable cv_start_;
-    std::mutex done_mu_;
-    std::condition_variable cv_done_;
-    std::vector<std::thread> workers_;
-    bool stop_ = false;
-    uint64_t epoch_ = 0;
-
-    int job_fd_ = -1;
-    char* job_base_ = nullptr;
-    const int64_t* job_offsets_ = nullptr;
-    int64_t job_n_ = 0;
-    int64_t job_unit_bytes_ = 0;
-    int job_active_workers_ = 0;
-    std::atomic<int64_t> next_idx_{0};
-    std::atomic<int> first_err_{0};
-    std::atomic<int> remaining_workers_{0};
-};
-
-} // namespace
 
 // High-IOPS GIL-free parallel O_DIRECT pread batch helper for L3 NVMe tier.
 void nvme_pread_batch(
@@ -901,7 +1258,7 @@ void nvme_pread_batch(
     TORCH_CHECK(file_offsets.device().is_cpu() && file_offsets.dtype() == torch::kInt64);
     const int64_t* offsets = file_offsets.data_ptr<int64_t>();
     char* base = reinterpret_cast<char*>(dst_base_ptr);
-    int err = PersistentNvmePool::instance().run_batch(
+    int err = PersistentCpuPool::instance().run_pread_batch(
         static_cast<int>(fd), base, offsets, n, aligned_unit_bytes,
         static_cast<int>(num_threads));
     if (err != 0) {
@@ -944,8 +1301,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Mark newly written host units dirty across layers");
     m.def("resolve_and_gather", &vllm::hisparse_shared_lru::resolve_and_gather,
           "Resolve residency (or prefetch when out_physical_units is None) via shared PureLRU");
+    m.def("prefetch_copy_engine", &vllm::hisparse_shared_lru::prefetch_copy_engine,
+          "Zero-SM Hardware Copy-Engine async prefetch overlapping with compute GEMMs");
+    m.def("wait_copy_engine", &vllm::hisparse_shared_lru::wait_copy_engine,
+          "Synchronize pending Hardware Copy-Engine prefetch onto the current CUDA stream");
     m.def("scatter_staged_units", &vllm::hisparse_shared_lru::scatter_staged_units,
-          "Scatter externally staged miss units (e.g., from NVMe O_DIRECT) into shared HBM slab");
+          py::arg("handle_ptr"), py::arg("staging_units"), py::arg("shared_hot_slab"),
+          py::arg("async_prefetch") = false, py::arg("num_units") = -1,
+          "Scatter externally staged miss units into shared HBM slab (Copy Engine H2D + HBM D2D)");
     m.def("nvme_pread_batch", &vllm::hisparse_shared_lru::nvme_pread_batch,
           py::call_guard<py::gil_scoped_release>(),
           "GIL-free parallel O_DIRECT pread batch directly into pinned staging memory");
