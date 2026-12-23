@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use itertools::Itertools as _;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use thiserror_ext::AsReport as _;
@@ -700,11 +701,10 @@ fn to_template_string_content(
         ChatContent::Parts(parts) => {
             // Same as Python with `--interleave-mm-strings`: each part becomes one segment,
             // media as its modality's placeholder in place, a tool reference as the tool's
-            // name, empty text parts are dropped, and the segments are joined with "\n".
+            // name, empty segments are dropped, and the others are joined with "\n".
             // Python's default moves placeholders to the front instead.
             let segments: Vec<&str> = parts
                 .iter()
-                .filter(|part| !part.is_empty_text())
                 .map(|part| match part {
                     ChatContentPart::Text { text } => Ok(text.as_str()),
                     ChatContentPart::ImageUrl { .. } => multimodal
@@ -722,6 +722,7 @@ fn to_template_string_content(
                         unreachable!("tool references are written as schema lines")
                     }
                 })
+                .filter_ok(|segment| !segment.is_empty())
                 .collect::<Result<_>>()?;
             Ok(segments.join("\n"))
         }
@@ -969,6 +970,21 @@ mod tests {
         .unwrap();
 
         assert_eq!(rendered.prompt, Prompt::Text("a\n<image>\nb".to_string()));
+    }
+
+    /// A processor outside Rust may take a modality without placeholder text.
+    #[test]
+    fn string_content_format_skips_an_empty_placeholder() {
+        let multimodal = MultimodalRenderInfo {
+            image_token: Some(String::new()),
+            ..Default::default()
+        };
+        let content = super::ChatContent::Parts(vec![
+            ChatContentPart::image_url("data:image/png;base64,test"),
+            ChatContentPart::text("b"),
+        ]);
+        let rendered = super::to_template_string_content(&content, Some(&multimodal)).unwrap();
+        assert_eq!(rendered, "b");
     }
 
     #[test]

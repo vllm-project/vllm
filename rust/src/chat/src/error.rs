@@ -85,9 +85,13 @@ pub enum Error {
     MmUuidReference { message: String },
     #[error("invalid inline multimodal features: {message}")]
     InvalidPreprocessedMultimodal { message: String },
-    /// Media the request got wrong, as a processor provider reports it.
-    #[error("invalid multimodal input: {message}")]
-    InvalidMultimodalInput { message: String },
+    /// A [`MultimodalProcessor`] could not process a request. `kind` tells
+    /// whether the request or the processor is at fault, or whether the
+    /// processor cannot take the request now.
+    ///
+    /// [`MultimodalProcessor`]: crate::multimodal::MultimodalProcessor
+    #[error("{message}")]
+    MultimodalProcessor { kind: ErrorKind, message: String },
     /// The prompt has no placeholder left for some media items: the request's
     /// token IDs or chat template leave it out, or the media sits where the
     /// template renders none. Python's `PromptUpdateMismatchError`.
@@ -218,6 +222,7 @@ impl Error {
         match self {
             Self::Text(error) => error.kind(),
             Self::MediaAfterPreprocessed { source, .. } => source.kind(),
+            Self::MultimodalProcessor { kind, .. } => *kind,
             Self::EmptyMessages
             | Self::UnsupportedChatRole { .. }
             | Self::ToolReferenceNotFound { .. }
@@ -255,7 +260,6 @@ impl Error {
             | Self::MmUuidReference { .. }
             | Self::MissingMultimodalPlaceholder { .. }
             | Self::InvalidPreprocessedMultimodal { .. }
-            | Self::InvalidMultimodalInput { .. }
             | Self::MissingEncoderInput { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Unavailable) => {
                 ErrorKind::invalid_request()

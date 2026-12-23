@@ -9,8 +9,7 @@ use llm_multimodal::{
     EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry, TokenId,
 };
 
-use super::MmModality;
-use super::providers::{MultimodalProviderFactory, ProviderSelection};
+use super::{MmModality, MultimodalProcessor};
 
 /// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
 /// for its own specs.
@@ -46,8 +45,8 @@ pub(crate) impl ModelMetadata<'_> {
 }
 
 /// Model-specific multimodal facts: processor specs consulted before the
-/// `llm-multimodal` registry, model type aliases, default item limits, and
-/// the processor providers `--mm-processor-provider` selects from.
+/// `llm-multimodal` registry, model type aliases, and default item limits, or
+/// a processor that takes the place of them all.
 #[derive(Clone, Default)]
 pub struct MultimodalRegistry {
     /// Consulted before the `llm-multimodal` registry, first match in
@@ -66,8 +65,8 @@ pub struct MultimodalRegistry {
     video_wrappers: HashMap<String, (String, String)>,
     /// Checkpoint `model_type`s whose images are preprocessed one by one.
     separate_images: HashSet<String>,
-    /// Processor providers other than the built-in SMG one, by name.
-    providers: HashMap<String, Arc<dyn MultimodalProviderFactory>>,
+    /// Serves the loaded model instead of a spec.
+    processor: Option<Arc<dyn MultimodalProcessor>>,
 }
 
 impl MultimodalRegistry {
@@ -134,34 +133,14 @@ impl MultimodalRegistry {
         self
     }
 
-    /// Make the processor provider `factory` selectable as `name`. A later
-    /// registration under the same name replaces it.
-    pub fn register_provider(
-        &mut self,
-        name: &str,
-        factory: Arc<dyn MultimodalProviderFactory>,
-    ) -> &mut Self {
-        assert_ne!(
-            name,
-            ProviderSelection::SMG,
-            "`smg` is the built-in provider"
-        );
-        self.providers.insert(name.to_string(), factory);
+    /// Serve the model with `processor`, built for it, instead of a spec.
+    pub fn set_processor(&mut self, processor: Arc<dyn MultimodalProcessor>) -> &mut Self {
+        self.processor = Some(processor);
         self
     }
 
-    /// The factory registered as `name`.
-    pub(crate) fn provider(&self, name: &str) -> Option<&Arc<dyn MultimodalProviderFactory>> {
-        self.providers.get(name)
-    }
-
-    /// Every selectable provider name, sorted, the built-in one included.
-    pub(crate) fn provider_names(&self) -> Vec<&str> {
-        let mut names: Vec<_> = (self.providers.keys().map(String::as_str))
-            .chain([ProviderSelection::SMG])
-            .collect();
-        names.sort_unstable();
-        names
+    pub(crate) fn processor(&self) -> Option<&Arc<dyn MultimodalProcessor>> {
+        self.processor.as_ref()
     }
 
     /// Resolve the model processor spec for one loaded model: a registered

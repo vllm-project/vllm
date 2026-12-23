@@ -14,15 +14,14 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia, RawMediaInput,
-    VisionModalitySupport,
+    MmCachePins, MmModality, PreparedMedia, RawMediaInput, SpecProcessor, VisionModalitySupport,
 };
 use crate::error::{Result, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
 
-impl MultimodalModelInfo {
+impl SpecProcessor {
     /// Decode and preprocess fetched image inputs, as one batch unless the
     /// model takes each image separately, skipping decode and preprocessing on
     /// SHM cache hits.

@@ -20,8 +20,8 @@ use vllm_engine_core_client::protocol::multimodal::{
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
-    VisionModalitySupport, tensor,
+    MmCachePins, PreparedItem, PreparedMedia, RawMediaInput, SpecProcessor, VisionModalitySupport,
+    tensor,
 };
 use crate::error::{Result, bail_multimodal, multimodal};
 
@@ -31,7 +31,7 @@ use crate::error::{Result, bail_multimodal, multimodal};
 /// `video_grid_thw`, mirroring the HF processor output naming.
 pub(super) const VIDEO_PRIMARY_KEY: &str = "pixel_values_videos";
 
-impl MultimodalModelInfo {
+impl SpecProcessor {
     /// Decode and preprocess fetched video inputs, skipping decode and
     /// preprocessing on SHM cache hits.
     ///
@@ -292,7 +292,6 @@ mod tests {
                 &std::collections::HashMap::new(),
                 &Default::default(),
                 &crate::multimodal::models::test_helpers::builtin(),
-                &Default::default(),
             )
         };
 
@@ -306,7 +305,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert!(info.video.is_some());
+        assert!(info.spec().video.is_some());
 
         // `video_processor` section of the combined processor config.
         let processor_config_path = dir.path().join("processor_config.json");
@@ -322,7 +321,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert!(info.video.is_some());
+        assert!(info.spec().video.is_some());
 
         // Neither source: video support still resolves on the image config.
         let info = info_for(MultimodalConfigFiles {
@@ -331,7 +330,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert!(info.video.is_some());
+        assert!(info.spec().video.is_some());
 
         // Malformed dedicated file is a real error, not a silent fallback.
         std::fs::write(&video_config_path, r#"{"size""#).unwrap();
@@ -371,7 +370,7 @@ mod tests {
         };
 
         let item = build_video_item(
-            info.video.as_ref().unwrap(),
+            info.spec().video.as_ref().unwrap(),
             preprocessed,
             "<hash>".to_string(),
             ModelDtype::Float32,
@@ -411,7 +410,7 @@ mod tests {
                 "video_token_id": QWEN3_VIDEO_PAD_ID,
             });
             let info = test_info(model_type, config, qwen3_vl_tokenizer());
-            let support = info.video.as_ref().unwrap();
+            let support = info.spec().video.as_ref().unwrap();
             let frames = vec![image::DynamicImage::new_rgb8(56, 56); 4];
             let clip = VideoClipOptions {
                 sample_fps: 1.6,
@@ -470,8 +469,9 @@ mod tests {
 
         // Eight frames the loader picked from a 30 fps source; the temporal
         // groups of two start at frames 0, 17, 35, 53.
-        let support = info.video.as_ref().unwrap();
+        let support = info.spec().video.as_ref().unwrap();
         let (sampled, _) = info
+            .spec()
             .preprocess_video_item(
                 support,
                 clip(Some(VideoSamplingInfo {
@@ -484,6 +484,7 @@ mod tests {
             .await
             .unwrap();
         let (fallback, _) = info
+            .spec()
             .preprocess_video_item(
                 support,
                 clip(None),
@@ -495,7 +496,7 @@ mod tests {
 
         let text = |replacement: &PromptReplacement| {
             let ids: Vec<u32> = replacement.tokens.iter().map(|&token| token as u32).collect();
-            info.context.tokenizer().decode(&ids, false).unwrap()
+            info.spec().context.tokenizer().decode(&ids, false).unwrap()
         };
         let sampled_text = text(&sampled);
         let fallback_text = text(&fallback);
@@ -557,9 +558,10 @@ mod tests {
             1.0,
         )
         .with_sampling(clip.sampling.clone());
-        let support = info.video.as_ref().unwrap();
+        let support = info.spec().video.as_ref().unwrap();
         let prepare = async |clip| {
             let (replacement, item) = info
+                .spec()
                 .preprocess_video_item(
                     support,
                     Arc::new(clip),
@@ -608,7 +610,7 @@ mod tests {
         // An 80x40 frame gets a 22x44 patch grid, or 11x22 tokens.
         let ids: Vec<u32> =
             prepared.replacements[0].tokens.iter().map(|&token| token as u32).collect();
-        let text = info.context.tokenizer().decode(&ids, false).unwrap();
+        let text = info.spec().context.tokenizer().decode(&ids, false).unwrap();
         assert_eq!(text.matches("<image>").count(), 2 * 11 * 22);
         expect_test::expect![[r#"
             Frame 1 sampled at 0.00 seconds and frame 2 sampled at 0.99 seconds: <img></img>

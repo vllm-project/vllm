@@ -14,11 +14,11 @@ use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
 #[cfg(test)]
 use super::MmProcessorCache;
 use super::{
-    MmCacheItem, MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, ResolvedPlaceholder,
+    MmCacheItem, MmCachePins, PreparedItem, PreparedMedia, ResolvedPlaceholder, SpecProcessor,
 };
 use crate::error::Result;
 
-impl MultimodalModelInfo {
+impl SpecProcessor {
     /// Nemotron-H Omni's image resolution depends on the request token budget,
     /// which the cache key does not include.
     // TODO: use a processor capability flag once llm-multimodal exposes one.
@@ -154,6 +154,7 @@ pub(super) mod tests {
     use vllm_engine_core_client::protocol::dtype::ModelDtype;
     use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmKwargValue, MmKwargsItem};
 
+    use super::super::MultimodalModelInfo;
     use super::super::tests::{
         QWEN3_IMAGE_PAD_ID, kimi_k3_info, muse_spark_info, nemotron_omni_info, qwen3_vl_info,
     };
@@ -253,7 +254,7 @@ pub(super) mod tests {
             )
             .data;
         let info = qwen3_vl_info();
-        let placeholder = &info.image.as_ref().unwrap().placeholder;
+        let placeholder = &info.spec().image.as_ref().unwrap().placeholder;
         let keys = ["content:a", "uuid:b", "content:hot", "content:a", "uuid:b"];
         let sources = keys.iter().enumerate().map(|(i, key)| (i, key.to_string())).collect();
         let PreparedMedia {
@@ -261,6 +262,7 @@ pub(super) mod tests {
             items,
             ..
         } = info
+            .spec()
             .prepare_media(
                 Modality::Image,
                 placeholder,
@@ -310,9 +312,10 @@ pub(super) mod tests {
         cache.set_metrics(metrics.mm_cache.resolve("model", 0));
         let info = qwen3_vl_info();
         let result = info
+            .spec()
             .prepare_media(
                 Modality::Image,
-                &info.image.as_ref().unwrap().placeholder,
+                &info.spec().image.as_ref().unwrap().placeholder,
                 vec![((), "content:a".to_string())],
                 Some(&cache.pins()),
                 async |_| Err(crate::Error::Multimodal("undecodable image".to_string())),
@@ -441,9 +444,9 @@ pub(super) mod tests {
         m: Modality,
     ) -> (MmKwargsItem, u32) {
         let tok = match m {
-            Modality::Image => info.image.as_ref().unwrap().placeholder.embed_token_id,
-            Modality::Video => info.video.as_ref().unwrap().placeholder.embed_token_id,
-            Modality::Audio => info.audio.as_ref().unwrap().placeholder.embed_token_id,
+            Modality::Image => info.spec().image.as_ref().unwrap().placeholder.embed_token_id,
+            Modality::Video => info.spec().video.as_ref().unwrap().placeholder.embed_token_id,
+            Modality::Audio => info.spec().audio.as_ref().unwrap().placeholder.embed_token_id,
             Modality::ImageEmbeds => unreachable!(),
         };
         let ph = info.placeholder_token(m).unwrap();

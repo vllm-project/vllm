@@ -10,15 +10,14 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    AudioModalitySupport, MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia,
-    RawMediaInput,
+    AudioModalitySupport, MmCachePins, MmModality, PreparedMedia, RawMediaInput, SpecProcessor,
 };
 use crate::error::{Result, multimodal};
 
 /// Forward-kwargs name of the primary audio encoder input.
 pub(super) const AUDIO_PRIMARY_KEY: &str = "input_audio_features";
 
-impl MultimodalModelInfo {
+impl SpecProcessor {
     /// Decode and preprocess fetched audio inputs as one batch, skipping
     /// decode and preprocessing on SHM cache hits.
     #[tracing::instrument(
@@ -91,7 +90,7 @@ mod tests {
     use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::super::tests::from_context;
-    use super::super::{MultimodalModelContext, TokenizerResolver, item};
+    use super::super::{MultimodalModelContext, MultimodalModelInfo, TokenizerResolver, item};
     use super::*;
     use crate::request::{ChatContentPart, ChatMessage, ChatRequest};
     use crate::{ChatRenderer, InklingChatRenderer};
@@ -214,7 +213,7 @@ mod tests {
     #[test]
     fn resolves_inkling_audio_from_model_spec() {
         let info = inkling_info(serde_json::json!(1024));
-        let support = info.audio.as_ref().expect("audio support");
+        let support = info.spec().audio.as_ref().expect("audio support");
 
         // The spec renders the checkpoint's soft placeholder; the template's
         // `<|content_audio_input|>` marker rides in the structural prefix.
@@ -246,14 +245,14 @@ mod tests {
     fn inkling_decoder_config_gates_audio_capability() {
         let info = inkling_info(serde_json::Value::Null);
 
-        assert!(info.audio.is_none());
+        assert!(info.spec().audio.is_none());
         assert_eq!(info.placeholder_token(Modality::Audio), None);
     }
 
     #[test]
     fn resolves_qwen_audio_from_model_spec() {
         let info = qwen3_asr_info();
-        let support = info.audio.as_ref().expect("audio support");
+        let support = info.spec().audio.as_ref().expect("audio support");
 
         assert_eq!(
             info.placeholder_token(Modality::Audio),
@@ -360,6 +359,7 @@ mod tests {
         let info = qwen3_asr_info();
         let wav = wav_i16_mono(16_000, &[0; 1_600]);
         let fetched = info
+            .spec()
             .fetch_raw_media(
                 vec![MediaContentPart::AudioData {
                     data: wav,
@@ -371,7 +371,7 @@ mod tests {
             .await
             .unwrap();
 
-        let prepared = info.prepare_audios(fetched.audios, None).await.unwrap();
+        let prepared = info.spec().prepare_audios(fetched.audios, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         assert!(
@@ -404,6 +404,7 @@ mod tests {
         let info = inkling_info(serde_json::json!(1024));
         let wav = wav_i16_mono(16_000, &[0; 1_600]);
         let fetched = info
+            .spec()
             .fetch_raw_media(
                 vec![MediaContentPart::AudioData {
                     data: wav,
@@ -415,7 +416,7 @@ mod tests {
             .await
             .unwrap();
 
-        let prepared = info.prepare_audios(fetched.audios, None).await.unwrap();
+        let prepared = info.spec().prepare_audios(fetched.audios, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         // Every replacement token is the soft placeholder; the typed

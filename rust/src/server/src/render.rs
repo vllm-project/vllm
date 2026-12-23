@@ -10,7 +10,6 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
-use vllm_chat::multimodal::providers::ProviderSelection;
 use vllm_chat::multimodal::{MediaAccess, MmLimitPerPrompt};
 use vllm_chat::{
     ChatRequestProcessor, ChatTemplateContentFormatOption, LoadModelBackendsOptions, ModelRegistry,
@@ -78,8 +77,6 @@ pub struct RenderConfig {
     pub media_access: MediaAccess,
     /// How many requests may prepare media at once.
     pub media_concurrency: NonZeroUsize,
-    /// The multimodal processor the model uses.
-    pub mm_processor_provider: ProviderSelection,
     pub tls: Option<TlsConfig>,
 }
 
@@ -233,7 +230,6 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
             media_access: config.media_access.clone(),
-            mm_processor_provider: config.mm_processor_provider.clone(),
         },
         registry,
     )
@@ -384,7 +380,6 @@ mod tests {
             mm_processor_kwargs: Default::default(),
             media_access: Default::default(),
             media_concurrency: NonZeroUsize::MIN,
-            mm_processor_provider: Default::default(),
             tls: None,
         }
     }

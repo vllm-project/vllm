@@ -10,7 +10,6 @@
 mod args_json;
 mod logging;
 mod media;
-mod mm_provider;
 mod model;
 mod ssl;
 mod unsupported;
@@ -60,7 +59,6 @@ pub use crate::cli::args_json::ArgsJsonError;
 use crate::cli::args_json::parse_runtime_args_json;
 use crate::cli::logging::LoggingArgs;
 use crate::cli::media::MediaArgs;
-use crate::cli::mm_provider::MmProcessorProviderArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::ssl::SslArgs;
 use crate::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
@@ -283,9 +281,6 @@ pub struct RenderArgs {
     /// server fetches media too.
     #[command(flatten)]
     pub media: MediaArgs,
-    /// The multimodal processor provider.
-    #[command(flatten)]
-    mm_provider: MmProcessorProviderArgs,
     /// TLS options for HTTPS/mTLS.
     #[command(flatten)]
     ssl: SslArgs,
@@ -336,7 +331,6 @@ impl RenderArgs {
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
-            mm_processor_provider: self.mm_provider.selection(),
             tls,
         }
     }
@@ -631,11 +625,6 @@ pub struct SharedRuntimeArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub media: MediaArgs,
-
-    /// The multimodal processor provider.
-    #[command(flatten)]
-    #[serde(flatten)]
-    pub mm_provider: MmProcessorProviderArgs,
 
     /// LoRA adapters to load before serving, each as `name=path` or a JSON
     /// object: `{"name": "name", "path": "lora_path", "base_model_name": "id"}`.
@@ -1239,7 +1228,6 @@ impl SharedRuntimeArgs {
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
-            mm_processor_provider: self.mm_provider.selection(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),

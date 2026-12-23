@@ -681,8 +681,7 @@ mod tests {
     use vllm_tokenizer::test_utils::TestTokenizer as WireTestTokenizer;
 
     use super::super::super::{
-        MultimodalModelContext, MultimodalModelInfo, ResolvedMultimodalSpec, TokenizerResolver,
-        item,
+        MultimodalModelContext, ResolvedMultimodalSpec, SpecProcessor, TokenizerResolver, item,
     };
     use super::super::test_helpers::*;
     use super::*;
@@ -1499,7 +1498,7 @@ mod tests {
         let registry = crate::multimodal::models::test_helpers::builtin();
         let model_spec =
             context.resolve_model_spec(&registry).expect("hy_v4_vl spec should resolve");
-        let info = MultimodalModelInfo::from_loaded(
+        let info = SpecProcessor::from_loaded(
             context,
             model_spec,
             PreProcessorConfig::default(),

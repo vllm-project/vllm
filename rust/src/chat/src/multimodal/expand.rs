@@ -552,7 +552,7 @@ mod tests {
         );
         let prepared = [PreparedMedia::from_preprocessed(
             Modality::Video,
-            info.video.as_ref().unwrap().placeholder.clone(),
+            info.spec().video.as_ref().unwrap().placeholder.clone(),
             vec![replacement; 3],
             Vec::new(),
         )];
