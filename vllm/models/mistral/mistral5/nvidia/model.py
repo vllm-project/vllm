@@ -940,6 +940,7 @@ class Mistral5ForConditionalGeneration(
 ):
     """Pixtral multimodal wrapper around vLLM-native `Mistral5ForCausalLM`."""
 
+    supports_encoder_tp_data = True
     language_model: Mistral5ForCausalLM
 
     _trainer_vision_mapper = WeightsMapper(
