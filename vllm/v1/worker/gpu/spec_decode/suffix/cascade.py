@@ -103,8 +103,12 @@ def _suffix_cascade_merge_kernel(
     tl.store(out_drafts_ptr + b * out_stride + j, out, mask=w_mask)
 
     if ADAPTIVE:
-        s_conf = tl.load(suffix_conf_ptr + b * suffix_stride + j, mask=s_mask, other=0.0)
-        n_conf = tl.load(neural_conf_ptr + b * neural_stride + j, mask=n_mask, other=0.0)
+        s_conf = tl.load(
+            suffix_conf_ptr + b * suffix_stride + j, mask=s_mask, other=0.0
+        )
+        n_conf = tl.load(
+            neural_conf_ptr + b * neural_stride + j, mask=n_mask, other=0.0
+        )
         conf = tl.where(
             use_suffix,
             tl.where(j < n_valid, s_conf, 0.0),
@@ -380,7 +384,8 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
                 finally:
                     self.neural.num_speculative_steps = self.neural_steps
 
-            self.neural._init_draft_logits = _init_wide_draft_logits  # type: ignore[method-assign]
+            # type: ignore[method-assign]
+            self.neural._init_draft_logits = _init_wide_draft_logits
         try:
             self.neural.load_model(target_model)
         finally:
@@ -456,7 +461,8 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
         if cand_sampler is not None and hasattr(cand_sampler, "cached_candidate_ids"):
             assert self._prev_suffix_tok is not None
             top_k = int(cand_sampler.top_k)
-            _suffix_cascade_sparse_logits_kernel[(num_reqs * self.num_speculative_steps,)](
+            grid = (num_reqs * self.num_speculative_steps,)
+            _suffix_cascade_sparse_logits_kernel[grid](
                 vals,
                 vals.stride(0),
                 vals.stride(1),
@@ -477,7 +483,8 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
             )
         else:
             vocab_size = vals.shape[2]
-            _suffix_cascade_dense_logits_kernel[(num_reqs * self.num_speculative_steps,)](
+            grid = (num_reqs * self.num_speculative_steps,)
+            _suffix_cascade_dense_logits_kernel[grid](
                 vals,
                 vals.stride(0),
                 vals.stride(1),
@@ -608,7 +615,9 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
         neural_conf = getattr(self.neural, "draft_token_confidence_probs", None)
         adaptive = self.enable_adaptive_verification and neural_conf is not None
         est = getattr(self.neural, "acceptance_estimator", None)
-        neural_valid = getattr(est, "valid", None) if (adaptive and est is not None) else None
+        neural_valid = (
+            getattr(est, "valid", None) if (adaptive and est is not None) else None
+        )
         has_neural_valid = neural_valid is not None
         eff_k_neural = min(neural_tokens, int(neural_drafts.shape[1]))
         out = self.draft_tokens[:num_reqs]
