@@ -327,7 +327,7 @@ def test_equiv(num_token, a_dtype, w_dtype, tp, workspace_init):
         pc2,
     ) = init_compute_data(M, K, N, E, a_dtype, w_dtype, num_warps=8)
 
-    if any(
+    if current_platform.is_cuda() and any(
         current_platform.is_device_capability_family(family)
         for family in (100, 110, 120)
     ):
