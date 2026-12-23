@@ -439,7 +439,6 @@ class CompressedAttention(nn.Module, AttentionLayerBase, ABC):
 
         For models that apply the norms and RoPE themselves (CUDA only).
         """
-        assert self.compressor is not None
         kv_score = self.compressor.fused_wkv_wgate(hidden_states)
         self.compressor(kv_score, positions, self.rotary_emb)
 

@@ -1203,24 +1203,6 @@ def test_mla_with_full_attention_layers_is_rejected(feature, monkeypatch):
         backend._create_attention_instances()
 
 
-def test_unsupported_compressed_attention_is_rejected(monkeypatch):
-    """Full attention over a compressed layer's window would be silently wrong."""
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
-    layer_type = "heavily_compressed_attention"
-    model = SimpleNamespace(
-        text_config=SimpleNamespace(
-            layer_types=[layer_type], compress_rates={layer_type: 4}
-        ),
-        attention_fusers={0: ("layers.0.self_attn", None)},
-        fusers={"layers.0.self_attn": []},
-        model_config=SimpleNamespace(use_mla=False, model_arch_config=[None]),
-        _is_bidirectional=False,
-    )
-
-    with pytest.raises(NotImplementedError, match=f"Layer 0 uses `{layer_type}`"):
-        Base._get_attn_cls(model, 0)
-
-
 class RecordedCompressor(nn.Module):
     """Stands in for `DeepseekCompressor`."""
 
@@ -1307,6 +1289,13 @@ def compressed_backend(monkeypatch) -> Base:
     with torch.device("meta"):
         backend._create_attention_instances()
     return backend
+
+
+def test_unsupported_compressed_attention_is_rejected(compressed_backend, monkeypatch):
+    """Full attention over a compressed layer's window would be silently wrong."""
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    with pytest.raises(NotImplementedError, match="only supports on CUDA"):
+        compressed_backend._create_attention_instances()
 
 
 def test_compressed_sparse_attention_is_rejected(compressed_backend):
