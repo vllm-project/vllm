@@ -302,13 +302,15 @@ sum(rate(vllm:kv_offload_load_bytes_total[5m]))
   / sum(rate(vllm:kv_offload_load_time_total[5m]))
 ```
 
-`vllm:kv_offload_total_bytes_total`, `vllm:kv_offload_total_time_total` and `vllm:kv_offload_size` are the older transfer series, labeled by `transfer_type` (`CPU_to_GPU` or `GPU_to_CPU`). Only `CPUOffloadingSpec` and `TieringOffloadingSpec` update them. Use the `load` and `store` series instead.
+`vllm:kv_offload_total_bytes_total`, `vllm:kv_offload_total_time_total` and `vllm:kv_offload_size` are the older transfer series, labeled by `transfer_type` (`CPU_to_GPU` or `GPU_to_CPU`). Use the `load` and `store` series instead.
 
 The CPU tier adds two series about stores. `vllm:kv_offload_cpu_allocation_size` is a histogram of how many chunks each store or promotion needs room for. `vllm:kv_offload_stores_skipped_total` counts chunks not stored because they had fewer lookups than `store_threshold`. It exists only if `store_threshold` is 2 or more.
 
 ## Tiering metrics
 
 `TieringOffloadingSpec` publishes these series. A promotion copies chunks from a secondary tier to the CPU tier, and a cascade copies them from the CPU tier to a secondary tier. The `tier` label has the values of the [info metric](#info-metric-labels), such as `1:fs`. The first four counters also cover the CPU tier, as `0:primary`.
+
+Chunks that a `p2p` or `kvcr` tier serves to its peers count in the cascade series too. An engine that only serves peers therefore shows `vllm:kv_offload_tiering_active_cascade_jobs` and `vllm:kv_offload_tiering_write_bytes_total` rising with no cascade running.
 
 | Prometheus metric | Type | What it measures |
 | --- | --- | --- |
@@ -318,7 +320,7 @@ The CPU tier adds two series about stores. `vllm:kv_offload_cpu_allocation_size`
 | `vllm:kv_offload_tiering_lookup_keys_queried_total` | Counter | Keys these calls looked up. |
 | `vllm:kv_offload_tiering_lookup_async_delay_seconds` | Histogram | Time from the tier's first undecided answer for a chunk until its hit or miss. |
 | `vllm:kv_offload_tiering_read_bytes_total`, `vllm:kv_offload_tiering_write_bytes_total` | Counter | Bytes promoted from the tier, bytes cascaded to it. |
-| `vllm:kv_offload_tiering_read_time_total`, `vllm:kv_offload_tiering_write_time_total` | Counter | Seconds of these transfers. Only `fs` and `obj` measure them, so other tiers have no series. |
+| `vllm:kv_offload_tiering_read_time_total`, `vllm:kv_offload_tiering_write_time_total` | Counter | Seconds of these transfers. Only the built-in `fs` and `obj` tiers measure them, and a tier that reports no time has no series. |
 | `vllm:kv_offload_tiering_promotion_latency_seconds` | Histogram | Time from the creation of a promotion job until it completes, including the wait in the tier's queue. Also labeled by `result` (`success` or `failure`). |
 | `vllm:kv_offload_tiering_promotion_job_failures_total`, `vllm:kv_offload_tiering_cascade_job_failures_total` | Counter | Failed promotion jobs, failed cascade jobs. |
 | `vllm:kv_offload_tiering_promotion_allocation_failures_total` | Counter | Promotions that found no room in the CPU tier. Has no `tier` label. |

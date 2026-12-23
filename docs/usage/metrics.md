@@ -84,9 +84,15 @@ Caveats to keep in mind when interpreting them:
 ## Offloading Connector Metrics
 
 The `OffloadingConnector` metrics (`vllm:kv_offload_*`) are described in the KV
-offloading guide: [transfers and lookups](../features/kv_offloading_usage.md#transfer-and-lookup-metrics),
-[the CPU tier](../features/kv_offloading_usage.md#cpu-cache-occupancy-metrics) and
-[secondary tiers](../features/kv_offloading_usage.md#tiering-metrics).
+offloading guide:
+
+- [transfers and lookups](../features/kv_offloading_usage.md#transfer-and-lookup-metrics)
+- [CPU tier occupancy](../features/kv_offloading_usage.md#cpu-cache-occupancy-metrics)
+- [CPU chunk evictions](../features/kv_offloading_usage.md#cpu-chunk-eviction-metrics)
+- [KV hint actions](../features/kv_offloading_usage.md#kv-hint-action-metrics) and [keys](../features/kv_offloading_usage.md#kv-hint-key-metrics)
+- [tiering](../features/kv_offloading_usage.md#tiering-metrics)
+- [readiness](../features/kv_offloading_usage.md#readiness-metrics)
+- [configuration](../features/kv_offloading_usage.md#info-metric-labels)
 
 ## Model Flops Utilization (MFU) Performance Metrics
 
