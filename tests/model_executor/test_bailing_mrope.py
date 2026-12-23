@@ -9,7 +9,13 @@ import torch
 from transformers import PreTrainedConfig
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
-from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    CompilationConfig,
+    DeviceConfig,
+    VllmConfig,
+    get_cached_compilation_config,
+    set_current_vllm_config,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.bailing_mrope import (
     BailingMRotaryEmbedding,
@@ -157,7 +163,11 @@ def test_bailing_mrope_cuda_matches_native_for_strided_mla_views(
     device = torch.device("cuda")
     num_tokens = 17
     num_query_heads = 8
-    with set_current_vllm_config(VllmConfig()):
+    vllm_config = VllmConfig(
+        compilation_config=CompilationConfig(custom_ops=["all"]),
+    )
+    get_cached_compilation_config.cache_clear()
+    with set_current_vllm_config(vllm_config):
         rotary_emb = BailingMRotaryEmbedding(
             head_size=64,
             rotary_dim=64,
@@ -204,7 +214,8 @@ def test_bailing_mrope_cuda_matches_native_for_strided_mla_views(
         query.clone(),
         key.clone(),
     )
-    actual_query, actual_key = rotary_emb.forward_cuda(positions, query, key)
+    # Call the module, so each platform runs the method it dispatches to.
+    actual_query, actual_key = rotary_emb(positions, query, key)
     assert expected_key is not None
     assert actual_key is not None
 

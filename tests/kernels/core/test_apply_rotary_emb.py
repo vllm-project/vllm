@@ -186,6 +186,41 @@ def test_rotary_embedding_dispatch(
     run_dispatch_test(test_case, device)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skipping CUDA/ROCm only tests."
+)
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text", "multimodal"])
+def test_ernie45_vl_rope_matches_native(multimodal: bool):
+    """The dispatched forward must keep Ernie's [h w h w ... t t t] layout."""
+    from vllm.model_executor.layers.rotary_embedding.ernie45_vl_rope import (
+        Ernie4_5_VLRotaryEmbedding,
+    )
+
+    vllm_config = VllmConfig(compilation_config=CompilationConfig(custom_ops=["all"]))
+    get_cached_compilation_config.cache_clear()
+    with set_current_vllm_config(vllm_config):
+        rope = Ernie4_5_VLRotaryEmbedding(
+            head_size=128,
+            rotary_dim=128,
+            max_position_embeddings=4096,
+            base=500000,
+            is_neox_style=False,
+            dtype=torch.bfloat16,
+            mrope_section=[22, 22, 20],
+        ).to("cuda")
+
+    torch.manual_seed(0)
+    # Text tokens repeat one position on all three axes.
+    positions = torch.randint(0, 1024, (3 if multimodal else 1, 32), device="cuda")
+    positions = positions.expand(3, -1).contiguous()
+    query = torch.randn(32, 8 * 128, dtype=torch.bfloat16, device="cuda")
+    key = torch.randn(32, 2 * 128, dtype=torch.bfloat16, device="cuda")
+
+    expected = rope.forward_native(positions, query.clone(), key.clone())
+    actual = rope(positions, query.clone(), key.clone())
+    torch.testing.assert_close(actual, expected, atol=0.05, rtol=0.05)
+
+
 @pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only test.")
 @pytest.mark.parametrize(
     "num_tokens,num_heads,head_size,rot_dim,is_neox_style",
