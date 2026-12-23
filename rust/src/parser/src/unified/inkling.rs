@@ -618,7 +618,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(piece) => Some(piece.text.as_str()),
+                    UnifiedParserEvent::Text { text: piece, .. } => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -1051,6 +1051,7 @@ mod tests {
                 tool_strict_level: Default::default(),
                 parallel_tool_calls: true,
                 answer,
+                commentary: None,
             });
             built.map(|built| {
                 built.map(|built| {
@@ -1128,6 +1129,7 @@ mod tests {
                     tool_strict_level: Default::default(),
                     parallel_tool_calls: true,
                     answer: Some(&answer),
+                    commentary: None,
                 })
                 .unwrap()
         };
@@ -1176,6 +1178,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: Some(&answer),
+            commentary: None,
         });
         assert!(matches!(
             result,
