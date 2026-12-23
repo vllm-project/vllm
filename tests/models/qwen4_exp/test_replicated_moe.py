@@ -115,6 +115,7 @@ def _make_config(*, monokernel: bool = False, **flags) -> VllmConfig:
             ple_layer_ids=[],
         ),
         dtype=torch.bfloat16,
+        head_dtype=torch.bfloat16,  # the LM head's logits (`Qwen4ExpForCausalLM`)
     )
     return config
 
@@ -354,7 +355,6 @@ def _check_reload_refused(layout: str) -> None:
     config = _make_config(
         monokernel=True, hc_sp_replicated_moe_decode_layout=layout, **FLAG
     )
-    config.model_config.head_dtype = torch.bfloat16  # read by the LM head's logits
     rocm_aiter_moe.aiter_topK_meta_data = None
     rocm_aiter_moe.init_aiter_topK_meta_data.cache_clear()
     # The config check and the executor need gfx950; the guard reads only

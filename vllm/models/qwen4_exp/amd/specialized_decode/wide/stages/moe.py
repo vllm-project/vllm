@@ -1592,9 +1592,7 @@ def _down_weights(g, s, lds, w, i):
 
 # a share's K steps of the down projection read two column blocks of scales
 if -(-RI // 128) != 3:
-    raise ValueError(
-        f"RI {RI}: _share_scales is written for 3 K steps of 128 a share"
-    )
+    raise ValueError(f"RI {RI}: _share_scales is written for 3 K steps of 128 a share")
 
 
 def _share_scales(codes, share):
