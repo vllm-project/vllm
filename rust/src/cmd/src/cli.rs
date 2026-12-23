@@ -218,11 +218,16 @@ pub struct RenderArgs {
     /// JSON mapping that rewrites a request's reasoning effort to a value the
     /// chat template supports. Efforts not listed pass through unchanged, and
     /// `reasoning_effort` in `chat_template_kwargs` is not rewritten.
+    /// Without a `none` entry, `none` becomes `low` for models that cannot turn
+    /// reasoning off; `{"none": "none"}` keeps it.
     ///
     /// Example: `{"medium": "low", "xhigh": "max"}` for a template that only
     /// knows low, high and max.
     #[arg(long, value_parser = parse_json::<ReasoningEffortMap>, value_name = "JSON")]
     reasoning_effort_map: Option<ReasoningEffortMap>,
+    /// Legacy alias for the `none` entry of `--reasoning-effort-map`; an explicit entry wins.
+    #[arg(long, hide = true)]
+    anthropic_disabled_thinking_effort: Option<String>,
     /// Whether to trust the chat template provided in the request. Only the HF
     /// chat-template renderer honors request templates; native renderers ignore
     /// them.
@@ -310,7 +315,10 @@ impl RenderArgs {
             renderer: self.renderer.clone(),
             chat_template: self.chat_template,
             default_chat_template_kwargs: self.default_chat_template_kwargs.unwrap_or_default(),
-            reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
+            reasoning_effort_map: ReasoningEffortMap::lower(
+                self.reasoning_effort_map.as_ref(),
+                self.anthropic_disabled_thinking_effort.as_deref(),
+            ),
             trust_request_chat_template: self.trust_request_chat_template,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             chat_template_content_format: self.chat_template_content_format,
@@ -539,12 +547,18 @@ pub struct SharedRuntimeArgs {
     /// JSON mapping that rewrites a request's reasoning effort to a value the
     /// chat template supports. Efforts not listed pass through unchanged, and
     /// `reasoning_effort` in `chat_template_kwargs` is not rewritten.
+    /// Without a `none` entry, `none` becomes `low` for models that cannot turn
+    /// reasoning off; `{"none": "none"}` keeps it.
     ///
     /// Example: `{"medium": "low", "xhigh": "max"}` for a template that only
     /// knows low, high and max.
     #[arg(long, value_parser = parse_json::<ReasoningEffortMap>, value_name = "JSON")]
     #[serde(default)]
     pub reasoning_effort_map: Option<ReasoningEffortMap>,
+    /// Legacy alias for the `none` entry of `--reasoning-effort-map`; an explicit entry wins.
+    #[arg(long, hide = true)]
+    #[serde(default)]
+    pub anthropic_disabled_thinking_effort: Option<String>,
     /// Whether to trust the chat template provided in the request. If False,
     /// the server will always use the chat template specified by
     /// `--chat-template` or the ones from tokenizer. Only the HF chat-template
@@ -1204,7 +1218,10 @@ impl SharedRuntimeArgs {
             chat_template: self.chat_template.clone(),
             decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
             default_chat_template_kwargs: self.default_chat_template_kwargs.clone(),
-            reasoning_effort_map: self.reasoning_effort_map.clone().unwrap_or_default(),
+            reasoning_effort_map: ReasoningEffortMap::lower(
+                self.reasoning_effort_map.as_ref(),
+                self.anthropic_disabled_thinking_effort.as_deref(),
+            ),
             trust_request_chat_template: self.trust_request_chat_template,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
@@ -1441,8 +1458,43 @@ pub struct StructuredOutputsConfig {
     pub extra: serde_json::Map<String, Value>,
 }
 
-/// Keys are API effort names, so unknown efforts fail at startup.
-type ReasoningEffortMap = HashMap<ReasoningEffort, String>;
+/// Keys are API effort names, so unknown efforts fail at startup. `auto` is a
+/// value only for `none`, where it means the same as no entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "HashMap<ReasoningEffort, String>")]
+pub struct ReasoningEffortMap(HashMap<ReasoningEffort, String>);
+
+impl TryFrom<HashMap<ReasoningEffort, String>> for ReasoningEffortMap {
+    type Error = String;
+
+    fn try_from(map: HashMap<ReasoningEffort, String>) -> Result<Self, Self::Error> {
+        match map
+            .iter()
+            .find(|(effort, value)| **effort != ReasoningEffort::None && *value == "auto")
+        {
+            Some((effort, _)) => Err(format!(
+                "`auto` is a value only for `none`, not for `{}`",
+                effort.as_str()
+            )),
+            None => Ok(Self(map)),
+        }
+    }
+}
+
+impl ReasoningEffortMap {
+    /// The map, with `disabled_thinking_effort` as its `none` entry unless it
+    /// has one or is `auto`.
+    fn lower(
+        map: Option<&Self>,
+        disabled_thinking_effort: Option<&str>,
+    ) -> HashMap<ReasoningEffort, String> {
+        let mut map = map.map(|map| map.0.clone()).unwrap_or_default();
+        if let Some(effort) = disabled_thinking_effort.filter(|effort| *effort != "auto") {
+            map.entry(ReasoningEffort::None).or_insert_with(|| effort.to_owned());
+        }
+        map
+    }
+}
 
 /// Parsed `VLLM_LOG_STATS_INTERVAL`, deserialized from seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
