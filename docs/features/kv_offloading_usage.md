@@ -167,6 +167,12 @@ vllm serve <model> \
 
 Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
+For direct storage, `llm.reset_prefix_cache(reset_connector=True)` clears the in-memory index and ignores results from file lookups started before the reset, even for requests that continue afterward. Files remain on disk and can be found again.
+
+Use a separate `root_dir` for each weight version or give each version a distinct request `cache_salt`. Changing the salt for new requests does not update requests retained with `mode="keep"`. If you rely on the salt for isolation, finish or abort those requests before switching weights and submit any retries with the new salt.
+
+`FSOffloadingSpec` can publish `BlockStored` KV events (medium `STORAGE`) for blocks it successfully stores. Set `enable_kv_events: true` to opt in. Events are published only when KV cache events are also enabled globally via `--kv-events-config`. Set the optional `locality` key to `LOCAL` or `REMOTE` to describe `root_dir` relative to the publishing vLLM instance. It publishes no `BlockRemoved` events.
+
 ## `kv_connector_extra_config` Reference
 
 | Key | Required | Default | Scope | Notes |
@@ -174,6 +180,8 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `spec_name` | no | `CPUOffloadingSpec` | both | Set to `TieringOffloadingSpec` for multi-tier, or `FSOffloadingSpec` for direct storage. |
 | `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. |
 | `fs_index_size` | no | `100000` | direct storage | Number of known file keys `FSOffloadingSpec` remembers in memory. |
+| `enable_kv_events` | no | `false` | direct storage | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
+| `locality` | no | unspecified | direct storage | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the KV events only when explicitly configured. |
 | `root_dir` | yes | — | direct storage | Directory holding the block files for `FSOffloadingSpec`. |
 | `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`: `gds` (NVIDIA cuFile) or `hipfile` (AMD hipFile). |
 | `fs_backend_module_path` | no | — | direct storage | Python import path for a custom `FSOffloadingWorker` class named by `fs_backend`. Required only when `fs_backend` is not built-in (advanced). |
@@ -190,7 +198,7 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `secondary_tiers` | no | `[]` | multi-tier | List of secondary tier configs (see below). |
 | `tier_poll_interval_s` | no | `0.001` | multi-tier | Pause between tier-poll rounds for tiers that must be serviced between engine steps (currently `p2p`). See [Threading model](#threading-model). Set to `0` to disable the thread and service those tiers once per engine step instead. |
 | `offload_prompt_only` | no | `true` | both | If `true`, only prompt (prefill) blocks are offloaded; decode blocks are skipped. Does not apply to `store_trigger="on_preemption"` (and cannot be set explicitly with `on_preemption`). |
-| `store_trigger` | no | `on_compute` | single-tier | When to store KV blocks: `on_compute` (eager, default) or `on_preemption` (spill all committed KV blocks only when a request is preempted; matching prefixes remain reusable by any subsequent request). `on_preemption` ignores `offload_prompt_only` (which cannot be set explicitly with `on_preemption`), is supported by `CPUOffloadingSpec` only, and is not supported for models with Mamba prefix-caching KV cache groups. |
+| `store_trigger` | no | `on_compute` | single-tier | When to store KV blocks: `on_compute` (eager, default) or `on_preemption` (spill all committed KV blocks only when a request is preempted; matching prefixes remain reusable by any subsequent request). `on_preemption` ignores `offload_prompt_only` (which cannot be set explicitly with `on_preemption`), is supported by `CPUOffloadingSpec` only, and for models with Mamba prefix-caching KV cache groups requires `prefix_cache_retention_interval=0` and `blocks_per_chunk=1`. Such a model spills up to its last aligned decode state, and spills nothing if a request is preempted before it has one. It stores no prompt-boundary or finished-request recurrent states. |
 | `access_mode` | no | `readwrite` | all | Direction(s) in which this connector's managers may transfer data: `read` serves loads but never accepts stores, `write` accepts stores but never serves loads, `readwrite` does both. Applies to every built-in spec, including `FSOffloadingSpec`. Secondary tiers take their own `access_mode` field. |
 | `sync_load_budget_bytes` | no | `0` | both | Per-step budget of KV bytes (per GPU) loaded within the same step, so those requests run immediately instead of waiting a step for an async load. Hits that don't fit the remaining budget, or would leave nothing to compute, stay async. `0` disables. Treated as `0` for models with Mamba layers (e.g. Qwen3.5). |
 | `self_describing_kv_events` | no | `false` | both | Opt-in. When `true` *and* KV cache events are enabled (`--kv-events-config` with `enable_kv_cache_events`), the connector emits self-describing block-granular `BlockStored`/`BlockRemoved` payloads (constituent block hashes, whole-chunk `token_ids`, per-block `block_size`, parent hash, LoRA + group/cache-spec metadata) instead of the placeholder fallback, so external KV-event consumers can index offloaded blocks. Inert unless events are enabled. With `TieringOffloadingSpec`, a CPU promotion is self-describing when a local request observes its primary-tier `HIT` before event translation; otherwise its stored event may retain the placeholder, while a later `HIT` can backfill metadata for removal. Pending-removal/re-promotion races and externally initiated promotions may also produce placeholders, and consumers must ignore removals for unknown hashes. Recurrent (Mamba / linear-attention) state groups announce state checkpoints, with `kv_cache_spec_kind` `mamba`: an offloaded chunk or partial tail holds one recurrent state, valid at its last hash, so its `BlockStored` carries that single hash, its parent hash and an empty `token_ids`. Consumers align it by hash with the attention group's blocks; a hybrid prefix is reusable only up to a boundary where every group has a residency. Sliding-window and chunked-local attention chunks keep the placeholder fallback. In chunk mode (`block_size` > GPU block size, or `blocks_per_chunk` > 1), overlapping chunks re-announce shared per-block hashes, so consumers must reference-count (deduplicate) repeated store/remove announcements. |
@@ -300,6 +308,14 @@ The spec declares the label names in the API server process, and the manager fil
 
 A manager adds a label with `config_info_keys()` of its spec and `config_info()` of its own class. A name that a manager fills and the spec does not declare is dropped, and the engine log then holds one warning line.
 
+## Readiness Metrics
+
+`vllm:kv_offload_ready` reads 1 once the connector looks up and stores KV, else 0. Under `async_init` it reads 0 until every worker has finished its setup. Without `async_init` it reads 1 from the first payload.
+
+`vllm:kv_offload_tiering_tier_ready` holds one series for each secondary tier of `TieringOffloadingSpec`, labeled by `tier` as in the table above, and reads 1 once that tier takes lookups and stores. A P2P or object storage tier under `async_init` reads 0 until its background memory registration succeeds. A tier set up in its constructor reads 1 from the first payload. A secondary tier moves its data through the primary tier, so it serves requests only while `vllm:kv_offload_ready` reads 1.
+
+Both gauges are set on every stats payload, so a stale value that reaches an API server late is replaced by the next payload. Within a process a series only goes from 0 to 1. Like the info metric, the series appear from the first scheduler step of the engine, so a missing series means not ready.
+
 ## CPU chunk eviction metrics
 
 A chunk residency runs from the completion of a store or promotion to the capacity eviction or invalidation of the chunk. Storing the key again starts a new residency.
@@ -331,14 +347,19 @@ Implement `CachePolicy` (`vllm/v1/kv_offload/cpu/policies/base.py`) in your own 
 }
 ```
 
-Custom policies must implement `insert(self, key, chunk, req_context)`. The request
-context provides each key's token position through `get_offload_key_position(key)`
-so a policy can establish prefix ordering during insertion. Policies that do not
-use request-specific insertion ordering can accept and ignore `req_context`.
+Custom policies must implement `insert(self, key, chunk, position, req_context)`.
+`position` is the key's end-token position in the storing request, or `None` when
+the store has none (for example, a promotion for another instance), so a policy can
+establish prefix ordering during insertion. Policies that do not use
+request-specific insertion ordering can accept and ignore `position` and
+`req_context`.
+
+Policies that override `on_request_access(self, keys, positions, req_context)`
+receive a mapping from each key with a known position to its end token.
 
 Custom policies must also implement `on_request_finished`, which receives the
-request's keys per KV cache group in head-to-tail order and applies the request's
-cache access once, when it finishes. `CachePolicy` no longer has a `touch` method;
+request's keys in head-to-tail order across KV cache groups and applies the
+request's cache access once, when it finishes. `CachePolicy` no longer has a `touch` method;
 recency updates belong in this hook.
 
 `eviction_policy` is checked against the built-in registry first; if it isn't a registered name, vLLM imports `cache_policy_module_path` and looks up `eviction_policy` as a class name in that module — the same fallback `spec_module_path` provides for a custom `OffloadingSpec`. No import or registration call needs to run before the server starts.

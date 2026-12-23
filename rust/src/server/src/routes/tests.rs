@@ -48,7 +48,9 @@ use vllm_engine_core_client::protocol::output::{
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::stats::PrefillStats;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
-use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
+use vllm_engine_core_client::protocol::utility::{
+    EngineCoreUtilityRequest, UtilityOutput, UtilityResultEnvelope,
+};
 use vllm_engine_core_client::test_utils::{
     IpcNamespace, decode_add_request, decode_prompt_token_ids, spawn_mock_engine_task,
     spawn_mock_engine_task_with_ready,
@@ -2173,7 +2175,9 @@ async fn test_app_with_api_keys(api_keys: Vec<String>) -> (axum::Router, MockEng
     )
     .await;
     let app = build_router(Arc::new(
-        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat).with_api_keys(api_keys),
+        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+            .with_api_keys(api_keys)
+            .expect("hash configured API keys"),
     ));
     (app, engine_task)
 }
@@ -2191,7 +2195,8 @@ async fn test_app_with_cors_and_keys(
     let app = build_router(Arc::new(
         AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
             .with_cors(cors)
-            .with_api_keys(api_keys),
+            .with_api_keys(api_keys)
+            .expect("hash configured API keys"),
     ));
     (app, engine_task)
 }
@@ -4867,7 +4872,7 @@ async fn version_returns_engine_vllm_version() {
         json,
         json!({
             "version": "test-vllm-version",
-            "rust_frontend_version": vllm_build_info::VERSION,
+            "rust_frontend_version": vllm_build_info::version(),
         })
     );
 }
@@ -14486,11 +14491,10 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     )]
     .into_iter()
     .collect();
-    let replacement = Arc::new(PromptReplacement::repeated(
+    let replacement = Arc::new(PromptReplacement::sequence(
         Modality::Image,
         "<image>",
-        1,
-        2,
+        vec![1; 2],
     ));
     let cached_replacement = Arc::downgrade(&replacement);
     let stored = cache
@@ -14685,34 +14689,56 @@ async fn collective_rpc_route_sends_expected_utility_call_and_returns_results() 
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn weight_checker_route_merges_worker_checksums_and_compares() {
-    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+async fn admin_app_with_utility_replies(
+    calls: Vec<(serde_json::Value, serde_json::Value)>,
+) -> (axum::Router, MockEngineTask) {
+    test_admin_app_with_engine_script(move |dealer, push| {
         boxed_test_future(async move {
-            let workers = Value::Array(vec![
-                Value::Map(vec![(Value::from("tp0:a"), Value::from("1"))]),
-                Value::Map(vec![(Value::from("tp1:a"), Value::from("2"))]),
-            ]);
-            for (method, result) in [
-                ("compute_weight_checksums", workers.clone()),
-                ("compute_weight_checksums", workers),
-                ("reset_weights", Value::Array(vec![Value::Nil, Value::Nil])),
-            ] {
-                let utility = recv_engine_message(dealer).await;
-                let payload = decode_value(&utility[1]).expect("decode utility payload");
-                let array = payload.as_array().expect("utility payload array");
-                assert_eq!(array[2], Value::from("collective_rpc"));
-                assert_eq!(
-                    array[3].as_array().expect("rpc args")[0],
-                    Value::from(method)
-                );
-                let call_id = array[1].as_u64().expect("call id");
-                let envelope = UtilityResultEnvelope::without_type_info(result);
-                send_outputs(push, utility_outputs(call_id, envelope)).await;
+            for (args, reply) in calls {
+                let frames = recv_engine_message(dealer).await;
+                let request: EngineCoreUtilityRequest =
+                    rmp_serde::from_slice(&frames[1]).expect("decode utility request");
+                assert_eq!(request.method_name, "collective_rpc");
+                assert_eq!(request.args, rmpv::ext::to_value(args).unwrap());
+                let call_id = request.call_id.as_u64().expect("call id");
+                send_outputs(push, utility_outputs(call_id, utility_result_value(reply))).await;
             }
         })
     })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_checker_route_merges_worker_checksums_and_compares() {
+    let conflict = "Weight checker requires a resident speculative draft model.";
+    let (mut app, engine_task) = admin_app_with_utility_replies(vec![
+        (
+            json!(["compute_weight_checksums", null, ["target"], {}]),
+            json!([{"tp0:a": "1"}, {"tp1:a": "2"}]),
+        ),
+        (
+            json!(["weight_checker_conflict", null, ["both", false], {}]),
+            json!([null, null]),
+        ),
+        (
+            json!(["compute_weight_checksums", null, ["both"], {}]),
+            json!([{"tp0:a": "1", "draft:tp0:a": "2"}]),
+        ),
+        (
+            json!(["reset_weights", null, ["target"], {}]),
+            json!([null]),
+        ),
+        (
+            json!(["weight_checker_conflict", null, ["draft", true], {}]),
+            json!([null]),
+        ),
+        (json!(["reset_weights", null, ["draft"], {}]), json!([null])),
+        (
+            json!(["weight_checker_conflict", null, ["both", true], {}]),
+            json!([null, conflict]),
+        ),
+    ])
     .await;
 
     let (status, body) =
@@ -14720,51 +14746,43 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({"checksums": {"tp0:a": "1", "tp1:a": "2"}}));
 
-    let baseline = json!({"tp0:a": "1", "tp1:a": "9", "tp2:a": "3"});
+    let baseline = json!({"tp0:a": "1", "draft:tp0:a": "9", "draft:tp2:a": "3"});
     let (status, body) = post_json(
         &mut app,
         "/weight_checker",
-        json!({"action": "compare", "baseline": baseline}),
+        json!({"action": "compare", "model": "both", "baseline": baseline}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body,
-        json!({"match": false, "mismatches": ["tp1:a", "tp2:a"]})
+        json!({"match": false, "mismatches": ["draft:tp0:a", "draft:tp2:a"]})
     );
 
-    let (status, body) = post_json(&mut app, "/weight_checker", json!({"action": "reset"})).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"status": "reset"}));
+    for model in ["target", "draft"] {
+        let request = json!({"action": "reset", "model": model});
+        let (status, body) = post_json(&mut app, "/weight_checker", request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"status": "reset"}));
+    }
+
+    let request = json!({"action": "reset", "model": "both"});
+    let (status, body) = post_json(&mut app, "/weight_checker", request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["message"], conflict);
     engine_task.abort_and_join().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn finish_weight_update_compares_weights_against_baseline() {
-    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
-        boxed_test_future(async move {
-            let workers = Value::Array(vec![Value::Map(vec![(
-                Value::from("tp0:a"),
-                Value::from("1"),
-            )])]);
-            for (method, result) in [
-                ("finish_weight_update", Value::Array(vec![Value::Nil])),
-                ("compute_weight_checksums", workers),
-            ] {
-                let utility = recv_engine_message(dealer).await;
-                let payload = decode_value(&utility[1]).expect("decode utility payload");
-                let array = payload.as_array().expect("utility payload array");
-                assert_eq!(
-                    array[3].as_array().expect("rpc args")[0],
-                    Value::from(method)
-                );
-                let call_id = array[1].as_u64().expect("call id");
-                let envelope = UtilityResultEnvelope::without_type_info(result);
-                send_outputs(push, utility_outputs(call_id, envelope)).await;
-            }
-        })
-    })
+    let (mut app, engine_task) = admin_app_with_utility_replies(vec![
+        (json!(["finish_weight_update", null, [], {}]), json!([null])),
+        (
+            json!(["compute_weight_checksums", null, ["target"], {}]),
+            json!([{"tp0:a": "1"}]),
+        ),
+    ])
     .await;
 
     let (status, body) = post_json(
@@ -14796,6 +14814,7 @@ async fn weight_checker_route_rejects_invalid_requests_before_engine_calls() {
         json!({"action": "frobnicate"}),
         json!({"action": "compare"}),
         json!({"action": "compare", "baseline": {"k": 1}}),
+        json!({"action": "checksum", "model": "invalid"}),
     ] {
         let (status, _) = post_json(&mut app, "/weight_checker", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -17937,6 +17956,7 @@ async fn access_log_lines(
     let app = build_router(Arc::new(
         AppState::new(vec!["test-model".to_string()], chat)
             .with_api_keys(vec!["secret".to_string()])
+            .expect("hash configured API keys")
             .with_access_log(access_log),
     ));
     let capture = AccessLogCapture::default();
