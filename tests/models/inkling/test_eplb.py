@@ -2,125 +2,304 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling with expert parallel load balancing (EPLB)."""
 
-from types import SimpleNamespace
+from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 import torch
+from transformers import InklingTextConfig
 
 from tests.utils import multi_gpu_test
-from vllm.model_executor.layers.fused_moe.expert_map_manager import (
-    determine_expert_map,
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config.weight_transfer import WeightTransferConfig
+from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
+from vllm.model_executor.layers.fused_moe import (
+    FusedMoEParallelConfig,
+    layer,
+    unquantized_fused_moe_method,
 )
+from vllm.model_executor.layers.quantization import fp8
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+    compressed_tensors_moe_w8a8_fp8,
+)
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+from vllm.model_executor.model_loader.reload.direct import (
+    direct_reload_active,
+    record_checkpoint_layout,
+)
+from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.models.inkling.nvidia import moe
 from vllm.models.inkling.nvidia.model import _TmlForCausalLMBase
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 NUM_GPUS = 8
 NUM_EXPERTS = 256
 
 
-def _moe_layer(
-    num_experts: int, num_redundant: int, ep_size: int, ep_rank: int, **params
-) -> SimpleNamespace:
-    num_physical = num_experts + num_redundant
-    _, expert_map, _ = determine_expert_map(ep_size, ep_rank, num_physical)
-    routed_experts = SimpleNamespace(
-        expert_map_manager=SimpleNamespace(
-            global_num_experts=num_physical, expert_map=expert_map
-        ),
-        moe_config=SimpleNamespace(moe_parallel_config=SimpleNamespace(tp_rank=0)),
-        **params,
+@pytest.fixture
+def make_moe(monkeypatch):
+    # Use real quantization resolution and allocations without launching kernels
+    # or requiring a distributed process group.
+    monkeypatch.setattr(moe, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(moe, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(moe, "aux_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "Event", object)
+    monkeypatch.setattr(
+        unquantized_fused_moe_method,
+        "select_unquantized_moe_backend",
+        lambda **kwargs: (None, None),
     )
-    layer = SimpleNamespace(
-        n_routed_experts=num_experts,
-        n_redundant_experts=num_redundant,
-        experts=SimpleNamespace(routed_experts=routed_experts),
-    )
-    layer._local_expert_pairs = lambda: moe.InklingMoE._local_expert_pairs(layer)
-    return layer
+    for module in (fp8, compressed_tensors_moe_w8a8_fp8):
+        monkeypatch.setattr(module, "select_fp8_moe_backend", lambda **kw: (None, None))
+
+    def make(num_experts=4, redundant=0, ep_size=1, rank=0, enabled=True, quant=None):
+        config = VllmConfig()
+        config.parallel_config.enable_eplb = enabled
+        config.parallel_config.enable_expert_parallel = ep_size > 1
+        config.parallel_config.eplb_config.num_redundant_experts = redundant
+        config.quant_config = quant
+        parallel = replace(
+            FusedMoEParallelConfig.make_no_parallel(),
+            ep_size=ep_size,
+            ep_rank=rank,
+            use_ep=ep_size > 1,
+            enable_eplb=enabled,
+        )
+        monkeypatch.setattr(layer, "make_parallel_config", lambda **kw: parallel)
+        monkeypatch.setattr(moe, "_inkling_moe_ep_size", lambda: ep_size)
+        text = InklingTextConfig(
+            hidden_size=8,
+            moe_intermediate_size=8,
+            n_routed_experts=num_experts,
+            num_experts_per_tok=1,
+            gate_activation="sigmoid",
+            norm_after_topk=True,
+            use_global_scale=False,
+            use_gate_bias=False,
+            local_layer_ids=[],
+        )
+        model = _TmlForCausalLMBase()
+        model.config = text
+        with set_current_vllm_config(config), set_default_torch_dtype(torch.bfloat16):
+            model.mlps = torch.nn.ModuleList(
+                moe.InklingMoE(text, prefix=f"model.layers.{i}.mlp", quant_config=quant)
+                for i in (2, 3)
+            )
+        return model, config
+
+    return make
 
 
-# 8 experts and 4 redundant slots on 4 EP ranks: the initial EPLB placement is
-# [0, 1, ..., 7, 0, 1, 2, 3], three slots per rank.
-@pytest.mark.parametrize(
-    ("ep_rank", "expected"),
-    [
-        (0, [(0, 0), (1, 1), (2, 2)]),
-        (2, [(6, 0), (7, 1), (0, 2)]),
-        (3, [(1, 0), (2, 1), (3, 2)]),
-    ],
-)
-def test_local_experts_follow_initial_eplb_placement(
-    ep_rank: int, expected: list[tuple[int, int]]
-) -> None:
-    layer = _moe_layer(8, 4, ep_size=4, ep_rank=ep_rank)
-
-    assert layer._local_expert_pairs() == expected
-
-
-def test_redundant_slots_load_their_experts() -> None:
-    w2_weight = torch.nn.Parameter(torch.zeros(3, 2, 2))
-    layer = _moe_layer(8, 4, ep_size=4, ep_rank=2, w2_weight=w2_weight)
-    checkpoint = torch.arange(32, dtype=torch.float32).reshape(8, 2, 2)
-
-    moe.InklingMoE.load_expert_weight(layer, "experts.w2_weight", checkpoint)
-    # Only EP-alignment padding is zeroed, not the redundant slot.
-    moe.InklingMoE.finalize_load(layer)
-
-    torch.testing.assert_close(w2_weight.data, checkpoint[[6, 7, 0]])
-
-
-def test_eplb_skips_experts_left_unquantized() -> None:
-    modelopt = ModelOptNvFp4Config.from_config(
-        {
-            "quantization": {
-                "quant_algo": "NVFP4",
-                "group_size": 16,
-                "kv_cache_quant_algo": None,
-                "exclude_modules": ["model.llm.layers.2.mlp.experts"],
-            }
-        }
-    )
-    compressed_tensors = CompressedTensorsConfig.from_config(
+def _compressed(*, ignore=False):
+    weight = {"num_bits": 8, "type": "float", "symmetric": True}
+    return CompressedTensorsConfig.from_config(
         {
             "quant_method": "compressed-tensors",
             "format": "float-quantized",
             "config_groups": {
                 "group_0": {
-                    "targets": ["Linear"],
-                    "weights": {
-                        "num_bits": 8,
-                        "type": "float",
-                        "strategy": "block",
-                        "block_structure": [128, 128],
-                        "symmetric": True,
-                        "dynamic": False,
-                    },
-                    "input_activations": {
-                        "num_bits": 8,
-                        "type": "float",
-                        "strategy": "group",
-                        "group_size": 128,
-                        "symmetric": True,
-                        "dynamic": True,
-                    },
+                    "targets": ["Linear"]
+                    if ignore
+                    else [r"re:model\.layers\.3\.mlp\.experts\..*"],
+                    "weights": dict(weight, strategy="channel", dynamic=False),
+                    "input_activations": dict(weight, strategy="token", dynamic=True),
                 }
             },
-            "ignore": ["re:model\\.layers\\.2\\.mlp\\.experts\\..*"],
+            "ignore": [r"re:model\.layers\.2\.mlp\.experts\..*"] if ignore else [],
         }
     )
 
-    for quant_config in (modelopt, compressed_tensors):
-        quant_config.apply_vllm_mapper(
-            _TmlForCausalLMBase.hf_to_vllm_mapper.get_rename_mapper()
+
+@pytest.mark.parametrize(
+    "rank, expected", [(0, [0, 1, 2]), (2, [6, 7, 0]), (3, [1, 2, 3])]
+)
+def test_initial_replicas_across_ranks(make_moe, rank, expected):
+    model, _ = make_moe(8, 4, ep_size=4, rank=rank)
+    mlp = model.mlps[0]
+    checkpoint = torch.arange(8).view(-1, 1, 1).expand(-1, 8, 8).bfloat16()
+    mlp.load_expert_weight("experts.w2_weight", checkpoint)
+    mlp.finalize_load()
+    assert torch.equal(mlp.experts.routed_experts.w2_weight, checkpoint[expected])
+
+
+def test_permutation_preserves_repeated_local_replicas(make_moe):
+    model, _ = make_moe(redundant=2, quant=fp8.Fp8Config())
+    mlp = model.mlps[0]
+    permutation = torch.tensor([2, 0, 3, 1])
+    scale = torch.arange(1, 5, dtype=torch.float32)
+    checkpoint = scale.view(-1, 1, 1).expand(-1, 8, 8)
+    mlp.load_expert_weight("experts.w2_weight", checkpoint, permutation)
+    mlp.load_expert_weight("experts.w2_weight_scale", scale, permutation)
+    mlp.finalize_load()
+    experts = mlp.experts.routed_experts
+    rows = [2, 0, 3, 1, 2, 0]
+    assert torch.equal(experts.w2_weight.float(), checkpoint[rows])
+    assert torch.equal(experts.w2_weight_scale, scale[rows])
+
+
+@pytest.mark.parametrize("mode", ["disabled", "modelopt", "mixed"])
+def test_ep3_bf16_padding_and_capacity(make_moe, mode):
+    quant = ModelOptNvFp4Config.from_config(
+        {
+            "quantization": {
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "kv_cache_quant_algo": None,
+                "exclude_modules": [
+                    "model.llm.layers.2.mlp.experts",
+                    "model.llm.layers.3.mlp.experts",
+                ],
+            }
+        }
+    )
+    quant.apply_vllm_mapper(_TmlForCausalLMBase.hf_to_vllm_mapper.get_rename_mapper())
+    enabled = mode != "disabled"
+    if mode == "mixed":
+        quant = fp8.Fp8Config(ignored_layers=["model.layers.2.mlp.experts"])
+    model, config = make_moe(
+        256, 2 if enabled else 0, ep_size=3, rank=2, enabled=enabled, quant=quant
+    )
+    mlp = model.mlps[0]
+    assert mlp.experts.eplb_state is None
+    experts = mlp.experts.routed_experts
+    for name in ("w13_weight", "w2_weight"):
+        param = getattr(experts, name)
+        param.fill_(-1)
+        checkpoint = (
+            torch.arange(256).view(-1, 1, 1).expand(256, *param.shape[1:]).bfloat16()
         )
-        assert moe._experts_ignored_by_quant(quant_config, "model.layers.2.mlp")
-        assert not moe._experts_ignored_by_quant(quant_config, "model.layers.3.mlp")
-    assert not moe._experts_ignored_by_quant(None, "model.layers.2.mlp")
+        mlp.load_expert_weight(f"experts.{name}", checkpoint)
+        assert torch.equal(param[:84], checkpoint[172:])
+    mlp.finalize_load()
+    for param in experts.get_expert_weights():
+        assert torch.count_nonzero(param[84:]) == 0
+    model._init_moe(config, model.mlps)
+    assert model.num_physical_experts == 258
+    assert model.num_local_physical_experts == experts.local_num_experts == 86
+    if mode == "mixed":
+        balanced = model.mlps[1]
+        balanced.load_expert_weight("experts.w2_weight_scale", torch.arange(256))
+        balanced.finalize_load()
+        assert model.num_redundant_experts == 2
+        assert balanced.experts.routed_experts.w2_weight_scale[-2:].tolist() == [0, 1]
+    else:
+        assert model.num_redundant_experts == 0
+
+
+@pytest.mark.parametrize("count, expected", [(5, [5, 5]), (4, [1, 1])])
+def test_padding_keeps_scales_finite_on_partial_and_empty_ranks(
+    make_moe, count, expected
+):
+    model, _ = make_moe(
+        count,
+        ep_size=3,
+        rank=2,
+        enabled=False,
+        quant=fp8.Fp8Config(activation_scheme="static"),
+    )
+    mlp = model.mlps[0]
+    mlp.load_expert_weight("experts.w2_input_scale", torch.arange(1, count + 1))
+    mlp.finalize_load()
+    assert mlp.experts.routed_experts.w2_input_scale.tolist() == expected
+
+
+def _register(model):
+    logical = torch.arange(4).repeat(model.num_moe_layers, 1)
+    model.set_eplb_state(
+        torch.zeros_like(logical), logical.unsqueeze(-1), torch.ones_like(logical)
+    )
+    return logical
+
+
+@pytest.mark.parametrize(
+    "quant",
+    [
+        fp8.Fp8Config(ignored_layers=["model.layers.2.mlp.experts"]),
+        _compressed(),
+        _compressed(ignore=True),
+    ],
+    ids=["native-ignore", "compressed-target", "compressed-ignore"],
+)
+def test_only_resolved_fp8_weights_and_scales_rotate(make_moe, quant):
+    model, config = make_moe(quant=quant)
+    excluded, eligible = model.mlps
+    assert len(list(excluded.experts.get_expert_weights())) == 2
+    assert excluded.experts.eplb_state is None
+    model._init_moe(config, model.mlps)
+    assert model.moe_layers == [eligible.experts]
+    experts = eligible.experts.routed_experts
+    expected = {}
+    for i, (name, param) in enumerate(experts.named_parameters()):
+        rows = torch.arange(1, 5, dtype=torch.float32) + i * 4
+        data = rows.view(4, *([1] * (param.ndim - 1))).expand_as(param)
+        eligible.load_expert_weight(f"experts.{name}", data)
+        expected[name] = data.roll(1, 0)
+    logical = _register(model)
+    assert len(model.expert_weights[0]) == 4
+    rearrange_expert_weights_inplace(
+        logical,
+        logical.roll(1, 1),
+        model.expert_weights,
+        [torch.empty_like(w) for w in model.expert_weights[0]],
+        torch.distributed.ProcessGroup(0, 1),
+        Mock(needs_recv_rows=False),
+    )
+    for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+        assert torch.equal(getattr(experts, name).float(), expected[name])
+
+
+@pytest.mark.parametrize("change", ["count", "shape", "dtype"])
+def test_incompatible_layout_rejected_before_registration(make_moe, change):
+    model, config = make_moe(quant=fp8.Fp8Config())
+    model._init_moe(config, model.mlps)
+    experts = model.moe_layers[1].routed_experts
+    if change == "count":
+        del experts.w2_weight_scale
+    elif change == "shape":
+        experts.w2_weight_scale = torch.nn.Parameter(torch.ones(4, 2))
+    else:
+        experts.w2_weight_scale = torch.nn.Parameter(torch.ones(4, dtype=torch.float16))
+    with pytest.raises(ValueError, match="layout"):
+        _register(model)
+    assert not model.expert_weights
+
+
+def test_elastic_ep_rejects_excluded_moe(make_moe):
+    model, config = make_moe(quant=_compressed())
+    config.parallel_config.enable_elastic_ep = True
+    with pytest.raises(ValueError, match="Elastic EP"):
+        model._init_moe(config, model.mlps)
+
+
+def test_eplb_rejects_weight_transfer_before_engine_start(make_moe):
+    model, config = make_moe()
+    config.weight_transfer_config = WeightTransferConfig(backend="inproc")
+    with pytest.raises(ValueError, match="weight transfer"):
+        model._init_moe(config, model.mlps)
+
+
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_reject_reload_before_any_write_after_rebalance(make_moe, checkpoint):
+    model, config = make_moe()
+    model._init_moe(config, model.mlps)
+    model.first = torch.nn.Parameter(torch.ones(1), requires_grad=False)
+    model.first.fill_on_reload = True
+    record_checkpoint_layout(model)
+    logical = _register(model)
+    logical.copy_(logical.roll(1, 1))
+    weights = [("first", torch.zeros(1))]
+    with pytest.raises(RuntimeError, match="EPLB"):
+        reload_weights(config, model, weights, None, checkpoint)
+    assert not direct_reload_active(model)
+    with pytest.raises(RuntimeError, match="EPLB"):
+        model.load_weights(weights)
+    with pytest.raises(RuntimeError, match="EPLB"):
+        model.mlps[0].load_expert_weight("experts.w2_weight", torch.zeros(4, 8, 8))
+    assert model.first.item() == 1
 
 
 def _small_inkling_config(config):
