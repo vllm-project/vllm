@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import contextlib
 import enum
 import functools
 import itertools
@@ -399,8 +398,6 @@ class Platform:
             import vllm._C  # noqa: F401
         except ImportError as e:
             logger.warning_once("Failed to import from vllm._C: %s", repr(e))
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C_stable_libtorch  # noqa: F401
 
     @classmethod
     def register_triton_kernel_overrides(cls) -> None:

@@ -476,26 +476,29 @@ fn content(value: &ChatContent, message_index: usize) -> Value {
 /// (`hf::developer`), a leading run of system and developer messages that
 /// includes a developer message becomes one system message, and later
 /// developer messages become system messages in place, except that an empty
-/// one, whose tools if any are listed up front, writes no turn. Neither does
-/// a message that only declares tools, wherever it is. Media parts keep the
-/// indices of the message they came from.
+/// one writes no turn. A tool declaration, whose tools are listed up front,
+/// is the message its text is, and writes no turn without text. Media parts
+/// keep the indices of the message they came from.
 pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
+    let messages: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| Some((index, message.without_declared_tools()?)))
+        .collect();
     let leading = messages
         .iter()
-        .take_while(|message| {
+        .take_while(|(_, message)| {
             matches!(
-                message,
+                message.as_ref(),
                 ChatMessage::System { .. } | ChatMessage::Developer { .. }
             )
         })
         .count();
-    let writes_turn = |(index, message): &(usize, &ChatMessage)| {
-        !message.only_declares_tools()
-            && (*index < leading
-                || !matches!(message, ChatMessage::Developer { content, .. } if content.is_empty()))
-    };
-    let mut values: Vec<Value> = messages.iter().enumerate().filter(writes_turn).map(|(index, message)| match message {
-        ChatMessage::System { content: value } | ChatMessage::Developer { content: value, .. } => json!({"role": "system", "content": content(value, index)}),
+    let mut values: Vec<Value> = messages.iter().enumerate().filter(|(position, (_, message))| {
+        *position < leading
+            || !matches!(message.as_ref(), ChatMessage::Developer { content } if content.is_empty())
+    }).map(|(_, &(index, ref message))| match message.as_ref() {
+        ChatMessage::System { content: value } | ChatMessage::Developer { content: value } => json!({"role": "system", "content": content(value, index)}),
         ChatMessage::User { content: value } => json!({"role": "user", "content": content(value, index)}),
         ChatMessage::Custom { role, content: value } => json!({"role": role, "content": content(value, index)}),
         ChatMessage::ToolResponse { content: value, tool_call_id, .. } => {
@@ -518,20 +521,20 @@ pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
             }
             message
         }
+        ChatMessage::ToolDeclaration { .. } => unreachable!("replaced by its text above"),
     }).collect();
-    let leading: Vec<_> = messages[..leading]
+    if messages[..leading]
         .iter()
-        .filter(|message| !message.only_declares_tools())
-        .collect();
-    if leading.iter().any(|message| matches!(message, ChatMessage::Developer { .. })) {
+        .any(|(_, message)| matches!(message.as_ref(), ChatMessage::Developer { .. }))
+    {
         // Empty messages add nothing, as in `ChatContent::append`.
-        let content = leading
+        let content = messages
             .iter()
-            .zip(values.drain(..leading.len()))
-            .filter(|(message, _)| {
+            .zip(values.drain(..leading))
+            .filter(|((_, message), _)| {
                 !matches!(
-                    message,
-                    ChatMessage::System { content } | ChatMessage::Developer { content, .. }
+                    message.as_ref(),
+                    ChatMessage::System { content } | ChatMessage::Developer { content }
                         if content.is_empty()
                 )
             })

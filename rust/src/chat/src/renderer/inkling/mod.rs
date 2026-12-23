@@ -442,7 +442,9 @@ impl ChatRenderer for InklingChatRenderer {
         for message in &request.messages {
             if !matches!(
                 message,
-                ChatMessage::System { .. } | ChatMessage::Developer { .. }
+                ChatMessage::System { .. }
+                    | ChatMessage::Developer { .. }
+                    | ChatMessage::ToolDeclaration { .. }
             ) && let Some(effort) = reasoning_effort.take()
             {
                 self.write_reasoning_effort(&mut out, effort)?;
@@ -457,13 +459,24 @@ impl ChatRenderer for InklingChatRenderer {
                         content,
                     )?;
                 }
-                ChatMessage::Developer { content, .. } => {
+                ChatMessage::Developer { content } => {
                     self.write_chat_content(
                         &mut out,
                         tool_context,
                         self.special.message_system,
                         content,
                     )?;
+                }
+                // Its tools are declared up front: only its text is written.
+                ChatMessage::ToolDeclaration { text, .. } => {
+                    if let Some(text) = text {
+                        self.write_chat_content(
+                            &mut out,
+                            tool_context,
+                            self.special.message_system,
+                            &text.content,
+                        )?;
+                    }
                 }
                 ChatMessage::User { content } => {
                     self.write_chat_content(
