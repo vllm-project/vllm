@@ -20,6 +20,12 @@ Key benefits:
 
 Level 1 sleep will offload the model weights and discard the KV cache. The content of KV cache is forgotten. Level 1 sleep is good for sleeping and waking up the engine to run the same model again. The model weights are backed up in CPU memory. Please make sure there's enough CPU memory to store the model weights. Level 2 sleep will discard the model parameters and the KV cache, and back up the rest of what the model allocated on the GPU while loading, like rope scaling tensors, in CPU memory. The content of the parameters and KV cache is forgotten. Level 2 sleep is good for sleeping and waking up the engine to update the model's weights, where the previous weights are not needed, e.g. RLHF weight update. Level 2 sleep is also useful when there is not enough CPU memory to back up the model weights, e.g. when a colocated trainer already uses CPU memory for offloading its own state; since the parameters are not backed up, restore them after waking up with `collective_rpc("reload_weights")`.
 
+### Reusing the weights backup across level 1 sleeps
+
+The CPU backup of the weights is kept after a wake-up. By default, every level 1 sleep still copies all weights to it again. When the weights do not change while the engine is awake, as when switching between models for serving, `--sleep-reuse-cpu-backup` (`LLM(..., sleep_reuse_cpu_backup=True)`) skips that copy: only the first sleep, and the first sleep after a weight change, copies the weights. This shortens the sleep and avoids a long device-to-host transfer, which otherwise competes with other copies on the same GPU, such as KV cache transfers of a disaggregated prefill instance.
+
+vLLM's own weight-update paths (`reload_weights` and weight transfer updates) invalidate the backup, so the next sleep copies again. Do not enable the option if something else writes into the weights while the engine is awake, for example a `collective_rpc` that modifies parameters in place: the next wake-up would restore the previous weights. It is not supported with LoRA.
+
 ### What level 2 keeps
 
 Level 2 discards only what is rebuilt on wake, which is what the weight update writes.
