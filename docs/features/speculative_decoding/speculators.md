@@ -12,9 +12,9 @@ Speculators provides the following key features:
 - **Standardized, extensible format**: Provides a Hugging Face-compatible format for defining speculative models, with tools to convert from external research repositories into a standard speculators format for easy adoption.
 - **Seamless vLLM Integration**: Built for direct deployment into vLLM, enabling low-latency, production-grade inference with minimal overhead.
 
-## Tensor parallelism for Qwen3-based DFlash drafts
+## Tensor parallelism for Qwen3-based DFlash and DSpark drafts
 
-DFlash and DFlash2 can load unquantized QKV projections when neither the KV
+DFlash, DFlash2 and Qwen3 DSpark share an attention backbone that can load unquantized QKV projections when neither the KV
 head count nor the draft tensor parallel size divides the other. The query
 head count must be divisible by both. Use the original checkpoint and set
 the draft tensor parallel size as usual.
@@ -24,6 +24,8 @@ per rank at TP8 and 6 at TP16. Both layouts store three KV heads per rank.
 The loader repeats whole KV heads as needed to preserve query grouping.
 This increases the total KV cache size compared with storing each head once.
 The context projection and draft attention use the same local layout.
+The QKV loader leaves DSpark Markov and confidence heads unchanged.
+This layout does not apply to MLA-based DSpark drafts.
 
 ## Verifier model references
 

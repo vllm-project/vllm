@@ -108,3 +108,84 @@ def test_invalid_layout():
         DFlashKVLayout(96, 12, 7)
     with pytest.raises(ValueError, match="projection size"):
         DFlashKVLayout(96, 12, 8).local_kv(torch.zeros(11, 2), 0, 1)
+
+
+@pytest.mark.parametrize("tp", [8, 16])
+@pytest.mark.parametrize("packed", [False, True])
+def test_dspark_qkv_checkpoint(tp, packed):
+    """Load a synthetic Qwen3 DSpark checkpoint with uneven KV ownership."""
+    from safetensors.torch import load, save
+
+    from vllm.transformers_utils.configs.speculators.algos import update_dspark
+
+    # Exercise a different GQA ratio from the 96/12 DFlash2 example.
+    config = dict(num_attention_heads=48, num_key_value_heads=12, head_dim=4)
+    update_dspark(
+        dict(
+            architectures=["Qwen3DSparkModel"],
+            aux_hidden_state_layer_ids=[1, 3],
+            markov_rank=4,
+            enable_confidence_head=True,
+        ),
+        config,
+    )
+    assert config["architectures"] == ["Qwen3DSparkModel"]
+    dim = config["head_dim"]
+    layout = DFlashKVLayout(
+        config["num_attention_heads"], config["num_key_value_heads"], tp
+    )
+    assert layout.local_heads == 3
+    gen = torch.Generator().manual_seed(42)
+    q, k, v = torch.randn(72 * dim, 8, generator=gen, dtype=torch.bfloat16).split(
+        [48 * dim, 12 * dim, 12 * dim]
+    )
+    prefix = "layers.0.self_attn."
+    weights = {"qkv": torch.cat([q, k, v])} if packed else {"q": q, "k": k, "v": v}
+    checkpoint = load(
+        save({f"{prefix}{key}_proj.weight": w for key, w in weights.items()})
+    )
+    q_rows = 48 * dim // tp
+    for rank in range(tp):
+        param = q.new_empty(q_rows + 6 * dim, 8)
+
+        def load_query(dst, weight, shard, rank=rank):
+            assert shard == "q"
+            dst[:q_rows].copy_(weight.chunk(tp)[rank])
+
+        for key in weights:
+            layout.load_qkv(
+                param,
+                checkpoint[f"{prefix}{key}_proj.weight"],
+                None if packed else key,
+                rank=rank,
+                dim=dim,
+                original=load_query,
+                copy_weight=torch.Tensor.copy_,
+            )
+        torch.testing.assert_close(param[:q_rows], q.chunk(tp)[rank])
+        # Derive the expected head from each global query, independently
+        # of the projection head count or replication factor.
+        queries = torch.arange(48).chunk(tp)[rank]
+        for local, full in zip(param[q_rows:].chunk(2), (k, v), strict=True):
+            actual = local.view(3, dim, 8).repeat_interleave(queries.numel() // 3, 0)
+            torch.testing.assert_close(actual, full.view(12, dim, 8)[queries // 4])
+
+
+def test_dspark_checkpoint_shard_ids():
+    """Only separate attention projections should acquire Q/K/V shard IDs."""
+    from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkModel
+
+    prefix = "layers.0.self_attn."
+    replicated = [
+        "markov_head.markov_w1.weight",
+        "markov_head.markov_w2.weight",
+        "confidence_head.proj.weight",
+        "confidence_head.proj.bias",
+    ]
+    names = [f"{prefix}{key}_proj.weight" for key in ("q", "k", "v", "qkv")]
+    mapper = Qwen3DSparkModel.hf_to_vllm_mapper
+    mapped = list(mapper.apply((name, torch.ones(1)) for name in names + replicated))
+    assert [(name, getattr(w, "shard_id", None)) for name, w in mapped] == [
+        *((f"{prefix}qkv_proj.weight", key) for key in ("q", "k", "v", None)),
+        *((name, None) for name in replicated),
+    ]
