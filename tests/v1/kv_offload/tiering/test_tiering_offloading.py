@@ -2540,10 +2540,16 @@ class TestTieringOffloadingManager:
             new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
         )
 
-        assert self.manager.prepare_store([in_flight], [32], writer, trigger=trigger)
+        assert (
+            self.manager.prepare_store([in_flight], [32], writer, trigger=trigger)
+            is not None
+        )
         assert self.manager.lookup(promoted, _CTX) is LookupResult.HIT_PENDING
         assert self.manager.commit_hits([promoted, in_flight], [16, 32], _CTX)
-        assert self.manager.prepare_store([promoted], [16], other, trigger=trigger)
+        assert (
+            self.manager.prepare_store([promoted], [16], other, trigger=trigger)
+            is not None
+        )
         # The step end submits the promotion, which finds the key's slot taken.
         self.manager.on_schedule_end(not_live)
         self.manager.complete_store([promoted], [16], other, trigger=trigger)
@@ -2582,7 +2588,10 @@ class TestTieringOffloadingManager:
 
         assert self.manager.lookup(promoted, _CTX) is LookupResult.HIT_PENDING
         assert self.manager.commit_hits([promoted, resident], [16, 32], _CTX)
-        assert self.manager.prepare_store([promoted], [16], other, trigger=trigger)
+        assert (
+            self.manager.prepare_store([promoted], [16], other, trigger=trigger)
+            is not None
+        )
         # The step end submits the promotion, which finds the key's slot taken.
         self.manager.on_schedule_end(not_live)
         # The next step's first lookup reaps it, with the store still running.

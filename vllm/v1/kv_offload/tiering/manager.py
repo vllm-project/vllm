@@ -817,11 +817,10 @@ class TieringOffloadingManager(OffloadingManager):
             )
         failed_keys = set(transfer_job.keys) - set(successful_keys)
 
-        # Keys the promotion skipped because they were already in the
-        # primary and were not fetched from the tier for this request are
-        # host hits.
-        already_in_primary = set(transfer_job.requested_keys) - set(transfer_job.keys)
-        self._maybe_update_plan_sources(job_metadata, failed_keys, already_in_primary)
+        # Keys the promotion skipped because another store had taken their
+        # slots were not fetched from the tier for this request: host hits.
+        skipped_keys = set(transfer_job.requested_keys) - set(transfer_job.keys)
+        self._maybe_update_plan_sources(job_metadata, failed_keys, skipped_keys)
 
         if successful_keys:
             self.primary_tier.complete_write(
