@@ -158,6 +158,26 @@ def get_mm_features_in_window(
     return lo, hi
 
 
+def get_mm_embedding_offsets(
+    mm_features: list[MultiModalFeatureSpec], start: int, end: int
+) -> list[int]:
+    """Full placeholder starts for embeddings gathered in [start, end).
+
+    Skip slices with no embedding rows, just as EncoderRunner does.
+    A chunk may start inside a placeholder, so its clipped start is insufficient.
+    """
+    lo, hi = get_mm_features_in_window(mm_features, start, end)
+    offsets = []
+    for i in range(lo, hi):
+        pos = mm_features[i].mm_position
+        first, last = pos.get_embeds_indices_in_range(
+            max(start - pos.offset, 0), min(end - pos.offset, pos.length)
+        )
+        if first != last:
+            offsets.append(pos.offset)
+    return offsets
+
+
 def argsort_mm_positions(
     mm_positions: MultiModalPlaceholders,
 ) -> list[tuple[str, int]]:
@@ -410,8 +430,6 @@ def set_mm_embedding_modality(
     embed: "torch.Tensor",
     modality: str,
     placement: tuple[int, int, "torch.Tensor | None"] | None = None,
-    *,
-    placeholder_offset: int | None = None,
 ) -> "torch.Tensor":
     """Attach modality metadata to a gathered multimodal embedding tensor.
 
@@ -423,15 +441,10 @@ def set_mm_embedding_modality(
     positions `[start, end)` selected by the CPU mask `is_embed` (all of them
     if `None`). It lets models build per-modality position masks without
     reading `input_ids` on the host.
-
-    `placeholder_offset` is the start of the full placeholder in the request.
-    It stays the same when prefill splits an item across batches.
     """
     embed.modality = modality  # type: ignore[attr-defined]
     if placement is not None:
         embed.mm_placement = placement  # type: ignore[attr-defined]
-    if placeholder_offset is not None:
-        embed.mm_placeholder_offset = placeholder_offset  # type: ignore[attr-defined]
     return embed
 
 

@@ -4,7 +4,6 @@ import dataclasses
 import random
 from dataclasses import dataclass
 
-import numpy as np
 import pytest
 import torch
 
@@ -15,17 +14,18 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+from vllm.multimodal.utils import get_mm_embedding_offsets
 from vllm.multimodal.video_prune import evs, vidcom2
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
-from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 
 
 @pytest.fixture(autouse=True, scope="module")
 def _force_cpu_default_device():
     # _get_mrope_input_positions returns CPU tensors (via torch.from_numpy).
     # Ensure the default device is CPU so the rest of the test tensors match.
-    with torch.device("cpu"):
-        yield
+    original = torch.get_default_device()
+    torch.set_default_device("cpu")
+    yield
+    torch.set_default_device(original)
 
 
 IMAGE_TOKEN_ID = 999
@@ -473,39 +473,21 @@ def test_pruned_video_chunked_prefill(split: int):
             media == VIDEO_TOKEN_ID,
         )
     )
-    cache = EncoderCache()
-    cache.mm_features["req"] = features
-    cache.encoder_outputs[features[0].identifier] = torch.cat(
-        [torch.zeros(placeholder.length, 1), channels.T], dim=1
-    )
-    runner = EncoderRunner(
-        model=None,  # Only gathering from the cache.
-        max_num_tokens=len(tokens),
-        hidden_size=1,
-        encoder_cache=cache,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
+    embedding = torch.cat([torch.zeros(placeholder.length, 1), channels.T], dim=1)
     model = Qwen3VLForConditionalGeneration
     positions, _ = model._get_mrope_input_positions(tokens, features, DummyConfig())
     boundary = start + split if split > 0 else end + split
     for lo, hi in [(0, boundary), (boundary, len(tokens))]:
-        embeds, _ = runner.gather_mm_embeddings(
-            req_ids=["req"],
-            total_num_scheduled_tokens=hi - lo,
-            num_scheduled_tokens=np.array([hi - lo]),
-            query_start_loc=np.array([0]),
-            prefill_lens=np.array([len(tokens)]),
-            num_computed_tokens=np.array([lo]),
-        )
+        chunk = embedding[max(lo, start) - start : min(hi, end) - start]
         _, positions, delta = model._recompute_mrope_positions(
             tokens,
-            embeds,
+            [chunk],
             positions,
             lo,
             VISION_START_TOKEN_ID,
             IMAGE_TOKEN_ID,
             VIDEO_TOKEN_ID,
+            multimodal_offsets=get_mm_embedding_offsets(features, lo, hi),
         )
         torch.testing.assert_close(
             positions[:, lo:hi], expected[:, lo:hi], rtol=0, atol=0

@@ -2571,6 +2571,8 @@ class Qwen3VLForConditionalGeneration(
         multimodal_embeddings: Sequence[torch.Tensor],
         mrope_positions: torch.LongTensor,
         num_computed_tokens: int,
+        *,
+        multimodal_offsets: Sequence[int] | None = None,
     ) -> tuple[Sequence[torch.Tensor], torch.Tensor, int]:
         """Update part of input mrope positions (starting with
         num_computed_tokens index). Original mrope_positions are computed
@@ -2586,6 +2588,8 @@ class Qwen3VLForConditionalGeneration(
             mrope_positions: Existing mrope positions (3, N) for entire
                 sequence
             num_computed_tokens: A number of computed tokens so far.
+            multimodal_offsets: Request-local placeholder starts, one per
+                gathered embedding, including passthrough text.
 
         Returns:
             Tuple of (multimodal_embeddings, mrope_positions,
@@ -2597,6 +2601,7 @@ class Qwen3VLForConditionalGeneration(
             multimodal_embeddings=multimodal_embeddings,
             mrope_positions=mrope_positions,
             num_computed_tokens=num_computed_tokens,
+            multimodal_offsets=multimodal_offsets,
             image_token_id=self.config.image_token_id,
             video_token_id=self.config.video_token_id,
             vision_start_token_id=self.config.vision_start_token_id,
@@ -2611,6 +2616,8 @@ class Qwen3VLForConditionalGeneration(
         vision_start_token_id: int,
         image_token_id: int,
         video_token_id: int,
+        *,
+        multimodal_offsets: Sequence[int] | None = None,
     ) -> tuple[Sequence[torch.Tensor], torch.Tensor, int]:
         # Device
         device = (
@@ -2631,13 +2638,13 @@ class Qwen3VLForConditionalGeneration(
         offsets: list[int] = []
         # Strip position information from embeddings (last 5 channels)
         # For Qwen3 VL, handle potentially empty frames (from unpacking)
-        for mm in multimodal_embeddings:
+        for i, mm in enumerate(multimodal_embeddings):
             if getattr(mm, "modality", None) == "prompt_embeds":
                 # Passthrough text has no appended visual position channels.
                 mm_embeddings_out.append(mm)
                 continue
-            if (offset := getattr(mm, "mm_placeholder_offset", None)) is not None:
-                offsets.append(offset)
+            if multimodal_offsets is not None:
+                offsets.append(multimodal_offsets[i])
             if mm.shape[0] > 0:  # Only process non-empty frames
                 mm_embeddings_out.append(mm[:, :-5])
                 mm_embeddings_pos.append(mm[:, -5:].permute(1, 0).long())
@@ -2658,10 +2665,7 @@ class Qwen3VLForConditionalGeneration(
                 vision_start_token_id,
                 image_token_id,
                 video_token_id,
-                # Direct callers may supply embeddings without runner metadata.
-                multimodal_offsets=(
-                    offsets if len(offsets) == len(mm_embeddings_pos) else None
-                ),
+                multimodal_offsets=offsets if multimodal_offsets is not None else None,
             )
 
         return mm_embeddings_out, positions, mrope_positions_delta
