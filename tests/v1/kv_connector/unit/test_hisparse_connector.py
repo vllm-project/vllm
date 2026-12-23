@@ -163,14 +163,14 @@ def test_hisparse_host_residency_reported_as_hisparse_metrics():
             pool.cache_full_blocks(request, [block], 0, 1, 16, 0)
     with patch("time.monotonic_ns", return_value=4_000_000_000):
         host.free_blocks([host.blocks[1]])
-        host.evict_blocks({1})
     with patch("time.monotonic_ns", return_value=6_000_000_000):
+        host.evict_blocks({1})
         device.evict_blocks({1})
 
-    assert collector.drain_events() == [KVCacheEvictionEvent(5.0, 5.0, ())]
+    assert collector.drain_events() == [KVCacheEvictionEvent(5.0, 0.0, ())]
     stats = scheduler.get_kv_connector_stats()
     assert stats is not None
-    assert stats.data["host_block_lifetime_seconds"] == [2.0]
+    assert stats.data["host_block_lifetime_seconds"] == [4.0]
     assert stats.data["host_block_idle_before_evict_seconds"] == [2.0]
 
 

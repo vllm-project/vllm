@@ -833,8 +833,10 @@ class HiSparseCoordinator:
                 state.in_flight_transfers[page_idx] = transfer_id
                 self.transfers_to_send.append(plan)
         if deferred_free_blocks:
-            self.host_manager.block_pool.touch(deferred_free_host_blocks)
-            self.gpu_pool.touch(deferred_free_blocks)
+            self.host_manager.block_pool.touch(
+                deferred_free_host_blocks, record_access=False
+            )
+            self.gpu_pool.touch(deferred_free_blocks, record_access=False)
 
     # ------------------------------------------------------------------
     # Worker-facing views
@@ -1112,7 +1114,9 @@ class HiSparseCoordinator:
             )
             # Completed pages need leases too: another allocation may evict
             # them before the remaining copies finish and the prefix publishes.
-            self.host_manager.block_pool.touch(publication.deferred_free_host_blocks)
+            self.host_manager.block_pool.touch(
+                publication.deferred_free_host_blocks, record_access=False
+            )
         else:
             # Preemption can cancel a scheduled forward after its write-backs were
             # planned, so its copies do not prove that the KV was computed.

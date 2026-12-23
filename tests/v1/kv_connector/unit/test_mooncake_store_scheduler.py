@@ -2108,7 +2108,9 @@ def store_scheduler() -> MooncakeStoreScheduler:
 
 def _pool_kv_manager(pool: BlockPool) -> Any:
     return SimpleNamespace(
-        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
+        touch_block_ids=lambda ids, *, record_access=True: pool.touch(
+            [pool.blocks[bid] for bid in ids], record_access=record_access
+        ),
         free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
     )
 

@@ -596,7 +596,7 @@ class MooncakeStoreScheduler:
             if not block_ids:
                 continue
             self._pinned_saves[store_job_id] = (block_ids, self._num_workers)
-            kv_cache_manager.touch_block_ids(block_ids)
+            kv_cache_manager.touch_block_ids(block_ids, record_access=False)
 
     def register_finished_lookahead_save(
         self,
@@ -710,7 +710,7 @@ class MooncakeStoreScheduler:
         store_job_id = self._next_store_job_id
         self._next_store_job_id += 1
         self._pinned_saves[store_job_id] = (pinned_block_ids, self._num_workers)
-        kv_cache_manager.touch_block_ids(pinned_block_ids)
+        kv_cache_manager.touch_block_ids(pinned_block_ids, record_access=False)
 
         req_meta.store_job_id = store_job_id
         self._finished_partial_tail_metas[request.request_id] = req_meta

@@ -987,7 +987,8 @@ class UMBPStoreConnectorScheduler:
                                 else (plan.block_id for plan in plans)
                             )
                         )
-                    ]
+                    ],
+                    record_access=False,
                 )
                 # Transfer ownership from request-finish pins to the event.
                 for plans in finished_stores.values():
@@ -1696,7 +1697,8 @@ class UMBPStoreConnectorScheduler:
         assert pool is not None
         # Full blocks end before the partial tail, so their pins never overlap.
         pool.touch(
-            [pool.blocks[block_id] for block_id in dict.fromkeys(plans.block_ids)]
+            [pool.blocks[block_id] for block_id in dict.fromkeys(plans.block_ids)],
+            record_access=False,
         )
         self._pending_finished_stores.setdefault(request.request_id, []).extend(plans)
 
@@ -1820,7 +1822,8 @@ class UMBPStoreConnectorScheduler:
         # A Mamba page is a state snapshot, not a token-addressable byte array.
         # Store full pages for both state and attention, matching restore.
         pool.touch(
-            [pool.blocks[block_id] for block_id in dict.fromkeys(sources.values())]
+            [pool.blocks[block_id] for block_id in dict.fromkeys(sources.values())],
+            record_access=False,
         )
         self._pending_finished_stores[request.request_id] = plans
         return False
