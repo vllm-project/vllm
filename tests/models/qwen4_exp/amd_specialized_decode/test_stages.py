@@ -1976,8 +1976,38 @@ def test_unsupported_tp_is_refused_with_every_reason():
     with pytest.raises(ValueError) as refusal:
         specialized_decode_config(config)
     message = str(refusal.value)
-    assert "TP 4 (TP1 or TP2 only)" in message
+    assert "TP 4 (TP1 only)" in message
     assert "expert parallelism" in message
+    assert "no CUDA graph capture size" not in message
+
+
+def test_tp2_is_refused():
+    """The kernels are built for TP2 (`L.TPS`), but `--monokernel` serves TP1
+    only (`SERVED_TPS`): TP2 gets the config-time refusal naming it, and no
+    capture-size reason."""
+    from types import SimpleNamespace
+
+    from vllm.config import CompilationConfig, VllmConfig
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
+        SERVED_TPS,
+        specialized_decode_config,
+    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+
+    assert 2 in L.TPS and SERVED_TPS == (1,)
+    config = VllmConfig()
+    config.kernel_config.monokernel = True
+    config.parallel_config.tensor_parallel_size = 2
+    config.compilation_config = CompilationConfig(cudagraph_capture_sizes=[1, 8, 64])
+    config.model_config = SimpleNamespace(
+        enable_sleep_mode=False,
+        dtype=torch.bfloat16,
+        hf_text_config=SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES))),
+    )
+    with pytest.raises(ValueError) as refusal:
+        specialized_decode_config(config)
+    message = str(refusal.value)
+    assert "TP 2 (TP1 only)" in message
     assert "no CUDA graph capture size" not in message
 
 

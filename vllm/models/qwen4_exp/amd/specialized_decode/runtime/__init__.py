@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen3.8-Flash-Next specialized decode on MI355X (TP1 or TP2) and MI350P (TP1),
-enabled by `--monokernel` (`KernelConfig.monokernel`).
+"""Qwen3.8-Flash-Next specialized decode at TP1 on MI355X and MI350P, enabled by
+`--monokernel` (`KernelConfig.monokernel`). The kernels are also built for TP2
+(`L.TPS`), which is refused at startup (`SERVED_TPS`).
 
 `specialized_decode_config` runs in the model's `__init__`, before the
 weights load. It returns None for the stock decode, and raises with every
@@ -22,6 +23,7 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 
 __all__ = [
     "NAME",
+    "SERVED_TPS",
     "DecodeConfig",
     "MonoDecode",
     "MonoDraft",
@@ -36,6 +38,10 @@ __all__ = [
 logger = init_logger(__name__)
 
 NAME = "Qwen3.8-Flash-Next specialized decode (--monokernel)"
+
+SERVED_TPS = (1,)
+"""The tensor parallel sizes `--monokernel` serves: a subset of `L.TPS`, the
+sizes the kernels are built for."""
 
 
 @dataclass(frozen=True)
@@ -80,7 +86,7 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     reasons = unsupported(vllm_config)
     widths = decode_widths(vllm_config)
     tp = vllm_config.parallel_config.tensor_parallel_size
-    if not widths and tp in L.TPS:
+    if not widths and tp in SERVED_TPS:
         reasons.append(
             f"no CUDA graph capture size in {L.MIN_TOKENS}-{L.shard(tp).MAX_TOKENS} "
             f"at TP{tp}: the wide kernels serve FULL decode graphs of those widths"
@@ -118,10 +124,10 @@ def unsupported(vllm_config) -> list[str]:
         vllm_config.cache_config,
     )
     oc = vllm_config.offload_config
-    tps = " or ".join(f"TP{tp}" for tp in L.TPS)
+    tps = " or ".join(f"TP{tp}" for tp in SERVED_TPS)
     checks = (
         (
-            pc.tensor_parallel_size not in L.TPS,
+            pc.tensor_parallel_size not in SERVED_TPS,
             f"TP {pc.tensor_parallel_size} ({tps} only)",
         ),
         (pc.pipeline_parallel_size != 1, "pipeline parallelism"),

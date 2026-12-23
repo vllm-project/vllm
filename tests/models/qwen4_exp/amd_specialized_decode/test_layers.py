@@ -718,6 +718,10 @@ def _tp2_worker(rank: int, port: int) -> None:
     os.environ["VLLM_ROCM_USE_AITER_MOE"] = "1"
     os.environ["VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS"] = "1"
     os.environ["AITER_BYPASS_TUNE_CONFIG"] = "1"
+    # `--monokernel` refuses TP2 at startup; this test runs the TP2 kernels.
+    from vllm.models.qwen4_exp.amd.specialized_decode import runtime
+
+    runtime.SERVED_TPS = L.TPS
     torch.accelerator.set_device_index(rank)
     cfg = _make_vllm_config(CAPTURE_WIDTHS)
     try:

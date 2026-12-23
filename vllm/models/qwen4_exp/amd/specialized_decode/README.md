@@ -2,14 +2,16 @@
 
 Two implementations, chosen by `runtime.serves_wide`:
 
-- **wide**: Qwen3.8-Flash-Next at TP2, or at TP1 (MI355X and MI350P);
+- **wide**: Qwen3.8-Flash-Next at TP1 (MI355X and MI350P); also built and
+  tested for TP2, which `--monokernel` refuses at startup for now
+  (`runtime.SERVED_TPS`);
 - **mono**: Qwen4-35B-A3B at TP1 (`runtime/mono.py`).
 
 ## Qwen3.8-Flash-Next specialized decode (wide)
 
-`--monokernel` on gfx950 runs each pure decode step of 1 to 192 rows at TP2 or
-1 to 64 rows at TP1 on MI355X, and of 1 to 128 rows at TP1 on MI350P, of
-Qwen3.8-Flash-Next
+`--monokernel` on gfx950 runs each pure decode step of 1 to 64 rows at TP1 on
+MI355X, and of 1 to 128 rows at TP1 on MI350P (the TP2 kernels, refused at
+startup for now, take 1 to 192 rows), of Qwen3.8-Flash-Next
 (`amd/Qwen3.8-Flash-Next-Quark-MXFP4`) as one persistent FlyDSL launch per
 decoder layer (`runtime/decode.py`, `wide/layer.py`):
 
@@ -69,8 +71,8 @@ schedule (`wide/stages/moe.py`, `experts`) adapts to the step's distribution:
 
 ### Supported
 
-- TP1 or TP2 on dedicated, unpartitioned MI355X GPUs (256 CUs), or TP1 on
-  MI350P (128 CUs), one CTA per CU, Model
+- TP1 on dedicated, unpartitioned MI355X GPUs (256 CUs) or MI350P (128 CUs)
+  (TP2 on MI355X: built and tested, refused at startup), one CTA per CU, Model
   Runner V2, FULL CUDA graphs for decode (PIECEWISE steps run vLLM's forward);
 - pure decode of 1-192 rows at TP2, 1-64 at TP1 (MI350P: 1-128) (graph padding rows are inert:
   their GDN state slot is the null block);
@@ -91,8 +93,7 @@ schedule (`wide/stages/moe.py`, `experts`) adapts to the step's distribution:
 ### Refusals
 
 Default-deny, in three stages, each reporting every reason in one error
-(`runtime/__init__.py`, `runtime/guards.py`): the config (TP other than 1 or
-2, PP, DP, EP, EPLB, DCP, PCP, DBO, MoE sequence parallelism, LoRA, KV
+(`runtime/__init__.py`, `runtime/guards.py`): the config (TP other than 1, PP, DP, EP, EPLB, DCP, PCP, DBO, MoE sequence parallelism, LoRA, KV
 connectors, routed-expert capture, speculative decoding, sleep mode, CPU
 weight offload, weight updates, other GDN cache dtypes,
 an unfused shared expert, `STOCK_TORCH_COMPILE`, batch-invariant mode
