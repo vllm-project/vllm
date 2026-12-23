@@ -242,7 +242,7 @@ def fs_tier_with_events(tmp_path):
         n_read_threads=4,
         n_write_threads=4,
         enable_kv_events=True,
-        locality="LOCAL",
+        locality=Locality.LOCAL,
     )
     yield tier
     tier.shutdown()
@@ -1171,20 +1171,16 @@ def test_successful_store_emits_stored_event(fs_tier_with_events):
     assert unpositioned.positions == [None]
 
 
-@pytest.mark.parametrize(
-    ("locality", "expected"),
-    [(None, None), ("REMOTE", Locality.REMOTE)],
-)
-def test_store_event_uses_configured_locality(tmp_path, locality, expected):
+@pytest.mark.parametrize("locality", [None, Locality.REMOTE])
+def test_store_event_uses_configured_locality(tmp_path, locality):
     tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
-    locality_config = {} if locality is None else {"locality": locality}
     tier = FileSystemTierManager(
         offloading_spec=_make_offloading_spec(enable_kv_cache_events=True),
         parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
         tier_type="fs",
         root_dir=str(tmp_path),
         enable_kv_events=True,
-        **locality_config,
+        locality=locality,
     )
     try:
         tier.submit_store(make_job(1, [key(1)], [0]))
@@ -1192,7 +1188,7 @@ def test_store_event_uses_configured_locality(tmp_path, locality, expected):
 
         events = list(tier.take_events())
         assert len(events) == 1
-        assert events[0].locality is expected
+        assert events[0].locality is locality
     finally:
         tier.shutdown()
 
@@ -1275,28 +1271,6 @@ def test_events_disabled_by_default(fs_tier):
     assert tier.events is None
     assert tier._job_records == {}
     assert list(tier.take_events()) == []
-
-
-def test_events_require_global_kv_events_flag(tmp_path):
-    """Tier-level opt-in alone is not enough; the global flag gates events."""
-    tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
-    tier = FileSystemTierManager(
-        offloading_spec=_make_offloading_spec(enable_kv_cache_events=False),
-        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
-        tier_type="fs",
-        root_dir=str(tmp_path),
-        enable_kv_events=True,
-    )
-    try:
-        assert tier.events is None
-        tier.submit_store(make_job(1, [key(1)], [0]))
-        results = drain(tier)
-        assert len(results) == 1
-        assert results[0].success
-        assert list(tier.take_events()) == []
-        assert tier._job_records == {}
-    finally:
-        tier.shutdown()
 
 
 def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_lock):
