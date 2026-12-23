@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import bisect
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from typing_extensions import override
@@ -11,7 +11,6 @@ from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.cpu.policies.base import (
     CachePolicy,
     ChunkStatus,
-    order_request_keys,
 )
 from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
@@ -128,8 +127,9 @@ class ARCCachePolicy(CachePolicy):
             self._running_by_request[req_context.req_id] = state
         return state
 
-    def _track_running(self, key: OffloadKey, req_context: ReqContext) -> None:
-        position = req_context.get_offload_key_position(key)
+    def _track_running(
+        self, key: OffloadKey, position: int | None, req_context: ReqContext
+    ) -> None:
         if position is None:
             return
         owners = self._running.get(key)
@@ -152,7 +152,11 @@ class ARCCachePolicy(CachePolicy):
 
     @override
     def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
+        self,
+        key: OffloadKey,
+        chunk: ChunkStatus,
+        position: int | None,
+        req_context: ReqContext,
     ) -> None:
         self.t1[key] = chunk
         self._next_rank += 1
@@ -161,11 +165,14 @@ class ARCCachePolicy(CachePolicy):
             self._push_evictable(key)
         self.b1.pop(key, None)
         self.b2.pop(key, None)
-        self._track_running(key, req_context)
+        self._track_running(key, position, req_context)
 
     @override
     def on_request_access(
-        self, keys: Iterable[OffloadKey], req_context: ReqContext
+        self,
+        keys: Iterable[OffloadKey],
+        positions: Mapping[OffloadKey, int],
+        req_context: ReqContext,
     ) -> None:
         for key in keys:
             if key not in self.t1:
@@ -173,7 +180,7 @@ class ARCCachePolicy(CachePolicy):
             # Reused T1 prefixes must age with newly inserted suffixes too,
             # including when shared with another unfinished request.
             # Frequency promotion still happens only at request finish.
-            self._track_running(key, req_context)
+            self._track_running(key, positions.get(key), req_context)
 
     @override
     def remove(self, key: OffloadKey) -> None:
@@ -206,8 +213,7 @@ class ARCCachePolicy(CachePolicy):
     @override
     def on_request_finished(
         self,
-        key_groups: Sequence[Sequence[OffloadKey]],
-        insertion_only_keys: set[OffloadKey],
+        keys: Sequence[OffloadKey],
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:
@@ -219,10 +225,10 @@ class ARCCachePolicy(CachePolicy):
                 if not owners:
                     del self._running[key]
 
-        for key in reversed(order_request_keys(key_groups, req_context)):
-            if key in insertion_only_keys:
-                # A store is not a frequency hit. Preserve T1 membership
-                # while still restoring tail-to-head recency.
+        for key in reversed(keys):
+            if key not in reused_keys:
+                # A store or a pending offer is not a frequency hit. Preserve
+                # T1 membership while still restoring tail-to-head recency.
                 if key in self.t1:
                     self.t1.move_to_end(key)
                     self._bump_rank(key, in_t2=False)
@@ -232,12 +238,12 @@ class ARCCachePolicy(CachePolicy):
                 continue
 
             # Ready chunks reused by this request count as one access.
-            if key in reused_keys and key in self.t1:
+            if key in self.t1:
                 self._release_running(key)
                 chunk = self.t1.pop(key)
                 self.t2[key] = chunk
                 self._bump_rank(key, in_t2=True)
-            elif key in reused_keys and key in self.t2:
+            elif key in self.t2:
                 self.t2.move_to_end(key)
                 self._bump_rank(key, in_t2=True)
 

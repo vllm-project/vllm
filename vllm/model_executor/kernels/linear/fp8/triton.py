@@ -60,6 +60,8 @@ class TritonFp8LinearKernel(Fp8LinearKernel):
 
 
 class TritonFp8BlockLinearKernel(Fp8BlockLinearKernel):
+    backend = "triton"
+
     @classmethod
     def is_supported(cls, compute_capability=None):
         if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):

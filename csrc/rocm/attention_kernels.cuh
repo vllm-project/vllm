@@ -16,8 +16,7 @@
 
 #pragma once
 
-// Only the LibTorch stable ABI is used here (the kernels are linked into
-// _C_stable_libtorch).
+// These kernels link into _C and use only the LibTorch stable ABI.
 #include <torch/csrc/stable/accelerator.h>
 #include <torch/csrc/stable/tensor.h>
 #include <torch/headeronly/util/Exception.h>
