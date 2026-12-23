@@ -1145,12 +1145,16 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         """Convert NVFP4 MoE weights into kernel format and setup the kernel."""
         if is_weights_pre_processed():
+            if self.nvfp4_backend == NvFp4MoeBackend.FLYDSL:
+                self.uses_input_scales = False
+                self._build_moe_kernel(layer)
+                return
             if self.nvfp4_backend not in (
                 NvFp4MoeBackend.FLASHINFER_TRTLLM,
                 NvFp4MoeBackend.VLLM_CUTLASS,
             ):
                 raise RuntimeError(
-                    "pre-processed weights require FLASHINFER_TRTLLM or "
+                    "pre-processed weights require FLYDSL, FLASHINFER_TRTLLM or "
                     f"VLLM_CUTLASS MoE backend, got {self.nvfp4_backend}"
                 )
             self._restore_padded_moe_dims(layer)
@@ -1206,7 +1210,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         replace_parameter(layer, "w2_weight", w2)
         replace_parameter(layer, "w2_weight_scale", w2_scale)
         replace_parameter(layer, "w2_weight_scale_2", w2_scale_2)
-        # Weight-only backends (Marlin, Humming) return no input scales: the
+        # Weight-only backends return no input scales: the
         # loaded ones keep their data, retired, and the kernel config gets None.
         self.uses_input_scales = a13_scale is not None
         if self.uses_input_scales:

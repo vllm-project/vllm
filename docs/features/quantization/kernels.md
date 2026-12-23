@@ -79,3 +79,30 @@ kernels:
   automatic selection and a warning is logged.
 - If the backend has a kernel but it cannot run on the device or implement the
   layer, startup fails.
+
+## NVFP4 MoE experts on AMD RDNA 3 and 3.5
+
+With ROCm on `gfx110x` or `gfx115x` and FlyDSL 0.4.1 or newer,
+`--moe-backend auto` selects FlyDSL for eligible NVFP4 experts.
+To require this backend, run:
+
+```bash
+vllm serve nvidia/Qwen3-30B-A3B-NVFP4 --dtype bfloat16 --moe-backend flydsl
+```
+
+The kernels read packed checkpoint weights directly. Both projections use
+BF16 activations. Standard SwiGLU is supported without expert parallelism.
+The hidden and per-partition intermediate dimensions must be multiples of 16.
+Each expert's packed gate/up projection must be smaller than 2 GiB.
+The combined weights can exceed 2 GiB because expert offsets use 64 bits.
+ModelOpt layers can also restore preprocessed FlyDSL weights.
+
+For W4A4 checkpoints, this weight-only fallback skips activation rounding.
+With `VLLM_STRICT_QUANT_SCHEME=1` or per-token activation quantization,
+automatic selection skips the FlyDSL MoE backend for W4A4. W4A16 checkpoints
+remain eligible in strict mode.
+
+The selector uses six schedules. On `gfx1151`, it also uses the expert count
+and top-k for selected shapes with hidden size 2048 and intermediate size
+512. Larger batches build expert worklists from the current routing IDs
+on the GPU, so graph replay can change expert assignments at a fixed shape.

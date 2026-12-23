@@ -20,6 +20,7 @@ from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
 from vllm.model_executor.kernels.linear.nvfp4.emulation import (
     EmulationNvFp4LinearKernel,
 )
+from vllm.model_executor.kernels.rdna3_nvfp4 import rdna3_nvfp4_support
 from vllm.model_executor.layers.fused_moe import override_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -884,17 +885,36 @@ def test_nvfp4_per_token_quant_dequant(m: int) -> None:
     )
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm NVFP4 emulation")
-@pytest.mark.parametrize("moe_backend", ["auto", "emulation", "cutlass"])
-def test_modelopt_per_token_nvfp4_backend(moe_backend: str) -> None:
-    """The oracle accepts emulation and rejects an incompatible explicit backend."""
-    moe = FusedMoEConfig(
-        num_experts=4,
-        experts_per_token=2,
-        hidden_dim=256,
-        intermediate_size=256,
-        num_local_experts=4,
-        num_logical_experts=4,
+def _attach_processed_moe_weights(source, engine):
+    from vllm.model_executor.model_loader.utils import _register_processed_tensors
+    from vllm.model_executor.utils import weights_already_processed
+    from vllm.preload.ipc_backends.base import storage_bytes
+    from vllm.preload.protocol import check_ipc_quant_support
+    from vllm.preload.utils import collect_tensors
+    from vllm.preload.weight_seed.utils import build_manifest, rebuild_tensors
+
+    check_ipc_quant_support(source)
+    check_ipc_quant_support(engine)
+    tensors, kinds, aliases = collect_tensors(source)
+    manifest, storages = build_manifest(tensors, kinds)
+    buffers = [storage_bytes(storage) for storage in storages]
+    rebuilt = rebuild_tensors(manifest, buffers)
+    _register_processed_tensors(engine, rebuilt, manifest, aliases)
+    with weights_already_processed():
+        engine.quant_method.process_weights_after_loading(engine)
+    assert engine.w13_weight.data_ptr() == source.w13_weight.data_ptr()
+
+
+def _nvfp4_moe_config(
+    moe_backend: str, experts: int = 4, top_k: int = 2, dim: int = 256
+) -> FusedMoEConfig:
+    return FusedMoEConfig(
+        num_experts=experts,
+        experts_per_token=top_k,
+        hidden_dim=dim,
+        intermediate_size=dim,
+        num_local_experts=experts,
+        num_logical_experts=experts,
         moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
         activation=MoEActivation.SILU,
         in_dtype=torch.bfloat16,
@@ -902,6 +922,175 @@ def test_modelopt_per_token_nvfp4_backend(moe_backend: str) -> None:
         routing_method=RoutingMethodType.TopK,
         moe_backend=moe_backend,
     )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm NVFP4 MoE")
+@pytest.mark.parametrize(
+    "backend,quant_method,strict",
+    [
+        ("auto", "NVFP4", False),
+        ("auto", "NVFP4", True),
+        ("flydsl", "W4A16_NVFP4", True),
+    ],
+)
+def test_rdna_nvfp4_moe_selection(backend, quant_method, strict, monkeypatch):
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    config = ModelOptNvFp4Config(
+        quant_method=quant_method, is_checkpoint_nvfp4_serialized=True
+    )
+    supported = rdna3_nvfp4_support()[0]
+    with set_current_vllm_config(VllmConfig()):
+        moe = _nvfp4_moe_config(backend)
+        if backend == "flydsl" and not supported:
+            with pytest.raises(ValueError, match="(?i)flydsl"):
+                ModelOptNvFp4FusedMoE(config, moe)
+            return
+        method = ModelOptNvFp4FusedMoE(config, moe)
+        if supported and (not strict or quant_method == "W4A16_NVFP4"):
+            assert method.nvfp4_backend == NvFp4MoeBackend.FLYDSL
+        else:
+            assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm NVFP4 MoE")
+@pytest.mark.parametrize(
+    "tokens,experts,top_k,dim,restore",
+    [
+        *((t, 4, 2, 256, False) for t in (1, 4, 16, 316, 632, 1537)),
+        (16, 4, 2, 256, True),
+        (16, 513, 16, 256, False),  # partial final wave, more experts than routes
+        (316, 513, 2, 2048, False),  # last gate/up expert starts at byte 2**31
+        (64, 1024, 16, 256, False),  # global worklist even at 1024 routes
+        (64, 1025, 16, 256, False),  # sparse worklist with a partial final block
+    ],
+)
+@torch.inference_mode()
+def test_rdna_nvfp4_moe_replay(
+    tokens, experts, top_k, dim, restore, workspace_init, dist_init, monkeypatch
+):
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+    if not rdna3_nvfp4_support()[0]:
+        pytest.skip("Requires RDNA 3 and FlyDSL")
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0")
+    moe = _nvfp4_moe_config("auto", experts, top_k, dim)
+    config = ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
+    manager = ExpertMapManager(
+        max_num_batched_tokens=tokens,
+        top_k=top_k,
+        global_num_experts=experts,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=moe.moe_parallel_config,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
+        layer = RoutedExperts(
+            "model.layers.0.mlp.experts", torch.bfloat16, moe, config, manager
+        )
+        method = layer.quant_method
+        assert isinstance(method, ModelOptNvFp4FusedMoE)
+        assert method.nvfp4_backend == NvFp4MoeBackend.FLYDSL
+        # Code 2 in the low nibble represents 1. Only the last expert contributes.
+        for name, param in layer.named_parameters():
+            param.fill_(1 if "scale" in name else 0)
+        layer.w13_weight[-1, 0, 0] = 2
+        layer.w13_weight[-1, dim, 0] = 2
+        layer.w2_weight[-1, 0, 0] = 2
+        method.process_weights_after_loading(layer)
+        if restore:
+            with torch.device("meta"):
+                engine = RoutedExperts(
+                    "model.layers.0.mlp.experts", torch.bfloat16, moe, config, manager
+                )
+            _attach_processed_moe_weights(layer, engine)
+            layer = engine
+            method = layer.quant_method
+        x = torch.zeros((tokens, dim), dtype=torch.bfloat16)
+        x[:, 0] = 1
+        ids = torch.arange(top_k, dtype=torch.int32).repeat(tokens, 1)
+        ids[:, 0] = experts - 1
+        weights = torch.full((tokens, top_k), 0.75 / (top_k - 1))
+        weights[:, 0] = 0.25
+        method.apply(layer, x, weights, ids, None, None)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = method.apply(layer, x, weights, ids, None, None)
+        expected = torch.zeros_like(x)
+        expected[:, 0] = 0.25 * torch.nn.functional.silu(x[:, 0])
+        graph.replay()
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        ids[:, 0] = 0
+        graph.replay()
+        torch.testing.assert_close(out, torch.zeros_like(x), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not rdna3_nvfp4_support()[0], reason="Requires RDNA 3 and FlyDSL")
+@pytest.mark.parametrize("tokens", [3, 12, 13, 129, 513, 1537])
+@torch.inference_mode()
+def test_rdna_nvfp4_moe_reference(tokens):
+    """Compare all schedules against unpacked SwiGLU, including masked routes."""
+    from vllm.model_executor.layers.fused_moe.experts.rdna3_nvfp4.launch import (
+        moe_nvfp4,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.rdna3_nvfp4.workspace import (
+        workspace_plan,
+    )
+
+    experts, hidden, width, top_k = 9, 80, 48, 3
+    rng = torch.Generator(device="cpu").manual_seed(50)
+
+    def projection(n, k):
+        packed = torch.randint(
+            256, (experts, n, k // 2), dtype=torch.uint8, generator=rng
+        )
+        scales = torch.randint(
+            32, 57, (experts, n, k // 16), dtype=torch.uint8, generator=rng
+        )
+        factors = torch.randint(1, 5, (experts,), generator=rng).float() / 32
+        weights = break_fp4_bytes(packed.flatten(0, 1), torch.float32).view(
+            experts, n, k
+        )
+        blocks = scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
+        dense = (weights * blocks * factors[:, None, None]).bfloat16().float()
+        return packed.cuda(), scales.cuda(), factors.cuda(), dense
+
+    w1, s1, g1, gate_up = projection(2 * width, hidden)
+    w2, s2, g2, down = projection(hidden, width)
+    x = torch.randn(tokens, hidden, generator=rng).bfloat16()
+    ids = torch.randint(experts, (tokens, top_k), dtype=torch.int32, generator=rng)
+    ids[::7, 0] = -1
+    ids[::13, 1] = experts
+    ids[0] = -1
+    weights = torch.rand(tokens, top_k, generator=rng).softmax(1)
+    plan = workspace_plan(tokens, top_k, experts, hidden, width)
+    out = torch.empty_like(x, device="cuda")
+    buffers = [out.new_full(shape, float("nan")) for shape in plan.shapes]
+    moe_nvfp4(
+        x.cuda(), w1, w2, s1, s2, g1, g2, weights.cuda(), ids.cuda(), out, *buffers
+    )
+
+    parts = torch.zeros(tokens, top_k, hidden)
+    for expert in range(experts):
+        token, slot = (ids == expert).nonzero(as_tuple=True)
+        gate, up = (x[token].float() @ gate_up[expert].T).bfloat16().chunk(2, -1)
+        act = torch.nn.functional.silu(gate.float()).bfloat16() * up
+        values = act.float() @ down[expert].T
+        parts[token, slot] = (values * weights[token, slot, None]).bfloat16().float()
+    expected = parts.sum(1).bfloat16().float()
+    actual = out.cpu().float()
+    assert torch.equal(actual[0], expected[0])
+    # FP32 reduction order and SiLU approximations can cross BF16 rounding ties.
+    assert (actual - expected).norm() <= 1e-3 * expected.norm()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm NVFP4 emulation")
+@pytest.mark.parametrize("moe_backend", ["auto", "emulation", "cutlass"])
+def test_modelopt_per_token_nvfp4_backend(moe_backend: str) -> None:
+    """The oracle accepts emulation and rejects an incompatible explicit backend."""
+    moe = _nvfp4_moe_config(moe_backend)
     config = ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
     config.moe_activation_override = kNvfp4DynamicToken
     with set_current_vllm_config(VllmConfig()):
