@@ -227,19 +227,17 @@ async def finish_weight_update(
 ):
     """Finish the weight update; with a baseline, verify before committing."""
     client = engine_client(raw_request)
-    worker_checksums: list[dict[str, str]] | None = None
     with weight_operation_metrics().record("finish"):
         if baseline is None:
             await client.finish_weight_update()
         else:
-            worker_checksums = await client.collective_rpc(
-                "finish_weight_update", kwargs={"verify": True}
+            await client.collective_rpc(
+                "finish_weight_update", kwargs={"keep_incomplete": True}
             )
     content: dict[str, Any] = {"message": "Weight update finished"}
     matched = True
     if baseline is not None:
-        assert worker_checksums is not None
-        content |= _compare(_merge_weight_checksums(worker_checksums), baseline)
+        content |= _compare(await _weight_checksums(client), baseline)
         matched = content["match"]
         if matched:
             await client.collective_rpc("confirm_weight_update")
@@ -296,11 +294,11 @@ async def weight_checker(
     return JSONResponse(content=_compare(checksums, baseline))
 
 
-def _merge_weight_checksums(
-    per_worker: list[dict[str, str]],
+async def _weight_checksums(
+    client: EngineClient, model: WeightCheckerModel = "target"
 ) -> dict[str, str]:
     checksums: dict[str, str] = {}
-    for worker_checksums in per_worker:
+    for worker_checksums in await client.compute_weight_checksums(model):
         if duplicates := checksums.keys() & worker_checksums.keys():
             raise HTTPException(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
@@ -308,12 +306,6 @@ def _merge_weight_checksums(
             )
         checksums.update(worker_checksums)
     return checksums
-
-
-async def _weight_checksums(
-    client: EngineClient, model: WeightCheckerModel = "target"
-) -> dict[str, str]:
-    return _merge_weight_checksums(await client.compute_weight_checksums(model))
 
 
 def _compare(checksums: dict[str, str], baseline: dict[str, str]) -> dict[str, Any]:

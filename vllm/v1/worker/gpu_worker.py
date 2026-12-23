@@ -2050,12 +2050,11 @@ class Worker(WorkerBase):
         ):
             restore_quantized_lm_heads(draft_model, refresh=refresh)
 
-    def finish_weight_update(self, *, verify: bool = False) -> dict[str, str] | None:
+    def finish_weight_update(self, *, keep_incomplete: bool = False) -> None:
         """Finish the current weight update session.
 
-        When `verify` is True, keep the session's incomplete-update guard armed
-        until `confirm_weight_update` is called and return the post-update
-        checksums for the model updated by this session.
+        When `keep_incomplete` is True (target updates only), keep the target
+        incomplete-update guard armed until `confirm_weight_update` is called.
         """
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
@@ -2063,6 +2062,11 @@ class Worker(WorkerBase):
         if not self._weight_update_active:
             raise RuntimeError(
                 "finish_weight_update called without a matching start_weight_update."
+            )
+        if keep_incomplete and self._weight_update_is_draft:
+            raise RuntimeError(
+                "Baseline verification in finish_weight_update is only "
+                "supported for target weight updates."
             )
 
         with set_current_vllm_config(self.vllm_config):
@@ -2076,23 +2080,17 @@ class Worker(WorkerBase):
             finally:
                 self._weight_update_kv_cache_loan.close()
             self._end_weight_update(refresh=True)
-            if not verify:
+            if not keep_incomplete:
                 self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().
         if not self._weight_update_is_draft:
             self.model_runner.on_target_weights_replaced()
-        if not verify:
-            return None
-        model: WeightCheckerModel = (
-            "draft" if self._weight_update_is_draft else "target"
-        )
-        return self.compute_weight_checksums(model)
 
     def confirm_weight_update(self) -> None:
-        """Clear the finished session's incomplete-update guard after verification."""
+        """Clear the target incomplete-update guard after verification."""
         if not self._weight_update_active:
-            self._incomplete_weight_updates.discard(self._weight_update_is_draft)
+            self._incomplete_weight_updates.discard(False)
 
     def shutdown(self) -> None:
         if (model_runner := getattr(self, "model_runner", None)) is not None and (
