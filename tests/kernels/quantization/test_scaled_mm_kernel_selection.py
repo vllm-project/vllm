@@ -53,6 +53,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
 )
 from vllm.platforms import PlatformEnum, current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.utils.deep_gemm import is_deep_gemm_fp8_linear_requested
 
 pytestmark = pytest.mark.cpu_test
@@ -130,23 +131,41 @@ def test_fp8_linear_backend_override(platform_mock, _, monkeypatch, strict):
 
 
 @pytest.mark.parametrize(
-    ("dtype", "weight_quant_key", "expected"),
+    ("dtype", "weight_quant_key", "humming_version", "sm", "uses_humming"),
     [
-        (torch.float16, kFp8StaticChannelSym, MarlinFp8LinearKernel),
-        (torch.float16, kFp8StaticTensorSym, MarlinFp8LinearKernel),
-        (torch.float16, kFp8Static128BlockSym, HummingFp8LinearKernel),
-        (torch.bfloat16, kFp8StaticChannelSym, HummingFp8LinearKernel),
-        (torch.bfloat16, kFp8StaticTensorSym, HummingFp8LinearKernel),
+        (torch.float16, kFp8StaticChannelSym, "0.1.21.post1", 90, False),
+        (torch.float16, kFp8StaticTensorSym, "0.1.21.post1", 90, False),
+        (torch.float16, kFp8Static128BlockSym, "0.1.21.post1", 90, True),
+        (torch.bfloat16, kFp8StaticChannelSym, "0.1.21.post1", 90, True),
+        (torch.bfloat16, kFp8StaticTensorSym, "0.1.21.post1", 90, True),
+        (torch.float16, kFp8StaticChannelSym, "0.1.22", 75, True),
+        (torch.float16, kFp8StaticTensorSym, "0.1.22", 120, True),
+        (torch.float16, kFp8StaticChannelSym, "0.1.22", 103, False),
+        (torch.float16, kFp8StaticTensorSym, "0.1.22", 110, False),
+        (torch.bfloat16, kFp8StaticChannelSym, "0.1.22", 103, True),
     ],
 )
 @patch.object(MarlinFp8LinearKernel, "is_supported", return_value=(True, None))
 @patch.object(HummingFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.fp8.humming.current_platform")
+@patch("vllm.model_executor.kernels.linear.fp8.humming.version")
 @patch("vllm.model_executor.kernels.linear.current_platform")
 def test_w8a16_fp8_skips_humming_when_fp16_output_can_overflow(
-    platform_mock, _humming, _marlin, dtype, weight_quant_key, expected
+    platform_mock,
+    version_mock,
+    device_mock,
+    _humming,
+    _marlin,
+    dtype,
+    weight_quant_key,
+    humming_version,
+    sm,
+    uses_humming,
 ):
-    """Humming narrows to FP16 before it applies per-channel scales."""
+    """Skip Humming only where it narrows to FP16 before per-channel scales."""
     platform_mock._enum = PlatformEnum.CUDA
+    version_mock.return_value = humming_version
+    device_mock.get_device_capability.return_value = DeviceCapability(*divmod(sm, 10))
     config = Fp8LinearLayerConfig(
         weight_quant_key=weight_quant_key,
         activation_quant_key=kFp8DynamicTokenSym,
@@ -159,7 +178,7 @@ def test_w8a16_fp8_skips_humming_when_fp16_output_can_overflow(
         config, _POSSIBLE_WFP8A16_KERNELS, quantization="w8a16_fp8"
     )
 
-    assert kernel is expected
+    assert kernel is (HummingFp8LinearKernel if uses_humming else MarlinFp8LinearKernel)
 
 
 def test_is_supported_is_abstract():
