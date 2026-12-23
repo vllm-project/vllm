@@ -937,6 +937,7 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = self._reserve_prefill_lookahead(
                 request, request.num_computed_tokens, num_new_tokens
             )
+            num_new_tokens = self._concept_aligned_split(request, num_new_tokens)
 
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
@@ -1452,6 +1453,9 @@ class Scheduler(SchedulerInterface):
                     # num_prefill_lookahead of the prefill end.
                     num_new_tokens = self._reserve_prefill_lookahead(
                         request, num_computed_tokens, num_new_tokens
+                    )
+                    num_new_tokens = self._concept_aligned_split(
+                        request, num_new_tokens, computed=num_computed_tokens
                     )
 
                     if num_new_tokens == 0:
