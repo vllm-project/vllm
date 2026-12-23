@@ -2254,7 +2254,11 @@ async def test_decode_heartbeat_reaches_every_paired_prefill_worker(mode, role):
     """A renewal for a request still queued on D queries P's bootstrap first."""
     vllm_config = _make_worker_vllm_config(
         role,
-        kv_connector_extra_config={"kv_lease_duration": 30, "transfer_mode": mode},
+        kv_connector_extra_config={
+            "kv_lease_duration": 30,
+            "transfer_mode": mode,
+            "allowed_bootstrap_servers": ["http://prefill:8998"],
+        },
     )
     # P TP=2 serves this D TP=1 worker from both of its ranks.
     workers = {
@@ -3903,6 +3907,34 @@ def test_config_sources_and_scope():
         cfg.device_name = "other"
     with pytest.raises(TypeError):
         operator.setitem(cfg.sources, "device_name", ())
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (["http://Bootstrap.Example:8998/"], ("http://bootstrap.example:8998",)),
+        (["http://192.168.1.20:8998"], ("http://192.168.1.20:8998",)),
+        ([], ()),
+    ],
+)
+def test_config_allowed_bootstrap_servers(value, expected):
+    cfg, _ = _resolve_settings({"allowed_bootstrap_servers": value})
+    assert cfg.allowed_bootstrap_servers == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://user:password@bootstrap.example:8998",
+        "https://bootstrap.example:8998",
+        "http://bootstrap.example:8998/query",
+        "http://bootstrap.example:8998?next=elsewhere",
+        "http://bootstrap.example:bad-port",
+    ],
+)
+def test_config_rejects_invalid_allowed_bootstrap_server(value):
+    with pytest.raises(ValueError, match="bootstrap"):
+        _resolve_settings({"allowed_bootstrap_servers": [value]})
 
 
 @pytest.mark.parametrize("value,expected", [(True, 1.0), ("30", 30.0), (2.5, 2.5)])

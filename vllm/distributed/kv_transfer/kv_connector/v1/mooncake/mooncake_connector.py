@@ -55,6 +55,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     MooncakeConnectorConfig,
     PeermemEnvObservation,
+    normalize_bootstrap_origin,
     only_restores_canonical_kv,
     resolve_connector_config,
     resolve_worker_config,
@@ -3022,11 +3023,17 @@ class MooncakeConnectorWorker:
             logger.debug("pulling kv_caches for %s finished", ok_reqs)
 
     async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str):
-        url = remote_bootstrap_addr + "/query"
         max_attempts = _BOOTSTRAP_MAX_ATTEMPTS
         try:
+            origin = normalize_bootstrap_origin(remote_bootstrap_addr)
+            if origin not in self.worker_config.allowed_bootstrap_servers:
+                raise ValueError(
+                    "Mooncake bootstrap server is not in the configured allowlist"
+                )
+            url = origin + "/query"
             async with httpx.AsyncClient(
-                timeout=self.worker_config.connector_timeout
+                timeout=self.worker_config.connector_timeout,
+                follow_redirects=False,
             ) as client:
                 retry_delay = 0.1
                 for attempt in range(1, max_attempts + 1):
