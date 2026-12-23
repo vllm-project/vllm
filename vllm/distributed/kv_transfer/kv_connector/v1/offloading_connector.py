@@ -194,7 +194,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         manager = self._kv_cache_manager
         if manager is None or manager.reclaim_blocks is not None:
             return None
-        return manager.block_pool.get_num_free_blocks()
+        return manager.get_num_free_blocks()
 
     def _max_loadable_tokens(
         self, request: "Request", num_computed_tokens: int

@@ -3377,7 +3377,9 @@ def _report_jobs(scheduler, output, job_ids: set[int], *, fatal: bool = False) -
 class RecordingLRUCachePolicy(LRUCachePolicy):
     """LRU that records each chunk leaving or rejoining the eviction order."""
 
-    transitions: list[str] = []
+    def __init__(self, cache_capacity: int):
+        super().__init__(cache_capacity)
+        self.transitions: list[str] = []
 
     def mark_non_evictable(self, key: OffloadKey) -> None:
         super().mark_non_evictable(key)
@@ -3397,8 +3399,6 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
     )
-    transitions: list[str] = []
-    monkeypatch.setattr(RecordingLRUCachePolicy, "transitions", transitions)
     model = tmp_path / "model"
     OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
     scheduler, manager = _make_tiering_engine_scheduler(
@@ -3408,6 +3408,10 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
         eviction_policy="RecordingLRUCachePolicy",
         cache_policy_module_path=__name__,
     )
+
+    policy = manager.primary_tier._policy
+    assert isinstance(policy, RecordingLRUCachePolicy)
+    transitions = policy.transitions
 
     def schedule() -> tuple[SchedulerOutput, tuple[int, int]]:
         transitions.clear()
@@ -3475,8 +3479,6 @@ def test_waiting_secondary_hit_is_promoted_then_not_pinned(tmp_path, monkeypatch
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
     )
-    transitions: list[str] = []
-    monkeypatch.setattr(RecordingLRUCachePolicy, "transitions", transitions)
     model = tmp_path / "model"
     OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
     scheduler, manager = _make_tiering_engine_scheduler(
@@ -3486,6 +3488,10 @@ def test_waiting_secondary_hit_is_promoted_then_not_pinned(tmp_path, monkeypatch
         eviction_policy="RecordingLRUCachePolicy",
         cache_policy_module_path=__name__,
     )
+
+    policy = manager.primary_tier._policy
+    assert isinstance(policy, RecordingLRUCachePolicy)
+    transitions = policy.transitions
 
     def schedule() -> tuple[SchedulerOutput, tuple[int, int]]:
         transitions.clear()
@@ -3531,8 +3537,6 @@ def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
     )
-    transitions: list[str] = []
-    monkeypatch.setattr(RecordingLRUCachePolicy, "transitions", transitions)
     model = tmp_path / "model"
     OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
     vllm_config = create_vllm_config(
@@ -3567,6 +3571,10 @@ def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
     assert offloading.connector_scheduler is not None
     manager = offloading.connector_scheduler.manager
     assert isinstance(manager, TieringOffloadingManager)
+
+    policy = manager.primary_tier._policy
+    assert isinstance(policy, RecordingLRUCachePolicy)
+    transitions = policy.transitions
 
     def schedule() -> tuple[SchedulerOutput, tuple[int, int]]:
         transitions.clear()

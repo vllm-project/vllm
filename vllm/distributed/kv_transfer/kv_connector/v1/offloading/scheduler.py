@@ -1204,10 +1204,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         Returns the hit count once the committed set is readable, None while
         pending, and 0 if nothing can be committed. A readable hit whose
-        full-attention blocks, less one per group for a trimmed tail, exceed
-        `num_free_gpu_blocks` is returned uncommitted: its GPU allocation
-        fails, so the request keeps its place without pinning. An unreadable
-        one is committed, so its promotion starts while the request waits.
+        full-attention blocks exceed `num_free_gpu_blocks` is returned
+        uncommitted: its GPU allocation fails, so the request keeps its place
+        without pinning. An unreadable one is committed, so its promotion
+        starts while the request waits.
         """
         inputs = req_status.load_plan_inputs(max_num_new_tokens)
         plan = req_status.committed_plan
@@ -1223,6 +1223,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if num_free_gpu_blocks is not None:
             start = req_status.num_locally_computed_tokens
             end = start + num_hit_tokens
+            # One block of slack per group keeps this a lower bound, as the
+            # scheduler may round the accepted hit down to a block.
             min_new_blocks = sum(
                 cdiv(end, group.tokens_per_block) - start // group.tokens_per_block - 1
                 for group in self.config.kv_group_configs
