@@ -28,7 +28,8 @@ use crate::error::{Error, Result, invalid_messages};
 use crate::event::AssistantContentBlock;
 use crate::reasoning::ReasoningControl;
 use crate::request::{
-    ChatContent, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, ResolvedToolContext,
+    ChatContent, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, OperatorRole,
+    ResolvedToolContext,
 };
 
 const SYSTEM_START_DATE_ENV: &str = "VLLM_SYSTEM_START_DATE";
@@ -281,13 +282,37 @@ impl HarmonyChatRenderer {
                 }
             }
             // Python keeps the instructions of a later developer message only
-            // outside system-instructions mode and drops its tools; Rust keeps both.
-            ChatMessage::Developer { content, tools } => {
-                let instructions = instruction_text(tool_context, content)?;
-                let tools = tools.iter().flatten().collect::<Vec<_>>();
-                if instructions.is_none() && tools.is_empty() {
+            // outside system-instructions mode; Rust keeps them in both.
+            ChatMessage::Developer { content } => {
+                let Some(instructions) = instruction_text(tool_context, content)? else {
                     return Ok(());
+                };
+                out.message(
+                    Header::Role("developer"),
+                    [developer_text(Some(&instructions), &[]).as_str()],
+                )
+            }
+            // A tool declaration is a developer message with a tools section,
+            // and its text is that message's instructions. System text in
+            // system-instructions mode is a system message before it, as
+            // without the tools. Python drops the tools of a later message.
+            ChatMessage::ToolDeclaration { tools, text } => {
+                let mut instructions = match text {
+                    Some(text) => instruction_text(tool_context, &text.content)?,
+                    None => None,
+                };
+                if self.options.use_system_instructions
+                    && text.as_ref().is_some_and(|text| text.role == OperatorRole::System)
+                    && let Some(instructions) = instructions.take()
+                {
+                    out.message(
+                        Header::Role("system"),
+                        [self
+                            .system_message_text(Some(&instructions), "medium", conversation)
+                            .as_str()],
+                    )?;
                 }
+                let tools = tools.iter().collect::<Vec<_>>();
                 out.message(
                     Header::Role("developer"),
                     [developer_text(instructions.as_deref(), &tools).as_str()],
@@ -467,14 +492,17 @@ fn peel_leading_instructions<'a>(
     };
 
     match first {
-        ChatMessage::System { content } => Ok((
+        ChatMessage::System { content } | ChatMessage::Developer { content } => Ok((
             instruction_text(tool_context, content)?,
             None,
             &messages[1..],
         )),
-        ChatMessage::Developer { content, tools } => Ok((
-            instruction_text(tool_context, content)?,
-            tools.as_deref(),
+        ChatMessage::ToolDeclaration { tools, text } => Ok((
+            match text {
+                Some(text) => instruction_text(tool_context, &text.content)?,
+                None => None,
+            },
+            Some(tools.as_slice()),
             &messages[1..],
         )),
         ChatMessage::User { .. }

@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, error, info};
-use vllm_chat::multimodal::MultimodalInput;
+use vllm_chat::multimodal::{MultimodalInput, RawMedia};
 use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_llm::FinishReason;
 use vllm_text::{
@@ -74,7 +74,7 @@ pub async fn generate(
         }
         media.preprocessed = features;
     }
-    media.raw = body.content_parts.take().unwrap_or_default();
+    media.raw = RawMedia::Unexpanded(body.content_parts.take().unwrap_or_default());
     let has_content_parts = !media.raw.is_empty();
     let mm_cache = state.chat.mm_cache_pins();
     let mm_features = state
