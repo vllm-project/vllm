@@ -71,11 +71,6 @@ class All2AllManagerBase:
 
         self.support_fault_tolerance = False
 
-    def _get_tcp_store_group(self) -> StatelessProcessGroup:
-        # NixlEP and Mooncake managers always create one in __init__
-        assert self.tcp_store_group is not None
-        return self.tcp_store_group
-
     def get_handle(self, kwargs):
         # get a handle for the all2all communication,
         # based on the kwargs.

@@ -34,6 +34,8 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
     _lock = threading.RLock()
     _mask: torch.Tensor | None = None
     _last_mask: torch.Tensor | None = None
+    # Always set in __init__, never None for this manager
+    tcp_store_group: StatelessProcessGroup
 
     def __init__(self, cpu_group, tcp_store_group=None):
         if tcp_store_group is None:
@@ -78,7 +80,7 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
         )
         buffer = Buffer.create_elastic(
             rank=self.rank,
-            tcp_store_group=self._get_tcp_store_group().store,
+            tcp_store_group=self.tcp_store_group.store,
         )
         buffer.update_memory_buffers(
             num_ranks=max_num_ep_ranks,
@@ -100,7 +102,7 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
         if ep_size <= state.connected_ep_size:
             return
 
-        state.buffer.set_tcp_store_group(self._get_tcp_store_group().store)
+        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
         ranks_to_connect = list(range(state.connected_ep_size, ep_size))
         state.buffer.connect_ranks(ranks_to_connect, activate=make_active)
         state.connected_ep_size = ep_size
@@ -113,7 +115,7 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
         if ep_size >= state.connected_ep_size:
             return
 
-        state.buffer.set_tcp_store_group(self._get_tcp_store_group().store)
+        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
         ranks_to_disconnect = list(range(ep_size, state.connected_ep_size))
         state.buffer.disconnect_ranks(ranks_to_disconnect)
         state.connected_ep_size = ep_size
@@ -122,7 +124,7 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
     def _unmask_connected_ranks(self, target_ep_size: int) -> None:
         assert MooncakeEPAll2AllManager._buffer is not None
         state = MooncakeEPAll2AllManager._buffer
-        state.buffer.set_tcp_store_group(self._get_tcp_store_group().store)
+        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
         if target_ep_size <= state.active_ep_size:
             return
         assert state.connected_ep_size >= target_ep_size
