@@ -8,7 +8,6 @@ from pydantic import Field
 from vllm import envs
 from vllm.config import utils as config_utils
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
-from vllm.config.pooler import TOK_POOLING_TYPES
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -1134,42 +1133,6 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
         if vllm_config.cache_config.enable_prefix_caching:
             logger.info("HRM-Text: disabling prefix caching (non-causal prefill).")
             vllm_config.cache_config.enable_prefix_caching = False
-
-
-PACKED_ENCODER_TYPES = {"deberta", "deberta-v2"}
-
-
-class TransformersPoolingConfig(VerifyAndUpdateConfig):
-    @staticmethod
-    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        from vllm.config.compilation import CompilationMode, CUDAGraphMode
-
-        text_config = vllm_config.model_config.hf_text_config
-        if text_config.model_type not in PACKED_ENCODER_TYPES:
-            return
-        parallel = vllm_config.parallel_config
-        if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
-            raise NotImplementedError(
-                "Packed encoders require tensor_parallel_size=1 and "
-                "pipeline_parallel_size=1."
-            )
-        # Grouping depends on full prompt boundaries, not just the token count.
-        vllm_config.compilation_config.mode = CompilationMode.NONE
-        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-        vllm_config.cache_config.enable_prefix_caching = False
-        vllm_config.scheduler_config.enable_chunked_prefill = False
-
-    @staticmethod
-    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        sources = model_config._pooler_config_sources
-        pooling = getattr(model_config.hf_config, "default_tok_pooling_type", None)
-        if (
-            sources.get("tok_pooling_type") == "model_default"
-            and pooling in TOK_POOLING_TYPES
-        ):
-            assert model_config.pooler_config is not None
-            model_config.pooler_config.tok_pooling_type = pooling
-            sources["tok_pooling_type"] = "hf_config"
 
 
 class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
@@ -2424,8 +2387,6 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
-    "TransformersEmbeddingModel": TransformersPoolingConfig,
-    "TransformersForTokenClassification": TransformersPoolingConfig,
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,

@@ -806,6 +806,9 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
         },
         max_model_len=4096,
     ),
+    "DebertaV2ForSequenceClassification": _HfExamplesInfo(
+        "cross-encoder/nli-deberta-v3-base"
+    ),
     "GPT2ForSequenceClassification": _HfExamplesInfo(
         "vllm/sentiment-polish-gpt2-small"
     ),

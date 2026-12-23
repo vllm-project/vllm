@@ -10,12 +10,35 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from vllm.config import VllmConfig
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.config.utils import getattr_iter
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.model_executor.models.config import PACKED_ENCODER_TYPES
 from vllm.model_executor.models.transformers.base import Base
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+
+PACKED_ENCODER_TYPES = {"deberta", "deberta-v2"}
+
+
+def configure_packed_encoder(vllm_config: VllmConfig) -> None:
+    model = vllm_config.model_config
+    if (
+        model.is_multimodal_model
+        or model.hf_text_config.model_type not in PACKED_ENCODER_TYPES
+    ):
+        return
+    parallel = vllm_config.parallel_config
+    if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+        raise NotImplementedError(
+            "Packed encoders require tensor_parallel_size=1 and "
+            "pipeline_parallel_size=1."
+        )
+    # Grouping depends on full prompt boundaries, not just the token count.
+    vllm_config.compilation_config.mode = CompilationMode.NONE
+    vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    vllm_config.cache_config.enable_prefix_caching = False
+    vllm_config.scheduler_config.enable_chunked_prefill = False
 
 
 class PackedSequences:

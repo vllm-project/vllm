@@ -878,6 +878,11 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     "LlamaModel": ("transformers", "TransformersEmbeddingModel"),
     "MistralModel": ("transformers", "TransformersEmbeddingModel"),
     "Qwen2Model": ("transformers", "TransformersEmbeddingModel"),
+    # Sequence classification models
+    "DebertaV2ForSequenceClassification": (
+        "transformers",
+        "TransformersForSequenceClassification",
+    ),
     # Token classification models
     "Gliner2ForSchemaExtraction": (
         "transformers",

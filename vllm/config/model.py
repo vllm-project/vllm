@@ -816,13 +816,15 @@ class ModelConfig:
             and not model_info.supports_multimodal
             and self.using_transformers_backend()
         ):
-            from vllm.model_executor.models.transformers.utils import (
-                get_default_seq_pooling_type,
+            from vllm.model_executor.models.transformers.pooling import (
+                get_default_pooling_types,
             )
 
-            seq_pooling_type = get_default_seq_pooling_type(self)
+            seq, tok = get_default_pooling_types(
+                self, model_info.default_tok_pooling_type
+            )
             self._model_info = replace(
-                model_info, default_seq_pooling_type=seq_pooling_type
+                model_info, default_seq_pooling_type=seq, default_tok_pooling_type=tok
             )
 
         # Set default tokenizer modes based on model architecture
@@ -1232,22 +1234,17 @@ class ModelConfig:
     def _get_transformers_backend_cls(self) -> str:
         """Determine which Transformers modeling backend class will be used if
         `model_impl` is set to `transformers` or `auto`."""
-        # A pooling checkpoint can alias a different task or nest a text-only encoder.
-        info = getattr(self, "_model_info", None)
-        if info is not None and info.is_pooling_model and not self.is_submodel_config:
-            arch = info.architecture
-            multimodal = info.supports_multimodal
-        else:
-            arch = self.architectures[0] if self.architectures else ""
-            multimodal = self.hf_config is not self.hf_text_config
-
         cls = "Transformers"
-        cls += "MultiModal" if multimodal else ""
+        # If 'hf_config is not hf_text_config' it's a nested config, i.e. multimodal
+        cls += "MultiModal" if self.hf_config is not self.hf_text_config else ""
         cls += "MoE" if self.is_moe else ""
         # Check if the architecture we're wrapping has defaults
         runner = None
         task = None
-        if defaults := try_match_architecture_defaults(arch):
+        # architectures is empty for with_hf_config() submodel views.
+        if self.architectures and (
+            defaults := try_match_architecture_defaults(self.architectures[0])
+        ):
             _, (runner, task) = defaults
         # User specified value take precedence
         if self.runner != "auto":
@@ -1258,9 +1255,9 @@ class ModelConfig:
         if runner == "pooling" and task in {"embed", "classify"}:
             if task == "embed":
                 cls += "EmbeddingModel"
-            elif is_token_classification(arch):
+            elif self.architectures[0].endswith("ForTokenClassification"):
                 cls += "ForTokenClassification"
-            else:
+            elif task == "classify":
                 cls += "ForSequenceClassification"
         elif cls == "TransformersMultiModal" and processor_has_attr(
             self.model,
@@ -1277,6 +1274,11 @@ class ModelConfig:
     def using_transformers_backend(self) -> bool:
         """Check if the model is using the Transformers modeling backend class."""
         used_cls = self._model_info.architecture
+        # Pooling aliases need not have the task suffix of their resolved class.
+        if self._model_info.is_pooling_model and not self.is_submodel_config:
+            from vllm.model_executor.models.registry import _TRANSFORMERS_BACKEND_MODELS
+
+            return used_cls in _TRANSFORMERS_BACKEND_MODELS
         transformers_backend_cls = self._get_transformers_backend_cls()
         return used_cls == transformers_backend_cls
 
@@ -1710,8 +1712,6 @@ class ModelConfig:
         )
 
         cls = MODELS_CONFIG_MAP.get(architecture, None)
-        if cls is None and self.using_transformers_backend():
-            cls = MODELS_CONFIG_MAP.get(self._model_info.architecture, None)
         if cls is not None:
             cls.verify_and_update_model_config(self)
 
@@ -2242,10 +2242,10 @@ class ModelConfig:
                     f"Supported tasks: {supported_tasks}"
                 )
 
-        if "token_classify" in supported_tasks and any(
-            is_token_classification(arch) for arch in self.architectures
-        ):
-            return "token_classify"
+        if "token_classify" in supported_tasks:
+            for architecture in self.architectures:
+                if "ForTokenClassification" in architecture:
+                    return "token_classify"
 
         priority: list[PoolingTask] = [
             "embed&token_classify",
@@ -2699,10 +2699,6 @@ def try_match_architecture_defaults(
             return suffix, (default_runner_type, default_convert_type)
 
     return None
-
-
-def is_token_classification(architecture: str) -> bool:
-    return architecture.endswith("ForTokenClassification")
 
 
 _STR_DTYPE_TO_TORCH_DTYPE = {
