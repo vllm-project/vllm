@@ -598,6 +598,10 @@ def dequantize_to_dtype(
     Supports both 2D and 3D inputs:
     - 2D: [m, packed_k] -> [m, k]
     - 3D: [dim0, m, packed_k] -> [dim0, m, k]
+
+    For 3D weights with `swizzle=True`, the block scales in `tensor_sf` must be
+    padded independently for each batch to multiples of 128 rows and 4 columns
+    before swizzling.
     """
     # Two fp4 values are packed into one uint8.
     assert tensor_fp4.dtype == torch.uint8
