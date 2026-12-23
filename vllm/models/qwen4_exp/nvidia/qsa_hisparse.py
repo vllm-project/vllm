@@ -38,6 +38,7 @@ from .ops.qsa_nvfp4 import (
 from .qsa_metadata import (
     QSAPagedInput,
     QSAPagedRows,
+    Qwen4ExpQSAFlashInferPrefillMetadata,
     Qwen4ExpQSANvidiaMetadata,
     Qwen4ExpQSANvidiaMetadataBuilder,
 )
@@ -294,7 +295,9 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
                 seq_lens=seq_lens[num_decodes:],
                 num_decodes=0,
                 num_decode_tokens=0,
-                flashinfer_prefill=flashinfer,
+                flashinfer_prefill=_bounded_prefill(
+                    flashinfer, prefill.plan.block_table.shape[1] * block_size
+                ),
                 nvfp4_primts=(
                     self._build_primts(cm, num_decodes, num_decode_tokens)
                     if num_decodes
@@ -330,7 +333,15 @@ def hisparse_decode_paged_cache(
     return owner.impl.kv_view(cache.hot_unit_pages()), cache.hot_unit_indices
 
 
-def _paged_input(
+def _bounded_prefill(
+    prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None, kv_len: int
+) -> Qwen4ExpQSAFlashInferPrefillMetadata | None:
+    if prefill is not None and kv_len < prefill.max_seq_len_kv:
+        return replace(prefill, max_seq_len_kv=kv_len)
+    return prefill
+
+
+def _resident_input(
     metadata: QSAPagedInput,
     block_table: torch.Tensor,
     page_size: int,
@@ -340,16 +351,13 @@ def _paged_input(
     primts = metadata.nvfp4_primts
     if primts is not None and kv_len < primts.max_seq_len:
         primts = replace(primts, max_seq_len=kv_len)
-    prefill = metadata.flashinfer_prefill
-    if prefill is not None and kv_len < prefill.max_seq_len_kv:
-        prefill = replace(prefill, max_seq_len_kv=kv_len)
     return QSAPagedInput(
         block_table=block_table,
         seq_lens=metadata.seq_lens,
         num_decodes=metadata.num_decodes,
         num_decode_tokens=metadata.num_decode_tokens,
         nvfp4_primts=primts,
-        flashinfer_prefill=prefill,
+        flashinfer_prefill=_bounded_prefill(metadata.flashinfer_prefill, kv_len),
     )
 
 
@@ -364,15 +372,11 @@ def hisparse_qsa_inputs(
     ):
         if source is KVSource.STAGED:
             assert metadata.staged_input is not None
-            kv, table, req_ids = group.stage_prefill_rows(0, metadata.hisparse_prefill)
-            yield (
-                replace(rows[span], token_to_req=req_ids),
-                kv,
-                _paged_input(metadata.staged_input, table, kv.shape[1]),
-            )
+            kv, _, req_ids = group.stage_prefill_rows(0, metadata.hisparse_prefill)
+            yield replace(rows[span], token_to_req=req_ids), kv, metadata.staged_input
         elif source is KVSource.DEVICE:
             kv, table = group.cache(0).device_pages(metadata.num_reqs)
-            yield rows, kv, _paged_input(metadata, table, kv.shape[1])
+            yield rows, kv, _resident_input(metadata, table, kv.shape[1])
         else:
             pages = group.cache(0).hot_unit_pages()
             decode = rows[span]

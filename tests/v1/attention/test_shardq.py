@@ -731,16 +731,21 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                     is mixed_metadata.hisparse_prefill.req_ids
                 )
                 full_chunks = fp8_metadata.prefill.chunks
-                full_by_start = {chunk.req_start_idx: chunk for chunk in full_chunks}
+                local_ids = mixed_metadata.shardq.local_token_ids_cpu
+                assert local_ids is not None
+                full_ids = local_ids + mixed_metadata.shardq.num_decode_tokens
                 covered = 0
                 for chunk in local_fp8.prefill.chunks:
                     start, stop = chunk.tokens_slice.start, chunk.tokens_slice.stop
                     assert 0 <= start < stop <= local_fp8.num_prefill_tokens
                     covered += stop - start
-                    full_chunk = full_by_start[chunk.req_start_idx]
-                    torch.testing.assert_close(
-                        chunk.block_table, full_chunk.block_table
+                    full_chunk = next(
+                        c
+                        for c in full_chunks
+                        if c.tokens_slice.start <= full_ids[start] < c.tokens_slice.stop
                     )
+                    assert full_ids[stop - 1] < full_chunk.tokens_slice.stop
+                    assert chunk.block_table is full_chunk.block_table
                     torch.testing.assert_close(
                         chunk.workspace_starts, full_chunk.workspace_starts
                     )

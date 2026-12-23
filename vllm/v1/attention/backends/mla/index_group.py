@@ -3,14 +3,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.utils.torch_utils import current_stream
@@ -67,15 +66,6 @@ class HiSparsePrefill:
         )
         req_ids = prefill_req_ids - num_decodes if num_decodes else prefill_req_ids
         return cls(plan, req_ids)
-
-
-class FP8PrefillChunk(Protocol):
-    req_start_idx: int
-    workspace_starts: torch.Tensor
-    chunk_tot_seqlen: int
-
-
-_Chunk = TypeVar("_Chunk", bound=FP8PrefillChunk)
 
 
 def _select_rows(tensor: torch.Tensor, rows: slice) -> torch.Tensor:
@@ -245,8 +235,6 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
 
     caches: list[HiSparseCacheHandle] = field(default_factory=list)
     hisparse_group: Any | None = None
-    prefill_stream: torch.Stream | None = None
-    prefill_ready_events: list[torch.Event] = field(default_factory=list)
 
     def _current_stream(self) -> Any:
         return torch.accelerator.current_stream()
@@ -263,8 +251,6 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         assert row_width is not None
         assert kv_cache_dtype is not None
         layer_index = super().register_layer()
-        if self.prefill_stream is None:
-            self.prefill_stream = torch.Stream(device=self.logical_topk_indices.device)
         if kv_cache_dtype == "fp8_ds_mla":
             kv_dtype = torch.uint8
         else:
@@ -285,7 +271,6 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         assert cache is not None
         self.caches.append(cache)
         cache.index_group_caches = self.caches
-        self.prefill_ready_events.append(torch.Event())
         return layer_index
 
     def cache(self, layer_index: int) -> HiSparseCacheHandle:
@@ -394,51 +379,6 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         assert prefill is not None
         kv = self.cache(layer_index).stage_prefill_rows(prefill.plan)
         return kv, prefill.plan.block_table, prefill.req_ids
-
-    def prefetch_fp8_kv(
-        self,
-        layer_index: int,
-        plan: HiSparsePrefillStagingPlan,
-        workspace: torch.Tensor,
-        chunks: Sequence[_Chunk],
-    ) -> Iterator[tuple[_Chunk, torch.Tensor]]:
-        """Start the first gather now and wait only when its KV is consumed."""
-        cache = self.cache(layer_index)
-        device_cache, host_cache = cache.prefill_sources(plan)
-        stream = self.prefill_stream
-        ready = self.prefill_ready_events[layer_index]
-        assert stream is not None and plan.gpu_row_ids is not None
-
-        def gather(chunk: FP8PrefillChunk) -> torch.Tensor:
-            start = chunk.req_start_idx
-            size = len(chunk.workspace_starts)
-            dst = workspace[: chunk.chunk_tot_seqlen]
-            stream.wait_stream(self._current_stream())
-            with stream:
-                ops.cp_gather_and_upconvert_fp8_kv_cache(
-                    device_cache,
-                    dst,
-                    plan.block_table[start : start + size],
-                    chunk.workspace_starts,
-                    size,
-                    host_cache=host_cache,
-                    host_row_ids=plan.row_ids,
-                    device_row_ids=plan.gpu_row_ids,
-                )
-                ready.record(stream)
-            return dst
-
-        first = gather(chunks[0])
-
-        def consume() -> Iterator[tuple[_Chunk, torch.Tensor]]:
-            # All chunks reuse the same workspace. Queue the next gather
-            # only after the caller has enqueued the previous attention.
-            for i, chunk in enumerate(chunks):
-                kv = first if i == 0 else gather(chunk)
-                ready.wait()
-                yield chunk, kv
-
-        return consume()
 
 
 class SparseMLAIndexGroupBuilder:

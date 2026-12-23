@@ -919,31 +919,23 @@ class HiSparseRuntime:
 
     def gather_prefill_cache(
         self,
-        kv_cache: torch.Tensor,
         plan: HiSparsePrefillStagingPlan,
         device_cache: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Gather this runtime's host cache using a shared staging plan."""
-        if kv_cache.shape[1] != plan.block_size:
-            raise ValueError(
-                f"HiSparse staging block size {plan.block_size} does not match "
-                f"the KV cache block size {kv_cache.shape[1]}."
-            )
-        row_width = kv_cache.shape[-1]
-
         num_blocks = plan.row_ids.shape[1] // plan.block_size
         min_blocks = cdiv(_MIN_STAGED_PREFILL_KV_ROWS, plan.block_size)
         staged = torch.empty(
-            (max(num_blocks, min_blocks), plan.block_size, row_width),
-            dtype=kv_cache.dtype,
+            (max(num_blocks, min_blocks), plan.block_size, self.row_width),
+            dtype=self.kv_dtype,
             device=plan.block_table.device,
         )[:num_blocks]
         if plan.gpu_row_ids is not None and device_cache is not None:
             self.backend.gather_device_rows(
-                device_cache, staged.view(-1, row_width), plan.gpu_row_ids[0]
+                device_cache, staged.view(-1, self.row_width), plan.gpu_row_ids[0]
             )
         self.cache_ops.hisparse_gather_plan(
-            kv_cache.view(-1, row_width),
+            self.host_cache,
             staged,
             plan.row_ids,
             plan.dst_rows,
@@ -1428,12 +1420,10 @@ class HiSparseCacheHandle:
         return self.view.cache, self.runtime.host_cache
 
     def stage_prefill_rows(self, plan: HiSparsePrefillStagingPlan) -> torch.Tensor:
+        device = None
         if self.view is not None and self.block_table is not None:
-            device, host = self.prefill_sources(plan)
-        else:
-            device, host = None, self.runtime.host_cache
-        rows = host.view(-1, plan.block_size, self.runtime.row_width)
-        return self.runtime.gather_prefill_cache(rows, plan, device_cache=device)
+            device, _ = self.prefill_sources(plan)
+        return self.runtime.gather_prefill_cache(plan, device_cache=device)
 
     def resolve_residency(
         self,
