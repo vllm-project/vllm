@@ -34,7 +34,10 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
-from vllm.model_executor.layers.fused_moe.prepare_finalize import naive_dp_ep
+from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+    flashinfer_nvlink_one_sided,
+    naive_dp_ep,
+)
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
@@ -42,6 +45,7 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
+from vllm.model_executor.layers.fused_moe.utils import restore_dispatched_scale_layout
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptMixedPrecisionConfig,
@@ -134,8 +138,9 @@ def dispatch_tokens(
 def quantize_for_dispatch(
     kernel: mk.FusedMoEKernel, x: torch.Tensor
 ) -> tuple[torch.Tensor, list[torch.Tensor] | None, torch.Tensor | None]:
-    """The all-gather transport's prepare up to its collective: `x` quantized
-    as the experts take it, and the scales to gather with it."""
+    """The transport's prepare up to its collective: `x` quantized as the
+    experts take it (as both the all-gather and the one-sided all-to-all
+    quantize it), and the scales to gather with it."""
     experts = kernel.fused_experts
     assert isinstance(experts, mk.FusedMoEExpertsModular)
     return naive_dp_ep._quantize_and_setup_dispatch(
@@ -143,35 +148,60 @@ def quantize_for_dispatch(
     )
 
 
-def gather_dispatch(
+def dispatch_quantized(
     kernel: mk.FusedMoEKernel,
     x: torch.Tensor,
     quantized: tuple[torch.Tensor, list[torch.Tensor] | None, torch.Tensor | None],
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
 ) -> DispatchedTokens:
-    """The rest of the all-gather transport's prepare: gather the output of
+    """The rest of the transport's prepare: send the output of
     `quantize_for_dispatch` and the routing (no LoRA, no DBO, weights after)."""
     experts = kernel.fused_experts
     assert isinstance(experts, mk.FusedMoEExpertsModular)
+    prepare_finalize = kernel.prepare_finalize
     a1q, scales, a1q_scale = quantized
-    # The group as the transport's prepare looks it up.
-    gathered = naive_dp_ep.get_ep_group().dispatch(
-        a1q,
-        topk_weights,
-        topk_ids,
-        is_sequence_parallel=False,
-        extra_tensors=scales,
-    )
-    if scales is None:
-        assert len(gathered) == 3
-        a1q, topk_weights, topk_ids = gathered
-    else:
-        assert len(gathered) == 4
-        a1q, topk_weights, topk_ids, extras = gathered
-        a1q_scale = naive_dp_ep._unwrap_scale_and_prepare_for_moe(
-            list(extras), experts.quant_config
+    if isinstance(
+        prepare_finalize,
+        flashinfer_nvlink_one_sided.FlashInferNVLinkOneSidedPrepareAndFinalize,
+    ):
+        sizes = flashinfer_nvlink_one_sided.get_local_sizes()
+        received = prepare_finalize.all2all_manager.get_communication().dispatch(
+            a1q,
+            topk_ids,
+            topk_weights,
+            hidden_states_scale=a1q_scale,
+            runtime_max_tokens_per_rank=a1q.size(0) if sizes is None else max(sizes),
         )
+        a1q, a1q_scale = received.hidden_states, received.hidden_states_scale
+        topk_weights, topk_ids = received.topk_weights, received.topk_ids
+        if a1q_scale is not None:
+            width = a1q_scale.size(-1)
+            a1q_scale = restore_dispatched_scale_layout(
+                a1q_scale.view(-1, width),
+                experts.quant_config.quant_dtype,
+                experts.quant_config.is_scale_swizzled,
+            )
+            assert a1q_scale is not None
+            a1q_scale = a1q_scale.view(-1, width)
+    else:
+        # The group as the transport's prepare looks it up.
+        gathered = naive_dp_ep.get_ep_group().dispatch(
+            a1q,
+            topk_weights,
+            topk_ids,
+            is_sequence_parallel=False,
+            extra_tensors=scales,
+        )
+        if scales is None:
+            assert len(gathered) == 3
+            a1q, topk_weights, topk_ids = gathered
+        else:
+            assert len(gathered) == 4
+            a1q, topk_weights, topk_ids, extras = gathered
+            a1q_scale = naive_dp_ep._unwrap_scale_and_prepare_for_moe(
+                list(extras), experts.quant_config
+            )
     return DispatchedTokens(
         a1q,
         a1q_scale,
