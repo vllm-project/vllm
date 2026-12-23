@@ -586,7 +586,7 @@ class KVCacheCoordinator(ABC):
             self._cache_snapshot(request, pos)
 
     def _cache_snapshot(self, request: Request, pos: int) -> None:
-        """Index the prefix and attach any newly cached optional blocks."""
+        """Index the prefix, or refill its missing optional blocks."""
         cache = self.snapshot_cache
         assert cache is not None
         hit_granularity = self._cache_hit_alignment_tokens
@@ -595,18 +595,21 @@ class KVCacheCoordinator(ABC):
         node = cache.nodes.get(key)
         if node is None:
             parent = cache.find_snapshot(hashes, pos - hit_granularity, hit_granularity)
-            node = self._build_snapshot(hashes, pos, parent)
-            if node is None:
-                return
-            cache.insert(node, request.num_prompt_tokens)
+            if node := self._build_snapshot(hashes, pos, parent):
+                cache.insert(node, request.num_prompt_tokens)
+            return
 
-        assert node.parent is not None
+        # A replay can refill missing optional blocks.
         for _, size, gids in cache.optional_context_groups:
-            start = node.parent.num_tokens
             for gid in gids:
-                manager = self.single_type_managers[gid]
-                table = manager.req_to_blocks[request.request_id]
-                cache.add_optional_blocks(node, gid, table[start // size : pos // size])
+                pool, blocks = cache.block_pools[gid], node.blocks[gid]
+                first = pos // size - len(blocks)
+                for i, block in enumerate(blocks):
+                    if block.is_null:
+                        key = hashes[(first + i + 1) * size // self.hash_block_size - 1]
+                        if cached := pool.get_cached_block(key, [gid]):
+                            pool.retain_cache_blocks(cached)
+                            blocks[i] = cached[0]
 
     def _build_snapshot(
         self,
@@ -622,7 +625,7 @@ class KVCacheCoordinator(ABC):
         first_block = [0] * len(managers)
 
         blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in managers]
-        for group in cache.fixed_context_groups:
+        for group in (*cache.fixed_context_groups, *cache.optional_context_groups):
             size = group.block_size
             first, end = group.get_required_context_block_range(pos, pos)
             # Only complete blocks can be inherited from the parent.
@@ -647,6 +650,9 @@ class KVCacheCoordinator(ABC):
                         cached = pool.get_cached_block(key, [gid])
                     # A lookup can only borrow blocks held by existing snapshots.
                     if not cached or (held_only and not cached[0].cache_ref_cnt):
+                        if group.manager_cls.can_refill_context:
+                            blocks.append(pool.null_block)
+                            continue
                         return None
                     blocks.append(cached[0])
         if not any(blocks_by_group):

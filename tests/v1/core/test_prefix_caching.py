@@ -8623,6 +8623,23 @@ def test_connector_can_reuse_attention_after_snapshot_eviction():
     pool.free_blocks(allocated)
 
 
+def test_evict_draft_blocks_before_window():
+    manager = _make_hybrid_manager(["full", "mamba", "dflash"], retention_interval=0)
+    for length in (64, 128, 192):
+        request = make_request(str(length), list(range(length)), 16, sha256)
+        _run_finished_request(manager, request, [length])
+
+    pool, cache = manager.block_pool, manager.coordinator.snapshot_cache
+    held = []
+    while len(cache.nodes) > 1:
+        held += pool.get_new_blocks(pool.free_block_queue.num_free_blocks + 1)
+    [node] = cache.nodes.values()
+    assert [b.block_hash_num_tokens for b in node.blocks[2]] == [176, 192]
+    probe = make_request("probe", list(range(193)), 16, sha256)
+    assert manager.get_computed_blocks(probe)[1] == 192
+    pool.free_blocks(held)
+
+
 @pytest.mark.parametrize("preempt", [False, True])
 @pytest.mark.parametrize(
     "group,length", [("full", 32), ("full", 40), ("sliding_window_large", 32)]

@@ -54,15 +54,10 @@ class SnapshotCache:
         self.optional_context_groups = [
             g for g in groups if g.manager_cls.can_refill_context
         ]
-        self.optional_group_ids = {
-            i for g in self.optional_context_groups for i in g.group_ids
-        }
         self.fixed_context_groups = [
             g for g in groups if not g.manager_cls.can_refill_context
         ]
-        self.block_sizes = {
-            i: g.block_size for g in self.fixed_context_groups for i in g.group_ids
-        }
+        self.block_sizes = {i: g.block_size for g in groups for i in g.group_ids}
 
     def find_snapshot(
         self,
@@ -92,7 +87,8 @@ class SnapshotCache:
         blocks_by_group: list[list[KVCacheBlock]],
         null_block: KVCacheBlock,
     ) -> int:
-        for gid, size in self.block_sizes.items():
+        for gid in chain.from_iterable(g.group_ids for g in self.fixed_context_groups):
+            size = self.block_sizes[gid]
             first = node.first_block[gid]
             # Fill the missing prefix backwards, leaving nulls before the window.
             offset = cdiv(node.num_tokens, size) - len(node.blocks[gid])
@@ -140,7 +136,7 @@ class SnapshotCache:
             node = self.nodes[key]
             defer_shared = first_pass and queue is self.lru and len(node.children) > 1
             if defer_shared or all(
-                b.ref_cnt or (first_pass and b.pool is not pool._weak_self)
+                b.is_null or b.ref_cnt or (first_pass and b.pool is not pool._weak_self)
                 for b in chain.from_iterable(node.blocks)
             ):
                 self.lru[key] = None
@@ -181,19 +177,6 @@ class SnapshotCache:
             self.touch(parent.key)
         elif decode:
             self._deprioritize(parent.key)
-
-    def add_optional_blocks(
-        self, node: SnapshotNode, gid: int, blocks: list[KVCacheBlock]
-    ) -> None:
-        held = {b.block_hash for b in node.blocks[gid]}
-        for block in blocks:
-            if (
-                block.block_hash is not None
-                and not block.cache_ref_cnt
-                and block.block_hash not in held
-            ):
-                node.blocks[gid].append(block)
-                self.block_pools[gid].retain_cache_blocks((block,))
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         """Preview lazy offload candidates without changing snapshot ownership."""
@@ -244,15 +227,18 @@ class SnapshotCache:
         # so we check inherited blocks when we reach that child.
         for key in sorted(self.nodes, key=lambda k: self.nodes[k].num_tokens):
             node = self.nodes[key]
-            invalid = False
-            for gid, blocks in enumerate(node.blocks):
-                if gid not in self.optional_group_ids:
-                    invalid = invalid or any(b.block_hash is None for b in blocks)
-                elif lost := [b for b in blocks if b.block_hash is None]:
+            for group in self.optional_context_groups:
+                for gid in group.group_ids:
                     # The next request may refill the missing context.
-                    self.block_pools[gid].release_cache_blocks(lost)
-                    node.blocks[gid] = [b for b in blocks if b.block_hash is not None]
-            if invalid:
+                    pool, blocks = self.block_pools[gid], node.blocks[gid]
+                    for i, block in enumerate(blocks):
+                        if block.block_hash is None:
+                            pool.release_cache_blocks((block,))
+                            blocks[i] = pool.null_block
+            if any(
+                b.block_hash is None and not b.is_null
+                for b in chain.from_iterable(node.blocks)
+            ):
                 self.lru.pop(key, None)
                 self._evict_first.pop(key, None)
                 self._evict(key)
@@ -299,23 +285,15 @@ class SnapshotCache:
     def _drop_inherited_blocks(self, parent: SnapshotNode, child: SnapshotNode) -> None:
         """The parent now stores the blocks they share, so the child no longer does."""
         for gid in self.block_sizes:
-            inherited = self._inherited_blocks(parent, child, gid)
-            del child.blocks[gid][: len(inherited)]
-            self.block_pools[gid].release_cache_blocks(inherited)
+            num_shared = len(self._inherited_blocks(parent, child, gid))
+            self.block_pools[gid].release_cache_blocks(child.blocks[gid][:num_shared])
+            del child.blocks[gid][:num_shared]
 
     def _take_inherited_blocks(self, parent: SnapshotNode, child: SnapshotNode) -> None:
         """The last child takes over the parent's references. Others need their own."""
         last = not parent.children
-        for gid, pool in enumerate(self.block_pools):
-            if not parent.blocks[gid]:
-                continue
-            if gid in self.optional_group_ids:
-                # These all move, even those before the child's window.
-                inherited = parent.blocks[gid]
-                if last:
-                    parent.blocks[gid] = []
-            else:
-                inherited = self._inherited_blocks(parent, child, gid, take=last)
+        for gid in self.block_sizes:
+            inherited = self._inherited_blocks(parent, child, gid, take=last)
             if not last:
-                pool.retain_cache_blocks(inherited)
+                self.block_pools[gid].retain_cache_blocks(inherited)
             child.blocks[gid] = inherited + child.blocks[gid]
