@@ -44,6 +44,7 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
+from vllm.utils.torch_utils import new_unpooled_stream
 
 logger = init_logger(__name__)
 
@@ -77,17 +78,12 @@ _inplace_h2d_storages: set[int] = set()
 _MAX_STAGED_BYTES = 32 << 20
 
 
-_CUDA_STREAM_NON_BLOCKING = 0x01
-
-
 def _new_external_stream(device: torch.device) -> torch.cuda.Stream:
     """A stream created outside torch's per-device pool, so `torch.cuda.Stream()`
     can never hand out its handle again (the pool is 32 streams, round-robin)."""
-    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
-
-    with torch.cuda.device(device):
-        handle = CudaRTLibrary().cudaStreamCreateWithFlags(_CUDA_STREAM_NON_BLOCKING)
-    return torch.cuda.ExternalStream(handle, device=device)
+    stream = new_unpooled_stream(device)
+    assert isinstance(stream, torch.cuda.ExternalStream)
+    return stream
 
 
 def new_external_d2h_stream(
@@ -279,7 +275,7 @@ def _cuda(
         if isinstance(device, int):
             device = torch.device("cuda", device)
         return _h2d(self, torch.device(device))
-    return _orig_cuda(self, device, non_blocking, memory_format)
+    return _orig_cuda(self, device, non_blocking, memory_format=memory_format)
 
 
 def _patch_event_methods(cls: Any) -> dict[str, Any]:

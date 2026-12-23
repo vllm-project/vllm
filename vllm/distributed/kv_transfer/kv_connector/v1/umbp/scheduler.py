@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -15,6 +16,7 @@ from typing import Any, cast
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -40,12 +42,14 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
+    MambaManager,
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
     SparseCacheRole,
+    prefix_lookup_groups,
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
@@ -92,26 +96,6 @@ def _decode_lazy_block_hash(
     return group_id, block_hash, codec.key(block_hash, group_id)
 
 
-def _free_to_cached_front(pool: BlockPool, block_ids: Sequence[int]) -> None:
-    """Free blocks so they are the first cached blocks the pool evicts.
-
-    Core keeps uncached blocks at the front of the free queue, to be reused
-    first. `evict_first` alone would put these blocks ahead of them and drop a
-    prefix-cache hit while empty blocks are still free.
-    """
-    queue = pool.free_block_queue
-    uncached = 0
-    for block in queue.iter_blocks_after(None):
-        if block.block_hash is not None:
-            break
-        uncached += 1
-    front = queue.popleft_n(uncached)
-    pool.free_blocks(
-        (pool.blocks[block_id] for block_id in block_ids), evict_first=True
-    )
-    queue.prepend_n(front)
-
-
 @dataclass(slots=True)
 class _StoreEvent:
     plan_groups: tuple[Sequence[BlockTransferPlan], ...]
@@ -147,6 +131,7 @@ class _LookupContext:
     local_tokens: int
     num_tokens: int
     hashes: tuple[bytes, ...]
+    full_only: bool
     objects: dict[int, list[tuple[bytes, tuple[str, ...]]]]
     keys: list[str]
 
@@ -235,6 +220,10 @@ class UMBPStoreConnectorScheduler:
         dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         self._dcp_size = dcp_size
         self._retention_interval = kv_cache_config.prefix_cache_retention_interval
+        self._pd_load_ends_early = any(
+            issubclass(group.manager_cls, (SlidingWindowManager, MambaManager))
+            for group in kv_cache_config.kv_cache_groups
+        )
         self.group_block_sizes = {
             group_id: resolve_dcp_kv_block_size(group, dcp_size)
             for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
@@ -357,6 +346,25 @@ class UMBPStoreConnectorScheduler:
             )
             for group_id in kv_cache_config.prefix_cacheable_group_ids
         }
+        self._full_attention_block_sizes = {
+            group_id: self.group_block_sizes[group_id]
+            for group_id in self._lookup_units
+            if issubclass(
+                kv_cache_config.kv_cache_groups[group_id].manager_cls,
+                FullAttentionManager,
+            )
+        }
+        # Set by a range-aware MultiConnector.
+        self._range_aware_load = bool(extra.get("range_aware_load", False))
+        # A load range starts at the one local hit that core reports for every
+        # full-attention group, so those groups must share one prefix lookup.
+        self._one_full_attention_lookup = (
+            sum(
+                issubclass(lookup.manager_cls, FullAttentionManager)
+                for lookup in prefix_lookup_groups(kv_cache_config.kv_cache_groups)
+            )
+            == 1
+        )
         self._pending_lookups: dict[str, _PendingLookup] = {}
         self._lookup_executor = ThreadPoolExecutor(
             max_workers=int(extra.get("lookup_workers", 2)),
@@ -468,6 +476,7 @@ class UMBPStoreConnectorScheduler:
             )
             return 0, False
         hashes = tuple(request.block_hashes)
+        full_only = self._full_attention_lookup(request)
         pending = self._pending_lookups.get(request.request_id)
         if pending is not None:
             context = pending.context
@@ -475,6 +484,7 @@ class UMBPStoreConnectorScheduler:
                 context.request is not request
                 or context.local_tokens != num_computed_tokens
                 or context.num_tokens != request.num_tokens
+                or context.full_only != full_only
                 or context.hashes != hashes
             ):
                 self._pending_lookups.pop(request.request_id)
@@ -493,13 +503,20 @@ class UMBPStoreConnectorScheduler:
         # vLLM must execute at least the final prompt token. Returning a hit
         # for the entire prompt leaves the scheduler with no new token to run.
         max_external_token = request.num_tokens - 1
+        if self._pd_load_ends_early and full_only:
+            # The P/D connector restores windows and Mamba states one token
+            # before the prompt end, where P stops. Stop short of it to leave
+            # that connector a range.
+            max_external_token -= 1
         if max_external_token <= num_computed_tokens:
             self._load_specs.pop(request.request_id, None)
             return 0, False
         if pending is not None and not pending.future.done():
             return None, False
         if pending is None:
-            context = self._build_lookup_context(request, num_computed_tokens, hashes)
+            context = self._build_lookup_context(
+                request, num_computed_tokens, hashes, full_only, max_external_token
+            )
             if self.lookup_async:
                 self._pending_lookups[request.request_id] = _PendingLookup(
                     context,
@@ -534,9 +551,9 @@ class UMBPStoreConnectorScheduler:
         assert self.codec is not None
         offset = 0
         logical_hits_by_group: dict[int, list[bool]] = {}
-        for group_id in group_ids:
+        for group_id, objects in logical_objects_by_group.items():
             per_rank = self.codec.keys_per_object(self.topology, group_id)
-            group_size = len(logical_objects_by_group[group_id]) * per_rank
+            group_size = len(objects) * per_rank
             group_hits = hits[offset : offset + group_size]
             offset += group_size
             logical_hits_by_group[group_id] = (
@@ -569,6 +586,10 @@ class UMBPStoreConnectorScheduler:
                     break
             need_to_load = matched_units * self._lookup_units[group_id]
             block_hashes_by_group: tuple[tuple[bytes | None, ...], ...] = ()
+        elif full_only:
+            need_to_load, block_hashes_by_group = self._full_attention_hit(
+                context, logical_hits_by_group
+            )
         else:
             need_to_load, block_hashes_by_group = self._coordinate_external_hits(
                 list(context.hashes),
@@ -606,13 +627,25 @@ class UMBPStoreConnectorScheduler:
         return need_to_load, load_async
 
     def _build_lookup_context(
-        self, request: Request, local_tokens: int, hashes: tuple[bytes, ...]
+        self,
+        request: Request,
+        local_tokens: int,
+        hashes: tuple[bytes, ...],
+        full_only: bool,
+        max_external_token: int,
     ) -> _LookupContext:
         assert self.codec is not None
         objects: dict[int, list[tuple[bytes, tuple[str, ...]]]] = {}
         keys: list[str] = []
-        lookup_limit = min(request.num_tokens - 1, len(hashes) * self.hash_block_size)
-        for group_id, unit in self._lookup_units.items():
+        # Hybrid range hits consume only complete full-attention blocks.
+        # The single-group path can still use a partial tail.
+        if full_only and self._lookup_coordinator is not None:
+            units = self._full_attention_block_sizes
+        else:
+            units = self._lookup_units
+            max_external_token = request.num_tokens - 1
+        lookup_limit = min(max_external_token, len(hashes) * self.hash_block_size)
+        for group_id, unit in units.items():
             group_objects = []
             for token_end in range(local_tokens + unit, lookup_limit + 1, unit):
                 block_hash = self._object_hash_at_token_end(hashes, token_end)
@@ -621,7 +654,7 @@ class UMBPStoreConnectorScheduler:
                 keys.extend(rank_keys)
             objects[group_id] = group_objects
         return _LookupContext(
-            request, local_tokens, request.num_tokens, hashes, objects, keys
+            request, local_tokens, request.num_tokens, hashes, full_only, objects, keys
         )
 
     def _lookup_all_ranks(self, objects: Sequence[Sequence[str]]) -> list[bool | None]:
@@ -686,9 +719,15 @@ class UMBPStoreConnectorScheduler:
                 for group_id in self.kv_cache_config.prefix_cacheable_group_ids
             ]
             if local_tokens:
+                groups = self.kv_cache_config.kv_cache_groups
                 for group_index, group_id in enumerate(
                     self.kv_cache_config.prefix_cacheable_group_ids
                 ):
+                    if self.completes_divergent_hits and not issubclass(
+                        groups[group_id].manager_cls, FullAttentionManager
+                    ):
+                        # A diverged local hit gives lagging groups fresh blocks.
+                        continue
                     for token_end in range(
                         self._lookup_units[group_id],
                         local_tokens + 1,
@@ -716,8 +755,111 @@ class UMBPStoreConnectorScheduler:
         finally:
             self._reset_lookup_coordinator()
 
+    def _full_attention_lookup(self, request: Request) -> bool:
+        """Whether the lookup matches full-attention groups only: a
+        range-aware remote prefill, whose P/D connector restores the other
+        groups."""
+        return self._range_aware_load and bool(
+            (request.kv_transfer_params or {}).get("do_remote_prefill")
+        )
+
+    def loaded_group_ids(self, request: Request) -> tuple[int, ...]:
+        """Groups that a load of the lookup hit for `request` restores."""
+        if self._full_attention_lookup(request):
+            return tuple(self._full_attention_block_sizes)
+        return self.kv_cache_config.prefix_cacheable_group_ids
+
+    def _full_attention_hit(
+        self,
+        context: _LookupContext,
+        logical_hits_by_group: dict[int, list[bool]],
+    ) -> tuple[int, tuple[tuple[bytes | None, ...], ...]]:
+        """Whole blocks that every full-attention group holds.
+
+        The P/D connector that loads the rest of a remote-prefill request
+        restores the other groups at the prompt end, so their objects need not
+        be in the pool.
+        """
+        group_ids = self.kv_cache_config.prefix_cacheable_group_ids
+        full = self._full_attention_block_sizes
+        if not full:
+            return 0, ()
+        alignment = math.lcm(*full.values())
+        local_tokens = context.local_tokens
+        if local_tokens % alignment:
+            return 0, ()
+        matched = min(
+            (hits.index(False) if False in hits else len(hits)) * full[group_id]
+            for group_id, hits in logical_hits_by_group.items()
+        )
+        matched -= matched % alignment
+        # Preserve absolute block indices without rehashing the local prefix.
+        return matched, tuple(
+            (None,) * (local_tokens // full[group_id])
+            + tuple(
+                h for h, _ in context.objects[group_id][: matched // full[group_id]]
+            )
+            if group_id in full
+            else ()
+            for group_id in group_ids
+        )
+
     def _reset_lookup_coordinator(self) -> None:
         self._lookup_pool.clear_lookup()
+
+    @property
+    def supports_load_range(self) -> bool:
+        # The range covers full-attention groups only, so the other groups must
+        # be sliding windows or Mamba states that another connector restores.
+        return self.enable_lookup and all(
+            issubclass(
+                self.kv_cache_config.kv_cache_groups[group_id].manager_cls,
+                (FullAttentionManager, SlidingWindowManager, MambaManager),
+            )
+            for group_id in self.kv_cache_config.prefix_cacheable_group_ids
+        )
+
+    @property
+    def completes_divergent_hits(self) -> bool:
+        """Whether a local hit that only full-attention groups reach may stand:
+        as a range-aware child, the P/D connector restores the other groups.
+        Core keeps such a hit only on models with Mamba layers."""
+        return (
+            self._range_aware_load
+            and self.supports_load_range
+            and self.kv_cache_config.has_mamba_layers
+            and self._one_full_attention_lookup
+        )
+
+    def update_state_after_alloc_for_range(
+        self, request: Request, blocks: KVCacheBlocks, load_range: KVLoadRange
+    ) -> None:
+        """Load only the full-attention part of the lookup hit inside
+        `load_range`. A range ending inside a block loads that block's whole
+        object; D recomputes the tokens past the range."""
+        num_tokens = load_range.num_tokens
+        if num_tokens:
+            spec = self._load_specs[request.request_id]
+            end = load_range.end_token
+            if not spec.block_hashes_by_group:
+                # One full-attention group, whose keys are positional.
+                block_size = self.group_block_sizes[0]
+                end = min(cdiv(end, block_size) * block_size, spec.external_tokens)
+            groups = self.kv_cache_config.kv_cache_groups
+            narrowed = []
+            for group_id, hashes in zip(
+                self.kv_cache_config.prefix_cacheable_group_ids,
+                spec.block_hashes_by_group,
+            ):
+                if not issubclass(groups[group_id].manager_cls, FullAttentionManager):
+                    narrowed.append((None,) * len(hashes))
+                    continue
+                narrowed.append(hashes[: cdiv(end, self.group_block_sizes[group_id])])
+            self._load_specs[request.request_id] = LoadSpec(
+                load_range.start_token, end, tuple(narrowed)
+            )
+            num_tokens = end - load_range.start_token
+        self.update_state_after_alloc(request, blocks, num_tokens)
 
     def update_state_after_alloc(
         self,
@@ -815,7 +957,7 @@ class UMBPStoreConnectorScheduler:
 
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
         cached_reqs = scheduler_output.scheduled_cached_reqs
-        for request_id in cached_reqs.req_ids:
+        for request_index, request_id in enumerate(cached_reqs.req_ids):
             load_plans = self._pending_loads.pop(request_id, [])
             self._load_specs.pop(request_id, None)
             if load_plans:
@@ -824,7 +966,6 @@ class UMBPStoreConnectorScheduler:
                 cached_request = self._requests.get(request_id)
                 cached_tracker = self._request_trackers.get(request_id)
                 if cached_request is not None and cached_tracker is not None:
-                    request_index = cached_reqs.req_ids.index(request_id)
                     num_computed_tokens = cached_reqs.num_computed_tokens[request_index]
                     # num_tokens counts sampled tokens, so a decode step is still
                     # short of it; only the prompt bounds the prefill.
@@ -1852,7 +1993,14 @@ class UMBPStoreConnectorScheduler:
                 )
                 if event.lazy_window_block_ids:
                     # These were picked because they were next to be evicted.
-                    _free_to_cached_front(pool, event.lazy_window_block_ids)
+                    window_blocks = [
+                        pool.blocks[block_id]
+                        for block_id in event.lazy_window_block_ids
+                    ]
+                    pool.free_blocks(window_blocks)
+                    pool.deprioritize_blocks(
+                        b for b in window_blocks if b.block_hash is not None
+                    )
             if self.enable_kv_cache_events:
                 self._queue_event_objects(event)
         self._reconcile_kv_events()

@@ -134,9 +134,17 @@ pub struct OutputGrammarContext<'a> {
     /// Whether the request permits more than one tool call.
     pub parallel_tool_calls: bool,
     /// The user's constraint on the answer text, such as a `response_format`
-    /// JSON schema, normalized to a format. A builder that composes it inserts
-    /// it where the model writes its answer; `None` leaves the answer free.
+    /// JSON schema, normalized to a format. A builder that composes it keeps
+    /// the visible-text contract of
+    /// [`UnifiedParser::build_output_grammar`](crate::unified::UnifiedParser::build_output_grammar);
+    /// `None` leaves the answer free.
     pub answer: Option<&'a Format>,
+    /// The format of commentary the route labels apart from the answer, such
+    /// as Responses messages with `phase: commentary`; `None` on routes that
+    /// cannot label it. A builder that composes it keeps the visible-text
+    /// contract of
+    /// [`UnifiedParser::build_output_grammar`](crate::unified::UnifiedParser::build_output_grammar).
+    pub commentary: Option<&'a Format>,
 }
 
 /// Errors produced while building an output grammar.
@@ -164,9 +172,13 @@ pub enum OutputGrammarError {
 /// `reasoning = false`, so the result describes only what follows the reasoning
 /// phase. It backs the default `ToolParser::build_visible_format` and the
 /// native unified parsers that have not yet grown their own builder.
+///
+/// `token_markers` binds the builder's declared marker strings to their
+/// dedicated tokens, for parsers that recognize those markers by token ID.
 pub(crate) fn visible_format_from_builder(
     builder: Option<&dyn StructuralTagBuilder>,
     ctx: &OutputGrammarContext<'_>,
+    token_markers: bool,
 ) -> Result<Option<Format>> {
     let Some(builder) = builder else {
         return Ok(None);
@@ -175,7 +187,9 @@ pub(crate) fn visible_format_from_builder(
     format_from_builder(
         builder,
         ctx,
-        StructuralTagOptions::default().with_reasoning(false),
+        StructuralTagOptions::default()
+            .with_reasoning(false)
+            .with_token_markers(token_markers),
     )
 }
 
@@ -252,6 +266,25 @@ pub(crate) fn normalize_tool_choice(
     Ok(Some(normalized))
 }
 
+/// Refuse a request whose answer constraint must be composed with tool calls,
+/// for a parser that builds no tool grammar: the answer alone would make every
+/// call impossible.
+pub(crate) fn refuse_answer_without_tool_grammar(ctx: &OutputGrammarContext<'_>) -> Result<()> {
+    // An `allowed_tools` choice that lists no tool allows no call.
+    let allows_calls = match ctx.tool_choice {
+        ToolChoice::AllowedTools(choice) => !choice.allowed_tools.tools.is_empty(),
+        _ => true,
+    };
+    if ctx.answer.is_some() && allows_calls && tool_grammar_applies(ctx) {
+        return Err(OutputGrammarError::UnsupportedRequest(
+            "the tool parser builds no tool-call grammar, so `response_format` or \
+             `structured_outputs` cannot be combined with tool calls; set `tool_choice` \
+             to \"none\" or drop the constraint",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether the request asks for a tool grammar at all.
 pub(crate) fn tool_grammar_applies(ctx: &OutputGrammarContext<'_>) -> bool {
     if ctx.tools.is_empty() {
@@ -308,7 +341,9 @@ mod tests {
                 tool_strict_level: ToolStrictLevel::Auto,
                 parallel_tool_calls: true,
                 answer: None,
+                commentary: None,
             },
+            false,
         )
         .unwrap()
     }
@@ -335,7 +370,9 @@ mod tests {
                 tool_strict_level: level,
                 parallel_tool_calls: true,
                 answer: None,
+                commentary: None,
             },
+            false,
         )
         .unwrap()
         .unwrap()
@@ -359,7 +396,9 @@ mod tests {
                     tool_strict_level: ToolStrictLevel::Auto,
                     parallel_tool_calls,
                     answer: None,
+                    commentary: None,
                 },
+                false,
             )
             .unwrap()
         };

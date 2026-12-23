@@ -23,6 +23,7 @@ from vllm.v1.worker.utils import raise_if_nan_logits
 
 if TYPE_CHECKING:
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
+    from vllm.distributed.kv_transfer.kv_checksum.worker import PendingKVChecksums
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -33,6 +34,8 @@ class StepTimingSample:
     num_target_tokens: int
     num_reqs: int
     full_cudagraph: bool
+    # KV tokens the step's attention reads: context plus scheduled tokens.
+    num_kv_tokens: int = 0
 
 
 def _timing_event() -> torch.Event:
@@ -57,8 +60,8 @@ class StepTimingCollector:
     def __init__(self):
         self._collecting = False
         self._step: StepTimingEvents | None = None
-        self._batch = (False, 0, 0)
-        self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int]]] = []
+        self._batch = (False, 0, 0, 0)
+        self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int, int]]] = []
 
     @contextlib.contextmanager
     def collect(self) -> Generator[list[StepTimingSample]]:
@@ -85,13 +88,28 @@ class StepTimingCollector:
                 num_target_tokens,
                 num_reqs,
                 full_cudagraph,
+                num_kv_tokens,
             )
-            for events, (full_cudagraph, num_target_tokens, num_reqs) in timed
+            for events, (
+                full_cudagraph,
+                num_target_tokens,
+                num_reqs,
+                num_kv_tokens,
+            ) in timed
         )
 
     def record_batch(self, input_batch: "InputBatch", full_cudagraph: bool) -> None:
         """Costs from different execution modes must not share a cost curve."""
-        self._batch = (full_cudagraph, input_batch.num_tokens, input_batch.num_reqs)
+        if not self._collecting:
+            return
+        num_reqs = input_batch.num_reqs
+        num_kv_tokens = int(input_batch.num_computed_tokens_np[:num_reqs].sum())
+        self._batch = (
+            full_cudagraph,
+            input_batch.num_tokens,
+            num_reqs,
+            num_kv_tokens + input_batch.num_tokens,
+        )
 
     def forward_start(self) -> None:
         if self._collecting:
@@ -134,6 +152,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         # the one where the tensors were created.
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
+        self.copy_stream = copy_stream
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
@@ -190,6 +209,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
             if self._has_fault_gpu is not None:
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
             self.copy_event.record(copy_stream)
+
+    def wait_for_stream(self, main_stream: torch.Stream) -> None:
+        """Delay output readiness until work queued on main_stream completes."""
+        self.copy_stream.wait_stream(main_stream)
+        self.copy_event.record(self.copy_stream)
 
     def get_output(self) -> ModelRunnerOutput:
         try:
@@ -303,6 +327,49 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
         """Get the KV connector output for this async output."""
         return self.model_runner_output.kv_connector_output
+
+
+class KVChecksumCopy:
+    """A step's KV checksums on their way to host memory."""
+
+    def __init__(
+        self,
+        pending: "PendingKVChecksums",
+        main_stream: torch.Stream,
+        copy_stream: torch.Stream,
+    ):
+        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
+        self.copy_event = torch.Event(blocking=True)
+        with stream(copy_stream, main_stream):
+            copy_stream.wait_stream(main_stream)
+            self.record = pending.enqueue_async_cpu_copy()
+            self.copy_event.record(copy_stream)
+
+
+class AsyncKVChecksumOutput(AsyncModelRunnerOutput):
+    """An output carrying the record of `kv_checksums`, which are copied to host
+    memory on their own event so that the output's own copy need not wait for
+    them."""
+
+    def __init__(
+        self,
+        output: ModelRunnerOutput | AsyncModelRunnerOutput,
+        kv_checksums: KVChecksumCopy,
+    ):
+        self.output = output
+        self.kv_checksums = kv_checksums
+
+    def get_output(self) -> ModelRunnerOutput:
+        try:
+            if isinstance(self.output, AsyncModelRunnerOutput):
+                return self.output.get_output()
+            return self.output
+        finally:
+            # Also on failure, as the KV output is then salvaged.
+            self.kv_checksums.copy_event.synchronize()
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.output.get_kv_connector_output()
 
 
 def async_copy_to_np(x: torch.Tensor) -> np.ndarray:

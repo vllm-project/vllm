@@ -159,12 +159,16 @@ def test_python_error():
         allocator.wake_up()
 
 
-@pytest.mark.parametrize("register_error", [0, 1], ids=["pinned", "register-fails"])
+@pytest.mark.parametrize(
+    "alloc_error,mlock_result,host_page_tables",
+    [(0, 0, True), (0, -1, True), (1, 0, True), (0, -1, False)],
+    ids=["pinned", "mlock-fails", "alloc-fails", "no-ats"],
+)
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
 @pytest.mark.skipif(
-    current_platform.is_xpu(), reason="Requires CUDA host registration APIs"
+    current_platform.is_xpu(), reason="Requires CUDA host allocation APIs"
 )
-def test_basic_cumem(register_error, monkeypatch):
+def test_basic_cumem(alloc_error, mlock_result, host_page_tables, monkeypatch):
     # some tensors from default memory pool
     shape = (1024, 1024)
     x = torch.empty(shape, device=DEVICE_TYPE)
@@ -197,23 +201,36 @@ def test_basic_cumem(register_error, monkeypatch):
         return original_empty_cache()
 
     monkeypatch.setattr(torch.accelerator, "empty_cache", record_empty_cache)
-    if register_error:
+    if alloc_error:
         monkeypatch.setattr(
-            cumem.libcudart, "cudaHostRegister", lambda *args: register_error
+            cumem.libcudart, "cudaHostAlloc", lambda *args: (0, alloc_error)
         )
-    unregistered = []
-    original_unregister = cumem.libcudart.cudaHostUnregister
+    freed = []
+    original_free_host = cumem.libcudart.cudaFreeHost
 
-    def record_unregister(ptr):
-        unregistered.append(ptr)
-        return original_unregister(ptr)
+    def record_free_host(ptr):
+        freed.append(ptr)
+        return original_free_host(ptr)
 
-    monkeypatch.setattr(cumem.libcudart, "cudaHostUnregister", record_unregister)
+    monkeypatch.setattr(cumem.libcudart, "cudaFreeHost", record_free_host)
     warnings = []
     monkeypatch.setattr(
         cumem.logger, "warning_once", lambda msg, *args: warnings.append(msg % args)
     )
-    pinned = PIN_MEMORY and not register_error
+    locked = []
+
+    def record_mlock(ptr, size):
+        locked.append(ptr)
+        return mlock_result
+
+    monkeypatch.setattr(cumem, "_libc_mlock", lambda: record_mlock)
+    monkeypatch.setattr(
+        cumem.CuMemAllocator,
+        "_uses_host_page_tables",
+        staticmethod(lambda device: host_page_tables),
+    )
+    pinned = PIN_MEMORY and not alloc_error
+    lock = pinned and host_page_tables
     backup_ptrs = None
     for _ in range(3):
         host_before = host_cache_bytes()
@@ -247,7 +264,7 @@ def test_basic_cumem(register_error, monkeypatch):
     with allocator.use_memory_pool("free-test"):
         temp = torch.full((4 << 20,), 7, dtype=torch.uint8, device=DEVICE_TYPE)
     allocator.sleep(offload_tags="free-test")
-    assert_released(backups)
+    # A freed address can back the next backup, so check release via cudaFreeHost.
     temp_backups = cpu_backups(allocator, {"free-test"}, pinned)
     allocator.wake_up()
     assert torch.equal(temp, torch.full_like(temp, 7))
@@ -259,13 +276,15 @@ def test_basic_cumem(register_error, monkeypatch):
         pass
     assert device_index is not None
     assert device_index in sync_devices
-    assert_released(temp_backups)
     assert not cpu_backups(allocator, set())
     assert backup_ptrs is not None
     released = [*backup_ptrs.values(), *data_ptrs(temp_backups).values()]
-    assert sorted(unregistered) == (sorted(released) if pinned else [])
-    assert bool(warnings) == (PIN_MEMORY and bool(register_error))
-    assert all("pageable" in warning for warning in warnings)
+    assert sorted(freed) == (sorted(released) if pinned else [])
+    # Each backup is locked once, when created, and only with host page tables.
+    assert sorted(locked) == (sorted(released) if lock else [])
+    assert bool(warnings) == bool(PIN_MEMORY and alloc_error or lock and mlock_result)
+    expected_warning = "pageable" if alloc_error else "mlock"
+    assert all(expected_warning in warning for warning in warnings)
 
 
 @pytest.mark.parametrize("full_sleep", [0, 1, 2], ids=["kv-only", "sleep-1", "sleep-2"])
@@ -690,8 +709,7 @@ def test_cumem_with_cudagraph():
     not current_platform.is_cuda_alike(), reason="cuMem CUDA graph pool"
 )
 def test_cudagraph_pool_sleep(level):
-    """Routing, and the graph pool backed up at both sleep levels and restored
-    in place by any wake."""
+    """Sleep releases graph scratch, backs up live and freed runtime allocations."""
     from contextlib import nullcontext
     from types import SimpleNamespace
 
@@ -709,7 +727,12 @@ def test_cudagraph_pool_sleep(level):
         with ctx, capture_pool(handle, cfg) as used:
             assert used == handle and allocator.current_tag != "cudagraph"
     with allocator.use_memory_pool("weights"):
-        weight = torch.full((1 << 20,), 2.0, device=DEVICE_TYPE)
+        # 16 MiB: each tensor gets its own allocation.
+        weight = torch.full((4 << 20,), 2.0, device=DEVICE_TYPE)
+    with allocator.use_memory_pool("runtime"):
+        freed = torch.empty_like(weight)
+    freed_ptr = freed.data_ptr()
+    del freed  # Freed after the pool context: its allocation stays mapped.
     x = torch.ones_like(weight)
 
     def capture() -> list:
@@ -732,7 +755,15 @@ def test_cudagraph_pool_sleep(level):
 
     held, backend = capture(), CuMemBackend()
     mapped = graph_pool()
+    live = {t.data_ptr() for t in held[1:]}
     backend.suspend({weight.data_ptr()} if level == 2 else ())
+    data = {p: d for p, d in allocator.pointer_to_data.items() if d.tag == "cudagraph"}
+    holds_live = {
+        p: any(p <= t < p + d.handle[1] for t in live) for p, d in data.items()
+    }
+    assert {p: d.cpu_backup_tensor is not None for p, d in data.items()} == holds_live
+    assert not all(holds_live.values())  # x * weight was scratch: released.
+    assert allocator.pointer_to_data[freed_ptr].cpu_backup_tensor is not None
     backend.resume(tags=["kv_cache"])
     assert graph_pool() == mapped
     backend.resume(tags=["weights"])

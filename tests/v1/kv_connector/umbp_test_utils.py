@@ -14,7 +14,7 @@ import signal
 import subprocess
 import threading
 import traceback
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -266,7 +266,7 @@ class StandaloneServer:
 @contextlib.contextmanager
 def standalone_server(
     log_dir: Path, socket_dir: str, capacity_bytes: int
-) -> Iterator[StandaloneServer]:
+) -> Generator[StandaloneServer]:
     """Run a `umbp_standalone_server` with a DRAM pool of `capacity_bytes`."""
     import mori
 
@@ -429,6 +429,7 @@ def make_request(request_id: str = "req", **overrides) -> SimpleNamespace:
         "block_ids": ([1, 2],),
         "prompt_token_ids": list(range(num_prompt_tokens)),
         "all_token_ids": list(range(num_tokens)),
+        "kv_transfer_params": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)

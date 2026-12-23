@@ -1,22 +1,51 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Python's media fetching and decoding settings, which it reads from
-//! environment variables. The Rust frontend fetches and decodes media through
-//! llm-multimodal with its own settings, so each type accepts only the values
-//! that match what it does.
+//! Python's media access, fetching and decoding settings. The ones Python
+//! reads from environment variables are hidden flags bound to them. The Rust
+//! frontend fetches and decodes media through llm-multimodal with its own
+//! settings, so each type accepts only the values that match what it does.
+
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
 
 use clap::builder::TypedValueParser as _;
 use clap::{Args, ValueEnum};
 use serde::Deserialize;
+use vllm_chat::multimodal::MediaAccess;
 
 use super::unsupported::{AtMost, Fixed, Noop, Unsupported};
 use super::{parse_int, parse_int_flag};
 
-/// Python's media settings, each set only through its environment variable,
-/// shared by the frontend and the render server, which both fetch media.
+/// Python's media settings, shared by the frontend and the render server,
+/// which both fetch media.
 #[derive(Clone, Debug, Default, Args, PartialEq, Eq, Deserialize)]
 pub struct MediaArgs {
+    /// Allowing API requests to read local images or videos from directories
+    /// specified by the server file system. This is a security risk. Should
+    /// only be enabled in trusted environments.
+    #[arg(long)]
+    #[serde(default)]
+    pub allowed_local_media_path: Option<PathBuf>,
+
+    /// If set, only media URLs that belong to this domain can be used for
+    /// multi-modal inputs.
+    #[arg(long, num_args = 1..)]
+    #[serde(default)]
+    pub allowed_media_domains: Option<Vec<String>>,
+
+    /// Number of worker threads in the renderer thread pool. The pool is
+    /// consumed by the async renderer path to parallelize tokenization, chat
+    /// template rendering, and multimodal preprocessing across concurrent
+    /// requests.
+    ///
+    /// The Rust frontend has no renderer pool; this bounds how many requests
+    /// prepare media at once (default 4, like Python), each holding its
+    /// fetched media and processed tensors in memory.
+    #[arg(long)]
+    #[serde(default)]
+    pub renderer_num_workers: Option<NonZeroUsize>,
+
     /// Directory where Python caches downloaded media. The cache only saves
     /// downloads: Python fetches on a miss, and disables the cache with a
     /// warning when the directory is not writable. The Rust frontend has no
@@ -25,16 +54,16 @@ pub struct MediaArgs {
     #[serde(default)]
     pub media_cache: Option<Noop>,
 
-    /// Total fetch attempts per media URL (Python's default is 3). The Rust
-    /// frontend makes one attempt, so only up to 1 is accepted.
+    /// Total attempts per media URL. The Rust frontend defaults to one attempt.
     #[arg(
         long,
         hide = true,
         env = "VLLM_MEDIA_FETCH_MAX_RETRIES",
-        value_parser = parse_int.try_map(AtMost::<1>::try_from)
+        value_parser = parse_int.try_map(MediaFetchRetries::try_from),
+        allow_negative_numbers = true
     )]
     #[serde(default)]
-    pub media_fetch_max_retries: Option<AtMost<1>>,
+    pub media_fetch_max_retries: Option<MediaFetchRetries>,
 
     /// Whether media URL fetches follow redirects (on by default). The Rust
     /// frontend always follows them, so only on is accepted.
@@ -86,6 +115,39 @@ pub struct MediaArgs {
     #[arg(long, hide = true, env = "VLLM_MEDIA_CONNECTOR")]
     #[serde(default)]
     pub media_connector: Option<MediaConnector>,
+}
+
+impl MediaArgs {
+    /// Access and retry policy for media requests.
+    pub fn media_access(&self) -> MediaAccess {
+        MediaAccess {
+            allowed_domains: self.allowed_media_domains.clone(),
+            allowed_local_media_path: self.allowed_local_media_path.clone(),
+            fetch_max_retries: self.media_fetch_max_retries.map_or(0, |retries| retries.0),
+        }
+    }
+
+    /// How many requests may prepare media at once.
+    pub fn media_concurrency(&self) -> NonZeroUsize {
+        // Python's `DEFAULT_RENDERER_NUM_WORKERS`.
+        const DEFAULT: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+        self.renderer_num_workers.unwrap_or(DEFAULT)
+    }
+}
+
+/// Python counts the initial attempt; the media connector counts only retries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "i64")]
+pub struct MediaFetchRetries(u32);
+
+impl TryFrom<i64> for MediaFetchRetries {
+    type Error = String;
+
+    fn try_from(attempts: i64) -> Result<Self, Self::Error> {
+        u32::try_from(attempts.max(1) - 1)
+            .map(Self)
+            .map_err(|_| format!("too many media fetch attempts: {attempts}"))
+    }
 }
 
 /// The video loaders the Rust frontend implements: it decodes with ffmpeg and
