@@ -713,6 +713,27 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         },
         marks=[pytest.mark.core_model],
     ),
+    "paddleocr_vl": VitCudagraphTestConfig(
+        model="PaddlePaddle/PaddleOCR-VL",
+        modalities=["image"],
+        image_prompt=(
+            "USER: <|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>"
+            "What is in this image?\nASSISTANT:"
+        ),
+        max_model_len=8192,
+        # Single bucket above the largest test image to limit capture count.
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [4096],
+        },
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "hf_overrides": partial(
+                dummy_hf_overrides,
+                model_arch="PaddleOCRVLForConditionalGeneration",
+            ),
+        },
+        marks=[pytest.mark.core_model],
+    ),
     "llava_next": VitCudagraphTestConfig(
         model="llava-hf/llava-v1.6-mistral-7b-hf",
         modalities=["image"],
