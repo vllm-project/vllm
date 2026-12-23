@@ -88,14 +88,60 @@ def test_w8a8_triton_block_scaled_mm_splitk_swapab_accuracy(M, N, K, out_dtype):
     assert rel_diff < 1e-3, f"rel_diff={rel_diff} for ({M},{N},{K}) {out_dtype}"
 
 
+@pytest.mark.parametrize("split_k", [2, 4, 8])
+@pytest.mark.parametrize("swap_ab", [False, True])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_w8a8_triton_block_scaled_mm_explicit_splitk_swapab(
+    split_k, swap_ab, out_dtype
+):
+    """Force Split-K + SWAP_AB via config so coverage does not depend on SM count."""
+    A, B, As, Bs = _make_inputs(8, 4096, 4096, seed=split_k + int(swap_ab))
+    ref = native_w8a8_block_matmul(A, B, As, Bs, BLOCK_SIZE, out_dtype)
+    explicit_cfg = {
+        8: {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "SWAP_AB": swap_ab,
+            "SPLIT_K": split_k,
+            "num_warps": 4,
+            "num_stages": 3,
+        }
+    }
+    with mock.patch.object(
+        fp8_utils, "get_w8a8_block_fp8_configs", return_value=explicit_cfg
+    ):
+        out = w8a8_triton_block_scaled_mm(A, B, As, Bs, BLOCK_SIZE, out_dtype)
+    rel_diff = torch.mean(torch.abs(out.float() - ref.float())) / torch.mean(
+        torch.abs(ref.float())
+    )
+    assert rel_diff < 1e-3, f"rel_diff={rel_diff} for split_k={split_k}"
+
+
 @torch.inference_mode()
 def test_w8a8_triton_block_scaled_mm_3d_and_cudagraph():
-    # 3D input (B, S, K) with Split-K path
+    split_k_cfg = {
+        4: {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "SWAP_AB": True,
+            "SPLIT_K": 4,
+            "num_warps": 4,
+            "num_stages": 3,
+        }
+    }
+    # 3D input (B, S, K) with explicit Split-K path (SM-count independent)
     A, B, As, Bs = _make_inputs(8, 4096, 12288, seed=7, ndim_3d=True)
     ref = native_w8a8_block_matmul(
         A.reshape(-1, 12288), B, As.reshape(-1, 96), Bs, BLOCK_SIZE, torch.bfloat16
     ).view(2, 4, 4096)
-    with mock.patch.object(fp8_utils, "get_w8a8_block_fp8_configs", return_value=None):
+    with mock.patch.object(
+        fp8_utils, "get_w8a8_block_fp8_configs", return_value=split_k_cfg
+    ):
         out = w8a8_triton_block_scaled_mm(A, B, As, Bs, BLOCK_SIZE, torch.bfloat16)
     assert out.shape == (2, 4, 4096)
     rel_diff = torch.mean(torch.abs(out.float() - ref.float())) / torch.mean(
@@ -103,9 +149,11 @@ def test_w8a8_triton_block_scaled_mm_3d_and_cudagraph():
     )
     assert rel_diff < 1e-3
 
-    # CUDA Graph capture & replay on Split-K + SWAP_AB shape
+    # CUDA Graph capture & replay on explicit Split-K + SWAP_AB config
     A2, B2, As2, Bs2 = _make_inputs(4, 4096, 12288, seed=9)
-    with mock.patch.object(fp8_utils, "get_w8a8_block_fp8_configs", return_value=None):
+    with mock.patch.object(
+        fp8_utils, "get_w8a8_block_fp8_configs", return_value=split_k_cfg
+    ):
         eager = w8a8_triton_block_scaled_mm(
             A2, B2, As2, Bs2, BLOCK_SIZE, torch.bfloat16
         )
