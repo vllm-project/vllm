@@ -53,6 +53,7 @@ from vllm.v1.attention.ops.flashmla import (
     flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
     get_mla_metadata,
+    get_sparse_decode_padded_heads,
 )
 from vllm.v1.attention.ops.shardq import shardq_rank_tokens
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, is_quantized_kv_cache
@@ -83,14 +84,10 @@ FP8_MIXED_BATCH_CHUNK_TOKENS = 8192
 
 
 def fp8_mixed_batch_chunk_tokens(num_heads: int) -> int:
-    """Tokens per mixed-batch kernel call. FP8_MIXED_BATCH_CHUNK_TOKENS is
-    for 64 padded heads; ShardQ calls attend every head (up to 128 padded), so
-    they take proportionally fewer tokens at the same transient memory."""
-    padded_heads = FlashMLASparseImpl._compute_fp8_decode_padded_heads(num_heads)
-    return max(1, FP8_MIXED_BATCH_CHUNK_TOKENS * 64 // padded_heads)
+    """Limit mixed-batch calls to half the usual token count at 128 heads."""
+    return max(1, FP8_MIXED_BATCH_CHUNK_TOKENS // (2 if num_heads > 64 else 1))
 
 
-# The fp8 sparse decode kernel runs 64 or 128 query heads.
 FP8_SPARSE_DECODE_MAX_HEADS = 128
 
 
@@ -461,7 +458,6 @@ class FlashMLASparseMetadataBuilder(
             )
         else:
             threshold = {16: 128, 32: 128, 64: 256, 128: 256}.get(num_q_heads, 256)
-        self.use_hisparse = vllm_config.attention_config.hisparse_config is not None
         # Varlen decodes are safe under DCP: causality comes from the
         # indexer's top-k indices, not from the kernel metadata.
         self._init_reorder_batch_threshold(
@@ -495,9 +491,8 @@ class FlashMLASparseMetadataBuilder(
         # PCP+DCP attends prefill rows over the DCP-gathered KV, which only the
         # separate prefill/decode path can do.
         self.pcp_dcp_kv_gather = self.use_pcp and self.dcp_world_size > 1
-        self.fp8_use_mixed_batch = use_fp8_mixed_batch(
-            self.num_heads, self.use_hisparse, self.pcp_dcp_kv_gather
-        )
+        layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
+        self.fp8_use_mixed_batch = layer.impl.fp8_use_mixed_batch
 
         if self.pcp_dcp_kv_gather and cache_config.cache_dtype != "fp8_ds_mla":
             raise NotImplementedError(
@@ -515,9 +510,8 @@ class FlashMLASparseMetadataBuilder(
                     "prefill/decode path returns the LSE for decode tokens "
                     "only, while the DCP merge needs it for every token"
                 )
-            # The fp8 kernel runs on the DCP-gathered query heads: it pads them
-            # to 64 or 128 at run time and FlashMLA builds its scheduler
-            # metadata on the first call, so only its head limit applies.
+            # The kernel sees the gathered query, so its head limit applies
+            # after DCP all-gather.
             if self.use_pcp:
                 gathered_num_heads = (
                     self.num_heads * parallel_config.tensor_parallel_size
@@ -819,9 +813,18 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
 
     @staticmethod
     def _compute_fp8_decode_padded_heads(num_heads: int) -> int:
-        # FP8 decode kernel only supports h_q = 64 or 128
-        # Compute padded head count for decode
-        return 64 if num_heads <= 64 else 128
+        return get_sparse_decode_padded_heads(num_heads)
+
+    def _compute_fp8_mixed_batch(
+        self, num_heads: int, vllm_config: VllmConfig, sliding_window: int | None
+    ) -> bool:
+        """Return this layer's fp8 mixed-batch decision. The metadata builder
+        reads the result. `sliding_window` is only read by model overrides."""
+        return use_fp8_mixed_batch(
+            num_heads,
+            vllm_config.attention_config.hisparse_config is not None,
+            self.pcp_dcp_kv_gather,
+        )
 
     def __init__(
         self,
@@ -858,7 +861,6 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         self.softmax_scale = scale
         # Keep padded workspaces for kernels without small-head support.
         self.prefill_padding = 64
-        self._sm_count = num_compute_units(torch.accelerator.current_device_index())
         # The SM90 sparse decode kernel asserts `topk_length == nullptr` for the
         # V3.2 cache layout ("V3.2 does not support dynamic topk length").
         self.fp8_supports_topk_length = current_platform.is_device_capability_family(
@@ -910,11 +912,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 parallel_config.prefill_context_parallel_size > 1
                 and parallel_config.decode_context_parallel_size > 1
             )
-            # Same decision as the metadata builder.
-            self.fp8_use_mixed_batch = use_fp8_mixed_batch(
-                num_heads,
-                vllm_config.attention_config.hisparse_config is not None,
-                self.pcp_dcp_kv_gather,
+            self.fp8_use_mixed_batch = self._compute_fp8_mixed_batch(
+                num_heads, vllm_config, sliding_window
             )
         if kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS and (
             not self.fp8_use_mixed_batch
@@ -1554,7 +1553,6 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         actual_num_heads = q.size(2)
         padded_num_heads = self._compute_fp8_decode_padded_heads(actual_num_heads)
 
-        # Pad query if needed (kernel only supports h_q = 64 or 128)
         if actual_num_heads < padded_num_heads:
             logger.warning_once(
                 f"Padding num_heads from {actual_num_heads} to "
@@ -1619,19 +1617,11 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         )
         return reshape_attn_output_for_spec_decode(output)
 
-    def _should_use_bf16_small_head_kernel(
-        self, num_tokens: int, actual_num_heads: int
-    ) -> bool:
+    def _should_use_bf16_small_head_kernel(self, actual_num_heads: int) -> bool:
         if not current_platform.is_device_capability_family(90):
             return False
-        if actual_num_heads not in (8, 16, 32):
-            return False
-
-        # Each query launches one CTA. These empirical token-per-SM cutoffs
-        # favor padding for small batches; 32 heads use a higher cutoff.
-        # They are performance heuristics, not correctness requirements.
-        min_tokens_per_sm = 2 if actual_num_heads == 32 else 1
-        return num_tokens > self._sm_count * min_tokens_per_sm
+        # The padded kernel does 4x-8x the per-head work, at every batch size.
+        return actual_num_heads in (8, 16, 32)
 
     def _bf16_flash_mla_kernel(
         self,
@@ -1659,7 +1649,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             // self.prefill_padding
             * self.prefill_padding
         )
-        if self._should_use_bf16_small_head_kernel(num_tokens, actual_num_heads):
+        if self._should_use_bf16_small_head_kernel(actual_num_heads):
             q = q[:, :actual_num_heads]
             if out is not None:
                 out = out[:, :actual_num_heads]
