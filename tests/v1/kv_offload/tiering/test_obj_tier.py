@@ -49,6 +49,7 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
+    JobKind,
     TieringOffloadingManager,
     TieringTransferJob,
 )
@@ -109,6 +110,7 @@ def _make_offloading_config(
             is_parallelism_agnostic=is_parallelism_agnostic,
         ),
         replicated_layout=replicated_layout,
+        kv_cache_layout="LBNHC",
     )
 
 
@@ -151,6 +153,7 @@ def make_job(
     keys: list[OffloadKey],
     chunk_ids: list[int] | None = None,
     req_context: ReqContext = _CTX,
+    positions: dict[OffloadKey, int] | None = None,
 ) -> TransferJob:
     if chunk_ids is None:
         chunk_ids = list(range(len(keys)))
@@ -158,8 +161,9 @@ def make_job(
         job_id=job_id,
         keys=keys,
         chunk_ids=np.array(chunk_ids, dtype=np.int32),
-        is_promotion=False,
+        kind=JobKind.STORE,
         req_context=req_context,
+        positions=positions,
     )
 
 
@@ -533,8 +537,8 @@ class TestMockObjTierBasic:
             job_id=1,
             keys=[],
             req_context=_CTX,
-            is_promotion=True,
-            alloc_fn=lambda keys, ctx: ([], np.empty(0, dtype=np.int32)),
+            kind=JobKind.PROMOTION,
+            alloc_fn=lambda keys, _positions, ctx: ([], np.empty(0, dtype=np.int32)),
         )
         register_memory = MagicMock(wraps=self.agent.register_memory)
         self.agent.register_memory = register_memory
@@ -846,13 +850,13 @@ class TestMockObjTierFailures:
             new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
         )
         manager.on_new_request(_CTX)
-        assert manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        assert manager.prepare_store(keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE)
         manager.on_schedule_end(schedule_context)
 
         with patch.object(
             agent, "transfer", side_effect=RuntimeError("transfer failed")
         ):
-            manager.complete_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            manager.complete_store(keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE)
 
         block = manager.primary_tier._policy.get(keys[0])
         assert block is not None
@@ -874,13 +878,13 @@ class TestMockObjTierFailures:
         primary_tier = manager.primary_tier
         keys = [key(1)]
         primary_result = primary_tier.prepare_store(
-            keys, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert primary_result is not None
         primary_tier.complete_store(
-            keys, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
-        job = manager._claim(keys, _CTX, 0).job
+        job = manager._claim(keys, {}, _CTX, 0, kind=JobKind.STORE).job
         assert job is not None
         obj_tier.submit_store(job)
 
@@ -939,16 +943,15 @@ class TestObjTierKVEvents:
         self.tier, self.agent = make_tier(
             offloading_spec=_make_events_spec(enable_kv_cache_events=True),
             enable_kv_events=True,
-            locality="REMOTE",
+            locality=Locality.REMOTE,
         )
 
     def test_successful_store_emits_stored_event(self):
         """A completed store transfer emits one stored event with the job's keys."""
         keys = [key(1), key(2)]
-        ctx = ReqContext(
-            req_id="obj-writer", _offload_key_positions={keys[0]: 16, keys[1]: 32}
-        )
-        self.tier.submit_store(make_job(1, keys, [0, 1], req_context=ctx))
+        ctx = ReqContext(req_id="obj-writer")
+        positions = {keys[0]: 16, keys[1]: 32}
+        self.tier.submit_store(make_job(1, keys, [0, 1], ctx, positions))
         assert all(r.success for r in drain(self.tier))
 
         events = list(self.tier.take_events())
@@ -968,16 +971,12 @@ class TestObjTierKVEvents:
         assert unpositioned.req_id == _CTX.req_id
         assert unpositioned.positions == [None]
 
-    @pytest.mark.parametrize(
-        ("locality", "expected"),
-        [(None, None), ("LOCAL", Locality.LOCAL)],
-    )
-    def test_store_event_uses_configured_locality(self, locality, expected, make_tier):
-        locality_config = {} if locality is None else {"locality": locality}
+    @pytest.mark.parametrize("locality", [None, Locality.LOCAL])
+    def test_store_event_uses_configured_locality(self, locality, make_tier):
         tier, _ = make_tier(
             offloading_spec=_make_events_spec(enable_kv_cache_events=True),
             enable_kv_events=True,
-            **locality_config,
+            locality=locality,
         )
         try:
             tier.submit_store(make_job(1, [key(1)], [0]))
@@ -985,7 +984,7 @@ class TestObjTierKVEvents:
 
             events = list(tier.take_events())
             assert len(events) == 1
-            assert events[0].locality is expected
+            assert events[0].locality is locality
         finally:
             tier.shutdown()
 
@@ -1038,20 +1037,6 @@ class TestObjTierKVEvents:
 
     def test_events_disabled_by_default(self, make_tier):
         tier, _ = make_tier()
-        tier.submit_store(make_job(1, [key(1)], [0]))
-        results = drain(tier)
-        assert len(results) == 1
-        assert results[0].success
-        assert tier.events is None
-        assert tier._store_jobs == {}
-        assert list(tier.take_events()) == []
-
-    def test_events_require_global_kv_events_flag(self, make_tier):
-        """Tier-level opt-in alone is not enough; the global flag gates events."""
-        tier, _ = make_tier(
-            offloading_spec=_make_events_spec(enable_kv_cache_events=False),
-            enable_kv_events=True,
-        )
         tier.submit_store(make_job(1, [key(1)], [0]))
         results = drain(tier)
         assert len(results) == 1

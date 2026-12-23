@@ -15,13 +15,23 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     RoutingMethodType,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
+from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+    TopKWeightAndReduceNoOP,
+)
+from vllm.model_executor.layers.fused_moe.utils import _resize_cache
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    mxfp8_e4m3_quant_dequant,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Static,
+    kMxfp8Dynamic,
 )
 from vllm.triton_utils import triton
 
 __all__ = [
+    "AiterW4A16Experts",
     "AiterW4A16ExpertsMonolithic",
     "aiter_triton_kernel_w4a16_moe_forward",
 ]
@@ -499,6 +509,10 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def is_supported_config(
         cls, moe_config, weight_key, activation_key, activation_format
     ):
@@ -660,4 +674,209 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             hash_indices_table=hash_indices_table,
             activation_config=self.activation_config,
             routing_replay_out=routing_replay_out,
+        )
+
+
+class AiterW4A16Experts(mk.FusedMoEExpertsModular):
+    """MXFP4 W4A16 experts on aiter's Triton `moe_gemm_a16w4`, on the
+    checkpoint's MXFP4 layout, with the activation run between the two GEMMs.
+
+    Takes vLLM's top-k routing, so any router and non-gated activations work,
+    and can stop after GEMM2 for a `post_gemm2_hook`.
+    """
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        # `apply` reads the checkpoint layout as transposed views.
+        return (
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
+
+    def __init__(
+        self,
+        moe_config: FusedMoEConfig,
+        quant_config: FusedMoEQuantConfig,
+    ):
+        super().__init__(moe_config, quant_config)
+        # Round both GEMM inputs to MXFP8 values when the experts were trained
+        # against MXFP8 activations.
+        self.emulate_mxfp8_activations = moe_config.qat_activation_key == kMxfp8Dynamic
+        self._identity_expert_map: torch.Tensor | None = None
+
+    @staticmethod
+    def activation_format() -> mk.FusedMoEActivationFormat:
+        return mk.FusedMoEActivationFormat.Standard
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        if not rocm_aiter_ops.is_fused_moe_enabled():
+            return False
+        from vllm.platforms.rocm import on_gfx942
+
+        return on_gfx942()
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return True
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return (weight_key, activation_key) == (kMxfp4Static, None)
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        # Gated MXFP4 models keep their current backend until validated here.
+        return activation == MoEActivation.RELU2_NO_MUL
+
+    @staticmethod
+    def _supports_parallel_config(
+        moe_parallel_config: FusedMoEParallelConfig,
+    ) -> bool:
+        # As the monolithic class: not validated with EPLB or other all2all.
+        return (
+            not moe_parallel_config.use_all2all_kernels
+            or moe_parallel_config.use_ag_rs_all2all_kernels
+        ) and not moe_parallel_config.enable_eplb
+
+    @property
+    def expects_unquantized_inputs(self) -> bool:
+        return True
+
+    def workspace_shapes(
+        self,
+        M: int,
+        N: int,
+        K: int,
+        topk: int,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        activation: MoEActivation,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        # aiter allocates the GEMM outputs.
+        return (0, 0), (M * topk, self.adjust_N_for_activation(N, activation)), (M, K)
+
+    def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
+        return TopKWeightAndReduceNoOP()
+
+    def _local_expert_map(
+        self, expert_map: torch.Tensor | None, num_experts: int, device: torch.device
+    ) -> torch.Tensor:
+        if expert_map is not None:
+            return expert_map
+        if self._identity_expert_map is None:
+            self._identity_expert_map = torch.arange(
+                num_experts, dtype=torch.int32, device=device
+            )
+        return self._identity_expert_map
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ) -> None:
+        if apply_router_weight_on_input:
+            raise NotImplementedError(
+                "AiterW4A16Experts does not apply router weights on the input."
+            )
+        from aiter.ops.triton.moe.moe_op_gemm_a16w4 import moe_gemm_a16w4
+
+        from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a4_moe import (
+            _aiter_ep_sort,
+        )
+
+        num_tokens, top_k = topk_ids.shape
+        num_gates = num_tokens * top_k
+        routing_data, gather_indx, scatter_indx, gate_valid = _aiter_ep_sort(
+            topk_weights,
+            topk_ids,
+            self._local_expert_map(
+                expert_map, global_num_experts, hidden_states.device
+            ),
+            w1.shape[0],
+            global_num_experts,
+            None,
+        )
+        assert self.w1_scale is not None and self.w2_scale is not None
+        if self.emulate_mxfp8_activations:
+            hidden_states = mxfp8_e4m3_quant_dequant(hidden_states)
+        # [num_gates, N] rows in expert-sorted order; remote routes unwritten.
+        gemm1 = moe_gemm_a16w4(
+            hidden_states,
+            w1.transpose(1, 2),
+            None,
+            self.w1_scale.transpose(1, 2),
+            routing_data=routing_data,
+            gather_indx=gather_indx,
+            backend="triton",
+        )
+        act = _resize_cache(
+            workspace2,
+            (num_gates, self.adjust_N_for_activation(w1.shape[1], activation)),
+        )
+        self.activation(activation, act, gemm1)
+        if self.emulate_mxfp8_activations:
+            mxfp8_e4m3_quant_dequant(act, out=act)
+        if not self._uses_post_gemm2_hook(num_tokens):
+            # `ep_sort_routing` routes padding (`topk_ids == -1`) to expert 0.
+            local_route = gate_valid.bool() & (topk_ids.reshape(-1) >= 0)
+            # GEMM2 does the weighted top-k sum over the local routes.
+            output.copy_(
+                moe_gemm_a16w4(
+                    act,
+                    w2.transpose(1, 2),
+                    None,
+                    self.w2_scale.transpose(1, 2),
+                    routing_data=routing_data,
+                    scatter_indx=scatter_indx,
+                    gammas=routing_data.gate_scal,
+                    gate_valid=local_route.to(gate_valid.dtype),
+                    backend="triton",
+                )
+            )
+            return
+        # [num_gates, K] unweighted rows in expert-sorted order.
+        gemm2 = moe_gemm_a16w4(
+            act,
+            w2.transpose(1, 2),
+            None,
+            self.w2_scale.transpose(1, 2),
+            routing_data=routing_data,
+            backend="triton",
+        )
+        self._run_post_gemm2_hook(
+            permuted_moe_output(
+                gemm2, topk_weights, topk_ids, expert_map, scatter_indx
+            ),
+            output,
         )
