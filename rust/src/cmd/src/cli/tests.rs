@@ -463,6 +463,12 @@ fn serve_args_forward_python_flags_with_separator() {
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
+                        media_io_kwargs: MediaIoKwargs {
+                            video: VideoIoKwargs {
+                                fps: None,
+                                num_frames: None,
+                            },
+                        },
                         video_pruning_rate: None,
                         media: MediaArgs {
                             allowed_local_media_path: None,
@@ -4439,6 +4445,12 @@ fn serve_args_accept_handshake_aliases() {
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
+                        media_io_kwargs: MediaIoKwargs {
+                            video: VideoIoKwargs {
+                                fps: None,
+                                num_frames: None,
+                            },
+                        },
                         video_pruning_rate: None,
                         media: MediaArgs {
                             allowed_local_media_path: None,
@@ -4837,6 +4849,12 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                media_io_kwargs: MediaIoKwargs {
+                    video: VideoIoKwargs {
+                        fps: None,
+                        num_frames: None,
+                    },
+                },
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
@@ -5004,6 +5022,12 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                media_io_kwargs: MediaIoKwargs {
+                    video: VideoIoKwargs {
+                        fps: None,
+                        num_frames: None,
+                    },
+                },
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
@@ -5277,6 +5301,12 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                media_io_kwargs: MediaIoKwargs {
+                    video: VideoIoKwargs {
+                        fps: None,
+                        num_frames: None,
+                    },
+                },
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
@@ -5631,4 +5661,43 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
         panic!("expected render args")
     };
     assert_eq!(args.into_config().mm_processor_kwargs, expected);
+}
+
+#[test]
+fn video_sampling_defaults_reach_frontend_engine_and_render() {
+    use vllm_chat::multimodal::MediaIoKwargs;
+    let json = r#"{"video":{"fps":2,"num_frames":256}}"#;
+    let expected: MediaIoKwargs = serde_json::from_str(json).unwrap();
+    let cli =
+        Cli::try_parse_from(["vllm-rs", "serve", "nemotron", "--media-io-kwargs", json]).unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("serve args")
+    };
+    let engine =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
+    let forwarded = engine
+        .python_args
+        .windows(2)
+        .find(|args| args[0] == "--media-io-kwargs")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<MediaIoKwargs>(&forwarded[1]).unwrap(),
+        expected
+    );
+    assert_eq!(args.to_server_config().media_io_kwargs, expected);
+    let cli =
+        Cli::try_parse_from(["vllm-rs", "render", "nemotron", "--media-io-kwargs", json]).unwrap();
+    let Command::Render(args) = cli.command else {
+        panic!("render args")
+    };
+    assert_eq!(args.into_config().media_io_kwargs, expected);
+    let error = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "nemotron",
+        "--media-io-kwargs",
+        r#"{"video":{"backend":"pynvvideocodec"}}"#,
+    ])
+    .unwrap_err();
+    assert!(error.to_string().contains("backend"));
 }

@@ -15,6 +15,7 @@ pub struct MultimodalInput {
     /// in the prompt tokens after the last preprocessed range, which are left
     /// as they are.
     pub raw: Vec<MediaContentPart>,
+    pub media_io_kwargs: super::MediaIoKwargs,
 }
 
 impl MultimodalInput {

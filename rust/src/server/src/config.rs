@@ -438,6 +438,7 @@ pub struct ServerConfig {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    pub media_io_kwargs: vllm_chat::multimodal::MediaIoKwargs,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
     /// How many requests may prepare media at once.
