@@ -15,6 +15,7 @@ from vllm.forward_context import in_piecewise_cudagraph
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.mla.sparse_utils import (
+    flat_kv_row_view,
     triton_convert_req_index_to_global_index,
 )
 from vllm.v1.hisparse.runtime import (
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonMetadata,
     )
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadata
 
 
 class StagedPrefill(NamedTuple):
@@ -95,26 +97,6 @@ class SparseMLAIndexGroup:
 
     def prepare_for_batch(self, layer_index: int, attn_metadata: Any | None) -> None:
         pass
-
-    def gather_fp8_prefill(
-        self,
-        layer_index: int,
-        source_cache: torch.Tensor,
-        dst: torch.Tensor,
-        block_table: torch.Tensor,
-        workspace_starts: torch.Tensor,
-        batch_size: int,
-        attn_metadata: Any,
-        request_start: int,
-    ) -> torch.Event | None:
-        ops.cp_gather_and_upconvert_fp8_kv_cache(
-            source_cache,
-            dst,
-            block_table,
-            workspace_starts,
-            batch_size,
-        )
-        return None
 
     def convert_logical_to_physical_topk(
         self,
@@ -364,50 +346,82 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
             req_ids = req_ids - staging_plan.first_request
         return StagedPrefill(staged_cache, staging_plan.block_table, req_ids)
 
-    def _prefill_gather_plan(
-        self, layer_index: int, attn_metadata: Any
-    ) -> HiSparsePrefillStagingPlan:
-        cache = self.cache(layer_index)
-        prefill = attn_metadata.prefill
-        plan = prefill.host_staging_plan if prefill is not None else None
-        assert plan is not None
-        cache.ensure_prefill_gpu_sources(plan)
-        assert plan.gpu_row_ids is not None
-        return plan
-
-    def gather_fp8_prefill(
+    def fp8_mqa_inputs(
         self,
         layer_index: int,
-        source_cache: torch.Tensor,
-        dst: torch.Tensor,
-        block_table: torch.Tensor,
-        workspace_starts: torch.Tensor,
-        batch_size: int,
-        attn_metadata: Any,
-        request_start: int,
-    ) -> torch.Event | None:
+        topk: torch.Tensor,
+        attn_metadata: SparseMLACommonMetadata,
+        workspace: torch.Tensor | None,
+        fp8: FlashMLASparseMetadata.FP8SeparatePrefillDecode,
+    ) -> Iterator[SparseMQAInput]:
+        """Overlap the first BF16 gather with decode, then reuse its workspace."""
+        num_decode = fp8.num_decode_tokens
+        if workspace is not None:
+            prefill = fp8.prefill
+            assert prefill is not None
+            assert attn_metadata.prefill is not None
+            plan = attn_metadata.prefill.host_staging_plan
+            assert plan is not None
+            self.cache(layer_index).ensure_prefill_gpu_sources(plan)
+            kv = self._gather_fp8_prefill(
+                layer_index, workspace, plan, prefill.chunks[0]
+            )
+            indices, counts = prefill.workspace_indices(
+                topk, attn_metadata, start=num_decode
+            )
+
+        if num_decode:
+            rows = slice(0, num_decode)
+            physical = self.convert_logical_to_physical_topk(
+                layer_index,
+                topk[rows],
+                attn_metadata,
+                block_stride_rows=None,
+                return_valid_counts=False,
+            )
+            hot = self.physical_kv_cache(layer_index)
+            hot_rows, _ = flat_kv_row_view(hot, hot.shape[1])
+            yield SparseMQAInput(rows, hot_rows.unsqueeze(1), physical)
+
+        if workspace is not None:
+            for i, chunk in enumerate(prefill.chunks):
+                if i:
+                    kv = self._gather_fp8_prefill(layer_index, workspace, plan, chunk)
+                self._current_stream().wait_event(
+                    self.prefill_ready_events[layer_index]
+                )
+                rows = chunk.tokens_slice
+                local = slice(rows.start - num_decode, rows.stop - num_decode)
+                yield SparseMQAInput(rows, kv, (indices[local], counts[local]))
+
+    def _gather_fp8_prefill(
+        self,
+        layer_index: int,
+        workspace: torch.Tensor,
+        plan: HiSparsePrefillStagingPlan,
+        chunk: FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk,
+    ) -> torch.Tensor:
         cache = self.cache(layer_index)
-        plan = self._prefill_gather_plan(layer_index, attn_metadata)
-        assert cache.view is not None and plan.gpu_row_ids is not None
-        row_width = source_cache.shape[-1]
-        prefill_stream = self.prefill_stream
-        assert prefill_stream is not None
-        block_table = plan.block_table[request_start : request_start + batch_size]
-        prefill_stream.wait_stream(torch.accelerator.current_stream())
-        with prefill_stream:
+        stream = self.prefill_stream
+        assert stream is not None and cache.view is not None
+        assert plan.gpu_row_ids is not None
+        start = chunk.req_start_idx
+        size = len(chunk.block_table)
+        dst = workspace[: chunk.chunk_tot_seqlen]
+        stream.wait_stream(self._current_stream())
+        with stream:
             ops.cp_gather_and_upconvert_fp8_kv_cache(
                 cache.view.cache,
                 dst,
-                block_table,
-                workspace_starts,
-                batch_size,
-                host_cache=source_cache.view(-1, row_width),
+                plan.block_table[start : start + size],
+                chunk.workspace_starts,
+                size,
+                host_cache=cache.runtime.host_cache,
                 host_row_ids=plan.row_ids,
                 device_row_ids=plan.gpu_row_ids,
             )
-            ready = self.prefill_ready_events[layer_index]
-            ready.record(prefill_stream)
-        return ready
+            self.prefill_ready_events[layer_index].record(stream)
+        return dst
 
 
 class SparseMLAIndexGroupBuilder:

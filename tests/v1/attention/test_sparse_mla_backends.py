@@ -4594,15 +4594,11 @@ def test_hisparse_invalidation_covers_every_index_group():
 
 
 @requires_hisparse_ops
-def test_hisparse_mixed_batch_bf16_row_split(
-    default_vllm_config, dist_init, workspace_init, monkeypatch
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8_ds_mla"])
+def test_hisparse_mixed_batch_row_split(
+    default_vllm_config, dist_init, workspace_init, monkeypatch, kv_cache_dtype
 ):
-    """Host-resident mixed batch on the bf16 path is row-split.
-
-    Two long-context speculative-decode requests + one short local-prefill
-    chunk: every decode step must be served from the bounded hot buffer before
-    it is reused, while only the prefill rows' blocks are staged host->GPU.
-    """
+    """Speculative decode reads the hot buffer while prefill stages host KV."""
     ok, reason = flashmla.is_flashmla_sparse_supported()
     if not ok:
         pytest.skip(reason)
@@ -4620,8 +4616,12 @@ def test_hisparse_mixed_batch_bf16_row_split(
     topk_tokens = 128
     block_size = 64
 
-    # Long decode contexts + a short prefill chunk (router shortcut shape).
-    batch_spec = BatchSpec(seq_lens=[2048, 2048, 192], query_lens=[2, 2, 64])
+    # Force two FP8 prefill chunks to reuse the same BF16 workspace.
+    fp8 = kv_cache_dtype == "fp8_ds_mla"
+    prefills = [2048, 2048, 192] if fp8 else [192]
+    batch_spec = BatchSpec(
+        seq_lens=[2048, 2048, *prefills], query_lens=[2, 2] + [64] * len(prefills)
+    )
     max_seqlen = max(batch_spec.seq_lens)
     total_cache_tokens = sum(batch_spec.seq_lens)
     total_tokens = batch_spec.compute_num_tokens()
@@ -4637,6 +4637,8 @@ def test_hisparse_mixed_batch_bf16_row_split(
             "attn_module_list_cfg": [{"topk_tokens": topk_tokens}],
         },
     )
+    vllm_config.cache_config.cache_dtype = kv_cache_dtype
+    vllm_config.attention_config.sparse_mla_prefill_workspace_factor = 2
     vllm_config.attention_config.hisparse_config = HiSparseConfig(
         device_buffer_size=2 * topk_tokens,
     )
@@ -4704,7 +4706,7 @@ def test_hisparse_mixed_batch_bf16_row_split(
         num_blocks=vllm_config.cache_config.num_gpu_blocks,
         common_attn_metadata=common_attn_metadata,
         randomize_blocks=False,
-        kv_cache_dtype="auto",
+        kv_cache_dtype=kv_cache_dtype,
     )
 
     prefill_backend = get_mla_prefill_backend(vllm_config)(
@@ -4718,11 +4720,11 @@ def test_hisparse_mixed_batch_bf16_row_split(
     )
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
-            kv_cache_dtype="auto",
+            kv_cache_dtype=kv_cache_dtype,
             prefill_backend=prefill_backend,
             impl=SimpleNamespace(
                 masked_mha_available=True,
-                fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, False, False),
+                fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, True, False),
             ),
             get_attn_backend=lambda: FlashMLASparseBackend,
         )
@@ -4764,15 +4766,16 @@ def test_hisparse_mixed_batch_bf16_row_split(
     )
 
     impl_cls = FlashMLASparseBackend.get_impl_cls()
-    with set_current_vllm_config(vllm_config):
-        impl = impl_cls(
+
+    def make_impl():
+        return impl_cls(
             num_heads=num_heads,
             head_size=head_size,
             scale=1.0 / math.sqrt(head_size),
             num_kv_heads=1,
             alibi_slopes=None,
             sliding_window=None,
-            kv_cache_dtype="auto",
+            kv_cache_dtype=kv_cache_dtype,
             logits_soft_cap=None,
             attn_type="decoder",
             kv_sharing_target_layer_name=None,
@@ -4785,19 +4788,22 @@ def test_hisparse_mixed_batch_bf16_row_split(
             kv_b_proj=None,
             indexer=mock_indexer,
         )
+
+    with set_current_vllm_config(vllm_config):
+        impl = make_impl()
     assert isinstance(impl.index_group, HiSparseMLAIndexGroup)
     cache_handle = impl.index_group.cache(impl.index_group_index)
     blocks_per_request = cdiv(cache_handle.runtime.hot_buffer_stride, block_size)
     num_hot_blocks = cache_handle.runtime.max_num_reqs * blocks_per_request
     hot_cache = torch.zeros(
-        num_hot_blocks * block_size * head_size,
-        dtype=dtype,
+        num_hot_blocks * block_size * kv_cache.shape[-1],
+        dtype=kv_cache.dtype,
         device=device,
     ).view(torch.int8)
     cache_handle.runtime.bind_hot_cache(
         hot_cache,
         byte_offset=0,
-        block_stride=block_size * head_size * dtype.itemsize,
+        block_stride=kv_cache.stride(0) * kv_cache.element_size(),
         num_blocks=num_hot_blocks,
         block_size=block_size,
         block_table=torch.arange(num_hot_blocks, dtype=torch.int32, device=device).view(
@@ -4808,6 +4814,44 @@ def test_hisparse_mixed_batch_bf16_row_split(
         cache_handle.runtime.max_num_reqs, dtype=torch.int32, device=device
     )
     impl.prepare_for_batch(metadata)
+
+    # Host-resident pool with identical contents.
+    kv_pool = kv_cache.squeeze(1).cpu().pin_memory()
+    cache_handle.runtime.bind_host_cache(kv_pool)
+    cache_handle.host_block_table = metadata.block_table
+    cache_handle.all_context_pages_on_device = False
+
+    if fp8:
+        fp8_meta = metadata.fp8_extra_metadata
+        assert isinstance(fp8_meta, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
+        assert fp8_meta.prefill is not None and len(fp8_meta.prefill.chunks) == 2
+        # The second chunk must read its last request from the device.
+        device_blocks = torch.zeros_like(metadata.block_table)
+        device_blocks[-1] = metadata.block_table[-1]
+        kv_pool.index_fill_(0, device_blocks[-1].cpu().long(), 0)
+        cache_handle.bind_cache(
+            kv_cache.view(torch.int8),
+            byte_offset=0,
+            block_stride=kv_cache.stride(0) * kv_cache.element_size(),
+            num_blocks=kv_cache.shape[0],
+            block_size=block_size,
+            block_table=device_blocks,
+            slot_mapping=metadata.slot_mapping,
+        )
+        vllm_config.attention_config.hisparse_config = None
+        with set_current_vllm_config(vllm_config):
+            device_impl = make_impl()
+        # The kernel schedule is specific to the cache page size.
+        device_metadata = builder.build(
+            common_prefix_len=0, common_attn_metadata=common_attn_metadata
+        )
+        expected, _ = device_impl.forward_mqa(
+            q, kv_cache.squeeze(1), device_metadata, None
+        )
+        expected = expected.clone()
+        actual, _ = impl.forward_mqa(q, kv_pool, metadata, None)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        return
 
     # On-device reference: the whole batch converted against the full
     # block table and run as one kernel call over the GPU cache.
@@ -4820,12 +4864,6 @@ def test_hisparse_mixed_batch_bf16_row_split(
         return_valid_counts=True,
     )
     reference, _ = impl._bf16_flash_mla_kernel(q, kv_cache, ref_topk, ref_topk_length)
-
-    # Host-resident pool with identical contents.
-    kv_pool = kv_cache.squeeze(1).cpu().pin_memory()
-    cache_handle.runtime.bind_host_cache(kv_pool)
-    cache_handle.host_block_table = metadata.block_table
-    cache_handle.all_context_pages_on_device = False
 
     backend_output, _ = impl._forward_bf16_kv(
         q, kv_pool, sparse_indices, metadata, q.shape[1]
@@ -5158,8 +5196,19 @@ def test_hisparse_fp8_decode_resolves_rows_once_then_runs_batched_attention():
         block_size=64,
     )
 
-    output = FlashMLASparseImpl._host_backed_fp8_decode(
-        impl, q, topk, metadata, SimpleNamespace(), num_decodes
+    fp8 = FlashMLASparseMetadata.FP8SeparatePrefillDecode
+    metadata.fp8_extra_metadata = fp8(
+        num_decodes=num_decodes,
+        num_decode_tokens=num_tokens,
+        decode=fp8.Decode(
+            seq_lens=torch.full((num_decodes,), query_len),
+            kernel_metadata=object(),
+            decode_query_len=query_len,
+        ),
+    )
+    impl.pcp_dcp_kv_gather = False
+    output, _ = FlashMLASparseImpl._forward_fp8_kv_separate_prefill_decode(
+        impl, q, torch.empty(0), topk, metadata
     )
 
     resolve_residency_mock.assert_called_once()
@@ -6151,6 +6200,9 @@ def test_flashmla_fp8_paths_accept_decode_subset(monkeypatch, use_mixed_batch: b
     impl._forward_fp8_kv_mixed_batch = MethodType(
         FlashMLASparseImpl._forward_fp8_kv_mixed_batch, impl
     )
+    impl._device_fp8_mqa_inputs = MethodType(
+        FlashMLASparseImpl._device_fp8_mqa_inputs, impl
+    )
     impl._forward_fp8_kv_separate_prefill_decode = MethodType(
         FlashMLASparseImpl._forward_fp8_kv_separate_prefill_decode, impl
     )
@@ -6726,62 +6778,45 @@ def test_hisparse_fp8_prefill_gather_uses_dedicated_stream(monkeypatch):
     )
 
     device_cache = torch.empty((2, 4, 656), dtype=torch.uint8)
+    source = torch.empty((12, 656), dtype=torch.uint8)
     ready = MagicMock()
     cache = _StubHiSparseCacheHandle(
         view=SimpleNamespace(cache=device_cache, block_size=4),
-        block_table=torch.tensor([[2, 3]], dtype=torch.int32),
+        block_table=torch.tensor([[0, 0], [0, 1], [1, 0]], dtype=torch.int32),
         runtime=SimpleNamespace(
+            host_cache=source,
             request_state_indices=torch.tensor([0, 1, 2], dtype=torch.int32),
         ),
     )
-    ensure_offsets = []
-    original_ensure = cache.ensure_prefill_gpu_sources
-
-    def record_ensure(plan):
-        ensure_offsets.append(plan.first_request)
-        return original_ensure(plan)
-
-    cache.ensure_prefill_gpu_sources = record_ensure  # type: ignore[method-assign]
     index_group = object.__new__(HiSparseMLAIndexGroup)
     index_group.caches = [cache]
     index_group.prefill_stream = prefill_stream
     index_group.prefill_ready_events = [ready]
-    source = torch.empty((3, 4, 656), dtype=torch.uint8)
     dst = torch.empty((8, 576), dtype=torch.bfloat16)
-    block_table = torch.tensor([[0, 1]], dtype=torch.int32)
-    workspace_starts = torch.tensor([0], dtype=torch.int32)
-    plan = SimpleNamespace(
-        block_table=torch.tensor([[0, 1]], dtype=torch.int32),
-        row_ids=torch.arange(8, dtype=torch.int32).view(1, -1),
-        gpu_row_ids=torch.full((1, 8), -1, dtype=torch.int32),
-        ensure_gpu_sources=MagicMock(),
+    plan = build_hisparse_prefill_staging_plan(
+        torch.tensor([[2, 1], [1, 2]], dtype=torch.int32),
+        torch.tensor([8, 8], dtype=torch.int32),
+        block_size=4,
+        staging_block_capacity=4,
         first_request=1,
     )
-    metadata = SimpleNamespace(prefill=SimpleNamespace(host_staging_plan=plan))
-
-    result = index_group.gather_fp8_prefill(
-        0,
-        source,
-        dst,
-        block_table,
-        workspace_starts,
-        1,
-        metadata,
-        0,
+    cache.ensure_prefill_gpu_sources(plan)
+    chunk = _make_prefill_chunk(
+        FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk, 1, 1, 8
     )
+    result = index_group._gather_fp8_prefill(0, dst, plan, chunk)
 
     prefill_stream.wait_stream.assert_called_once_with(compute_stream)
     ready.record.assert_called_once_with(prefill_stream)
-    assert result is ready
+    assert result.data_ptr() == dst.data_ptr()
     gather.assert_called_once()
-    assert ensure_offsets == [1]
     args = gather.call_args
     assert args.args[0] is device_cache
-    assert args.args[1] is dst
-    torch.testing.assert_close(args.args[2], plan.block_table)
-    assert args.args[3] is workspace_starts
+    assert args.args[1] is result
+    torch.testing.assert_close(args.args[2], plan.block_table[1:])
+    assert args.args[3] is chunk.workspace_starts
     assert args.args[4] == 1
-    assert args.kwargs["host_cache"].data_ptr() == source.data_ptr()
+    assert args.kwargs["host_cache"] is source
     assert args.kwargs["host_row_ids"] is plan.row_ids
     assert args.kwargs["device_row_ids"] is plan.gpu_row_ids
 

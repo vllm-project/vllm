@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar
 
@@ -22,10 +23,7 @@ from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import round_up
 from vllm.utils.platform_utils import num_compute_units
-from vllm.utils.torch_utils import (
-    async_tensor_h2d,
-    current_stream,
-)
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -33,7 +31,10 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+from vllm.v1.attention.backends.mla.index_group import (
+    HiSparseMLAIndexGroup,
+    SparseMQAInput,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
     flat_kv_row_view,
@@ -341,6 +342,31 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
                 seq_lens: torch.Tensor | None = None
 
             chunks: list[Chunk]
+
+            def workspace_indices(
+                self,
+                topk: torch.Tensor,
+                metadata: SparseMLACommonMetadata,
+                *,
+                start: int = 0,
+                block_stride_rows: int | None = None,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                # Workspace starts are relative to each chunk. Device-only
+                # batches also convert the leading decode rows in this launch.
+                rows = slice(start, topk.shape[0])
+                indices, counts = triton_convert_req_index_to_global_index(
+                    metadata.req_id_per_token[rows],
+                    metadata.block_table,
+                    topk[rows],
+                    BLOCK_SIZE=metadata.block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    NUM_TOPK_TOKENS=topk.shape[1],
+                    HAS_PREFILL_WORKSPACE=True,
+                    prefill_workspace_request_ids=self.request_ids[rows],
+                    prefill_workspace_starts=self.workspace_starts,
+                    return_valid_counts=True,
+                )
+                return indices, counts
 
         num_prefills: int = 0
         num_decodes: int = 0
@@ -1129,6 +1155,65 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         )
         return gathered_kv, topk_indices, topk_length
 
+    def _device_fp8_mqa_inputs(
+        self,
+        topk: torch.Tensor,
+        attn_metadata: FlashMLASparseMetadata,
+        kv_cache: torch.Tensor,
+        workspace: torch.Tensor | None,
+        fp8: FlashMLASparseMetadata.FP8SeparatePrefillDecode,
+    ) -> Iterator[SparseMQAInput]:
+        # PCP+DCP converts decode in the mixed-batch call and prefill
+        # after gathering each chunk.
+        counts = None
+        if not self.pcp_dcp_kv_gather:
+            kv_pages, stride = _fp8_kv_pages(kv_cache, attn_metadata.block_size)
+            if workspace is None:
+                physical = self._convert_logical_to_physical_topk(
+                    topk,
+                    attn_metadata,
+                    block_stride_rows=stride,
+                    return_valid_counts=True,
+                )
+                yield SparseMQAInput(slice(0, topk.shape[0]), kv_pages, physical)
+                return
+
+            assert fp8.prefill is not None
+            topk, counts = fp8.prefill.workspace_indices(
+                topk, attn_metadata, block_stride_rows=stride
+            )
+            if fp8.num_decode_tokens:
+                rows = slice(0, fp8.num_decode_tokens)
+                yield SparseMQAInput(rows, kv_pages, topk[rows])
+
+        if workspace is None:
+            return
+        assert fp8.prefill is not None
+        if self.kv_cache_dtype == "fp8_ds_mla":
+            gather = ops.cp_gather_and_upconvert_fp8_kv_cache
+        else:
+            gather = ops.cp_gather_and_upconvert_nvfp4_kv_cache
+            kv_cache = kv_cache.view(torch.uint8)
+
+        for chunk in fp8.prefill.chunks:
+            rows = chunk.tokens_slice
+            kv = workspace[: chunk.chunk_tot_seqlen]
+            gather(
+                kv_cache,
+                kv,
+                chunk.block_table,
+                chunk.workspace_starts,
+                len(chunk.block_table),
+            )
+            if self.pcp_dcp_kv_gather:
+                kv, indices, lengths = self._gather_prefill_chunk(
+                    chunk, kv, topk[rows], attn_metadata, fp8.prefill
+                )
+            else:
+                assert counts is not None
+                indices, lengths = topk[rows], counts[rows]
+            yield SparseMQAInput(rows, kv, (indices, lengths))
+
     def _forward_fp8_kv_separate_prefill_decode(
         self,
         q: torch.Tensor,
@@ -1169,127 +1254,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             "FP8 sparse MLA expects either the decode subset or the full batch"
         )
 
-        decode_topk: torch.Tensor | None = None
-        index_group = self.index_group
-        uses_host_cache = isinstance(index_group, HiSparseMLAIndexGroup)
-        if uses_host_cache and num_decode_tokens > 0:
-            decode_topk = topk_indices[:num_decode_tokens]
-
-        prefill_ready = None
-        if num_prefill_tokens > 0 and uses_host_cache:
-            assert fp8_metadata.prefill is not None
-            first_chunk = fp8_metadata.prefill.chunks[0]
-            assert isinstance(index_group, HiSparseMLAIndexGroup)
-            _, prefill_bf16_workspace, *_ = (
-                current_workspace_manager().get_simultaneous(*self.workspace_specs)
-            )
-            prefill_ready = index_group.gather_fp8_prefill(
-                self.index_group_index,
-                kv_c_and_k_pe_cache,
-                prefill_bf16_workspace[: first_chunk.chunk_tot_seqlen],
-                first_chunk.block_table,
-                first_chunk.workspace_starts,
-                len(first_chunk.block_table),
-                attn_metadata,
-                first_chunk.req_start_idx,
-            )
-
-        prefill_request_ids = None
-        prefill_workspace_starts = None
-        has_prefill_workspace = False
-        if num_prefill_tokens > 0:
-            assert fp8_metadata.prefill is not None
-            prefill_request_ids = fp8_metadata.prefill.request_ids
-            prefill_workspace_starts = fp8_metadata.prefill.workspace_starts
-            has_prefill_workspace = True
-
-        # Convert per-request indices to global slots (decode) or workspace
-        # offsets (prefill).
-        # For FP8 cache: prefill uses workspace mapping (upconverted to BF16)
-        # For BF16 cache: always use global cache slots (no workspace)
-        # prefill_workspace_starts has been adjusted in-place per chunk so
-        # prefill indices automatically come out chunk-local
-        # Under PCP+DCP the decode rows are converted by the mixed-batch call
-        # and the prefill rows per chunk, against the gathered workspace.
-        lse: torch.Tensor | None = None
-        topk_length: torch.Tensor | None = None
-        kv_pages, block_stride_rows = _fp8_kv_pages(
-            kv_c_and_k_pe_cache, attn_metadata.block_size
-        )
-        if self.pcp_dcp_kv_gather:
-            pass
-        elif num_prefill_tokens == 0 and not uses_host_cache:
-            topk_indices, topk_length = self._convert_logical_to_physical_topk(
-                topk_indices,
-                attn_metadata,
-                block_stride_rows=block_stride_rows,
-                return_valid_counts=True,
-            )
-        elif num_prefill_tokens > 0:
-            topk_indices, topk_length = triton_convert_req_index_to_global_index(
-                attn_metadata.req_id_per_token[: topk_indices.shape[0]],
-                attn_metadata.block_table,
-                topk_indices,
-                BLOCK_SIZE=attn_metadata.block_size,
-                BLOCK_STRIDE_ROWS=block_stride_rows,
-                NUM_TOPK_TOKENS=topk_indices.shape[1],
-                HAS_PREFILL_WORKSPACE=has_prefill_workspace,
-                prefill_workspace_request_ids=prefill_request_ids,
-                prefill_workspace_starts=prefill_workspace_starts,
-                return_valid_counts=True,
-            )
-
-        fp8_metadata = attn_metadata.fp8_extra_metadata
-        assert isinstance(fp8_metadata, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
-
-        def _fp8_decode(
-            q: torch.Tensor,
-            topk_indices: torch.Tensor,
-        ) -> torch.Tensor:
-            assert fp8_metadata.decode is not None
-            if self.pcp_dcp_kv_gather:
-                # Attend this rank's KV shard; the LSE feeds the DCP merge.
-                nonlocal lse
-                out, lse = self._forward_fp8_kv_mixed_batch(
-                    q,
-                    kv_c_and_k_pe_cache,
-                    topk_indices,
-                    attn_metadata,
-                    kernel_metadata=fp8_metadata.decode.kernel_metadata,
-                )
-                return out
-            if uses_host_cache:
-                return self._host_backed_fp8_decode(
-                    q,
-                    topk_indices,
-                    attn_metadata,
-                    fp8_metadata.decode.kernel_metadata,
-                    num_decodes,
-                )
-            # Reshape q: (num_decode_tokens, num_heads, head_dim)
-            #         -> (num_decodes, seq_len, num_heads, head_dim)
-            q = reshape_query_for_spec_decode(q, num_decodes)
-            seq_len = q.shape[1]
-            # Reshape topk_indices: (num_decode_tokens, topk)
-            #                    -> (num_decodes, seq_len, topk)
-            topk_indices = topk_indices.view(num_decodes, seq_len, -1)
-            attn_out, _ = self._fp8_flash_mla_kernel(
-                q=q,
-                kv_c_and_k_pe_cache=kv_pages,
-                topk_indices=topk_indices,
-                kernel_metadata=fp8_metadata.decode.kernel_metadata,
-            )
-            # Reshape output: (num_decodes, seq_len, num_heads, head_dim_v)
-            #              -> (num_decode_tokens, num_heads, head_dim_v)
-            return reshape_attn_output_for_spec_decode(attn_out)
-
-        # Pure decode: direct call without allocation
-        if num_decode_tokens > 0 and num_prefill_tokens == 0:
-            assert fp8_metadata.decode is not None
-            attn_out = _fp8_decode(
-                q, decode_topk if decode_topk is not None else topk_indices
-            )
-        else:
+        prefill_bf16_workspace = None
+        if num_prefill_tokens:
             _, prefill_bf16_workspace, *_, padded_out, compact_out = (
                 current_workspace_manager().get_simultaneous(*self.workspace_specs)
             )
@@ -1302,74 +1268,61 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             else:
                 attn_out = compact_out[:num_mqa_tokens]
 
-            if num_decode_tokens > 0:
-                attn_out[:num_decode_tokens] = _fp8_decode(
+        if isinstance(self.index_group, HiSparseMLAIndexGroup):
+            batches = self.index_group.fp8_mqa_inputs(
+                self.index_group_index,
+                topk_indices,
+                attn_metadata,
+                prefill_bf16_workspace,
+                fp8_metadata,
+            )
+        else:
+            batches = self._device_fp8_mqa_inputs(
+                topk_indices,
+                attn_metadata,
+                kv_c_and_k_pe_cache,
+                prefill_bf16_workspace,
+                fp8_metadata,
+            )
+        lse = None
+        if num_decode_tokens:
+            assert fp8_metadata.decode is not None
+            kernel_metadata = fp8_metadata.decode.kernel_metadata
+            if self.pcp_dcp_kv_gather:
+                decode_out, lse = self._forward_fp8_kv_mixed_batch(
                     q[:num_decode_tokens],
-                    decode_topk
-                    if decode_topk is not None
-                    else topk_indices[:num_decode_tokens],
+                    kv_c_and_k_pe_cache,
+                    topk_indices[:num_decode_tokens],
+                    attn_metadata,
+                    kernel_metadata=kernel_metadata,
                 )
-
-            assert fp8_metadata.prefill is not None
-            for chunk_index, chunk in enumerate(fp8_metadata.prefill.chunks):
-                chunk_workspace = prefill_bf16_workspace[: chunk.chunk_tot_seqlen]
-                if uses_host_cache and chunk_index > 0:
-                    assert isinstance(index_group, HiSparseMLAIndexGroup)
-                    prefill_ready = index_group.gather_fp8_prefill(
-                        self.index_group_index,
-                        kv_c_and_k_pe_cache,
-                        chunk_workspace,
-                        chunk.block_table,
-                        chunk.workspace_starts,
-                        len(chunk.block_table),
-                        attn_metadata,
-                        chunk.req_start_idx,
-                    )
-                if uses_host_cache:
-                    assert prefill_ready is not None
-                    current_stream().wait_event(prefill_ready)
-                elif self.kv_cache_dtype == "fp8_ds_mla":
-                    ops.cp_gather_and_upconvert_fp8_kv_cache(
-                        kv_c_and_k_pe_cache,
-                        chunk_workspace,
-                        chunk.block_table,
-                        chunk.workspace_starts,
-                        len(chunk.block_table),
-                    )
-                else:
-                    ops.cp_gather_and_upconvert_nvfp4_kv_cache(
-                        kv_c_and_k_pe_cache.view(torch.uint8),
-                        chunk_workspace,
-                        chunk.block_table,
-                        chunk.workspace_starts,
-                        len(chunk.block_table),
-                    )
-
-                chunk_q = q[chunk.tokens_slice]
-                if self.pcp_dcp_kv_gather:
-                    chunk_workspace, chunk_topk_indices_workspace, chunk_topk_length = (
-                        self._gather_prefill_chunk(
-                            chunk,
-                            chunk_workspace,
-                            topk_indices[chunk.tokens_slice],
-                            attn_metadata,
-                            fp8_metadata.prefill,
-                        )
-                    )
-                else:
-                    chunk_topk_indices_workspace = topk_indices[chunk.tokens_slice]
-                    assert topk_length is not None
-                    chunk_topk_length = topk_length[chunk.tokens_slice]
-
-                chunk_out, chunk_lse = self._bf16_flash_mla_kernel(
-                    chunk_q,
-                    chunk_workspace,
-                    chunk_topk_indices_workspace,
-                    chunk_topk_length,
-                    out=padded_out[chunk.tokens_slice],
+            else:
+                decode = next(batches)
+                decode_q = reshape_query_for_spec_decode(
+                    decode.select_query(q), num_decodes
                 )
-                attn_out[chunk.tokens_slice].copy_(chunk_out)
-                del chunk_out, chunk_lse
+                decode_out, _ = self._fp8_flash_mla_kernel(
+                    q=decode_q,
+                    kv_c_and_k_pe_cache=decode.kv_cache,
+                    topk_indices=decode.topk.view(num_decodes, decode_q.shape[1], -1),
+                    kernel_metadata=kernel_metadata,
+                )
+                decode_out = reshape_attn_output_for_spec_decode(decode_out)
+
+            if not num_prefill_tokens:
+                return decode_out, lse
+            attn_out[:num_decode_tokens] = decode_out
+
+        for batch in batches:
+            chunk_out, chunk_lse = self._bf16_flash_mla_kernel(
+                batch.select_query(q),
+                batch.kv_cache,
+                batch.topk,
+                batch.valid_counts,
+                out=padded_out[batch.rows],
+            )
+            attn_out[batch.rows].copy_(chunk_out)
+            del chunk_out, chunk_lse
 
         if self.pcp_dcp_kv_gather and lse is None:
             # No decode rows: the DCP merge still expects an LSE, of no rows.
@@ -1553,35 +1506,6 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             lse = lse[:, :actual_num_heads, :]
 
         return out, lse
-
-    def _host_backed_fp8_decode(
-        self,
-        q: torch.Tensor,
-        topk_indices: torch.Tensor,
-        attn_metadata: FlashMLASparseMetadata,
-        kernel_metadata: FlashMLASparseMetadata.FP8KernelMetadata,
-        num_decodes: int,
-    ) -> torch.Tensor:
-        assert isinstance(self.index_group, HiSparseMLAIndexGroup)
-        physical_topk = self.index_group.convert_logical_to_physical_topk(
-            self.index_group_index,
-            topk_indices,
-            attn_metadata,
-            block_stride_rows=None,
-            return_valid_counts=False,
-        )
-        assert isinstance(physical_topk, torch.Tensor)
-        q = reshape_query_for_spec_decode(q, num_decodes)
-        physical_topk = physical_topk.view(num_decodes, q.shape[1], -1)
-        hot_cache = self.index_group.physical_kv_cache(self.index_group_index)
-        hot_rows, _ = flat_kv_row_view(hot_cache, hot_cache.shape[1])
-        output, _ = self._fp8_flash_mla_kernel(
-            q=q,
-            kv_c_and_k_pe_cache=hot_rows.unsqueeze(1),
-            topk_indices=physical_topk,
-            kernel_metadata=kernel_metadata,
-        )
-        return reshape_attn_output_for_spec_decode(output)
 
     def _should_use_bf16_small_head_kernel(self, actual_num_heads: int) -> bool:
         if not current_platform.is_device_capability_family(90):
