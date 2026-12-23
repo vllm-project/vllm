@@ -4375,17 +4375,21 @@ class VllmConfig:
             # loaded block is the page a local prefix-cache hit would reuse.
             # Other connectors split pages into named state components or send
             # a request's running state, which ReplaySSM pages do not support.
+            names = self.kv_transfer_config.connector_names()
             unsupported = [
-                name
-                for name in self.kv_transfer_config.connector_names()
-                if name not in _REPLAYSSM_KV_CONNECTORS
+                name for name in names if name not in _REPLAYSSM_KV_CONNECTORS
             ]
-            if unsupported:
+            if not names or unsupported:
+                got = (
+                    ", ".join(unsupported)
+                    if unsupported
+                    else (self.kv_transfer_config.kv_connector or "none")
+                )
                 raise ValueError(
                     "--use-replayssm supports only "
                     f"{', '.join(_REPLAYSSM_KV_CONNECTORS)} among KV connectors "
                     "(no P/D disaggregation or other KV cache offload); got "
-                    f"{', '.join(unsupported)}"
+                    f"{got}"
                 )
         return self
 

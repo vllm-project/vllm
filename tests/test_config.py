@@ -525,7 +525,9 @@ def _multi_connector(*names: str) -> KVTransferConfig:
         kv_connector="MultiConnector",
         kv_role="kv_both",
         kv_connector_extra_config={
-            "connectors": [{"kv_connector": name, "kv_role": "kv_both"} for name in names]
+            "connectors": [
+                {"kv_connector": name, "kv_role": "kv_both"} for name in names
+            ]
         },
     )
 
@@ -535,7 +537,9 @@ def _multi_connector(*names: str) -> KVTransferConfig:
     [
         pytest.param(None, None, id="none"),
         pytest.param(
-            KVTransferConfig(kv_connector="SimpleCPUOffloadConnector", kv_role="kv_both"),
+            KVTransferConfig(
+                kv_connector="SimpleCPUOffloadConnector", kv_role="kv_both"
+            ),
             None,
             id="simple-cpu-offload",
         ),
@@ -543,6 +547,11 @@ def _multi_connector(*names: str) -> KVTransferConfig:
             _multi_connector("SimpleCPUOffloadConnector"),
             None,
             id="multi-simple-cpu-offload",
+        ),
+        pytest.param(
+            _multi_connector(),
+            "got MultiConnector$",
+            id="multi-empty",
         ),
         pytest.param(
             KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_producer"),
@@ -588,12 +597,8 @@ def test_replayssm_validates_kv_connectors(
             architecture="NemotronHForCausalLM",
             dtype=torch.bfloat16,
         ),
-        mamba_config=SimpleNamespace(
-            backend=backend, enable_stochastic_rounding=False
-        ),
-        parallel_config=SimpleNamespace(
-            pipeline_parallel_size=1, use_ubatching=False
-        ),
+        mamba_config=SimpleNamespace(backend=backend, enable_stochastic_rounding=False),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1, use_ubatching=False),
         kv_transfer_config=kv_transfer_config,
     )
     if error:

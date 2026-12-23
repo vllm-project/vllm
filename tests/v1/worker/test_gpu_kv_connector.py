@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import vllm.v1.worker.gpu.kv_connector as kv_connector_module
+import vllm.v1.worker.gpu.model_runner as model_runner_module
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
@@ -737,3 +738,85 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
     handle_preemptions = connector.kv_connector.handle_preemptions
     assert isinstance(handle_preemptions, Mock)
     assert handle_preemptions.call_count == int(not disabled)
+
+
+@pytest.mark.parametrize("use_replayssm_trackers", [False, True])
+def test_sample_tokens_defers_kv_finalize_for_replayssm_trackers(
+    monkeypatch: pytest.MonkeyPatch,
+    use_replayssm_trackers: bool,
+):
+    """Without a speculator (e.g. FlashInfer ReplaySSM STP), sample_tokens must
+    still defer KV save finalization past postprocess_sampled so ReplaySSM
+    materialization completes before wait_for_save copies pages."""
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events)
+    connector.requires_step_completion = True
+    connector.pre_forward(_scheduler_output(False))
+
+    waited_streams: list[object] = []
+
+    class FakeAsyncOutput:
+        def __init__(self, **_kwargs):
+            pass
+
+        def wait_for_stream(self, stream):
+            waited_streams.append(stream)
+
+    monkeypatch.setattr(model_runner_module, "AsyncOutput", FakeAsyncOutput)
+
+    runner = object.__new__(GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(use_replayssm_trackers=use_replayssm_trackers)
+    runner.kv_connector = connector
+    runner.is_last_pp_rank = True
+    runner.pcp_manager = None
+    runner.pp_handler = None
+    runner.aux_output_connector = None
+    runner.speculator = None
+    runner.num_speculative_steps = 0
+    runner.check_ep_fault = False
+    runner.main_stream = object()
+    runner.output_copy_stream = object()
+    runner.eplb = SimpleNamespace(step=lambda **_: None)
+    runner.model = SimpleNamespace(compute_logits=Mock())
+    runner.req_states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=None),
+        num_computed_tokens=SimpleNamespace(gpu=None),
+        prompt_len=SimpleNamespace(np=None),
+    )
+    runner.prompt_logprobs_worker = SimpleNamespace(
+        compute_prompt_logprobs=lambda *_args: None,
+        compute_prompt_token_id_logprobs=lambda *_args: None,
+    )
+    runner.execute_model_state = SimpleNamespace(
+        input_batch=SimpleNamespace(
+            req_ids=["r0"],
+            idx_mapping=torch.tensor([0]),
+            query_start_loc=torch.tensor([0, 1]),
+            num_draft_tokens_per_req=None,
+        ),
+        attn_metadata={},
+        slot_mappings_by_layer={},
+        hidden_states=torch.zeros(1, 1),
+        aux_hidden_states=None,
+        dp_sync_state=None,
+        finished_req_ids=set(),
+        ec_connector_output=None,
+        cudagraph_stats=None,
+        num_spec_tokens_to_schedule=0,
+    )
+    sampler_output = SimpleNamespace(sampled_token_ids=torch.tensor([[1]]))
+    monkeypatch.setattr(
+        runner, "sample", lambda *_args: (sampler_output, torch.tensor([1]), None)
+    )
+    monkeypatch.setattr(
+        runner, "postprocess_sampled", lambda *_args: events.append("postprocess")
+    )
+
+    runner.sample_tokens(None)
+
+    if use_replayssm_trackers:
+        assert events == ["bind", "start", "results", "postprocess", "wait", "clear"]
+        assert waited_streams == [runner.main_stream]
+    else:
+        assert events == ["bind", "start", "wait", "results", "clear", "postprocess"]
+        assert waited_streams == []

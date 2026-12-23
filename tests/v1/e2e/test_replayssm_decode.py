@@ -811,10 +811,10 @@ def test_flashinfer_replayssm_mtp_preemption_and_boundary_reuse(vllm_runner):
     ("model_name", "mamba_backend", "num_speculative_tokens"),
     [
         pytest.param(
-            GDN_MODEL, "triton", 3, marks=large_gpu_mark(min_gb=40), id="gdn-mtp3"
+            GDN_MODEL, "triton", 3, marks=large_gpu_mark(min_gb=24), id="gdn-mtp3"
         ),
         pytest.param(
-            GDN_MODEL, "triton", 0, marks=large_gpu_mark(min_gb=40), id="gdn-stp"
+            GDN_MODEL, "triton", 0, marks=large_gpu_mark(min_gb=24), id="gdn-stp"
         ),
         pytest.param(
             QWEN4_EXP_MODEL, "triton", 3, marks=qwen4_exp_marks, id="qwen4-exp-mtp3"
@@ -831,8 +831,8 @@ def test_replayssm_simple_cpu_offload_hit_matches_cold(
     lazy_offload: bool,
 ):
     """A Mamba block restored from the SimpleCPUOffloadConnector CPU tier
-    resumes ReplaySSM like a cold run: with lazy offload, the block decode
-    completed; with eager offload, the last block prefill cached."""
+    resumes ReplaySSM like a cold run in both eager and lazy offload modes,
+    including the block that decode completed."""
     from vllm import TokensPrompt
     from vllm.config import KVTransferConfig
 
@@ -895,10 +895,17 @@ def test_replayssm_simple_cpu_offload_hit_matches_cold(
             generate([2000 + seed] * (block + 1), 1)
         reset_gpu_prefix_cache()
 
+        before = _metric_counts(llm) if speculative_config is not None else {}
         warm = generate(next_turn, 32)
-        # Eager offload stores the blocks prefill caches; lazy offload also
-        # stores the one decode completed, which the hit then resumes from.
-        assert warm.num_cached_tokens == (2 if lazy_offload else 1) * block
+        # Both modes store the block decode completed (lazy on GPU eviction,
+        # eager on request finish), so the CPU hit resumes at the second block.
+        assert warm.num_cached_tokens == 2 * block
+        if speculative_config is not None:
+            after = _metric_counts(llm)
+            accepted = after["vllm:spec_decode_num_accepted_tokens"] - before.get(
+                "vllm:spec_decode_num_accepted_tokens", 0
+            )
+            assert accepted > 0, accepted
         # The reference skips both tiers; resetting the CPU tier would abandon
         # the lazy stores still in flight.
         cold = generate(next_turn, 32, read_cache=False)

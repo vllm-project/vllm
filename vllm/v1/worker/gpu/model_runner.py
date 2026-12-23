@@ -2527,8 +2527,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 
-        # Collect KV transfer results now; finalize saves after the drafter runs.
-        defer_kv_finalize = self.speculator is not None
+        # Collect KV transfer results now; finalize saves after postprocess
+        # (ReplaySSM materialization) and the drafter run.
+        defer_kv_finalize = (
+            self.speculator is not None or self.vllm_config.use_replayssm_trackers
+        )
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(
             finished_req_ids, defer_finalize=defer_kv_finalize
         )
@@ -2621,8 +2624,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
 
-        if self.speculator is not None and self.kv_connector.requires_step_completion:
-            # The output copy was enqueued before the drafter's KV writes.
+        if defer_kv_finalize and self.kv_connector.requires_step_completion:
+            # The output copy was enqueued before postprocess and drafter KV writes.
             async_output.wait_for_stream(self.main_stream)
 
         return self.kv_connector.add_kv_checksums(async_output)
