@@ -631,7 +631,64 @@ PyNccl. The sharded indexer uses four 128-dimensional query heads, a
 handles context parallelism, full mixed-batch graphs, batch-invariant execution,
 and configurations with disabled PyNccl or NCCL symmetric memory.
 
-By default, both options are off. Each enabled path requires at least 4,096
+When both options are unset, H20 TP4 and TP8 can select both paths automatically
+for the 16- and 24-head QSA layouts (two KV heads, head dimension 256).
+This requires BF16 attention and indexer caches, one NVLink-connected
+TP group with active custom all-reduce and an existing PyTorch symmetric
+memory buffer, DP1, PP1, no HiSparse, LoRA or microbatching, and
+either no speculation or fixed three-token MTP. The batch token budget
+must be at least 4,096.
+
+Selection runs at each scheduler step. For one prefill without concurrent
+decode, the table gives the minimum number of **new** tokens. The context
+includes the cached prefix and the current chunk. Use the long-context
+column first when the context reaches 65,536 tokens. The minimum context
+applies only to the cost estimate for multiple prefills.
+
+| TP | Query heads | Prefix below 1,536 | Prefix at least 1,536 | Long context | Minimum context counted in a batch | Long prefill joining 1–7 decodes |
+| --: | --: | --: | --: | --: | --: | --: |
+| 4 | 16 | 3,072 | 2,688 | 2,560 | 448 | 2,944 |
+| 4 | 24 | 2,688 | 1,920 | 1,920 | 640 | 2,176 |
+| 8 | 16 | 3,584 | 3,328 | 3,072 | 320 | 3,328 |
+| 8 | 24 | 2,560 | 2,304 | 2,176 | 320 | 2,432 |
+
+Multiple prefills can share an exchange. The estimate uses each request's
+scheduled rows and visible context, capped at the 2,048 selected keys.
+For example, at TP8 with 16 query heads, four fresh 1,024-token requests
+stay local and eight such requests can shard. A long request mixed with
+many short requests can stay local because all rows pay for the exchange.
+For TP4 prefill-only batches containing a request below the minimum
+context above, one more condition applies. Either the counted new
+tokens or the longest visible context must reach at least
+2,688 tokens for 16 heads or 3,328 for 24 heads.
+On TP4 with 24 query heads, a fresh 2,491-token request with six
+272-token requests stays local. With 4,096 visible tokens for the first
+request, the same batch has enough work to shard.
+If no decode is active, a batch with many short requests can still
+qualify when requests at 65,536 context or above contribute at least
+3,072 new tokens and at least one fifth of the prefill rows.
+The scheduler never waits for more requests to enable sharding.
+
+When new requests arrive during decode, only prefill rows can shard.
+For a single arrival with fewer than 2,048 cached tokens, add 256 rows
+to the first threshold, or 512 rows with eight or more active decodes.
+A longer prefix at 65,536 context or above uses the last column when
+joining up to seven decodes. Other prefix hits use the smaller of the
+first threshold and the last column plus 384. Multiple arrivals require
+at least 6,144 prefill rows in the step.
+
+Uneven verification widths or missing host context lengths in a mixed
+batch keep both paths unsharded. Automatic exchange uses the existing
+TP symmetric buffer. If necessary, multiple exchanges reuse that buffer
+within one prefill step, preserving the original reduction order.
+
+Independent Top-K selection can differ between the local and sharded
+paths, so greedy decoding can produce different text. To keep the
+original path, set both options to false.
+
+Setting either option disables automatic selection. The other option
+defaults to off.
+With explicit opt-in, each enabled path requires at least 4,096
 prefill rows in a scheduling step. On SM89 TP4, at least one request must
 contribute 4,096 rows in that step. This avoids exchanging many short queries
 just because one request has a long cached prefix.

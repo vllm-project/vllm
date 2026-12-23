@@ -1034,6 +1034,7 @@ def warmup_qsa_sparse_paged_attention(
     num_query_heads: int,
     block_topk: int,
     compress_ratio: int,
+    prefill_min_rows: int | None = None,
 ) -> tuple[tuple[int | str, ...], ...]:
     """Warm split-K/merge, or the Blackwell FP8 kernel where it runs."""
     selection_width = qsa_selection_width(block_topk, compress_ratio)
@@ -1060,13 +1061,14 @@ def warmup_qsa_sparse_paged_attention(
     group_size = num_query_heads // num_kv_heads
     block_m = triton.next_power_of_2(group_size)
 
-    # Every config the dispatch can pick for this group size.
+    # Grouped prefill selects on the original batch size, before sharding.
+    modes = (False, True) if prefill_min_rows is None else (True,)
     profiles = {
         _select_config(
             num_rows, num_kv_heads, use_prefill_config, selection_width, is_fp8
         )
-        for num_rows in range(1, 8193)
-        for use_prefill_config in (False, True)
+        for num_rows in range(prefill_min_rows or 1, 8193)
+        for use_prefill_config in modes
     }
 
     # Preserve stride specialization. Batch and cache-pool sizes are runtime

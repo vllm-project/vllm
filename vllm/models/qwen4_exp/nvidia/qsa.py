@@ -82,7 +82,11 @@ from .qsa_hisparse import (
     build_qsa_hisparse_index_group,
     run_hisparse_qsa_attention,
 )
-from .qsa_indexer import QSAIndexer, supports_qsa_prefill_tp
+from .qsa_indexer import (
+    QSAIndexer,
+    auto_qsa_prefill_min_rows,
+    supports_qsa_prefill_tp,
+)
 from .qsa_metadata import (
     QSAPagedRows,
     Qwen4ExpQSANvidiaMetadata,
@@ -317,16 +321,23 @@ class Qwen4ExpQSAImpl(
         sharding = self.prefill_sharding
         if sharding is None or self.index_group is not None:
             return False
+        if metadata.flashinfer_prefill is not None or not output.is_contiguous():
+            return False
+        if indexer.automatic_prefill:
+            return (
+                metadata.auto_shard_prefill
+                and sharding.max_rows >= 4096
+                and indexer.early_prefill
+                and not indexer.skip_topk
+            )
         prefill_tokens = metadata.num_actual_tokens - metadata.num_decode_tokens
         return (
-            metadata.flashinfer_prefill is None
-            and prefill_tokens >= 4096
+            prefill_tokens >= 4096
             and metadata.max_query_len >= indexer.min_prefill_query_len
             and (
                 metadata.max_seq_len >= 65536
                 or indexer.should_shard_early(prefill_tokens, metadata.max_seq_len)
             )
-            and output.is_contiguous()
         )
 
     def forward(
@@ -743,8 +754,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         parallel = vllm_config.parallel_config
         prefill_sharding = None
+        self.auto_prefill_min_rows = auto_qsa_prefill_min_rows(vllm_config, config)
+        automatic = self.auto_prefill_min_rows is not None
         if (
-            vllm_config.attention_config.qsa_prefill_token_sharding
+            (automatic or vllm_config.attention_config.qsa_prefill_token_sharding)
             and supports_qsa_prefill_tp(tp_size)
             and self.total_num_kv_heads == 2
             and index_group is None
@@ -753,7 +766,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and parallel.prefill_context_parallel_size == 1
         ):
             prefill_sharding = QSAKVGroupPrefill(
-                get_tp_group(), replicas=tp_size // self.total_num_kv_heads
+                get_tp_group(),
+                replicas=tp_size // self.total_num_kv_heads,
+                peer_width=self.q_size if automatic else None,
             )
         self.impl: Qwen4ExpQSAImpl = Qwen4ExpQSAImpl(  # type: ignore[assignment]
             self.num_heads,
@@ -772,6 +787,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
             grouped_prefill=prefill_sharding is not None,
+            automatic=automatic and prefill_sharding is not None,
         )
         self.block_topk = self.indexer.token_topk // self.indexer.compress_ratio
         # An FP8 cache takes FP8 Q with unit scale; BF16 and NVFP4 keep BF16 Q.
@@ -981,9 +997,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             main_kv_cache = self.impl.kv_view(device_view)
         prefill_exchange = None
         on_main_q_ready = None
-        if self.use_fused_qsa_prepare and self.impl.can_shard_prefill(
+        shard_prefill = (
+            self.use_fused_qsa_prepare or self.indexer.automatic_prefill
+        ) and self.impl.can_shard_prefill(
             main_metadata, output[:num_tokens], self.indexer
-        ):
+        )
+        if self.use_fused_qsa_prepare and shard_prefill:
             sharding = self.impl.prefill_sharding
             assert sharding is not None
             prefill_rows = slice(main_metadata.num_decode_tokens, num_tokens)
@@ -1006,6 +1025,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 slot_mapping=slot_mapping,
                 main_kv_cache=main_kv_cache,
                 on_main_q_ready=on_main_q_ready,
+                allow_auto_sharding=shard_prefill,
             )
             if selected.shape != (num_tokens, self.indexer.block_topk):
                 raise RuntimeError("QSA indexer returned an invalid selection shape")

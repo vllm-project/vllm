@@ -3,7 +3,7 @@
 """Qwen4Exp weight-free QSA indexer."""
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
 from torch import nn
@@ -106,11 +106,13 @@ def supports_qsa_prefill_tp(tp_size: int, *, early: bool = False) -> bool:
     )
 
 
-def _tp_prefill_sharding_supported(vllm_config: VllmConfig) -> bool:
+def _tp_prefill_sharding_supported(
+    vllm_config: VllmConfig, *, automatic: bool = False
+) -> bool:
     parallel = vllm_config.parallel_config
     graph = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
     return (
-        vllm_config.attention_config.qsa_prefill_indexer_sharding
+        (automatic or vllm_config.attention_config.qsa_prefill_indexer_sharding is True)
         and supports_qsa_prefill_tp(parallel.tensor_parallel_size)
         and parallel.nnodes == 1
         and parallel.distributed_executor_backend == "mp"
@@ -137,6 +139,90 @@ def _supports_tp_prefill_layout(
     )
 
 
+class QSAPrefillThresholds(NamedTuple):
+    short_context: int
+    regular: int
+    long_context: int
+    min_context: int
+    long_during_decode: int
+    mixed_floor: int = 0
+
+    @classmethod
+    def for_h20(cls, tp_size: int, heads: int) -> "QSAPrefillThresholds":
+        # Measured crossovers for the two per-rank Q widths and TP groups.
+        # Only the wider TP4 layout benefits below the split-K boundary.
+        assert tp_size in (4, 8) and heads in (16, 24)
+        if tp_size == 4:
+            if heads == 16:
+                return cls(3072, 2688, 2560, 448, 2944, mixed_floor=2688)
+            return cls(2688, 1920, 1920, 640, 2176, mixed_floor=3328)
+        if heads == 16:
+            return cls(3584, 3328, 3072, 320, 3328)
+        return cls(2560, 2304, 2176, 320, 2432)
+
+
+def auto_qsa_prefill_min_rows(
+    vllm_config: VllmConfig, config: Qwen4ExpTextConfig
+) -> QSAPrefillThresholds | None:
+    """Return the jointly supported H20 prefill thresholds, if any."""
+    attn = vllm_config.attention_config
+    parallel = vllm_config.parallel_config
+    spec = vllm_config.speculative_config
+    if not (
+        attn.qsa_prefill_indexer_sharding is None
+        and attn.qsa_prefill_token_sharding is None
+        and attn.hisparse_config is None
+        and parallel.tensor_parallel_size in (4, 8)
+        and parallel.data_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and not parallel.use_ubatching
+        and vllm_config.lora_config is None
+        and _tp_prefill_sharding_supported(vllm_config, automatic=True)
+        and current_platform.is_device_capability(90)
+        # Do not extend H20 crossover points to H100 or H200.
+        and "H20" in current_platform.get_device_name().split()
+        and (
+            spec is None
+            or (
+                spec.method == "mtp"
+                and spec.num_speculative_tokens == 3
+                and not spec.enable_adaptive_verification
+                and not spec.uses_dynamic_speculative_decoding()
+            )
+        )
+        and vllm_config.scheduler_config.max_num_batched_tokens >= 4096
+        and config.num_attention_heads in (16, 24)
+        and config.num_key_value_heads == 2
+        and config.head_dim == 256
+        and config.indexer_kv_heads == 1
+        and attn.resolve_indexer_kv_dtype("bf16") == "bf16"
+        and _supports_tp_prefill_layout(
+            torch.bfloat16,
+            (config.indexer_n_heads, config.indexer_head_dim),
+            config.indexer_budget,
+            config.indexer_compress_ratio,
+        )
+    ):
+        return None
+    # Reuse the TP group's topology check. The two exchanges require NVLink.
+    device = get_tp_group().device_communicator
+    comm = getattr(device, "ca_comm", None)
+    symmetric = getattr(device, "symm_mem_comm", None)
+    if (
+        comm is None
+        or comm.disabled
+        or not comm.fully_connected
+        or symmetric is None
+        or symmetric.disabled
+        or symmetric.symm_mem_group is not symmetric.group
+        or symmetric.dtype != torch.bfloat16
+    ):
+        return None
+    return QSAPrefillThresholds.for_h20(
+        parallel.tensor_parallel_size, config.num_attention_heads
+    )
+
+
 def _use_tp_prefill_sharding(
     enabled: bool,
     q: torch.Tensor,
@@ -145,14 +231,14 @@ def _use_tp_prefill_sharding(
     compress_ratio: int,
     *,
     early: bool = False,
+    automatic: bool = False,
 ) -> bool:
     return (
         enabled
         and _supports_tp_prefill_layout(
             q.dtype, q.shape[1:], token_topk, compress_ratio
         )
-        and q.shape[0] >= 4096
-        and (max_seq_len >= 65536 or early)
+        and (automatic or (q.shape[0] >= 4096 and (max_seq_len >= 65536 or early)))
     )
 
 
@@ -174,6 +260,7 @@ class QSAIndexer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         grouped_prefill: bool = False,
+        automatic: bool = False,
     ) -> None:
         super().__init__()
         if vllm_config.cache_config is None:
@@ -181,7 +268,10 @@ class QSAIndexer(nn.Module):
         if vllm_config.model_config.dtype != torch.bfloat16:
             raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
 
-        self.tp_prefill_sharding = _tp_prefill_sharding_supported(vllm_config)
+        self.automatic_prefill = automatic
+        self.tp_prefill_sharding = _tp_prefill_sharding_supported(
+            vllm_config, automatic=automatic
+        )
         # A long cached sequence can make a batch of short queries look large.
         self.min_prefill_query_len = (
             4096
@@ -263,8 +353,11 @@ class QSAIndexer(nn.Module):
         self.indexer_dtype = indexer_dtype
         self.early_prefill = (
             self.tp_prefill_sharding
-            and supports_qsa_prefill_tp(
-                vllm_config.parallel_config.tensor_parallel_size, early=True
+            and (
+                automatic
+                or supports_qsa_prefill_tp(
+                    vllm_config.parallel_config.tensor_parallel_size, early=True
+                )
             )
             and grouped_prefill
             and _supports_tp_prefill_layout(
@@ -332,6 +425,7 @@ class QSAIndexer(nn.Module):
         slot_mapping: torch.Tensor | None = None,
         main_kv_cache: torch.Tensor | None = None,
         on_main_q_ready: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+        allow_auto_sharding: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Update indexer caches and select compressed blocks from pre-projected Q/K.
 
@@ -536,11 +630,13 @@ class QSAIndexer(nn.Module):
             tp_group = None
             if _use_tp_prefill_sharding(
                 self.tp_prefill_sharding
-                and compressed_metadata.max_query_len >= self.min_prefill_query_len,
+                and compressed_metadata.max_query_len >= self.min_prefill_query_len
+                and (not self.automatic_prefill or allow_auto_sharding),
                 prefill_q,
                 compressed_metadata.max_seq_len,
                 self.token_topk,
                 self.compress_ratio,
+                automatic=self.automatic_prefill,
                 early=self.should_shard_early(
                     prefill_q.shape[0], compressed_metadata.max_seq_len
                 ),

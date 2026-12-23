@@ -301,7 +301,9 @@ def _run_qsa_prefill(rank: int, port: int, tp_size: int = 4) -> None:
         with set_current_vllm_config(config), device, torch.inference_mode():
             initialize_model_parallel(tensor_model_parallel_size=tp_size)
             replicas = tp_size // 2
-            plan = QSAKVGroupPrefill(get_tp_group(), replicas=replicas)
+            tp = get_tp_group()
+            plan = QSAKVGroupPrefill(tp, replicas=replicas)
+            symmetric = getattr(tp.device_communicator, "symm_mem_comm", None)
             torch.manual_seed(rank // replicas)
             key = torch.randn(4, 576, 1, 256, dtype=torch.bfloat16)
             value = torch.randn_like(key)
@@ -312,6 +314,15 @@ def _run_qsa_prefill(rank: int, port: int, tp_size: int = 4) -> None:
             ) or current_platform.is_device_capability(90):
                 # A local shard at 2048 rows changes the tile size or split-K tree.
                 cases.extend([(4096, 16), (4097, 24)])
+                if current_platform.is_device_capability(90):
+                    if tp_size == 4:
+                        cases.extend([(1921, 24), (2048, 24), (2049, 24)])
+                    # One row beyond the default symmetric workspace.
+                    cases.extend(
+                        [(5461, 24), (8193, 16)]
+                        if tp_size == 4
+                        else [(21845, 24), (32769, 16)]
+                    )
             for num_rows, heads in cases:
                 query = torch.randn(
                     num_rows, heads // tp_size, 256, dtype=torch.bfloat16
@@ -334,27 +345,43 @@ def _run_qsa_prefill(rank: int, port: int, tp_size: int = 4) -> None:
                     positions=positions,
                     compress_ratio=4,
                 )
-                for overlap in (False, True):
-                    result = query.new_full((num_rows + 1, *query.shape[1:]), 17)
-                    output = result[1:]
-                    exchange = (
-                        plan.launch_query_exchange(query, gate) if overlap else None
+                plans = [plan]
+                if (
+                    current_platform.is_device_capability(90)
+                    and symmetric is not None
+                    and not symmetric.disabled
+                    and symmetric.symm_mem_group is symmetric.group
+                ):
+                    peer_plan = QSAKVGroupPrefill(
+                        tp, replicas, peer_width=heads // tp_size * 256
                     )
-                    plan.run(
-                        query,
-                        key,
-                        value,
-                        indices,
-                        table,
-                        requests,
-                        output,
-                        gate,
-                        positions,
-                        4,
-                        exchange=exchange,
-                    )
-                    torch.testing.assert_close(output, expected, atol=0, rtol=0)
-                    assert torch.all(result[0] == 17)
+                    assert peer_plan.peer is not None
+                    peer_plan.peer.warmup()
+                    plans.append(peer_plan)
+                for transport in plans:
+                    for overlap in (False, True):
+                        result = query.new_full((num_rows + 1, *query.shape[1:]), 17)
+                        output = result[1:]
+                        exchange = (
+                            transport.launch_query_exchange(query, gate)
+                            if overlap
+                            else None
+                        )
+                        transport.run(
+                            query,
+                            key,
+                            value,
+                            indices,
+                            table,
+                            requests,
+                            output,
+                            gate,
+                            positions,
+                            4,
+                            exchange=exchange,
+                        )
+                        torch.testing.assert_close(output, expected, atol=0, rtol=0)
+                        assert torch.all(result[0] == 17)
     finally:
         cleanup_dist_env_and_memory()
 

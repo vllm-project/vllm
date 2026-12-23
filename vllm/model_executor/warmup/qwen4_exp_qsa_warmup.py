@@ -140,6 +140,20 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         "Warmed up Qwen4Exp QSA sparse attention kernels: %s.",
         attention_profiles,
     )
+    sharding = owner.impl.prefill_sharding
+    limits = owner.auto_prefill_min_rows
+    if sharding is not None and limits is not None:
+        assert sharding.peer is not None
+        sharding.peer.warmup()
+        # The exchanged queries have all heads of a KV replica group.
+        warmup_qsa_sparse_paged_attention(
+            kv_cache,
+            block_table_for(owner.layer_name),
+            num_query_heads=owner.num_heads * sharding.replicas,
+            block_topk=indexer.block_topk,
+            compress_ratio=indexer.compress_ratio,
+            prefill_min_rows=limits.long_context,
+        )
     if owner.index_group is not None:
         hot_profiles = warmup_qsa_sparse_paged_attention(
             *hisparse_decode_paged_cache(owner),
