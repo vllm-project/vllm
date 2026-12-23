@@ -137,8 +137,11 @@ steps:
     - vllm/platforms/xpu.py
     - vllm/utils/host_memory.py
     - vllm/v1/core/encoder_cache_manager.py
+    - vllm/v1/core/sched/scheduler.py
     - vllm/v1/worker/gpu/ec_connector.py
     - vllm/v1/worker/gpu/mm/
+    - vllm/v1/worker/gpu/model_runner.py
+    - vllm/v1/worker/mm_encoder_model_runner.py
     - vllm/v1/worker/xpu_model_runner.py
     - examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py
     - tests/v1/ec_connector/integration/test_nixl_failure.py
