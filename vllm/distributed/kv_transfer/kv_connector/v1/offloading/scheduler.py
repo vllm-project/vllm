@@ -2318,6 +2318,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         job_status.req_id,
                     )
                     req_status.load_failed = True
+                    # Core has already truncated computed tokens. Lower the
+                    # store cursor to that surviving prefix.
+                    for handler in self._store_handlers.values():
+                        handler.on_load_failed(req_status)
                 transfers.append(
                     CompletedTransfer(
                         keys=job_status.keys,
@@ -2445,8 +2449,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Drain pending KV cache events.
 
         Complete metadata is available only when self-describing KV events
-        are enabled, and only for full-attention groups. Other shapes retain
-        the previous placeholder payload so consumers can ignore them.
+        are enabled. A chunk the events tracker cannot describe retains the
+        placeholder payload so consumers can ignore it.
 
         Yields:
             `BlockStored` or `BlockRemoved` events corresponding to

@@ -22,9 +22,12 @@ use super::error::TemplateError;
 use super::template::TemplateContext;
 use super::{
     TemplateContent, TemplateContentPart, TemplateMessage, TemplateTool, TemplateToolCall,
-    TemplateToolDefinition, TemplateToolFunction,
+    TemplateToolDefinition, TemplateToolFunction, effective_template_kwargs,
 };
-use crate::request::{ChatContent, ChatContentPart, ChatMessage};
+use crate::EffortValue;
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatOptions, OperatorRole, OperatorText,
+};
 
 /// Chat template content format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -282,18 +285,32 @@ impl ContentCapabilities {
                 Some(renders_media) => renders_media,
                 None => self.typed_user,
             },
-            ChatMessage::System { content } => {
-                self.typed_system && self.renders_media(content) != Some(false)
-            }
+            ChatMessage::System { content }
+            | ChatMessage::ToolDeclaration {
+                text:
+                    Some(OperatorText {
+                        role: OperatorRole::System,
+                        content,
+                    }),
+                ..
+            } => self.typed_system && self.renders_media(content) != Some(false),
             ChatMessage::Assistant { .. } => self.typed_assistant,
             ChatMessage::ToolResponse { content, .. } => {
                 self.typed_tool && self.renders_media(content) != Some(false)
             }
             // Lowered to another role before this, unless the template names
             // it.
-            ChatMessage::Developer { content, .. } => {
-                self.typed_developer && self.renders_media(content) != Some(false)
-            }
+            ChatMessage::Developer { content }
+            | ChatMessage::ToolDeclaration {
+                text:
+                    Some(OperatorText {
+                        role: OperatorRole::Developer,
+                        content,
+                    }),
+                ..
+            } => self.typed_developer && self.renders_media(content) != Some(false),
+            // A developer message with empty content.
+            ChatMessage::ToolDeclaration { text: None, .. } => self.typed_developer,
             // Not probed: how the template handles this role is unknown.
             ChatMessage::Custom { .. } => false,
         }
@@ -352,6 +369,49 @@ pub(super) fn renders_tool_references(
     ]));
     let unreferenced = descriptions(text_parts(&[PROBE_TOOL]));
     matches!((referenced, unreferenced), (Some(referenced), Some(unreferenced)) if referenced > unreferenced)
+}
+
+/// The effort to use for `none` if the template cannot turn reasoning off with
+/// it, as Python resolves Anthropic disabled thinking: `low` if a user turn in
+/// `content_format` fails to render with `none` or renders as with a thinking
+/// effort (GLM-5.3 renders unknown efforts as `max`).
+pub(super) fn none_effort_fallback(
+    render: &impl Fn(TemplateContext<'_>) -> Result<String, TemplateError>,
+    ctx: &ProbeContext<'_>,
+    content_format: ChatTemplateContentFormat,
+) -> Option<&'static str> {
+    let content = match content_format {
+        ChatTemplateContentFormat::String => TemplateContent::String(PROBE_USER.to_string()),
+        ChatTemplateContentFormat::OpenAi => text_parts(&[PROBE_USER]),
+    };
+    let messages = [probe_message("user", content)];
+    let defaults = ctx.template_kwargs.cloned().unwrap_or_default();
+    let render_with = |effort: &str| {
+        let chat_options = ChatOptions {
+            reasoning_effort: Some(EffortValue::from(effort)),
+            ..Default::default()
+        };
+        let template_kwargs = effective_template_kwargs(&defaults, &chat_options);
+        render(TemplateContext {
+            messages: &messages,
+            add_generation_prompt: true,
+            continue_final_message: false,
+            tools: None,
+            documents: None,
+            template_kwargs: Some(&template_kwargs),
+            special_tokens: ctx.special_tokens,
+        })
+        .ok()
+    };
+    let none = render_with("none");
+    let keeps_reasoning = none.is_none()
+        || ["low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .any(|effort| render_with(effort) == none);
+    keeps_reasoning.then(|| {
+        debug!("chat template does not turn reasoning off with reasoning_effort=none");
+        "low"
+    })
 }
 
 /// A user turn, an assistant call of the probe tool, and the call's result.
@@ -444,7 +504,8 @@ mod tests {
         ProbeContext,
     };
     use crate::renderer::hf::template::CompiledChatTemplate;
-    use crate::request::{ChatContentPart, ChatMessage};
+    use crate::renderer::test_utils::tool;
+    use crate::request::{ChatContentPart, ChatMessage, OperatorRole};
 
     /// Probe `template` with generic special tokens, as a model's tokenizer
     /// config provides them.
@@ -624,10 +685,16 @@ mod tests {
                 "tool_image",
                 ChatMessage::tool_response(vec![image()], "call00000"),
             ),
-            ("developer", ChatMessage::developer("d", None)),
+            ("developer", ChatMessage::developer("d")),
+            ("developer_image", ChatMessage::developer(vec![image()])),
             (
-                "developer_image",
-                ChatMessage::developer(vec![image()], None),
+                "declaration",
+                ChatMessage::tool_declaration(vec![tool(
+                    "lookup",
+                    "Look up",
+                    serde_json::json!({"type": "object"}),
+                    false,
+                )]),
             ),
             ("custom", ChatMessage::custom("c", "c")),
         ];
@@ -661,6 +728,7 @@ mod tests {
             tool_image         openai      string      string      string      openai      string      string
             developer          openai      string      openai      string      openai      string      string
             developer_image    openai      string      string      string      openai      string      string
+            declaration        openai      string      openai      string      openai      string      string
             custom             string      string      string      string      openai      string      string"#]].assert_eq(&table);
     }
 
@@ -674,6 +742,16 @@ mod tests {
         const PARTS_IN_USER: &str = "{%- for m in messages %}<{{ m.role }}>{%- if m.role == 'user' and m.content is not string %}{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- elif p.type == 'text' %}{{ p.text }}{%- endif %}{%- endfor %}{%- else %}{{ m.content }}{%- endif %}{%- endfor %}";
         // Parts are looped over without a string branch.
         const PARTS_ONLY: &str = "{%- for m in messages %}<{{ m.role }}>{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- else %}{{ p.text }}{%- endif %}{%- endfor %}{%- endfor %}";
+        // Developer content is printed; other roles may be parts.
+        const DEVELOPER_PRINTED: &str = "{%- for m in messages %}<{{ m.role }}>{%- if m.role == 'developer' or m.content is string %}{{ m.content }}{%- else %}{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- elif p.type == 'text' %}{{ p.text }}{%- endif %}{%- endfor %}{%- endif %}{%- endfor %}";
+        let lookup = || {
+            vec![tool(
+                "lookup",
+                "Look up",
+                serde_json::json!({"type": "object"}),
+                false,
+            )]
+        };
         let cases: Vec<(&str, &str, Vec<ChatMessage>)> = vec![
             // Qwen3: content is printed.
             (
@@ -730,12 +808,28 @@ mod tests {
                 PARTS_ONLY,
                 vec![ChatMessage::custom("c", "c"), ChatMessage::user("u")],
             ),
-            // Developer content is printed; other roles may be parts.
             (
                 "developer_content_printed",
-                "{%- for m in messages %}<{{ m.role }}>{%- if m.role == 'developer' or m.content is string %}{{ m.content }}{%- else %}{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- elif p.type == 'text' %}{{ p.text }}{%- endif %}{%- endfor %}{%- endif %}{%- endfor %}",
+                DEVELOPER_PRINTED,
                 vec![
-                    ChatMessage::developer("d", None),
+                    ChatMessage::developer("d"),
+                    ChatMessage::user(vec![image()]),
+                ],
+            ),
+            // A tool declaration is a message of its text's role.
+            (
+                "declaration_developer",
+                DEVELOPER_PRINTED,
+                vec![
+                    ChatMessage::tool_declaration_with_text(lookup(), OperatorRole::Developer, "d"),
+                    ChatMessage::user(vec![image()]),
+                ],
+            ),
+            (
+                "declaration_system",
+                DEVELOPER_PRINTED,
+                vec![
+                    ChatMessage::tool_declaration_with_text(lookup(), OperatorRole::System, "s"),
                     ChatMessage::user(vec![image()]),
                 ],
             ),
@@ -804,6 +898,8 @@ mod tests {
             parts_only                 openai               string=false parts=[user,system,developer,assistant,tool] media=[image]
             parts_only_unprobed_role   openai,openai        string=false parts=[user,system,developer,assistant,tool] media=[image]
             developer_content_printed  string,openai        string=true  parts=[user,system,assistant,tool] media=[image]
+            declaration_developer      string,openai        string=true  parts=[user,system,assistant,tool] media=[image]
+            declaration_system         openai,openai        string=true  parts=[user,system,assistant,tool] media=[image]
             audio_only                 openai               string=false parts=[] media=[audio]
             tools_required             string               string=true  parts=[] media=[]
             bos_token_concatenated     string               string=true  parts=[] media=[]

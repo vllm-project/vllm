@@ -10,6 +10,7 @@ from collections import Counter
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -967,6 +968,27 @@ def test_attention_dispatch_is_required():
         match="Layer 0 does not dispatch through the Transformers attention interface",
     ):
         Base._create_attention_instances(model)
+
+
+@pytest.mark.parametrize(
+    ("layer_type", "limit"),
+    [("indexed_attention", 32), ("chunked_attention", 64), ("hybrid", 0)],
+)
+def test_unsupported_layer_type_is_rejected(layer_type: str, limit: int, caplog_vllm):
+    """Such a layer is only accepted up to the length where it equals full attention."""
+    model = MagicMock(attention_fusers={0: ("self_attn", MagicMock())})
+    model._pp_indices.return_value = (0, 1)
+    model.text_config = SimpleNamespace(
+        layer_types=[layer_type], index_topk=32, attention_chunk_size=64
+    )
+    model.model_config.max_model_len = limit
+    Base._create_attention_instances(model)
+
+    model.model_config.max_model_len += 1
+    hint = f"--max-model-len {limit}" if limit else "support.$"
+    with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`.*{hint}"):
+        Base._create_attention_instances(model)
+    assert f"`{layer_type}` layers as full attention" in caplog_vllm.text
 
 
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)
