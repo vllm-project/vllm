@@ -600,6 +600,8 @@ class EngineCoreReadyResponse:
     kv_cache_metrics: bool = False
     supported_tasks: tuple[str, ...] = ()
     pooling_task: str | None = None
+    max_embed_len: int | None = None
+    enable_chunked_processing: bool = False
 
 
 ready_response = EngineCoreReadyResponse(
@@ -622,6 +624,8 @@ ready_response = EngineCoreReadyResponse(
     max_loras=8,
     supported_tasks=("generate", "embed"),
     pooling_task="embed",
+    max_embed_len=128,
+    enable_chunked_processing=True,
     weight_transfer_backend="nccl",
     enable_sleep_mode=True,
     supports_draft_weight_updates=True,

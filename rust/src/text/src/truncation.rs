@@ -70,18 +70,18 @@ impl PromptTruncation {
     }
 
     /// Like [`Self::apply`], for pooling requests, which keep the full
-    /// `max_model_len` as their input budget.
+    /// `max_input_tokens` as their input budget.
     pub(crate) fn apply_for_pooling(
         self,
         prompt_token_ids: &mut Vec<u32>,
         special_tokens_mask: Option<&[bool]>,
-        max_model_len: u32,
+        max_input_tokens: u32,
     ) -> Result<()> {
         self.apply_with_input_budget(
             prompt_token_ids,
             special_tokens_mask,
-            max_model_len,
-            max_model_len,
+            max_input_tokens,
+            max_input_tokens,
         )
     }
 

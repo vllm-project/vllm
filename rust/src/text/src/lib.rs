@@ -61,6 +61,8 @@ pub struct TextRequestProcessor {
     /// Runtime context window size reported by the engine startup handshake.
     /// Render-only frontends supply the downstream engine's effective value.
     max_model_len: u32,
+    /// Embedding input limit that replaces `max_model_len` when configured.
+    max_embed_len: Option<u32>,
     /// Maximum number of top log probabilities accepted by this text facade.
     max_logprobs: i32,
     /// Backend that compiles every structured-output constraint.
@@ -73,9 +75,16 @@ impl TextRequestProcessor {
         Self {
             backend,
             max_model_len,
+            max_embed_len: None,
             max_logprobs: SamplingLimits::DEFAULT_MAX_LOGPROBS,
             structured_outputs_backend: StructuredOutputBackend::default(),
         }
+    }
+
+    /// Set the embedding input limit that replaces `max_model_len`, if any.
+    pub fn with_max_embed_len(mut self, max_embed_len: Option<u32>) -> Self {
+        self.max_embed_len = max_embed_len;
+        self
     }
 
     /// Override the maximum accepted logprobs count.
@@ -252,11 +261,13 @@ impl TextLlm {
         // The engine-reported value reflects the post-profiling, auto-fitted
         // KV cache limit used at runtime.
         let max_model_len = llm.info().max_model_len;
+        let max_embed_len = llm.info().max_embed_len;
         let served_model_name = backend.model_id().to_owned();
 
         Self {
             llm,
-            processor: TextRequestProcessor::new(backend, max_model_len),
+            processor: TextRequestProcessor::new(backend, max_model_len)
+                .with_max_embed_len(max_embed_len),
             served_model_name,
             beam_searches: Default::default(),
         }

@@ -82,6 +82,7 @@ impl GrpcLlm {
             fingerprint: None,
             supported_tasks: vec![GenerationTask::Generate.into()],
             pooling_task: None,
+            max_embed_len: None,
         };
         let (ready, readiness) = watch::channel(false);
         let worker_matches_stop_strings = Arc::new(AtomicBool::new(false));

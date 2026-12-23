@@ -2233,6 +2233,7 @@ class EngineCoreProc(EngineCore):
         parallel_config = self.vllm_config.parallel_config
         scheduler_config = self.vllm_config.scheduler_config
         mm_config = self.vllm_config.model_config.multimodal_config
+        pooler_config = self.vllm_config.model_config.pooler_config
         supported_tasks = self.get_supported_tasks()
         return EngineCoreReadyResponse(
             max_model_len=self.vllm_config.model_config.max_model_len,
@@ -2262,6 +2263,12 @@ class EngineCoreProc(EngineCore):
             supported_tasks=supported_tasks,
             pooling_task=self.vllm_config.model_config.get_pooling_task(
                 supported_tasks
+            ),
+            max_embed_len=(
+                pooler_config.max_embed_len if pooler_config is not None else None
+            ),
+            enable_chunked_processing=(
+                pooler_config is not None and pooler_config.enable_chunked_processing
             ),
             max_loras=(
                 self.vllm_config.lora_config.max_loras

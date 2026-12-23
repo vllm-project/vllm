@@ -3223,6 +3223,59 @@ async fn embeddings_batch_keeps_input_order() {
     engine_task.finish().await;
 }
 
+/// Like Python, `truncate_prompt_tokens=-1` keeps the engine's `max_embed_len`
+/// tokens when it is configured.
+#[tokio::test]
+async fn embeddings_truncates_to_the_engine_max_embed_len() {
+    let ready = EngineCoreReadyResponse {
+        supported_tasks: vec![PoolingTask::Embed.into()],
+        pooling_task: Some(PoolingTask::Embed),
+        max_embed_len: Some(2),
+        ..default_ready_response()
+    };
+    let (state, engine_task) =
+        test_admin_state_with_ready_and_engine_script(ready, |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                assert_eq!(
+                    decode_prompt_token_ids(&request),
+                    Some(vec![FAKE_BOS_TOKEN_ID, b'h' as u32])
+                );
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![EngineCoreOutput {
+                            request_id: request.request_id.clone(),
+                            pooling_output: Some(Box::new(
+                                WireTensor::from_f32(vec![1], vec![0.5]).expect("embedding tensor"),
+                            )),
+                            finish_reason: Some(EngineCoreFinishReason::Stop),
+                            ..Default::default()
+                        }],
+                        finished_requests: Some(BTreeSet::from([request.request_id])),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        })
+        .await;
+    let mut app = build_router(state);
+
+    // Rejected before reaching the engine, which takes a single request.
+    let response = embeddings_request(&mut app, json!({"input": "hi"})).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = embeddings_request(
+        &mut app,
+        json!({"input": "hi", "truncate_prompt_tokens": -1}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    engine_task.finish().await;
+}
+
 /// Invalid and unimplemented requests are rejected before the engine sees any
 /// input of the batch.
 #[tokio::test]
@@ -16301,6 +16354,7 @@ fn test_llm_info() -> LlmInfo {
         }),
         supported_tasks: vec![GenerationTask::Generate.into()],
         pooling_task: None,
+        max_embed_len: None,
     }
 }
 

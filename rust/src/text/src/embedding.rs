@@ -150,6 +150,9 @@ impl TextRequestProcessor {
             validate_cache_salt(salt)?;
         }
         let arrival_time = arrival_time.unwrap_or_else(vllm_llm::current_unix_timestamp_secs);
+        // Like Python, truncation follows the configured limit even above
+        // `max_model_len`, and a prompt still longer than that is rejected.
+        let max_embed_len = self.max_embed_len.unwrap_or(self.max_model_len);
 
         let (mut prompt_token_ids, special_tokens_mask) =
             self.tokenize_prompt(prompt, add_special_tokens, prompt_truncation.is_some())?;
@@ -157,15 +160,16 @@ impl TextRequestProcessor {
             prompt_truncation.apply_for_pooling(
                 &mut prompt_token_ids,
                 special_tokens_mask.as_deref(),
-                self.max_model_len,
+                max_embed_len,
             )?;
         }
         if prompt_token_ids.is_empty() {
             return Err(Error::EmptyPromptTokenIds { request_id });
         }
-        if prompt_token_ids.len() > self.max_model_len as usize {
+        let max_input_tokens = max_embed_len.min(self.max_model_len);
+        if prompt_token_ids.len() > max_input_tokens as usize {
             return Err(Error::PromptTooLong {
-                max_model_len: self.max_model_len,
+                max_model_len: max_input_tokens,
                 prompt_len: prompt_token_ids.len() as u32,
             });
         }
@@ -424,6 +428,61 @@ mod tests {
         let prepared = processor().prepare_embedding(embedding_request).unwrap();
 
         assert_eq!(prepared.prompt_token_ids, vec![1, 2, 3, 4]);
+    }
+
+    /// `max_embed_len` replaces `max_model_len` (4 here) as the limit, but the
+    /// engine still takes at most `max_model_len` tokens.
+    #[test]
+    fn preparation_uses_the_configured_embedding_limit() {
+        let prepare = |max_embed_len, limit: Option<crate::PromptTruncationLimit>| {
+            let mut embedding_request = request(Prompt::Text("abcd".to_string()));
+            embedding_request.prompt_truncation = limit.map(|limit| PromptTruncation {
+                limit,
+                side: crate::TruncationSide::Right,
+            });
+            (processor().with_max_embed_len(Some(max_embed_len)))
+                .prepare_embedding(embedding_request)
+                .map(|prepared| prepared.prompt_token_ids)
+                .map_err(|error| error.to_string())
+        };
+        let input_budget = Some(crate::PromptTruncationLimit::InputBudget);
+        let fixed = Some(crate::PromptTruncationLimit::Fixed(4));
+
+        expect![[r#"
+            [
+                Ok(
+                    [
+                        300,
+                        97,
+                        98,
+                    ],
+                ),
+                Err(
+                    "truncate_prompt_tokens=4 cannot be greater than max_model_len = 3. Please request a smaller truncation size.",
+                ),
+                Err(
+                    "This model's maximum context length is 3 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.",
+                ),
+                Ok(
+                    [
+                        300,
+                        97,
+                        98,
+                        99,
+                    ],
+                ),
+                Err(
+                    "This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.",
+                ),
+            ]
+        "#]]
+        .assert_debug_eq(&[
+            prepare(3, input_budget),
+            prepare(3, fixed),
+            prepare(3, None),
+            prepare(8, fixed),
+            prepare(8, input_budget),
+        ]);
     }
 
     #[test]

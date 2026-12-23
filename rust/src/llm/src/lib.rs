@@ -85,6 +85,9 @@ pub struct LlmInfo {
     /// Pooling task served by default, which selects the `/v1/embeddings`
     /// handler; `None` for generation models.
     pub pooling_task: Option<PoolingTask>,
+    /// Embedding input limit that replaces `max_model_len` when configured.
+    /// `u32::MAX` when chunked processing leaves it unlimited.
+    pub max_embed_len: Option<u32>,
 }
 
 /// Token-level generation: a [`GenerateRequest`] in, a [`GenerateOutput`]
@@ -212,6 +215,10 @@ impl EngineCoreLlm {
             )),
             supported_tasks: client.ready_response().supported_tasks.clone(),
             pooling_task: client.ready_response().pooling_task,
+            max_embed_len: match client.ready_response().max_embed_len {
+                Some(len) => Some(u32::try_from(len).unwrap_or(u32::MAX)),
+                None => (client.ready_response().enable_chunked_processing).then_some(u32::MAX),
+            },
         };
         let admission = Admission::new(client.model_name(), AdmissionLimits::default());
         Self {
