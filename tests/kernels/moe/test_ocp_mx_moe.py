@@ -3961,7 +3961,6 @@ def _mxfp4_moe_kernel_weights(
     reason="AITER MXFP4 MoE requires gfx950 or gfx1250",
 )
 @pytest.mark.skipif(not is_aiter_found_and_supported(), reason="aiter is not installed")
-@pytest.mark.skipif(torch.accelerator.device_count() == 0, reason="no gpu available")
 @pytest.mark.parametrize(
     "mxfp4_backend",
     [Mxfp4MoeBackend.AITER_MXFP4_FP8, Mxfp4MoeBackend.AITER_MXFP4_BF16],
@@ -4123,7 +4122,6 @@ def _aiter_routing_kwargs(
 
 @pytest.mark.skipif(not ROCM_AVAILABLE, reason="AITER is ROCm-only")
 @pytest.mark.skipif(not is_aiter_found_and_supported(), reason="aiter is not installed")
-@pytest.mark.skipif(torch.accelerator.device_count() == 0, reason="no gpu available")
 @pytest.mark.parametrize("routing", list(AITER_ROUTING_CASES))
 @pytest.mark.parametrize("ep_size", [2, 4])
 def test_aiter_w4a16_moe_expert_parallel_matches_full(
@@ -4283,7 +4281,6 @@ def _aiter_gate_experts(
 
 @pytest.mark.skipif(not ROCM_AVAILABLE, reason="AITER is ROCm-only")
 @pytest.mark.skipif(not is_aiter_found_and_supported(), reason="aiter is not installed")
-@pytest.mark.skipif(torch.accelerator.device_count() == 0, reason="no gpu available")
 @pytest.mark.parametrize("routing", list(AITER_ROUTING_CASES))
 @pytest.mark.parametrize(
     "module", [aiter_mxfp4_w4a16_moe, aiter_mxfp4_w4a4_moe], ids=["w4a16", "w4a4"]
