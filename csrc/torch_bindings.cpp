@@ -1166,8 +1166,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                 Tensor? num_valid_rows=None,"
       "                 Tensor(g!)? slot_priorities=None,"
       "                 Tensor(h!)? request_steps=None,"
-      "                 Tensor(i!)? state_owners=None,"
-      "                 Tensor? request_owner_ids=None,"
+      "                 Tensor(i!)? state_request_hashes=None,"
+      "                 Tensor? request_hashes=None,"
       "                 int rplru_initial_age=0,"
       "                 bool advance_rplru_step=False) -> ()");
 

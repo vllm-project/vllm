@@ -712,7 +712,7 @@ class HiSparseIndexGroup:
         # request_steps counts decode steps per request state row.
         self.slot_priorities: torch.Tensor | None = None
         self.request_steps: torch.Tensor | None = None
-        self.state_owners: torch.Tensor | None = None
+        self.state_request_hashes: torch.Tensor | None = None
         # A KV-sharing reader group aliases the owner's RPLRU state; only
         # the owner advances the step clock.
         self.shares_owner_state = False
@@ -726,7 +726,7 @@ class HiSparseIndexGroup:
             self.request_steps = torch.zeros(
                 max_num_reqs, dtype=torch.int32, device=device
             )
-            self.state_owners = torch.full(
+            self.state_request_hashes = torch.full(
                 (max_num_reqs,), -1, dtype=torch.int64, device=device
             )
         self.shared_topk = _create_shared_topk_state(device, max_swap_rows, top_k)
@@ -827,7 +827,7 @@ class HiSparseRuntime:
         self.cache_ops: Any = None
         self.host_pool: HiSparseHostPool | None = None
         self.request_state_indices: torch.Tensor | None = None
-        self.request_owner_ids: torch.Tensor | None = None
+        self.request_hashes: torch.Tensor | None = None
         self.device_group_index = -1
         self._swap_step.clear()
         self._swap_staged.clear()
@@ -872,7 +872,7 @@ class HiSparseRuntime:
             group.lru_slots = owner_group.lru_slots
             group.slot_priorities = owner_group.slot_priorities
             group.request_steps = owner_group.request_steps
-            group.state_owners = owner_group.state_owners
+            group.state_request_hashes = owner_group.state_request_hashes
             group.shares_owner_state = True
             group.swap_stats = owner_group.swap_stats
         self.hot = PagedCacheView.bind(
@@ -996,8 +996,8 @@ class HiSparseRuntime:
             group.slot_priorities.fill_(torch.iinfo(torch.int32).min)
             assert group.request_steps is not None
             group.request_steps.zero_()
-            assert group.state_owners is not None
-            group.state_owners.fill_(-1)
+            assert group.state_request_hashes is not None
+            group.state_request_hashes.fill_(-1)
         group.swap_stats.zero_()
         group.copy_stream.wait_stream(compute_stream)
 
@@ -1089,9 +1089,9 @@ class HiSparseRuntime:
         swap_device_physical_rows = shared.swap_device_physical_rows[shared_rows]
         swap_counts = shared.swap_counts[shared_rows]
 
-        owner_ids = (
-            self.request_owner_ids[first_request:]
-            if group.slot_priorities is not None and self.request_owner_ids is not None
+        request_hashes = (
+            self.request_hashes[first_request:]
+            if group.slot_priorities is not None and self.request_hashes is not None
             else None
         )
 
@@ -1125,8 +1125,8 @@ class HiSparseRuntime:
             num_valid_rows,
             group.slot_priorities,
             group.request_steps,
-            group.state_owners if owner_ids is not None else None,
-            owner_ids,
+            group.state_request_hashes if request_hashes is not None else None,
+            request_hashes,
             self.rplru_initial_age,
             advance_rplru_step,
         )
@@ -1220,6 +1220,8 @@ class HiSparseRuntime:
     ) -> HiSparseTopKResult:
         """Resolve once per group and ensure this layer's rows are available."""
         num_tokens = logical_topk_indices.shape[0]
+        key = _ubatch_key()
+        first_call = self._swap_step[key] == 0
         shared_rows = self._step_rows(num_tokens, device_handle.forward.token_offset)
         group = self.index_group
         hot = self.hot
@@ -1238,19 +1240,14 @@ class HiSparseRuntime:
                 block_size=block_size,
                 return_valid_counts=return_valid_counts,
                 shared_rows=shared_rows,
-                # The RPLRU step ages rows once per decode step: advance it
-                # only on this group's first resolver call of the forward,
-                # and never from a KV-sharing reader aliasing the owner's
-                # state.
-                advance_rplru_step=(
-                    shared_rows.start == 0 and not group.shares_owner_state
-                ),
+                # Only the KV owner advances the clock once per microbatch.
+                advance_rplru_step=first_call and not group.shares_owner_state,
                 attention_indices_out=attention_indices_out,
                 valid_counts_out=valid_counts_out,
                 num_valid_rows=num_valid_rows,
             )
 
-        if not self._swap_staged[_ubatch_key()]:
+        if not self._swap_staged[key]:
             self._stage_this_layer(shared_rows)
         self.wait_for_staged_swap()
 
@@ -1516,13 +1513,16 @@ def initialize_hisparse_runtime_buffers(
     request_state_indices = torch.full(
         (max_num_reqs,), -1, dtype=torch.int32, device=device
     )
-    # Per-batch-row RPLRU owner ids (-1 = no owner); filled only under rplru.
-    request_owner_ids = torch.full(
-        (max_num_reqs,), -1, dtype=torch.int64, device=device
-    )
+    request_hashes = None
+    if any(
+        cache.runtime.index_group.slot_priorities is not None for cache in cache_handles
+    ):
+        request_hashes = torch.full(
+            (max_num_reqs,), -1, dtype=torch.int64, device=device
+        )
     for cache_handle in cache_handles:
         cache_handle.runtime.request_state_indices = request_state_indices
-        cache_handle.runtime.request_owner_ids = request_owner_ids
+        cache_handle.runtime.request_hashes = request_hashes
 
 
 def create_hisparse_cache_handle(
