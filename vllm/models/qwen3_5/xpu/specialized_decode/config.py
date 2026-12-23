@@ -30,10 +30,11 @@ def agree(reasons: list[str]) -> None:
         )
 
 
-def validate_deployment(config: VllmConfig) -> None:
-    """Qualify the measured deployment before constructing model weights."""
-    if not is_requested(config):
-        return
+def deployment_reasons(config: VllmConfig) -> list[str]:
+    """Why the fused MoE executor cannot serve this deployment (empty: it can).
+
+    Configuration only, so it can run before any weight is allocated: it is the
+    stage-1 verdict of the fused MoE provider (``provider.py``)."""
     model, parallel, cache = (
         config.model_config,
         config.parallel_config,
@@ -133,7 +134,16 @@ def validate_deployment(config: VllmConfig) -> None:
         ),
         (model.max_model_len > 40960, "context lengths above 40960 are unqualified"),
     )
-    reasons = [reason for failed, reason in checks if failed]
+    return [reason for failed, reason in checks if failed]
+
+
+def validate_deployment(config: VllmConfig) -> None:
+    """Qualify the device when the fused MoE is the selected provider; the
+    configuration was qualified by ``deployment_reasons`` when it was selected.
+    Every TP rank agrees on the verdict."""
+    if not is_requested(config):
+        return
+    reasons: list[str] = []
     if current_platform.is_xpu():
         device = torch.device("xpu", torch.xpu.current_device())
         props = torch.xpu.get_device_properties(device)

@@ -25,7 +25,6 @@
 """XPU Qwen3.5 implementation adapted from the NVIDIA eager model."""
 
 from collections.abc import Iterable
-from itertools import islice
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
@@ -108,6 +107,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
     sequence_parallel_chunk,
 )
+from vllm.model_executor.specialized_decode import specialized_decode_layers
 from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
@@ -120,6 +120,9 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 from .ops.ag_gemm import get_ag_gemm
 from .ops.gemm_rs import get_gemm_rs
 from .specialized_decode.hooks import initialize_specialized_decode
+from .specialized_decode.provider import register as register_decode_providers
+
+register_decode_providers()
 
 if TYPE_CHECKING:
     from vllm_xpu_kernels.moe_shared_fused_interface import XpuFusedMoeWithSharedExpert
@@ -463,9 +466,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             hidden_states = sequence_parallel_chunk(hidden_states)
 
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
-        for layer_idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer),
-            start=self.start_layer,
+        for layer_idx, layer in specialized_decode_layers(
+            self, positions, intermediate_tensors
         ):
             hidden_states, residual = layer(
                 positions=positions,
