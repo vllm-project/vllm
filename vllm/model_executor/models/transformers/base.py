@@ -856,17 +856,15 @@ class Base(
 
         logits_soft_cap = getattr(text_config, "attn_logit_softcapping", None)
         layer_types = getattr(text_config, "layer_types", None)
-        if full_layers and self.model_config.use_mla:
-            if self.vllm_config.kv_transfer_config is not None:
-                raise ValueError(
-                    "KV connectors aren't supported for an MLA model whose layers "
-                    f"{full_layers} use full attention."
-                )
-            if layer_types and "indexed_attention" in layer_types:
-                raise ValueError(
-                    "Sparse attention isn't supported for an MLA model whose layers "
-                    f"{full_layers} use full attention."
-                )
+        if (
+            full_layers
+            and self.model_config.use_mla
+            and self.vllm_config.kv_transfer_config is not None
+        ):
+            raise ValueError(
+                "KV connectors aren't supported for an MLA model whose layers "
+                f"{full_layers} use full attention."
+            )
 
         for i, attn_cls in attn_classes.items():
             attn_prefix, attn_fuser = self.attention_fusers[i]

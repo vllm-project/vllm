@@ -1069,9 +1069,7 @@ def test_attention_class_is_chosen_per_layer(
             assert attention.attn.kwargs["num_kv_heads"] == 4
 
 
-@pytest.mark.parametrize(
-    "feature", ["Decode context parallelism", "KV connectors", "Sparse attention"]
-)
+@pytest.mark.parametrize("feature", ["Decode context parallelism", "KV connectors"])
 def test_mla_with_full_attention_layers_is_rejected(feature, monkeypatch):
     """These could be silently wrong for a model with both kinds of layers."""
     monkeypatch.setattr(base, "Attention", RecordedAttention)
@@ -1079,8 +1077,6 @@ def test_mla_with_full_attention_layers_is_rejected(feature, monkeypatch):
     backend = build_mla_backend([512, 1024, 512, 1024])
     if feature == "KV connectors":
         backend.vllm_config.kv_transfer_config = KVTransferConfig()
-    elif feature == "Sparse attention":
-        backend.text_config.layer_types = ["indexed_attention"] * NUM_LAYERS
     else:
         backend.parallel_config.decode_context_parallel_size = 2
 
