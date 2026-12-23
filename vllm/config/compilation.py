@@ -101,16 +101,12 @@ def prefill_cudagraph_capture_grid(
 def varlen_decode_cudagraph_capture_grid(
     max_tokens: int, dense_head: bool = False
 ) -> list[int]:
-    """The token-count grid of adaptive verification's decode graphs: 1 through 8
-    (every count up to 32 with `dense_head`), then 4 sizes per doubling from 8
-    to 1024, every 128 up to 4096 and every 256 beyond. Adaptive verification
-    picks its verify budget from the captured sizes, so it needs a finer grid
-    than prefill."""
-    # Padding can regress adaptive verification at small batch sizes (e.g. 1),
-    # so capture every token count up to 8.
-    grid = set(range(1, 33 if dense_head else 9))
-    low = 8
-    grid.add(low)
+    """The token-count grid of adaptive verification's decode graphs: every count
+    up to 4 (32 with `dense_head`), then 4 sizes per doubling up to 1024, every
+    128 up to 4096 and every 256 beyond. Adaptive verification picks its verify
+    budget from the captured sizes, so it needs a finer grid than prefill."""
+    grid = set(range(1, 33 if dense_head else 5))
+    low = 4
     while low < 1024:
         grid.update(range(low + low // 4, 2 * low + 1, low // 4))
         low *= 2
