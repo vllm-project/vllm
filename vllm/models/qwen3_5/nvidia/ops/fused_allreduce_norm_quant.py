@@ -45,7 +45,7 @@ logger = init_logger(__name__)
 _GEMMA_WEIGHT_BIAS = 1.0
 
 # Set when the quant workspace cannot be created for this TP group (e.g. the
-# trtllm backend across nodes); get_fi_ar_quant_workspace raises on every call.
+# trtllm backend across nodes); get_fi_ar_workspace raises on every call.
 _workspace_unsupported = False
 
 
@@ -76,7 +76,7 @@ def _get_workspace(hidden_states: torch.Tensor, tp_size: int):
         return None
 
     try:
-        workspace = fi_ar.get_fi_ar_quant_workspace(
+        workspace = fi_ar.get_fi_ar_workspace(
             world_size=tp_size,
             rank=get_tensor_model_parallel_rank(),
             max_token_num=max_token_num,
