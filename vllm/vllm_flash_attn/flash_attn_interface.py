@@ -473,14 +473,31 @@ def flash_attn_varlen_func(
             q.dtype == torch.float8_e4m3fn
             and torch.cuda.get_device_capability()[0] == 9
         ):
+            kv_shared = k_descale is not None and k_descale is v_descale
             q_descale, k_descale, v_descale = (
                 t.clone(memory_format=torch.contiguous_format)
                 if t is not None and t.ndim == 2 and t.stride(1) != 1
                 else t
                 for t in (q_descale, k_descale, v_descale)
             )
+            if kv_shared:
+                v_descale = k_descale
 
-        from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd
+        from vllm.vllm_flash_attn.cute.interface import (
+            TensorwiseScales,
+            _flash_attn_fwd,
+        )
+
+        fa4_q_descale = None if fa4_fp8_kv_dequant else q_descale
+        scales = (
+            TensorwiseScales(q=fa4_q_descale, k=k_descale, v=v_descale)
+            if (
+                fa4_q_descale is not None
+                or k_descale is not None
+                or v_descale is not None
+            )
+            else None
+        )
 
         # SM90 d512 accepts native FP16/BF16 Q and paged E4M3 K/V.
         # It uses compensated FP8 MMA with FP32 running accumulation.
@@ -512,9 +529,7 @@ def flash_attn_varlen_func(
             block_sparse_tensors=block_sparse_tensors,
             aux_tensors=aux_tensors,
             aux_tensor_leading_dims=aux_tensor_leading_dims,
-            q_descale=None if fa4_fp8_kv_dequant else q_descale,
-            k_descale=k_descale,
-            v_descale=v_descale,
+            scales=scales,
             output_scale=output_scale,
             fp8_kv_dequant=fa4_fp8_kv_dequant,
         )
