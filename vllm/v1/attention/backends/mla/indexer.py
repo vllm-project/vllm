@@ -1055,10 +1055,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             getattr(layers.get(name), "use_sp_shardq", False)
             for name in self.layer_names
         )
-        # The most recent keys, which the top-k leaves out (see DeepseekV32IndexerCache)
+        # Most recent keys, which the top-k leaves out as the layer always attends them
         self.excluded_window = max(
-            (getattr(layers.get(n), "excluded_window", 0) for n in self.layer_names),
-            default=0,
+            getattr(layers.get(n), "excluded_window", 0) for n in self.layer_names
         )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1

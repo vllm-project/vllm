@@ -116,7 +116,11 @@ def test_adaptive_indexer_uses_configured_max_decode_len():
 
 
 @requires_accelerator
-def test_indexer_excludes_window():
+@pytest.mark.parametrize(
+    "num_speculative_tokens, query_starts, decode_lens",
+    [(2, [0, 1, 3, 9], [0, 95, 96]), (0, [0, 1, 2, 8], [0, 96])],
+)
+def test_indexer_excludes_window(num_speculative_tokens, query_starts, decode_lens):
     """The top-k only ranks the keys before the window the layer attends anyway."""
     device = torch.device(DEVICE_TYPE)
     window = 4
@@ -126,9 +130,10 @@ def test_indexer_excludes_window():
     vllm_config = create_vllm_config(
         model_name="vllm/tiny-random-LlamaForCausalLM", max_model_len=1024
     )
-    vllm_config.speculative_config = SpeculativeConfig(
-        method="ngram", num_speculative_tokens=2
-    )
+    if num_speculative_tokens:
+        vllm_config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_speculative_tokens
+        )
     vllm_config.compilation_config.static_forward_context = {
         "layer": SimpleNamespace(excluded_window=window)
     }
@@ -141,7 +146,7 @@ def test_indexer_excludes_window():
     )
 
     # Two decodes, one of them still within the window, and a prefill
-    query_start_loc_cpu = torch.tensor([0, 1, 3, 9], dtype=torch.int32)
+    query_start_loc_cpu = torch.tensor(query_starts, dtype=torch.int32)
     seq_lens_cpu = torch.tensor([3, 100, 6], dtype=torch.int32)
     seq_lens = seq_lens_cpu.to(device)
     metadata = builder.build(
@@ -152,17 +157,17 @@ def test_indexer_excludes_window():
             seq_lens=seq_lens,
             seq_lens_cpu_upper_bound=seq_lens_cpu,
             num_reqs=3,
-            num_actual_tokens=9,
+            num_actual_tokens=query_starts[-1],
             max_query_len=6,
             max_seq_len=100,
             block_table_tensor=torch.ones((3, 16), dtype=torch.int32, device=device),
-            slot_mapping=torch.arange(9, dtype=torch.int64, device=device),
+            slot_mapping=torch.arange(query_starts[-1], device=device),
             causal=True,
         ),
     )
 
     assert metadata.decode is not None and metadata.prefill is not None
-    assert metadata.decode.seq_lens.view(-1).tolist() == [0, 95, 96]
+    assert metadata.decode.seq_lens.view(-1).tolist() == decode_lens
     (chunk,) = metadata.prefill.chunks
     num_keys = chunk.cu_seqlen_ke - chunk.cu_seqlen_ks
     assert num_keys.tolist() == [0, 0, 0, 0, 1, 2]

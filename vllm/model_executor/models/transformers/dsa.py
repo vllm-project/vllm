@@ -208,7 +208,7 @@ class TopkSelector(nn.Module):
             query.flatten(0, 1), QUANT_BLOCK_SIZE, use_ue8m0=True
         )
         # Fold the per-head query scale into the head weights
-        weights = weights.float() * query_scale.view(weights.shape) * self.scaling
+        weights = weights * query_scale.view(weights.shape) * self.scaling
         # The first argument only provides the number of tokens and the device. The
         # kernel that caches the keys misreads any other dtype than bf16.
         topk_indices = self.sparse_attn_indexer(

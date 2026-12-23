@@ -624,8 +624,7 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
         everything (valid == context); longer contexts keep the top
         `index_topk` pool-expanded tokens plus the trailing incomplete
         pool (valid == `index_topk + context % index_kpool`). Both match
-        the count of non -1 entries the convert kernel produces. The state's
-        `index_topk` includes the sliding window of layers which have one.
+        the count of non -1 entries the convert kernel produces.
 
         With `seq_lens_cpu_upper_bound` (optimistic under async spec
         decode) returns sync-free upper bounds, which the plan clamps on
