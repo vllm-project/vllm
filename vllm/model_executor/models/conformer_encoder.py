@@ -6,6 +6,8 @@ The audio encoder architecture is
 (Conv2dSubsampling → RelPositionalEncoding → N × RelPosEmbConformerBlock).
 """
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -56,8 +58,7 @@ class RelPositionalEncoding(nn.Module):
         pe_negative = torch.zeros(max_len, d_model, requires_grad=False)
         position = torch.arange(0, max_len).unsqueeze(1).float()
         div_term = torch.exp(
-            torch.arange(0, d_model, 2).float()
-            * -(torch.log(torch.tensor(10000.0)).item() / d_model)
+            torch.arange(0, d_model, 2).float() * -(math.log(10000.0) / d_model)
         )
         pe_positive[:, 0::2] = torch.sin(position * div_term)
         pe_positive[:, 1::2] = torch.cos(position * div_term)
