@@ -762,10 +762,9 @@ def _merged_matches_two_launches(
             [TokensPrompt(prompt_token_ids=p) for p in prompts[1:]], params
         )
         ranks = runner.llm.collective_rpc("merged_replays")
-    # 34 target boundaries and 2 draft ones a merge width, two widths; at TP2
-    # the draft's layers do not merge
+    # 34 target boundaries and 2 draft ones a merge width, two widths
     for a, r in zip(one, ranks):
-        assert r["merged"] == [68, 0 if tp == 2 else 4], r["merged"]
+        assert r["merged"] == [68, 4], r["merged"]
         assert r["forked"], "no index source forked"
         assert min(len(a["target"]), len(a["draft"])) >= STEPS, a
         # the two-request steps replayed too
