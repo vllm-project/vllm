@@ -3508,6 +3508,11 @@ class Scheduler(SchedulerInterface):
                 continue
 
             if grammar_drafter is not None:
+                if request.status != RequestStatus.RUNNING:
+                    grammar_drafter.discard(req_id)
+                    if request.spec_token_ids:
+                        request.spec_token_ids = []
+                    continue
                 if request.use_structured_output:
                     request.spec_token_ids = spec_token_ids
                     if grammar_drafter.plan(request):

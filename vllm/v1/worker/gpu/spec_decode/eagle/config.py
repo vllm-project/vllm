@@ -70,6 +70,7 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
 
 class Eagle3SpeculatorConfig(EagleSpeculatorConfig):
     base_method = "eagle3"
+    supports_grammar_drafter = True
 
     @classmethod
     def matches(cls, spec: SpeculativeConfig) -> bool:

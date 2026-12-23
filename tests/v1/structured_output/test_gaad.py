@@ -38,6 +38,8 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode import speculator_config as spec_cfg_mod
 from vllm.v1.worker.gpu.spec_decode.autoregressive import cudagraph_utils as cg_mod
+from vllm.v1.worker.gpu.spec_decode.gemma4.config import Gemma4MTPSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramGPUSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
@@ -166,6 +168,7 @@ def _req(
             sp._all_stop_token_ids.update(stop)
     d: dict[str, Any] = {
         "request_id": kw.pop("req_id", "r"),
+        "status": kw.pop("status", RequestStatus.RUNNING),
         "use_structured_output": kw.pop("structured", True),
         "is_finished": lambda: False,
         "is_prefill_chunk": False,
@@ -319,7 +322,11 @@ def test_config_validation_and_cudagraph_sizes(monkeypatch):
             method=m, grammar_drafter_mode="fast", drafter_num_speculative_tokens=3
         )
         sc_m._verify_grammar_drafter()
-        assert sc_m.speculator_config.supports_grammar_drafter
+        assert (
+            type(sc_m.speculator_config).__dict__.get("supports_grammar_drafter")
+            is True
+        )
+    assert Gemma4MTPSpeculatorConfig.__dict__.get("supports_grammar_drafter") is True
 
     # Shared SpeculativeConfig allows non-GPU-supported methods (e.g., dflash,
     # draft_model, multi-module MTP, and custom_method such as standalone
@@ -366,8 +373,19 @@ def test_config_validation_and_cudagraph_sizes(monkeypatch):
         speculator_class = f"{__name__}._DummySpec"
         supports_grammar_drafter = True
 
-    # Make local classes resolvable for init_speculator opt-in check.
+    class _DeclaredMTPConfig(MTPSpeculatorConfig):
+        # Model-declared subclass (custom_method is None) that inherits
+        # supports_grammar_drafter = True without explicitly opting in.
+        speculator_class = f"{__name__}._DummySpec"
+
+    class _OptInDeclaredMTPConfig(MTPSpeculatorConfig):
+        speculator_class = f"{__name__}._DummySpec"
+        supports_grammar_drafter = True
+
+    # Make local classes resolvable for init_speculator & model-declared checks.
     monkeypatch.setitem(globals(), "_DummySpec", _DummySpec)
+    monkeypatch.setitem(globals(), "_DeclaredMTPConfig", _DeclaredMTPConfig)
+    monkeypatch.setitem(globals(), "_OptInDeclaredMTPConfig", _OptInDeclaredMTPConfig)
     spec_cfg_mod.register_speculative_method("grammar_only", _GrammarOnlyConfig)
     spec_cfg_mod.register_speculative_method("my_ngram", _InheritedNgramConfig)
     spec_cfg_mod.register_speculative_method("my_ngram_gaad", _OptInNgramConfig)
@@ -387,12 +405,24 @@ def test_config_validation_and_cudagraph_sizes(monkeypatch):
     assert inherited_sc.method == "ngram_gpu"
     assert inherited_sc.speculator_config.supports_grammar_drafter
 
+    declared_mtp_sc = _spec(
+        method="mtp",
+        grammar_drafter_mode="fast",
+        draft_model_config=NS(
+            hf_config=NS(n_predict=1, model_type="deepseek_mtp"),
+            speculator_config_class=f"{__name__}._DeclaredMTPConfig",
+        ),
+    )
+    assert declared_mtp_sc.custom_method is None
+    assert type(declared_mtp_sc.speculator_config) is _DeclaredMTPConfig
+
     for gpu_bad in (
         _spec(method="dflash", grammar_drafter_mode="fast"),
         _spec(method="draft_model", grammar_drafter_mode="lossless"),
         mm,
         custom_sc,
         inherited_sc,
+        declared_mtp_sc,
     ):
         with pytest.raises(ValueError, match="not supported on GPUModelRunner"):
             init_speculator(
@@ -401,10 +431,27 @@ def test_config_validation_and_cudagraph_sizes(monkeypatch):
                 NS(),  # type: ignore[arg-type]
             )
 
-    for opt_in_method in ("gpu_opt_in_gaad", "my_ngram_gaad"):
-        opt_in_sc = SpeculativeConfig(
-            method=opt_in_method, num_speculative_tokens=4, grammar_drafter_mode="fast"
-        )
+    declared_opt_in_sc = _spec(
+        method="mtp",
+        grammar_drafter_mode="fast",
+        draft_model_config=NS(
+            hf_config=NS(n_predict=1, model_type="deepseek_mtp"),
+            speculator_config_class=f"{__name__}._OptInDeclaredMTPConfig",
+        ),
+    )
+    for opt_in_sc in (
+        SpeculativeConfig(
+            method="gpu_opt_in_gaad",
+            num_speculative_tokens=4,
+            grammar_drafter_mode="fast",
+        ),
+        SpeculativeConfig(
+            method="my_ngram_gaad",
+            num_speculative_tokens=4,
+            grammar_drafter_mode="fast",
+        ),
+        declared_opt_in_sc,
+    ):
         built = init_speculator(
             NS(speculative_config=opt_in_sc),  # type: ignore[arg-type]
             torch.device("cpu"),
@@ -753,15 +800,24 @@ def test_scheduler_xgrammar_edge_cases_multireq_bitmask_and_e2e(monkeypatch):
 
     # 2c. Deferred request preserves planned flags across a round whose
     #     DraftTokenIds only contains the previously scheduled request (e.g.,
-    #     TorchTPU synchronous delivery), and preemption/free discards plans.
+    #     TorchTPU synchronous delivery), and preemption/stop/free discards
+    #     plans and ignores late stale drafts for non-RUNNING requests.
+    #     Uses BPE vocab so raw grammar rows have >1 valid tokenization before
+    #     forcing, proving 1-hot forcing runs and leaves the bonus row intact.
+    n_bpe = len(bpe_vocab)
     vc_def = _cpu_vc(sc)
-    vc_def.model_config = vc.model_config
+    vc_def.model_config = NS(  # type: ignore[assignment]
+        **(mc_false | {"multimodal_config": None, "masked_token_ids": None}),
+        runner_type="generate",
+        max_model_len=128,
+        get_vocab_size=lambda: n_bpe,
+    )
     vc_def.cache_config.num_gpu_blocks = 16
-    vc_def.scheduler_config.max_num_batched_tokens = 9
-    sched_def = Scheduler(vc_def, kv, _mgr(8, n_vocab, tok), block_size=16)
-    g_a = XgrammarGrammar(n_vocab, xgr.GrammarMatcher(ctx), ctx)
-    g_b = XgrammarGrammar(n_vocab, xgr.GrammarMatcher(ctx), ctx)
-    g_c = XgrammarGrammar(n_vocab, xgr.GrammarMatcher(ctx), ctx)
+    vc_def.scheduler_config.max_num_batched_tokens = 1 + len(bpe)
+    sched_def = Scheduler(vc_def, kv, _mgr(8, n_bpe, b_tok), block_size=16)
+    g_a = XgrammarGrammar(n_bpe, xgr.GrammarMatcher(bpe_ctx), bpe_ctx)
+    g_b = XgrammarGrammar(n_bpe, xgr.GrammarMatcher(bpe_ctx), bpe_ctx)
+    g_c = XgrammarGrammar(n_bpe, xgr.GrammarMatcher(bpe_ctx), bpe_ctx)
     r_a = _mk_real_req("A", g_a, SamplingParams(max_tokens=32, temperature=0))
     r_b = _mk_real_req("B", g_b, SamplingParams(max_tokens=32, temperature=0))
     r_c = _mk_real_req("C", g_c, SamplingParams(max_tokens=32, temperature=0))
@@ -773,21 +829,46 @@ def test_scheduler_xgrammar_edge_cases_multireq_bitmask_and_e2e(monkeypatch):
     sched_def.update_draft_token_ids(
         DraftTokenIds(["A", "B", "C"], [[ord("{")], [ord("{")], [ord("{")]])
     )
-    # Step 1: A consumes full budget (1 + 8 = 9); B and C are deferred.
+    planned_bpe = list(r_b.spec_token_ids)
+    assert planned_bpe and bpe_dec(planned_bpe) == '{"name":"'
+    # Verify raw unforced BPE bitmask allows >1 token at every planned slot
+    # (multi-char BPE token plus single-char fallback) and at the bonus slot.
+    raw_b = _mk_real_req(
+        "B",
+        XgrammarGrammar(n_bpe, xgr.GrammarMatcher(bpe_ctx), bpe_ctx),
+        SamplingParams(max_tokens=32, temperature=0),
+    )
+    raw_mask = _mgr(8, n_bpe, b_tok).grammar_bitmask(
+        {"B": raw_b}, ["B"], {"B": planned_bpe}
+    )
+    assert raw_mask is not None
+    assert all(len(_allowed(raw_mask[i])) > 1 for i in range(len(planned_bpe)))
+    raw_bonus = _allowed(raw_mask[len(planned_bpe)])
+    assert len(raw_bonus) > 1
+
+    # Step 1: A consumes full budget (1 + len(planned_bpe)); B and C are deferred.
+    vc_def.scheduler_config.max_num_batched_tokens = 1 + len(planned_bpe)
+    sched_def.max_num_scheduled_tokens = 1 + len(planned_bpe)
     out1 = sched_def.schedule()
     assert list(out1.num_scheduled_tokens) == ["A"]
-    assert out1.scheduled_spec_decode_flags == {"A": [G] * 8}
+    assert out1.scheduled_spec_decode_flags == {"A": [G] * len(planned_bpe)}
     gm1 = sched_def.get_grammar_bitmask(out1)
     assert gm1 is not None and gm1.grammar_bitmask is not None
-    assert [_allowed(gm1.grammar_bitmask[i]) for i in range(8)] == [
-        [t] for t in _ids('{"name":')
+    assert [_allowed(gm1.grammar_bitmask[i]) for i in range(len(planned_bpe))] == [
+        [t] for t in planned_bpe
     ]
 
-    # Preempt C -> C's deferred plan must be discarded.
+    # Preempt C -> C's deferred plan is discarded, and late stale drafts
+    # arriving while C is PREEMPTED or WAITING must not recreate a plan.
     sched_def.running.remove(r_c)
     sched_def._preempt_request(r_c, timestamp=0.0)
     assert sched_def.grammar_drafter is not None
     assert "C" not in sched_def.grammar_drafter._rows
+    for non_running in (RequestStatus.PREEMPTED, RequestStatus.WAITING):
+        r_c.status = non_running
+        sched_def.update_draft_token_ids(DraftTokenIds(["C"], [[ord("{")]]))
+        assert "C" not in sched_def.grammar_drafter._rows
+        assert r_c.spec_token_ids == []
 
     # Next draft update delivers ONLY A (B is absent); then A finishes.
     sched_def.update_draft_token_ids(DraftTokenIds(["A"], [[ord("{")]]))
@@ -799,13 +880,14 @@ def test_scheduler_xgrammar_edge_cases_multireq_bitmask_and_e2e(monkeypatch):
     # Step 2: B is finally scheduled with its preserved deferred tokens & flags.
     out2 = sched_def.schedule()
     assert list(out2.num_scheduled_tokens) == ["B"]
-    assert out2.scheduled_spec_decode_tokens["B"] == _ids('{"name":')
-    assert out2.scheduled_spec_decode_flags == {"B": [G] * 8}
+    assert out2.scheduled_spec_decode_tokens["B"] == planned_bpe
+    assert out2.scheduled_spec_decode_flags == {"B": [G] * len(planned_bpe)}
     gm2 = sched_def.get_grammar_bitmask(out2)
     assert gm2 is not None and gm2.grammar_bitmask is not None
-    assert [_allowed(gm2.grammar_bitmask[i]) for i in range(8)] == [
-        [t] for t in _ids('{"name":')
+    assert [_allowed(gm2.grammar_bitmask[i]) for i in range(len(planned_bpe))] == [
+        [t] for t in planned_bpe
     ]
+    assert _allowed(gm2.grammar_bitmask[len(planned_bpe)]) == raw_bonus
     assert not sched_def.grammar_drafter._rows
     assert not sched_def.grammar_drafter._scheduled_rows
 

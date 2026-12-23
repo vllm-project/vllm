@@ -46,3 +46,4 @@ class NgramSpeculatorConfig(SpeculatorConfig):
 
 class NgramGPUSpeculatorConfig(NgramSpeculatorConfig):
     base_method = "ngram_gpu"
+    supports_grammar_drafter = True
