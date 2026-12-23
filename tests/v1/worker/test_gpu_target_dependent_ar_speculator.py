@@ -1043,3 +1043,33 @@ def test_mtp_probabilistic_skip_verification_does_not_enable_local_argmax(monkey
     assert not speculator.use_draft_logits
     assert speculator.draft_logits is None
     assert not speculator.use_local_argmax_reduction
+
+
+def test_target_dependent_ar_prefill_skip_sample_skips_pcp_gather(monkeypatch):
+    """Skipping draft sampling must clear PCP draft state without all_gather."""
+    speculator = object.__new__(_TestSpeculator)
+    hidden = torch.ones(2, 3)
+    run_model = Mock(return_value=(hidden, hidden))
+    sample_draft = Mock(side_effect=AssertionError("unexpected sample_draft"))
+    monkeypatch.setattr(speculator, "_run_model", run_model)
+    monkeypatch.setattr(speculator, "sample_draft", sample_draft)
+
+    manager = object.__new__(PCPManager)
+    manager.draft_prefill_batch = SimpleNamespace()
+    restore_hidden = Mock(side_effect=AssertionError("unexpected all_gather"))
+    monkeypatch.setattr(manager, "restore_hidden_states", restore_hidden)
+    speculator.pcp_manager = manager
+
+    speculator._prefill(
+        num_reqs=2,
+        num_tokens=2,
+        attn_metadata=None,
+        slot_mappings=None,
+        num_tokens_across_dp=None,
+        skip_sample=True,
+    )
+
+    assert run_model.call_count == 1
+    assert restore_hidden.call_count == 0
+    assert sample_draft.call_count == 0
+    assert manager.draft_prefill_batch is None

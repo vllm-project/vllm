@@ -355,13 +355,15 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
         )
+        if skip_sample:
+            # No drafts are needed; this pass only keeps the drafter KV in sync.
+            if self.pcp_manager is not None:
+                self.pcp_manager.clear_draft_prefill()
+            return
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
                 last_hidden_states, hidden_states
             )
-        if skip_sample:
-            # No drafts are needed; this pass only keeps the drafter KV in sync.
-            return
 
         last_token_indices = self.last_token_indices[:num_reqs]
         positions = self.input_buffers.positions[last_token_indices]
