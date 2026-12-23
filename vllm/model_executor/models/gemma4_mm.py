@@ -1688,7 +1688,9 @@ class Gemma4ForConditionalGeneration(
                 config.audio_config, quant_config
             )
             with self._mark_tower_model(vllm_config, "audio"):
-                self.audio_tower = AutoModel.from_config(config=config.audio_config)
+                self.audio_tower = AutoModel.from_config(
+                    config=config.audio_config, dtype=self.model_dtype
+                )
                 # AutoModel.from_config does NOT call post_init(),
                 # which is needed to initialize buffers that are absent
                 # from the checkpoint (e.g. inv_timescales for relative
