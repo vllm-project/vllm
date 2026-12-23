@@ -8,9 +8,18 @@ import torch
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
+
+def _uses_dense_fp8_mqa_logits_triton() -> bool:
+    if not current_platform.is_rocm() or not torch.cuda.is_available():
+        return False
+    from vllm.platforms.rocm import on_rdna4
+
+    return bool(on_rdna4())
+
+
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_rocm() or not torch.cuda.is_available(),
-    reason="ROCm GPU is required",
+    not _uses_dense_fp8_mqa_logits_triton(),
+    reason="dense fp8_mqa_logits_triton is used on RDNA4 ROCm GPUs",
 )
 
 
