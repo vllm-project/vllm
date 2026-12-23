@@ -790,12 +790,13 @@ def async_tensor_h2d(
     else:
         t = torch.tensor(data, dtype=dtype, pin_memory=PIN_MEMORY, device="cpu")
     assert t.is_cpu
+    non_blocking = PIN_MEMORY or t.is_pinned()
 
     if out is not None:
         assert out.dtype == dtype
-        return out.copy_(t, non_blocking=True)
+        return out.copy_(t, non_blocking=non_blocking)
     assert device is not None, "must provide destination tensor or device"
-    return t.to(device=device, dtype=dtype, non_blocking=True)
+    return t.to(device=device, dtype=dtype, non_blocking=non_blocking)
 
 
 def np_to_pinned_tensor(array: np.ndarray) -> torch.Tensor:
