@@ -60,6 +60,8 @@ class ReqMeta:
     # Is store or load
     is_store: bool
     mm_hashes: list[str]
+    # Number of already-computed leading tokens skipped by an external load.
+    skip_tokens: int = 0
 
     @staticmethod
     def make_meta(
@@ -69,6 +71,8 @@ class ReqMeta:
         is_store: bool,
         mm_hashes: list[str],
         num_hash_lookahead_tokens: int,
+        skip_tokens: int = 0,
+        end_tokens: int | None = None,
     ) -> "ReqMeta":
         valid_num_tokens = num_cached_tokens(
             len(token_ids), block_size, num_hash_lookahead_tokens, is_store
@@ -76,6 +80,12 @@ class ReqMeta:
         token_ids_tensor = torch.tensor(token_ids)[
             : valid_num_tokens + num_hash_lookahead_tokens
         ]
+        load_end = (
+            valid_num_tokens
+            if end_tokens is None
+            else min(valid_num_tokens, end_tokens)
+        )
+        assert 0 <= skip_tokens <= load_end
         block_ids_tensor = torch.tensor(block_ids)
         num_blocks = block_ids_tensor.shape[0]
         block_offsets = torch.arange(0, block_size)
@@ -83,12 +93,13 @@ class ReqMeta:
             block_offsets.reshape((1, block_size))
             + block_ids_tensor.reshape((num_blocks, 1)) * block_size
         )
-        slot_mapping = slot_mapping.flatten()[:valid_num_tokens]
+        slot_mapping = slot_mapping.flatten()[skip_tokens:load_end]
         return ReqMeta(
             token_ids=token_ids_tensor,
             slot_mapping=slot_mapping,
             is_store=is_store,
             mm_hashes=mm_hashes,
+            skip_tokens=skip_tokens,
         )
 
 
@@ -104,6 +115,8 @@ class ExampleConnectorMetadata(KVConnectorMetadata):
         is_store: bool,
         mm_hashes: list[str],
         num_hash_lookahead_tokens: int,
+        skip_tokens: int = 0,
+        end_tokens: int | None = None,
     ) -> None:
         self.requests.append(
             ReqMeta.make_meta(
@@ -113,6 +126,8 @@ class ExampleConnectorMetadata(KVConnectorMetadata):
                 is_store,
                 mm_hashes,
                 num_hash_lookahead_tokens,
+                skip_tokens=skip_tokens,
+                end_tokens=end_tokens,
             )
         )
 
@@ -137,6 +152,7 @@ class ExampleConnector(KVConnectorBase_V1):
         self._block_size = vllm_config.cache_config.block_size
         self._num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self._requests_need_load: dict[str, Request] = {}
+        self._requests_external_tokens: dict[str, int] = {}
         self._storage_path = self._kv_transfer_config.get_from_extra_config(
             "shared_storage_path", "/tmp"
         )
@@ -224,6 +240,10 @@ class ExampleConnector(KVConnectorBase_V1):
                 # Deliberate bulk load in this reference connector.
                 with gpu_sync_allowed():
                     kv_cache_cpu = safetensors.torch.load_file(filename)["kv_cache"]
+                    num_load_tokens = len(request.slot_mapping)
+                    kv_cache_cpu = kv_cache_cpu[
+                        request.skip_tokens : request.skip_tokens + num_load_tokens
+                    ]
                     kv_cache = kv_cache_cpu.to(kv_cache_layer.device, non_blocking=True)
                 if isinstance(attn_metadata, dict):
                     inject_kv_into_layer(
@@ -347,6 +367,7 @@ class ExampleConnector(KVConnectorBase_V1):
         """
         if num_external_tokens > 0:
             self._requests_need_load[request.request_id] = request
+            self._requests_external_tokens[request.request_id] = num_external_tokens
 
     def build_connector_meta(
         self,
@@ -368,6 +389,27 @@ class ExampleConnector(KVConnectorBase_V1):
             token_ids = new_req.prompt_token_ids or []
             mm_hashes = [f.identifier for f in new_req.mm_features]
             if new_req.req_id in self._requests_need_load:
+                num_external_tokens = self._requests_external_tokens.get(
+                    new_req.req_id, 0
+                )
+                valid_num_tokens = num_cached_tokens(
+                    len(token_ids),
+                    self._block_size,
+                    self._num_hash_lookahead_tokens,
+                    is_store=False,
+                )
+                if (
+                    num_external_tokens > 0
+                    and new_req.num_computed_tokens >= num_external_tokens
+                ):
+                    skip_tokens = new_req.num_computed_tokens - num_external_tokens
+                    end_tokens = min(valid_num_tokens, new_req.num_computed_tokens)
+                elif num_external_tokens > 0:
+                    skip_tokens = max(0, valid_num_tokens - num_external_tokens)
+                    end_tokens = valid_num_tokens
+                else:
+                    skip_tokens = 0
+                    end_tokens = valid_num_tokens
                 meta.add_request(
                     token_ids=token_ids,
                     block_ids=new_req.block_ids[0],
@@ -375,6 +417,8 @@ class ExampleConnector(KVConnectorBase_V1):
                     is_store=False,
                     mm_hashes=mm_hashes,
                     num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
+                    skip_tokens=skip_tokens,
+                    end_tokens=end_tokens,
                 )
                 total_need_load += 1
             else:
@@ -394,6 +438,7 @@ class ExampleConnector(KVConnectorBase_V1):
 
         assert total_need_load == len(self._requests_need_load)
         self._requests_need_load.clear()
+        self._requests_external_tokens.clear()
         return meta
 
     # ==============================

@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from array import array
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import pytest
+import torch
 from PIL import Image
 
 from vllm import LLM, SamplingParams
@@ -13,8 +16,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
     ReqMeta,
 )
 from vllm.inputs import TextPrompt
+from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.multimodal.utils import encode_image_url
 from vllm.platforms import current_platform
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+from vllm.v1.request import Request
 
 MODEL_NAME = "RedHatAI/Qwen2.5-VL-3B-Instruct-quantized.w8a8"
 
@@ -280,3 +286,216 @@ def test_hit_key_covers_lookahead_tokens(tmp_path, num_stored_tokens, lookahead)
     num_cached = len(store.slot_mapping)
     diverged = [*stored[:num_cached], -2, *stored[num_cached + 1 :], -1]
     assert connector._found_match_for_prompt(diverged, []) == (lookahead == 0)
+
+
+def _make_example_connector(
+    storage_path: str, block_size: int = 16, lookahead: int = 0
+) -> ExampleConnector:
+    connector = object.__new__(ExampleConnector)
+    connector._block_size = block_size
+    connector._num_hash_lookahead_tokens = lookahead
+    connector._storage_path = storage_path
+    connector._requests_need_load = {}
+    connector._requests_external_tokens = {}
+    connector._connector_metadata = None
+    return connector
+
+
+def _store_external_kv(
+    connector: ExampleConnector,
+    prompt_tokens: list[int],
+    num_blocks: int,
+    block_size: int,
+    use_mla: bool,
+) -> torch.Tensor:
+    num_heads = 1 if use_mla else 2
+    head_dim = 4
+    producer_cache = torch.zeros(
+        (num_blocks, num_heads, block_size, head_dim), dtype=torch.float32
+    )
+    # Prefix blocks use negative sentinel values so any overwrite is obvious.
+    for blk_idx in range(num_blocks):
+        fill = -99.0 if blk_idx < 2 else 100.0 + float(blk_idx)
+        producer_cache[blk_idx].fill_(fill)
+
+    req = Request(
+        request_id="store-req",
+        prompt_token_ids=prompt_tokens,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+    )
+    sched_out = SchedulerOutput.make_empty()
+    sched_out.scheduled_new_reqs = [
+        NewRequestData.from_request(
+            req, (array("i", range(num_blocks)),), list(prompt_tokens)
+        )
+    ]
+    meta = connector.build_connector_meta(sched_out)
+    connector.bind_connector_metadata(meta)
+    attn_meta = object.__new__(MLACommonMetadata) if use_mla else SimpleNamespace()
+    connector.save_kv_layer("layer0", producer_cache, attn_meta)
+    connector.clear_connector_metadata()
+    return producer_cache
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("use_mla", [False, True])
+@pytest.mark.parametrize("lookahead", [0, 1])
+def test_partial_local_hit_skips_shared_prefix_blocks(
+    tmp_path, use_mla: bool, lookahead: int
+):
+    block_size = 16
+    num_cached_blocks = 6
+    num_heads = 1 if use_mla else 2
+    head_dim = 4
+    connector = _make_example_connector(str(tmp_path), block_size, lookahead)
+
+    stored_prompt = list(range(num_cached_blocks * block_size + max(1, lookahead)))
+    producer_cache = _store_external_kv(
+        connector, stored_prompt, num_cached_blocks, block_size, use_mla
+    )
+
+    # Consumer prompt mimics cached prompt + 1 newly generated token.
+    load_prompt = stored_prompt + [-1]
+    req = Request(
+        request_id="load-req",
+        prompt_token_ids=load_prompt,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+    )
+    local_tokens = 32  # 2 shared read-only local prefix blocks
+    num_ext, load_async = connector.get_num_new_matched_tokens(req, local_tokens)
+    assert num_ext == 64
+    assert not load_async
+
+    connector.update_state_after_alloc(req, None, num_ext)
+    req.num_computed_tokens = local_tokens + num_ext
+
+    # Non-contiguous block allocation: [5, 2] are shared local blocks,
+    # [10, 11, 12, 13] hold the externally loaded suffix, [14] is tail.
+    block_ids = [5, 2, 10, 11, 12, 13, 14]
+    sched_out = SchedulerOutput.make_empty()
+    sched_out.scheduled_new_reqs = [
+        NewRequestData.from_request(req, (array("i", block_ids),), list(load_prompt))
+    ]
+    meta = connector.build_connector_meta(sched_out)
+    assert len(meta.requests) == 1
+    req_meta = meta.requests[0]
+    assert req_meta.skip_tokens == local_tokens
+    expected_slots = torch.tensor(
+        [b * block_size + o for b in [10, 11, 12, 13] for o in range(block_size)]
+    )
+    assert torch.equal(req_meta.slot_mapping, expected_slots)
+
+    consumer_cache = torch.zeros((16, num_heads, block_size, head_dim))
+    consumer_cache[5].fill_(7.0)
+    consumer_cache[2].fill_(7.0)
+    attn_meta = object.__new__(MLACommonMetadata) if use_mla else SimpleNamespace()
+    fwd_ctx = SimpleNamespace(
+        attn_metadata={"layer0": attn_meta},
+        no_compile_layers={"layer0": SimpleNamespace(kv_cache=consumer_cache)},
+    )
+    connector.bind_connector_metadata(meta)
+    connector.start_load_kv(fwd_ctx)
+    connector.clear_connector_metadata()
+
+    # Shared local prefix blocks must remain intact (never overwritten with -99.0).
+    assert torch.equal(consumer_cache[5], torch.full_like(consumer_cache[5], 7.0))
+    assert torch.equal(consumer_cache[2], torch.full_like(consumer_cache[2], 7.0))
+    # Newly allocated suffix blocks must receive external blocks 2..5.
+    assert torch.equal(consumer_cache[[10, 11, 12, 13]], producer_cache[2:6])
+    # Tail block must remain untouched.
+    assert torch.equal(consumer_cache[14], torch.zeros_like(consumer_cache[14]))
+
+
+@pytest.mark.cpu_test
+def test_partial_local_hit_with_capped_external_tokens(tmp_path):
+    block_size = 16
+    num_cached_blocks = 6
+    connector = _make_example_connector(str(tmp_path), block_size, lookahead=0)
+    stored_prompt = list(range(num_cached_blocks * block_size + 1))
+    producer_cache = _store_external_kv(
+        connector, stored_prompt, num_cached_blocks, block_size, use_mla=False
+    )
+
+    load_prompt = stored_prompt + [-1]
+    req = Request(
+        request_id="capped-req",
+        prompt_token_ids=load_prompt,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+    )
+    local_tokens = 32
+    num_ext, _ = connector.get_num_new_matched_tokens(req, local_tokens)
+    assert num_ext == 64
+
+    # Simulate cap_external_hit capping external load to 32 tokens.
+    capped_ext = 32
+    connector.update_state_after_alloc(req, None, capped_ext)
+    req.num_computed_tokens = local_tokens + capped_ext
+
+    block_ids = [5, 2, 10, 11, 12, 13, 14]
+    sched_out = SchedulerOutput.make_empty()
+    sched_out.scheduled_new_reqs = [
+        NewRequestData.from_request(req, (array("i", block_ids),), list(load_prompt))
+    ]
+    meta = connector.build_connector_meta(sched_out)
+    assert meta.requests[0].skip_tokens == local_tokens
+    assert len(meta.requests[0].slot_mapping) == capped_ext
+
+    consumer_cache = torch.zeros((16, 2, block_size, 4))
+    consumer_cache[5].fill_(7.0)
+    consumer_cache[2].fill_(7.0)
+    fwd_ctx = SimpleNamespace(
+        attn_metadata={"layer0": SimpleNamespace()},
+        no_compile_layers={"layer0": SimpleNamespace(kv_cache=consumer_cache)},
+    )
+    connector.bind_connector_metadata(meta)
+    connector.start_load_kv(fwd_ctx)
+
+    assert torch.equal(consumer_cache[5], torch.full_like(consumer_cache[5], 7.0))
+    assert torch.equal(consumer_cache[2], torch.full_like(consumer_cache[2], 7.0))
+    assert torch.equal(consumer_cache[[10, 11]], producer_cache[2:4])
+    assert torch.equal(consumer_cache[12], torch.zeros_like(consumer_cache[12]))
+
+
+@pytest.mark.cpu_test
+def test_full_external_hit_loads_from_zero(tmp_path):
+    block_size = 16
+    num_cached_blocks = 4
+    connector = _make_example_connector(str(tmp_path), block_size, lookahead=0)
+    stored_prompt = list(range(num_cached_blocks * block_size + 1))
+    producer_cache = _store_external_kv(
+        connector, stored_prompt, num_cached_blocks, block_size, use_mla=False
+    )
+
+    load_prompt = stored_prompt + [-1]
+    req = Request(
+        request_id="full-load-req",
+        prompt_token_ids=load_prompt,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+    )
+    num_ext, _ = connector.get_num_new_matched_tokens(req, 0)
+    assert num_ext == 64
+
+    connector.update_state_after_alloc(req, None, num_ext)
+    req.num_computed_tokens = num_ext
+    block_ids = [10, 11, 12, 13, 14]
+    sched_out = SchedulerOutput.make_empty()
+    sched_out.scheduled_new_reqs = [
+        NewRequestData.from_request(req, (array("i", block_ids),), list(load_prompt))
+    ]
+    meta = connector.build_connector_meta(sched_out)
+    assert meta.requests[0].skip_tokens == 0
+
+    consumer_cache = torch.zeros((16, 2, block_size, 4))
+    fwd_ctx = SimpleNamespace(
+        attn_metadata={"layer0": SimpleNamespace()},
+        no_compile_layers={"layer0": SimpleNamespace(kv_cache=consumer_cache)},
+    )
+    connector.bind_connector_metadata(meta)
+    connector.start_load_kv(fwd_ctx)
+
+    assert torch.equal(consumer_cache[[10, 11, 12, 13]], producer_cache[:4])
+    assert torch.equal(consumer_cache[14], torch.zeros_like(consumer_cache[14]))
