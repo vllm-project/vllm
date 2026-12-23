@@ -18,7 +18,9 @@ from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     mxfp8_e4m3_quantize,
+    swizzle_mxfp8_scale,
 )
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.models.mistral.mistral5.nvidia.indexer import (
     _fused_indexer_k_norm_cache_kernel,
     _mistral5_indexer_q_quant_scale,
@@ -70,7 +72,8 @@ class Layer:
                 return w.double(), front.Weight(w)
             fp8, scale = mxfp8_e4m3_quantize(w)
             scale = scale.view(rows, -1).contiguous()
-            return dequantize(fp8, scale), front.Weight(fp8.contiguous(), scale)
+            stock_scale = swizzle_mxfp8_scale(scale, rows, K)
+            return dequantize(fp8, scale), front.Weight(fp8.contiguous(), stock_scale)
 
         norm = lambda n: (
             (1 + 0.1 * randn(n)).bfloat16(),
@@ -293,9 +296,12 @@ class _StageBench(ForwardBench):
         stages = self.runner.model.specialized_decode.stages
         stock = MistralSparseMQAAttention.forward
         g = torch.Generator("cuda").manual_seed(0)
-        for attn in stages._modules["attention"]:
+        # A reload writes views of the weights, outside inference mode.
+        assert not any(p.is_inference() for p in self.runner.model.parameters())
+        stages.prepare({"gdp": (), "attention": range(1, front.MAX_ROWS + 1)})
+        for attn in stages._modules["attention"]:  # new weights, as by a reload
             _randomize(attn, g)
-        stages.prepare({"attention": range(1, front.MAX_ROWS + 1)})
+            finalize_model_weights(attn)
         checked, scored = [], []
 
         def compare(attn, hidden_states, normed_hidden_states=None):
@@ -368,7 +374,7 @@ def test_stage_matches_stock_layer(tmp_path, model: str, tp_size: int):
             get_open_port(),
             executors.config_checkpoint(tmp_path, model),
             _StageBench,
-            {"attention": "1-64:fused"},
+            {"gdp": "4-64:fused", "attention": "1-64:fused"},
             1024,  # below the top-k, where ties in the zeroed index cache don't matter
         ),
         nprocs=tp_size,

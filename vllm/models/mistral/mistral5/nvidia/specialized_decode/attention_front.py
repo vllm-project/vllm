@@ -35,7 +35,9 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream
+from torch import nn
 
+from vllm.model_executor.utils import refill_derived
 from vllm.models.glm5next.nvidia.specialized_decode.cutedsl.host import stream
 from vllm.models.glm5next.nvidia.specialized_decode.cutedsl.primitives import (
     asm,
@@ -659,30 +661,37 @@ def unswizzle_scale(scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
     return scale.reshape(tiles * 128, k_tiles * 4)[:rows, : k // BLOCK].contiguous()
 
 
-class Weight:
+class Weight(nn.Module):
     """Row-major weight [rows, K]: BF16, or MXFP8 with this module's scale layout. The
-    values stay the stock layer's."""
+    values stay the stock layer's; `scale` is its `swizzle_mxfp8_scale` layout."""
 
     def __init__(self, weight: torch.Tensor, scale: torch.Tensor | None = None):
+        super().__init__()
         self.mx = scale is not None
         assert weight.dtype == (torch.float8_e4m3fn if self.mx else torch.bfloat16)
         assert weight.is_contiguous() and weight.shape[0] % GROUP == 0
         self.rows, self.k = weight.shape
         self.split = choose_split(self.k)
         self.weight = weight
-        self.scale = 0 if scale is None else group_scales(scale, self.split)
+        self.stock_scale = scale
+        self.scale = 0
+        self.process_weights_after_loading()
 
     @classmethod
-    def of(cls, linear: torch.nn.Module) -> "Weight":
+    def of(cls, linear: nn.Module) -> "Weight":
         """The weight of a stock BF16 or `flashinfer_cutedsl` MXFP8 layer."""
         weight = linear.weight.data
         if weight.dtype == torch.bfloat16:
             return cls(weight)
-        weight = weight.t()
-        return cls(weight, unswizzle_scale(linear.weight_scale.data, *weight.shape))
+        return cls(weight.t(), linear.weight_scale.data)
+
+    def process_weights_after_loading(self) -> None:
+        if self.mx:
+            scale = unswizzle_scale(self.stock_scale, self.rows, self.k)
+            refill_derived(self, "scale", group_scales(scale, self.split))
 
 
-class AttentionFront:
+class AttentionFront(nn.Module):
     """The sparse MQA layer's projections, norms, quantization and cache writes.
 
     `wk` is the BF16 [128 + heads, K] indexer key and head-weight projection;
@@ -693,6 +702,7 @@ class AttentionFront:
         padded_heads: int, weight_scale: float, q_floor: float, k_floor: float,
         kv_floor: float,
     ):  # fmt: skip
+        super().__init__()
         self.heads = wq_b.rows // GROUP
         self.shape = (qkv.rows // GROUP - 4, self.heads)
         assert (
@@ -701,7 +711,7 @@ class AttentionFront:
             and wk.shape[0] == GROUP + self.heads
         )
         assert wk.dtype == torch.bfloat16 and wk.is_contiguous()
-        self.qkv = qkv
+        self.qkv, self.wq_b = qkv, wq_b
         self.static = dict(
             w=qkv.weight, ws=qkv.scale, wq=wq_b.weight, wq_scale=wq_b.scale, wk=wk,
             q_gamma=q_norm[0], q_beta=q_norm[1], q_eps=q_norm[2],
@@ -722,7 +732,7 @@ class AttentionFront:
     def prepare(self) -> None:
         self._kernel()
 
-    def __call__(
+    def forward(
         self, x, slots, q, kv_cache, index_slots, index_q, index_weights, index_cache,
         topk,
     ):  # fmt: skip

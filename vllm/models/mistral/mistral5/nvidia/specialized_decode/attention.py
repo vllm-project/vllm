@@ -29,8 +29,10 @@ class FusedAttention(stages.AttentionStage):
         )
 
     def prepare(self, rows) -> None:
-        self.fronts = {id(attn): _front(attn) for attn in self.modules}
-        self.fronts[id(self.modules[0])].prepare()
+        for attn in self.modules:
+            # A submodule, so that a weight reload also refreshes its scales.
+            attn.specialized_front = _front(attn)
+        self.modules[0].specialized_front.prepare()
         indexer = self.modules[0].indexer
         # The padded heads stay zero.
         shape = (max(rows), indexer.n_heads_padded)
@@ -48,7 +50,7 @@ class FusedAttention(stages.AttentionStage):
         rows = x.shape[0]
         query = x.new_empty(rows, attn.num_heads, attn.head_dim)
         index_q, index_weights = self.index_q[:rows], self.index_weights[:rows]
-        self.fronts[id(attn)](
+        attn.specialized_front(
             x, metadata.slot_mapping, query, layer.kv_cache[:, 0],
             step.metadata[cache.prefix].slot_mapping, index_q, index_weights,
             cache.kv_cache, index.topk_indices_buffer[:rows],
