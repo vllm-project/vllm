@@ -20,6 +20,7 @@ import vllm.utils.flashinfer as fi_utils
 from vllm.config import MultiModalConfig
 from vllm.config.utils import hash_config, hash_factors
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+    _autotune_cache_fingerprint,
     _flashinfer_mm_encoder_autotune_hash,
     get_flashinfer_mm_encoder_autotune_config,
 )
@@ -180,6 +181,7 @@ def _make_runner(modules, *, max_tokens: int = 8192):
         scheduler_config=SimpleNamespace(max_num_batched_tokens=max_tokens),
         vllm_config=SimpleNamespace(
             model_config=None,
+            kernel_config=SimpleNamespace(enable_jit_warmup=False),
             attention_config=SimpleNamespace(hisparse_config=None),
             parallel_config=SimpleNamespace(
                 enable_elastic_ep=False,
@@ -568,14 +570,16 @@ class _AutotuneGroup:
     def all_gather_object(self, out, obj):
         # Ranks run sequentially: snapshot every rank's file before any saves.
         self.record(("all_gather",))
-        if isinstance(obj, bool):
-            out[:] = [rank not in self.run.rejected_load_ranks for rank in self.ranks]
+        if isinstance(obj, tuple) and len(obj) == 2 and isinstance(obj[0], bool):
+            out[:] = [
+                (rank not in self.run.rejected_load_ranks, ()) for rank in self.ranks
+            ]
             assert out[self.rank_in_group] == obj
             return
         out[:] = self.run.gathered.setdefault(
             self.ranks,
             [
-                warmup._autotune_cache_fingerprint(self.run.cache_path(rank))
+                _autotune_cache_fingerprint(self.run.cache_path(rank))
                 for rank in self.ranks
             ],
         )
@@ -842,7 +846,11 @@ def test_autotune_cache_key_separates_moe_routed_tuning_under_dp(monkeypatch):
     def key(dp: int, skip: str, routed: bool, sim: str = "") -> str:
         monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", skip)
         monkeypatch.setenv("VLLM_MOE_ROUTING_SIMULATION_STRATEGY", sim)
-        config = VllmConfig(parallel_config=ParallelConfig(data_parallel_size=dp))
+        config = VllmConfig(
+            parallel_config=ParallelConfig(
+                data_parallel_size=dp, _data_parallel_master_port_list=[12345]
+            )
+        )
         layers = [torch.nn.Linear(2, 2)] + ([Routed.__new__(Routed)] if routed else [])
         model = SimpleNamespace(modules=lambda: iter(layers))
         return flashinfer_autotune_cache_hash(
@@ -856,7 +864,7 @@ def test_autotune_cache_key_separates_moe_routed_tuning_under_dp(monkeypatch):
     assert key(2, "1", routed=True, sim=sim) == key(2, "0", routed=True, sim=sim)
 
 
-def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
+def test_autotune_cache_key_normalizes_non_shape_eplb_fields(monkeypatch):
     """EPLB runtime/logging knobs must not invalidate the autotune cache, while
     `enable_eplb` (MoE experts class selection) and the redundant expert counts
     (local physical expert counts) stay in the key."""
@@ -864,10 +872,15 @@ def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
     from vllm.model_executor.warmup.flashinfer_autotune_cache import (
         _normalize_parallel_config_for_hash,
     )
+    from vllm.platforms import current_platform
+
+    # Only the config hash is under test, no workers or communicators are started.
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
 
     def config(enable_eplb=True, enable_elastic_ep=False, **eplb) -> ParallelConfig:
         return ParallelConfig(
             data_parallel_size=2,
+            _data_parallel_master_port_list=[12345, 12346],
             enable_expert_parallel=True,
             enable_eplb=enable_eplb,
             enable_elastic_ep=enable_elastic_ep,

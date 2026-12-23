@@ -6,12 +6,10 @@ happen during model execution.
 """
 
 import gc
-import json
 import sys
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -25,11 +23,14 @@ from vllm.model_executor.warmup.b12x_warmup import b12x_warmup
 from vllm.model_executor.warmup.cutedsl_warmup import cutedsl_warmup
 from vllm.model_executor.warmup.deep_gemm_warmup import deep_gemm_warmup
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+    flashinfer_autotune_buckets,
     flashinfer_autotune_skip_ops,
     get_flashinfer_mm_encoder_autotune_config,
+    load_flashinfer_autotune_cache,
     resolve_flashinfer_autotune_v2_root,
     resolve_rank_flashinfer_autotune_file,
     use_flashinfer_autotune_v2,
+    warmup_cached_cutedsl_winners,
 )
 from vllm.model_executor.warmup.flashinfer_sparse_mla_warmup import (
     autotune_hisparse_flashinfer_attention,
@@ -538,23 +539,8 @@ def _run_flashinfer_autotune_dummy_runs(
 
     dummy_run_kwargs = {"skip_attn": True} if skip_attn else {}
     for num_tokens in _flashinfer_autotune_token_counts(runner):
-        # The drafter may use more tokens than this pass in the same dummy run.
-        # Include its max M when building the autotune buckets.
-        max_tuning_tokens = num_tokens
-        speculator = runner.speculator
-        if speculator is not None:
-            num_query_per_req = speculator.num_query_per_req
-            num_draft_reqs = min(
-                num_tokens,
-                runner.max_num_reqs,
-                runner.max_num_tokens // num_query_per_req,
-            )
-            max_tuning_tokens = max(
-                max_tuning_tokens, num_draft_reqs * num_query_per_req
-            )
-
-        tuning_buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(
-            max_tuning_tokens
+        max_tuning_tokens, tuning_buckets = flashinfer_autotune_buckets(
+            runner, num_tokens
         )
         logger.info(
             "Running FlashInfer autotune with %d tokens and token buckets %s.",
@@ -572,47 +558,6 @@ def _run_flashinfer_autotune_dummy_runs(
                 **dummy_run_kwargs,
             )
             autotune_indexer_wq_b(runner.get_model(), max_tuning_tokens)
-
-
-def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:
-    """Identify a saved autotune file by its FlashInfer metadata and size."""
-    try:
-        configs = json.loads(path.read_text())
-        metadata = configs.pop("_metadata", None)
-    except (OSError, ValueError, AttributeError):
-        return None
-    return json.dumps(metadata, sort_keys=True), len(configs)
-
-
-def _all_ranks_have_matching_cache(path: Path, group) -> bool:
-    """True iff every rank in `group` has its own, mutually consistent file."""
-    fingerprint = _autotune_cache_fingerprint(path)
-    if group.world_size == 1:
-        return fingerprint is not None
-    gathered: list[tuple[str, int] | None] = [None] * group.world_size
-    torch.distributed.all_gather_object(gathered, fingerprint, group=group.cpu_group)
-    return fingerprint is not None and all(f == fingerprint for f in gathered)
-
-
-def _load_shared_autotune_cache(cache_path: Path, tuner, tune_group) -> bool:
-    """Load the per-rank autotune cache into the tuner, group-wide.
-
-    Returns True only when every rank of the tune group had a matching file
-    and loaded it: the dummy-run sweep contains collectives, so skipping it
-    is safe only if the decision is unanimous.
-    """
-    if not _all_ranks_have_matching_cache(cache_path, tune_group):
-        return False
-    loaded = tuner.load_configs(str(cache_path))
-    if tune_group.world_size > 1:
-        loaded_by_rank: list[bool | None] = [None] * tune_group.world_size
-        torch.distributed.all_gather_object(
-            loaded_by_rank, loaded, group=tune_group.cpu_group
-        )
-        loaded = all(loaded_by_rank)
-    if not loaded:
-        tuner.clear_cache()
-    return loaded
 
 
 @instrument(span_name="FlashInfer autotune")
@@ -637,7 +582,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
     Legacy results are persisted per rank: FlashInfer keys MoE entries by tp/ep rank
     (`MoERunner.get_cache_key_extras`), so one rank's file only hits on that
     rank. A rank with a cache hit skips the per-tactic reduce the others block
-    in, so ranks keep loaded configs only if every rank in the tuning group
+    in, so ranks keep loaded configs only if every rank in the cache group
     has a matching file and successfully loads it.
 
     """
@@ -666,7 +611,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
         autotune_kwargs["skip_ops"] = skip_ops
 
     use_autotune_v2 = use_flashinfer_autotune_v2(runner)
-    cache_hit = False
+    cache_hit, cutedsl_buckets = False, ()
     if use_autotune_v2:
         from flashinfer import autotune_v2, autotune_v2_reload
 
@@ -689,7 +634,9 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                 cache_path,
             )
 
-        cache_hit = _load_shared_autotune_cache(cache_path, tuner, tune_group)
+        cache_hit, cutedsl_buckets = load_flashinfer_autotune_cache(
+            runner, cache_path, tuner, tune_group
+        )
         autotune_context = fi_utils.autotune(tune_mode=True, **autotune_kwargs)
 
     group = tune_group.cpu_group if tune_group.world_size > 1 else None
@@ -711,6 +658,16 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
             _autotune_kimi_k3_kda_qkvg(runner.get_model())
     finally:
         set_autotune_process_group(None)
+
+    if cache_hit and cutedsl_buckets != ():
+        warmup_cached_cutedsl_winners(
+            runner,
+            cutedsl_buckets,
+            _flashinfer_autotune_token_counts(runner),
+            _run_flashinfer_autotune_mm_encoder,
+            skip_attn=skip_attn,
+            **autotune_kwargs,
+        )
 
     if world.world_size > 1:
         world.barrier()

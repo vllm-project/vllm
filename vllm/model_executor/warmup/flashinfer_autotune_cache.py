@@ -2,11 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FlashInfer autotune cache helpers."""
 
+import json
 import os
+import sys
 import tempfile
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
+
+import torch
 
 import vllm.envs as envs
 from vllm.config import (
@@ -20,8 +25,6 @@ from vllm.config.utils import hash_config, hash_factors, normalize_value
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
-    import torch
-
     from vllm.distributed.parallel_state import GroupCoordinator
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
@@ -227,6 +230,173 @@ def resolve_rank_flashinfer_autotune_file(runner: "GPUModelRunner") -> Path:
     return path.with_name(
         flashinfer_autotune_filename(dp_rank, get_world_group().rank_in_group)
     )
+
+
+def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:
+    """Identify a saved autotune file by its FlashInfer metadata and size."""
+    try:
+        configs = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(configs, dict):
+        return None
+    metadata = configs.pop("_metadata", None)
+    return json.dumps(metadata, sort_keys=True), len(configs)
+
+
+def _all_ranks_have_matching_cache(path: Path, group) -> bool:
+    """True iff every rank in `group` has its own, mutually consistent file."""
+    fingerprint = _autotune_cache_fingerprint(path)
+    if group.world_size == 1:
+        return fingerprint is not None
+    gathered: list[tuple[str, int] | None] = [None] * group.world_size
+    torch.distributed.all_gather_object(gathered, fingerprint, group=group.cpu_group)
+    return fingerprint is not None and all(f == fingerprint for f in gathered)
+
+
+def _cutedsl_replay_buckets(file_configs: dict) -> tuple[int, ...] | None:
+    """Extract winning M values, or request all candidates for unknown profiles."""
+    import ast
+
+    buckets: set[int] = set()
+    for key, (runner_name, _) in file_configs.items():
+        if "cutedsl" not in runner_name.lower():
+            continue
+        try:
+            # Decode only nearest_profile. Extras can contain unquoted dtypes.
+            cache_key = ast.parse(key, mode="eval").body
+            if not isinstance(cache_key, ast.Tuple):
+                return None
+            num_tokens = ast.literal_eval(cache_key.elts[2])[0][0]
+        except (SyntaxError, ValueError, LookupError, TypeError, RecursionError):
+            return None
+        if type(num_tokens) is not int or num_tokens <= 0:
+            return None
+        buckets.add(num_tokens)
+    return tuple(sorted(buckets))
+
+
+def load_flashinfer_autotune_cache(
+    runner: "GPUModelRunner", cache_path: Path, tuner, tune_group: "GroupCoordinator"
+) -> tuple[bool, tuple[int, ...] | None]:
+    """Agree on the legacy cache hit before the tuning sweep.
+
+    An empty tuple skips replay. If any winning profile is unreadable, all
+    ranks get None and replay every candidate in the same order.
+    """
+    config = runner.vllm_config
+    cache_group = tune_group
+    # MoE dummy runs also synchronize DP peers within the same pipeline stage.
+    if (
+        config.parallel_config.pipeline_parallel_size > 1
+        and config.model_config is not None
+        and config.model_config.is_moe
+    ):
+        from vllm.distributed.parallel_state import get_ep_group
+
+        cache_group = get_ep_group()
+
+    if not _all_ranks_have_matching_cache(cache_path, cache_group):
+        return False, ()
+
+    loaded = tuner.load_configs(str(cache_path))
+    local_buckets: tuple[int, ...] | None = ()
+    if loaded and config.kernel_config.enable_jit_warmup:
+        local_buckets = _cutedsl_replay_buckets(tuner._file_configs)
+
+    local = (loaded, local_buckets)
+    gathered = [local] * cache_group.world_size
+    if cache_group.world_size > 1:
+        torch.distributed.all_gather_object(
+            gathered, local, group=cache_group.cpu_group
+        )
+    if not all(ok for ok, _ in gathered):
+        tuner.clear_cache()
+        return False, ()
+    buckets: set[int] = set()
+    for _, rank_buckets in gathered:
+        if rank_buckets is None:
+            return True, None
+        buckets.update(rank_buckets)
+    return True, tuple(sorted(buckets))
+
+
+def flashinfer_autotune_buckets(
+    runner: "GPUModelRunner", num_tokens: int
+) -> tuple[int, tuple[int, ...]]:
+    """Use the same candidate buckets for tuning and replay."""
+    import vllm.utils.flashinfer as fi_utils
+
+    # The drafter may use more tokens than this pass in the same dummy run.
+    # Include its max M when building the autotune buckets.
+    max_tuning_tokens = num_tokens
+    speculator = runner.speculator
+    if speculator is not None:
+        num_query_per_req = speculator.num_query_per_req
+        num_draft_reqs = min(
+            num_tokens,
+            runner.max_num_reqs,
+            runner.max_num_tokens // num_query_per_req,
+        )
+        max_tuning_tokens = max(max_tuning_tokens, num_draft_reqs * num_query_per_req)
+
+    tuning_buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(
+        max_tuning_tokens
+    )
+    return max_tuning_tokens, tuning_buckets
+
+
+def _map_to_hybrid_bucket_uncapped(bucket: int) -> int:
+    try:
+        from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
+    except ImportError:
+        return bucket
+    return map_to_hybrid_bucket_uncapped(bucket)
+
+
+def warmup_cached_cutedsl_winners(
+    runner: "GPUModelRunner",
+    cached_buckets: tuple[int, ...] | None,
+    token_counts: tuple[int, ...],
+    run_mm_encoder: Callable[["GPUModelRunner"], None],
+    *,
+    skip_attn: bool,
+    **autotune_kwargs,
+) -> None:
+    """Compile the selected executors without profiling tactics again."""
+    from vllm.utils.flashinfer import autotune
+
+    candidates = {
+        bucket
+        for num_tokens in token_counts
+        for bucket in flashinfer_autotune_buckets(runner, num_tokens)[1]
+        if bucket <= runner.max_num_tokens
+    }
+    if cached_buckets is not None:
+        # Off-grid maxima can be stored as either the capped or the rounded M.
+        cached = set(cached_buckets)
+        candidates = {
+            b
+            for b in candidates
+            if b in cached or _map_to_hybrid_bucket_uncapped(b) in cached
+        }
+    with torch.inference_mode(), autotune(tune_mode=False, **autotune_kwargs):
+        if candidates:
+            buckets = sorted(candidates)
+            logger.info("Warming up cached FlashInfer CuTeDSL buckets %s.", buckets)
+            # Only a model with an already loaded indexer needs this extra pass.
+            attention = sys.modules.get("vllm.models.deepseek_v41.attention")
+            for bucket in buckets:
+                runner._dummy_run(
+                    num_tokens=bucket,
+                    skip_eplb=True,
+                    is_profile=True,
+                    randomize_inputs=True,
+                    skip_attn=skip_attn,
+                )
+                if attention is not None:
+                    attention.autotune_indexer_wq_b(runner.get_model(), bucket)
+        run_mm_encoder(runner)
 
 
 def is_flashinfer_autotune_enabled(vllm_config: VllmConfig) -> bool:
