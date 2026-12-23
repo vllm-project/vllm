@@ -668,6 +668,8 @@ def test_beam_dflash2_loads_every_checkpoint_tensor(monkeypatch):
     loaded = model.load_weights(iter(checkpoint.items()))
     model.process_weights_after_loading()  # builds the context K/V weights
 
+    assert model.model.embed_tokens is None
+    assert model.lm_head is None
     assert loaded == {name for name, _ in model.named_parameters()}
     context_kv = [
         checkpoint[f"layers.{layer}.self_attn.{proj}_proj.weight"]
