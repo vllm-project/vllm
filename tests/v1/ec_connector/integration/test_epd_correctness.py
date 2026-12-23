@@ -55,6 +55,7 @@ class EncoderGraphTestWorkerExtension:
 
 
 MAX_OUTPUT_LEN = 256
+BaselineOutput = str | list[str]
 
 
 def _request_id(prompt_data: dict) -> str:
@@ -64,7 +65,7 @@ def _request_id(prompt_data: dict) -> str:
     return str(prompt_data.get("request_id", prompt_data["description"]))
 
 
-def _canonical_request_id(request_id: str) -> str:
+def _split_request_id_round(request_id: str) -> tuple[str, int | None]:
     # Accept baseline files written by older versions, which included
     # " (round N)" in the dictionary key.
     marker = " (round "
@@ -72,29 +73,96 @@ def _canonical_request_id(request_id: str) -> str:
         prefix, _, round_number = request_id.rpartition(marker)
         suffix = round_number[:-1]
         if suffix.isascii() and suffix.isdigit():
-            return prefix
-    return request_id
+            round_idx = int(suffix)
+            if round_idx >= 1 and str(round_idx) == suffix:
+                return prefix, round_idx
+    return request_id, None
 
 
-def _load_baseline_outputs(path: str) -> dict[str, str]:
+def _canonical_request_id(request_id: str) -> str:
+    return _split_request_id_round(request_id)[0]
+
+
+def _collapse_baseline_outputs(outputs: list[str], request_id: str) -> BaselineOutput:
+    if not outputs:
+        raise ValueError(f"No baseline outputs recorded for {request_id!r}")
+    if all(output == outputs[0] for output in outputs[1:]):
+        return outputs[0]
+    return list(outputs)
+
+
+def _prepare_baseline_outputs(
+    outputs_by_request_id: dict[str, list[str]],
+) -> dict[str, BaselineOutput]:
+    return {
+        request_id: _collapse_baseline_outputs(outputs, request_id)
+        for request_id, outputs in outputs_by_request_id.items()
+    }
+
+
+def _load_baseline_outputs(path: str) -> dict[str, BaselineOutput]:
     with open(path) as json_file:
         raw_outputs = json.load(json_file)
     assert isinstance(raw_outputs, dict), "Baseline outputs should be a dict"
 
-    outputs: dict[str, str] = {}
+    bare_outputs: dict[str, BaselineOutput] = {}
+    round_outputs: dict[str, dict[int, str]] = {}
+    request_order: list[str] = []
+
+    def record_request_id(req_id: str) -> None:
+        if req_id not in bare_outputs and req_id not in round_outputs:
+            request_order.append(req_id)
+
     for raw_request_id, output in raw_outputs.items():
-        request_id = _canonical_request_id(str(raw_request_id))
-        if request_id in outputs and outputs[request_id] != output:
+        raw_key = str(raw_request_id)
+        request_id, round_number = _split_request_id_round(raw_key)
+        if round_number is None:
+            if isinstance(output, str):
+                normalized: BaselineOutput = output
+            elif isinstance(output, list) and all(
+                isinstance(item, str) for item in output
+            ):
+                normalized = _collapse_baseline_outputs(output, request_id)
+            else:
+                raise ValueError(
+                    f"Invalid baseline output for request ID {request_id!r}: {output!r}"
+                )
+            record_request_id(request_id)
+            bare_outputs[request_id] = normalized
+        else:
+            if not isinstance(output, str):
+                raise ValueError(
+                    f"Invalid baseline output for {raw_key!r}: expected str, "
+                    f"got {type(output).__name__}"
+                )
+            record_request_id(request_id)
+            round_outputs.setdefault(request_id, {})[round_number] = output
+
+    outputs: dict[str, BaselineOutput] = {}
+    for request_id in request_order:
+        if request_id in bare_outputs and request_id in round_outputs:
             raise ValueError(
-                f"Inconsistent baseline outputs for request ID {request_id!r}: "
-                f"{outputs[request_id]!r} != {output!r}"
+                "Mixed round-specific and bare baseline entries for request ID "
+                f"{request_id!r}"
             )
-        outputs[request_id] = output
+        if request_id in bare_outputs:
+            outputs[request_id] = bare_outputs[request_id]
+        else:
+            rounds = round_outputs[request_id]
+            expected_rounds = list(range(1, len(rounds) + 1))
+            actual_rounds = sorted(rounds)
+            if actual_rounds != expected_rounds:
+                raise ValueError(
+                    f"Non-contiguous baseline rounds for request ID {request_id!r}: "
+                    f"expected {expected_rounds}, got {actual_rounds}"
+                )
+            ordered = [rounds[i] for i in actual_rounds]
+            outputs[request_id] = _collapse_baseline_outputs(ordered, request_id)
     return outputs
 
 
 def _compare_outputs(
-    baseline_outputs: dict[str, str],
+    baseline_outputs: dict[str, BaselineOutput],
     outputs_by_request_id: dict[str, list[str]],
 ) -> bool:
     all_match = True
@@ -112,12 +180,35 @@ def _compare_outputs(
             print(f"❌ No outputs recorded for request ID: {request_id}")
             all_match = False
             continue
-        expected = baseline_outputs[request_id]
-        for round_number, actual in enumerate(outputs, start=1):
+
+        expected_entry = baseline_outputs[request_id]
+        if isinstance(expected_entry, str):
+            expected_rounds = [expected_entry] * len(outputs)
+        else:
+            if not expected_entry:
+                print(f"❌ No baseline outputs recorded for request ID: {request_id}")
+                all_match = False
+                continue
+            if all(item == expected_entry[0] for item in expected_entry[1:]):
+                expected_rounds = [expected_entry[0]] * len(outputs)
+            elif len(expected_entry) != len(outputs):
+                print(
+                    f"❌ {request_id}: ROUND COUNT MISMATCH "
+                    f"(baseline has {len(expected_entry)} varying rounds, "
+                    f"disagg has {len(outputs)})"
+                )
+                all_match = False
+                continue
+            else:
+                expected_rounds = expected_entry
+
+        for round_number, (expected, actual) in enumerate(
+            zip(expected_rounds, outputs), start=1
+        ):
             label = (
                 request_id
                 if len(outputs) == 1
-                else (f"{request_id} (round {round_number})")
+                else f"{request_id} (round {round_number})"
             )
             if expected == actual:
                 print(f"✅ {label}: MATCH")
@@ -436,16 +527,10 @@ def main():
         # Baseline mode: Save outputs
         print(f"\nSaving baseline outputs to {args.baseline_file}")
         try:
-            # Verify repeated baseline rounds are consistent, then store one
-            # expected output per stable logical request ID.
-            baseline_outputs: dict[str, str] = {}
-            for request_id, outputs in outputs_by_request_id.items():
-                assert outputs, f"No baseline outputs recorded for {request_id!r}"
-                assert all(output == outputs[0] for output in outputs[1:]), (
-                    f"Inconsistent repeated baseline outputs for {request_id!r}: "
-                    f"{outputs!r}"
-                )
-                baseline_outputs[request_id] = outputs[0]
+            # Collapse identical repeated rounds to one expected output per
+            # logical request ID so baselines can be reused across different
+            # repeat counts; preserve per-round outputs when they vary.
+            baseline_outputs = _prepare_baseline_outputs(outputs_by_request_id)
             with open(args.baseline_file, "w") as json_file:
                 json.dump(baseline_outputs, json_file, indent=4)
             print("✅ Baseline outputs saved successfully")
