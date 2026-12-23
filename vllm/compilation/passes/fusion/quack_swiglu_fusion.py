@@ -18,12 +18,9 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.utils import Range
-from vllm.logger import init_logger
 
 from ..vllm_inductor_pass import VllmFusionPatternMatcherPass, VllmPatternReplacement
 from .matcher_utils import MatcherSiluAndMul
-
-logger = init_logger(__name__)
 
 
 def _linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
