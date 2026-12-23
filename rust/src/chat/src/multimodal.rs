@@ -21,9 +21,10 @@ use llm_multimodal::registry::ModelRegistryError;
 use llm_multimodal::{AudioClip, ImageDetail, VideoClip};
 use llm_multimodal::{
     AudioPreProcessor, EncoderFieldLayouts, FieldLayout, FrameSampling, MediaConnector,
-    MediaConnectorConfig, MediaContentPart, MediaItemInfo, Modality, ModelMetadata,
-    ModelProcessorSpec, PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement,
-    Tokenizer as TokenResolver, TransparencyPolicy, VisionPreProcessor, VisionPreprocessingContext,
+    MediaConnectorConfig, MediaContentPart, MediaFetchRetryConfig, MediaItemInfo, Modality,
+    ModelMetadata, ModelProcessorSpec, PreProcessorConfig, PreprocessedEncoderInputs,
+    PromptReplacement, Tokenizer as TokenResolver, TransparencyPolicy, VisionPreProcessor,
+    VisionPreprocessingContext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,7 +44,7 @@ use crate::error::{
     Error, Result, bail_invalid_preprocessed_multimodal, bail_multimodal, multimodal,
 };
 use crate::renderer::{MediaPartSource, RenderedPrompt};
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
+use crate::request::{ChatContent, ChatContentPart, ChatRequest};
 
 mod audio;
 mod cache;
@@ -130,7 +131,7 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
     }
 }
 
-/// Which media sources a request may name besides inline data.
+/// How a request may access media besides inline data.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct MediaAccess {
     /// Hosts media URLs may name, every redirect hop included, private or
@@ -139,6 +140,8 @@ pub struct MediaAccess {
     /// Directory whose files `file:` URLs may name; `None` refuses every
     /// `file:` URL.
     pub allowed_local_media_path: Option<PathBuf>,
+    /// Additional attempts after a transient HTTP fetch failure.
+    pub fetch_max_retries: u32,
 }
 
 /// Resolved multimodal support for one loaded model.
@@ -274,6 +277,8 @@ struct ResolvedMultimodalSpec {
     encoder_input_key: Option<String>,
     /// Metadata sent under another key than the processor's, on the CPU.
     renamed_metadata: HashMap<String, String>,
+    /// Whether each item is preprocessed on its own rather than in one batch.
+    separate_items: bool,
 }
 
 impl ResolvedMultimodalSpec {
@@ -285,6 +290,7 @@ impl ResolvedMultimodalSpec {
             keep_on_cpu_keys: raw.keep_on_cpu_keys_for(modality).into_iter().collect(),
             encoder_input_key: raw.encoder_input_key_for(modality),
             renamed_metadata: HashMap::new(),
+            separate_items: false,
         }
     }
 
@@ -372,6 +378,9 @@ struct ResolvedPlaceholder {
     token: String,
     /// The token IDs emitted for `token` in the rendered prompt.
     marker_token_ids: Vec<u32>,
+    /// `marker_token_ids` with the template's tokens around them that the
+    /// replacement takes the place of too, where the prompt has them.
+    wrapped_marker_token_ids: Option<Vec<u32>>,
     /// The model-declared embed token ID marked in `is_embed` masks.
     embed_token_id: u32,
 }
@@ -399,6 +408,7 @@ impl ResolvedPlaceholder {
         Ok(Self {
             token,
             marker_token_ids,
+            wrapped_marker_token_ids: None,
             embed_token_id,
         })
     }
@@ -771,6 +781,10 @@ impl MultimodalModelInfo {
             allow_private_hosts: allowed_domains.is_some(),
             allowed_domains,
             allowed_local_media_path: media_access.allowed_local_media_path.clone(),
+            fetch_retry: MediaFetchRetryConfig {
+                max_retries: media_access.fetch_max_retries,
+                ..Default::default()
+            },
             ..MediaConnectorConfig::default()
         })?);
 
@@ -862,7 +876,11 @@ impl MultimodalModelInfo {
             context
                 .resolve_vision_processor(raw_spec, &preprocessor_config, Modality::Image)?
                 .map(|processor| VisionModalitySupport {
-                    spec: ResolvedMultimodalSpec::new(raw_spec, Modality::Image),
+                    spec: ResolvedMultimodalSpec {
+                        separate_items: registry
+                            .preprocesses_images_separately(&context.metadata()),
+                        ..ResolvedMultimodalSpec::new(raw_spec, Modality::Image)
+                    },
                     placeholder,
                     processor,
                     config: preprocessor_config,
@@ -871,7 +889,11 @@ impl MultimodalModelInfo {
             None
         };
 
-        let video = if let Some(placeholder) = resolve_placeholder(Modality::Video) {
+        let video = if let Some(mut placeholder) = resolve_placeholder(Modality::Video) {
+            placeholder.wrapped_marker_token_ids =
+                registry.video_wrapper(&context.metadata()).map(|(start, end)| {
+                    [&[start], placeholder.marker_token_ids.as_slice(), &[end]].concat()
+                });
             // Placeholder expansion attributes marker sequences to modalities,
             // so a marker shared with the image modality is ambiguous.
             let image_marker = image.as_ref().map(|image| &image.placeholder.marker_token_ids);
@@ -1120,15 +1142,11 @@ fn extract_media_parts(
                     source.message_index
                 )
             })?;
-            let content = match message {
-                ChatMessage::System { content }
-                | ChatMessage::Developer { content, .. }
-                | ChatMessage::User { content }
-                | ChatMessage::ToolResponse { content, .. }
-                | ChatMessage::Custom { content, .. } => content,
-                ChatMessage::Assistant { .. } => {
-                    bail_multimodal!("renderer reported multimodal assistant content")
-                }
+            let Some(content) = message.content() else {
+                bail_multimodal!(
+                    "renderer reported multimodal content in chat message {}, which has none",
+                    source.message_index
+                )
             };
             let ChatContent::Parts(parts) = content else {
                 bail_multimodal!("renderer reported multimodal content in a text-only chat message")
@@ -1144,15 +1162,7 @@ fn extract_media_parts(
         })),
         // Fall back to all media in request message and content-part order (e.g. Jinja).
         None => Either::Right(request.messages.iter().flat_map(|message| {
-            let content = match message {
-                ChatMessage::System { content }
-                | ChatMessage::Developer { content, .. }
-                | ChatMessage::User { content }
-                | ChatMessage::ToolResponse { content, .. }
-                | ChatMessage::Custom { content, .. } => Some(content),
-                ChatMessage::Assistant { .. } => None,
-            };
-            match content {
+            match message.content() {
                 Some(ChatContent::Parts(parts)) => parts.as_slice(),
                 _ => &[],
             }
@@ -1882,10 +1892,10 @@ mod tests {
     use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::*;
-    use crate::ChatRequestProcessor;
     use crate::backend::{ChatBackend, NewChatOutputProcessorOptions};
     use crate::output::DynChatOutputProcessor;
     use crate::renderer::{ChatRenderer, DynChatRenderer};
+    use crate::{ChatMessage, ChatRequestProcessor};
 
     pub(super) const LLAMA4_IMAGE_START_ID: u32 = 200088;
     pub(super) const LLAMA4_IMAGE_END_ID: u32 = 200089;
@@ -2779,6 +2789,73 @@ mod tests {
                 (true, 0, 258, vec![1024, 3 * 16 * 16]),
                 (false, 259, 302, vec![1200, 3 * 16 * 16]),
             ]
+        );
+    }
+
+    /// The Pixtral processor pads a batch to its largest image; each image
+    /// still reaches the model at the size its placeholders count.
+    #[tokio::test]
+    async fn mistral3_images_of_different_sizes_are_not_padded() {
+        use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
+
+        let tokenizer = TestTokenizer::new()
+            .with_regular_token("[IMG]", 1010)
+            .with_regular_token("[IMG_BREAK]", 1012)
+            .with_regular_token("[IMG_END]", 1013);
+        let config = serde_json::json!({
+            "model_type": "mistral3",
+            "image_token_index": 1010,
+            "spatial_merge_size": 2,
+            "vision_config": {"model_type": "pixtral", "patch_size": 14}
+        });
+        let context = MultimodalModelContext {
+            model_id: "mistral3-test".to_string(),
+            model_type: Some("mistral3".to_string()),
+            config,
+            tokenizer: TokenizerResolver(Arc::new(tokenizer)),
+        };
+        let info = from_context(
+            context,
+            PreProcessorConfig::from_json(r#"{"patch_size": 14}"#).unwrap(),
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .expect("Mistral 3 multimodal support");
+        let small = MediaContentPart::ImageUrl {
+            url: ONE_PIXEL_PNG.to_string().into(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: None,
+        };
+
+        let features = info
+            .prepare_multimodal(
+                vec![small, png_640x480()],
+                &mut vec![1010, 11, 1010],
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let summary = features
+            .iter()
+            .map(|feature| {
+                let Some(MmKwargValue::Tensor(pixel_values)) =
+                    feature.data.as_ref().unwrap()["pixel_values"].data.as_ref()
+                else {
+                    panic!("pixel_values should be a tensor");
+                };
+                (feature.mm_position.length, pixel_values.shape.clone())
+            })
+            .collect::<Vec<_>>();
+        // One merged patch, then 18 rows of 23, each row with its break token.
+        assert_eq!(
+            summary,
+            [(2, vec![3, 28, 28]), (18 * 24, vec![3, 504, 644])]
         );
     }
 

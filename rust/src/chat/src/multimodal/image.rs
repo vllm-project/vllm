@@ -24,8 +24,9 @@ use crate::error::{Result, multimodal};
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
 
 impl MultimodalModelInfo {
-    /// Decode and preprocess fetched image inputs as one batch, skipping
-    /// decode and preprocessing on SHM cache hits.
+    /// Decode and preprocess fetched image inputs, as one batch unless the
+    /// model takes each image separately, skipping decode and preprocessing on
+    /// SHM cache hits.
     #[tracing::instrument(
         name = "mm_stage",
         target = MM_STAGE_TARGET,
@@ -58,9 +59,25 @@ impl MultimodalModelInfo {
                         .map(|(input, key)| self.decode_image_input(input, key)),
                 )
                 .await?;
-                let preprocessed =
-                    self.preprocess_images(support, &frames, preprocessing_context).await?;
-                support.spec.build_batch(&self.context, preprocessed, hashes, model_dtype)
+                let batch_size = if support.spec.separate_items {
+                    1
+                } else {
+                    frames.len()
+                };
+                let (mut replacements, mut items) = (Vec::new(), Vec::new());
+                for (frames, hashes) in frames.chunks(batch_size).zip(hashes.chunks(batch_size)) {
+                    let preprocessed =
+                        self.preprocess_images(support, frames, preprocessing_context).await?;
+                    let (batch_replacements, batch_items) = support.spec.build_batch(
+                        &self.context,
+                        preprocessed,
+                        hashes.to_vec(),
+                        model_dtype,
+                    )?;
+                    replacements.extend(batch_replacements);
+                    items.extend(batch_items);
+                }
+                Ok((replacements, items))
             },
         )
         .await

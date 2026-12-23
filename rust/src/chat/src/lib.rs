@@ -20,7 +20,7 @@ pub use backend::{
 pub use error::{Error, ErrorKind, Result};
 pub use event::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessage, AssistantMessageExt,
-    AssistantToolCall, ChatEvent, ChatTokenUsage,
+    AssistantToolCall, ChatEvent, ChatTokenUsage, Phase,
 };
 use futures::{StreamExt, TryStreamExt as _};
 pub use llm_multimodal::MediaContentPart;
@@ -46,8 +46,8 @@ pub use renderer::{
 };
 pub use request::{
     AllowedToolsMode, ChatContent, ChatContentPart, ChatDocument, ChatMessage, ChatOptions,
-    ChatRequest, ChatRole, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
-    SamplingParams,
+    ChatRequest, ChatRole, ChatTool, ChatToolChoice, GenerationPromptMode, OperatorRole,
+    OperatorText, ResolvedToolContext, SamplingParams,
 };
 pub use stream::{ChatEventStream, ChatEventStreamTrait, CollectedAssistantMessage};
 pub use vllm_engine_core_client::protocol::multimodal::MmFeatures;
@@ -152,11 +152,21 @@ impl ChatRequestProcessor {
     }
 
     /// Rewrite the typed reasoning effort; `chat_template_kwargs` is left as-is.
+    ///
+    /// `none` without an entry, or mapped to `auto`, becomes the renderer's
+    /// fallback if it cannot turn reasoning off.
     fn map_reasoning_effort(&self, request: &mut ChatRequest) {
-        if let Some(EffortValue::String(effort)) = &mut request.chat_options.reasoning_effort
-            && let Some(mapped) = self.reasoning_effort_map.get(effort.as_str())
-        {
-            *effort = mapped.clone();
+        let Some(EffortValue::String(effort)) = &mut request.chat_options.reasoning_effort else {
+            return;
+        };
+        let mapped = match self.reasoning_effort_map.get(effort.as_str()).map(String::as_str) {
+            None | Some("auto") if effort == "none" => {
+                self.backend.chat_renderer().none_effort_fallback()
+            }
+            mapped => mapped,
+        };
+        if let Some(mapped) = mapped {
+            *effort = mapped.to_owned();
         }
     }
 

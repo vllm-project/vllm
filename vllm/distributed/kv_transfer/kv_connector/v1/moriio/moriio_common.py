@@ -113,8 +113,8 @@ class RemoteAllocInfo:
     """Information about remote block allocation."""
 
     block_ids: BlockIds | None
-    # Leading blocks the consumer already holds from its own prefix cache, for
-    # every group or per group.
+    # Leading blocks the consumer already holds or loads from another source,
+    # for every group or per group.
     num_skip_blocks: int | list[int] = 0
     writes_done: int = 0
     writes_expected: int | None = None
@@ -660,12 +660,18 @@ class ReqMeta:
 @dataclass
 class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     blocks_to_zero: set[int]
+    # WRITE producer: transfers whose decode blocks arrived, or that the decode
+    # released without allocating (prefill_admission="after_decode_alloc").
+    allocated_transfer_ids: set[TransferId] = field(default_factory=set)
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
     ) -> "MoRIIOConnectorWorkerMetadata":
         assert isinstance(other, MoRIIOConnectorWorkerMetadata)
-        return MoRIIOConnectorWorkerMetadata(self.blocks_to_zero | other.blocks_to_zero)
+        return MoRIIOConnectorWorkerMetadata(
+            self.blocks_to_zero | other.blocks_to_zero,
+            self.allocated_transfer_ids | other.allocated_transfer_ids,
+        )
 
 
 class MoRIIOConnectorMetadata(KVConnectorMetadata):
