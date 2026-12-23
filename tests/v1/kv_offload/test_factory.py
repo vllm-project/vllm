@@ -428,10 +428,10 @@ def test_primary_cpu_event_scope_with_secondary_tiers(
         events = []
         with manager.lock:
             manager.on_new_request(context)
-            for key in (first, second):
-                prepared = manager.prepare_store([key], context, trigger=trigger)
+            for i, key in enumerate((first, second), start=1):
+                prepared = manager.prepare_store([key], [i], context, trigger=trigger)
                 assert prepared is not None and prepared.keys_to_store == [key]
-                transfer = CompletedTransfer([key], context, trigger)
+                transfer = CompletedTransfer([key], [i], context, trigger)
                 events.extend(manager.on_step_end(StepEndContext([transfer])).events)
         assert [(e.keys, e.removed, e.sharing_scope) for e in events] == [
             ([first], False, expected_scope),

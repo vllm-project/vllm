@@ -5,7 +5,7 @@
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
@@ -22,6 +22,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    SharingScope,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.tiering.backpressure import (
@@ -80,6 +81,7 @@ class TieringOffloadingMetrics:
     PROMOTION_LATENCY = "vllm:kv_offload_tiering_promotion_latency_seconds"
     DEFERRED_RELEASE_CHUNKS = "vllm:kv_offload_tiering_deferred_release_chunks"
     DEFERRED_RELEASE_HOLD = "vllm:kv_offload_tiering_deferred_release_hold_seconds"
+    TIER_READY = "vllm:kv_offload_tiering_tier_ready"
 
 
 class TransferJob(ABC):
@@ -87,10 +89,19 @@ class TransferJob(ABC):
     tier.
     """
 
-    def __init__(self, job_id: JobId, req_context: ReqContext, is_promotion: bool):
+    def __init__(
+        self,
+        job_id: JobId,
+        req_context: ReqContext,
+        is_promotion: bool,
+        positions: Mapping[OffloadKey, int],
+    ):
         self.job_id = job_id
         self.req_context = req_context
         self.is_promotion = is_promotion
+        # End-token positions may include extra keys or omit some job keys.
+        # Look up each of the job's keys with positions.get(key).
+        self.positions = positions
         self.submit_time = time.monotonic()
 
     @abstractmethod
@@ -329,6 +340,9 @@ class SecondaryTierManager(ABC):
     # instance built without __init__ (a stub, a test double) readable as
     # readwrite instead of raising; __init__ overrides it from config.
     access_mode: OffloadAccessMode = OffloadAccessMode.READWRITE
+    # None when the tier emits no events, also for an instance without __init__.
+    events: list[OffloadingEvent] | None = None
+    sharing_scope: SharingScope | None = None
 
     def __init__(
         self,
@@ -337,6 +351,9 @@ class SecondaryTierManager(ABC):
         tier_type: str,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        enable_kv_events: bool = False,
+        locality: Locality | str | None = None,
+        sharing_scope: SharingScope | None = None,
     ) -> None:
         """Args:
         offloading_spec: Offloading configuration.
@@ -347,6 +364,12 @@ class SecondaryTierManager(ABC):
         access_mode: Direction(s) in which this tier may transfer data. The
             tiering manager skips stores to a tier whose access_mode cannot
             write, and lookups of a tier whose access_mode cannot read.
+        enable_kv_events: Emit BlockStored KV events for blocks
+            successfully stored to this tier.
+        locality: Whether this tier's storage is LOCAL or REMOTE relative
+            to the publishing vLLM instance.
+        sharing_scope: Resource sharing contract. Use `instance`, `shared`, or
+            `None` for unknown.
 
         """
         self._offloading_spec = offloading_spec
@@ -356,7 +379,13 @@ class SecondaryTierManager(ABC):
         )
         self._block_size_bytes: int = self._primary_kv_view.strides[0]
         self.tier_type = tier_type
-        self.locality: Locality | None = None
+        self.locality = Locality(locality) if locality is not None else None
+        if sharing_scope is not None and sharing_scope not in ("instance", "shared"):
+            raise ValueError("sharing_scope must be instance, shared, or None")
+        self.sharing_scope = sharing_scope
+        if enable_kv_events:
+            assert self.medium is not None
+            self.events = []
         self._bp_detector = backpressure_detector
         self.access_mode: OffloadAccessMode = OffloadAccessMode.from_config(access_mode)
         # Held while calling back into the manager, e.g. when a tier worker
@@ -412,6 +441,9 @@ class SecondaryTierManager(ABC):
           4. Submitting the async transfer (read from primary via chunk_ids)
 
         Report completion via `get_finished_jobs()`.
+
+        A store that cannot be submitted is reported as a failed `JobResult`,
+        not raised.
 
         Args:
             job_metadata: Job metadata including job_id, keys, and chunk_ids
@@ -476,7 +508,29 @@ class SecondaryTierManager(ABC):
 
     def take_events(self) -> Iterable[OffloadingEvent]:
         """Take KV events for storage state owned by this tier."""
-        return ()
+        if self.events is None:
+            return ()
+        events, self.events = self.events, []
+        return events
+
+    def _add_stored_event(
+        self,
+        keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
+        req_context: ReqContext,
+    ) -> None:
+        if self.events is not None and keys:
+            assert self.medium is not None
+            self.events.append(
+                OffloadingEvent.stored(
+                    keys,
+                    [positions.get(key) for key in keys],
+                    req_context,
+                    self.medium,
+                    self.locality,
+                    sharing_scope=self.sharing_scope,
+                )
+            )
 
     def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         """Called when a new request is first seen by the scheduler.
@@ -489,6 +543,19 @@ class SecondaryTierManager(ABC):
 
         """
         return SecondaryTierRequestContext()
+
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        """Called with the keys a request gained since the previous call,
+        including keys that no job of this tier transfers.
+
+        See OffloadingManager.on_request_keys().
+        """
+        return
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         """Called when a request has finished.
