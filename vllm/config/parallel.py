@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import copy
 import enum
 import os
 import socket
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 from functools import cache
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
@@ -60,6 +60,15 @@ class ParallelGroup(enum.StrEnum):
     def parent(self) -> "ParallelGroup | None":
         path = self.rpartition(".")[0]
         return ParallelGroup(path) if path else None
+
+
+@dataclass(frozen=True)
+class GroupParallelConfig:
+    """The parallelism sizes of one group's layers."""
+
+    tensor_parallel_size: int
+    prefill_context_parallel_size: int
+    decode_context_parallel_size: int
 
 
 ParallelGroupSizes = dict[ParallelGroup, PositiveInt]
@@ -936,32 +945,31 @@ class ParallelConfig:
         if q_tp < tp:
             self.tensor_parallel_group_sizes.setdefault(ParallelGroup.Q_PROJ, q_tp)
 
-    def for_group(self, group: ParallelGroup | None) -> Self:
-        """This config with the sizes of the layers in parallelism group
-        `group`: each its own, or else its parent's (PCP: the model's). The
-        attention's TP size is the model's over the TP ranks that split its KV
-        cache or its prefill tokens."""
-        if group is None:
-            return self
-        config = copy.copy(self.for_group(group.parent))
+    def for_group(self, group: ParallelGroup | None) -> GroupParallelConfig:
+        """The sizes of the layers in parallelism group `group`: each its own, or
+        else its parent's (PCP: the model's). The attention's TP size is the
+        model's over the TP ranks that split its KV cache or its prefill tokens."""
         pcp = self.prefill_context_parallel_size
+        if group is None:
+            return GroupParallelConfig(
+                tensor_parallel_size=self.tensor_parallel_size,
+                prefill_context_parallel_size=pcp,
+                decode_context_parallel_size=self.decode_context_parallel_size,
+            )
+        parent = self.for_group(group.parent)
+        tp = self.tensor_parallel_group_sizes.get(group, parent.tensor_parallel_size)
         group_pcp = self.prefill_context_parallel_group_sizes.get(group, 1)
-        config.prefill_context_parallel_size = max(pcp, group_pcp)
-        dcp_sizes = self.decode_context_parallel_group_sizes
-        if group in dcp_sizes:
-            # Decode ownership depends on all caches, even for a replicated one.
-            config.decode_context_parallel_group_sizes = dcp_sizes | {
-                ParallelGroup.ATTENTION: self.decode_context_parallel_size
-            }
-            config.decode_context_parallel_size = dcp_sizes[group]
-        config.tensor_parallel_size = self.tensor_parallel_group_sizes.get(
-            group, config.tensor_parallel_size
+        dcp = self.decode_context_parallel_group_sizes.get(
+            group, parent.decode_context_parallel_size
         )
         if group is ParallelGroup.ATTENTION:
             # Under model-wide PCP, DCP spans the PCP ranks before the TP ranks.
-            dcp_tp_ranks = config.decode_context_parallel_size // pcp
-            config.tensor_parallel_size //= max(dcp_tp_ranks, group_pcp)
-        return config
+            tp //= max(dcp // pcp, group_pcp)
+        return GroupParallelConfig(
+            tensor_parallel_size=tp,
+            prefill_context_parallel_size=max(pcp, group_pcp),
+            decode_context_parallel_size=dcp,
+        )
 
     @property
     def max_dcp_size(self) -> int:
