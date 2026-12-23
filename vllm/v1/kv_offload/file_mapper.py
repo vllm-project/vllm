@@ -62,9 +62,7 @@ class FileMapper:
             )
         )
         self.source_tp_candidates: tuple[int, ...] = (
-            candidate_tps
-            if source_tp_namespace and source_tp_candidates
-            else ()
+            candidate_tps if source_tp_namespace and source_tp_candidates else ()
         )
         if parallel_agnostic or source_tp_namespace:
             tp_size = pp_size = pcp_size = dcp_size = 1
@@ -141,6 +139,13 @@ class FileMapper:
         # Rank-major canonical pages are TP-bound, so they share the namespace
         # only with tiers that can re-map another writer's TP.
         rank_major = source_tp_namespace and config.canonical_gdn_rank_major
+        if rank_major:
+            # A short read may invalidate an otherwise valid writer's file.
+            # Isolate incompatible rows before lookup, including old formats.
+            row_size = getattr(offloading_spec, "kv_bytes_per_chunk", None)
+            if type(row_size) is not int or row_size <= 0:
+                raise ValueError("Rank-major GDN requires a positive row size")
+            canonical_format = f"{canonical_format}-row{row_size}"
         return cls(
             root_dir=root_dir,
             model_name=config.model.name,
