@@ -131,7 +131,7 @@ pub struct SchedulerStats {
     /// The waiting queues, with `--enable-logging-iteration-details`.
     #[serde(default)]
     pub queued_workload: Option<QueuedWorkload>,
-    /// CUDA graph runtime stats when graph metrics are enabled.
+    /// CUDA graph mode and padding of the step's forward, when it ran one.
     pub cudagraph_stats: Option<CudagraphStats>,
     /// Estimated MFU/performance stats, when enabled.
     pub perf_stats: Option<PerfStats>,

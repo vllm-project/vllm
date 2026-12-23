@@ -236,12 +236,7 @@ impl SchedulerStatsRecorder {
         }
 
         if let Some(cudagraph_stats) = &stats.cudagraph_stats {
-            handles.log_stats.observe_cudagraph(
-                cudagraph_stats.num_unpadded_tokens,
-                cudagraph_stats.num_padded_tokens,
-                cudagraph_stats.num_paddings,
-                &cudagraph_stats.runtime_mode,
-            );
+            handles.cudagraph.record(cudagraph_stats);
         }
 
         if let Some(kv_cache_residency) = &handles.kv_cache_residency {
