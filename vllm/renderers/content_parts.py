@@ -3,14 +3,39 @@
 """Multimodal processing for prompts that were rendered and tokenized elsewhere."""
 
 from collections.abc import Sequence
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, cast
 
+from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
-from vllm.inputs import EngineInput, TokensPrompt
+from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.media.connector import merge_media_io_kwargs
+from vllm.multimodal.utils import build_mm_features
 
 from .base import BaseRenderer
 from .chat_utils import AsyncMultiModalItemTracker
+
+
+@dataclass(frozen=True)
+class ModalityInfo:
+    """What a chat frontend needs to know to render items of one modality."""
+
+    limit: int
+    """The maximum number of items per prompt."""
+
+    placeholder: str | None
+    """The text for each item, or `None` if the prompt takes none."""
+
+
+def get_modality_info(model_config: ModelConfig) -> dict[str, ModalityInfo]:
+    """The input modalities of a multimodal model."""
+    tracker = AsyncMultiModalItemTracker(model_config)
+    limits = tracker.mm_processor.info.allowed_mm_limits
+    return {
+        modality: ModalityInfo(limit, tracker.get_placeholder_str(modality, 1))
+        for modality, limit in limits.items()
+    }
 
 
 async def render_content_parts(
@@ -69,3 +94,21 @@ async def render_content_parts(
         [prompt], skip_mm_cache=skip_mm_cache
     )
     return engine_input
+
+
+async def process_content_parts(
+    renderer: BaseRenderer,
+    token_ids: list[int],
+    content_parts: Sequence[dict[str, Any]],
+) -> tuple[list[int], list[MultiModalFeatureSpec]]:
+    """The expanded prompt and the engine's features, for a frontend that sends the
+    request to the engine itself."""
+    engine_input = await render_content_parts(
+        renderer,
+        token_ids,
+        content_parts,
+        # The sender cache would drop the data of items it has seen before
+        skip_mm_cache=True,
+    )
+    mm_input = cast(MultiModalInput, engine_input)
+    return mm_input["prompt_token_ids"], build_mm_features(mm_input)

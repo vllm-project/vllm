@@ -1017,6 +1017,21 @@ def test_rust_frontend_args_resolve_keep_alive_on_engine_death(
     ) == (env is not None)
 
 
+def test_rust_frontend_args_leave_media_settings_to_python(monkeypatch):
+    """The Rust frontend refuses media settings that it does not implement, also
+    where a Python process takes the media and applies them."""
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    monkeypatch.setenv("VLLM_MAX_IMAGE_PIXELS", "1000")
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["--model", "org/model", "--mm-processor-cache-gb", "8"]
+    )
+    settings = {"max_image_pixels", "mm_processor_cache_gb"}
+    assert settings <= rust_frontend_args(args, None).keys()
+    assert not settings & rust_frontend_args(args, None, processes_media=False).keys()
+
+
 def test_rust_frontend_parent_releases_listening_sockets(monkeypatch):
     """The parent's copies must not keep the ports listening once Rust has them."""
     import subprocess as subprocess_mod
