@@ -5,7 +5,7 @@ import itertools
 from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 from vllm.config.cache import PrefixCachingMode
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
@@ -179,6 +179,19 @@ class SnapshotHit(KVCacheBlocks):
     extra: int = 0
     # Block lookups may already have emitted a full reuse report.
     reported: bool = False
+
+
+class BlockHashInfo(NamedTuple):
+    """Prefix-cache hash metadata for a physical KV cache block.
+
+    Used by KV connectors to inspect block hashes without accessing
+    `BlockPool` internals.
+    """
+
+    block_id: int
+    block_hash: BlockHashWithGroupId | None
+    secondary_hashes: tuple[BlockHashWithGroupId, ...] = ()
+    num_tokens: int | None = None
 
 
 class KVCacheManager:
@@ -379,9 +392,7 @@ class KVCacheManager:
             return
         pool = self.block_pool
         aliases = pool.cached_block_hashes_by_block
-        for block in itertools.islice(
-            pool.free_block_queue.iter_blocks_after(None), max_blocks
-        ):
+        for block in pool.iter_idle_blocks(max_blocks):
             bid = block.block_id
             secondary = aliases.get(bid) if aliases else None
             yield BlockHashInfo(
@@ -569,7 +580,16 @@ class KVCacheManager:
                 return *local, False
             parent = hit.snapshot if isinstance(hit, SnapshotHit) else None
             return SnapshotHit(computed, parent, num_local), num_local, 0, True
-        if any(hit > num_local for hit in per_group_hits):
+        if any(hit > num_local for hit in per_group_hits) or any(
+            hit < num_local
+            for hit, group in zip(
+                per_group_hits, self.kv_cache_config.kv_cache_groups, strict=True
+            )
+            if group.prefix_cacheable
+            and not issubclass(group.manager_cls, MambaManager)
+        ):
+            # Attention KV must cover the local boundary; only a shorter Mamba
+            # state can be supplied by the connector.
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
         blocks = self.create_kv_cache_blocks(computed)

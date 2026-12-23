@@ -349,17 +349,8 @@ def test_preempt_after_rejected_spec_draft_never_stores_uncommitted_kv():
     assert len(job.src_spec.block_ids) == 1
 
 
-@pytest.mark.parametrize("mode,num_requests", [("block", 3), ("snapshot", 8)])
-def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
-    request_runner,
-    mode,
-    num_requests,
-):
-    """When a preempted hybrid SWA+Full request's freed SWA blocks are
-    reallocated by another running request in the same step, the SWA blocks
-    must still be spilled and flushed before forward() overwrites them."""
-    block_size = 4
-    kv_cache_groups = [
+def _hybrid_swa_full_groups(block_size: int = 4):
+    return [
         make_kv_cache_group(
             ["swa_layer"],
             sliding_window_layer(
@@ -380,8 +371,23 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
             ),
         ),
     ]
-    # Snapshot eviction keeps the live window longer. Use enough requests
-    # in each mode to force the same-step overwrite checked below.
+
+
+@pytest.mark.parametrize("mode,num_requests", [("block", 3), ("snapshot", 8)])
+def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
+    request_runner,
+    mode,
+    num_requests,
+):
+    """When a preempted hybrid SWA+Full request's freed SWA blocks are
+    reallocated by another running request in the same step, the SWA blocks
+    must still be spilled and flushed before forward() overwrites them."""
+    block_size = 4
+    # Exact GPU block budget: null block (1) + 8 blocks (4 SWA + 4 Full) per
+    # request, leaving 0 free blocks so the Step-6 allocations preempt the last
+    # request and immediately reallocate one of its active SWA spill-window blocks
+    # in the exact same step. Snapshot eviction keeps the live window longer, so
+    # it needs more requests to force the overwrite.
     runner = request_runner(
         block_size=block_size,
         num_gpu_blocks=1 + 8 * num_requests,
@@ -393,6 +399,7 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     assert runner.connector_scheduler.config.offload_prompt_only is False
     cpu_manager = _attach_cpu_manager(runner, num_chunks=32)
 
+    # Admit distinct requests so they do not share prefix-cache blocks.
     ids = []
     for i in range(num_requests):
         runner.new_request(token_ids=[7 + i] * 16)
@@ -415,22 +422,19 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
 
     # Record the victim's active SWA spill window (blocks 3..4 for sliding_window=8 at
     # 20 committed tokens) before Step 6 preemption.
-    window_blocks = (
-        runner.connector_scheduler._req_status[victim_id].group_states[0].block_ids[3:5]
-    )
+    swa_state, full_state = runner.connector_scheduler._req_status[
+        victim_id
+    ].group_states
+    window_blocks = swa_state.block_ids[3:5]
+    full_blocks = full_state.block_ids[:5]
     assert len(window_blocks) == 2 and 0 not in window_blocks
 
-    # Step 6 preempts the last request and reuses one of its window blocks.
+    # Step 6 preempts the last request and reallocates one of its active SWA
+    # window blocks in the exact same step!
     output = runner.scheduler.schedule()
     assert output.preempted_req_ids == {victim_id}
     assert output.num_scheduled_tokens == dict.fromkeys(ids[:-1], 1)
-    reallocated_same_step = {
-        bid
-        for req_blocks in output.scheduled_cached_reqs.new_block_ids
-        for group_blocks in req_blocks
-        for bid in group_blocks
-        if bid != 0
-    }
+    reallocated_same_step = _new_block_ids(output)
     assert not reallocated_same_step.isdisjoint(window_blocks), (
         "Expected same-step allocations to reuse an active SWA spill-window "
         "block of the victim"
@@ -438,21 +442,28 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
 
     meta = output.kv_connector_metadata
     assert isinstance(meta, OffloadingConnectorMetadata)
-    assert len(meta.store_jobs) == 1
-    job_id, job = next(iter(meta.store_jobs.items()))
-    assert job_id in meta.jobs_to_flush
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.group_sizes is not None
-    # Group 0 (SWA): both active window blocks preserved despite same-step reuse;
-    # Group 1 (Full): all 5 committed blocks.
-    assert job.src_spec.group_sizes[0] == 2
-    assert list(job.src_spec.block_ids[:2]) == window_blocks
-    assert job.src_spec.group_sizes[1] == 5
+    # Only the blocks reused in this step are flushed synchronously. The rest
+    # run in an async background job.
+    (flushed_id,) = meta.jobs_to_flush or ()
+    (bg_id,) = set(meta.store_jobs) - {flushed_id}
+    flushed_job = meta.store_jobs[flushed_id]
+    bg_job = meta.store_jobs[bg_id]
+    assert isinstance(flushed_job.src_spec, GPULoadStoreSpec)
+    assert isinstance(bg_job.src_spec, GPULoadStoreSpec)
+    # Together both jobs spill both active SWA window blocks and all 5 Full blocks.
+    flushed = flushed_job.src_spec.block_ids.tolist()
+    background = bg_job.src_spec.block_ids.tolist()
+    spilled = {*window_blocks, *full_blocks}
+    assert sorted(flushed + background) == sorted(spilled)
+    assert set(flushed) == spilled & reallocated_same_step
 
-    # Complete the flushed transfer and verify the resumed request reloads all 20
+    # Complete both transfers and verify the resumed request reloads all 20
     # committed tokens (prompt + decode) across both SWA and Full groups.
-    assert isinstance(job.dst_spec, MockLoadStoreSpec)
-    keys_stored: list[OffloadKey] = job.dst_spec.offload_keys
+    assert isinstance(flushed_job.dst_spec, MockLoadStoreSpec)
+    assert isinstance(bg_job.dst_spec, MockLoadStoreSpec)
+    keys_stored: list[OffloadKey] = (
+        flushed_job.dst_spec.offload_keys + bg_job.dst_spec.offload_keys
+    )
     victim_ctx = runner.connector_scheduler._req_status[victim_id].make_req_context()
     runner.scheduler.update_from_output(
         output,
@@ -849,6 +860,8 @@ def test_preemption_hybrid_swa_evicts_obsolete_window_chunks(request_runner):
     runner = request_runner(
         block_size=block_size,
         num_gpu_blocks=32,
+        # Snapshot mode reuses other blocks first, so nothing would split.
+        prefix_caching_mode="block",
         async_scheduling=False,
         kv_cache_groups=_hybrid_swa_full_groups(block_size),
         extra_config_overrides={"store_trigger": "on_preemption"},

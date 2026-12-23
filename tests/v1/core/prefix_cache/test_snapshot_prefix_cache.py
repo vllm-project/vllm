@@ -677,6 +677,50 @@ def test_turn_eviction_order(layout: str, supersede: bool):
     assert _eviction_order(scheduler, labels) == expected
 
 
+def test_only_the_cache_chooses_victims():
+    """The coordinator must follow any order the cache's policy gives."""
+
+    class NewestFirst(SnapshotLRU):
+        def __iter__(self) -> Iterator[Snapshot]:
+            return iter(list(reversed(self.lru)))
+
+    orders = []
+    for policy in (SnapshotLRU, NewestFirst):
+        scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
+        _cache(scheduler).eviction = policy()
+        labels = {_turn(scheduler, [i] * 17): str(i) for i in range(4)}
+        orders.append(_eviction_order(scheduler, labels))
+    assert orders == [["0", "1", "2", "3"], ["3", "2", "1", "0"]]
+
+
+def test_last_resort_waits_for_partial_keys_to_be_trimmed():
+    """One attention block carries the partial keys of two snapshots. Evicting
+    the older one must unpublish its key, even if that is not enough and the
+    pinned one goes too."""
+    groups = [_fa_group(4 * BS), _mamba_group(block_size=2 * BS)]
+    scheduler = _scheduler(groups, num_blocks=8, prefix_match_unit=BS)
+    cache = _cache(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    request = _request(list(range(2 * BS + 1)))
+    attention, *states = pool.get_new_blocks(3)
+    for position, state in zip((BS, 2 * BS), states):
+        pool.cache_partial_block(request, state, position, 1, 2 * BS)
+        cache.commit(
+            request.request_id,
+            prefix_hash=request.block_hashes[position // BS - 1],
+            position=position,
+            block_tables=([attention], []),
+            state_blocks=[state],
+            cache_partial_block=partial(pool.cache_partial_block, request),
+        )
+    pool.free_blocks(states)
+    assert len(pool.block_keys(attention)) == 2
+    pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+
+    assert len(pool.get_new_blocks(2)) == 2
+    assert len(pool.block_keys(attention)) == 1
+
+
 @pytest.mark.parametrize("preempt", [True, False])
 def test_only_preemption_saves_incomplete_prefill(preempt: bool):
     prompt = list(range(100))

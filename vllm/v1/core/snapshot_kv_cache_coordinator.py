@@ -124,12 +124,12 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         self.snapshot_cache.new_step_starts()
 
     def _make_room(self, pool: BlockPool, num_blocks: int) -> None:
-        """Evict in the index's order until the pool has enough free blocks."""
+        """Pass blocks from the cache to the pool until the pool has enough.
+        Which snapshots to evict is up to the cache."""
         cache = self.snapshot_cache
         while (short := num_blocks - pool.free_block_queue.num_free_blocks) > 0:
             released = cache.evict(short)
             if not released:
-                pool.release_cache_held(cache.evict_oldest(short))
                 return
             pool.release_cache_held(released)
 
