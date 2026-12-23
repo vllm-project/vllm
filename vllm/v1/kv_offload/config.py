@@ -10,12 +10,16 @@ from enum import Enum
 from typing import Any
 
 
-def get_bool_option(extra_config: Mapping[str, Any], key: str, default: bool) -> bool:
-    """Read a boolean option, rejecting any other type."""
-    value = extra_config.get(key, default)
+def check_bool_option(key: str, value: Any) -> bool:
+    """Return the value of a boolean option, rejecting any other type."""
     if not isinstance(value, bool):
         raise ValueError(f"{key} must be a boolean, got {value!r}")
     return value
+
+
+def get_bool_option(extra_config: Mapping[str, Any], key: str, default: bool) -> bool:
+    """Read a boolean option, rejecting any other type."""
+    return check_bool_option(key, extra_config.get(key, default))
 
 
 class OffloadAccessMode(Enum):

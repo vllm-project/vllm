@@ -73,7 +73,11 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     get_offload_block_hash,
 )
-from vllm.v1.kv_offload.config import OffloadAccessMode, get_bool_option
+from vllm.v1.kv_offload.config import (
+    OffloadAccessMode,
+    check_bool_option,
+    get_bool_option,
+)
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
@@ -332,6 +336,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         )
         primary_kv_view = parent_ctx.kv_view
         selected_policy = _resolve_policy(policy)
+        check_bool_option("enable_telemetry", enable_telemetry)
         if (kvcr_service_socket_path is None) != (compatibility_digest is None):
             raise ValueError(
                 "kvcr_service_socket_path and compatibility_digest must be "
