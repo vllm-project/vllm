@@ -4197,7 +4197,6 @@ def test_aiter_w4a16_moe_expert_parallel_matches_full(
 
 @pytest.mark.skipif(not ROCM_GFX1250, reason="AITER Triton W4A4 MoE is gfx1250-only")
 @pytest.mark.skipif(not is_aiter_found_and_supported(), reason="aiter is not installed")
-@pytest.mark.skipif(torch.accelerator.device_count() == 0, reason="no gpu available")
 @pytest.mark.parametrize("routing", list(AITER_ROUTING_CASES))
 @pytest.mark.parametrize("ep_size", [2, 4])
 def test_aiter_w4a4_moe_expert_parallel_matches_full(
