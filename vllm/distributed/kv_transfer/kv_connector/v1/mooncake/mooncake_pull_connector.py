@@ -505,6 +505,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             return
 
         resolved: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
+        kv_checksums: dict[ReqId, bytes] = {}
         err_reqs: list[ReqId] = []
         err_msg: str | None = None
         waiters: dict[asyncio.Task, tuple[ReqId, SendBlockMeta]] = {}
@@ -561,6 +562,8 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                         continue
                     assert block_ids is not None
                     resolved[d_req_id] = (transfer_id, block_ids)
+                    if send_meta.kv_checksums is not None:
+                        kv_checksums[d_req_id] = send_meta.kv_checksums
                     continue
                 waiters[
                     asyncio.create_task(self._wait_for_blocks(d_req_id, send_meta))
@@ -585,12 +588,14 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                     ),
                     err_reqs=err_reqs or None,
                     err_msg=err_msg,
+                    kv_checksums=kv_checksums or None,
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
 
                 # The registered regions travel with the first response only.
                 include_regions = False
                 resolved = {}
+                kv_checksums = {}
                 err_reqs = []
                 err_msg = None
                 if not waiters:
@@ -631,6 +636,8 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                         continue
                     assert block_ids is not None
                     resolved[d_req_id] = (send_meta.transfer_id, block_ids)
+                    if send_meta.kv_checksums is not None:
+                        kv_checksums[d_req_id] = send_meta.kv_checksums
         finally:
             for task in waiters:
                 task.cancel()
@@ -865,6 +872,10 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                             if needs_data.get(req_id, False)
                         }
                         answered_reqs.update(meta.req_blocks)
+                        if response.kv_checksums:
+                            for req_id, checksums in response.kv_checksums.items():
+                                if req_id in resolved:
+                                    self._received_kv_checksums.put((req_id, checksums))
                         if resolved:
                             wave_reqs = {
                                 req_id: transfer_id
