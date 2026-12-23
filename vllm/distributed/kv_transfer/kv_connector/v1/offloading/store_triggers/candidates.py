@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -378,24 +379,81 @@ def iter_store_chunks(
         final_segment_end_chunk_idx=final_segment_end_chunk_idx,
         reachable_boundaries=reachable_boundaries,
     )
+    load_mask = (
+        _reachable_load_block_mask(
+            config=config,
+            group_config=group_config,
+            start_chunk_idx=start_chunk_idx,
+            end_chunk_idx=end_chunk_idx,
+        )
+        if blocks_per_chunk > 1
+        and block_mask is not None
+        and isinstance(group_config.manager_config.params, SlidingWindowManager.Params)
+        else block_mask
+    )
 
     for chunk_idx in range(start_chunk_idx, end_chunk_idx):
         start = chunk_idx * blocks_per_chunk
         if block_ids[start + blocks_per_chunk - 1] == 0:
             continue
-        # The mask is relative to the selected range. A null page outside
-        # the reachable window is a placeholder, not a missing KV block.
+        # The mask is relative to the selected range. A null page is a safe
+        # placeholder only if no future aligned load of this chunk can read it.
         offset = (chunk_idx - start_chunk_idx) * blocks_per_chunk
         if block_mask is not None and not any(
             block_mask[offset + b] for b in range(blocks_per_chunk)
         ):
             continue
-        if any(
-            block_ids[start + b] == 0 and (block_mask is None or block_mask[offset + b])
-            for b in range(blocks_per_chunk)
+        if blocks_per_chunk > 1 and any(
+            block_ids[start + b] == 0
+            and (
+                block_mask is None
+                or block_mask[offset + b]
+                or load_mask is None
+                or load_mask[offset + b]
+            )
+            for b in range(blocks_per_chunk - 1)
         ):
             continue
         yield chunk_idx
+
+
+def _reachable_load_block_mask(
+    config: SchedulerOffloadConfig,
+    group_config: GroupOffloadConfig,
+    start_chunk_idx: int,
+    end_chunk_idx: int,
+) -> list[bool] | None:
+    """Blocks in the range that any future aligned load of these chunks can read."""
+    blocks_per_chunk = config.blocks_per_chunk
+    manager_config = group_config.manager_config
+    assert isinstance(manager_config.params, SlidingWindowManager.Params)
+    # A prompt ending on an alignment boundary hits one token short for SWA,
+    # shifting the loaded window left by one token.
+    manager_config = manager_config.replace_params(
+        sliding_window=(
+            manager_config.params.sliding_window
+            + manager_config.params.extra_retained_tokens
+            + 1
+        ),
+        extra_retained_tokens=0,
+    )
+    alignment_tokens = (
+        config.alignment_tokens
+        if any(g.sliding_window_size_in_chunks is None for g in config.kv_group_configs)
+        or not config.kv_group_configs
+        else math.gcd(*(g.tokens_per_chunk for g in config.kv_group_configs))
+    )
+    return group_config.manager_cls.reachable_block_mask(
+        start_block=start_chunk_idx * blocks_per_chunk,
+        end_block=end_chunk_idx * blocks_per_chunk,
+        alignment_tokens=alignment_tokens,
+        block_size=group_config.block_size,
+        manager_config=manager_config,
+        retention_interval=None,
+        reachable_boundaries=(),
+        dcp_world_size=config.dcp_world_size,
+        final_segment_end_block=None,
+    )
 
 
 def _reachable_store_block_mask(

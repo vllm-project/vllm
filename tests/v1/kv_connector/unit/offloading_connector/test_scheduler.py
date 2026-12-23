@@ -6154,6 +6154,162 @@ def test_sliding_window_chunk_with_null_block_is_not_stored(
     )
 
 
+@pytest.mark.parametrize(
+    ("hybrid", "retention_interval", "async_scheduling"),
+    [
+        pytest.param(False, 0, False, id="pure_swa_ret0_sync"),
+        pytest.param(False, 0, True, id="pure_swa_ret0_async"),
+        pytest.param(True, 0, False, id="hybrid_ret0_sync"),
+        pytest.param(False, 36, False, id="pure_swa_ret36_sync"),
+    ],
+)
+def test_sliding_window_partial_chunk_not_stored_under_sparse_retention(
+    request_runner,
+    hybrid: bool,
+    retention_interval: int,
+    async_scheduling: bool,
+):
+    """A sliding-window chunk with a null leading block must not be stored
+    under sparse retention when a shorter request can hit that chunk and
+    read the missing block."""
+    block_size = 4
+    blocks_per_chunk = 3
+    spec_kwargs: dict[str, Any] = dict(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    kv_cache_groups = []
+    if hybrid:
+        kv_cache_groups.append(
+            make_kv_cache_group(["layer0"], AttentionSpec(**spec_kwargs))
+        )
+    kv_cache_groups.append(
+        make_kv_cache_group(
+            ["swa"],
+            sliding_window_layer(**spec_kwargs, sliding_window=8 * block_size),
+        )
+    )
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+        blocks_per_chunk=blocks_per_chunk,
+        kv_cache_groups=kv_cache_groups,
+        retention_interval=retention_interval,
+    )
+
+    stored_keys: set[OffloadKey] = set()
+
+    def store(keys, positions, req_context, trigger, **_):
+        stored_keys.update(keys)
+        return generate_store_output(keys)
+
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT if key in stored_keys else LookupResult.MISS
+    )
+
+    # A computes 9 full blocks (3 chunks) without storing (e.g. store_threshold=2).
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output([])
+    )
+    prompt_a = [1] * (9 * block_size + 1)
+    runner.new_request(token_ids=prompt_a)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID])
+
+    # B hits 9 blocks on GPU; its 8-block window leaves SWA block 0 null inside
+    # chunk 0 (blocks 0..2), so SWA chunk 0 must not be stored.
+    runner.manager.prepare_store.side_effect = store
+    runner.new_request(token_ids=prompt_a)
+    expected_b_stored = (
+        tuple((0, b) for b in range(9)) + tuple((1, b) for b in range(3, 9))
+        if hybrid
+        else tuple(range(3, 9))
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=expected_b_stored)
+
+    # C shares only the first 6 blocks (chunks 0 and 1); it must not load the
+    # missing SWA block 0 from the offloaded cache.
+    runner.scheduler.reset_prefix_cache()
+    runner.new_request(token_ids=[1] * (6 * block_size) + [2] * 3)
+    expected_c_stored = (
+        tuple((0, b) for b in range(6)) + tuple((1, b) for b in range(6))
+        if hybrid
+        else tuple(range(6))
+    )
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=(),
+        expected_stored=expected_c_stored,
+    )
+
+
+@pytest.mark.parametrize(
+    ("sliding_window", "extra_retained_tokens"),
+    [
+        pytest.param(5, 0, id="window_5_block_4"),
+        pytest.param(4, 1, id="window_4_extra_1_block_4"),
+    ],
+)
+def test_sliding_window_exact_chunk_prompt_null_block_is_not_stored(
+    request_runner, sliding_window: int, extra_retained_tokens: int
+):
+    """A prompt whose length equals a chunk boundary hits one token short of
+    the boundary, widening the loaded SWA window by one token. A chunk missing
+    the resulting extra block must not be stored."""
+    block_size = 4
+    blocks_per_chunk = 3
+    spec_kwargs: dict[str, Any] = dict(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["swa"],
+                sliding_window_layer(
+                    **spec_kwargs,
+                    sliding_window=sliding_window,
+                    extra_retained_tokens=extra_retained_tokens,
+                ),
+            )
+        ],
+        retention_interval=None,
+    )
+
+    stored_keys: set[OffloadKey] = set()
+
+    def store(keys, positions, req_context, trigger, **_):
+        stored_keys.update(keys)
+        return generate_store_output(keys)
+
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT if key in stored_keys else LookupResult.MISS
+    )
+
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output([])
+    )
+    prompt_a = [1] * (6 * block_size + 1)
+    runner.new_request(token_ids=prompt_a)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID])
+
+    # B hits 6 blocks on GPU; its reach of 4 retains only block 5 in chunk 1,
+    # leaving block 4 null. C (24 tokens -> 23-token hit) reads blocks 4 and 5.
+    runner.manager.prepare_store.side_effect = store
+    runner.new_request(token_ids=prompt_a)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=())
+
+    runner.scheduler.reset_prefix_cache()
+    runner.new_request(token_ids=[1] * (6 * block_size))
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=(),
+        expected_stored=tuple(range(6)),
+    )
+
+
 def test_single_block_window_retries_last_store(request_runner):
     block_size = 4
     runner = request_runner(
