@@ -50,6 +50,12 @@ from vllm.multimodal.cache import (
     engine_receiver_cache_from_config,
 )
 from vllm.outputs import RequestError
+from vllm.plugins.live_changes import (
+    LiveChangeResult,
+    attempt,
+    get_live_change,
+    not_applied,
+)
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
@@ -155,6 +161,8 @@ class EngineCore:
         self._checkpoint_release_weights = False
         # Whether the workers' extensible KV cache holds nothing to keep.
         self._kv_cache_reclaimable = False
+        # Pauses asked for so far: `run_paused` sees one that came after its own.
+        self._num_pauses = 0
 
         # plugins need to be loaded at the engine/scheduler level too
         from vllm.plugins import load_general_plugins
@@ -1120,6 +1128,74 @@ class EngineCore:
         """Return whether the scheduler is in any pause state."""
         return self.scheduler.pause_state != PauseState.UNPAUSED
 
+    def call_live_change(
+        self, name: str, args: tuple = ()
+    ) -> LiveChangeResult | Future[LiveChangeResult]:
+        """Run the live change `name` that a plugin registered
+        (`vllm.plugins.live_changes`) on this engine core."""
+        change = get_live_change(name)
+        if change is None:
+            return not_applied(f"no live change is registered as {name!r}")
+        apply = partial(change.apply, self, *args)
+        if change.pause:
+            return self.run_paused(apply)
+        result = attempt(apply)
+        if result.status == "unknown":
+            self.pause_scheduler(mode="keep", clear_cache=False)
+        return result
+
+    def run_paused(self, change: Callable[[], Any]) -> Future[LiveChangeResult]:
+        """Run `change` with no step in flight and the requests and caches kept.
+
+        It ends only its own pause: `change` does not run if another pause is in
+        force, or if a pause, sleep or checkpoint comes while this one waits for
+        the step in flight. It resumes unless the result is `unknown`."""
+        result: Future[LiveChangeResult] = Future()
+        if self.is_sleeping():
+            result.set_result(not_applied("the engine is paused or asleep"))
+            return result
+        pause = self._keep_pause()
+        num_pauses = self._num_pauses
+
+        def paused(done: Future) -> None:
+            try:
+                if self._num_pauses != num_pauses or not self.is_scheduler_paused():
+                    result.set_result(
+                        not_applied("a pause or resume came while the change waited")
+                    )
+                    return
+                error = done.exception()
+                outcome = (
+                    not_applied(f"the pause failed: {error!r}")
+                    if error
+                    else attempt(change)
+                )
+                if self._all_ranks_known(outcome.status != "unknown"):
+                    self.resume_scheduler()
+                result.set_result(outcome)
+            except Exception as e:
+                result.set_exception(e)
+
+        pause.add_done_callback(paused)
+        return result
+
+    def _keep_pause(self) -> Future:
+        """`pause_scheduler` with requests and caches kept, always as a Future."""
+        pause: Future = Future()
+        try:
+            pending = self.pause_scheduler(mode="keep", clear_cache=False)
+            if pending is not None:
+                return pending
+            pause.set_result(None)
+        except Exception as e:
+            pause.set_exception(e)
+        return pause
+
+    def _all_ranks_known(self, known: bool) -> bool:
+        """Whether this engine core, and every core that steps in lockstep with
+        it, is in a known state after a change (`known` on this one)."""
+        return known
+
     def sleep(
         self,
         level: int = 1,
@@ -1923,6 +1999,10 @@ class EngineCoreProc(EngineCore):
         while not self.has_work() and self.is_running():
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
+            if self.has_work():
+                # A callback resumed the scheduler (e.g. `run_paused`): step
+                # now instead of blocking until the next client message.
+                break
             self._report_idle(True)
             if self.input_queue.empty():
                 # Drain aborts queue; all aborts are also processed via input_queue.
@@ -2596,6 +2676,7 @@ class EngineCoreProc(EngineCore):
         """
         if mode not in get_args(PauseMode):
             raise ValueError(f"Invalid pause mode: {mode}")
+        self._num_pauses += 1
 
         def engine_idle_callback(engine: "EngineCoreProc", future: Future[Any]) -> None:
             try:
@@ -2859,6 +2940,10 @@ class DPEngineCoreProc(EngineCoreProc):
                 self.output_queue.put_nowait(
                     (-1, EngineCoreOutputs(start_wave=self.current_wave))
                 )
+
+    def _all_ranks_known(self, known: bool) -> bool:
+        # A resume is a barrier over the ranks, so all of them resume or none.
+        return not ParallelConfig.has_unfinished_dp(self.dp_group, not known)
 
     def resume_scheduler(self):
         if self.pending_pause or (self.engines_running and self.ignore_start_dp_wave):

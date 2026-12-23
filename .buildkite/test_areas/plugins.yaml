@@ -13,19 +13,23 @@ steps:
   - vllm/plugins/
   - tests/plugins/
   - tests/plugins_tests/test_endpoint_plugins.py
+  - tests/plugins_tests/test_live_change_plugins.py
+  - vllm/v1/engine/core.py
   - vllm/entrypoints/launchers/launcher.py
   - vllm/entrypoints/launchers/utils/server_utils.py
   - tests/utils.py
   commands:
   # These plugins act only when a test names them (io_processor and endpoint)
-  # or add new model names (dummy_model), so they can all be installed at once.
-  - pip install -e tests/plugins/prithvi_io_processor_plugin -e tests/plugins/bge_m3_sparse_plugin -e tests/plugins/colbert_query_plugin -e tests/plugins/vllm_add_dummy_endpoint_plugin -e tests/plugins/vllm_add_dummy_model
+  # or add new names (dummy_model and dummy_live_change), so they can all be
+  # installed at once.
+  - pip install -e tests/plugins/prithvi_io_processor_plugin -e tests/plugins/bge_m3_sparse_plugin -e tests/plugins/colbert_query_plugin -e tests/plugins/vllm_add_dummy_endpoint_plugin -e tests/plugins/vllm_add_dummy_model -e tests/plugins/vllm_add_dummy_live_change
   - pytest -v -s tests/plugins_tests/test_io_processor_plugins.py
   - pytest -v -s tests/plugins_tests/test_terratorch_io_processor_plugins.py
   - pytest -v -s tests/plugins_tests/test_bge_m3_sparse_io_processor_plugins.py
   - pytest -v -s tests/plugins_tests/test_colbert_query_io_processor_plugins.py
   - pytest -v -s tests/plugins_tests/test_endpoint_plugins.py
   - pytest -v -s tests/plugins_tests/test_scheduler_plugins.py
+  - pytest -v -s tests/plugins_tests/test_live_change_plugins.py
   - pytest -v -s tests/distributed/test_distributed_oot.py
   - pytest -v -s tests/plugins_tests/test_oot_registration_online.py # it needs a clean process
   - pytest -v -s tests/plugins_tests/test_oot_registration_offline.py # it needs a clean process

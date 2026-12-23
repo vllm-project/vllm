@@ -15,6 +15,7 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.inputs import EngineInput, PromptType
 from vllm.lora.request import LoRARequest
 from vllm.outputs import PoolingRequestOutput, RequestOutput
+from vllm.plugins.live_changes import LiveChangeResult
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import BaseRenderer
 from vllm.sampling_params import SamplingParams
@@ -318,6 +319,13 @@ class EngineClient(ABC):
         self, model: "WeightCheckerModel" = "target"
     ) -> list[dict[str, str]]:
         """Return rank-qualified weight digests from every worker of every engine."""
+        raise NotImplementedError
+
+    async def call_live_change(self, name: str, *args: Any) -> list[LiveChangeResult]:
+        """Run the live change `name` that a plugin registered
+        (`vllm.plugins.live_changes`) on every engine core this client manages.
+        Returns one result for each engine core, in data parallel rank order,
+        also when the change fails on some of them."""
         raise NotImplementedError
 
     async def handle_fault(

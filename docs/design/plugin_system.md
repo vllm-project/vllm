@@ -55,6 +55,18 @@ Every plugin has three parts:
 
 - **Endpoint plugins** (with group name `vllm.endpoint_plugins`): The primary use case for these plugins is to register custom, out-of-the-tree HTTP routes on the OpenAI compatible API server. Unlike the other plugin groups above, endpoint plugins are loaded only in the API server front end process and are **not loaded by default**. See [Endpoint Plugins](endpoint_plugins.md) for the interface and [Security](../usage/security.md#endpoint-plugins) for the opt-in and trust model.
 
+### Live changes
+
+A general plugin can also register a live change: a function that changes a running engine without a restart. Call `vllm.plugins.live_changes.register_live_change(name, apply, pause=False)` in the plugin function. vLLM runs `apply(engine_core, *args)` in the engine core process between two steps; to reach the workers, `apply` calls `engine_core.collective_rpc`. With `pause=True`, `apply` runs once no step is in flight, with the scheduler paused and its requests and caches kept (`EngineCore.run_paused`). A pausing change ends only its own pause: it does not run if another pause is in force (a user pause, sleep, or a checkpoint), or if one comes while it waits for the step in flight.
+
+Callers use `await engine_client.call_live_change(name, *args)`, which runs the change on every engine core the client manages (one for each data parallel rank) and returns one `LiveChangeResult` for each, with its rank:
+
+- `applied`: `apply` returned; `value` is what it returned.
+- `not_applied`: the engine core is as it was, and serves on. The change was refused, vLLM's pause failed, or `apply` raised `LiveChangeNotApplied`. An `apply` that fails must put back what it changed before it raises this.
+- `unknown`: `apply` raised any other exception, so the engine core may be half changed. It stays paused with its requests kept. Put it right (a change with `pause=False` also runs on a paused engine core), then call `resume_generation`, or restart it.
+
+vLLM adds no HTTP route for live changes; pair the general plugin with an [endpoint plugin](endpoint_plugins.md) to expose one. With data parallel ranks that step in lockstep, a pausing change must reach every rank, in the same order as every other pause, because a pause completes only when all ranks pause. If one rank ends in an unknown state, all of them stay paused.
+
 ## Guidelines for Writing Plugins
 
 - **Being re-entrant**: The function specified in the entry point should be re-entrant, meaning it can be called multiple times without causing issues. This is necessary because the function might be called multiple times in some processes.

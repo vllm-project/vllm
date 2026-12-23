@@ -45,6 +45,7 @@ from vllm.lora.dp_manager import create_dp_lora_manager
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
+from vllm.plugins.live_changes import LiveChangeResult
 from vllm.pooling_params import PoolingParams
 from vllm.profiler.wrapper import TorchProfilerWrapper, create_frontend_profiler
 from vllm.renderers import renderer_from_config
@@ -1389,6 +1390,9 @@ class AsyncLLM(EngineClient):
         self, model: str = "target"
     ) -> list[dict[str, str]]:
         return await self.engine_core.compute_weight_checksums_async(model)
+
+    async def call_live_change(self, name: str, *args: Any) -> list[LiveChangeResult]:
+        return await self.engine_core.call_live_change_async(name, args)
 
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""
