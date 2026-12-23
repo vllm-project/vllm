@@ -946,9 +946,13 @@ def test_shared_put_pool_keeps_bytes_until_both_readers_finish(result, partial):
         publisher._executor.shutdown(wait=True)
 
 
-@pytest.mark.parametrize("capacity", [512, 1])
+@pytest.mark.parametrize(
+    "capacity,poisoned",
+    [(512, False), (1, False), (512, True)],
+    ids=["pool", "full", "poisoned"],
+)
 def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
-    monkeypatch, capacity
+    monkeypatch, capacity, poisoned
 ):
     """Exercise real Worker submission, native boundaries only are replaced."""
     import threading
@@ -962,6 +966,7 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     destination = torch.zeros(2, 2)
     completed, entered, finish = threading.Event(), threading.Event(), threading.Event()
     observed = []
+    registered = set()
 
     class Engine:
         def get_rpc_port(self):
@@ -971,12 +976,15 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
             return 0
 
         def batch_register_memory(self, addresses, sizes):
+            registered.update(addresses)
             return 0
 
         def batch_unregister_memory(self, addresses):
+            registered.difference_update(addresses)
             return 0
 
         def unregister_memory(self, address):
+            registered.remove(address)
             return 0
 
         def batch_transfer_sync_write(self, session, sources, destinations, lengths):
@@ -1032,6 +1040,11 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     instance = worker.ECMooncakeWorker(config)
     instance.start_services()
     value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    quarantined = None
+    if poisoned:
+        quarantined = instance._producer_memory.stage([torch.full_like(value, 99)])
+        assert quarantined is not None
+        instance._producer_memory.poison(quarantined)
     metadata = ECMooncakeConnectorMetadata(
         pushes=[ECMooncakePushSpec("a", 16, (2, 2), "float32", "tcp://pd", "T", "R")],
         store_candidates={"a": SPEC},
@@ -1045,16 +1058,27 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         assert torch.equal(destination, value)
         assert (
             observed[0] != value.data_ptr()
-            if capacity > 1
+            if capacity > 1 and not poisoned
             else observed[0] == value.data_ptr()
         )
         finish.set()
     finally:
         finish.set()
-        instance.close()
+        if poisoned:
+            with pytest.raises(RuntimeError, match="unconfirmed"):
+                instance.close()
+        else:
+            instance.close()
     blob = next(iter(native.objects.values()))
     assert blob[24:] == bytes(value.view(torch.uint8).view(-1))
     assert not native.registered
+    if quarantined is not None:
+        instance._producer_memory.release(quarantined)
+        assert quarantined.tensors[0].data_ptr() in registered
+        assert torch.equal(quarantined.tensors[0], torch.full_like(value, 99))
+        assert instance._producer_memory.stage([value]) is None
+    else:
+        assert not registered
 
 
 @pytest.mark.parametrize("result", [0, -200, -800])
