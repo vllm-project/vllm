@@ -86,6 +86,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.mla import flashmla_sparse
 from vllm.v1.attention.backends.mla import index_group as index_group_module
 
 if current_platform.is_cuda():
@@ -4849,7 +4850,39 @@ def test_hisparse_mixed_batch_row_split(
             q, kv_cache.squeeze(1), device_metadata, None
         )
         expected = expected.clone()
+
+        # Observe real launches. Output parity alone cannot detect an early
+        # wait that serializes the first gather and speculative decode.
+        order: list[str] = []
+
+        def observe(module, name, label):
+            launch = getattr(module, name)
+
+            def record(*args, **kwargs):
+                order.append(label)
+                return launch(*args, **kwargs)
+
+            monkeypatch.setattr(module, name, record)
+
+        class PrefillReady(torch.Event):
+            def wait(self, stream=None):
+                order.append("wait")
+                super().wait(stream)
+
+        impl.index_group.prefill_ready_events[impl.index_group_index] = PrefillReady()
+        observe(ops, "cp_gather_and_upconvert_fp8_kv_cache", "gather")
+        observe(flashmla_sparse, "flash_mla_with_kvcache", "decode")
+        observe(flashmla_sparse, "flash_mla_sparse_fwd", "prefill")
         actual, _ = impl.forward_mqa(q, kv_pool, metadata, None)
+        assert order == [
+            "gather",
+            "decode",
+            "wait",
+            "prefill",
+            "gather",
+            "wait",
+            "prefill",
+        ]
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         return
 
@@ -6800,14 +6833,16 @@ def test_hisparse_fp8_prefill_gather_uses_dedicated_stream(monkeypatch):
         staging_block_capacity=4,
         first_request=1,
     )
-    cache.ensure_prefill_gpu_sources(plan)
     chunk = _make_prefill_chunk(
         FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk, 1, 1, 8
     )
-    result = index_group._gather_fp8_prefill(0, dst, plan, chunk)
+    chunks = index_group.prefetch_fp8_kv(0, plan, dst, [chunk])
 
     prefill_stream.wait_stream.assert_called_once_with(compute_stream)
     ready.record.assert_called_once_with(prefill_stream)
+    ready.wait.assert_not_called()
+    (result,) = chunks
+    ready.wait.assert_called_once_with()
     assert result.data_ptr() == dst.data_ptr()
     gather.assert_called_once()
     args = gather.call_args
