@@ -213,7 +213,7 @@ pub(super) struct CompiledChatTemplate {
 enum ContentFormatSelection {
     /// Configured with `--chat-template-content-format`.
     Configured(ChatTemplateContentFormat),
-    /// Chosen per request from the template's capabilities, probed when the
+    /// Chosen per message from the template's capabilities, probed when the
     /// template is compiled.
     Auto(ContentCapabilities),
 }
@@ -264,11 +264,11 @@ impl CompiledChatTemplate {
         render(&self.env, ctx)
     }
 
-    /// The content format to render `messages` with.
-    pub fn content_format_for(&self, messages: &[ChatMessage]) -> ChatTemplateContentFormat {
+    /// The content format to render `message` with.
+    pub fn content_format_for(&self, message: &ChatMessage) -> ChatTemplateContentFormat {
         match &self.content_format {
             ContentFormatSelection::Configured(content_format) => *content_format,
-            ContentFormatSelection::Auto(capabilities) => capabilities.content_format_for(messages),
+            ContentFormatSelection::Auto(capabilities) => capabilities.content_format_for(message),
         }
     }
 
@@ -305,7 +305,7 @@ mod tests {
     fn content_format_for_user_message(
         template: &CompiledChatTemplate,
     ) -> ChatTemplateContentFormat {
-        template.content_format_for(&[ChatMessage::user("hello")])
+        template.content_format_for(&ChatMessage::user("hello"))
     }
 
     #[test]
