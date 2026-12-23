@@ -4011,3 +4011,40 @@ def test_store_trigger_and_success_are_keyword_only():
             StoreTrigger.ON_COMPUTE,  # ty: ignore[too-many-positional-arguments]
         )
     manager.complete_store(keys, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+
+def test_on_new_request_lazily_allocates_request_access_state(monkeypatch):
+    """Miss-only requests avoid allocating _RequestCacheAccess on arrival."""
+    manager = CPUOffloadingManager(num_chunks=4)
+    policy_finishes: list[str] = []
+    orig_finish = manager._policy.on_request_finished
+
+    def spy_finish(keys, reused_keys, req_context):
+        policy_finishes.append(req_context.req_id)
+        return orig_finish(keys, reused_keys, req_context)
+
+    monkeypatch.setattr(manager._policy, "on_request_finished", spy_finish)
+
+    miss_ctx = make_req_context("miss-only")
+    manager.on_new_request(miss_ctx)
+    assert "miss-only" not in manager._request_accesses
+    assert manager.lookup(to_key(1), miss_ctx) is LookupResult.MISS
+    manager.on_request_finished(miss_ctx)
+    assert "miss-only" not in manager._request_accesses
+    assert policy_finishes == []
+
+    # A request that stores still allocates lazily and finalizes via the policy.
+    store_ctx = make_req_context("writer")
+    manager.on_new_request(store_ctx)
+    assert "writer" not in manager._request_accesses
+    output = manager.prepare_store(
+        to_keys([1]), [16], store_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert output is not None
+    assert "writer" in manager._request_accesses
+    manager.complete_store(
+        to_keys([1]), [16], store_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.on_request_finished(store_ctx)
+    assert "writer" not in manager._request_accesses
+    assert policy_finishes == ["writer"]

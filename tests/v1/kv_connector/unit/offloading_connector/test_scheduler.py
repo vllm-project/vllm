@@ -12426,3 +12426,162 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
     [(_, job)] = jobs.items()
     assert isinstance(job.src_spec, GPULoadStoreSpec)
     assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def test_chunk_keys_iter_range_matches_slice():
+    """_ChunkKeys.iter_range yields identical keys to slicing without copies."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+        _ChunkKeys,
+    )
+
+    hashes = [bytes([i]) * 32 for i in range(10)]
+    keys = _ChunkKeys(hashes, group_idx=3, stride=2)
+    assert list(keys.iter_range(1, 4)) == list(keys[1:4])
+    assert list(keys.iter_range(0, 5)) == list(keys[0:5])
+    assert list(keys[1:5].iter_range(1, 3)) == list(keys[1:5][1:3])
+
+
+def test_scheduler_misses_cpu_fast_paths():
+    """Verify no-op lock, read-only state skip, live plan set, and key reporting."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+        _ManagerResults,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+        GroupOffloadConfig,
+        RequestOffloadState,
+        SchedulerOffloadConfig,
+    )
+    from vllm.v1.kv_offload.base import _NOOP_LOCK, OffloadingManager
+    from vllm.v1.kv_offload.config import OffloadAccessMode
+    from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+
+    class _CountingLockManager(CPUOffloadingManager):
+        def __init__(self):
+            super().__init__(num_chunks=4)
+            self.enters = 0
+            self.exits = 0
+            self.reported_keys: list[list[OffloadKey]] = []
+
+        @property
+        def lock(self):
+            @contextmanager
+            def _cm():
+                self.enters += 1
+                try:
+                    yield
+                finally:
+                    self.exits += 1
+
+            return _cm()
+
+        def on_request_keys(self, keys, positions, req_context):
+            self.reported_keys.append(list(keys))
+
+    scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+    cpu_manager = CPUOffloadingManager(num_chunks=4)
+    scheduler.manager = cpu_manager
+    scheduler.access_mode = OffloadAccessMode.READ
+    scheduler._offloading_enabled = True
+    scheduler._block_id_to_pending_jobs = {}
+    scheduler._current_batch_write_candidate_block_ids = set()
+    scheduler._reqs_with_load_sources = set()
+    scheduler._finished_unfinalized_req_ids = set()
+    scheduler._req_status = {}
+    scheduler._manager_results = _ManagerResults()
+
+    # 1. Default no-op lock skips ExitStack allocation.
+    scheduler._acquire_step()
+    assert scheduler._step_region is None
+    assert scheduler._manager_locked() is _NOOP_LOCK
+    scheduler._release_step()
+
+    # 2. Custom lock is entered and exited on both step and hook paths.
+    locked_manager = _CountingLockManager()
+    scheduler.manager = locked_manager
+    scheduler._acquire_step()
+    assert scheduler._step_region is not None
+    assert locked_manager.enters == 1 and locked_manager.exits == 0
+    scheduler._release_step()
+    assert scheduler._step_region is None
+    assert locked_manager.exits == 1
+    with scheduler._manager_locked():
+        assert locked_manager.enters == 2 and locked_manager.exits == 1
+    assert locked_manager.exits == 2
+
+    # 3. _update_connector_output with worker_meta=None still calls on_step_end.
+    scheduler.manager = cpu_manager
+    scheduler._update_connector_output(KVConnectorOutput())
+    assert scheduler._manager_results.stats_stale is False
+
+    # 4. _report_request_keys skips take_unreported_keys on default no-op manager,
+    #    and runs on managers overriding on_request_keys.
+    group_cfg = GroupOffloadConfig(
+        group_idx=0,
+        tokens_per_block=4,
+        tokens_per_chunk=4,
+        hashes_per_chunk=1,
+        kv_event_group_spec=SimpleNamespace(
+            kv_cache_spec_kind="full_attention",
+            kv_cache_spec_sliding_window=None,
+        ),  # type: ignore[arg-type]
+        sliding_window_size_in_chunks=None,
+        block_size=4,
+        manager_config=SimpleNamespace(manager_cls=object, params=None),  # type: ignore[arg-type]
+    )
+    sched_cfg = SchedulerOffloadConfig(
+        kv_group_configs=(group_cfg,),
+        blocks_per_chunk=1,
+        tokens_per_hash=4,
+        num_workers=1,
+        offload_prompt_only=False,
+        supports_partial_tail=False,
+        scheduler_block_size=4,
+    )
+    fake_req = SimpleNamespace(
+        request_id="req-1",
+        block_hashes=[b"\x01" * 32, b"\x02" * 32],
+        kv_transfer_params=None,
+        kv_hints=None,
+        session_id=None,
+        num_computed_tokens=8,
+        num_in_flight_tokens=0,
+        num_prompt_tokens=8,
+        num_tokens=8,
+        status=RequestStatus.WAITING_FOR_REMOTE_KVS,
+    )
+    req_status = RequestOffloadState(
+        config=sched_cfg,
+        req=fake_req,  # type: ignore[arg-type]
+        offloading_context=RequestOffloadingContext(),
+    )
+    scheduler._req_status["req-1"] = req_status
+
+    assert type(cpu_manager).on_request_keys is OffloadingManager.on_request_keys
+    scheduler._report_request_keys(req_status)
+    assert req_status.num_reported_hashes == 0
+
+    scheduler.manager = locked_manager
+    scheduler._report_request_keys(req_status)
+    assert req_status.num_reported_hashes == 2
+    assert len(locked_manager.reported_keys) == 1
+    assert len(locked_manager.reported_keys[0]) == 2
+
+    # 5. _live_plan_req_ids uses _reqs_with_load_sources without scanning all reqs.
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["req-sched"] = 4
+    assert set(scheduler._live_plan_req_ids(output)) == {"req-sched"}
+    scheduler._set_load_sources(
+        req_status, {make_offload_key(b"\x01" * 32, 0): CacheHitSource.HOST}
+    )
+    assert set(scheduler._live_plan_req_ids(output)) == {"req-sched", "req-1"}
+    scheduler._set_load_sources(req_status, {})
+    assert set(scheduler._live_plan_req_ids(output)) == {"req-sched"}
+
+    # 6. Read-only mode skips _update_req_states without populating block_ids.
+    scheduler._update_req_states(output)
+    assert req_status.group_states[0].block_ids == []
+    assert scheduler._current_batch_write_candidate_block_ids == set()

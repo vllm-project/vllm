@@ -411,6 +411,10 @@ class ConfigInfo:
         }
 
 
+# Shared no-op context manager for single-threaded managers.
+_NOOP_LOCK: AbstractContextManager[None] = nullcontext()
+
+
 class OffloadingManager(ABC):
     @property
     def lock(self) -> AbstractContextManager[Any]:
@@ -430,7 +434,7 @@ class OffloadingManager(ABC):
         not assume either: always enter it, and never re-enter it while held,
         since a real lock need not be reentrant.
         """
-        return nullcontext()
+        return _NOOP_LOCK
 
     @abstractmethod
     def lookup(
