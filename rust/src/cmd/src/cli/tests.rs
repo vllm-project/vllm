@@ -257,6 +257,8 @@ fn serve_render_and_args_json_read_media_access_flags() {
             "cdn.example",
             "--allowed-local-media-path",
             "/srv/media",
+            "--media-fetch-max-retries",
+            "3",
         ];
         let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
         Cli::try_parse_from(args.chain(flags)).unwrap().command
@@ -280,6 +282,7 @@ fn serve_render_and_args_json_read_media_access_flags() {
             allowed_local_media_path: Some(
                 "/srv/media",
             ),
+            fetch_max_retries: 2,
         }
     "#]]
     .assert_debug_eq(&media_access);
@@ -287,7 +290,7 @@ fn serve_render_and_args_json_read_media_access_flags() {
     let args = parse_runtime_args_json(
         r#"{"model_tag": "Qwen/Qwen3-0.6B",
             "allowed_media_domains": ["media.example", "cdn.example"],
-            "allowed_local_media_path": "/srv/media"}"#,
+            "allowed_local_media_path": "/srv/media", "media_fetch_max_retries": 3}"#,
     )
     .unwrap();
     assert_eq!(args.media.media_access(), media_access);
@@ -456,6 +459,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         chat_template: None,
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
+                        anthropic_disabled_thinking_effort: None,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
@@ -2508,6 +2512,94 @@ fn serve_rejects_unknown_reasoning_effort_map_key() {
     assert!(error.to_string().contains("unknown variant `meduim`"));
 }
 
+/// `--anthropic-disabled-thinking-effort` becomes the `none` entry of
+/// `--reasoning-effort-map` on `serve`, `render` and `--args-json`, unless it
+/// is `auto` or the map has its own `none` entry.
+#[test]
+fn disabled_thinking_effort_lowers_into_the_none_entry() {
+    let mut actual = String::new();
+    for (effort, map) in [
+        (None, None),
+        (Some("auto"), None),
+        (Some("low"), None),
+        (Some("not-an-effort"), None),
+        (Some("low"), Some(r#"{"none":"none"}"#)),
+    ] {
+        let flags = (effort.into_iter())
+            .flat_map(|effort| ["--anthropic-disabled-thinking-effort", effort])
+            .chain(map.into_iter().flat_map(|map| ["--reasoning-effort-map", map]));
+        let parse = |subcommand| {
+            let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
+            Cli::try_parse_from(args.chain(flags.clone())).unwrap().command
+        };
+        let Command::Serve(serve) = parse("serve") else {
+            panic!("expected serve args");
+        };
+        let Command::Render(render) = parse("render") else {
+            panic!("expected render args");
+        };
+        let mut args_json = serde_json::json!({"model_tag": "Qwen/Qwen3-0.6B"});
+        if let Some(effort) = effort {
+            args_json["anthropic_disabled_thinking_effort"] = effort.into();
+        }
+        if let Some(map) = map {
+            args_json["reasoning_effort_map"] = serde_json::from_str(map).unwrap();
+        }
+        let args_json = args_json.to_string();
+        let frontend = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--dry-run",
+            "--args-json",
+            &args_json,
+        ])
+        .unwrap()
+        .frontend_config()
+        .unwrap()
+        .server
+        .reasoning_effort_map;
+
+        let lowered = serve.to_server_config().reasoning_effort_map;
+        assert_eq!(render.into_config().reasoning_effort_map, lowered);
+        assert_eq!(frontend, lowered);
+        let (effort, map) = (effort.unwrap_or("-"), map.unwrap_or("-"));
+        actual.push_str(&format!("{effort}, {map}: {lowered:?}\n"));
+    }
+    expect![[r#"
+        -, -: {}
+        auto, -: {}
+        low, -: {None: "low"}
+        not-an-effort, -: {None: "not-an-effort"}
+        low, {"none":"none"}: {None: "none"}
+    "#]]
+    .assert_eq(&actual);
+}
+
+/// `auto` hands `none` to the renderer; it means nothing for another effort.
+#[test]
+fn reasoning_effort_map_accepts_auto_only_for_none() {
+    let serve = |map| {
+        Cli::try_parse_from([
+            "vllm-rs",
+            "serve",
+            "Qwen/Qwen3-0.6B",
+            "--reasoning-effort-map",
+            map,
+        ])
+        .map_err(|error| error.to_string())
+    };
+    let args_json = |map| {
+        read_args_json(&format!(
+            r#"{{"model_tag":"Qwen/Qwen3-0.6B","reasoning_effort_map":{map}}}"#
+        ))
+    };
+    assert!(serve(r#"{"none":"auto"}"#).is_ok());
+    assert!(args_json(r#"{"none":"auto"}"#).is_ok());
+    let expected = "`auto` is a value only for `none`, not for `low`";
+    assert!(serve(r#"{"low":"auto"}"#).unwrap_err().contains(expected));
+    assert!(args_json(r#"{"low":"auto"}"#).unwrap_err().contains(expected));
+}
+
 #[test]
 fn serve_passes_api_keys_into_config() {
     let cli = Cli::try_parse_from([
@@ -3677,7 +3769,6 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
     for flags in [
         // Python's defaults are refused too when set explicitly: the Rust
         // frontend does not honor them.
-        ["--media-fetch-max-retries", "3"],
         ["--media-url-allow-redirects", "0"],
         ["--max-image-pixels", "178956970"],
         ["--max-audio-decode-duration-s", "600"],
@@ -3705,10 +3796,7 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
         "media_cache": "/tmp/media",
     }))
     .unwrap();
-    expect![
-        "VLLM_MEDIA_FETCH_MAX_RETRIES: only values up to 1 are implemented in Rust frontend, not 3"
-    ]
-    .assert_eq(&json(serde_json::json!({ "media_fetch_max_retries": 3 })).unwrap_err());
+
     expect!["VLLM_VIDEO_LOADER_BACKEND: unknown variant `identity`, expected `opencv`"]
         .assert_eq(&json(serde_json::json!({ "video_loader_backend": "identity" })).unwrap_err());
     expect!["VLLM_MAX_IMAGE_PIXELS: argument is not implemented in Rust frontend yet"]
@@ -3793,7 +3881,7 @@ fn args_json_tells_malformed_from_rejected() {
         (r#"{"model_tag":"m","tool_server":"demo"}"#, "rejected"),
         (r#"{"model_tag":"m","enable_cohere_api":true}"#, "rejected"),
         (
-            r#"{"model_tag":"m","media_fetch_max_retries":3}"#,
+            r#"{"model_tag":"m","media_fetch_max_retries":5000000000}"#,
             "rejected",
         ),
         (
@@ -4432,6 +4520,7 @@ fn serve_args_accept_handshake_aliases() {
                         chat_template: None,
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
+                        anthropic_disabled_thinking_effort: None,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
@@ -4840,6 +4929,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                    fetch_max_retries: 0,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -5007,6 +5097,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                    fetch_max_retries: 0,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -5280,6 +5371,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                    fetch_max_retries: 0,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,

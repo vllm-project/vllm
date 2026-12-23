@@ -36,6 +36,10 @@ from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    measure_mrope_position_limit,
+    validate_transferred_mrope_position_delta,
+)
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -414,6 +418,7 @@ class EngineCore:
             kv_transfer_config is not None
             and kv_transfer_config.is_kv_transfer_instance
         ):
+            measure_mrope_position_limit(vllm_config, self.collective_rpc)
             self.collective_rpc("notify_kv_cache_ready")
 
         elapsed = time.time() - start
@@ -1242,8 +1247,8 @@ class EngineCore:
     def execute_dummy_batch(self):
         self.model_executor.execute_dummy_batch()
 
-    def compute_weight_checksums(self) -> list[dict[str, str]]:
-        return self.collective_rpc("compute_weight_checksums")
+    def compute_weight_checksums(self, model: str = "target") -> list[dict[str, str]]:
+        return self.collective_rpc("compute_weight_checksums", args=(model,))
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.model_executor.add_lora(lora_request)
@@ -1337,6 +1342,8 @@ class EngineCore:
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
         )
+        if req.kv_transfer_params:
+            validate_transferred_mrope_position_delta(self.vllm_config, req)
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For
@@ -2079,7 +2086,7 @@ class EngineCoreProc(EngineCore):
             return
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
-            if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
+            if self._reject_add(req):
                 return
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
@@ -2113,29 +2120,31 @@ class EngineCoreProc(EngineCore):
                 "Unrecognized input request type encountered: %s", request_type
             )
 
-    def _reject_add_in_shutdown(self, request: Request) -> bool:
-        if self.shutdown_state == EngineShutdownState.RUNNING:
+    def _reject_add(self, request: Request) -> bool:
+        """Reject new requests with a retryable error while the engine is
+        shutting down or paused."""
+        if self.shutdown_state != EngineShutdownState.RUNNING:
+            error = RequestError(
+                code="engine_shutting_down",
+                message="Server is shutting down. Please retry on another instance.",
+                retryable=True,
+            )
+        elif self.reject_new_requests:
+            error = RequestError(
+                code="engine_paused",
+                message="Generation is paused. Please retry after it resumes.",
+                retryable=True,
+            )
+        else:
+            return False
+        # KV cleanup markers and inputs to open streaming sessions are not new work.
+        if request.abort_immediately or self.scheduler.has_request(request.request_id):
             return False
 
         logger.debug(
-            "[shutdown] EngineCore: rejecting new request request_id=%s",
+            "EngineCore: rejecting new request request_id=%s code=%s",
             request.request_id,
-        )
-        self._send_abort_outputs_to_client([request.request_id], request.client_index)
-        return True
-
-    def _reject_add_while_paused(self, request: Request) -> bool:
-        # KV cleanup markers and inputs to open streaming sessions are not new work.
-        if (
-            not self.reject_new_requests
-            or request.abort_immediately
-            or self.scheduler.has_request(request.request_id)
-        ):
-            return False
-        error = RequestError(
-            code="engine_paused",
-            message="Generation is paused. Please retry after it resumes.",
-            retryable=True,
+            error.code,
         )
         self._send_finish_outputs_to_client(
             [request.request_id], request.client_index, FinishReason.ERROR, error
@@ -2842,6 +2851,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 self.current_wave = request_wave
             if (
                 not self.engines_running
+                and not request.abort_immediately  # needs no model execution
                 and self.scheduler.pause_state == PauseState.UNPAUSED
             ):
                 # Engines alone start waves: have the coordinator wake the others.
@@ -3266,6 +3276,7 @@ class EngineCoreActorMixin:
                 ),
             )
             vllm_config.parallel_config.assigned_physical_gpu_ids = physical_gpu_ids
+            vllm_config.parallel_config.assigned_visible_device_ids = None
         except IndexError as e:
             raise Exception(
                 f"Error computing assigned_physical_gpu_ids: "

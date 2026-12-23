@@ -534,7 +534,6 @@ class TestFusedMMInputNormConstruction:
         config = VllmConfig(
             compilation_config=CompilationConfig(
                 mode=CompilationMode.VLLM_COMPILE,
-                compile_mm_encoder=True,
                 custom_ops=["none"],
             )
         )
