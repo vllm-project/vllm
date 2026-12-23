@@ -244,7 +244,7 @@ class CPUOffloadingManager(OffloadingManager):
     ) -> None:
         """Record the canonical source TP of chunks promoted into this tier.
 
-        The scheduler reads the marker through ``prepare_load`` so the worker
+        The scheduler reads the marker through `prepare_load` so the worker
         can pick the matching CopyPlan for each CPU chunk.
         """
         for key in keys:
