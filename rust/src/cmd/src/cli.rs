@@ -1204,6 +1204,13 @@ impl SharedRuntimeArgs {
         })
     }
 
+    fn video_pruning(&self) -> VideoPruningConfig {
+        VideoPruningConfig {
+            rate: self.video_pruning_rate,
+            method: self.video_pruning_method.unwrap_or_default(),
+        }
+    }
+
     /// Build the OpenAI-server config serving on the given HTTP and gRPC
     /// listeners.
     fn server_config(
@@ -1247,10 +1254,7 @@ impl SharedRuntimeArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
-            video_pruning: VideoPruningConfig {
-                rate: self.video_pruning_rate,
-                method: self.video_pruning_method.unwrap_or_default(),
-            },
+            video_pruning: self.video_pruning(),
             media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
@@ -1855,16 +1859,19 @@ impl ServeArgs {
                 .python_args
                 .extend(["--video-pruning-rate".to_string(), rate.to_string()]);
         }
-        // Match the frontend's resolved default even if the managed engine
-        // receives an additional config file.
-        let method = self.runtime.video_pruning_method.or_else(|| {
-            (!self.headless && self.runtime.video_pruning_rate.is_some())
-                .then_some(VideoPruningMethod::default())
-        });
-        if let Some(method) = method {
+        if let Some(method) = self.runtime.video_pruning_method {
             managed_engine
                 .python_args
                 .extend(["--video-pruning-method".to_string(), method.to_string()]);
+        }
+        // Python expands YAML only for a separate `--config` token. Let it
+        // resolve precedence rather than overriding YAML with Rust defaults.
+        if !self.headless && self.managed_engine.python_args.iter().any(|arg| arg == "--config") {
+            managed_engine.python_args.extend([
+                "--rust-frontend-expected-video-pruning".to_string(),
+                serde_json::to_string(&self.runtime.video_pruning())
+                    .expect("video pruning config serializes"),
+            ]);
         }
         // Without a segment, the engine keeps the launcher's
         // `--mm-processor-cache-gb 0`.

@@ -5740,6 +5740,69 @@ fn video_pruning_rate_reaches_frontend_engine_and_render() {
 }
 
 #[test]
+fn managed_serve_passes_expected_video_pruning_with_yaml() {
+    for (flags, expected) in [
+        (
+            vec!["--", "--config", "engine.yaml"],
+            Some(serde_json::json!({"video_pruning_rate": null, "video_pruning_method": "evs"})),
+        ),
+        (
+            vec![
+                "--video-pruning-rate",
+                "0.5",
+                "--",
+                "--config",
+                "engine.yaml",
+            ],
+            Some(serde_json::json!({"video_pruning_rate": 0.5, "video_pruning_method": "evs"})),
+        ),
+        (vec!["--headless", "--", "--config", "engine.yaml"], None),
+    ] {
+        let args = parse_serve_flags(&flags).unwrap();
+        let engine = args.to_managed_engine_config(
+            5555,
+            &topology(&args),
+            None,
+            None,
+            &crate::model_registry(),
+        );
+        let command = engine.to_command();
+        let argv = command.get_args().collect::<Vec<_>>();
+        assert!(argv.windows(2).any(|arg| arg == ["--config", "engine.yaml"]));
+        // A CLI default must not mask a different method supplied by YAML.
+        assert!(!argv.iter().any(|&arg| arg == "--video-pruning-method"));
+        let actual = argv
+            .windows(2)
+            .find(|arg| arg[0] == "--rust-frontend-expected-video-pruning")
+            .map(|arg| serde_json::from_str(arg[1].to_str().unwrap()).unwrap());
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn python_supervised_video_pruning_rate_preserves_cli_bits() {
+    for rate in ["0.9999999999999999", "0.12345678901234567", "0.1"] {
+        let direct = parse_serve_flags(&["--video-pruning-rate", rate])
+            .unwrap()
+            .to_server_config()
+            .video_pruning;
+        let json = format!(r#"{{"model_tag":"nemotron","video_pruning_rate":{rate}}}"#);
+        let supervised =
+            Cli::try_parse_from(["vllm-rs", "frontend", "--dry-run", "--args-json", &json])
+                .unwrap()
+                .frontend_config()
+                .unwrap()
+                .server
+                .video_pruning;
+        assert_eq!(
+            f64::from(supervised.rate.unwrap()).to_bits(),
+            f64::from(direct.rate.unwrap()).to_bits(),
+            "rate {rate}",
+        );
+    }
+}
+
+#[test]
 fn mm_processor_kwargs_reach_frontend_engine_and_render() {
     let kwargs = r#"{"images_kwargs":{"min_pixels":3136,"max_pixels":12544}}"#;
     let expected: HashMap<String, serde_json::Value> = serde_json::from_str(kwargs).unwrap();
