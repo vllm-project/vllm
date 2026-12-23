@@ -7,6 +7,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.util import find_spec
+from types import ModuleType
 
 import torch
 import torch.nn.functional as F
@@ -18,6 +19,7 @@ from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.utils import refill_derived
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -2244,6 +2246,31 @@ def rocm_inverse_rope_mxfp8_rows(
     )
 
 
+@functools.cache
+def _batched_gemm_small_m_op() -> ModuleType | None:
+    """AITER's grouped GEMM of up to 16 rows, None if absent or off."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not (_ON_GFX942 and rocm_aiter_ops.is_linear_enabled()):
+        return None
+    try:
+        from aiter.ops.asm import batched_gemm_bf16_small_m
+    except ImportError:
+        return None
+    return batched_gemm_bf16_small_m
+
+
+def rocm_pack_small_m_wo_a(wo_a: torch.nn.Module, groups: int) -> None:
+    """Fill the copy of a BF16 `wo_a` that AITER's kernel reads, in place on reloads."""
+    op = _batched_gemm_small_m_op()
+    packed = op and op.batched_gemm_bf16_small_m_pack(
+        wo_a.weight.data.unflatten(0, (groups, -1))
+    )
+    if packed is not None:
+        logger.info_once("Using AITER for wo_a of up to 16 rows on gfx942")
+    refill_derived(wo_a, "_small_m_grouped_weight", packed)
+
+
 def _get_cached_wo_a_bf16(
     wo_a: torch.nn.Module,
     n_local_groups: int,
@@ -2326,6 +2353,14 @@ def rocm_inv_rope_einsum(
         wo_a, n_local_groups, o_lora_rank, o_ref.shape[-1]
     )
 
+    packed = vars(wo_a).get("_small_m_grouped_weight")
+    if (
+        packed is not None
+        and 0 < o_ref.shape[0] <= 16
+        and not torch.compiler.is_compiling()
+        and (op := _batched_gemm_small_m_op()) is not None
+    ):
+        return op.batched_gemm_bf16_small_m(o_ref, packed, o_lora_rank)
     return torch.einsum("tgd,grd->tgr", o_ref, wo_a_weight)
 
 
