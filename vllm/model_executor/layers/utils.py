@@ -486,7 +486,7 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     return False
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _gfx12_prefill_mm_kernel(
     a_ptr,
     b_ptr,
