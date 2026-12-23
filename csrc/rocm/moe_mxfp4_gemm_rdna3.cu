@@ -333,6 +333,19 @@ __device__ __forceinline__ uint32_t mxfp4_pair(uint32_t t, uint16_t bias) {
   return __builtin_bit_cast(uint32_t, r) | sign;
 }
 
+// mxfp4_pair for a block whose scale leaves T's normal range (see
+// mxfp4_e8m0_add_ok): unscaled codes, then the exact per-value scale.
+template <typename T>
+__device__ __forceinline__ uint32_t mxfp4_pair_exact(uint32_t t, int32_t bias) {
+  constexpr uint32_t kMant = E2m1Perm<T>::kMantBits;
+  const uint32_t u = mxfp4_pair<T>(t, 0);
+  const uint32_t lo = mxfp4_rdna3::mxfp4_apply_e8m0_bits_exact(
+      (uint16_t)(u & 0xFFFFu), bias, kMant);
+  const uint32_t hi = mxfp4_rdna3::mxfp4_apply_e8m0_bits_exact(
+      (uint16_t)(u >> 16), bias, kMant);
+  return lo | (hi << 16);
+}
+
 template <typename T>
 __device__ __forceinline__ uint2 pack4(float a, float b, float c, float d);
 template <>
@@ -464,15 +477,27 @@ __global__ void __launch_bounds__(WM * WN * 32) moe_gemm_mxfp4_tiled_rdna3(
   #pragma unroll
     for (int i = 0; i < A_PER_T; ++i)
       if (a_dst[i] >= 0) *reinterpret_cast<uint4*>(&sa[a_dst[i]]) = ra[i];
-    const uint16_t sbias =
-        (uint16_t)(((int32_t)rs - 127) << E2m1Perm<T>::kMantBits);
+    const int32_t bias = ((int32_t)rs - 127) << E2m1Perm<T>::kMantBits;
+    const uint16_t sbias = (uint16_t)bias;
     uint4* dst = reinterpret_cast<uint4*>(&sb[bcol * KP + bpart * WPER * 8]);
+    if (__builtin_expect(
+            mxfp4_rdna3::mxfp4_e8m0_add_ok(bias, E2m1Perm<T>::kMantBits), 1)) {
   #pragma unroll
-    for (int j = 0; j < WPER; ++j) {
-      const uint32_t q = rw[j];
-      dst[j] = make_uint4(mxfp4_pair<T>(q, sbias), mxfp4_pair<T>(q >> 8, sbias),
-                          mxfp4_pair<T>(q >> 16, sbias),
-                          mxfp4_pair<T>(q >> 24, sbias));
+      for (int j = 0; j < WPER; ++j) {
+        const uint32_t q = rw[j];
+        dst[j] = make_uint4(
+            mxfp4_pair<T>(q, sbias), mxfp4_pair<T>(q >> 8, sbias),
+            mxfp4_pair<T>(q >> 16, sbias), mxfp4_pair<T>(q >> 24, sbias));
+      }
+    } else {
+  #pragma unroll
+      for (int j = 0; j < WPER; ++j) {
+        const uint32_t q = rw[j];
+        dst[j] = make_uint4(mxfp4_pair_exact<T>(q, bias),
+                            mxfp4_pair_exact<T>(q >> 8, bias),
+                            mxfp4_pair_exact<T>(q >> 16, bias),
+                            mxfp4_pair_exact<T>(q >> 24, bias));
+      }
     }
   };
 

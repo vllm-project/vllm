@@ -98,6 +98,59 @@ def _swigluoai_interleaved(h: torch.Tensor) -> torch.Tensor:
     return (up + 1.0) * gate * torch.sigmoid(1.702 * gate)
 
 
+# The fp16 exponent add leaves the normal range at s8 <= 113 and >= 141;
+# 114 and 140 are the edges that still fit.
+@pytest.mark.parametrize("s8", [100, 111, 113, 114, 140, 141, 150])
+@pytest.mark.parametrize("M", [1, 8, 16, 64, 128])
+def test_mxfp4_gemm_extreme_scales_fp16(s8, M):
+    """Out-of-range scales round into the subnormals or saturate to the largest
+    finite value instead of wrapping into the sign and exponent bits."""
+    torch.manual_seed(0)
+    dtype = torch.float16
+    dev = "cuda"
+    N, K = 64, 64
+    w_packed = torch.randint(0, 256, (N, K // 2), dtype=torch.uint8, device=dev)
+    scale_e8m0 = torch.full((N, K // 32), s8, dtype=torch.uint8, device=dev)
+    w = _dequant_ref(w_packed, scale_e8m0).double()
+    if M > 8:
+        # The WMMA path (M > 8) feeds weights in the activation dtype; the
+        # scalar GEMV keeps them in fp32.
+        fmax = torch.finfo(dtype).max
+        w = w.clamp(-fmax, fmax).to(dtype).double()
+    x_scale = min(1e3, 1.0 / (K * float(w.abs().max())))
+    x = (torch.randn(M, K, device=dev) * x_scale).to(dtype)
+
+    ref = x.double() @ w.t()
+    b_q, b_scale = _repack(w_packed, scale_e8m0)
+    out = torch.ops._rocm_C.mxfp4_gemm_rdna3(x, b_q, b_scale)
+
+    finfo = torch.finfo(dtype)
+    tol = finfo.eps * (x.double().abs() @ w.abs().t()) + finfo.smallest_normal
+    err = (out.double() - ref).abs()
+    assert bool(torch.isfinite(out).all())
+    assert bool((err <= tol).all()), f"max error {err.max():.3e}"
+
+
+@pytest.mark.parametrize("K", [512, 4096])
+@pytest.mark.parametrize("M", [1, 8, 16, 64, 128])
+def test_mxfp4_gemm_split_k_partials_cancel_fp16(M, K):
+    """Each K-split partial overflows fp16 while the full sum is 0; the
+    reduction must not round partials to the output dtype."""
+    dev = "cuda"
+    N = 64
+    # E2M1 code 0x2 is +1.0 and 0xA is -1.0; E8M0 127 is a scale of 1.
+    w_packed = torch.full((N, K // 2), 0x22, dtype=torch.uint8, device=dev)
+    w_packed[:, K // 4 :] = 0xAA
+    scale_e8m0 = torch.full((N, K // 32), 127, dtype=torch.uint8, device=dev)
+    x = torch.full((M, K), 256.0, dtype=torch.float16, device=dev)
+
+    b_q, b_scale = _repack(w_packed, scale_e8m0)
+    out = torch.ops._rocm_C.mxfp4_gemm_rdna3(x, b_q, b_scale)
+    # The WMMA accumulator is not bit-exact on cancellation (~2^-22 per 256);
+    # the failure being guarded against is inf/NaN.
+    torch.testing.assert_close(out, torch.zeros_like(out), atol=1e-3, rtol=0)
+
+
 @pytest.mark.parametrize("M", [1, 3, 16, 64, 256])
 @pytest.mark.parametrize(
     "activation, with_bias",

@@ -11,6 +11,7 @@
 #define _qdq_mxfp4_rdna3_cuh
 
 #include <cstdint>
+#include <type_traits>
 
 // Device-only HIP dependencies are gated so the pure-integer decode below can
 // be #included and unit-tested by a plain host compiler.
@@ -64,41 +65,72 @@ MXFP4_HD int32_t mxfp4_e8m0_bias(uint32_t s8, uint32_t mant_bits) {
   return ((int32_t)s8 - 127) << mant_bits;
 }
 
-#if defined(__HIPCC__)
-MXFP4_D bf16_t mxfp4_nib_to_bf16(uint32_t nib, int32_t bias_u16) {
-  union {
-    uint16_t u;
-    bf16_t b;
-  } o;
-  o.u = mxfp4_apply_e8m0_bits(mxfp4_e2m1_to_bf16_bits(nib), bias_u16);
-  return o.b;
+// The exponent add is exact only while every nonzero code (exponents -1..2)
+// stays a normal number: s8 in [114, 140] for fp16, [2, 252] for bf16.
+MXFP4_HD bool mxfp4_e8m0_add_ok(int32_t bias, uint32_t mant_bits) {
+  const int32_t d = bias >> mant_bits;
+  const int32_t lim = mant_bits == 10u ? 13 : 125;
+  return d >= -lim && d <= lim;
 }
 
-MXFP4_D half mxfp4_nib_to_fp16(uint32_t nib, int32_t bias_u16) {
-  union {
-    uint16_t u;
-    half h;
-  } o;
-  o.u = mxfp4_apply_e8m0_bits(mxfp4_e2m1_to_fp16_bits(nib), bias_u16);
-  return o.h;
+// Scaled code outside that range: underflow rounds to nearest even into the
+// subnormals (or zero), overflow saturates to the largest finite value.
+MXFP4_HD uint16_t mxfp4_apply_e8m0_bits_exact(uint16_t bits, int32_t bias,
+                                              uint32_t mant_bits) {
+  if ((bits & 0x7FFFu) == 0u) return bits;
+  const uint32_t sign = bits & 0x8000u;
+  const uint32_t emax = mant_bits == 10u ? 31u : 255u;
+  const uint32_t mmask = (1u << mant_bits) - 1u;
+  const int32_t e =
+      (int32_t)((bits & 0x7FFFu) >> mant_bits) + (bias >> (int32_t)mant_bits);
+  if (e >= (int32_t)emax) return (uint16_t)(sign | ((emax << mant_bits) - 1u));
+  if (e >= 1)
+    return (uint16_t)(sign | ((uint32_t)e << mant_bits) | (bits & mmask));
+  const uint32_t shift = (uint32_t)(1 - e);
+  if (shift > mant_bits + 1u) return (uint16_t)sign;
+  const uint32_t full = (1u << mant_bits) | (bits & mmask);
+  const uint32_t half = 1u << (shift - 1u);
+  const uint32_t rem = full & ((half << 1) - 1u);
+  uint32_t r = full >> shift;
+  if (rem > half || (rem == half && (r & 1u))) r++;
+  return (uint16_t)(sign | r);
+}
+
+#if defined(__HIPCC__)
+// Scales 8 code bit-patterns of one E8M0 block. The exponent add is the hot
+// path; blocks whose scale would leave the normal range take the exact one.
+MXFP4_D void mxfp4_apply_e8m0_8(uint16_t (&b)[8], int32_t bias,
+                                uint32_t mant_bits) {
+  if (__builtin_expect(mxfp4_e8m0_add_ok(bias, mant_bits), 1)) {
+  #pragma unroll
+    for (int i = 0; i < 8; i++) b[i] = mxfp4_apply_e8m0_bits(b[i], bias);
+  } else {
+  #pragma unroll
+    for (int i = 0; i < 8; i++)
+      b[i] = mxfp4_apply_e8m0_bits_exact(b[i], bias, mant_bits);
+  }
 }
 
 // Unpack 8 codes from a packed uint32 (nibble i = K position k0+i, low nibble
 // = even K). All 8 share one E8M0 block since K is tiled in multiples of 32.
 MXFP4_D void dequant_mxfp4_8_bf16(uint32_t qa, int32_t bias_u16,
                                   bf16_t (&dq)[8]) {
+  uint16_t b[8];
   #pragma unroll
-  for (int i = 0; i < 8; i++) {
-    dq[i] = mxfp4_nib_to_bf16((qa >> (4 * i)) & 0xFu, bias_u16);
-  }
+  for (int i = 0; i < 8; i++)
+    b[i] = mxfp4_e2m1_to_bf16_bits((qa >> (4 * i)) & 0xFu);
+  mxfp4_apply_e8m0_8(b, bias_u16, 7u);
+  __builtin_memcpy(&dq, &b, sizeof(b));
 }
 
 MXFP4_D void dequant_mxfp4_8_fp16(uint32_t qa, int32_t bias_u16,
                                   half (&dq)[8]) {
+  uint16_t b[8];
   #pragma unroll
-  for (int i = 0; i < 8; i++) {
-    dq[i] = mxfp4_nib_to_fp16((qa >> (4 * i)) & 0xFu, bias_u16);
-  }
+  for (int i = 0; i < 8; i++)
+    b[i] = mxfp4_e2m1_to_fp16_bits((qa >> (4 * i)) & 0xFu);
+  mxfp4_apply_e8m0_8(b, bias_u16, 10u);
+  __builtin_memcpy(&dq, &b, sizeof(b));
 }
 
 // LUT decode: `lut` holds the 16 E2M1 magnitude bit-patterns for T (filled once
@@ -107,22 +139,24 @@ MXFP4_D void dequant_mxfp4_8_fp16(uint32_t qa, int32_t bias_u16,
 template <typename T>
 MXFP4_D void dequant_mxfp4_8_lut(uint32_t qa, int32_t bias_u16,
                                  const uint16_t* lut, T (&dq)[8]) {
+  constexpr uint32_t kMantBits = std::is_same_v<T, half> ? 10u : 7u;
+  uint16_t b[8];
   #pragma unroll
-  for (int i = 0; i < 8; i++) {
-    uint16_t b = mxfp4_apply_e8m0_bits(lut[(qa >> (4 * i)) & 0xFu], bias_u16);
-    __builtin_memcpy(&dq[i], &b, sizeof(T));
-  }
+  for (int i = 0; i < 8; i++) b[i] = lut[(qa >> (4 * i)) & 0xFu];
+  mxfp4_apply_e8m0_8(b, bias_u16, kMantBits);
+  __builtin_memcpy(&dq, &b, sizeof(b));
 }
 
 // fp32 output (bf16 bits widened by a free <<16) for a scalar dot path.
 MXFP4_D void dequant_mxfp4_8_f32(uint32_t qa, int32_t bias_u16,
                                  float (&dq)[8]) {
+  uint16_t b[8];
   #pragma unroll
-  for (int i = 0; i < 8; i++) {
-    uint16_t b = mxfp4_apply_e8m0_bits(
-        mxfp4_e2m1_to_bf16_bits((qa >> (4 * i)) & 0xFu), bias_u16);
-    dq[i] = __uint_as_float((uint32_t)b << 16);
-  }
+  for (int i = 0; i < 8; i++)
+    b[i] = mxfp4_e2m1_to_bf16_bits((qa >> (4 * i)) & 0xFu);
+  mxfp4_apply_e8m0_8(b, bias_u16, 7u);
+  #pragma unroll
+  for (int i = 0; i < 8; i++) dq[i] = __uint_as_float((uint32_t)b[i] << 16);
 }
 
 #endif  // defined(__HIPCC__)

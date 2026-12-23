@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import torch
-from torch.nn.parameter import Parameter
 
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Dynamic,
 )
+from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
 from .base import MxFp4LinearKernel, MxFp4LinearLayerConfig
@@ -65,8 +65,8 @@ class Rdna3MxFp4LinearKernel(MxFp4LinearKernel):
         b_q = w.contiguous().view(torch.int32).t().contiguous()  # [K/8, N]
         b_scale = scale.t().contiguous()  # E8M0 [K/32, N]
 
-        layer.weight = Parameter(b_q, requires_grad=False)
-        layer.weight_scale = Parameter(b_scale, requires_grad=False)
+        replace_parameter(layer, "weight", b_q)
+        replace_parameter(layer, "weight_scale", b_scale)
 
     def apply_weights(
         self,

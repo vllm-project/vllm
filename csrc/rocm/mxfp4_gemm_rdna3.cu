@@ -7,6 +7,7 @@
 // Python-side into the [K/8, N] uint32 layout the GPTQ kernel reads.
 
 #include <cstdint>
+#include <optional>
 
 #include <torch/csrc/stable/accelerator.h>
 #include <torch/csrc/stable/ops.h>
@@ -84,28 +85,18 @@ __device__ __forceinline__ TO bitcast_elem(FROM x) {
   return r;
 }
 
-// Packed atomic add for the K-split (gridDim.z > 1) epilogue: CAS-32 retry on
-// a uint32 word covering two adjacent fp16/bf16 output cells.
-__device__ __forceinline__ void atomic_add_pk_f16(half2* addr, half2 val) {
-  uint32_t* a32 = reinterpret_cast<uint32_t*>(addr);
-  uint32_t old = *a32, assumed;
-  do {
-    assumed = old;
-    half2 cur = bitcast_elem<uint32_t, half2>(assumed);
-    half2 sum = __hadd2(cur, val);
-    old = atomicCAS(a32, assumed, bitcast_elem<half2, uint32_t>(sum));
-  } while (assumed != old);
-}
-__device__ __forceinline__ void atomic_add_pk_bf16(__hip_bfloat162* addr,
-                                                   __hip_bfloat162 val) {
-  uint32_t* a32 = reinterpret_cast<uint32_t*>(addr);
-  uint32_t old = *a32, assumed;
-  do {
-    assumed = old;
-    __hip_bfloat162 cur = bitcast_elem<uint32_t, __hip_bfloat162>(assumed);
-    __hip_bfloat162 sum = __hadd2(cur, val);
-    old = atomicCAS(a32, assumed, bitcast_elem<__hip_bfloat162, uint32_t>(sum));
-  } while (assumed != old);
+// K-split partials are reduced in fp32: rounding each partial to fp16 first can
+// overflow (or lose precision in bf16) even when the full sum fits.
+__device__ __forceinline__ void store_split_acc(float* c32, const v8fp32& acc,
+                                                int m_base, int out_n,
+                                                int lane_hi, int size_m,
+                                                int size_n) {
+  if (out_n >= size_n) return;
+  #pragma unroll
+  for (int i = 0; i < 8; i++) {
+    const int out_m = m_base + 2 * i + lane_hi;
+    if (out_m < size_m) unsafeAtomicAdd(c32 + out_m * size_n + out_n, acc[i]);
+  }
 }
 
 #endif  // helpers guard
@@ -118,7 +109,8 @@ template <typename T>
 __global__ void gemm_mxfp4_wmma_kernel_16x16_1w(
     const T* __restrict__ a, const uint32_t* __restrict__ b_q,
     const uint8_t* __restrict__ b_scales_e8m0, T* __restrict__ c,
-    const int size_m, const int size_n, const int size_k, const int groups) {
+    float* __restrict__ c32, const int size_m, const int size_n,
+    const int size_k, const int groups) {
   using E = typename WmmaNative<T>::elem;
   using V16 = typename WmmaNative<T>::v16;
 
@@ -194,26 +186,8 @@ __global__ void gemm_mxfp4_wmma_kernel_16x16_1w(
 
   // ---- Store C ---- (lane = N column, slot i → row m = 2*i + lane_hi)
   if (gridDim.z > 1) {
-    const bool is_even_lane = (lane_lo & 1) == 0;
-    const int out_n_pair = n_tile + lane_lo;
-  #pragma unroll
-    for (int i = 0; i < 8; i++) {
-      float other_f = __shfl_xor(c_acc[i], 1);
-      if (!is_even_lane) continue;
-      const int out_m = m_tile + 2 * i + lane_hi;
-      if (out_m >= size_m || out_n_pair >= size_n) continue;
-      T* dst = c + out_m * size_n + out_n_pair;
-      if constexpr (std::is_same<T, half>::value) {
-        half2 packed =
-            __halves2half2(__float2half_rn(c_acc[i]), __float2half_rn(other_f));
-        atomic_add_pk_f16(reinterpret_cast<half2*>(dst), packed);
-      } else {
-        __hip_bfloat162 packed;
-        packed.x = __float2bfloat16(c_acc[i]);
-        packed.y = __float2bfloat16(other_f);
-        atomic_add_pk_bf16(reinterpret_cast<__hip_bfloat162*>(dst), packed);
-      }
-    }
+    store_split_acc(c32, c_acc, m_tile, n_tile + lane_lo, lane_hi, size_m,
+                    size_n);
   } else {
     const int out_n = n_tile + lane_lo;
     if (out_n < size_n) {
@@ -236,16 +210,17 @@ __global__ void gemm_mxfp4_wmma_kernel_16x16_1w(
 #else  // non-RDNA3 device pass: empty kernel for symbol parity.
 template <typename T>
 __global__ void gemm_mxfp4_wmma_kernel_16x16_1w(const T*, const uint32_t*,
-                                                const uint8_t*, T*, const int,
-                                                const int, const int,
+                                                const uint8_t*, T*, float*,
+                                                const int, const int, const int,
                                                 const int) {}
 #endif
 
 template <typename T>
 void launch_gemm_mxfp4_wmma_16x16_1w(const T* a, const uint32_t* b_q,
                                      const uint8_t* b_scales_e8m0, T* c,
-                                     int size_m, int size_n, int size_k,
-                                     int groups, cudaStream_t stream) {
+                                     float* c32, int size_m, int size_n,
+                                     int size_k, int groups,
+                                     cudaStream_t stream) {
   int k_split = compute_mxfp4_k_split(size_k);
   // Each K-segment must be a whole number of 16-wide tiles, else the k_tile
   // loop would drop the tail of K. Fall back to no split otherwise.
@@ -256,7 +231,7 @@ void launch_gemm_mxfp4_wmma_16x16_1w(const T* a, const uint32_t* b_q,
   dim3 block(32);
   dim3 grid((size_n + 15) / 16, (size_m + 15) / 16, k_split);
   gemm_mxfp4_wmma_kernel_16x16_1w<T><<<grid, block, 0, stream>>>(
-      a, b_q, b_scales_e8m0, c, size_m, size_n, size_k, groups);
+      a, b_q, b_scales_e8m0, c, c32, size_m, size_n, size_k, groups);
 }
 
 // ===========================================================================
@@ -271,7 +246,8 @@ template <typename T>
 __global__ void gemm_mxfp4_wmma_kernel_32x16_2w(
     const T* __restrict__ a, const uint32_t* __restrict__ b_q,
     const uint8_t* __restrict__ b_scales_e8m0, T* __restrict__ c,
-    const int size_m, const int size_n, const int size_k, const int groups) {
+    float* __restrict__ c32, const int size_m, const int size_n,
+    const int size_k, const int groups) {
   using E = typename WmmaNative<T>::elem;
   using V16 = typename WmmaNative<T>::v16;
 
@@ -345,26 +321,8 @@ __global__ void gemm_mxfp4_wmma_kernel_32x16_2w(
 
   const int m_tile_wave = m_tile + wave_id * 16;
   if (gridDim.z > 1) {
-    const bool is_even_lane = (lane_lo & 1) == 0;
-    const int out_n_pair = n_tile + lane_lo;
-  #pragma unroll
-    for (int i = 0; i < 8; i++) {
-      float other_f = __shfl_xor(c_acc[i], 1);
-      if (!is_even_lane) continue;
-      const int out_m = m_tile_wave + 2 * i + lane_hi;
-      if (out_m >= size_m || out_n_pair >= size_n) continue;
-      T* dst = c + out_m * size_n + out_n_pair;
-      if constexpr (std::is_same<T, half>::value) {
-        half2 packed =
-            __halves2half2(__float2half_rn(c_acc[i]), __float2half_rn(other_f));
-        atomic_add_pk_f16(reinterpret_cast<half2*>(dst), packed);
-      } else {
-        __hip_bfloat162 packed;
-        packed.x = __float2bfloat16(c_acc[i]);
-        packed.y = __float2bfloat16(other_f);
-        atomic_add_pk_bf16(reinterpret_cast<__hip_bfloat162*>(dst), packed);
-      }
-    }
+    store_split_acc(c32, c_acc, m_tile_wave, n_tile + lane_lo, lane_hi, size_m,
+                    size_n);
   } else {
     const int out_n = n_tile + lane_lo;
     if (out_n < size_n) {
@@ -388,7 +346,8 @@ template <typename T>
 __global__ void gemm_mxfp4_wmma_kernel_64x64_4w(
     const T* __restrict__ a, const uint32_t* __restrict__ b_q,
     const uint8_t* __restrict__ b_scales_e8m0, T* __restrict__ c,
-    const int size_m, const int size_n, const int size_k, const int groups) {
+    float* __restrict__ c32, const int size_m, const int size_n,
+    const int size_k, const int groups) {
   using E = typename WmmaNative<T>::elem;
   using V16 = typename WmmaNative<T>::v16;
 
@@ -473,26 +432,8 @@ __global__ void gemm_mxfp4_wmma_kernel_64x64_4w(
   const int m_tile_wave = m_tile + wave_id * 16;
   auto store_acc = [&](const v8fp32& acc, int n_base) {
     if (gridDim.z > 1) {
-      const bool is_even_lane = (lane_lo & 1) == 0;
-      const int out_n_pair = n_base + lane_lo;
-  #pragma unroll
-      for (int i = 0; i < 8; i++) {
-        float other_f = __shfl_xor(acc[i], 1);
-        if (!is_even_lane) continue;
-        const int out_m = m_tile_wave + 2 * i + lane_hi;
-        if (out_m >= size_m || out_n_pair >= size_n) continue;
-        T* dst = c + out_m * size_n + out_n_pair;
-        if constexpr (std::is_same<T, half>::value) {
-          half2 packed =
-              __halves2half2(__float2half_rn(acc[i]), __float2half_rn(other_f));
-          atomic_add_pk_f16(reinterpret_cast<half2*>(dst), packed);
-        } else {
-          __hip_bfloat162 packed;
-          packed.x = __float2bfloat16(acc[i]);
-          packed.y = __float2bfloat16(other_f);
-          atomic_add_pk_bf16(reinterpret_cast<__hip_bfloat162*>(dst), packed);
-        }
-      }
+      store_split_acc(c32, acc, m_tile_wave, n_base + lane_lo, lane_hi, size_m,
+                      size_n);
     } else {
       const int out_n = n_base + lane_lo;
       if (out_n >= size_n) return;
@@ -521,7 +462,8 @@ template <typename T>
 __global__ void gemm_mxfp4_wmma_kernel_128x64_k32(
     const T* __restrict__ a, const uint32_t* __restrict__ b_q,
     const uint8_t* __restrict__ b_scales_e8m0, T* __restrict__ c,
-    const int size_m, const int size_n, const int size_k, const int groups) {
+    float* __restrict__ c32, const int size_m, const int size_n,
+    const int size_k, const int groups) {
   using E = typename WmmaNative<T>::elem;
   using V16 = typename WmmaNative<T>::v16;
 
@@ -631,26 +573,8 @@ __global__ void gemm_mxfp4_wmma_kernel_128x64_k32(
   const int m_tile_wave = m_tile + wave_id * 16;
   auto store_acc = [&](const v8fp32& acc, int n_base) {
     if (gridDim.z > 1) {
-      const bool is_even_lane = (lane_lo & 1) == 0;
-      const int out_n_pair = n_base + lane_lo;
-  #pragma unroll
-      for (int i = 0; i < 8; i++) {
-        float other_f = __shfl_xor(acc[i], 1);
-        if (!is_even_lane) continue;
-        const int out_m = m_tile_wave + 2 * i + lane_hi;
-        if (out_m >= size_m || out_n_pair >= size_n) continue;
-        T* dst = c + out_m * size_n + out_n_pair;
-        if constexpr (std::is_same<T, half>::value) {
-          half2 packed =
-              __halves2half2(__float2half_rn(acc[i]), __float2half_rn(other_f));
-          atomic_add_pk_f16(reinterpret_cast<half2*>(dst), packed);
-        } else {
-          __hip_bfloat162 packed;
-          packed.x = __float2bfloat16(acc[i]);
-          packed.y = __float2bfloat16(other_f);
-          atomic_add_pk_bf16(reinterpret_cast<__hip_bfloat162*>(dst), packed);
-        }
-      }
+      store_split_acc(c32, acc, m_tile_wave, n_base + lane_lo, lane_hi, size_m,
+                      size_n);
     } else {
       const int out_n = n_base + lane_lo;
       if (out_n >= size_n) return;
@@ -676,19 +600,19 @@ __global__ void gemm_mxfp4_wmma_kernel_128x64_k32(
 #else  // non-RDNA3 device pass: empty kernels for symbol parity.
 template <typename T>
 __global__ void gemm_mxfp4_wmma_kernel_32x16_2w(const T*, const uint32_t*,
-                                                const uint8_t*, T*, const int,
-                                                const int, const int,
+                                                const uint8_t*, T*, float*,
+                                                const int, const int, const int,
                                                 const int) {}
 template <typename T>
 __global__ void gemm_mxfp4_wmma_kernel_64x64_4w(const T*, const uint32_t*,
-                                                const uint8_t*, T*, const int,
-                                                const int, const int,
+                                                const uint8_t*, T*, float*,
+                                                const int, const int, const int,
                                                 const int) {}
 template <typename T>
 __global__ void gemm_mxfp4_wmma_kernel_128x64_k32(const T*, const uint32_t*,
-                                                  const uint8_t*, T*, const int,
+                                                  const uint8_t*, T*, float*,
                                                   const int, const int,
-                                                  const int) {}
+                                                  const int, const int) {}
 #endif
 
 // K-split that keeps each segment a whole multiple of `step` 16-wide tiles.
@@ -701,15 +625,15 @@ __host__ static inline int mxfp4_k_split_aligned(int size_k, int step) {
 // Dispatcher: pick the widest tile that fits M, falling back to v1 for M < 32.
 template <typename T>
 void launch_gemm_mxfp4_wmma(const T* a, const uint32_t* b_q,
-                            const uint8_t* b_scales_e8m0, T* c, int size_m,
-                            int size_n, int size_k, int groups,
+                            const uint8_t* b_scales_e8m0, T* c, float* c32,
+                            int size_m, int size_n, int size_k, int groups,
                             cudaStream_t stream) {
   if (size_m >= 128 && size_n >= 64) {
     const int k_split = mxfp4_k_split_aligned(size_k, 32);
     dim3 block(256);
     dim3 grid((size_n + 63) / 64, (size_m + 127) / 128, k_split);
     gemm_mxfp4_wmma_kernel_128x64_k32<T><<<grid, block, 0, stream>>>(
-        a, b_q, b_scales_e8m0, c, size_m, size_n, size_k, groups);
+        a, b_q, b_scales_e8m0, c, c32, size_m, size_n, size_k, groups);
     return;
   }
   if (size_m >= 64 && size_n >= 64) {
@@ -717,7 +641,7 @@ void launch_gemm_mxfp4_wmma(const T* a, const uint32_t* b_q,
     dim3 block(128);
     dim3 grid((size_n + 63) / 64, (size_m + 63) / 64, k_split);
     gemm_mxfp4_wmma_kernel_64x64_4w<T><<<grid, block, 0, stream>>>(
-        a, b_q, b_scales_e8m0, c, size_m, size_n, size_k, groups);
+        a, b_q, b_scales_e8m0, c, c32, size_m, size_n, size_k, groups);
     return;
   }
   if (size_m >= 32) {
@@ -725,11 +649,11 @@ void launch_gemm_mxfp4_wmma(const T* a, const uint32_t* b_q,
     dim3 block(64);
     dim3 grid((size_n + 15) / 16, (size_m + 31) / 32, k_split);
     gemm_mxfp4_wmma_kernel_32x16_2w<T><<<grid, block, 0, stream>>>(
-        a, b_q, b_scales_e8m0, c, size_m, size_n, size_k, groups);
+        a, b_q, b_scales_e8m0, c, c32, size_m, size_n, size_k, groups);
     return;
   }
-  launch_gemm_mxfp4_wmma_16x16_1w<T>(a, b_q, b_scales_e8m0, c, size_m, size_n,
-                                     size_k, groups, stream);
+  launch_gemm_mxfp4_wmma_16x16_1w<T>(a, b_q, b_scales_e8m0, c, c32, size_m,
+                                     size_n, size_k, groups, stream);
 }
 
 // Scalar GEMV for decode (small M): WMMA wastes 15/16 of its compute at M=1,
@@ -746,47 +670,12 @@ __device__ __forceinline__ float mxfp4_to_f(bf16_t v) {
   return __bfloat162float(v);
 }
 
-__device__ __forceinline__ void mxfp4_atomic_add_pk4(half* addr, half2 v01,
-                                                     half2 v23) {
-  unsigned long long* a = reinterpret_cast<unsigned long long*>(addr);
-  unsigned long long old = *a;
-  while (true) {
-    union {
-      unsigned long long u;
-      half2 h2[2];
-    } cur, sum;
-    cur.u = old;
-    sum.h2[0] = __hadd2(cur.h2[0], v01);
-    sum.h2[1] = __hadd2(cur.h2[1], v23);
-    unsigned long long prev = atomicCAS(a, old, sum.u);
-    if (prev == old) break;
-    old = prev;
-  }
-}
-__device__ __forceinline__ void mxfp4_atomic_add_pk4(bf16_t* addr,
-                                                     __hip_bfloat162 v01,
-                                                     __hip_bfloat162 v23) {
-  unsigned long long* a = reinterpret_cast<unsigned long long*>(addr);
-  unsigned long long old = *a;
-  while (true) {
-    union {
-      unsigned long long u;
-      __hip_bfloat162 b2[2];
-    } cur, sum;
-    cur.u = old;
-    sum.b2[0] = __hadd2(cur.b2[0], v01);
-    sum.b2[1] = __hadd2(cur.b2[1], v23);
-    unsigned long long prev = atomicCAS(a, old, sum.u);
-    if (prev == old) break;
-    old = prev;
-  }
-}
-
 template <typename T, int M_COUNT>
 __global__ void gemm_mxfp4_scalar_rdna3(
     const T* __restrict__ a, const uint32_t* __restrict__ b_q,
     const uint8_t* __restrict__ b_scales_e8m0, T* __restrict__ c,
-    const int size_m, const int size_n, const int size_k, const int groups) {
+    float* __restrict__ c32, const int size_m, const int size_n,
+    const int size_k, const int groups) {
   const int t = threadIdx.x;
   const int offset_n = blockIdx.x * MXFP4_BLOCK_KN * 4;
   const int offset_m = blockIdx.y * M_COUNT;
@@ -876,61 +765,109 @@ __global__ void gemm_mxfp4_scalar_rdna3(
   #pragma unroll
   for (int m = 0; m < M_COUNT; ++m) {
     if (offset_m + m >= size_m) continue;
-    T* out = c + (offset_m + m) * size_n + n;
-    if constexpr (std::is_same<T, half>::value) {
-      half2 r01 = __halves2half2(__float2half_rn(block_c[m][0]),
-                                 __float2half_rn(block_c[m][1]));
-      half2 r23 = __halves2half2(__float2half_rn(block_c[m][2]),
-                                 __float2half_rn(block_c[m][3]));
-      mxfp4_atomic_add_pk4(out, r01, r23);
-    } else {
-      __hip_bfloat162 r01, r23;
-      r01.x = __float2bfloat16(block_c[m][0]);
-      r01.y = __float2bfloat16(block_c[m][1]);
-      r23.x = __float2bfloat16(block_c[m][2]);
-      r23.y = __float2bfloat16(block_c[m][3]);
-      mxfp4_atomic_add_pk4(out, r01, r23);
+    const int row = (offset_m + m) * size_n + n;
+    if (gridDim.z > 1) {
+  #pragma unroll
+      for (int col = 0; col < 4; ++col)
+        unsafeAtomicAdd(c32 + row + col, block_c[m][col]);
+      continue;
     }
+    T out[4];
+  #pragma unroll
+    for (int col = 0; col < 4; ++col) {
+      if constexpr (std::is_same<T, half>::value)
+        out[col] = __float2half_rn(block_c[m][col]);
+      else
+        out[col] = __float2bfloat16(block_c[m][col]);
+    }
+    __builtin_memcpy(c + row, out, sizeof(out));
   }
 }
 
 #else  // non-RDNA3 stub
 template <typename T, int M_COUNT>
 __global__ void gemm_mxfp4_scalar_rdna3(const T*, const uint32_t*,
-                                        const uint8_t*, T*, const int,
+                                        const uint8_t*, T*, float*, const int,
                                         const int, const int, const int) {}
 #endif
 
 template <typename T, int M_COUNT>
 void launch_mxfp4_scalar(const T* a, const uint32_t* b_q,
-                         const uint8_t* b_scales_e8m0, T* c, int size_m,
-                         int size_n, int size_k, int groups,
+                         const uint8_t* b_scales_e8m0, T* c, float* c32,
+                         int size_m, int size_n, int size_k, int groups,
                          cudaStream_t stream) {
   dim3 block(MXFP4_BLOCK_KN);
   dim3 grid((size_n + MXFP4_BLOCK_KN * 4 - 1) / (MXFP4_BLOCK_KN * 4),
             (size_m + M_COUNT - 1) / M_COUNT,
             (size_k + MXFP4_BLOCK_KN - 1) / MXFP4_BLOCK_KN);
   gemm_mxfp4_scalar_rdna3<T, M_COUNT><<<grid, block, 0, stream>>>(
-      a, b_q, b_scales_e8m0, c, size_m, size_n, size_k, groups);
+      a, b_q, b_scales_e8m0, c, c32, size_m, size_n, size_k, groups);
 }
 
 template <typename T>
 void launch_gemm_mxfp4_scalar(const T* a, const uint32_t* b_q,
-                              const uint8_t* b_scales_e8m0, T* c, int size_m,
-                              int size_n, int size_k, int groups,
+                              const uint8_t* b_scales_e8m0, T* c, float* c32,
+                              int size_m, int size_n, int size_k, int groups,
                               cudaStream_t stream) {
   if (size_m == 1)
-    launch_mxfp4_scalar<T, 1>(a, b_q, b_scales_e8m0, c, size_m, size_n, size_k,
-                              groups, stream);
+    launch_mxfp4_scalar<T, 1>(a, b_q, b_scales_e8m0, c, c32, size_m, size_n,
+                              size_k, groups, stream);
   else if (size_m <= 3)
-    launch_mxfp4_scalar<T, 2>(a, b_q, b_scales_e8m0, c, size_m, size_n, size_k,
-                              groups, stream);
+    launch_mxfp4_scalar<T, 2>(a, b_q, b_scales_e8m0, c, c32, size_m, size_n,
+                              size_k, groups, stream);
   else if (size_m <= 7)
-    launch_mxfp4_scalar<T, 4>(a, b_q, b_scales_e8m0, c, size_m, size_n, size_k,
-                              groups, stream);
+    launch_mxfp4_scalar<T, 4>(a, b_q, b_scales_e8m0, c, c32, size_m, size_n,
+                              size_k, groups, stream);
   else
-    launch_mxfp4_scalar<T, 8>(a, b_q, b_scales_e8m0, c, size_m, size_n, size_k,
-                              groups, stream);
+    launch_mxfp4_scalar<T, 8>(a, b_q, b_scales_e8m0, c, c32, size_m, size_n,
+                              size_k, groups, stream);
+}
+
+// gridDim.z of the launch picked above; a K-split needs the fp32 workspace.
+__host__ static inline int mxfp4_gemm_k_split(bool use_scalar, int size_m,
+                                              int size_n, int size_k) {
+  if (use_scalar) return (size_k + MXFP4_BLOCK_KN - 1) / MXFP4_BLOCK_KN;
+  return mxfp4_k_split_aligned(size_k, size_m >= 128 && size_n >= 64 ? 32 : 16);
+}
+
+// Rounds the fp32 K-split sums to the output dtype, 4 cells per thread.
+template <typename T>
+__global__ void mxfp4_split_k_to_out(const float* __restrict__ c32,
+                                     T* __restrict__ c, const int numel) {
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+  if (i >= numel) return;
+  const float4 v = *reinterpret_cast<const float4*>(c32 + i);
+  T out[4];
+  if constexpr (std::is_same<T, half>::value) {
+    out[0] = __float2half_rn(v.x);
+    out[1] = __float2half_rn(v.y);
+    out[2] = __float2half_rn(v.z);
+    out[3] = __float2half_rn(v.w);
+  } else {
+    out[0] = __float2bfloat16(v.x);
+    out[1] = __float2bfloat16(v.y);
+    out[2] = __float2bfloat16(v.z);
+    out[3] = __float2bfloat16(v.w);
+  }
+  __builtin_memcpy(c + i, out, sizeof(out));
+}
+
+template <typename T>
+void launch_gemm_mxfp4(const T* a, const uint32_t* b_q,
+                       const uint8_t* b_scales_e8m0, T* c, float* c32,
+                       bool use_scalar, int size_m, int size_n, int size_k,
+                       int groups, cudaStream_t stream) {
+  if (use_scalar)
+    launch_gemm_mxfp4_scalar<T>(a, b_q, b_scales_e8m0, c, c32, size_m, size_n,
+                                size_k, groups, stream);
+  else
+    launch_gemm_mxfp4_wmma<T>(a, b_q, b_scales_e8m0, c, c32, size_m, size_n,
+                              size_k, groups, stream);
+  if (c32 != nullptr) {
+    const int numel = size_m * size_n;
+    mxfp4_split_k_to_out<T>
+        <<<(numel / 4 + 255) / 256, 256, 0, stream>>>(c32, c, numel);
+  }
 }
 
 }  // namespace mxfp4_rdna3_wmma
@@ -994,10 +931,8 @@ torch::stable::Tensor mxfp4_gemm_rdna3(torch::stable::Tensor a,
   STD_TORCH_CHECK(size_n % 16 == 0, "WMMA path requires N % 16 == 0");
   STD_TORCH_CHECK(size_k % 32 == 0, "MXFP4 path requires K % 32 == 0");
 
-  // Zero-init: K-split (gridDim.z > 1) accumulates atomically into c.
   torch::stable::Tensor c = torch::stable::empty(
       {size_m, size_n}, a.scalar_type(), std::nullopt, a.device());
-  torch::stable::zero_(c);
 
   // M=1 (single-token decode) -> scalar GEMV; M>=2 (batched decode / prefill)
   // -> WMMA. The scalar path is O(M) per weight read, so it degrades fast with
@@ -1006,32 +941,27 @@ torch::stable::Tensor mxfp4_gemm_rdna3(torch::stable::Tensor a,
   // The LUT decode made the scalar GEMV fast enough to beat the WMMA 16-tile up
   // to M~8 (1.3-1.6x at M=4/8 on gfx1100); above that the matrix engine wins.
   const bool use_scalar = size_m <= 8;
-  if (a.scalar_type() == torch::headeronly::ScalarType::Half) {
-    namespace mx = vllm::mxfp4_rdna3_wmma;
-    auto* ap = (const half*)a.const_data_ptr();
-    auto* bq = (const uint32_t*)b_q_weight.const_data_ptr();
-    auto* bs = (const uint8_t*)b_scales_e8m0.const_data_ptr();
-    auto* cp = (half*)c.mutable_data_ptr();
-    if (use_scalar)
-      mx::launch_gemm_mxfp4_scalar<half>(ap, bq, bs, cp, size_m, size_n, size_k,
-                                         groups, stream);
-    else
-      mx::launch_gemm_mxfp4_wmma<half>(ap, bq, bs, cp, size_m, size_n, size_k,
-                                       groups, stream);
-  } else {
-    using bf16_t = vllm::mxfp4_rdna3_wmma::bf16_t;
-    namespace mx = vllm::mxfp4_rdna3_wmma;
-    auto* ap = (const bf16_t*)a.const_data_ptr();
-    auto* bq = (const uint32_t*)b_q_weight.const_data_ptr();
-    auto* bs = (const uint8_t*)b_scales_e8m0.const_data_ptr();
-    auto* cp = (bf16_t*)c.mutable_data_ptr();
-    if (use_scalar)
-      mx::launch_gemm_mxfp4_scalar<bf16_t>(ap, bq, bs, cp, size_m, size_n,
-                                           size_k, groups, stream);
-    else
-      mx::launch_gemm_mxfp4_wmma<bf16_t>(ap, bq, bs, cp, size_m, size_n, size_k,
-                                         groups, stream);
+  namespace mx = vllm::mxfp4_rdna3_wmma;
+  // K-split partials accumulate atomically into a zeroed fp32 workspace.
+  std::optional<torch::stable::Tensor> c32;
+  if (mx::mxfp4_gemm_k_split(use_scalar, size_m, size_n, size_k) > 1) {
+    c32 = torch::stable::empty({size_m, size_n},
+                               torch::headeronly::ScalarType::Float,
+                               std::nullopt, a.device());
+    torch::stable::zero_(*c32);
   }
+  float* c32p = c32 ? (float*)c32->mutable_data_ptr() : nullptr;
+  auto* bq = (const uint32_t*)b_q_weight.const_data_ptr();
+  auto* bs = (const uint8_t*)b_scales_e8m0.const_data_ptr();
+  if (a.scalar_type() == torch::headeronly::ScalarType::Half)
+    mx::launch_gemm_mxfp4<half>((const half*)a.const_data_ptr(), bq, bs,
+                                (half*)c.mutable_data_ptr(), c32p, use_scalar,
+                                size_m, size_n, size_k, groups, stream);
+  else
+    mx::launch_gemm_mxfp4<mx::bf16_t>((const mx::bf16_t*)a.const_data_ptr(), bq,
+                                      bs, (mx::bf16_t*)c.mutable_data_ptr(),
+                                      c32p, use_scalar, size_m, size_n, size_k,
+                                      groups, stream);
 
   return c;
 }
