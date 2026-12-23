@@ -127,6 +127,48 @@ class _Checkpoint(torch.nn.Module):
         self.loaded = dict(weights)
 
 
+def test_kimi_load_weights_keeps_gate_bias_and_experts_aligned(monkeypatch):
+    """Exercise Kimi's mapper and loader with a non-self-inverse permutation."""
+    monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+
+    from torch import nn
+
+    from vllm.models.kimi_k3.nvidia.model import KimiK3ForConditionalGeneration
+    from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
+
+    moe = nn.Module()
+    moe.gate = nn.Linear(1, 3, bias=False)
+    moe.gate.e_score_correction_bias = nn.Parameter(torch.zeros(3))
+    moe.experts = nn.ModuleList(
+        nn.ModuleDict({"w1": nn.Linear(1, 1, bias=False)}) for _ in range(3)
+    )
+    # Only the checkpoint-facing module tree is needed for the native loader.
+    model = object.__new__(KimiK3ForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.config = KimiK3Config(text_config={"num_hidden_layers": 1, "num_experts": 3})
+    model.language_model = nn.Module()
+    model.language_model.model = nn.Module()
+    model.language_model.model.layers = nn.ModuleList([nn.Module()])
+    model.language_model.model.layers[0].block_sparse_moe = moe
+    layout = model.get_expert_layout(ep_size=2)
+    assert layout is not None
+    model.ep_weight_plan = EpWeightPlan(torch.tensor([[2, 0, 1]]), layout, 2)
+
+    prefix = _KIMI_PREFIXES[1].format(0)
+    weights = {
+        f"{prefix}.gate.weight": torch.tensor([[1.0], [2.0], [3.0]]),
+        f"{prefix}.gate.e_score_correction_bias": torch.tensor([11.0, 12.0, 13.0]),
+    }
+    for i in range(3):
+        weights[f"{prefix}.experts.{i}.w1.weight"] = torch.tensor([[21.0 + i]])
+    model.load_weights(weights.items())
+
+    assert moe.gate.weight.flatten().tolist() == [3, 1, 2]
+    assert moe.gate.e_score_correction_bias.tolist() == [13, 11, 12]
+    assert [expert.w1.weight.item() for expert in moe.experts] == [23, 21, 22]
+
+
 def test_encoder_only_skips_dispersion(monkeypatch, tmp_path):
     monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
@@ -162,6 +204,7 @@ def test_encoder_only_skips_dispersion(monkeypatch, tmp_path):
 
 
 def _check_router_preparation(rank, path, load_config):
+    from vllm.model_executor.model_loader.covariance import primary_weights
     from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
     path = path / f"routers-{rank}"
@@ -177,7 +220,7 @@ def _check_router_preparation(rank, path, load_config):
 
     def load(routers):
         save_file({names[i]: w for i, w in routers.items()}, path / shard)
-        loader._get_weights_iterator(source, layout)
+        primary_weights(loader, source, layout)
         return layout.owner.ep_weight_plan
 
     first, second, _ = _checkpoint_gates()

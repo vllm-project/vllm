@@ -41,6 +41,8 @@ PLANS_DIR = os.path.join(os.path.dirname(__file__), "plans")
 def resolve(path: str, search_dirs: Sequence[str] = (PLANS_DIR,)) -> str:
     """`path` if it exists, else the plan of that bare file name in
     `search_dirs`."""
+    if path == "covariance":
+        raise ValueError("Covariance placement requires a model with a router layout")
     if not os.path.exists(path) and os.path.basename(path) == path:
         for d in search_dirs:
             shipped = os.path.join(d, path)
@@ -261,6 +263,30 @@ class EpWeightPlan:
                         weight = weight.clone()
                         weight[: len(order)] = routed
             yield name, weight
+
+
+def verify_covariance_config(config: VllmConfig) -> None:
+    """Validate the loader and target-only outputs for static and online EP."""
+    from vllm.model_executor.model_loader import (
+        DefaultModelLoader,
+        get_model_loader_cls,
+    )
+
+    if config.aux_output_config.enable_return_routed_experts and (
+        config.model_config is None or config.model_config.runner_type != "draft"
+    ):
+        raise ValueError(
+            "--enable-return-routed-experts is incompatible with covariance "
+            "initial placement because it renumbers experts."
+        )
+    load = config.load_config
+    if load.load_format in ("pt", "npcache") or not issubclass(
+        get_model_loader_cls(load), DefaultModelLoader
+    ):
+        raise ValueError(
+            "Covariance initial placement requires a safetensors checkpoint "
+            f"with the default loader, got {load.load_format!r}."
+        )
 
 
 def get_expert_layout(model: nn.Module, vllm_config: VllmConfig) -> ExpertLayout | None:

@@ -18,7 +18,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from vllm.distributed.eplb import initial_placement as placement
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import (
     get_forward_context,
@@ -137,6 +136,7 @@ from .specialized_decode import records_decode_metadata, specialized_decode_conf
 from .specialized_decode.ampere import is_ampere
 
 if typing.TYPE_CHECKING:
+    from vllm.distributed.eplb import initial_placement as placement
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
@@ -845,7 +845,7 @@ class DeepseekV4DecoderLayer(nn.Module):
 
 
 class DeepseekV4Model(nn.Module, EagleModelMixin):
-    ep_weight_plan: placement.EpWeightPlan | None = None
+    ep_weight_plan: "placement.EpWeightPlan | None" = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -2048,7 +2048,9 @@ class DeepseekV41LLMForCausalLM(
         forward(); valid after each target step."""
         return getattr(self.model, "_mtp_hidden_buffer", None)
 
-    def get_expert_layout(self, ep_size: int) -> placement.ExpertLayout:
+    def get_expert_layout(self, ep_size: int) -> "placement.ExpertLayout":
+        from vllm.distributed.eplb import initial_placement as placement
+
         return placement.ExpertLayout(
             owner=self.model,
             layer_ids=list(range(self.config.num_hidden_layers)),

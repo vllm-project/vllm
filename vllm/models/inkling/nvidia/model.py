@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Any, TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import regex as re
 import torch
@@ -20,7 +20,6 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
-from vllm.distributed.eplb import initial_placement as placement
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -57,6 +56,9 @@ from .ops.lamport import get_lamport_rs_conv, initialize_lamport_rs_conv
 from .ops.norm import add_rmsnorm, embed_rmsnorm
 from .sconv_swa_attn import _ATTN, _MLP, InklingConvState, InklingSconvMetadata
 from .short_conv import InklingShortConv
+
+if TYPE_CHECKING:
+    from vllm.distributed.eplb import initial_placement as placement
 
 InklingDelta: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
@@ -475,6 +477,8 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
         return self.logits_processor(self.lm_head, hidden_states)
 
     def get_expert_layout(self, ep_size: int) -> placement.ExpertLayout:
+        from vllm.distributed.eplb import initial_placement as placement
+
         layers = enumerate(self.config.mlp_layer_types)
         return placement.ExpertLayout(
             owner=self,
@@ -673,7 +677,7 @@ def _load_inkling_weights(
     local_ids = set(config.local_layer_ids)
 
     plan = module.ep_weight_plan
-    new_to_old = plan.by_prefix() if plan is not None else {}
+    new_to_old = plan.by_prefix() if plan is not None else None
 
     def _iter_loadable_weights() -> Iterable[tuple[str, torch.Tensor]]:
         for name, weight in module.hf_to_vllm_mapper.apply(weights):
@@ -703,8 +707,9 @@ def _load_inkling_weights(
             moe_match = _MOE_EXPERT_WEIGHT_RE.match(name)
             if moe_match is not None and moe_match.group("mlp") in moe_modules:
                 prefix = moe_match.group("mlp")
+                ids = new_to_old.get(prefix) if new_to_old is not None else None
                 for rel in moe_modules[prefix].load_expert_weight(
-                    moe_match.group("rest"), weight, new_to_old.get(prefix)
+                    moe_match.group("rest"), weight, ids
                 ):
                     loaded.add(f"{prefix}.{rel}")
                 continue

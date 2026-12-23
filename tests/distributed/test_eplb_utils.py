@@ -911,6 +911,15 @@ def test_static_placement_never_records_or_moves(monkeypatch):
     assert torch.equal(model_state.physical_to_logical_map, initial)
 
 
+def test_initial_placement_reserves_covariance_keyword(tmp_path, monkeypatch):
+    from vllm.distributed.eplb import initial_placement
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "covariance").touch()
+    with pytest.raises(ValueError, match="Covariance placement"):
+        initial_placement.resolve("covariance")
+
+
 def test_initial_placement_file_rows(tmp_path):
     from vllm.distributed.eplb import initial_placement
 
