@@ -822,9 +822,6 @@ class AiterFp8ChannelExperts(AiterExperts):
             )
 
         # tkw1 applies topk_weights to FC1's output instead of FC2's.
-        assert (
-            expert_tokens_meta is None or expert_tokens_meta.expert_num_tokens is None
-        ), "AITER tkw1 kernel does not support `num_local_tokens`"
         # tkw1 quantizes the activation itself, so a dispatch-side `a1q_scale`
         # would be silently dropped, unlike on the generic route.
         assert a1q_scale is None, (

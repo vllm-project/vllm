@@ -967,9 +967,8 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
     reason="AITER tkw1 asm MoE is MI300/MI350 only",
 )
 def test_aiter_fp8_channel_tkw1_metadata_token_counts():
-    """Metadata without expert token counts (e.g. DeepEP v2 under CUDA graphs)
-    must reach the tkw1 kernel exactly like no metadata; metadata that carries
-    counts must still be rejected."""
+    """Expert token metadata, with or without counts, must reach the tkw1 kernel
+    exactly like no metadata: AITER never receives the per-expert counts."""
     import vllm.model_executor.layers.fused_moe.modular_kernel as mk
     from tests.kernels.moe.utils import make_dummy_moe_config, make_test_weights
     from vllm._aiter_ops import rocm_aiter_ops
@@ -1055,8 +1054,9 @@ def test_aiter_fp8_channel_tkw1_metadata_token_counts():
         expert_num_tokens=torch.zeros(num_experts, dtype=torch.int32, device="cuda"),
         expert_num_tokens_cpu=None,
     )
-    with pytest.raises(AssertionError, match="num_local_tokens"):
-        run(with_counts)
+    out_with_counts, calls_with_counts = run(with_counts)
+    assert calls_with_counts == 1, "metadata with counts did not reach tkw1"
+    torch.testing.assert_close(out_with_counts, out_no_meta, rtol=1e-2, atol=1e-2)
 
 
 # Enum tests --------------------------------------------------------------
