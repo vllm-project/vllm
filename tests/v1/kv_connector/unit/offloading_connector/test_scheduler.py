@@ -11463,3 +11463,60 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
     [(_, job)] = jobs.items()
     assert isinstance(job.src_spec, GPULoadStoreSpec)
     assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def _cpu_tier_with_ready_prefix(complete: bool = True):
+    """A connector scheduler over a real CPU tier holding the first two chunks
+    (32 tokens) of a 48-token request; with `complete=False` the store is still
+    in flight."""
+    vllm_config = _make_vllm_config()
+    kv_cache_config = _make_kv_cache_config()
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    manager = spec.manager = CPUOffloadingManager(num_chunks=8)
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    request = create_request(num_tokens=48)
+    scheduler.on_new_request(request)
+    req_status = scheduler._req_status[request.request_id]
+    keys = list(req_status.group_states[0].offload_keys[:2])
+    ctx = req_status.make_req_context()
+    positions = [16, 32]  # end token of each chunk
+    stored = manager.prepare_store(
+        keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert stored is not None and stored.keys_to_store == keys
+    if complete:
+        manager.complete_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    return scheduler, manager, request
+
+
+def test_ready_matched_tokens_leaves_the_real_lookup_unchanged():
+    peeked, _, request = _cpu_tier_with_ready_prefix()
+    assert peeked.get_num_ready_matched_tokens(request, 0) == 32
+    assert peeked.get_num_ready_matched_tokens(request, 16) == 16
+    untouched, _, other = _cpu_tier_with_ready_prefix()
+    assert peeked.get_num_new_matched_tokens(
+        request, 0
+    ) == untouched.get_num_new_matched_tokens(other, 0)
+
+
+def test_ready_matched_tokens_skips_chunks_still_being_stored():
+    scheduler, _, request = _cpu_tier_with_ready_prefix(complete=False)
+    assert scheduler.get_num_ready_matched_tokens(request, 0) == 0
+
+
+def test_anchored_window_lookup_reads_only_the_peek_tier():
+    """The tail-anchored walk honours a read-only probe like the other walks."""
+    manager = MagicMock(name="manager")
+    manager.lookup.side_effect = AssertionError("peek walk touched the manager")
+    peek = MagicMock(name="peek_tier")
+    keys = [MagicMock(name=f"key{i}") for i in range(4)]
+    hits = set(keys[1:3])
+    peek.lookup.side_effect = lambda key, req_context, **_: (
+        LookupResult.HIT if key in hits else LookupResult.MISS
+    )
+    probe = scheduler_module._LookupProbe(scheduling=False, peek_tier=peek)
+    end = OffloadingConnectorScheduler._anchored_window_lookup(
+        SimpleNamespace(manager=manager), keys, 1, MagicMock(), probe=probe
+    )
+    assert end == 3
+    manager.lookup.assert_not_called()

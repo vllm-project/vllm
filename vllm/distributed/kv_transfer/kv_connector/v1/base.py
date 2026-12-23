@@ -693,6 +693,17 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def get_num_ready_matched_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+    ) -> int:
+        """Tokens beyond `num_computed_tokens` that are ready to load now.
+
+        Must have no side effects: nothing is scheduled and no state changes.
+        """
+        return 0
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",

@@ -11,7 +11,7 @@ import pytest
 import torch
 from transformers import OPTConfig
 
-from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
+from tests.v1.kv_connector.unit.utils import MockKVConfig, MockKVConnectorMetadata
 from vllm.config import (
     CacheConfig,
     ECTransferConfig,
@@ -1760,6 +1760,140 @@ def test_cache_aware_admission_is_safe_on_a_mamba_spec():
     )
     scheduler._reorder_waiting_by_cached_prefix()
     assert [r.request_id for r in scheduler.waiting] == ["a", "b", "c"]
+
+
+def _setup_uncached_key(**kwargs):
+    """`long` has a cached 48-token prefix of a 160-token prompt (112 to
+    compute), `short` a 16-token prompt with nothing cached (16 to compute).
+    Both are queued, `long` first."""
+    scheduler, _, _ = _setup_cache_aware(cache_aware_admission_window=4, **kwargs)
+    (long,) = create_requests(
+        num_requests=1, num_tokens=160, same_prompt=True, req_ids=["long"]
+    )
+    short = create_requests(
+        num_requests=3, num_tokens=16, req_ids=["u0", "u1", "short"]
+    )[2]
+    scheduler.add_request(long)
+    scheduler.add_request(short)
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(long) == 48
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(short) == 0
+    return scheduler, long, short
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [("deepest", ["long", "short"]), ("uncached", ["short", "long"])],
+)
+def test_cache_aware_admission_key(key: str, expected: list[str]):
+    """The default key ranks by the cached prefix, "uncached" by the prompt
+    tokens left to compute: a long prompt with a hit can cost more than a short
+    one without."""
+    scheduler, _, _ = _setup_uncached_key(cache_aware_admission_key=key)
+    scheduler._reorder_waiting_by_cached_prefix()
+    assert [r.request_id for r in scheduler.waiting] == expected
+
+
+def test_cache_aware_admission_uncached_key_counts_connector_hits():
+    """Tokens the KV connector could load now count as cached: with `long`'s
+    remaining 112 tokens ready externally, it has nothing left to compute."""
+    scheduler, _, _ = _setup_uncached_key(
+        cache_aware_admission_key="uncached",
+        use_kv_connector=MockKVConfig(ready_tokens=112),
+    )
+    scheduler._reorder_waiting_by_cached_prefix()
+    assert [r.request_id for r in scheduler.waiting] == ["long", "short"]
+
+
+def test_cache_aware_admission_uncached_key_prefers_gpu_hit_on_tie():
+    """With as many tokens left to compute, a request whose prefix is in the
+    GPU cache goes before one whose prefix the connector must load first."""
+    scheduler, warm, cold = _setup_cache_aware(
+        cache_aware_admission_window=4,
+        cache_aware_admission_key="uncached",
+        use_kv_connector=MockKVConfig(),
+    )
+    gpu_hit = scheduler.kv_cache_manager.get_num_cached_tokens(warm)
+    assert gpu_hit > 0 and gpu_hit % scheduler.block_size == 0
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(cold) == 0
+    # The connector holds the same prefix of every prompt: `warm` can load
+    # nothing beyond its GPU hit, `cold` can load that much from the start.
+    connector = scheduler.connector
+    assert connector is not None
+
+    def ready_tokens(request, num_computed_tokens):
+        return max(0, gpu_hit - num_computed_tokens)
+
+    connector.get_num_ready_matched_tokens = ready_tokens
+    # `cold` arrives first, so without the tie-break it would stay first.
+    scheduler.add_request(cold)
+    scheduler.add_request(warm)
+    cold_uncached = scheduler._num_uncached_prompt_tokens(cold, 0)
+    warm_uncached = scheduler._num_uncached_prompt_tokens(warm, gpu_hit)
+    assert cold_uncached == warm_uncached > 0
+    scheduler._reorder_waiting_by_cached_prefix()
+    assert [r.request_id for r in scheduler.waiting] == ["warm", "cold"]
+
+
+def test_cache_aware_admission_max_wait_goes_first():
+    """A request waiting longer than the max wait is not passed over."""
+    scheduler, long, short = _setup_uncached_key(
+        cache_aware_admission_key="uncached", cache_aware_admission_max_wait=10
+    )
+    scheduler._reorder_waiting_by_cached_prefix()
+    assert [r.request_id for r in scheduler.waiting] == ["short", "long"]
+    long.arrival_time -= 60
+    scheduler._reorder_waiting_by_cached_prefix()
+    assert [r.request_id for r in scheduler.waiting] == ["long", "short"]
+    # Among aged requests the oldest goes first, whatever the queue order.
+    short.arrival_time = long.arrival_time - 1
+    scheduler._reorder_waiting_by_cached_prefix()
+    assert [r.request_id for r in scheduler.waiting] == ["short", "long"]
+
+
+def test_cache_aware_admission_uncached_key_reads_ready_tokens_once():
+    """The connector's ready count is read once per request while its GPU hit
+    is unchanged, however many steps the request waits, and again once the hit
+    changes."""
+    scheduler, warm, cold = _setup_cache_aware(
+        cache_aware_admission_window=4,
+        cache_aware_admission_key="uncached",
+        use_kv_connector=MockKVConfig(ready_tokens=16),
+        max_num_seqs=1,
+    )
+    # A running request takes the only slot, so nothing waiting is admitted.
+    (blocker,) = create_requests(num_requests=1, num_tokens=16, req_ids=["blocker"])
+    scheduler.add_request(blocker)
+    assert "blocker" in scheduler.schedule().num_scheduled_tokens
+    scheduler.add_request(cold)
+    scheduler.add_request(warm)
+
+    connector = scheduler.connector
+    assert connector is not None
+    calls: dict[str, list[int]] = {}
+    read_ready = connector.get_num_ready_matched_tokens
+
+    def counted(request, num_computed_tokens):
+        calls.setdefault(request.request_id, []).append(num_computed_tokens)
+        return read_ready(request, num_computed_tokens)
+
+    connector.get_num_ready_matched_tokens = counted
+    kv_cache_manager = scheduler.kv_cache_manager
+    warm_hit = kv_cache_manager.get_num_cached_tokens(warm)
+    warm_hit -= warm_hit % scheduler.block_size
+    for _ in range(3):
+        assert not scheduler.schedule().scheduled_new_reqs
+    assert calls == {"cold": [0], "warm": [warm_hit]}
+
+    # Cache the first 32 tokens of `cold`'s prompt: only its hit changes.
+    seed = create_requests(
+        num_requests=2, num_tokens=32, req_ids=["unused", "cold_seed"]
+    )[1]
+    assert kv_cache_manager.allocate_slots(seed, 32) is not None
+    kv_cache_manager.free(seed)
+    assert kv_cache_manager.get_num_cached_tokens(cold) == 32
+    for _ in range(2):
+        assert not scheduler.schedule().scheduled_new_reqs
+    assert calls == {"cold": [0, 32], "warm": [warm_hit]}
 
 
 @pytest.mark.parametrize(

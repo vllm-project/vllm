@@ -458,6 +458,11 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
+        self.cache_aware_key = self.scheduler_config.cache_aware_admission_key
+        self.cache_aware_max_wait = self.scheduler_config.cache_aware_admission_max_wait
+        # Request id -> (GPU-aligned hit, connector-ready tokens beyond it) for
+        # the requests in the cache-aware admission window.
+        self._ready_tokens_memo: dict[str, tuple[int, int]] = {}
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -3275,10 +3280,31 @@ class Scheduler(SchedulerInterface):
         if len(slots) < 2:
             return
 
-        # Deepest cached prefix first, arrival order breaking ties.
-        get_num_cached = self.kv_cache_manager.get_num_cached_tokens
-        cached = {i: get_num_cached(head[i]) for i in slots}
-        order = sorted(slots, key=lambda i: (-cached[i], i))
+        # Requests past the max wait go first, oldest first; then the key.
+        deadline = time.time() - self.cache_aware_max_wait
+        uncached_key = self.cache_aware_key == "uncached"
+
+        def sort_key(i: int) -> tuple[bool, float, int]:
+            request = head[i]
+            if self.cache_aware_max_wait and request.arrival_time < deadline:
+                return False, request.arrival_time, 0
+            num_cached = self.kv_cache_manager.get_num_cached_tokens(request)
+            if uncached_key:
+                # On a tie, a prefix already in the GPU cache goes before one
+                # the connector has to load first.
+                uncached = self._num_uncached_prompt_tokens(request, num_cached)
+                return True, uncached, -num_cached
+            return True, -num_cached, 0
+
+        order = sorted(slots, key=lambda i: (sort_key(i), i))
+        if self._ready_tokens_memo:
+            # Keep only the requests still in the window.
+            memo = self._ready_tokens_memo
+            self._ready_tokens_memo = {
+                head[i].request_id: memo[head[i].request_id]
+                for i in slots
+                if head[i].request_id in memo
+            }
         if order == slots:
             return
 
@@ -3290,6 +3316,29 @@ class Scheduler(SchedulerInterface):
         self.waiting.remove_requests(head)
         for request in reversed(reordered):
             self.waiting.prepend_request(request)
+
+    def _num_uncached_prompt_tokens(self, request: Request, num_cached: int) -> int:
+        """Prompt tokens neither the GPU prefix cache nor the connector has.
+
+        `num_cached` is the request's GPU prefix-cache hit. The connector's
+        ready count is looked up when a request enters the window and again
+        only when that hit changes, not on every step, so the cost per step
+        does not grow with the prompt length. The connector's tier can change
+        in between, which can only make the ranking stale; admission looks the
+        request up again.
+        """
+        if self.connector is not None:
+            # Admission loads external tokens from a block boundary, and takes
+            # them over a local sub-block tail only if that reaches further.
+            aligned = num_cached - num_cached % self.block_size
+            memo = self._ready_tokens_memo.get(request.request_id)
+            if memo is not None and memo[0] == aligned:
+                external = memo[1]
+            else:
+                external = self.connector.get_num_ready_matched_tokens(request, aligned)
+                self._ready_tokens_memo[request.request_id] = (aligned, external)
+            num_cached = max(num_cached, aligned + external)
+        return request.num_prompt_tokens - num_cached
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""
