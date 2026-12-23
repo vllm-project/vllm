@@ -1,7 +1,10 @@
 # CUDA architecture selection and source compilation helpers.
 #
-# Register CUDA kernels with optional_cuda_sources. Selection
-# starts from CUDA_ARCHS after the build has filtered the requested targets.
+# Register related vLLM kernels together in cmake/kernels/ using
+# optional_cuda_sources. Keep dependency setup in cmake/external_projects/.
+# Include family modules from the CUDA branch of CMakeLists.txt after their
+# dependencies are available. Use generate_cuda_sources for generated kernels.
+# Selection starts from CUDA_ARCHS after filtering the requested targets.
 # Reuse a shared list such as SM90_PLUS_ARCHS when its requirements match.
 #
 #   optional_cuda_sources(my_kernel

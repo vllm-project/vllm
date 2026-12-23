@@ -441,40 +441,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/fused_qknorm_rope_cache_kernel.cu"
       "csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu"
       "csrc/attention/dcp_utils/dcp_direct_kv_gather.cu"
-      "csrc/attention/dcp_utils/dcp_direct_q_gather.cu")
-
-    include(cmake/external_projects/cutlass.cmake)
-
-    list(APPEND VLLM_STABLE_EXT_SRC
-      "csrc/quantization/w8a8/cutlass/scaled_mm_entry.cu"
-      "csrc/quantization/fp4/nvfp4_quant_entry.cu"
-      "csrc/quantization/fp4/nvfp4_scaled_mm_entry.cu"
+      "csrc/attention/dcp_utils/dcp_direct_q_gather.cu"
       "csrc/quantization/awq/gemm_kernels.cu"
       "csrc/minimax_reduce_rms_kernel.cu")
-
-    #
-    # Machete kernels (Hopper only)
-    #
-    cuda_archs_for_compiler(MACHETE_ARCHS "${CUDA_ARCHS}" 9.0a)
-    if(MACHETE_ARCHS)
-      # Sources are generated for preselected input type pairs and schedules.
-      generate_cuda_sources(machete
-        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/machete/generate.py"
-        PYTHONPATH
-          "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cutlass_extensions/"
-          "${CUTLASS_DIR}/python/"
-          "${VLLM_PYTHON_PATH}")
-      file(GLOB MACHETE_GEN_SOURCES "csrc/quantization/machete/generated/*.cu")
-      set_gencode_flags_for_srcs(
-        SRCS "${MACHETE_GEN_SOURCES}"
-        CUDA_ARCHS "${MACHETE_ARCHS}")
-      list(APPEND VLLM_STABLE_EXT_SRC ${MACHETE_GEN_SOURCES}
-        "csrc/quantization/machete/machete_pytorch.cu")
-      message(STATUS "Building Machete kernels for archs: ${MACHETE_ARCHS}")
-    else()
-      message(STATUS "Not building Machete kernels: no supported archs for "
-                     "CUDA ${CMAKE_CUDA_COMPILER_VERSION} in ${CUDA_ARCHS}")
-    endif()
 
     set_gencode_flags_for_srcs(
       SRCS "${VLLM_STABLE_EXT_SRC}"
@@ -514,291 +483,110 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       DEFINES VLLM_ENABLE_LUT_B_MOE=1
     )
 
-    # Marlin is also built for 9.0, since Machete does not support all of its
-    # group sizes and shapes.
-    cuda_archs_for_compiler(MARLIN_OTHER_ARCHS "${CUDA_ARCHS}" ${MARLIN_ARCHS})
-    if(MARLIN_OTHER_ARCHS)
-      # Sources are generated for preselected input type pairs and schedules.
-      list(JOIN CUDA_ARCHS "," CUDA_ARCHS_STR)
-      generate_cuda_sources(marlin
-        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
-        ARGS ${CUDA_ARCHS_STR})
-      set(MARLIN_COMPILE_OPTIONS "-static-global-template-stub=false")
-      file(GLOB MARLIN_FP16_SRCS
-        "csrc/quantization/marlin/sm80_kernel_*_float16.cu")
-      optional_cuda_sources(marlin_fp16
-        ARCHS 8.0+PTX
-        SRCS ${MARLIN_FP16_SRCS}
-        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-      )
-      # BF16 output needs 9.0 for the bf16 atomicAdd PTX.
-      file(GLOB MARLIN_BF16_SRCS
-        "csrc/quantization/marlin/sm80_kernel_*_bfloat16.cu")
-      optional_cuda_sources(marlin_bf16
-        ARCHS ${SM80_SM90_ARCHS}
-        SRCS ${MARLIN_BF16_SRCS}
-        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-      )
-      file(GLOB MARLIN_SM75_SRCS "csrc/quantization/marlin/sm75_kernel_*.cu")
-      optional_cuda_sources(marlin_sm75
-        ARCHS 7.5
-        SRCS ${MARLIN_SM75_SRCS}
-        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-      )
-      optional_cuda_sources(marlin
-        ARCHS ${MARLIN_ARCHS}
-        SRCS
-          "csrc/quantization/marlin/marlin.cu"
-          "csrc/quantization/marlin/gptq_marlin_repack.cu"
-          "csrc/quantization/marlin/awq_marlin_repack.cu"
-        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-      )
+    include(cmake/external_projects/cutlass.cmake)
+    include(cmake/kernels/machete.cmake)
+    include(cmake/kernels/marlin.cmake)
+    include(cmake/kernels/cutlass.cmake)
+    include(cmake/kernels/fp4.cmake)
 
-      generate_cuda_sources(moe_marlin
-        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
-        ARGS ${CUDA_ARCHS_STR}
-          "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16")
-      file(GLOB MARLIN_MOE_SRCS "csrc/moe/marlin_moe_wna16/sm80_kernel_*.cu")
-      optional_cuda_sources(marlin_moe
-        ARCHS 8.0+PTX
-        SRCS ${MARLIN_MOE_SRCS}
-        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-      )
-      file(GLOB MARLIN_MOE_SM75_SRCS "csrc/moe/marlin_moe_wna16/sm75_kernel_*.cu")
-      optional_cuda_sources(marlin_moe_sm75
-        ARCHS 7.5
-        SRCS ${MARLIN_MOE_SM75_SRCS}
-        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-      )
-      optional_cuda_sources(marlin_moe_ops
-        ARCHS ${MARLIN_ARCHS}
-        SRCS "csrc/moe/marlin_moe_wna16/ops.cu"
-        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-      )
-    else()
-      message(STATUS "Not building Marlin kernels: no supported archs in "
-                     "${CUDA_ARCHS}")
-    endif()
-
-  optional_cuda_sources(dsv3_fused_a_gemm
-    ARCHS ${SM90_PLUS_ARCHS}
-    SRCS "csrc/dsv3_fused_a_gemm.cu"
-  )
-
-  # FP32 router GEMM (H=3072, E=256, M<=32).
-  optional_cuda_sources(fp32_router_gemm
-    ARCHS ${SM90_PLUS_ARCHS}
-    SRCS "csrc/fp32_router_gemm_entry.cu" "csrc/fp32_router_gemm.cu"
-  )
-
-  # iHC boundary (mma.sync BF16).
-  optional_cuda_sources(ihc_boundary
-    ARCHS ${SM90_PLUS_ARCHS}
-    SRCS "csrc/ihc_boundary_kernels.cu"
-  )
-
-  #
-  # CUTLASS scaled_mm kernels: c3x (CUTLASS 3.x) for Hopper and Blackwell, c2x
-  # (CUTLASS 2.x) for older archs (8.9 for FP8).
-  #
-  optional_cuda_sources(scaled_mm_c3x_sm90
-    ARCHS 9.0a
-    SRCS
-      "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm90.cu"
-      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm90_fp8.cu"
-      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm90_int8.cu"
-      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_azp_sm90_int8.cu"
-      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm90_fp8.cu"
-    DEFINES ENABLE_SCALED_MM_SM90=1
-  )
-
-  optional_cuda_sources(scaled_mm_c3x_sm120
-    ARCHS ${SM120_ARCHS}
-    SRCS
-      "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm120.cu"
-      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm120_fp8.cu"
-      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm120_fp8.cu"
-    DEFINES ENABLE_SCALED_MM_SM120=1
-  )
-
-  optional_cuda_sources(scaled_mm_c3x_sm100
-    ARCHS ${SM100_ARCHS}
-    SRCS
-      "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm100.cu"
-      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm100_fp8.cu"
-      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm100_fp8.cu"
-    DEFINES ENABLE_SCALED_MM_SM100=1
-  )
-
-  optional_cuda_sources(scaled_mm_c2x
-    ARCHS 7.5 8.0 8.7 8.9
-    SRCS "csrc/quantization/w8a8/cutlass/scaled_mm_c2x.cu"
-    DEFINES ENABLE_SCALED_MM_C2X=1
-  )
-  # The SM89 kernels in scaled_mm_c2x.cu trap on any other arch, so only
-  # dispatch to them when that file gets an sm_89 image.
-  cuda_archs_for_compiler(SCALED_MM_SM89_ARCHS "${CUDA_ARCHS}" 8.9)
-  if(SCALED_MM_SM89_ARCHS)
-    list(APPEND VLLM_STABLE_EXT_DEFINES ENABLE_SCALED_MM_SM89=1)
-  endif()
-
-  #
-  # CUTLASS MoE kernels
-  #
-  optional_cuda_sources(grouped_mm_c3x_sm90
-    ARCHS 9.0a
-    SRCS "csrc/quantization/w8a8/cutlass/moe/grouped_mm_c3x_sm90.cu"
-    DEFINES ENABLE_CUTLASS_MOE_SM90=1
-  )
-
-  optional_cuda_sources(grouped_mm_c3x_sm100
-    ARCHS ${SM100_ARCHS}
-    SRCS "csrc/quantization/w8a8/cutlass/moe/grouped_mm_c3x_sm100.cu"
-    DEFINES ENABLE_CUTLASS_MOE_SM100=1
-  )
-
-  # moe_data.cu is used by all CUTLASS MoE kernels.
-  optional_cuda_sources(moe_data
-    ARCHS ${SM90_PLUS_ARCHS}
-    SRCS "csrc/quantization/w8a8/cutlass/moe/moe_data.cu"
-  )
-
-  #
-  # FP4/NVFP4 kernels
-  #
-
-  # SM12x FP4 kernels. These share some generic NVFP4 quantization entry
-  # sources with the SM10x/11x kernels below, so those sources get the gencodes
-  # of both families when both are requested.
-  optional_cuda_sources(nvfp4_sm120
-    ARCHS ${SM120_ARCHS}
-    SRCS
-      "csrc/quantization/fp4/nvfp4_quant_kernels.cu"
-      "csrc/quantization/fp4/activation_nvfp4_quant_fusion_kernels.cu"
-      "csrc/quantization/fp4/nvfp4_experts_quant.cu"
-      "csrc/quantization/fp4/nvfp4_scaled_mm_sm120_kernels.cu"
-      "csrc/quantization/fp4/nvfp4_blockwise_moe_kernel.cu"
-      "csrc/nvfp4_kv_cache_kernels.cu"
-    DEFINES ENABLE_NVFP4_SM120=1 ENABLE_CUTLASS_MOE_SM120=1
-  )
-
-  # SM10x/11x FP4 kernels. MXFP4 experts quantization is only built here, and
-  # only as unsupported stubs before CUDA 12.9.
-  optional_cuda_sources(nvfp4_mxfp4_sm100
-    ARCHS ${SM100_ARCHS}
-    SRCS
-      "csrc/quantization/fp4/nvfp4_quant_kernels.cu"
-      "csrc/quantization/fp4/activation_nvfp4_quant_fusion_kernels.cu"
-      "csrc/quantization/fp4/nvfp4_experts_quant.cu"
-      "csrc/quantization/fp4/nvfp4_scaled_mm_kernels.cu"
-      "csrc/quantization/fp4/nvfp4_blockwise_moe_kernel.cu"
-      "csrc/quantization/fp4/mxfp4_experts_quant.cu"
-      "csrc/quantization/fp4/mxfp4_blockwise_moe_kernel.cu"
-      "csrc/nvfp4_kv_cache_kernels.cu"
-      "csrc/nvfp4_ds_mla_cache_kernels.cu"
-    DEFINES ENABLE_NVFP4_SM100=1 ENABLE_CUTLASS_MOE_SM100=1
-  )
-
-  optional_cuda_sources(w4a8
-    ARCHS 9.0a
-    SRCS
-      "csrc/quantization/cutlass_w4a8/w4a8_mm_entry.cu"
-      "csrc/quantization/cutlass_w4a8/w4a8_grouped_mm_entry.cu"
-      "csrc/quantization/cutlass_w4a8/w4a8_utils.cu"
-  )
-
-  # Runtime dispatch is gated in vllm/v1/attention/backends/mla/cutlass_mla.py.
-  optional_cuda_sources(cutlass_mla
-    ARCHS ${SM100_ARCHS}
-    SRCS "csrc/attention/mla/sm100_cutlass_mla_kernel.cu"
-    INCLUDE_DIRECTORIES
-      "${CUTLASS_DIR}/examples/77_blackwell_fmha"
-      "${CUTLASS_DIR}/examples/common"
-  )
-
-  optional_cuda_sources(fused_kda_decode
-    ARCHS 13.0: 9.0a 10.0f 12.0f
-    SRCS "csrc/kimi_k3/fused_kda_decode_kernel.cu"
-    DEFINES VLLM_ENABLE_FUSED_KDA_DECODE=1
-    COMPILE_OPTIONS --use_fast_math
-  )
-
-  # The fused GDN decode kernel needs only cp.async and BF16 math; only its
-  # family-specific targets need CUDA 13.0.
-  optional_cuda_sources(fused_gdn_decode
-    ARCHS
-      8.0 8.6 8.9 9.0a
-      13.0: 10.0f 11.0f 12.0f
-    SRCS
-      "csrc/gdn/fused_gdn_decode_kernel.cu"
-      "csrc/gdn/fused_gdn_decode_16bit_kernel.cu"
-    DEFINES VLLM_ENABLE_FUSED_GDN_DECODE=1
-    COMPILE_OPTIONS --use_fast_math
-  )
-
-  # Beam's kernels use NVLink multicast and thread-block clusters. Their norms
-  # must not contract into FMAs to keep the FP32 boundary exact.
-  optional_cuda_sources(beam
-    ARCHS ${NVLINK_MULTICAST_ARCHS}
-    SRCS "csrc/beam/allreduce_norm.cu"
-    DEFINES VLLM_ENABLE_BEAM_KERNELS=1
-    COMPILE_OPTIONS --fmad=false
-  )
-
-  # Ergo's all-reduce fused with its sublayer boundary uses NVLink multicast.
-  optional_cuda_sources(ergo
-    ARCHS ${NVLINK_MULTICAST_ARCHS}
-    SRCS "csrc/ergo/allreduce_norm.cu"
-    DEFINES VLLM_ENABLE_ERGO_KERNELS=1
-  )
-
-  # Inkling2's fused all-reduce uses NVLink multicast and thread-block
-  # clusters. The mixes and norms of its kernels must not contract into FMAs.
-  optional_cuda_sources(inkling2
-    ARCHS ${NVLINK_MULTICAST_ARCHS} 13.0: 11.0f
-    SRCS
-      "csrc/inkling2/allreduce_conv_mix.cu"
-      "csrc/inkling2/conv_mix.cu"
-      "csrc/inkling2/seq_parallel.cu"
-    DEFINES VLLM_ENABLE_INKLING2_KERNELS=1
-    COMPILE_OPTIONS --fmad=false
-  )
-
-  optional_cuda_sources(kimi_k3_attn_res
-    ARCHS 13.0: 10.0f
-    SRCS "csrc/kimi_k3/attn_res_kernel.cu"
-    DEFINES VLLM_ENABLE_KIMI_K3_ATTN_RES=1
-    COMPILE_OPTIONS
-      --expt-relaxed-constexpr --expt-extended-lambda --use_fast_math
-  )
-
-  # Qwen4Exp HyperConnection up projection + gate mix (tcgen05).
-  optional_cuda_sources(qwen4_exp_hc
-    ARCHS 13.0: 10.0f
-    SRCS "csrc/qwen4_exp/hc_up_gate_mix.cu" "csrc/qwen4_exp/hc_down_silu.cu"
-    DEFINES VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX=1
-  )
-
-  optional_cuda_sources(hadacore
-    ARCHS ${SM80_SM90_ARCHS}
-    SRCS "csrc/quantization/hadamard/hadacore/hadamard_transform_cuda.cu"
-  )
-
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
-    # Fused MQA logits + top-k prefill kernel (SM100 family). It compiles against
-    # DeepGEMM's headers, so DeepGEMM is fetched here.
-    include(cmake/external_projects/deepgemm.cmake)
-    optional_cuda_sources(fused_mqa_topk
-      ARCHS 12.9: 10.0f
-      SRCS "csrc/attention/dsa/fused_mqa_topk/fused_mqa_topk.cu"
-      DEFINES VLLM_ENABLE_FUSED_MQA_TOPK=1
-      INCLUDE_DIRECTORIES
-        "${deepgemm_SOURCE_DIR}/deep_gemm/include"
-        "${deepgemm_SOURCE_DIR}/third-party/cutlass/include"
+    optional_cuda_sources(dsv3_fused_a_gemm
+      ARCHS ${SM90_PLUS_ARCHS}
+      SRCS "csrc/dsv3_fused_a_gemm.cu"
     )
-  endif()
 
-  # if CUDA endif
+    # FP32 router GEMM (H=3072, E=256, M<=32).
+    optional_cuda_sources(fp32_router_gemm
+      ARCHS ${SM90_PLUS_ARCHS}
+      SRCS "csrc/fp32_router_gemm_entry.cu" "csrc/fp32_router_gemm.cu"
+    )
+
+    # iHC boundary (mma.sync BF16).
+    optional_cuda_sources(ihc_boundary
+      ARCHS ${SM90_PLUS_ARCHS}
+      SRCS "csrc/ihc_boundary_kernels.cu"
+    )
+
+    optional_cuda_sources(fused_kda_decode
+      ARCHS 13.0: 9.0a 10.0f 12.0f
+      SRCS "csrc/kimi_k3/fused_kda_decode_kernel.cu"
+      DEFINES VLLM_ENABLE_FUSED_KDA_DECODE=1
+      COMPILE_OPTIONS --use_fast_math
+    )
+
+    # The fused GDN decode kernel needs only cp.async and BF16 math; only its
+    # family-specific targets need CUDA 13.0.
+    optional_cuda_sources(fused_gdn_decode
+      ARCHS
+        8.0 8.6 8.9 9.0a
+        13.0: 10.0f 11.0f 12.0f
+      SRCS
+        "csrc/gdn/fused_gdn_decode_kernel.cu"
+        "csrc/gdn/fused_gdn_decode_16bit_kernel.cu"
+      DEFINES VLLM_ENABLE_FUSED_GDN_DECODE=1
+      COMPILE_OPTIONS --use_fast_math
+    )
+
+    # Beam's kernels use NVLink multicast and thread-block clusters. Their norms
+    # must not contract into FMAs to keep the FP32 boundary exact.
+    optional_cuda_sources(beam
+      ARCHS ${NVLINK_MULTICAST_ARCHS}
+      SRCS "csrc/beam/allreduce_norm.cu"
+      DEFINES VLLM_ENABLE_BEAM_KERNELS=1
+      COMPILE_OPTIONS --fmad=false
+    )
+
+    # Ergo's all-reduce fused with its sublayer boundary uses NVLink multicast.
+    optional_cuda_sources(ergo
+      ARCHS ${NVLINK_MULTICAST_ARCHS}
+      SRCS "csrc/ergo/allreduce_norm.cu"
+      DEFINES VLLM_ENABLE_ERGO_KERNELS=1
+    )
+
+    # Inkling2's fused all-reduce uses NVLink multicast and thread-block
+    # clusters. The mixes and norms of its kernels must not contract into FMAs.
+    optional_cuda_sources(inkling2
+      ARCHS ${NVLINK_MULTICAST_ARCHS} 13.0: 11.0f
+      SRCS
+        "csrc/inkling2/allreduce_conv_mix.cu"
+        "csrc/inkling2/conv_mix.cu"
+        "csrc/inkling2/seq_parallel.cu"
+      DEFINES VLLM_ENABLE_INKLING2_KERNELS=1
+      COMPILE_OPTIONS --fmad=false
+    )
+
+    optional_cuda_sources(kimi_k3_attn_res
+      ARCHS 13.0: 10.0f
+      SRCS "csrc/kimi_k3/attn_res_kernel.cu"
+      DEFINES VLLM_ENABLE_KIMI_K3_ATTN_RES=1
+      COMPILE_OPTIONS
+        --expt-relaxed-constexpr --expt-extended-lambda --use_fast_math
+    )
+
+    # Qwen4Exp HyperConnection up projection + gate mix (tcgen05).
+    optional_cuda_sources(qwen4_exp_hc
+      ARCHS 13.0: 10.0f
+      SRCS "csrc/qwen4_exp/hc_up_gate_mix.cu" "csrc/qwen4_exp/hc_down_silu.cu"
+      DEFINES VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX=1
+    )
+
+    optional_cuda_sources(hadacore
+      ARCHS ${SM80_SM90_ARCHS}
+      SRCS "csrc/quantization/hadamard/hadacore/hadamard_transform_cuda.cu"
+    )
+
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
+      # Fused MQA logits + top-k prefill kernel (SM100 family). It compiles against
+      # DeepGEMM's headers, so DeepGEMM is fetched here.
+      include(cmake/external_projects/deepgemm.cmake)
+      optional_cuda_sources(fused_mqa_topk
+        ARCHS 12.9: 10.0f
+        SRCS "csrc/attention/dsa/fused_mqa_topk/fused_mqa_topk.cu"
+        DEFINES VLLM_ENABLE_FUSED_MQA_TOPK=1
+        INCLUDE_DIRECTORIES
+          "${deepgemm_SOURCE_DIR}/deep_gemm/include"
+          "${deepgemm_SOURCE_DIR}/third-party/cutlass/include"
+      )
+    endif()
   endif()
 
   # HIP counterpart of the FUSED_KDA_DECODE block above: same `fused_kda_decode`
