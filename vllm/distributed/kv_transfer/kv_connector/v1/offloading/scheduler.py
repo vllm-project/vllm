@@ -438,10 +438,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # after every store pass. Zeroing reads the previous step's set, since
         # it runs before the pass that refreshes it.
         self._draining_req_ids: set[ReqId] = set()
-        # Prefetch hints name chunks to bring into the primary tier ahead of
-        # the request that will hit them. Queued hints wait here until a step
-        # hands them to the manager, which owns the job from then on.
-        self._pending_prefetch_hints: list[tuple[bytes, ...]] = []
 
         # block_id -> pending store job_ids. Used to track jobs that need
         # flushing in case a block is re-allocated by the KV cache manager.
@@ -1504,6 +1500,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
+        prefetch_hashes = decode_prefetch_hashes(request.kv_hints)
         req_status = RequestOffloadState(
             config=self.config,
             req=request,
@@ -1515,13 +1512,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.offloading_context = self.manager.on_new_request(
                     req_status.make_req_context()
                 )
+                if prefetch_hashes and self._offloading_enabled:
+                    planned = self._plan_prefetch(prefetch_hashes)
+                    if planned is not None:
+                        self.manager.prefetch(*planned)
         except Exception:
             del self._req_status[request.request_id]
             raise
         self._events_tracker.on_new_request(request, self.config.kv_group_configs)
-        prefetch_hashes = decode_prefetch_hashes(request.kv_hints)
-        if prefetch_hashes:
-            self._pending_prefetch_hints.append(prefetch_hashes)
 
     def refresh_request(self, req_id: str) -> None:
         """Refresh one deferred lookup at the manager's safe point.
@@ -2538,8 +2536,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             assert any_job.is_store or any_job.is_sync_load
             self._current_batch_jobs_to_flush.update(jobs_to_flush)
 
-        self._drain_prefetch_hints()
-
         # Fence stores whose source blocks may be written in this step.
         if (
             self._block_id_to_pending_jobs
@@ -2639,7 +2635,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         return (
             bool(self._job_statuses)
             or bool(self._reset_fence)
-            or bool(self._pending_prefetch_hints)
             or self._manager_results.pending
         )
 
@@ -2817,30 +2812,19 @@ class OffloadingConnectorScheduler(OffloadingParent):
         group_config = self._group_configs_by_id[group_idx]
         return group_config.load_window_size_in_chunks(num_tokens)
 
-    def _drain_prefetch_hints(self) -> None:
-        """Hand the queued hints to the manager.
-
-        Runs inside a step's metadata build, so promotions the manager queues
-        are submitted to their tiers at the end of the same step.
-        """
-        hints, self._pending_prefetch_hints = self._pending_prefetch_hints, []
-        if not self._offloading_enabled:
-            return
-        for hashes in hints:
-            planned = plan_prefetch(
-                hashes,
-                tokens_per_hash=self.config.tokens_per_hash,
-                hashes_per_chunk={
-                    group_idx: config.hashes_per_chunk
-                    for group_idx, config in self._group_configs_by_id.items()
-                },
-                load_window=self._prefetch_load_window,
-            )
-            if planned is None:
-                logger.debug("Prefetch declined: the hint names no whole chunk")
-                continue
-            keys, positions = planned
-            self.manager.prefetch(keys, positions)
+    def _plan_prefetch(
+        self, hashes: tuple[bytes, ...]
+    ) -> tuple[tuple[OffloadKey, ...], tuple[int, ...]] | None:
+        """Keys and positions a prefetch hint names, or None."""
+        return plan_prefetch(
+            hashes,
+            tokens_per_hash=self.config.tokens_per_hash,
+            hashes_per_chunk={
+                group_idx: config.hashes_per_chunk
+                for group_idx, config in self._group_configs_by_id.items()
+            },
+            load_window=self._prefetch_load_window,
+        )
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats: OffloadingConnectorStats | None = None
@@ -2991,9 +2975,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ) -> None:
         # Flush all in-flight jobs
         self._current_batch_jobs_to_flush.update(self._job_statuses.keys())
-        # Nothing hinted survives a reset: the hashes may name blocks the
-        # reset just dropped.
-        self._pending_prefetch_hints.clear()
 
         for req_id, status in list(self._req_status.items()):
             if status.req.is_finished():
