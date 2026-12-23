@@ -4050,6 +4050,7 @@ async fn render_chat_response_can_be_submitted_to_generate_unchanged() {
                         "messages": [{"role": "user", "content": "hello"}],
                         "max_completion_tokens": 8,
                         "bad_words": ["blocked"],
+                        "logit_bias": {"5": 3},
                         "vllm_xargs": {"custom": 1},
                         "kv_transfer_params": {"do_remote_decode": true},
                         "ec_transfer_params": {"do_remote_encode": true},
@@ -4111,11 +4112,12 @@ async fn render_chat_response_can_be_submitted_to_generate_unchanged() {
                     .map(|kwargs| &kwargs.chat_template_kwargs["enable_thinking"]),
                 Some(&json!(false))
             );
-            let extra_args = request
-                .sampling_params
-                .as_ref()
-                .and_then(|params| params.extra_args.as_ref())
-                .expect("extra args");
+            let params = request.sampling_params.as_ref().expect("sampling params");
+            assert_eq!(
+                params.logit_bias,
+                Some(std::collections::HashMap::from([(5, 3.0)]))
+            );
+            let extra_args = params.extra_args.as_ref().expect("extra args");
             assert_eq!(extra_args["custom"], json!(1));
             assert_eq!(
                 extra_args["kv_transfer_params"],
