@@ -232,9 +232,6 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "vllm": "Needs https://github.com/huggingface/transformers/pull/50644"
         },
     ),
-    "BailingMoeForCausalLM": _HfExamplesInfo(
-        "inclusionAI/Ling-lite-1.5", trust_remote_code=True
-    ),
     "BailingMoeV2ForCausalLM": _HfExamplesInfo(
         "inclusionAI/Ling-mini-2.0", trust_remote_code=True
     ),
@@ -295,6 +292,12 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "n_recurrent_loops": 2,
             "layer_types": ["sliding_attention", "mlp"] * 3 + ["full_attention", "mlp"],
         },
+    ),
+    "EkaV1ForCausalLM": _HfExamplesInfo(
+        "soketlabs/EKA-1",
+        use_original_num_layers=True,
+        # One Mamba2, one MoE and one MLA attention layer.
+        hf_overrides={"num_hidden_layers": 3, "hybrid_override_pattern": "ME*"},
     ),
     "ErgoForCausalLM": _HfExamplesInfo(
         "Amazon-FMR/Ergo",
@@ -676,6 +679,9 @@ _EMBEDDING_EXAMPLE_MODELS = {
         "nomic-ai/nomic-embed-text-v2-moe", trust_remote_code=True
     ),
     "Qwen2Model": _HfExamplesInfo("vllm/Qwen2-7B-Instruct-embed-base"),
+    "Qwen3_5TextModel": _HfExamplesInfo(
+        "buddhist-nlp/mitra-qwen35-2b-embedder-sentence-alignment"
+    ),
     "RobertaModel": _HfExamplesInfo("sentence-transformers/stsb-roberta-base-v2"),
     "RobertaForMaskedLM": _HfExamplesInfo("sentence-transformers/all-roberta-large-v1"),
     "VoyageQwen3BidirectionalEmbedModel": _HfExamplesInfo("voyageai/voyage-4-nano"),
@@ -848,6 +854,10 @@ _AUTOMATIC_CONVERTED_MODELS = {
             "classifier_from_token": ["no", "yes"],
             "is_original_qwen3_reranker": True,
         },
+    ),
+    "Qwen3_5TextForSequenceClassification": _HfExamplesInfo(
+        "vllm/Qwen3.5-0.8B-text-only",
+        hf_overrides={"architectures": ["Qwen3_5TextForSequenceClassification"]},
     ),
 }
 
