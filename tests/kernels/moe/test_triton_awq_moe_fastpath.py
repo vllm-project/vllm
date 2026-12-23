@@ -276,3 +276,83 @@ def test_get_default_config_int4_w4a16_rocm_dispatch(
     assert cfg_g12_large["BLOCK_SIZE_M"] == 32
     assert cfg_g12_large["BLOCK_SIZE_N"] == 128
     assert cfg_g12_large["num_stages"] == 2
+
+
+def test_invoke_wna16_wires_rdna_awq_fast_path_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify invoke_fused_moe_wna16_triton_kernel computes USE_RDNA_AWQ_FAST_PATH
+    and USE_A32 correctly on RDNA vs non-RDNA platforms."""
+    import vllm.model_executor.layers.fused_moe.fused_moe as fm_mod
+    import vllm.platforms.rocm as rocm_platform
+
+    captured: list[dict] = []
+
+    class _FakeKernel:
+        def __getitem__(self, _grid):
+            def _launch(*args, **kwargs):
+                captured.append(kwargs)
+
+            return _launch
+
+    monkeypatch.setattr(fm_mod, "fused_moe_kernel_gptq_awq", _FakeKernel())
+    monkeypatch.setattr(fm_mod, "resolve_moe_use_td", lambda: False)
+    monkeypatch.setattr(fm_mod, "moe_use_td_hw_supported", lambda: False)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(rocm_platform, "on_gfx12x", lambda: True)
+    monkeypatch.setattr(rocm_platform, "on_gfx11", lambda: False)
+
+    m, n, k, e, topk, gs = 32, 192, 256, 4, 2, 128
+    a = torch.zeros((m, k), dtype=torch.bfloat16)
+    b = torch.zeros((e, n, k // 2), dtype=torch.uint8)
+    c = torch.zeros((m, topk, n), dtype=torch.bfloat16)
+    s = torch.ones((e, n, k // gs), dtype=torch.bfloat16)
+    zp = torch.zeros((e, n // 2, k // gs), dtype=torch.uint8)
+    w = torch.ones((m, topk), dtype=torch.float32)
+    sids = torch.zeros((64,), dtype=torch.int32)
+    eids = torch.zeros((2,), dtype=torch.int32)
+    ntpp = torch.tensor([64], dtype=torch.int32)
+
+    fm_mod.invoke_fused_moe_wna16_triton_kernel(
+        a,
+        b,
+        c,
+        s,
+        zp,
+        w,
+        sids,
+        eids,
+        ntpp,
+        mul_routed_weight=True,
+        top_k=topk,
+        config={"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128},
+        compute_type=tl.bfloat16,
+        use_int8_w8a16=False,
+        use_int4_w4a16=True,
+        block_shape=[0, gs],
+    )
+    assert captured[-1]["USE_RDNA_AWQ_FAST_PATH"] is True
+    assert captured[-1]["USE_A32"] is True
+
+    # On non-RDNA (e.g. CDNA / CUDA), USE_RDNA_AWQ_FAST_PATH and USE_A32 stay False.
+    monkeypatch.setattr(rocm_platform, "on_gfx12x", lambda: False)
+    fm_mod.invoke_fused_moe_wna16_triton_kernel(
+        a,
+        b,
+        c,
+        s,
+        zp,
+        w,
+        sids,
+        eids,
+        ntpp,
+        mul_routed_weight=True,
+        top_k=topk,
+        config={"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128},
+        compute_type=tl.bfloat16,
+        use_int8_w8a16=False,
+        use_int4_w4a16=True,
+        block_shape=[0, gs],
+    )
+    assert captured[-1]["USE_RDNA_AWQ_FAST_PATH"] is False
+    assert captured[-1]["USE_A32"] is False
