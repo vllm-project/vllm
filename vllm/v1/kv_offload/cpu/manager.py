@@ -412,10 +412,11 @@ class CPUOffloadingManager(OffloadingManager):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
+        pins = self._commit_pins.pop(req_context.req_id, set())
         spec = self._prepare_load(
-            keys, key_positions(keys, positions), req_context, record_access=True
+            keys, key_positions(keys, positions), req_context, pins, record_access=True
         )
-        self._release_commit_pins(req_context.req_id)
+        self._drop_refs(pins)
         return spec
 
     def _prepare_load(
@@ -423,10 +424,10 @@ class CPUOffloadingManager(OffloadingManager):
         keys: Collection[OffloadKey],
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
+        pins: set[OffloadKey],
         *,
         record_access: bool,
     ) -> LoadStoreSpec:
-        pins = self._commit_pins.get(req_context.req_id) if record_access else None
         chunks = []
         for key in keys:
             chunk = self._policy.get(key)
@@ -434,7 +435,7 @@ class CPUOffloadingManager(OffloadingManager):
             assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
             if record_access:
                 self._mark_demand(chunk, monotonic())
-            if pins and key in pins:
+            if key in pins:
                 pins.remove(key)
             else:
                 self._pin(key, chunk)

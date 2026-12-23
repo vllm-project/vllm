@@ -1231,12 +1231,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _report_request_keys(self, req_status: RequestOffloadState) -> None:
         """Report the keys the request gained to the manager. Call this before
         the manager can start a job for them, and before the request finishes."""
-        report = self.manager.on_request_keys
-        if getattr(report, "__func__", None) is OffloadingManager.on_request_keys:
-            return
-        batch = req_status.take_unreported_keys()
-        if batch.keys:
-            report(*batch, req_status.make_req_context())
+        for batch in req_status.take_unreported_keys():
+            self.manager.on_request_keys(*batch, req_status.make_req_context())
 
     def _release_plan(self, req_status: RequestOffloadState) -> None:
         """Release any prior committed load plan for this request."""
@@ -1735,26 +1731,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 start_chunk_idx = (
                     load_start_gpu_block_idx // self.config.blocks_per_chunk
                 )
-                plan = req_status.committed_plan
-                if (
-                    plan is not None
-                    and len(self.config.kv_group_configs) == 1
-                    and partial_tail_boundary is None
-                    and plan.positions
-                    and plan.positions[0] == (start_chunk_idx + 1) * tokens_per_chunk
-                    and plan.positions[-1] == num_cached_tokens
-                    and plan.inputs
-                    == req_status.load_plan_inputs(plan.inputs.max_num_new_tokens)
-                ):
-                    group_keys_to_load, group_positions = plan.keys, plan.positions
-                else:
-                    group_keys_to_load, group_positions = self._group_load_keys(
-                        req_status,
-                        group_config,
-                        group_state,
-                        num_cached_tokens,
-                        start_chunk_idx,
-                    )
+                group_keys_to_load, group_positions = self._group_load_keys(
+                    req_status,
+                    group_config,
+                    group_state,
+                    num_cached_tokens,
+                    start_chunk_idx,
+                )
                 keys_to_load.extend(group_keys_to_load)
                 positions.extend(group_positions)
                 if issubclass(group_config.manager_cls, MambaManager):

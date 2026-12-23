@@ -702,6 +702,8 @@ def test_commit_pins_last_until_the_plan_ends(end_plan):
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
 def test_commit_pins_pass_to_a_partial_load(policy):
+    """`specs` pins that a commit builds no spec."""
+
     class CountingManager(CPUOffloadingManager):
         specs = 0
 
