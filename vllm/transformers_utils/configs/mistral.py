@@ -193,10 +193,11 @@ def _remap_mistral_yarn_args(config: dict) -> dict:
     }
 
     yarn_config = config.get("yarn") or {}
-    config["rope_parameters"] = {
+    rope_parameters: dict[str, Any] = {
         "rope_type": "yarn",
         "mscale_all_dim": 1,
     }
+    config["rope_parameters"] = rope_parameters
 
     if rope_theta := config.pop("rope_theta", None):
         config["rope_parameters"]["rope_theta"] = rope_theta
@@ -283,10 +284,11 @@ def _remap_mistral_quantization_args(config: dict) -> dict:
                 "BLOCK quantization must be used for both weights and activations"
             )
             is_dynamic = qscheme_act in ("NO_SCALES", "BLOCK")
-            config["quantization_config"] = {
+            quantization_config: dict[str, Any] = {
                 "quant_method": "fp8",
                 "activation_scheme": "dynamic" if is_dynamic else "static",
             }
+            config["quantization_config"] = quantization_config
             if qscheme_weight == "BLOCK":
                 config["quantization_config"]["weight_block_size"] = [
                     quantization["block_size_out"],

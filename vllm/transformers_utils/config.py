@@ -386,7 +386,7 @@ def _patch_hf_transformers_nested_rope_validation() -> None:
                 )
         return _original_validate_rope(self, *args, **kwargs)
 
-    patched_validate_rope.__vllm_nested_rope_patched__ = True  # type: ignore[attr-defined]
+    patched_validate_rope.__vllm_nested_rope_patched__ = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     _install_hf_config_validator(
         "validate_rope", patched_validate_rope, _original_validate_rope
     )
@@ -718,7 +718,8 @@ def set_default_rope_theta(config: PreTrainedConfig, default_theta: float) -> No
     """Some models may have no rope_theta in their config but still use RoPE.
     This function sets a default rope_theta if it's missing."""
     if getattr(config, "rope_parameters", None) is None:
-        config.rope_parameters = {"rope_type": "default"}
+        rope_parameters: dict[str, Any] = {"rope_type": "default"}
+        config.rope_parameters = rope_parameters
     if "rope_theta" not in config.rope_parameters:
         config.rope_parameters["rope_theta"] = default_theta
 
@@ -889,7 +890,7 @@ def is_encoder_decoder(config: PreTrainedConfig) -> bool:
     return _is_encoder_decoder(config) or _is_encoder_decoder(config.get_text_config())
 
 
-def _maybe_update_auto_config_kwargs(kwargs: dict[str, Any], model_type: str):
+def _maybe_update_auto_config_kwargs(kwargs: dict[str, Any], model_type: str | None):
     """Update kwargs for AutoConfig initialization based on model_type."""
     if model_type in _AUTO_CONFIG_KWARGS_OVERRIDES:
         kwargs.update(_AUTO_CONFIG_KWARGS_OVERRIDES[model_type])

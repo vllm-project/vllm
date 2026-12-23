@@ -13133,68 +13133,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/transformers_utils/chat_templates/registry.py": [
-      {
-        "rule": "invalid-explicit-return",
-        "startColumn": 11,
-        "endColumn": 24,
-        "lineCount": 1
-      }
-    ],
-    "vllm/transformers_utils/config.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 54,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 66,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 8,
-        "endColumn": 60,
-        "lineCount": 1
-      }
-    ],
-    "vllm/transformers_utils/configs/mistral.py": [
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 12,
-        "endColumn": 81,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 8,
-        "endColumn": 59,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 16,
-        "endColumn": 17,
-        "lineCount": 4
-      }
-    ],
-    "vllm/transformers_utils/processor.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 8,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 8,
-        "endColumn": 41,
-        "lineCount": 1
-      }
-    ],
     "vllm/transformers_utils/processors/cohere_asr.py": [
       {
         "rule": "unsupported-operator",
