@@ -5,6 +5,7 @@ import torch
 
 import vllm.kernels  # noqa: F401
 from tests.ir.ir_test_utils import assert_close, clone_args, supported_providers
+from tests.kernels.utils import assert_rope_close
 from vllm import ir
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
@@ -38,6 +39,19 @@ def _inputs(n_tokens, head_size, dtype, is_neox, rotary_dim=None):
     )
 
 
+def _assert_inplace_matches_out_of_place(provider, actual, expected, args):
+    """Compare the in-place and out-of-place (query, key) results bitwise. On ROCm the
+    two vllm_c kernels may round differently, so each must instead be within one ulp
+    of the exact rotation."""
+    if not (current_platform.is_rocm() and provider == "vllm_c"):
+        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+        return
+    positions, query, key, hs, cos_sin_cache, neox = args
+    for out_q, out_k in (actual, expected):
+        assert_rope_close(out_q, query, positions, cos_sin_cache, hs, neox)
+        assert_rope_close(out_k, key, positions, cos_sin_cache, hs, neox)
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
     reason="vllm_c rotary kernel is CUDA/ROCm only",
@@ -57,6 +71,24 @@ def test_rotary_embedding_registration():
         provider: impl.supported
         for provider, impl in ir.ops.rotary_embedding_query_only.impls.items()
     } == {"native": True, "vllm_c": True}
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
+@pytest.mark.parametrize("key_present", [True, False])
+def test_vllm_c_falls_back_for_cpu_tensors(key_present, default_vllm_config):
+    with torch.device("cpu"):
+        rope = RotaryEmbedding(64, 64, 16, 10000, True, torch.float32)
+        positions = torch.arange(7)
+        query = torch.randn(7, 128)
+        key = torch.randn(7, 64) if key_present else None
+
+    expected = rope.forward_static(
+        positions, query, key, 64, 64, rope.cos_sin_cache, True
+    )
+    op = ir.ops.rotary_embedding if key_present else ir.ops.rotary_embedding_query_only
+    with op.set_priority(["vllm_c", "native"]):
+        actual = rope.forward_native(positions, query, key)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
@@ -127,10 +159,15 @@ class TestRotaryEmbedding:
         assert_close(ir.ops.rotary_embedding, out_k, ref_k)
 
         with ir.ops.rotary_embedding.set_priority([provider, "native"]):
+            chosen = ir.ops.rotary_embedding.dispatch(*args).provider
+            assert chosen == provider, (
+                f"Dispatch chose the {chosen} provider, but {provider} was expected."
+            )
             disp_q, disp_k = ir.ops.rotary_embedding(*clone_args(args))
         direct_q, direct_k = impl.impl_fn(*clone_args(args))
-        torch.testing.assert_close(disp_q, direct_q, rtol=0.0, atol=0.0)
-        torch.testing.assert_close(disp_k, direct_k, rtol=0.0, atol=0.0)
+        _assert_inplace_matches_out_of_place(
+            provider, (disp_q, disp_k), (direct_q, direct_k), args
+        )
 
     @pytest.mark.parametrize("rotary_ratio", [1.0, 0.5])
     @pytest.mark.parametrize("provider", supported_providers(ir.ops.rotary_embedding))
@@ -182,9 +219,8 @@ class TestRotaryEmbedding:
         if not impl.supported:
             pytest.skip(f"{provider} impl not supported on this platform")
 
-        positions, query, key, hs, cos_sin_cache, neox = _inputs(
-            n_tokens, head_size, dtype, is_neox
-        )
+        args = _inputs(n_tokens, head_size, dtype, is_neox)
+        positions, query, key, hs, cos_sin_cache, neox = args
         q_default, k_default = query.clone(), key.clone()
         q_ptr, k_ptr = q_default.data_ptr(), k_default.data_ptr()
 
@@ -205,8 +241,9 @@ class TestRotaryEmbedding:
             )
         assert ip_q.data_ptr() == q_inplace.data_ptr()
         assert ip_k.data_ptr() == k_inplace.data_ptr()
-        torch.testing.assert_close(ip_q, out_q, rtol=0.0, atol=0.0)
-        torch.testing.assert_close(ip_k, out_k, rtol=0.0, atol=0.0)
+        _assert_inplace_matches_out_of_place(
+            provider, (ip_q, ip_k), (out_q, out_k), args
+        )
 
     @pytest.mark.parametrize("provider", supported_providers(ir.ops.rotary_embedding))
     def test_torch_opcheck(self, dtype, n_tokens, head_size, is_neox, provider):

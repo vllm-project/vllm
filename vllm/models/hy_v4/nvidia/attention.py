@@ -65,13 +65,7 @@ from vllm.v1.attention.selector import get_attn_backend
 
 logger = init_logger(__name__)
 
-_SPARSE_LAYER_TYPES = (
-    "sparse_attention",
-    "sparse",
-    "indexed_attention",
-    # TODO: Delete below once Transformers 5.18.0 is the minimum required version.
-    "deepseek_sparse_attention",
-)
+_SPARSE_LAYER_TYPES = ("sparse_attention", "sparse", "indexed_attention")
 _WEIGHT_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
@@ -296,6 +290,7 @@ class HYV4MLAAttention(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         layer_idx: int = 0,
         reduce_results: bool = True,
+        kv_sharing_target_layer_name: str | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -520,6 +515,8 @@ class HYV4MLAAttention(nn.Module):
             indexer=self.indexer,
             topk_indices_buffer=topk_indices_buffer,
             attn_backend=sink_backend,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
+            writes_shared_kv_cache=True,
             **extra_impl_args,
         )
         self.post_proj_norm = (
@@ -594,6 +591,11 @@ class HYV4MLAAttention(nn.Module):
 
         if selected_cls.supports_sink():
             return selected_cls
+        if selected_cls.get_name() == "FLASHINFER_MLA_SPARSE_SM120":
+            # Capability 12: the same FlashInfer kernel takes a per-head sink.
+            from vllm.models.hy_v4_flash.nvidia.sm120 import FlashSM120SparseBackend
+
+            return FlashSM120SparseBackend
 
         from .flashmla_sparse import HYV4FlashMLASparseBackend
 
@@ -773,7 +775,7 @@ class HYV4MLAAttention(nn.Module):
                     attn_out = attn_out * torch.sigmoid(gate_score)
                     attn_out = attn_out.reshape(*attn_out.shape[:-2], -1)
                 else:
-                    attn_out = fused_sigmoid_gate_mul(attn_out, gate_score)
+                    attn_out, _ = fused_sigmoid_gate_mul(attn_out, gate_score)
 
         out, _ = self.o_proj(attn_out)
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out
