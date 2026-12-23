@@ -68,6 +68,7 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
     )
     spec = MagicMock(spec=OffloadingSpec)
     spec.config = config
+    spec.kv_bytes_per_chunk = kwargs.get("kv_bytes_per_chunk", 4096)
     return FileMapper.from_offloading_spec(
         root_dir=kwargs.get("root_dir", "/tmp/cache"),
         offloading_spec=spec,
@@ -366,6 +367,22 @@ def test_replicated_layout_run_config_tp_invariant():
 # ---------------------------------------------------------------------------
 # Rank-major canonical pages (GDN): TP-tagged namespace
 # ---------------------------------------------------------------------------
+
+
+def test_source_tp_namespace_requires_matching_row_size():
+    def mapper(size):
+        return make_mapper_from_offloading_spec(
+            tp_size=2,
+            canonical_layout=True,
+            canonical_gdn_rank_major=True,
+            canonical_gdn_tp_candidates=(2, 4),
+            source_tp_namespace=True,
+            kv_bytes_per_chunk=size,
+        )
+
+    assert mapper(4096).base_path != mapper(8192).base_path
+    with pytest.raises(ValueError, match="row size"):
+        mapper(0)
 
 
 def test_source_tp_namespace_shares_base_path_across_tp_sizes():
