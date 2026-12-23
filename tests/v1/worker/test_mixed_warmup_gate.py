@@ -195,15 +195,31 @@ def test_kernel_warmup_runs_same_rounds_on_every_pp_stage(monkeypatch, speculati
         assert rounds == ([False, True] if speculative else [False])
 
 
-def _spec_runner(max_num_tokens: int, max_num_reqs: int, max_model_len: int):
-    """A runner whose draft pass expands every request to 16 query rows, as
-    DFlash/DSpark do (issue #75912)."""
+def _spec_runner(
+    max_num_tokens: int,
+    max_num_reqs: int,
+    max_model_len: int,
+    draft_seqs_per_token: int = 16,
+):
+    """A runner whose draft pass expands every request to
+    2048 // draft_seqs_per_token query rows, as DFlash/DSpark do (issue
+    #75912). `draft_seqs_per_token` mirrors the speculator's
+    `num_query_tokens`: 16 for the fill-in layout, 15 for anchor-first."""
     return SimpleNamespace(
         is_pooling_model=False,
         max_num_reqs=max_num_reqs,
         max_num_tokens=max_num_tokens,
         decode_query_len=16,
-        speculative_config=SimpleNamespace(max_num_new_slots_for_drafting=0),
+        speculative_config=SimpleNamespace(
+            max_num_new_slots_for_drafting=0,
+            speculator_config=SimpleNamespace(
+                max_num_draft_seqs=(
+                    (lambda mbt: mbt // draft_seqs_per_token)
+                    if draft_seqs_per_token
+                    else (lambda mbt: None)
+                )
+            ),
+        ),
         kv_cache_config=KVCacheConfig(
             num_blocks=4096, kv_cache_tensors=[], kv_cache_groups=[_kv_cache_group()]
         ),
@@ -229,12 +245,13 @@ def _mixed_step_num_reqs(outputs: list[SchedulerOutput]) -> int:
 
 
 def test_mixed_warmup_caps_spread_reqs_to_draft_token_budget():
-    """The draft pass expands every scheduled request to decode_query_len
-    query rows, so a step fits at most max_num_tokens // decode_query_len
-    requests. Serving bounds this via the max_num_active_seqs cap in
-    VllmConfig.__post_init__; synthetic warmup batches bypass the scheduler
-    and must apply the same limit (#75912: a warmup batch of 171 requests
-    expanded to 2736 query rows against a 2048-row buffer)."""
+    """The draft pass expands every scheduled request to the speculator's
+    num_query_tokens query rows, so a step fits at most
+    max_num_draft_seqs(max_num_tokens) requests. Serving bounds this via the
+    max_num_active_seqs cap in VllmConfig.__post_init__; synthetic warmup
+    batches bypass the scheduler and must apply the same limit (#75912: a
+    warmup batch of 171 requests expanded to 2736 query rows against a
+    2048-row buffer)."""
     max_num_tokens = 2048
     outputs: list[SchedulerOutput] = []
     # 171 requests fit the KV cache but exceed the 128-request draft budget.
@@ -249,8 +266,8 @@ def test_mixed_warmup_caps_spread_reqs_to_draft_token_budget():
     )
 
     num_reqs = _mixed_step_num_reqs(outputs)
-    assert num_reqs == max_num_tokens // runner.decode_query_len
-    assert num_reqs * runner.decode_query_len <= max_num_tokens
+    assert num_reqs == max_num_tokens // 16
+    assert num_reqs * 16 <= max_num_tokens
 
 
 def test_mixed_warmup_caps_rederived_prefills_to_draft_token_budget():
@@ -266,6 +283,58 @@ def test_mixed_warmup_caps_rederived_prefills_to_draft_token_budget():
         worker_execute_model=outputs.append,
         worker_sample_tokens=lambda grammar_output: None,
         num_tokens=max_num_tokens,
+    )
+
+    num_reqs = _mixed_step_num_reqs(outputs)
+    assert num_reqs == max_num_tokens // 16
+    assert num_reqs * 16 <= max_num_tokens
+
+
+def test_mixed_warmup_uses_anchor_first_draft_budget():
+    """Anchor-first layouts (sample_from_anchor=True) need one fewer query
+    row per request; max_num_draft_seqs already accounts for it, so the
+    warmup covers the same request count serving admits (136 at 2,048
+    tokens with K=15)."""
+    max_num_tokens = 2048
+    outputs: list[SchedulerOutput] = []
+    runner = _spec_runner(
+        max_num_tokens,
+        max_num_reqs=171,
+        max_model_len=262144,
+        draft_seqs_per_token=15,
+    )
+
+    assert run_mixed_prefill_decode_warmup(
+        runner,
+        worker_execute_model=outputs.append,
+        worker_sample_tokens=lambda grammar_output: None,
+        num_tokens=max_num_tokens,
+        spread_prefills=True,
+    )
+
+    num_reqs = _mixed_step_num_reqs(outputs)
+    assert num_reqs == max_num_tokens // 15
+
+
+def test_mixed_warmup_falls_back_when_no_draft_seq_cap():
+    """Speculators without a max_num_draft_seqs override (e.g. XPress)
+    still expand 1 + num_speculative_steps rows per request; the cap must
+    survive via the decode_query_len bound."""
+    max_num_tokens = 2048
+    outputs: list[SchedulerOutput] = []
+    runner = _spec_runner(
+        max_num_tokens,
+        max_num_reqs=171,
+        max_model_len=262144,
+        draft_seqs_per_token=0,
+    )
+
+    assert run_mixed_prefill_decode_warmup(
+        runner,
+        worker_execute_model=outputs.append,
+        worker_sample_tokens=lambda grammar_output: None,
+        num_tokens=max_num_tokens,
+        spread_prefills=True,
     )
 
     num_reqs = _mixed_step_num_reqs(outputs)
