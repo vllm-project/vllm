@@ -308,7 +308,9 @@ class CPUOffloadingSpec(OffloadingSpec):
         # for offloading. Values < 2 disable filtering (0 is the default).
         self.store_threshold = self._store_threshold(self.extra_config)
         # Maximum entries in the internal tracker's LRU table.
-        self.max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
+        self.max_tracker_size = int(
+            self.extra_config.get("max_tracker_size", max(64_000, 4 * self.num_chunks))
+        )
         if self.store_threshold >= 2 and self.max_tracker_size < 1:
             raise ValueError(
                 f"max_tracker_size must be >= 1 when store_threshold >= 2, "
