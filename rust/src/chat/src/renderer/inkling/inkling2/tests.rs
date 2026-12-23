@@ -86,6 +86,7 @@ fn tool_call(name: &str, arguments: &str) -> AssistantContentBlock {
 fn text(text: &str) -> AssistantContentBlock {
     AssistantContentBlock::Text {
         text: text.to_string(),
+        phase: None,
     }
 }
 
