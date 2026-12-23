@@ -13,7 +13,8 @@ use super::{Glm5NextChatRenderer, encoding};
 use crate::renderer::hf::{ChatTemplateContentFormatOption, HfChatRenderer, MultimodalRenderInfo};
 use crate::renderer::prompt_writer::{PromptWriter, SpecialTokenizer};
 use crate::renderer::test_utils::{
-    assert_tool_search_keeps_prompt_prefix, loaded_tool_search_request,
+    assert_tool_declaration_lists_tools_up_front, assert_tool_search_keeps_prompt_prefix,
+    loaded_tool_search_request,
 };
 use crate::request::{
     ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, ResolvedToolContext,
@@ -342,6 +343,12 @@ fn tool_references_expand_like_existing_hf_renderer() {
     }
 }
 
+#[test]
+fn tool_declaration_text_renders_as_its_message() {
+    let native = Glm5NextChatRenderer::default();
+    assert_tool_declaration_lists_tools_up_front(|request| native.render(request).unwrap().prompt);
+}
+
 /// A tool that a search loaded reaches the template as a deferred tool: it is
 /// not listed up front, and the result's reference expands to its definition,
 /// as the checkpoint templates render a declared deferred tool.
@@ -401,10 +408,10 @@ fn developer_messages_match_existing_hf_renderer() {
     let mut request = ChatRequest {
         messages: vec![
             ChatMessage::system("You are a helpful assistant."),
-            ChatMessage::developer("Reply in French.", None),
+            ChatMessage::developer("Reply in French."),
             ChatMessage::user("Hi"),
             ChatMessage::assistant_text("Bonjour !"),
-            ChatMessage::developer("Be brief.", None),
+            ChatMessage::developer("Be brief."),
             ChatMessage::user("Thanks"),
         ],
         ..ChatRequest::for_test()
@@ -451,11 +458,11 @@ fn empty_developer_messages_merge_like_existing_hf_renderer() {
     let conversations = [
         vec![
             ChatMessage::system("You are a helpful assistant."),
-            ChatMessage::developer(empty(), None),
+            ChatMessage::developer(empty()),
             ChatMessage::user("Hi"),
         ],
         vec![
-            ChatMessage::developer(empty(), None),
+            ChatMessage::developer(empty()),
             ChatMessage::system("You are a helpful assistant."),
             ChatMessage::user("Hi"),
         ],
@@ -479,17 +486,17 @@ fn empty_developer_messages_merge_like_existing_hf_renderer() {
     }
 }
 
-/// A message that only declares tools writes no turn when it opens the
+/// A tool declaration without text writes no turn when it opens the
 /// conversation either: its tools are listed up front, as request tools are.
 #[test]
-fn leading_tools_only_developer_message_writes_no_turn() {
+fn leading_tool_declaration_without_text_writes_no_turn() {
     let up_front = ChatRequest {
         messages: vec![ChatMessage::user("Hi")],
         ..tool_request(0)
     };
     let tools = up_front.tool_context.initial_tools().to_vec();
     let messages = vec![
-        ChatMessage::developer("", Some(tools)),
+        ChatMessage::tool_declaration(tools),
         ChatMessage::user("Hi"),
     ];
     let declaring = ChatRequest {
@@ -525,7 +532,7 @@ fn later_empty_developer_messages_match_existing_hf_renderer() {
         strict: None,
         defer_loading: None,
     }];
-    declaring.messages.insert(4, ChatMessage::developer("", Some(tools)));
+    declaring.messages.insert(4, ChatMessage::tool_declaration(tools));
     declaring.tool_context = ResolvedToolContext::new(
         &declaring.messages,
         declaring.tool_context.initial_tools().to_vec(),
@@ -537,7 +544,7 @@ fn later_empty_developer_messages_match_existing_hf_renderer() {
         messages: vec![
             ChatMessage::user("Hi"),
             ChatMessage::assistant_text("Hello"),
-            ChatMessage::developer("", None),
+            ChatMessage::developer(""),
             ChatMessage::user("Thanks"),
         ],
         ..ChatRequest::for_test()
@@ -582,13 +589,10 @@ fn media_in_merged_leading_turn_keeps_source_indices() {
                 ChatContentPart::image_url("unused"),
                 ChatContentPart::text("You are a helpful assistant."),
             ]),
-            ChatMessage::developer(
-                vec![
-                    ChatContentPart::text("Reply in French."),
-                    ChatContentPart::image_url("unused"),
-                ],
-                None,
-            ),
+            ChatMessage::developer(vec![
+                ChatContentPart::text("Reply in French."),
+                ChatContentPart::image_url("unused"),
+            ]),
             ChatMessage::user("Hi"),
         ],
         ..ChatRequest::for_test()

@@ -695,13 +695,9 @@ fn render_fake_message_content(
     message: &ChatMessage,
     placeholder: &str,
 ) -> vllm_chat::Result<String> {
-    match message {
-        ChatMessage::System { content }
-        | ChatMessage::Developer { content, .. }
-        | ChatMessage::User { content }
-        | ChatMessage::ToolResponse { content, .. }
-        | ChatMessage::Custom { content, .. } => render_fake_content(content, placeholder),
-        ChatMessage::Assistant { .. } => message.text_content(),
+    match message.content() {
+        Some(content) => render_fake_content(content, placeholder),
+        None => message.text_content(),
     }
 }
 
