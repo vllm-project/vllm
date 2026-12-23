@@ -60,8 +60,13 @@ pub(super) struct ResponseOptions {
     pub include_prompt_logprobs: bool,
     /// Whether to include reasoning content in OpenAI responses.
     pub include_reasoning: bool,
-    /// Last assistant-role message content to echo back when `echo=true`.
-    pub echo: Option<String>,
+    /// Role of the last message when the response continues it
+    /// (`add_generation_prompt=false`). `None` means the response starts a new
+    /// message, whose role is the server's `--response-role`.
+    pub continued_role: Option<String>,
+    /// The last message when `echo=true`, echoed back if its role is the
+    /// response's.
+    pub echo: Option<EchoedMessage>,
     /// Whether to include token IDs alongside generated text.
     pub return_token_ids: bool,
     /// The request's `return_tokens_as_token_ids`; `None` falls back to the
@@ -71,6 +76,15 @@ pub(super) struct ResponseOptions {
     pub return_weight_versions: bool,
     /// Whether the request forces one named function tool.
     pub is_named_tool_choice: bool,
+}
+
+/// A request message that `echo=true` may prepend to the response content.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct EchoedMessage {
+    /// The message's role, as the request names it.
+    pub role: String,
+    /// The message's text, never empty.
+    pub text: String,
 }
 
 /// Validate and lower one OpenAI chat completion request into the internal chat
@@ -97,8 +111,17 @@ pub(super) fn prepare_chat_request(
     let request_id = ctx.request_id.clone();
     let response_model = lora_resolution.response_model();
     let include_reasoning = request.include_reasoning;
+    // Like Python, the response continues the last message only when the
+    // request sets `add_generation_prompt=false`, even under
+    // `continue_final_message`.
+    let last_role = request.messages.last().map(|message| message.role().to_string());
+    let continued_role = last_role.clone().filter(|_| request.add_generation_prompt == Some(false));
     let messages: Vec<_> = request.messages.into_iter().map(convert_message).try_collect()?;
-    let echo = request.echo.then(|| extract_last_assistant_content(&messages)).flatten();
+    let echo = (request.echo)
+        .then(|| last_message_text(&messages))
+        .flatten()
+        .zip(last_role)
+        .map(|(text, role)| EchoedMessage { role, text });
     let generation_prompt_mode = normalize_generation_prompt_mode(
         request.add_generation_prompt,
         request.continue_final_message,
@@ -248,6 +271,7 @@ pub(super) fn prepare_chat_request(
             output_top_logprobs,
             include_prompt_logprobs,
             include_reasoning,
+            continued_role,
             echo,
             return_token_ids: request.return_token_ids.unwrap_or(false),
             return_tokens_as_token_ids: request.return_tokens_as_token_ids,
@@ -285,21 +309,44 @@ pub(crate) fn normalize_generation_prompt_mode(
     }
 }
 
-/// Extract the text of the last message if it has the assistant role: its text
-/// blocks, joined by newlines like the content parts they were lowered from.
-fn extract_last_assistant_content(messages: &[VllmChatMessage]) -> Option<String> {
-    let VllmChatMessage::Assistant { content } = messages.last()? else {
-        return None;
+/// The last message's text for `echo`: text parts joined by newlines like
+/// Python's `get_echo_content`, without multimodal parts. Assistant messages
+/// contribute only their text blocks. `None` when the text is empty.
+fn last_message_text(messages: &[VllmChatMessage]) -> Option<String> {
+    let message = messages.last()?;
+    let text = match message {
+        VllmChatMessage::Assistant { content } => content
+            .iter()
+            .filter_map(|block| match block {
+                AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .join("\n"),
+        VllmChatMessage::System { content }
+        | VllmChatMessage::Developer { content, .. }
+        | VllmChatMessage::User { content }
+        | VllmChatMessage::ToolResponse { content, .. }
+        | VllmChatMessage::Custom { content, .. } => chat_content_text(content),
+        // A message that declared tools beside its content echoes that content.
+        VllmChatMessage::ToolDeclaration { text, .. } => {
+            text.as_ref().map(|text| chat_content_text(&text.content)).unwrap_or_default()
+        }
     };
-    let text = content
-        .iter()
-        .filter_map(|block| match block {
-            AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
     (!text.is_empty()).then_some(text)
+}
+
+/// The text parts of `content`, joined by newlines.
+fn chat_content_text(content: &ChatContent) -> String {
+    match content {
+        ChatContent::Text(text) => text.clone(),
+        ChatContent::Parts(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                ChatContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .join("\n"),
+    }
 }
 
 /// The content an assistant message gives the prompt: `content`, or `refusal`
@@ -561,7 +608,7 @@ mod tests {
     use crate::lora::LoraModelResolution;
     use crate::model_names::ServedModelNames;
     use crate::routes::openai::chat_completions::types::{
-        AssistantRole, ChatCompletionMessage, ChatCompletionRequest,
+        ChatCompletionMessage, ChatCompletionRequest,
     };
     use crate::routes::openai::utils::structured_outputs::{JsonSchemaFormat, ResponseFormat};
     use crate::routes::openai::utils::types::{
@@ -1358,6 +1405,45 @@ mod tests {
         );
     }
 
+    /// `echo` reads a tool-declaring message's text, like the message's
+    /// `content` in Python's `get_echo_content`.
+    #[test]
+    fn prepare_chat_request_echoes_tool_declaration_text() {
+        let echo = |content: Option<Value>| {
+            let mut declaration = json!({
+                "role": "system",
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": "lookup", "parameters": {"type": "object"}},
+                }],
+            });
+            if let Some(content) = content {
+                declaration["content"] = content;
+            }
+            let request: ChatCompletionRequest = serde_json::from_value(json!({
+                "messages": [{"role": "user", "content": "hello"}, declaration],
+                "echo": true,
+            }))
+            .expect("parse request");
+            prepare_chat_request(
+                request,
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+            )
+            .expect("request is valid")
+            .options
+            .echo
+        };
+        assert_eq!(
+            echo(Some(json!("Use lookup."))),
+            Some(super::EchoedMessage {
+                role: "system".to_string(),
+                text: "Use lookup.".to_string(),
+            })
+        );
+        assert_eq!(echo(None), None);
+    }
+
     /// A system message that declares tools is a tool declaration, as a
     /// developer message that does is. Its text keeps the system role, and
     /// absent, null or empty `content` is no text.
@@ -1679,7 +1765,7 @@ mod tests {
             }])
         );
         assert_eq!(
-            prepared.options.echo.as_deref(),
+            prepared.options.echo.map(|message| message.text).as_deref(),
             Some("I can't help with that.")
         );
     }
@@ -1802,7 +1888,7 @@ mod tests {
     #[test]
     fn prepare_chat_request_accepts_assistant_reasoning_history() {
         let message = ChatCompletionMessage {
-            role: AssistantRole,
+            role: "assistant".to_string(),
             content: Some("answer".to_string()),
             refusal: None,
             annotations: None,
