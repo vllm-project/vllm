@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import glob
+import os
 import tempfile
 from datetime import timedelta
 
@@ -114,21 +115,28 @@ def test_fastsafetensors_model_loader(monkeypatch, queue_size):
     not current_platform.is_cuda_alike(),
     reason="fastsafetensors requires NVIDIA/AMD GPUs",
 )
-def test_fastsafetensors_large_shard_is_not_staged_whole(monkeypatch, tmp_path):
-    """A shard over the chunk size loads in pieces, even if one tensor exceeds it."""
-    monkeypatch.setattr(weight_utils, "_FASTSAFETENSORS_CHUNK_BYTES", 1 << 20)
-    expected = {f"small.{i}": torch.full((1 << 20,), i) for i in range(16)}
-    expected["large"] = torch.arange(2 << 20)
-    path = tmp_path / "model.safetensors"
-    save_file(expected, path)
+def test_fastsafetensors_bounds_staging_memory(monkeypatch, tmp_path):
+    """Large shards load in chunks, and tensors over the chunk size stay on CPU."""
+    monkeypatch.setattr(weight_utils, "_FASTSAFETENSORS_CHUNK_BYTES", 8 << 20)
+    shards = {
+        str(tmp_path / "large_shard.safetensors"): {
+            f"small.{i}": torch.full((1 << 20,), i) for i in range(16)
+        },
+        str(tmp_path / "large_tensor.safetensors"): {"large": torch.arange(32 << 20)},
+    }
+    for path, tensors in shards.items():
+        save_file(tensors, path)
+    expected = {name: t for tensors in shards.values() for name, t in tensors.items()}
 
     torch.accelerator.reset_peak_memory_stats()
     before = torch.accelerator.memory_allocated()
     loaded = {
         name: tensor.cpu()
-        for name, tensor in fastsafetensors_weights_iterator([str(path)], False)
+        for name, tensor in fastsafetensors_weights_iterator(list(shards), False)
     }
 
-    assert torch.accelerator.max_memory_allocated() - before < path.stat().st_size
+    # Neither file was staged whole.
+    peak = torch.accelerator.max_memory_allocated() - before
+    assert peak < min(map(os.path.getsize, shards))
     assert loaded.keys() == expected.keys()
     assert all(torch.equal(loaded[name], expected[name]) for name in expected)
