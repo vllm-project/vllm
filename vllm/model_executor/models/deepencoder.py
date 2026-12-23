@@ -127,7 +127,7 @@ def _deepencoder_rel_pos_attention_kernel(
         score_mask = mask_m[:, None] & mask_n[None, :]
         rel_h = tl.load(rel_h_ptr + rel_h_offsets, mask=score_mask, other=0.0)
         rel_w = tl.load(rel_w_ptr + rel_w_offsets, mask=score_mask, other=0.0)
-        scores += (rel_h + rel_w) * LOG2E
+        scores += (rel_h + rel_w).to(tl.float32) * LOG2E
         scores = tl.where(score_mask, scores, -float("inf"))
 
         next_max = tl.maximum(row_max, tl.max(scores, axis=1))
