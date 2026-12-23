@@ -12,6 +12,7 @@ from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import (
@@ -25,6 +26,17 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 logger = init_logger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class PCPRecurrentBatch(AttentionMetadata):
+    """Global request order and cache metadata used by recurrent layers."""
+
+    batch: InputBatch
+    restore_indices: torch.Tensor
+    local_indices: torch.Tensor
+    block_tables: tuple[torch.Tensor, ...]
+    slot_mappings: torch.Tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +57,7 @@ class PCPBatchMetadata:
     global_seq_lens_cpu_upper_bound_np: np.ndarray | None = None
     # [num_reqs_after_padding], set only under PCP+DCP.
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
+    recurrent_batch: PCPRecurrentBatch | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -930,6 +943,21 @@ def maybe_build_pcp_manager(
     pcp_size = parallel_config.prefill_context_parallel_size
     if pcp_size <= 1:
         return None
+
+    if (
+        cls is PCPManager
+        and current_platform.is_cuda()
+        and vllm_config.model_config.architecture
+        in (
+            "Qwen3_5ForCausalLM",
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen3_5MoeForCausalLM",
+            "Qwen3_5MoeForConditionalGeneration",
+        )
+    ):
+        from vllm.models.qwen3_5.nvidia.pcp import Qwen35PCPManager
+
+        cls = Qwen35PCPManager
 
     cls.validate_config(vllm_config, supports_mm_inputs)
 
