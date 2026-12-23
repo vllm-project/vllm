@@ -9,8 +9,10 @@ from collections.abc import Iterable
 
 import pytest
 
+from tests.v1.kv_offload.conftest import elapse_hang_timeout
 from vllm.v1.kv_offload.async_lookup import AsyncLookupManager, LookupPhase
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext, make_offload_key
+from vllm.v1.kv_offload.hang_watchdog import HangWatchdog
 
 
 def _key(i: int) -> OffloadKey:
@@ -34,8 +36,12 @@ class _SignalingQueue(queue.SimpleQueue):
 class InMemoryLookupManager(AsyncLookupManager):
     """Test subclass backed by an in-memory set."""
 
-    def __init__(self, existing_keys: set[OffloadKey] | None = None):
-        super().__init__(tier_type="test")
+    def __init__(
+        self,
+        existing_keys: set[OffloadKey] | None = None,
+        hang_watchdog: HangWatchdog | None = None,
+    ):
+        super().__init__(tier_type="test", hang_watchdog=hang_watchdog)
         self._existing = existing_keys or set()
         self._results_ready = threading.Event()
         self._pending_results = _SignalingQueue()
@@ -713,3 +719,148 @@ class TestAsyncLookupManager:
         # Only the two flushed probes ran: the pending batch was dropped, the
         # in-flight result was ignored, and unknown_key was never probed.
         assert calls == 2
+
+
+_HANG_TIMEOUT_S = 0.25
+
+
+class _BlockingProbe:
+    """Blocks the worker inside batch_lookup until released, like a probe on
+    a hung mount."""
+
+    def __init__(self, mgr: InMemoryLookupManager, monkeypatch: pytest.MonkeyPatch):
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self._batch_lookup = mgr.batch_lookup
+        monkeypatch.setattr(mgr, "batch_lookup", self)
+
+    def __call__(self, keys):
+        self.started.set()
+        if not self.release.wait(timeout=10):
+            raise TimeoutError("Test did not release the blocked probe")
+        return self._batch_lookup(keys)
+
+
+class TestHungStorage:
+    def test_stalled_storage_misses_in_flight_and_new_lookups(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        blocked_key, new_key = _key(1), _key(2)
+        watchdog = HangWatchdog("test storage", _HANG_TIMEOUT_S)
+        mgr = InMemoryLookupManager({blocked_key, new_key}, watchdog)
+        probe = _BlockingProbe(mgr, monkeypatch)
+        try:
+            assert mgr.lookup([blocked_key], _ctx("a")) == [None]
+            mgr.flush()
+            assert probe.started.wait(timeout=5)
+            # Within the timeout the request keeps retrying.
+            mgr.flush()
+            assert mgr.lookup([blocked_key], _ctx("a")) == [None]
+
+            elapse_hang_timeout(monkeypatch, _HANG_TIMEOUT_S)
+            mgr.flush()
+            assert watchdog.stalled
+            # The retry of the in-flight key and a key never seen both miss,
+            # and nothing more is queued behind the blocked probe.
+            assert mgr.lookup([blocked_key], _ctx("a")) == [False]
+            assert mgr.lookup([new_key], _ctx("b")) == [False]
+            mgr.flush()
+            assert mgr._lookup_queue.empty()
+
+            # The storage coming back does not put the tier back in service,
+            # and the probe's late result is drained without tripping the
+            # one-result-per-generation assert.
+            probe.release.set()
+            assert mgr._results_ready.wait(timeout=5)
+            mgr.flush()
+            assert mgr.lookup([blocked_key], _ctx("a")) == [False]
+        finally:
+            probe.release.set()
+            mgr.shutdown()
+
+        assert mgr.batch_lookup_calls == 1
+
+    def test_stall_seen_by_another_component_misses_lookups(self):
+        key = _key(1)
+        watchdog = HangWatchdog("test storage", _HANG_TIMEOUT_S)
+        mgr = InMemoryLookupManager({key}, watchdog)
+        try:
+            watchdog.mark_stalled("test")
+            assert mgr.lookup([key], _ctx()) == [False]
+            mgr.flush()
+        finally:
+            mgr.shutdown()
+
+        assert mgr.batch_lookup_calls == 0
+
+    def test_lookups_that_keep_completing_do_not_stall(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        key, later_key = _key(1), _key(2)
+        watchdog = HangWatchdog("test storage", _HANG_TIMEOUT_S)
+        mgr = InMemoryLookupManager({key, later_key}, watchdog)
+        try:
+            assert mgr.lookup([key], _ctx()) == [None]
+            mgr.flush()
+            assert mgr._results_ready.wait(timeout=5)
+            mgr._results_ready.clear()
+            assert mgr.lookup([key], _ctx()) == [True]
+
+            # An idle stretch longer than the timeout is not a stall.
+            elapse_hang_timeout(monkeypatch, _HANG_TIMEOUT_S)
+            mgr.flush()
+            assert mgr.lookup([later_key], _ctx()) == [None]
+            mgr.flush()
+            assert mgr._results_ready.wait(timeout=5)
+            assert mgr.lookup([later_key], _ctx()) == [True]
+            assert not watchdog.stalled
+        finally:
+            mgr.shutdown()
+
+    def test_reset_does_not_leave_discarded_probes_outstanding(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Probes discarded by reset() never post a result. Counting them as
+        outstanding would take healthy storage out of service."""
+        watchdog = HangWatchdog("test storage", _HANG_TIMEOUT_S)
+        mgr = InMemoryLookupManager({_key(1), _key(2)}, watchdog)
+        probe = _BlockingProbe(mgr, monkeypatch)
+        try:
+            assert mgr.lookup([_key(1)], _ctx("a")) == [None]
+            mgr.flush()
+            assert probe.started.wait(timeout=5)
+            # Queued behind the running probe, then discarded.
+            assert mgr.lookup([_key(2)], _ctx("b")) == [None]
+            mgr.flush()
+            mgr.reset()
+
+            probe.release.set()
+            assert mgr._results_ready.wait(timeout=5)
+            mgr.flush()
+            elapse_hang_timeout(monkeypatch, _HANG_TIMEOUT_S)
+            mgr.flush()
+            assert not watchdog.stalled
+        finally:
+            probe.release.set()
+            mgr.shutdown()
+
+    def test_shutdown_leaves_blocked_worker_behind(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        key = _key(1)
+        watchdog = HangWatchdog("test storage", _HANG_TIMEOUT_S)
+        mgr = InMemoryLookupManager({key}, watchdog)
+        probe = _BlockingProbe(mgr, monkeypatch)
+        try:
+            assert mgr.lookup([key], _ctx()) == [None]
+            mgr.flush()
+            assert probe.started.wait(timeout=5)
+
+            # Returns although the worker cannot be joined.
+            mgr.shutdown()
+            assert mgr._thread.is_alive()
+            assert watchdog.stalled
+            assert mgr.lookup([key], _ctx()) == [False]
+        finally:
+            probe.release.set()
+            mgr._thread.join(timeout=5)
