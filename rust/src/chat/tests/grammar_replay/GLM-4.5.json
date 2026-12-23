@@ -24,7 +24,8 @@
                   {
                     "type": "any_tokens",
                     "exclude_tokens": [
-                      "</think>"
+                      "</think>",
+                      "<tool_call>"
                     ],
                     "max_tokens": null
                   },
