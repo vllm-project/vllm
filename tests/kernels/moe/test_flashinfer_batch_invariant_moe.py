@@ -974,3 +974,129 @@ def test_flashinfer_batch_invariant_weights_already_processed(kind: str, dist_in
         routed.quant_method.moe_kernel, routed, a, topk_weights, topk_ids
     )
     assert torch.equal(actual, expected)
+
+
+@torch.inference_mode()
+def test_flashinfer_batch_invariant_sm107_mxfp8_align_and_untied_nvfp4(
+    monkeypatch, dist_init
+):
+    """Covers SM107 `mxfp4w8a_k64` admission across all supported schemes,
+    32-aligned `MXFP8` (`I=192`, not a multiple of 128), and untied `[E, 2]`
+    `w13_scale_2` rescaling in `prepare_nvfp4_moe_layer_for_flashinfer_bi`."""
+    from flashinfer.batch_invariant.quantization.layout import unswizzle_sf
+    from flashinfer.fused_moe import BatchInvariantFp4Config, QuantConfig, QuantFormat
+
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_batch_invariant_moe import (  # noqa: E501
+        _SUPPORTED_QUANT_SCHEMES,
+        prepare_nvfp4_moe_layer_for_flashinfer_bi,
+    )
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEActivationFormat,
+    )
+    from vllm.platforms import current_platform
+    from vllm.platforms.interface import DeviceCapability
+
+    # 1. Every supported quant scheme must pass `is_supported_config` on SM100/103/107.
+    cfg = _make_moe_config(8, 2, 512, 256)
+    with monkeypatch.context() as mp:
+        for major, minor in ((10, 0), (10, 3), (10, 7)):
+            mp.setattr(
+                current_platform,
+                "get_device_capability",
+                lambda maj=major, min_=minor: DeviceCapability(major=maj, minor=min_),
+            )
+            for w_key, a_key in _SUPPORTED_QUANT_SCHEMES:
+                ok, reason = FlashInferBatchInvariantExperts.is_supported_config(
+                    FlashInferBatchInvariantExperts,
+                    cfg,
+                    w_key,
+                    a_key,
+                    FusedMoEActivationFormat.Standard,
+                )
+                assert ok, f"sm{major}{minor} ({w_key}, {a_key}) failed: {reason}"
+
+    # 2. MXFP8 accepts 32-aligned `intermediate_size=192` (`192 % 128 != 0`).
+    set_random_seed(89)
+    m, n192, k, e, topk = 19, 192, 512, 8, 2
+    a, w13, w2, topk_weights, topk_ids = _random_moe_inputs(
+        m, n192, k, e, topk, MoEActivation.SILU
+    )
+    cfg_192 = _make_moe_config(e, topk, k, n192)
+    ref_192 = _reference(cfg_192, a, w13, w2, topk_weights, topk_ids)
+    kern_192, stub_192 = _build_quant_kernel("mxfp8", cfg_192, w13, w2)
+    out_192 = _run_kernel(kern_192, stub_192, a, topk_weights, topk_ids)
+    torch.testing.assert_close(out_192.float(), ref_192, atol=1e-1, rtol=1e-1)
+    sub_192 = _run_kernel(
+        kern_192, stub_192, a[:5].contiguous(), topk_weights[:5], topk_ids[:5]
+    )
+    assert torch.equal(out_192[:5], sub_192)
+
+    # 3. Untied `[E, 2]` `w13_scale_2` is rescaled cleanly without flattening to `2*E`.
+    n = 256
+    a2, w13_2, w2_2, tw2, ti2 = _random_moe_inputs(m, n, k, e, topk, MoEActivation.SILU)
+    w13_up_gate = torch.cat([w13_2[:, n:], w13_2[:, :n]], dim=1).contiguous()
+    rv = BatchInvariantFp4Config.prepare_weights(
+        w13_up_gate,
+        w2_2,
+        quant=QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4),
+    )
+
+    def deinterleave(t: torch.Tensor) -> torch.Tensor:
+        v = t.view(e, n // 8, 2, 8, -1)
+        return torch.cat(
+            [v[:, :, 1].reshape(e, n, -1), v[:, :, 0].reshape(e, n, -1)], dim=1
+        ).contiguous()
+
+    s1_lin = deinterleave(
+        torch.stack(
+            [
+                unswizzle_sf(rv["gemm1_weights_scale"][i], 2 * n, k, 16, "128x4")
+                for i in range(e)
+            ]
+        )
+    )
+    s2_lin = torch.stack(
+        [
+            unswizzle_sf(rv["gemm2_weights_scale"][i], k, n, 16, "128x4")
+            for i in range(e)
+        ]
+    )
+    # Halve gate block scales and double gate global scale (`2 * 0.5 == 1`).
+    s1_untied = s1_lin.clone()
+    s1_untied[:, :n] = (
+        (s1_untied[:, :n].view(torch.float8_e4m3fn).float() * 0.5)
+        .to(torch.float8_e4m3fn)
+        .view(s1_untied.dtype)
+    )
+    g1_base = rv["gemm1_alpha"]
+    g1_untied = torch.stack([g1_base * 2.0, g1_base], dim=1).contiguous()
+    ref_u = _reference(cfg, a2, w13_2, w2_2, tw2, ti2)
+    kern_u, lyr_u = _build_quant_kernel("nvfp4_per_token", cfg, w13_2, w2_2)
+    w13_p, s1_p, g1_p, _, w2_p, s2_p, g2_p, _ = (
+        prepare_nvfp4_moe_layer_for_flashinfer_bi(
+            layer=lyr_u,
+            w13=deinterleave(rv["gemm1_weights"]),
+            w13_scale=s1_untied.view(torch.float8_e4m3fn),
+            w13_scale_2=g1_untied,
+            a13_scale=None,
+            w2=rv["gemm2_weights"].clone(),
+            w2_scale=s2_lin.view(torch.float8_e4m3fn),
+            w2_scale_2=rv["gemm2_alpha"].clone(),
+            a2_scale=None,
+            is_act_and_mul=True,
+        )
+    )
+    assert g1_p.shape == (e,) and g2_p.shape == (e,)
+    assert not torch.equal(s1_untied, s1_lin)  # caller's tensor not mutated in-place
+    lyr_u.w13_weight.data.view(torch.uint8).copy_(w13_p.view(torch.uint8))
+    lyr_u.w13_weight_scale.data.copy_(s1_p)
+    lyr_u.w13_weight_scale_2.data.copy_(g1_p)
+    lyr_u.w2_weight.data.view(torch.uint8).copy_(w2_p.view(torch.uint8))
+    lyr_u.w2_weight_scale.data.copy_(s2_p)
+    lyr_u.w2_weight_scale_2.data.copy_(g2_p)
+    torch.testing.assert_close(
+        _run_kernel(kern_u, lyr_u, a2, tw2, ti2).float(),
+        ref_u,
+        atol=2.5e-1,
+        rtol=2.5e-1,
+    )

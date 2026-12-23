@@ -277,11 +277,6 @@ def _check_static_shape_078(
         from flashinfer.fused_moe.batch_invariant.api_mxfp8 import check_shape_mxfp8
 
         check_shape_mxfp8(h, inter, e, k, gated=gated)
-        if arch != 107 and (h % 128 or inter % 128):
-            raise ValueError(
-                "MXFP8 batch-invariant MoE on SM100/SM103 requires hidden_dim "
-                f"and intermediate_size multiples of 128, got ({h}, {inter})"
-            )
         return
     from flashinfer.fused_moe.batch_invariant.api_fp4 import (
         MXFP4,
@@ -296,7 +291,7 @@ def _check_static_shape_078(
         check_shape_fp4(MXFP4, h, inter, e, k, gated=gated)
     else:
         assert mode == "mxfp4_mxfp8", mode
-        in_fmt = "mxfp8_k64" if arch == 107 else "mxfp4w8a"
+        in_fmt = "mxfp4w8a_k64" if arch == 107 else "mxfp4w8a"
         check_shape_fp4(MXFP4W8A, h, inter, e, k, gated=gated, in_fmt=in_fmt)
 
 
@@ -376,6 +371,25 @@ def prepare_nvfp4_moe_layer_for_flashinfer_bi(
     _zero_gated_padding(layer.moe_config, w13, w2)
     w13_u8 = w13.data.view(torch.uint8)
     w13_s = w13_scale.data
+    g1_raw = w13_scale_2.to(dtype=torch.float32, device=w13.device)
+    if is_act_and_mul and g1_raw.ndim == 2 and g1_raw.shape[1] == 2:
+        shared = g1_raw.max(dim=1).values
+        if not torch.equal(g1_raw[:, 0], g1_raw[:, 1]):
+            inter = w13_s.shape[1] // 2
+            ratios = (g1_raw / shared.clamp_min(1e-30).unsqueeze(1)).repeat_interleave(
+                inter, dim=1
+            )
+            w13_s = (
+                (w13_s.view(torch.float8_e4m3fn).float() * ratios.unsqueeze(-1))
+                .to(torch.float8_e4m3fn)
+                .view(w13_s.dtype)
+            )
+        g1 = shared.contiguous()
+    else:
+        g1 = g1_raw.reshape(-1)
+        if g1.numel() == 1:
+            g1 = g1.expand(num_experts)
+        g1 = g1.contiguous()
     if is_act_and_mul:
         w13_u8.copy_(swap_w13_to_w31(w13_u8))
         w13_s = swap_w13_to_w31(w13_s).contiguous()
@@ -385,10 +399,6 @@ def prepare_nvfp4_moe_layer_for_flashinfer_bi(
     w2_u8 = w2.data.view(torch.uint8).contiguous()
     w2_s = w2_scale.data.contiguous()
 
-    g1 = w13_scale_2.to(dtype=torch.float32, device=w13.device).reshape(-1)
-    if g1.numel() == 1:
-        g1 = g1.expand(num_experts)
-    g1 = g1.contiguous()
     g2 = w2_scale_2.to(dtype=torch.float32, device=w13.device).reshape(-1)
     if g2.numel() == 1:
         g2 = g2.expand(num_experts)
