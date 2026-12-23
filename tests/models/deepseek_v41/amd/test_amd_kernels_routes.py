@@ -397,6 +397,36 @@ def test_lm_head_matches_logits_processor(vllm_config):
     assert akr_draft.lm_head_logits(processor, head, x[:64]) is None
 
 
+def test_draft_lm_head_matches_logits_processor(vllm_config):
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.models.deepseek_v41.amd import akr_draft
+
+    weight = torch.randn(129280, H, device="cuda", dtype=torch.bfloat16) * 0.02
+    head = types.SimpleNamespace(weight=weight, tp_size=1)
+    akr_draft._post_load_draft_lm_head(head)
+    norm = RMSNorm(H, eps=1e-6).cuda().to(torch.bfloat16)
+    norm.weight.data.normal_(1.0, 0.1)
+    model = types.SimpleNamespace(
+        lm_head=head,
+        logits_processor=LogitsProcessor(129280),
+        model=types.SimpleNamespace(norm=norm, tail_normed=False),
+    )
+    for m in (5, 64, 360, 1024):
+        x = torch.randn(m, H, device="cuda", dtype=torch.bfloat16) * 4
+        out = akr_draft.draft_lm_head_logits(model, x)
+        assert out is not None and out.shape == (m, 129280)
+        assert cos(out, norm(x) @ weight.T) > 0.999
+    x = torch.randn(360, H, device="cuda", dtype=torch.bfloat16)
+    _check_replay(
+        lambda: akr_draft.draft_lm_head_logits(model, x),
+        lambda: x.copy_(torch.randn_like(x)),
+    )
+    # the forward already applied the head norm: stock path
+    model.model.tail_normed = True
+    assert akr_draft.draft_lm_head_logits(model, x) is None
+
+
 def _eplb_experts(vllm_config):
     """MegaMoE experts of a 384-expert layer with 8 redundant slots, for the
     EPLB tables the router reads (their weights are never used)."""

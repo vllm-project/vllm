@@ -68,6 +68,7 @@ route and amd-kernels entry.
 | `mhc_wo_b` | `wo_b` with the attention post-mix as epilogue | 1-64 | `mhc_seam`, `wo_a` |
 | `mhc_ffn` | shared-expert down + routed add with the FFN post-mix as epilogue | 1-192 | `mhc_seam`, `shared_expert` |
 | `lm_head` | bf16 `lm_head` GEMM | 113-128, 496-512 | |
+| `draft_lm_head` | with `draft_lm_head_mxfp8`: DSpark draft head norm + MXFP8 quant in one launch, then the `lm_head` GEMM on an MXFP8 copy of the shared head | 1-1024 | |
 | `main_proj` | DSpark draft input projection (MXFP8) | 640-1024 | |
 | `draft_router` | DSpark draft router (128 experts, top 3) | 1-1024 | |
 | `markov` | DSpark's sequential Markov draft steps in one launch | 1-160 requests | |
@@ -83,6 +84,7 @@ shared expert after the routed experts on one stream.
 | `enabled` | `true` | Use the routes where `amd-kernels` is installed and the shapes fit. |
 | `serving_transient_gib` | `null` | Torch memory growth (GiB) the KV cache sizing keeps free for serving transients while routes are on, when the extensible KV cache is off (e.g. with a KV connector such as UMBP); the extensible KV cache measures this growth after warmup instead. `null` takes the largest a model with routes on declares (DeepSeek-V4.1: 20). |
 | `disabled_routes` | `[]` | Routes that keep the stock kernels. A route whose prerequisite is disabled is off too. |
+| `draft_lm_head_mxfp8` | `false` | DeepSeek-V4.1 with DSpark: an MXFP8 copy of the shared `lm_head` (+0.66 GiB per GPU) for the draft's logits (`draft_lm_head`); the target verifies with its bf16 head, so only the acceptance length can change. |
 | `indexer_max_ctx` | `0` | Longest indexer row (compressed entries) the `indexer` kernel is sized for; 0 derives it from `--max-model-len` and each layer's compress ratio. A layer whose bound exceeds the kernel's limit stays on the stock indexer. |
 | `ergo_replicated_vocab_table` | `false` | Ergo: keep the whole fp32 vocabulary table on every rank (+7.5 GiB per GPU at TP8) for `ergo_vocab_embed`. |
 | `ergo_attn_proj_dual_weights` | `false` | Ergo: keep the row-major `wqkv` / `wo` next to the packed copies of `attn_qkv_fused` / `attn_wo_skinny` (+2.4 GiB per GPU at TP8). Off: weights are packed in place; `wo` rows above the skinny kernel's range run AITER's preshuffled-weight GEMM on them, `wqkv` rows above 512 unpack into a shared scratch. |

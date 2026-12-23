@@ -442,6 +442,11 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         """Base logits U_k = lm_head(norm(head_hidden))."""
         # On gfx942 with --monokernel, the 5 rows of one request take the
         # torch GEMM instead of wvSplitK (ops/draft_lm_head.py).
+        # amd_kernels route `draft_lm_head` (norm.rmsnorm_mxfp8 + gemm.mxfp8_gemm),
+        # on the MXFP8 copy of the target's head
+        logits = akr_draft.draft_lm_head_logits(self, hidden_states)
+        if logits is not None:
+            return logits
         normed = self.model.head_norm(hidden_states)
         # amd_kernels route `lm_head` (gemm.bf16_gemm), on the target's head
         logits = akr_draft.lm_head_logits(self.logits_processor, self.lm_head, normed)

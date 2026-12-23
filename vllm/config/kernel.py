@@ -353,6 +353,13 @@ class AmdKernelsConfig:
     compress ratio; a layer whose bound exceeds the kernel's limit stays on the
     stock indexer."""
 
+    draft_lm_head_mxfp8: bool = False
+    """DeepSeek-V4.1 `draft_lm_head` route: the DSpark draft computes its
+    logits on an MXFP8 copy of the lm_head it shares with the target (+0.66 GiB
+    per GPU), with the head norm and the activation quant in one launch. The
+    target verifies with its own bf16 head, so only the acceptance length can
+    change."""
+
     ergo_replicated_vocab_table: bool = False
     """Ergo `ergo_vocab_embed` route: keep the whole fp32 vocabulary table on
     every rank (+7.5 GiB per GPU at TP8) so that the embedding lookup and the
