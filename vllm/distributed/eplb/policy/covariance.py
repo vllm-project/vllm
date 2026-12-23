@@ -18,10 +18,8 @@ _DEFAULT_TILE_M = 32
 
 @dataclass(slots=True)
 class CovarianceEplbStats(EplbStats):
-    """Per-layer statistics for covariance planning."""
-
     expert_load_gram: torch.Tensor
-    active_steps: torch.Tensor
+    threshold: torch.Tensor
 
 
 def _sum_layer_shards(window: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
@@ -35,11 +33,8 @@ def _sum_layer_shards(window: torch.Tensor, group: dist.ProcessGroup) -> torch.T
     dist.all_to_all_single(
         received, torch.cat(shards), input_split_sizes=sizes, group=group
     )
-    return (
-        received.unflatten(0, (ranks, local))
-        .sum(dim=0, dtype=window.dtype)
-        .transpose(0, 1)
-    )
+    received = received.unflatten(0, (ranks, local))
+    return received.sum(0, dtype=window.dtype).transpose(0, 1)
 
 
 def gather_layer_shards(
@@ -52,9 +47,8 @@ def gather_layer_shards(
     padded[: len(values)] = values
     gathered = values.new_empty((ranks * rows, values.shape[1]))
     dist.all_gather_single(gathered, padded, group=group)
-    return (
-        gathered.unflatten(0, (ranks, rows)).transpose(0, 1).flatten(0, 1)[:num_layers]
-    )
+    by_rank = gathered.unflatten(0, (ranks, rows))
+    return by_rank.transpose(0, 1).flatten(0, 1)[:num_layers]
 
 
 def _load_gram(
@@ -67,9 +61,7 @@ def _load_gram(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Encode step-weighted variance for any placement as a single Gram per layer."""
     # Deduplicate TP observations before rounding to occupied tiles.
-    copies = (
-        window.new_tensor(route_copies[owned]).view(1, -1, 1) if route_copies else 1
-    )
+    copies = window.new_tensor(route_copies[owned])[:, None] if route_copies else 1
     if tile_m == 1:
         cost = window.float() / copies
     else:
@@ -84,12 +76,17 @@ def _load_gram(
         padded[:, owned] = step_tot
         layer_tot = padded.sum(dim=0)[owned]
 
-    active_steps = (step_tot > 0).sum(dim=0).clamp_min_(1)
     cost.mul_(torch.rsqrt(step_tot.clamp_min(1.0)).unsqueeze(-1))
     features = cost.transpose(0, 1).contiguous()
     gram = torch.bmm(features.transpose(1, 2), features)
     gram.mul_((num_gpus**2 / layer_tot.clamp_min(1.0))[:, None, None])
-    return (gram + gram.transpose(1, 2)).mul_(0.5), active_steps
+    # A pair's cost delta contributes 2 / num_gpus times as much to variance.
+    steps = (step_tot > 0).sum(0).clamp_min_(1).tolist()
+    experts = window.size(2)
+    gains = [-0.5 * num_gpus * (2.0 / (experts * math.sqrt(n))) for n in steps]
+    return (gram + gram.transpose(1, 2)).mul_(0.5), gram.new_tensor(
+        gains, dtype=torch.float64
+    )
 
 
 class CovarianceWindowPlanner:
@@ -136,24 +133,13 @@ class CovarianceWindowPlanner:
         if not shard:
             dist.all_reduce(logical, group=group)
         load = logical.sum(dim=0, dtype=torch.int64)
-        gram, steps = _load_gram(
-            logical,
-            ctx.num_gpus,
-            ctx.tile_m or _DEFAULT_TILE_M,
-            len(old_map_cpu),
-            owned,
-            ctx.route_copies,
+        tile = ctx.tile_m or _DEFAULT_TILE_M
+        inputs = _load_gram(
+            logical, ctx.num_gpus, tile, len(old_map_cpu), owned, ctx.route_copies
         )
         del logical
-
         stats = CovarianceEplbStats(
-            load,
-            ctx.num_replicas,
-            ctx.num_groups,
-            ctx.num_nodes,
-            ctx.num_gpus,
-            gram,
-            steps,
+            load, ctx.num_replicas, ctx.num_groups, ctx.num_nodes, ctx.num_gpus, *inputs
         )
         if not shard:
             return WindowPlan(solve(stats, old), load)
@@ -168,9 +154,7 @@ class CovarianceWindowPlanner:
             # Even a closing child must let peers finish the gather.
             error = exc
             local = torch.full_like(old, -1)
-        full = gather_layer_shards(
-            torch.cat((local, load), dim=1), len(old_map_cpu), group
-        )
+        full = gather_layer_shards(torch.cat((local, load), 1), len(old_map_cpu), group)
         if error is not None:
             raise error
         if (full[: group.size(), 0] < 0).any():
@@ -180,11 +164,10 @@ class CovarianceWindowPlanner:
 
 
 def _solve_layer(
-    gram: np.ndarray,
-    old: np.ndarray,
-    num_ranks: int,
-    active_steps: int,
+    gram: np.ndarray, old: np.ndarray, num_ranks: int, threshold: float
 ) -> np.ndarray:
+    if not (math.isfinite(threshold) and threshold < 0):
+        return old.copy()
     num_experts = len(old)
     rank = np.empty(num_experts, dtype=np.int64)
     rank[old] = np.arange(num_experts) // (num_experts // num_ranks)
@@ -195,13 +178,11 @@ def _solve_layer(
     for r in range(num_ranks):
         cost[:, r] = off_diag[:, rank == r].sum(axis=1)
 
-    # A pair's cost delta contributes 2 / num_ranks times as much to variance.
-    swap_thresh = 2.0 / (num_experts * math.sqrt(active_steps))
-    threshold = min(-0.5 * num_ranks * swap_thresh, -1e-7)
     # Keep Numba out of startup for policies that never swap experts.
     from .covariance_swap import swap_experts
 
-    best = swap_experts(off_diag, cost, rank.copy(), num_experts // 2, threshold)
+    cutoff = min(threshold, -1e-7)
+    best = swap_experts(off_diag, cost, rank.copy(), num_experts // 2, cutoff)
     moved = best != rank
     # Leave stationary experts in their slots and fill vacancies in logical ID order.
     incoming = np.flatnonzero(moved)
@@ -226,22 +207,18 @@ class CovarianceEplbPolicy(AbstractEplbPolicy):
         stats: EplbStats,
         old_global_expert_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        indices = old_global_expert_indices
         if (
             not isinstance(stats, CovarianceEplbStats)
-            or old_global_expert_indices is None
-            or (old_global_expert_indices < 0).any()
+            or indices is None
+            or (indices < 0).any()
         ):
-            return DefaultEplbPolicy().rebalance_experts(
-                stats, old_global_expert_indices
-            )
+            return DefaultEplbPolicy().rebalance_experts(stats, indices)
 
-        old = old_global_expert_indices.numpy()
+        old = indices.numpy()
         result = np.empty_like(old)
         for layer, gram in enumerate(stats.expert_load_gram.numpy()):
             result[layer] = _solve_layer(
-                gram,
-                old[layer],
-                stats.num_gpus,
-                int(stats.active_steps[layer]),
+                gram, old[layer], stats.num_gpus, float(stats.threshold[layer])
             )
         return torch.from_numpy(result)

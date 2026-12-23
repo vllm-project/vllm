@@ -12,10 +12,7 @@ import numpy as np
 import torch
 from torch.distributed import ProcessGroup, all_gather
 
-from vllm.distributed.eplb.eplb_communicator import (
-    EplbCommunicator,
-    ce_copy_d2d,
-)
+from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent, device_stream
 from vllm.distributed.eplb.migration_scheduler import (
     MigrationFlow,
@@ -72,6 +69,7 @@ class PackedTransfer:
     logical_to_physical: torch.Tensor
     indices: torch.Tensor | None = None
     scatter: Sequence[Callable | None] = ()
+    copy_d2d: Callable[[int, int, int, int], None] | None = None
 
     def commit(
         self,
@@ -95,9 +93,10 @@ class PackedTransfer:
             if not n:
                 continue
             if item.contiguous:
+                assert self.copy_d2d is not None
                 for ptr, src in zip(item.pointers, buffer):
                     size = src.nbytes // src.shape[0]
-                    ce_copy_d2d(
+                    self.copy_d2d(
                         ptr + item.dst_rows[0] * size,
                         src.data_ptr() + item.buf_rows[0] * size,
                         n * size,
@@ -150,23 +149,23 @@ def plan_packed_transfer(
     physical = new_map[start:end]
     logical = physical.argsort(dim=1)
     if PIN_MEMORY:
-        physical, logical = physical.pin_memory(), logical.pin_memory()
+        physical, logical = physical.contiguous().pin_memory(), logical.pin_memory()
     return PackedTransfer(layers, sends, physical, logical)
 
 
 @dataclass(slots=True)
 class AsyncEplbLayerResult:
-    """The result of one completed async EPLB layer transfer."""
+    """The result of one completed async EPLB buffer transfer."""
 
     layer_idx: int
-    """Index of the MoE layer that was transferred."""
+    """Index of the last MoE layer covered by this transfer."""
     new_physical_to_logical_map: torch.Tensor
     """
-    New physical→logical mapping for layers_idx, on CPU.
+    New physical→logical mapping for layer_idx, on CPU.
     Shape: (num_physical_experts)
     """
     transfer_metadata: TransferMetadata | PackedTransfer
-    """Metadata describing what was received during transfer_layer."""
+    """Packed transfers include both maps for the entire batch."""
     consumed_event: CpuGpuEvent
     """
     Event used to synchronize access to the intermediate buffer. The async worker calls

@@ -74,8 +74,6 @@ class WindowPlan:
 
 
 class WindowPlanner(Protocol):
-    """Prepare per-step inputs in the parent and delegate the CPU solve."""
-
     def supports(self, ctx: WindowContext) -> bool: ...
 
     def plan(
@@ -86,9 +84,7 @@ class WindowPlanner(Protocol):
         ctx: WindowContext,
         group: torch.distributed.ProcessGroup,
         solve: Callable[[EplbStats, torch.Tensor], torch.Tensor],
-    ) -> WindowPlan | None:
-        """Return None on coordinated cancellation, including a failed peer."""
-        ...
+    ) -> WindowPlan | None: ...
 
 
 class AbstractEplbPolicy(ABC):
@@ -102,7 +98,7 @@ class AbstractEplbPolicy(ABC):
     platform gate is applied on top."""
 
     def preserves_single_replica_permutation(self, ctx: WindowContext) -> bool:
-        """Whether window plans for this context permute one copy of each expert."""
+        """Whether window plans permute exactly one copy of each expert."""
         return False
 
     @abstractmethod

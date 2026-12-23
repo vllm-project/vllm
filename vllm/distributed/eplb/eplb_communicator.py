@@ -816,19 +816,6 @@ class PyNcclEplbCommunicator(EplbCommunicator):
             self._group_started = False
 
 
-if current_platform.is_cuda():
-    from cuda.bindings import runtime as cudart
-
-    _D2D = cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice
-
-
-def ce_copy_d2d(dst: int, src: int, size: int, stream: int) -> None:
-    """Enqueue a byte range from matching contiguous expert tensors."""
-    (err,) = cudart.cudaMemcpyAsync(dst, src, size, _D2D, stream)
-    if int(err) != 0:
-        raise RuntimeError(f"EPLB cudaMemcpyAsync failed: {err}")
-
-
 class SymmMemEplbCommunicator(EplbCommunicator):
     """Push expert rows into peers' receive buffers over symmetric memory.
 
@@ -947,12 +934,14 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         if num_nodes != 1:
             return
 
+        slots = self._buffer[0].shape[0]
         valid = all(
             len(layer) == len(self._buffer)
             and all(
                 w.is_contiguous()
                 and w.device == b.device
                 and w.shape == b.shape
+                and w.shape[0] == slots
                 and w.dtype == b.dtype
                 for w, b in zip(layer, self._buffer)
             )
@@ -963,20 +952,33 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         if invalid.item():
             return
 
-        slots = self._buffer[0].shape[0]
+        from cuda.bindings import runtime as cudart
+
+        kind = cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice
+
+        def copy_d2d(dst: int, src: int, size: int, stream: int) -> None:
+            (err,) = cudart.cudaMemcpyAsync(dst, src, size, kind, stream)
+            if int(err) != 0:
+                raise RuntimeError(f"EPLB cudaMemcpyAsync failed: {err}")
+
+        self._copy_d2d = copy_d2d
         self.packed_indices = torch.empty(
             2 * slots, dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
         )
         self.row_bytes = [t.nbytes // slots for t in self._buffer]
         self._peer_ptrs = [[t.data_ptr() for t in peer] for peer in self._peer_buffers]
         self.scatter: list[Callable | None] = [None] * len(self._buffer)
-        if has_cutedsl() and current_platform.has_device_capability(90):
-            from ._packed_scatter import compile_scatter
-
+        if current_platform.has_device_capability(90):
             for i, width in enumerate(self.row_bytes):
-                if width % 4096 == 0 and all(
-                    layer[i].data_ptr() % 16 == 0 for layer in expert_weights
+                if (
+                    width > 0
+                    and width % 4096 == 0
+                    and self._buffer[i].data_ptr() % 16 == 0
+                    and all(layer[i].data_ptr() % 16 == 0 for layer in expert_weights)
+                    and has_cutedsl()
                 ):
+                    from ._packed_scatter import compile_scatter
+
                     self.scatter[i] = compile_scatter(slots, width // 4)
         self.supports_packed = True
 
@@ -986,6 +988,7 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         """Land local cycles and peer rows before any rank starts its commit."""
         if not plan.packed_layers:
             return
+        plan.copy_d2d = self._copy_d2d
         rows = []
         for layer, item in plan.packed_layers.items():
             item.pointers = [w.data_ptr() for w in expert_weights[layer]]
@@ -1005,7 +1008,7 @@ class SymmMemEplbCommunicator(EplbCommunicator):
             for layer, src, peer, row in plan.sends:
                 ptrs = plan.packed_layers[layer].pointers
                 for d, s, n in zip(self._peer_ptrs[peer], ptrs, self.row_bytes):
-                    ce_copy_d2d(d + row * n, s + src * n, n, stream)
+                    self._copy_d2d(d + row * n, s + src * n, n, stream)
             self._barrier()
 
     def _barrier(self) -> None:

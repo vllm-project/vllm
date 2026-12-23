@@ -19,6 +19,7 @@ from transformers import LlamaConfig
 import vllm.config.parallel as parallel_config_module
 from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.parallel import EPLBConfig
+from vllm.config.utils import hash_config_cached
 from vllm.distributed import (
     cleanup_dist_env_and_memory,
     init_distributed_environment,
@@ -42,11 +43,7 @@ from vllm.distributed.eplb.policy_process import (
     EplbPolicyProcess,
     EplbPolicyProcessError,
 )
-from vllm.distributed.eplb.rebalance_execute import (
-    AsyncEplbLayerResult,
-    plan_packed_transfer,
-    transfer_layer,
-)
+from vllm.distributed.eplb.rebalance_execute import AsyncEplbLayerResult, transfer_layer
 from vllm.distributed.parallel_state import get_ep_group, get_eplb_group
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform, PlatformEnum
@@ -207,15 +204,12 @@ def cpu_group(tmp_path):
 class _ExpertModel(torch.nn.Module):
     """Small real expert weight owner for control-plane and transfer checks."""
 
-    def __init__(self):
+    def __init__(self, num_local):
         super().__init__()
         self.weight = torch.nn.Parameter(
-            torch.arange(16).reshape(4, 2, 2).float(), False
+            torch.arange(4 * num_local).reshape(num_local, 2, 2).float(), False
         )
         self.expert_weights = [[self.weight]]
-        self.num_moe_layers = 1
-        self.num_logical_experts = 4
-        self.num_physical_experts = 4
         self.num_expert_groups = 1
 
 
@@ -235,8 +229,8 @@ class _ModelState(EplbModelState):
         self.committed_layers.append(layer)
         self.committed_maps.append(self.physical_to_logical_map.clone())
 
-    def _commit_eplb_maps(self, target):
-        super()._commit_eplb_maps(target)
+    def _commit_eplb_maps(self, new_physical_to_logical_map):
+        super()._commit_eplb_maps(new_physical_to_logical_map)
         self.committed_layers.extend(range(self.model.num_moe_layers))
         self.committed_maps.append(self.physical_to_logical_map.clone())
 
@@ -252,11 +246,15 @@ class _State(EplbState):
         return self.selected_policy
 
 
-def _make_model_state(cpu_group, mapping):
-    model = _ExpertModel()
+def _make_model_state(cpu_group, mapping, window_size=4):
+    model = _ExpertModel(mapping.size(1) // cpu_group.size())
+    model.num_moe_layers = len(mapping)
+    for _ in range(1, len(mapping)):
+        model.expert_weights.append([model.weight.detach().clone()])
     model.num_logical_experts = int(mapping.max()) + 1
+    model.num_physical_experts = mapping.size(1)
     logical, replicas = compute_logical_maps(mapping, model.num_logical_experts)
-    loads = torch.zeros(1, 4, dtype=torch.int64)
+    loads = torch.zeros_like(mapping)
     return _State.model_state_cls(
         physical_to_logical_map=mapping,
         physical_to_logical_map_buffer=mapping,
@@ -264,7 +262,7 @@ def _make_model_state(cpu_group, mapping):
         logical_replica_count=replicas,
         expert_load_pass=loads,
         expert_load_pass_buffer=loads,
-        expert_load_window=torch.zeros(4, 1, 4, dtype=torch.int64),
+        expert_load_window=loads.new_zeros(window_size, *mapping.shape),
         last_expert_load=torch.ones_like(replicas),
         model_name="expert-test",
         model=model,
@@ -282,9 +280,7 @@ def model_state(cpu_group):
 
 
 @pytest.mark.parametrize("use_async", [False, True])
-def test_policy_receives_extended_stats_without_losing_inputs(
-    model_state, use_async, cpu_group
-):
+def test_policy_receives_extended_stats_without_losing_inputs(model_state, use_async):
     """Custom inputs survive direct calls and async subprocess planning."""
     worker_pid = os.getpid()
 
@@ -311,7 +307,7 @@ def test_policy_receives_extended_stats_without_losing_inputs(
     if use_async:
         model_state.eplb_stats = published_stats
         with closing(EplbPolicyProcess(state.policy)) as state.policy_process:
-            result = run_rebalance_experts(model_state, state, current, None, cpu_group)
+            result = run_rebalance_experts(model_state, state, current, None)
     else:
         result = state.policy.rebalance_experts(published_stats, current)
     default_state = EplbState(ParallelConfig(), torch.device("cpu"))
@@ -358,11 +354,16 @@ def test_async_commit_updates_maps_before_buffer_acknowledgement(
         assert result.consumed_event._recorded.is_set()
 
 
+@pytest.fixture
+def covariance_policy():
+    return CovarianceEplbPolicy()
+
+
 @pytest.fixture(params=[False, True], ids=["sync", "async"])
-def covariance_state(cpu_group, monkeypatch, request):
+def covariance_state(cpu_group, monkeypatch, request, covariance_policy):
     # CPU has no device event implementation. Keep the real host handoff.
     monkeypatch.setattr(torch, "Event", MagicMock())
-    state = _State(CovarianceEplbPolicy())
+    state = _State(covariance_policy)
     state.is_async = request.param
     state.expert_load_window_size = 4
     state.expert_rearrangement_step_interval = 2
@@ -376,27 +377,6 @@ def covariance_state(cpu_group, monkeypatch, request):
         yield state
     finally:
         state.stop_async_loop()
-
-
-def test_covariance_publishes_logical_load_without_moves(covariance_state, cpu_group):
-    state = covariance_state
-    model = _make_model_state(cpu_group, torch.tensor([[2, 0, 3, 1]]))
-    state.model_states["draft"] = model
-    for hits in (3, 17):
-        model.expert_load_window.fill_(0)
-        model.expert_load_window[:, 0, 0] = hits
-        # A dummy must overwrite a stale slot and advance past it.
-        with torch.inference_mode():
-            model.expert_load_pass.fill_(99)
-            state.step(is_dummy=True)
-            model.expert_load_pass[0, 0] = hits
-            state.step()
-        if state.is_async:
-            _wait_for(lambda: model.pending_result is not None)
-            model._move_to_workspace(ep_rank=0)
-        torch.testing.assert_close(
-            model.last_expert_load, torch.tensor([[0, 0, 3 * hits, 0]])
-        )
 
 
 def test_covariance_preserves_fallback_window(covariance_state, cpu_group, model_state):
@@ -418,38 +398,218 @@ def test_covariance_preserves_fallback_window(covariance_state, cpu_group, model
     assert fallback.last_expert_load.tolist() == [[2 * total, total, total]]
 
 
+class _RotateExperts(CovarianceEplbPolicy):
+    """Force a non-self-inverse move on one rank, leaving other layers alone."""
+
+    def rebalance_experts(self, stats, old_global_expert_indices=None):
+        target = old_global_expert_indices.clone()
+        target[0, :3] = target[0, :3].roll(1)
+        return target
+
+
 @pytest.mark.parametrize(
-    "layers, commits, restart",
+    "covariance_policy", [CovarianceEplbPolicy(), _RotateExperts()]
+)
+def test_covariance_sliding_window_follows_swaps(covariance_state, cpu_group):
+    state = covariance_state
+    initial = torch.tensor([[2, 0, 3, 1], [3, 1, 0, 2]])
+    ms = _make_model_state(cpu_group, initial.clone())
+    state.model_states["target"] = ms
+    history = torch.zeros_like(ms.expert_load_window)
+    cursor = 0
+
+    @torch.inference_mode()
+    def record(step, dummy=False):
+        nonlocal cursor
+        # Keep the reference in logical order, independent of the live ring.
+        hits = torch.arange(8).reshape(2, 4) + 10 * step
+        ms.expert_load_pass.copy_(hits.gather(1, ms.physical_to_logical_map))
+        history[cursor] = 0 if dummy else hits
+        cursor = (cursor + 1) % len(history)
+        state.step(is_dummy=dummy)
+        assert state.expert_load_window_step == cursor
+        expected = history.gather(2, ms.physical_to_logical_map.expand_as(history))
+        assert torch.equal(ms.expert_load_window, expected)
+
+    for cycle in range(3):
+        # A dummy step must overwrite a real slot after the ring has wrapped.
+        record(4 * cycle + 1, dummy=cycle == 2)
+        record(4 * cycle + 2)
+        snapshot = history.sum(0)
+        if state.is_async:
+            for layer in range(2):
+                _wait_for(lambda: ms.pending_result is not None)
+                record(4 * cycle + 3 + layer)
+        if isinstance(state.policy, _RotateExperts):
+            initial[0, :3] = initial[0, :3].roll(1)
+        assert torch.equal(ms.physical_to_logical_map, initial)
+        assert torch.equal(ms.last_expert_load, snapshot)
+        assert state.expert_rearrangement_step == 0
+
+
+@pytest.mark.parametrize(
+    "layers, commits, restart, rotate",
     [
-        ([3, 5], {1: (0, 3), 2: (1, 5)}, 8),
-        ([5], {1: (0, 2), 10: (0, 5)}, 10),
+        pytest.param([3, 5], {1: (0, 3), 2: (1, 5)}, 8, False, id="noop"),
+        pytest.param([5], {1: (0, 2), 10: (0, 5)}, 10, True, id="late-rotation"),
     ],
 )
-def test_packed_commit_preserves_window_cadence(
-    cpu_group, monkeypatch, layers, commits, restart
+def test_packed_commit_preserves_sliding_window_and_cadence(
+    cpu_group, monkeypatch, layers, commits, restart, rotate
 ):
-    monkeypatch.setattr(torch, "Event", torch.cpu.Event)
-    state = _State(CovarianceEplbPolicy())
-    state.is_async = True
-    state.expert_load_window_size = state.expert_rearrangement_step_interval = 4
-    for i, count in enumerate(layers):
-        model = _make_model_state(cpu_group, torch.arange(4).repeat(count, 1))
-        model.model.num_moe_layers = count
-        model.rebalanced = True
-        state.model_states[str(i)] = model
+    # One buffer holds two three-cycles. Gate publication to model a late batch.
+    release = threading.Semaphore(0)
 
-    for step in range(1, restart + 1):
-        if step in commits:
-            i, end = commits[step]
-            model = state.model_states[str(i)]
-            old = model.physical_to_logical_map[:end]
-            plan = plan_packed_transfer(old, old, model.num_committed_layers, 0, 4)
-            model.pending_result = AsyncEplbLayerResult(
-                end - 1, old, plan, CpuGpuEvent()
-            )
+    class LocalPacked(TorchDistGlooStagedEplbCommunicator):
+        supports_packed = True
+
+        def __init__(self, buffer):
+            super().__init__(cpu_group)
+            self.buffer = buffer
+
+        def execute_packed(self, plan, expert_weights):
+            assert release.acquire(timeout=30)
+            for layer, src, peer, row in plan.sends:
+                assert peer == 0
+                self.buffer[row].copy_(expert_weights[layer][0][src])
+
+    class Policy(CovarianceEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            new = old_global_expert_indices.clone()
+            if rotate:
+                moved = [0, 1, 2, 4]
+                new[moved, :3] = new[moved, :3].roll(1, dims=1)
+            return new
+
+    def publish(ms):
+        release.release()
+        _wait_for(lambda: ms.pending_result is not None)
+
+    monkeypatch.setattr(torch, "Event", torch.cpu.Event)
+    state = _State(Policy())
+    state.is_async = True
+    state.expert_load_window_size = 13
+    state.expert_rearrangement_step_interval = 2
+    initial = torch.tensor([2, 0, 3, 1, 5, 4])
+    for i, count in enumerate(layers):
+        ms = _make_model_state(
+            cpu_group, initial.repeat(count, 1), state.expert_load_window_size
+        )
+        ms.communicator = LocalPacked(ms.expert_buffer[0])
+        state.model_states[str(i)] = ms
+
+    history = []
+    state.async_worker = threading.Thread(
+        target=transfer_run_periodically, args=(state, None)
+    )
+    state.async_worker.start()
+    try:
+        # The first plan starts at step 0. The next one samples two steps
+        # after the serial deadline or the final commit, whichever comes last.
+        for step in range(-1, restart + 3):
+            if step in commits:
+                index, end = commits[step]
+                ms = state.model_states[str(index)]
+                publish(ms)
+                assert ms.pending_result.layer_idx == end - 1
+            hits = torch.arange(30).reshape(5, 6) + 100 * (step + 2)
+            history.append(hits)
+            for ms in state.model_states.values():
+                ms.expert_load_pass.copy_(hits.gather(1, ms.physical_to_logical_map))
+            state.step()
+            if 0 <= step <= restart:
+                assert state.expert_rearrangement_step == step % restart
+
+        window = state.expert_load_window_size
+        assert state.expert_load_window_step == len(history) % window
+        expected = torch.stack(history[-window:]).sum(0)
+        for ms in state.model_states.values():
+            publish(ms)
+            target = initial.repeat(ms.model.num_moe_layers, 1)
+            if rotate:
+                target[[0, 1, 2, 4], :3] = torch.tensor([3, 2, 0])
+            assert torch.equal(ms.physical_to_logical_map, target)
+            assert torch.equal(ms.logical_to_physical_map[:, :, 0], target.argsort(1))
+            assert torch.equal(ms.last_expert_load, expected[: ms.model.num_moe_layers])
+            ms._move_to_workspace(ep_rank=0)
+    finally:
+        release.release()
+        state.stop_async_loop()
+
+
+@pytest.mark.parametrize(
+    "interval, layout, covariance_policy",
+    [
+        (4, [0, 1, 2, 3], CovarianceEplbPolicy()),
+        (5, [0, 1, 2, 3], CovarianceEplbPolicy()),
+        (2, [0, 1, 2, 0], _RotateExperts()),
+        (2, [0, 1, -1, 3], _RotateExperts()),
+    ],
+)
+def test_covariance_clears_history_after_last_commit(
+    covariance_state, cpu_group, model_state, interval, layout
+):
+    state = covariance_state
+    state.expert_rearrangement_step_interval = interval
+    target = _make_model_state(cpu_group, torch.tensor([layout]))
+    draft = model_state
+    state.model_states = {"target": target, "draft": draft}
+    for _ in range(interval):
+        for ms in state.model_states.values():
+            ms.expert_load_pass.fill_(5)
         state.step()
-        assert state.expert_rearrangement_step == (step if step < restart else 0)
-    assert state.expert_load_window_step == restart % 4
+    if state.is_async:
+        _wait_for(lambda: target.pending_result is not None)
+        target._move_to_workspace(ep_rank=0)
+        assert target.expert_load_window.any()
+        _wait_for(lambda: draft.pending_result is not None)
+        target.expert_load_pass.fill_(9)
+        state.step()
+    assert not target.expert_load_window.any()
+    sliding = interval < state.expert_load_window_size
+    assert draft.expert_load_window.sum() == (40 if sliding else 0)
+    assert state.expert_rearrangement_step == 0
+
+
+@pytest.mark.parametrize(
+    "covariance_state, action",
+    [
+        (True, "step"),
+        (True, "drain"),
+        (False, "restore"),
+        (False, "resize"),
+        (False, "reset"),
+    ],
+    indirect=["covariance_state"],
+)
+def test_covariance_invalidates_history(covariance_state, model_state, action):
+    state = covariance_state
+    config = ParallelConfig()
+    state.model_states[hash_config_cached(config)] = model_state
+    model_state.expert_load_pass.fill_(7)
+    state.step()
+    assert model_state.expert_load_window[0].eq(7).all()
+    if state.is_async:
+        state.rearrange(use_last_expert_load=True)
+        assert not model_state.expert_load_window.any()
+        _wait_for(lambda: model_state.pending_result is not None)
+    model_state.expert_load_pass.fill_(9)
+    if action == "step":
+        state.step()
+    elif action == "drain":
+        state.drain_async()
+    elif action == "restore":
+        state.update_mapping(config, torch.tensor([[1, 0, 3, 2]]))
+    elif action == "resize":
+        model_state.reset_window_snapshot()
+        state.reconfigure_physical_expert_slots(config, 3)
+        assert model_state.window_snapshot.shape == (4, 1, 3)
+    else:
+        reset_eplb_async_state(state)
+    assert not model_state.rebalanced
+    assert not model_state.expert_load_pass.any()
+    assert not model_state.expert_load_window.any()
+    assert model_state.window_layers is None
 
 
 def test_sync_commit_updates_maps_before_device_work(model_state):

@@ -73,26 +73,23 @@ def run_rebalance_experts(
     eplb_state: "EplbState",
     physical_to_logical_map_cpu: torch.Tensor,
     stream: torch.Stream,
-    group: ProcessGroup,
+    group: ProcessGroup | None = None,
 ) -> torch.Tensor | WindowPlan | None:
     assert model_state.eplb_stats is not None
     eplb_stats = model_state.eplb_stats
     policy = eplb_state.policy_process or eplb_state.policy
     if isinstance(eplb_stats, WindowContext):
         planner = eplb_state.policy.window_planner
-        snapshot = model_state.window_snapshot
-        host = model_state.host_window
-        assert planner is not None and snapshot is not None and host is not None
+        host, snapshot = model_state.host_window, model_state.window_snapshot
+        assert planner is not None and group is not None
+        assert host is not None and snapshot is not None
         with device_stream(stream):
             host.copy_(snapshot, non_blocking=True)
             if stream is not None:
                 stream.synchronize()
+        solve = policy.rebalance_experts
         return planner.plan(
-            host,
-            physical_to_logical_map_cpu,
-            ctx=eplb_stats,
-            group=group,
-            solve=policy.rebalance_experts,
+            host, physical_to_logical_map_cpu, ctx=eplb_stats, group=group, solve=solve
         )
 
     # Move the global expert load window to CPU for computation.
@@ -120,8 +117,10 @@ def transfer_run_periodically(
 ) -> None:
     rank = get_eplb_group().device_group.rank()
     while True:
-        if not state.rearrange_event.wait_for_record(timeout=0.1):
-            if state.async_worker_stop.is_set():
+        # A signal published just before stop still owes peers a planner vote.
+        stopping = state.async_worker_stop.is_set()
+        if not state.rearrange_event.wait_for_record(timeout=0 if stopping else 0.1):
+            if stopping:
                 return
             continue
         # Preserve the signal's epoch even if waiting on the device fails.
@@ -181,7 +180,7 @@ def _transfer_cycle(
         new_physical_to_logical_map = None
         logical_load = None
         ready = (
-            state.ft_reset_epoch == reset_epoch and not state.async_worker_stop.is_set()
+            not state.async_worker_stop.is_set() and state.ft_reset_epoch == reset_epoch
         )
         if isinstance(model_state.eplb_stats, WindowContext):
             # All ranks must enter the window collectives or skip them together.
@@ -199,12 +198,9 @@ def _transfer_cycle(
             with device_stream(stream):
                 physical_to_logical_map_cpu = model_state.physical_to_logical_map.cpu()
             try:
+                old = physical_to_logical_map_cpu
                 result = run_rebalance_experts(
-                    model_state,
-                    state,
-                    physical_to_logical_map_cpu,
-                    stream,
-                    eplb_cpu_group,
+                    model_state, state, old, stream, eplb_cpu_group
                 )
                 if isinstance(result, WindowPlan):
                     pack_layers = communicator.supports_packed and not is_profile
@@ -238,6 +234,21 @@ def _transfer_cycle(
                     physical_to_logical_map_cpu.numpy(),
                     new_physical_to_logical_map.numpy(),
                 )
+
+        window_layers = None
+        if (
+            state.policy.window_planner is not None
+            and new_physical_to_logical_map is not None
+        ):
+            assert physical_to_logical_map_cpu is not None
+            window_layers = state._window_layers(
+                model_state.eplb_stats,
+                physical_to_logical_map_cpu,
+                new_physical_to_logical_map,
+                packed=pack_layers,
+            )
+            # Inactive slots during a placement transition are not a permutation.
+            pack_layers = pack_layers and window_layers is not None
 
         # Coordinate one buffer transfer per forward pass across all ranks.
         while layer_idx < num_layers:
@@ -330,8 +341,11 @@ def _transfer_cycle(
             if state.async_worker_stop.is_set():
                 return
             if state.ft_reset_epoch == reset_epoch:
-                if first_layer and logical_load is not None:
-                    model_state.last_expert_load = logical_load
+                if first_layer and state.policy.window_planner is not None:
+                    if logical_load is not None:
+                        model_state.last_expert_load = logical_load
+                    if model_state.window_layers is not None:
+                        model_state.window_layers = window_layers
                 # This event guarantees that expert_buffer will not be overwritten by
                 # subsequent iterations of this loop until the main thread has consumed
                 # it. Record is called by the main thread after move_from_buffer().

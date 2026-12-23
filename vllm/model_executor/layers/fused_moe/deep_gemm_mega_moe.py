@@ -352,6 +352,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     """
 
+    eplb_tile_m_hint = 16  # Small batches. The exact tile needs a buffer.
+    eplb_route_copies = 1
     _symm_buffers: ClassVar[dict[tuple, Any]] = {}
     _synchronized_ep_groups: ClassVar[set[tuple[int, int]]] = set()
 
@@ -1106,17 +1108,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if self.weight_format.uses_nvfp4_api:
             return deep_gemm.get_block_m_for_nvfp4_mega_moe(*args)
         return deep_gemm.get_block_m_for_mega_moe(*args, self.weight_format.mma_type)
-
-    @property
-    def eplb_tile_m_hint(self) -> int:
-        # Estimate for small batches (up to 10 expected tokens per expert).
-        # The exact tile depends on the batch and querying it allocates a buffer.
-        return 16
-
-    @property
-    def eplb_route_copies(self) -> int:
-        # MegaMoE dispatches distinct token shards across TP ranks.
-        return 1
 
     def set_eplb_state(
         self,

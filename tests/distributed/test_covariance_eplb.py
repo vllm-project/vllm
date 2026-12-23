@@ -11,6 +11,8 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.distributed.eplb.eplb_state import _window_metadata
 from vllm.distributed.eplb.policy.abstract import WindowContext
 from vllm.distributed.eplb.policy.covariance import (
     CovarianceEplbPolicy,
@@ -19,6 +21,10 @@ from vllm.distributed.eplb.policy.covariance import (
 )
 from vllm.distributed.eplb.policy.default import DefaultEplbPolicy
 from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
+from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+    DeepGemmMegaMoEExperts,
+)
+from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
 
 
 def _placement_variance(gram: np.ndarray, rank: np.ndarray, num_ranks: int) -> float:
@@ -31,8 +37,8 @@ def _placement_variance(gram: np.ndarray, rank: np.ndarray, num_ranks: int) -> f
 def test_gram_matches_exact_step_variance():
     win = torch.randint(0, 25, (48, 3, 16), generator=torch.Generator().manual_seed(0))
     win[0] = 0
-    gram, steps = _load_gram(win, 4, 8, 3, slice(None))
-    assert steps.tolist() == [47] * 3
+    gram, thresholds = _load_gram(win, 4, 8, 3, slice(None))
+    assert thresholds.tolist() == [-4 / (16 * math.sqrt(47))] * 3
 
     cost = torch.where(win > 0, 1 + (win + 7) // 8, 0).float()
     rank_cost = cost.unflatten(-1, (4, 4)).sum(-1)
@@ -44,6 +50,34 @@ def test_gram_matches_exact_step_variance():
         assert _placement_variance(matrix, np.arange(16) // 4, 4) == pytest.approx(
             value.item(), abs=1e-5
         )
+
+
+def test_dispatch_deduplicates_only_replicated_tp_before_rounding(default_vllm_config):
+    default_vllm_config.parallel_config.enable_expert_parallel = True
+    with override_parallel_groups(SingleRankGroup()), torch.device("cpu"):
+        layers = [
+            FusedMoEFactory(
+                4,
+                1,
+                128,
+                128,
+                params_dtype=torch.bfloat16,
+                tp_size=2,
+                enable_eplb=True,
+                is_sequence_parallel=sp,
+                prefix=f"layers.{int(sp)}.experts",
+            )
+            for sp in (False, True)
+        ]
+    # MegaMoE exposes its dispatch metadata without allocating a device buffer.
+    tile, copies = _window_metadata([DeepGemmMegaMoEExperts, *layers], tp_size=2)
+    assert tile == 16
+    assert copies == (1, 2, 1)
+    counts = torch.tensor([32, 2]).repeat(1, 3, 1)
+    gram, _ = _load_gram(counts, 2, tile, 3, slice(None), copies)
+    assert torch.equal(gram[0], gram[2])
+    assert gram[0, 0, 0] > gram[0, 1, 1]
+    assert gram[1, 0, 0] == gram[1, 1, 1]
 
 
 def test_covariance_swaps_match_exhaustive_search_with_ties():
@@ -72,17 +106,15 @@ def test_covariance_swaps_match_exhaustive_search_with_ties():
     slots = DefaultEplbPolicy.preserve_intragpu_slots(
         np.argsort(expected, kind="stable")[None], ranks, old[None]
     )
-    new = _solve_layer(gram, old, ranks, steps)
+    new = _solve_layer(gram, old, ranks, -0.5 * ranks * min_gain)
     np.testing.assert_array_equal(new, slots[0])
 
     # Exact sampling-threshold boundary: delta_v == 0.25 holds at N=4 and swaps at N=9.
     vec = np.array([0.75, 0.75, 0.25, 0.25], dtype=np.float32)
-    boundary_gram = np.outer(vec, vec)
-    initial = np.arange(4, dtype=np.int64)
-    np.testing.assert_array_equal(_solve_layer(boundary_gram, initial, 2, 4), initial)
-    np.testing.assert_array_equal(
-        _solve_layer(boundary_gram, initial, 2, 9), np.array([2, 1, 0, 3])
-    )
+    for n, slots in [(4, [0, 1, 2, 3]), (9, [2, 1, 0, 3])]:
+        _, cutoff = _load_gram(torch.ones(n, 1, 4), 2, 1, 1, slice(None))
+        new = _solve_layer(np.outer(vec, vec), np.arange(4), 2, cutoff.item())
+        np.testing.assert_array_equal(new, slots)
 
 
 _CTX = WindowContext(
@@ -142,7 +174,8 @@ def _check_layer_shards(rank: int, init_method: str) -> None:
             with pytest.raises(EplbPolicyProcessError, match="child stopped"):
                 plan(layers=1, solve=stopped)
         else:
-            assert plan(layers=1, solve=stopped) is None
+            cancelled = plan(layers=1, solve=stopped)
+            assert cancelled is None
 
         # Identical TP observations and disjoint shards have the same raw totals.
         old = torch.arange(4).repeat(2, 1)
@@ -160,3 +193,16 @@ def _check_layer_shards(rank: int, init_method: str) -> None:
 
 def test_sharded_planning_empty_owner_and_peer_shutdown(tmp_path):
     mp.spawn(_check_layer_shards, args=(f"file://{tmp_path / 'gloo'}",), nprocs=2)
+
+
+def test_covariance_plans_from_the_full_window():
+    group = dist.ProcessGroupGloo(dist.HashStore(), 0, 1)
+    policy = CovarianceEplbPolicy()
+    ring = torch.tensor([3, 9, 9, 5])[:, None, None] * torch.tensor([1] * 4 + [0] * 4)
+    old = torch.arange(8)[None]
+    plan = policy.window_planner.plan(
+        ring, old, ctx=_CTX, group=group, solve=policy.rebalance_experts
+    )
+    assert plan is not None
+    assert plan.logical_load.tolist() == [[26] * 4 + [0] * 4]
+    assert (plan.new_map.view(2, 4) < 4).sum(1).tolist() == [2, 2]

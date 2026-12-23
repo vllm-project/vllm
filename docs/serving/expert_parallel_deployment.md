@@ -331,21 +331,19 @@ vllm serve <target-moe-model> \
 
 ### Covariance policy
 
-Use `--eplb-config '{"policy":"covariance","num_redundant_experts":0}'` with
-`--enable-expert-parallel --enable-eplb` to spread experts that are busy
-in the same steps across ranks. The planner estimates the cost of each
-step from the occupied expert tiles. It keeps a swap only if the reduction in
-imbalance exceeds the sampling threshold.
+Use `--enable-expert-parallel --enable-eplb` with
+`--eplb-config '{"policy":"covariance","num_redundant_experts":0}'`
+to separate experts that peak together. This works with the existing initial layout.
+Each model needs one copy per expert and evenly sized EP shards. Across nodes,
+use one expert group and a shared NVLink domain verified by `symm_mem`.
+Other layouts use the default planner. Target and draft qualify independently.
 
-The expert count must be divisible by the EP size. Multi-node deployments
-require a single expert group and a shared NVLink domain verified by
-`symm_mem`. Other layouts and models with redundant replicas use the default
-policy. Target and draft models are evaluated independently.
-
-During asynchronous planning on a shared NVLink domain, Gloo assigns layers
-to ranks and gathers their placements and logical loads. Fault-tolerant and
-elastic deployments use replicated planning. The first solve can include
-Numba compilation time.
+With `step_interval < window_size`, counts follow each moved expert, including
+steps collected during async transfers. Fixed permutations retain overlap.
+Longer or equal intervals, elastic EP, fault tolerance, restore and resize
+invalidate covariance history. Async intervals restart after the final commit.
+Async Gloo can shard layers on a shared NVLink domain. Elastic and fault-tolerant
+planning stays replicated. Allow for host staging and first-solve Numba compilation.
 
 ### Decode and prefill aware incremental policy
 
