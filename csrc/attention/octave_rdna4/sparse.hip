@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-#include "geometry.cuh"
+#include "geometry.hip"
 
 namespace {
 // One wave owns a complete shadow row while holding its entry lock. A

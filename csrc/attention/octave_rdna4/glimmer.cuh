@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #pragma once
 
-#include "geometry.cuh"
+#include "geometry.hip"
 
 namespace {
 namespace glimmer {
