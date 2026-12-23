@@ -612,7 +612,10 @@ class HiSparseConnectorWorker:
                 group = runtime.index_group
                 hits, misses = group.swap_stats_host.tolist()
                 if hits or misses:
-                    stats.record_snapshot(hits, misses, misses * group.stats_row_bytes)
+                    unit = runtime.rows_per_unit
+                    stats.record_snapshot(
+                        hits * unit, misses * unit, misses * group.stats_row_bytes
+                    )
             self._metrics_pending = False
             if stats.is_empty():
                 stats = None
