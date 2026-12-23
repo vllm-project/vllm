@@ -6,12 +6,20 @@ from dataclasses import replace
 
 import torch
 
+from vllm.config.multimodal import MMHasherAlgorithm
+from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import (
     MultiModalFieldElem,
     MultiModalFlatField,
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+
+
+def hash_chunk(algorithm: MMHasherAlgorithm, mm_hash: str, start: int, end: int) -> str:
+    return MultiModalHasher.hash_kwargs(
+        algorithm, mm_hash=mm_hash, chunk_start=start, chunk_end=end
+    )
 
 
 def plan_unit_chunks(

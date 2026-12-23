@@ -26,7 +26,15 @@
 # limitations under the License.
 """Inference-only Qwen2.5-VL model compatible with HuggingFace weights."""
 
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Hashable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import replace
 from functools import partial
 from typing import Annotated, Any, Literal, TypeAlias
@@ -87,7 +95,7 @@ from vllm.multimodal.video_prune.evs import (
     compute_retention_mask,
     recompute_mrope_positions,
 )
-from vllm.multimodal.vision_chunk import plan_unit_chunks, slice_mm_item
+from vllm.multimodal.vision_chunk import hash_chunk, plan_unit_chunks, slice_mm_item
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.cache import LRUCache
@@ -1129,6 +1137,20 @@ class Qwen2_5_VLProcessingInfo(Qwen2VLProcessingInfo):
             return None
         return mm_config.video_pruning_rate
 
+    def get_extra_profiled_modalities(
+        self, modalities: Collection[str]
+    ) -> Collection[str]:
+        extra = super().get_extra_profiled_modalities(modalities)
+        mm_config = self.ctx.get_mm_config()
+        if (
+            mm_config.mm_encoder_max_patches_per_chunk is not None
+            and not mm_config.is_multimodal_pruning_enabled()
+            and "video" in modalities
+            and "video" not in extra
+        ):
+            return (*extra, "video")
+        return extra
+
     def get_mm_max_tokens_per_chunk(
         self, modality: str, max_patches_per_chunk: int
     ) -> int | None:
@@ -1165,6 +1187,7 @@ class Qwen2_5_VLMultiModalProcessor(Qwen2VLFeatureProcessor):
             return None
         merge_unit = self.info.get_hf_config().vision_config.spatial_merge_size ** 2
         embeds_per_frame = frame_patches // merge_unit
+        hash_algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
         cpu_batched = MultiModalBatchedField(keep_on_cpu=True)
         chunks = []
         for start, end in spans:
@@ -1186,7 +1209,7 @@ class Qwen2_5_VLMultiModalProcessor(Qwen2VLFeatureProcessor):
             chunks.append(
                 (
                     chunk_item,
-                    f"{mm_hash}:chunk:{start}-{end}",
+                    hash_chunk(hash_algorithm, mm_hash, start, end),
                     (end - start) * embeds_per_frame,
                 )
             )

@@ -34,7 +34,7 @@ adapter/projection stack.
 import bisect
 import itertools
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from functools import cached_property
 from itertools import islice
@@ -95,7 +95,7 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.multimodal.processing.processor import HFMultiModalInputs
-from vllm.multimodal.vision_chunk import plan_unit_chunks, slice_mm_item
+from vllm.multimodal.vision_chunk import hash_chunk, plan_unit_chunks, slice_mm_item
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
@@ -345,6 +345,20 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
                 min(whole_groups * max_group_tokens, budget - text_tokens[1]),
             ),
         }
+
+    def get_extra_profiled_modalities(
+        self, modalities: Collection[str]
+    ) -> Collection[str]:
+        extra = super().get_extra_profiled_modalities(modalities)
+        mm_config = self.ctx.get_mm_config()
+        if (
+            mm_config.mm_encoder_max_patches_per_chunk is not None
+            and not mm_config.is_multimodal_pruning_enabled()
+            and "video" in modalities
+            and "video" not in extra
+        ):
+            return (*extra, "video")
+        return extra
 
     def get_mm_max_tokens_per_chunk(
         self, modality: str, max_patches_per_chunk: int
@@ -708,6 +722,7 @@ class MuseGlimmerMultiModalProcessor(
             self.info.get_hf_config().vision_config.merge_size * pool_factor
         ) ** 2
         embeds_per_frame = frame_patches // merge_len
+        hash_algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
         chunks = []
         for start, end in spans:
             chunk_grid = grid.clone()
@@ -723,7 +738,7 @@ class MuseGlimmerMultiModalProcessor(
             chunks.append(
                 (
                     chunk_item,
-                    f"{mm_hash}:chunk:{start}-{end}",
+                    hash_chunk(hash_algorithm, mm_hash, start, end),
                     (end - start) * embeds_per_frame,
                 )
             )

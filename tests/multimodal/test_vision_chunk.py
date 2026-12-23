@@ -19,6 +19,7 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.multimodal.vision_chunk import (
+    hash_chunk,
     plan_unit_chunks,
     slice_mm_item,
     split_placeholder_by_embeds,
@@ -40,6 +41,13 @@ def _to_features(processed) -> list[MultiModalFeatureSpec]:
             strict=True,
         )
     ]
+
+
+def test_hash_chunk() -> None:
+    first = hash_chunk("blake3", "base_hash", 0, 2)
+    assert first == hash_chunk("blake3", "base_hash", 0, 2)
+    assert first != hash_chunk("blake3", "base_hash", 2, 4)
+    assert first != hash_chunk("sha256", "base_hash", 0, 2)
 
 
 @pytest.mark.parametrize(
@@ -124,6 +132,11 @@ def test_qwen2_5_vl_chunked_processor_and_mrope() -> None:
     )
     base_proc = MULTIMODAL_REGISTRY.create_processor(base_ctx.model_config)
     chunk_proc = MULTIMODAL_REGISTRY.create_processor(chunk_ctx.model_config)
+    assert "video" not in base_proc.info.get_extra_profiled_modalities(
+        ("image", "video")
+    )
+    assert "video" in chunk_proc.info.get_extra_profiled_modalities(("image", "video"))
+    assert "video" not in chunk_proc.info.get_extra_profiled_modalities(("image",))
 
     # fps=3.0 gives non-integer t_factor = (2 / 3.0) * 2 = 4/3.
     video = (
@@ -177,6 +190,11 @@ def test_qwen3_vl_chunked_processor_mrope_and_max_tokens() -> None:
     )
     base_proc = MULTIMODAL_REGISTRY.create_processor(base_ctx.model_config)
     chunk_proc = MULTIMODAL_REGISTRY.create_processor(chunk_ctx.model_config)
+    assert "video" not in base_proc.info.get_extra_profiled_modalities(
+        ("image", "video")
+    )
+    assert "video" in chunk_proc.info.get_extra_profiled_modalities(("image", "video"))
+    assert "video" not in chunk_proc.info.get_extra_profiled_modalities(("image",))
 
     video = (
         np.zeros((10, 64, 64, 3), dtype=np.uint8),
