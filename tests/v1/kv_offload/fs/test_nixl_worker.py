@@ -120,6 +120,8 @@ class FakeNixlAgent:
         return reg
 
     def deregister_memory(self, reg) -> None:
+        if self.fail == "deregister" and reg[0] == "FILE":
+            raise RuntimeError("NIXL_ERR_BACKEND")
         busy = [pair for x in self.live if not x.done for pair in x.pairs]
         for base, n, dev_id, _ in reg[1]:
             for (ptr, _, _), (_, _, file_id) in busy:
@@ -182,6 +184,8 @@ class FakeNixlAgent:
         if xfer not in self.posted:
             raise RuntimeError("NIXL_ERR_NOT_POSTED")
         xfer.polls += 1
+        if self.fail == "poll":
+            raise RuntimeError("NIXL_ERR_BACKEND")
         if self.on_check is not None:
             self.on_check(xfer)
         if not xfer.done:
@@ -440,6 +444,11 @@ def test_null_backend_params_mean_none(nixl, make_worker, kv_caches):
     assert nixl.backends == {"GDS_MT": {}}
 
 
+def test_none_backend_params_are_skipped(nixl, make_worker, kv_caches):
+    make_worker(kv_caches, nixl_backend_params={"a": None, "b": 1})
+    assert nixl.backends == {"GDS_MT": {"b": "1"}}
+
+
 def test_missing_nixl_raises(monkeypatch, mapper, kv_caches, tmp_path):
     monkeypatch.setattr(nixl_utils, "NixlWrapper", None)
 
@@ -686,6 +695,70 @@ def test_unreleasable_transfer_is_abandoned_and_keeps_the_kv_cache(
         load.result(timeout=_TIMEOUT_S)
     w.shutdown()
     assert [t for t, _ in nixl.regs] == ["VRAM", "FILE"] and not nixl.dropped
+
+
+@pytest.mark.parametrize("how", ["unpollable", "stuck"])
+def test_unpollable_or_stuck_store_is_abandoned_without_its_temp_files(
+    nixl, make_worker, kv_caches, tmp_path, monkeypatch, how
+):
+    """A store whose state cannot be read, or that does not finish in time,
+    may still be in flight: its job is abandoned (fatal), the KV cache stays
+    registered, and its temp files are removed."""
+    monkeypatch.setattr(nixl_worker, "_STUCK_S", 0.1)
+    w = make_worker(kv_caches)
+    nixl.hold = True
+    ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
+    (store,) = _submit(w, [(str(tmp_path / "a.bin"), ops)], True)
+    _wait_until(lambda: len(nixl.live) == 1)
+    if how == "unpollable":
+        nixl.fail = "poll"
+
+    with pytest.raises(AbandonedIOError, match="state unknown|not done after"):
+        store.result(timeout=_TIMEOUT_S)
+    w.shutdown()
+    assert [t for t, _ in nixl.regs] == ["VRAM", "FILE"] and not nixl.dropped
+    assert _files_under(tmp_path) == []
+
+
+def test_failed_deregistration_stops_posting_without_pinning_the_kv_cache(
+    nixl, make_worker, kv_caches, tmp_path, monkeypatch
+):
+    """If NIXL cannot close a released transfer's files, its job fails
+    (not fatal) and its temp files are removed. No further transfer is
+    posted, but the KV cache is not kept alive, as no transfer uses it."""
+    monkeypatch.setattr(nixl_worker, "_KEPT_ALIVE", kept := [])
+    w = make_worker(kv_caches)
+    ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
+    nixl.fail = "deregister"
+
+    (store,) = _submit(w, [(str(tmp_path / "a.bin"), ops)], True)
+    with pytest.raises(RuntimeError, match="could not be released") as e:
+        store.result(timeout=_TIMEOUT_S)
+    assert not isinstance(e.value, AbandonedIOError)
+    assert _files_under(tmp_path) == []
+    (next_store,) = _submit(w, [(str(tmp_path / "b.bin"), ops)], True)
+    with pytest.raises(RuntimeError, match="stopped"):
+        next_store.result(timeout=_TIMEOUT_S)
+    w.shutdown()
+    assert kept == []
+
+
+def test_short_file_is_removed_even_if_the_release_fails(
+    nixl, make_worker, kv_caches, tmp_path
+):
+    """A failed release must not leave the short file of a failed load, which
+    stores would skip forever."""
+    w = make_worker(kv_caches)
+    short = tmp_path / "short.bin"
+    short.write_bytes(bytes(_PAGE_SIZE))
+    ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, _PAGE_SIZE)]
+    nixl.fail = "release"
+
+    (load,) = _submit(w, [(str(short), ops)], False)
+
+    with pytest.raises(AbandonedIOError):
+        load.result(timeout=_TIMEOUT_S)
+    assert not short.exists()
 
 
 class _DispatcherBug(BaseException):

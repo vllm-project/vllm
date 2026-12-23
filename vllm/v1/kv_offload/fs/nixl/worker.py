@@ -156,7 +156,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         if backend == "GDS":
             _check_gds_batch_supported()
         params = extra_config.get("nixl_backend_params") or {}
-        params = {k: str(v) for k, v in params.items()}
+        params = {k: str(v) for k, v in params.items() if v is not None}
         self._max_files = int(extra_config.get("nixl_max_inflight_files", 128))
         if self._max_files < _FILES_PER_XFER:
             raise ValueError(
@@ -299,7 +299,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 self._abandoned = True
                 for x in inflight:
                     if not x.future.done():
-                        x.future.set_exception(AbandonedIOError(msg))
+                        self._abandon(x, msg)
 
     def _dispatch(self) -> None:
         current_platform.set_device(self._device)
@@ -416,6 +416,9 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         """Release a transfer that is not in flight, publish or drop its
         files, and complete its future."""
         error = x.error
+        if error is not None and not x.is_store and self._can_write:
+            for path, ops in x.file_ops:
+                remove_if_short(path, ops)
         try:
             if x.handle is not None:
                 self._agent.release_xfer_handle(x.handle)
@@ -448,9 +451,6 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 except OSError as e:
                     error = e
             remove_temp_file(tmp_path)
-        if error is not None and not x.is_store and self._can_write:
-            for path, ops in x.file_ops:
-                remove_if_short(path, ops)
         if error is None:
             x.future.set_result(None)
         else:
