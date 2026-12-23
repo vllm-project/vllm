@@ -183,6 +183,12 @@ def chunk_local_cumsum_vector(
     assert chunk_size == 2 ** (chunk_size.bit_length() - 1), (
         "chunk_size must be a power of 2"
     )
+    if (
+        g.numel() == 0
+        or (cu_seqlens is not None and cu_seqlens.numel() == 0)
+        or (chunk_indices is not None and chunk_indices.numel() == 0)
+    ):
+        return torch.zeros_like(g, dtype=output_dtype or g.dtype)
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     BT = chunk_size
