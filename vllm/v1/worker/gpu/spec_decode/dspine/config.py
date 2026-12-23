@@ -167,11 +167,27 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
         hf.aux_hidden_state = "hc_mix"
         hf.eagle_aux_hidden_state_layer_ids = list(cls.aux_layers)
 
+    @classmethod
+    def validate_pp_partition(cls, pp: int) -> None:
+        from vllm.distributed.utils import get_pp_indices
+
+        # hc_mix(k) is captured on entry to block k. All seven taps and
+        # target cache readers must be local to the rank running propose().
+        start, _ = get_pp_indices(40, pp - 1, pp)
+        first = min(cls.aux_layers + cls.qsa_layers + cls.gdn_layers)
+        if start > first:
+            raise NotImplementedError(
+                f"DSpine2 requires the last PP stage to own layers {first}-39, "
+                f"but it starts at {start}. Adjust VLLM_PP_LAYER_PARTITION."
+            )
+
     def verify_and_update_config(self, vllm_config: VllmConfig) -> None:
         spec = self.spec_config
         parallel = vllm_config.parallel_config
+        pp = parallel.pipeline_parallel_size
+        if pp > 1:
+            self.validate_pp_partition(pp)
         for size in (
-            "pipeline_parallel_size",
             "decode_context_parallel_size",
             "data_parallel_size",
             "prefill_context_parallel_size",

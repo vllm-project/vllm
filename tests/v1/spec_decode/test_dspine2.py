@@ -275,7 +275,7 @@ def test_dspine_lm_head_must_allow_direct_weight_reads():
 @pytest.mark.parametrize(
     "pp, dp, reason",
     [
-        (2, 1, "pipeline_parallel_size"),
+        (4, 1, "last PP stage"),
         (1, 2, "data_parallel_size"),
         (1, 1, "GDN input history"),
     ],
@@ -293,11 +293,78 @@ def test_dspine2_needs_local_target_state(pp, dp, reason):
         parallel_config=parallel,
         kv_transfer_config=KVTransferConfig(
             kv_connector="MooncakeConnectorV2",
-            kv_role="kv_producer" if pp == 2 else "kv_consumer",
+            kv_role="kv_producer" if pp > 1 else "kv_consumer",
         ),
     )
     with pytest.raises(NotImplementedError, match=reason):
         DSpine2SpeculatorConfig(SimpleNamespace()).verify_and_update_config(config)
+
+
+@pytest.mark.parametrize(
+    "partition,pp,valid",
+    [
+        (None, 2, True),
+        ("19,21", 2, True),
+        ("21,19", 2, False),
+        ("10,10,20", 3, True),
+        ("10,11,19", 3, False),
+        (None, 4, False),
+    ],
+)
+def test_dspine2_last_rank_owns_all_inputs(monkeypatch, partition, pp, valid):
+    from vllm import envs
+
+    monkeypatch.setattr(envs, "VLLM_PP_LAYER_PARTITION", partition)
+    if valid:
+        DSpine2SpeculatorConfig.validate_pp_partition(pp)
+    else:
+        with pytest.raises(NotImplementedError, match="layers 20-39"):
+            DSpine2SpeculatorConfig.validate_pp_partition(pp)
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2])
+@pytest.mark.parametrize("backend", ["amd", "nvidia"])
+def test_dspine2_pp_local_capture(monkeypatch, rank, backend):
+    from importlib import import_module
+
+    model = import_module(f"vllm.models.qwen4_exp.{backend}.model")
+
+    pp = SimpleNamespace(world_size=3, is_first_rank=rank == 0, is_last_rank=rank == 2)
+    start, end = [(0, 10), (10, 20), (20, 40)][rank]
+    monkeypatch.setattr(model, "get_pp_group", lambda: pp)
+    monkeypatch.setattr(model, "is_hc_sequence_parallel_enabled", lambda _: False)
+    monkeypatch.setattr(model, "make_layers", lambda *a, **kw: (start, end, []))
+    monkeypatch.setattr(model, "get_fused_shared_expert_layers", lambda *a, **kw: set())
+    monkeypatch.setattr(model, "VocabParallelEmbedding", torch.nn.Embedding)
+    monkeypatch.setattr(model, "GatedResidual", lambda *a, **kw: torch.nn.Identity())
+    monkeypatch.setattr(model, "resolve_aux_hidden_state_source", lambda _: "hc_mix")
+    text = SimpleNamespace(
+        vocab_size=8,
+        hidden_size=4,
+        layer_types=[],
+        num_hidden_layers=40,
+        hc_count=4,
+        hc_lowrank=2,
+        rms_norm_eps=1e-6,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=3,
+            eplb_config=SimpleNamespace(num_redundant_experts=0),
+            use_sequence_parallel_moe=False,
+            enable_eplb=False,
+        ),
+        speculative_config=SimpleNamespace(
+            method="dflash",
+            speculator_config=DSpine2SpeculatorConfig(SimpleNamespace()),
+        ),
+    )
+    decoder = model.Qwen4ExpModel(vllm_config=config)
+    decoder._set_aux_hidden_state_layers(DSpine2SpeculatorConfig.aux_layers)
+    assert decoder.supports_aux_hidden_states_over_pp
+    assert decoder.aux_hidden_state_slot_keys() == ((), ())
+    assert isinstance(decoder.embed_tokens, torch.nn.Embedding) == (rank in (0, 2))
 
 
 def test_dspine2_aux_layers():

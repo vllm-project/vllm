@@ -36,6 +36,31 @@ import torch.nn.functional as F
 from torch import nn
 
 from vllm.config import VllmConfig
+from vllm.model_executor.models.interfaces import EagleModelMixin
+
+
+class Qwen4AuxMixin(EagleModelMixin):
+    def _configure_local_aux(self, vllm_config: VllmConfig) -> None:
+        spec = vllm_config.speculative_config
+        if (
+            vllm_config.parallel_config.pipeline_parallel_size > 1
+            and spec is not None
+            and spec.method == "dflash"
+        ):
+            from vllm.v1.worker.gpu.spec_decode.dspine.config import (
+                DSpine2SpeculatorConfig,
+            )
+
+            self.supports_aux_hidden_states_over_pp = isinstance(  # type: ignore[misc]
+                spec.speculator_config, DSpine2SpeculatorConfig
+            )
+
+    def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        # The post-layer relay assigns a boundary tap to the previous rank.
+        # DSpine2 captures hc_mix on entry to the block on the last rank.
+        if self.supports_aux_hidden_states_over_pp:
+            return (), ()
+        return super().aux_hidden_state_slot_keys()
 
 
 def is_hc_sequence_parallel_enabled(vllm_config: VllmConfig) -> bool:
