@@ -7,7 +7,7 @@ import queue
 from pathlib import Path
 from typing import TypeAlias, TypeGuard, TypeVar
 
-from tokenizers import Encoding
+from tokenizers import Encoding, normalizers
 from transformers import (
     AutoTokenizer,
     BatchEncoding,
@@ -15,6 +15,8 @@ from transformers import (
     PythonBackend,
     TokenizersBackend,
 )
+
+from vllm.transformers_utils.config import get_sentence_transformer_tokenizer_config
 
 from .protocol import TokenizerLike, supports_prompt_offsets
 
@@ -390,5 +392,22 @@ class CachedHfTokenizer(TokenizerLike):
                 raise RuntimeError(err_msg) from e
             else:
                 raise e
+
+        # Like Sentence Transformers, lower-case in the normalizer. It runs after
+        # special tokens are matched, so they keep their ids.
+        encoder_config = get_sentence_transformer_tokenizer_config(
+            path_or_repo_id, revision
+        )
+        if (
+            isinstance(encoder_config, dict)
+            and encoder_config.get("do_lower_case", False)
+            and isinstance(tokenizer, TokenizersBackend)
+            and not getattr(tokenizer, "do_lower_case", False)
+        ):
+            backend = tokenizer.backend_tokenizer
+            steps = [] if backend.normalizer is None else [backend.normalizer]
+            backend.normalizer = normalizers.Sequence([normalizers.Lowercase(), *steps])
+            # fastokens ignores a new normalizer
+            tokenizer.do_lower_case = backend.normalizer is not None
 
         return get_cached_tokenizer(tokenizer)

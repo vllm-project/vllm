@@ -268,15 +268,18 @@ async def test_hf_renderer_padding_keeps_cached_text(
         renderer.shutdown()
 
 
+@pytest.mark.parametrize(
+    "model_id", ["BAAI/bge-base-en-v1.5", "BAAI/bge-small-zh-v1.5"]
+)
 @pytest.mark.parametrize("text", ["Fill the [MASK] in X[mask] [SEP]", "[UNK]" * 510])
-def test_do_lower_case_keeps_special_tokens(text: str):
-    """A `do_lower_case` model encodes special tokens in the text like HF."""
-    model_id = "BAAI/bge-base-en-v1.5"
+def test_do_lower_case_keeps_special_tokens(model_id: str, text: str):
+    """Lower-case ordinary text only. The zh tokenizer does not do it by itself."""
     tokenizer = CachedHfTokenizer.from_pretrained(model_id)
     params = TokenizeParams(max_total_tokens=None, do_lower_case=True)
     prompt = params.apply_pre_tokenization(tokenizer, {"prompt": text})
 
-    expected = AutoTokenizer.from_pretrained(model_id).encode(text)
+    lower_cased = text.replace("Fill", "fill").replace("X", "x")
+    expected = AutoTokenizer.from_pretrained(model_id).encode(lower_cased)
     assert tokenizer.encode(prompt["prompt"]) == expected
 
 
