@@ -7637,6 +7637,212 @@ def test_failed_load_ends_or_reruns_its_request(
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
+def test_failed_load_with_local_prefix_stores_recomputed_chunks(
+    request_runner, async_scheduling: bool
+):
+    """A failed load that keeps a local prefix stores the recomputed suffix.
+
+    The surviving prefix was already stored, so the cursor is lowered to that
+    prefix and only the recomputed suffix is offered again.
+    """
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+    )
+    runner.scheduler.recompute_kv_load_failures = True
+    runner.new_request(token_ids=[0] * block_size * 4)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1, 2, 3))
+
+    handler = runner.offloading_spec.handler
+    runner.scheduler.kv_cache_manager.evict_blocks(
+        {
+            block_id
+            for block_id, gpu_block in runner.gpu_blocks.items()
+            if gpu_block.request_block_offset >= 2
+        }
+    )
+    runner.new_request(token_ids=[0] * (block_size * 4 + 1))
+    request = runner.scheduler.requests[str(runner.req_id)]
+    runner.manager.lookup.return_value = LookupResult.HIT
+    handler.fail_loads = True
+    runner.run(decoded_tokens=[], expected_loaded=(2, 3))
+
+    assert request.num_computed_tokens == block_size * 2
+    handler.fail_loads = False
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(2, 3))
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert request.num_output_tokens == 1
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "fs_partial_failure",
+        "success",
+        "cpu_partial_failure",
+        "full_fallback",
+    ],
+)
+def test_async_load_outcome_stores_recomputed_suffix(
+    request_runner, async_scheduling: bool, case: str
+):
+    """A truncated async load must store a recomputed suffix the tier dropped.
+
+    The store cursor skips the planned hit when the load is scheduled. A
+    failed load that leaves a nonzero GPU prefix does not look up the cache
+    again, so the cursor is lowered to that prefix and the recomputed suffix
+    is offered again. `prepare_store` keeps a chunk the tier still holds. A
+    successful load still skips chunks that remain readable. A full failure
+    still restarts from token 0 and stores the recomputed prefix.
+    """
+    block_size = 4
+    prefix_tokens = 24
+    local_tokens = 16
+    prefix = [1] * prefix_tokens
+    prompt = prefix + [2]
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+    )
+    runner.scheduler.recompute_kv_load_failures = True
+
+    stored_keys: set = set()
+    prefix_keys: list = []
+    recording_prefix = True
+
+    def store_offered_keys(keys, positions, req_context, trigger, **_):
+        keys = list(keys)
+        stored_keys.update(keys)
+        if recording_prefix:
+            prefix_keys.extend(key for key in keys if key not in prefix_keys)
+        return generate_store_output(keys)
+
+    def store_keys_still_held(keys, positions, req_context, trigger, **_):
+        new_keys = [key for key in keys if key not in stored_keys]
+        stored_keys.update(new_keys)
+        return generate_store_output(new_keys)
+
+    runner.manager.prepare_store.side_effect = store_offered_keys
+
+    runner.new_request(token_ids=prefix)
+    # Keep the request alive so its prefix block IDs can be read before finish.
+    runner.run(decoded_tokens=[0])
+    prefix_block_ids = runner.scheduler.kv_cache_manager.get_block_ids(
+        str(runner.req_id)
+    )[0]
+    assert len(prefix_block_ids) >= prefix_tokens // block_size
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_stored=tuple(range(prefix_tokens // block_size)),
+    )
+    recording_prefix = False
+    assert len(prefix_keys) == prefix_tokens // block_size
+
+    if case == "full_fallback":
+        runner.scheduler.reset_prefix_cache()
+        expected_loaded = tuple(range(prefix_tokens // block_size))
+        expected_recomputed = expected_loaded
+        fail_load = True
+        # A failed load drops the unreadable prefix, so recompute stores it.
+        stored_keys.clear()
+        runner.manager.prepare_store.side_effect = store_offered_keys
+    else:
+        runner.scheduler.kv_cache_manager.evict_blocks(
+            set(prefix_block_ids[local_tokens // block_size :])
+        )
+        expected_loaded = tuple(
+            range(local_tokens // block_size, prefix_tokens // block_size)
+        )
+        fail_load = case != "success"
+        if case == "fs_partial_failure":
+            # The filesystem tier drops unreadable chunks, so they must be
+            # stored again after the suffix is recomputed.
+            stored_keys.difference_update(prefix_keys[local_tokens // block_size :])
+            expected_recomputed = expected_loaded
+            runner.manager.prepare_store.side_effect = store_offered_keys
+        elif case == "cpu_partial_failure":
+            # CPU keeps the chunks, so offering them again must not store them.
+            expected_recomputed = ()
+            runner.manager.prepare_store.side_effect = store_keys_still_held
+        else:
+            # A successful load leaves the hit chunks readable and skipped.
+            expected_recomputed = ()
+            runner.manager.prepare_store.side_effect = store_offered_keys
+
+    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.offloading_spec.handler.fail_loads = fail_load
+    runner.new_request(token_ids=prompt)
+    request = runner.scheduler.requests[str(runner.req_id)]
+    runner.run(decoded_tokens=[], expected_loaded=expected_loaded)
+
+    if fail_load:
+        expected_computed = 0 if case == "full_fallback" else local_tokens
+        assert request.num_computed_tokens == expected_computed
+        runner.offloading_spec.handler.fail_loads = False
+        runner.run(
+            decoded_tokens=[EOS_TOKEN_ID],
+            expected_stored=expected_recomputed,
+        )
+    else:
+        runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=())
+
+    assert request.status == RequestStatus.FINISHED_STOPPED
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_sync_load_does_not_reoffer_chunks_stored_in_its_step(
+    request_runner, async_scheduling: bool
+):
+    """A sync load skips the hit before the same step offers stores.
+
+    The load step can compute and store past the hit. The cursor must stay
+    past those chunks, so the next step does not offer them again.
+    """
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+    )
+    config = runner.connector_scheduler.config
+    runner.connector_scheduler.config = config._replace(sync_load_budget_bytes=1 << 30)
+    offered: list = []
+
+    def store_offered_keys(keys, positions, req_context, trigger, **_):
+        keys = list(keys)
+        offered.extend(keys)
+        return generate_store_output(keys)
+
+    runner.manager.prepare_store.side_effect = store_offered_keys
+    runner.new_request(token_ids=[0] * block_size * 3)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1, 2))
+    prefix_keys = list(offered)
+    assert len(prefix_keys) == 3
+
+    runner.scheduler.reset_prefix_cache()
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(3)
+    runner.manager.lookup.return_value = LookupResult.HIT
+    offered.clear()
+    runner.new_request(token_ids=[0] * block_size * 4)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=(0, 1, 2),
+        expected_stored=(3,),
+        expected_flushed=(0, 1, 2),
+    )
+    assert offered
+    assert set(offered).isdisjoint(prefix_keys)
+    assert len(offered) == len(set(offered))
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
 def test_max_offload_tokens_validation(request_runner, async_scheduling: bool):
     """Validates max_offload_tokens: type coercion, boundary values, and capping.
 
@@ -8016,8 +8222,7 @@ def test_reset_cache(request_runner, async_scheduling: bool):
     # Record job counter to verify the reset counter is set correctly.
     job_counter_before_reset = runner.connector_scheduler._job_counter
 
-    # After update_state_after_alloc, the ON_COMPUTE progress is advanced to
-    # skip the loaded prefix; reset_cache must bring it back to 0.
+    # update_state_after_alloc must have advanced ON_COMPUTE progress past 0.
     on_compute = _on_compute(runner.connector_scheduler)
     for req_status in runner.connector_scheduler._req_status.values():
         for idx in range(len(req_status.group_states)):
