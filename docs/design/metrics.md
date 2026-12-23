@@ -683,6 +683,19 @@ OpenTelemetry has a
 Since metrics is a big enough topic on its own, we consider the topic
 of tracing to be quite separate from metrics.
 
+### Structured output grammar timing
+
+For requests that successfully build a structured output grammar, the
+`llm_request` span reports durations in seconds:
+
+- `gen_ai.latency.grammar_queue` measures the wait from submission until a
+  compiler worker starts. Synchronous builds omit this attribute.
+- `gen_ai.latency.grammar_compile` measures the time from the start of the
+  build until the backend returns, including any grammar cache lookup.
+
+Grammar work can overlap the scheduler queue. Adding these durations to
+time to first token would double-count that time.
+
 ### OpenTelemetry Model Forward vs Execute Time
 
 The current implementation exposes the following two metrics:

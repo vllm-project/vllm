@@ -8,6 +8,7 @@ from opentelemetry.sdk.environment_variables import OTEL_EXPORTER_OTLP_TRACES_IN
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.platforms import current_platform
+from vllm.sampling_params import StructuredOutputsParams
 from vllm.tracing import SpanAttributes
 
 # Import shared fixtures from the tracing conftest
@@ -18,11 +19,14 @@ from tests.tracing.conftest import (  # noqa: F401
 )
 
 
-@pytest.mark.parametrize("disable_log_stats", [False, True])
+@pytest.mark.parametrize(
+    ("disable_log_stats", "structured"), [(False, False), (True, False), (True, True)]
+)
 def test_traces(
     monkeypatch: pytest.MonkeyPatch,
     trace_service: FakeTraceService,
     disable_log_stats: bool,
+    structured: bool,
 ):
     with monkeypatch.context() as m:
         m.setenv(OTEL_EXPORTER_OTLP_TRACES_INSECURE, "true")
@@ -35,6 +39,9 @@ def test_traces(
             temperature=0.01,
             top_p=0.1,
             max_tokens=256,
+            structured_outputs=StructuredOutputsParams(choice=["yes", "no"])
+            if structured
+            else None,
         )
         model = "facebook/opt-125m"
         llm = None
@@ -101,6 +108,12 @@ def test_traces(
             assert attributes.get(SpanAttributes.GEN_AI_LATENCY_TIME_IN_QUEUE) > 0
             assert attributes.get(SpanAttributes.GEN_AI_LATENCY_TIME_TO_FIRST_TOKEN) > 0
             assert attributes.get(SpanAttributes.GEN_AI_LATENCY_E2E) > 0
+            if structured:
+                assert attributes[SpanAttributes.GEN_AI_LATENCY_GRAMMAR_QUEUE] >= 0
+                assert attributes[SpanAttributes.GEN_AI_LATENCY_GRAMMAR_COMPILE] >= 0
+            else:
+                assert SpanAttributes.GEN_AI_LATENCY_GRAMMAR_QUEUE not in attributes
+                assert SpanAttributes.GEN_AI_LATENCY_GRAMMAR_COMPILE not in attributes
         finally:
             if llm is not None:
                 shutdown_timeout = 60.0 if current_platform.is_rocm() else 5.0
