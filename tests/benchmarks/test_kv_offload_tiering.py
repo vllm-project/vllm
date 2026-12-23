@@ -68,3 +68,34 @@ def test_compare_tiering_configs(tmp_path, capsys):
         row.split() == ["GuideLLM", "None", "None", "n/a", "itl_p95"]
         for row in output.splitlines()
     )
+
+
+def test_compare_tiering_load_counters(tmp_path, capsys):
+    """Keep per-engine deltas in the opt-in metrics table."""
+    metric = "vllm:kv_offload_load_bytes_total"
+    counters = [
+        {"name": metric, "labels": {"engine": str(i)}, "delta": delta}
+        for i, delta in enumerate((0, 512))
+    ]
+    config = {"kv_connector_extra_config": {"sync_load_budget_bytes": 0}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    run = {
+        "name": "mixed",
+        "config_path": "config.json",
+        "vllm_metrics": {"counters": counters},
+    }
+    (tmp_path / "results.json").write_text(
+        json.dumps({"mode": "cpu", "results": [run]})
+    )
+
+    compare(tmp_path, tmp_path)
+    output = capsys.readouterr().out
+    assert "KV load bytes" not in output
+    assert metric not in output
+
+    compare(tmp_path, tmp_path, with_vllm_metrics=True)
+    rows = capsys.readouterr().out.splitlines()
+    assert [r.split()[1:] for r in rows if metric in r] == [
+        ["0.00", "0.00", f'{metric}{{engine="0"}}'],
+        ["512.00", "512.00", f'{metric}{{engine="1"}}'],
+    ]

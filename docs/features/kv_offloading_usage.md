@@ -658,10 +658,27 @@ python "$bench" --mode cpu --connector-options '{"sync_load_budget_bytes":214748
 Replace the example directories with the session directories printed by the two runs, in order.
 
 ```bash
-python "$bench" compare benchmark_session_20261201_090000 benchmark_session_20261201_091000
+python "$bench" compare benchmark_session_20261201_090000 benchmark_session_20261201_091000 --with-vllm-metrics
 ```
 
-Check that both runs completed successfully and recorded positive KV load bytes. The byte count sums `vllm:kv_offload_load_bytes_total` deltas across both load paths. Hits that exceed the remaining budget still load asynchronously.
+Check each run's status and budget. `--with-vllm-metrics` shows `vllm:kv_offload_load_bytes_total` deltas by label. Positive deltas confirm transfers across either load path. Hits that exceed the remaining budget still load asynchronously.
+
+To get exact bytes per scenario, sum the unrounded deltas in each session's `results.json`. This example keeps missing data distinct from a measured zero.
+
+```bash
+python - benchmark_session_20261201_090000/results.json <<'PY'
+import json
+import sys
+from pathlib import Path
+
+for run in json.loads(Path(sys.argv[1]).read_text())["results"]:
+    counters = run.get("vllm_metrics", {}).get("counters", [])
+    loads = [
+        c["delta"] for c in counters if c["name"] == "vllm:kv_offload_load_bytes_total"
+    ]
+    print(run["name"], sum(loads) if loads else "unavailable")
+PY
+```
 
 Compare `ttft_p95` and `itl_p95` (both in milliseconds) alongside throughput. A same-step load can reduce the time to the first token for one request while delaying the next token for others in the batch.
 

@@ -598,7 +598,31 @@ def parse_fs_options(
 def parse_connector_options(value: str) -> dict:
     options = json.loads(value)
     if not isinstance(options, dict):
-        raise argparse.ArgumentTypeError("expected a JSON object")
+        raise argparse.ArgumentTypeError(f"expected a JSON object, got {value!r}")
+    return options
+
+
+def connector_options_from_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> dict:
+    if args.connector_options is None and args.sync_load_budget_bytes is None:
+        return {}
+    if args.command not in ("bench", "bench-scenario", "run") or args.mode == "gpu":
+        parser.error(
+            "--connector-options and --sync-load-budget-bytes require a "
+            "cpu or fs benchmark"
+        )
+    options = dict(args.connector_options or {})
+    if args.sync_load_budget_bytes is not None:
+        if "sync_load_budget_bytes" in options:
+            parser.error("specify sync_load_budget_bytes only once")
+        options["sync_load_budget_bytes"] = args.sync_load_budget_bytes
+    budget = options.get("sync_load_budget_bytes", 0)
+    if type(budget) is not int or budget < 0:
+        parser.error(
+            "--sync-load-budget-bytes (sync_load_budget_bytes) must be a "
+            "non-negative integer"
+        )
     return options
 
 
@@ -704,23 +728,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    options = args.connector_options or {}
-    if args.connector_options is not None or args.sync_load_budget_bytes is not None:
-        if args.command not in ("bench", "bench-scenario", "run") or args.mode == "gpu":
-            parser.error(
-                "--connector-options and --sync-load-budget-bytes require a "
-                "cpu or fs benchmark"
-            )
-        if args.sync_load_budget_bytes is not None:
-            if "sync_load_budget_bytes" in options:
-                parser.error("specify sync_load_budget_bytes only once")
-            options["sync_load_budget_bytes"] = args.sync_load_budget_bytes
-        budget = options.get("sync_load_budget_bytes", 0)
-        if type(budget) is not int or budget < 0:
-            parser.error(
-                "--sync-load-budget-bytes (sync_load_budget_bytes) must be a "
-                "non-negative integer"
-            )
+    options = connector_options_from_args(parser, args)
 
     by_name = {sc.name: sc for sc in SCENARIOS}
     if args.command == "list":
