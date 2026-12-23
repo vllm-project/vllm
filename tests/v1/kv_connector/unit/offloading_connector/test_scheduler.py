@@ -7530,6 +7530,44 @@ def test_failed_load_ends_or_reruns_its_request(
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
+def test_failed_load_with_local_prefix_stores_recomputed_chunks(
+    request_runner, async_scheduling: bool
+):
+    """A failed load preserving a local prefix still stores recomputed chunks."""
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+    )
+    runner.scheduler.recompute_kv_load_failures = True
+    runner.new_request(token_ids=[0] * block_size * 4)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1, 2, 3))
+
+    handler = runner.offloading_spec.handler
+    runner.scheduler.kv_cache_manager.evict_blocks(
+        {
+            block_id
+            for block_id, gpu_block in runner.gpu_blocks.items()
+            if gpu_block.request_block_offset >= 2
+        }
+    )
+    runner.new_request(token_ids=[0] * (block_size * 4 + 1))
+    request = runner.scheduler.requests[str(runner.req_id)]
+    runner.manager.lookup.return_value = LookupResult.HIT
+    handler.fail_loads = True
+    runner.run(decoded_tokens=[], expected_loaded=(2, 3))
+
+    assert request.num_computed_tokens == block_size * 2
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1, 2, 3))
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert request.num_output_tokens == 1
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
 def test_max_offload_tokens_validation(request_runner, async_scheduling: bool):
     """Validates max_offload_tokens: type coercion, boundary values, and capping.
 

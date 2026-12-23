@@ -2306,6 +2306,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         job_status.req_id,
                     )
                     req_status.load_failed = True
+                    # A block-error rewind preserves a local prefix, so core
+                    # skips get_num_new_matched_tokens() on retry.
+                    for handler in self._store_handlers.values():
+                        handler.on_request_restarted(job_status.req_id)
                 transfers.append(
                     CompletedTransfer(
                         keys=job_status.keys,

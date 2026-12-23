@@ -141,8 +141,9 @@ class StoreTriggerHandler(ABC):
         return
 
     def on_request_restarted(self, req_id: ReqId) -> None:
-        """Called when a request starts again from token 0, for example after
-        a preemption. Its GPU blocks are gone.
+        """Called when a request restarts from token 0 (for example after a
+        preemption, when its GPU blocks are gone) or retries after a failed
+        async load that preserved a local prefix.
 
         Args:
             req_id: the restarted request.
