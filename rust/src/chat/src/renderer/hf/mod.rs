@@ -20,7 +20,8 @@ use self::template::{CompiledChatTemplate, TemplateContext, request_template_fue
 use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
 use crate::error::{Result, bail_invalid_continue_final_message, invalid_continue_final_message};
 use crate::request::{
-    ChatContent, ChatContentPart, ChatMessage, ChatOptions, ChatRequest, ResolvedToolContext,
+    ChatContent, ChatContentPart, ChatMessage, ChatOptions, ChatRequest, OperatorRole,
+    OperatorText, ResolvedToolContext,
 };
 use crate::{
     AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions,
@@ -258,12 +259,10 @@ impl HfChatRenderer {
         request: &ChatRequest,
     ) -> Result<RenderedPrompt> {
         let lowered = effective_template.developer_role().lower(&request.messages);
-        let content_format = effective_template.content_format_for(&lowered);
         let mut messages = to_template_messages(
             &lowered,
             &request.tool_context,
-            content_format,
-            effective_template.renders_tool_references(content_format),
+            effective_template,
             self.multimodal.as_ref(),
         )?;
 
@@ -282,7 +281,6 @@ impl HfChatRenderer {
             (!request.listed_tools().is_empty()).then(|| to_template_tools(request.listed_tools()));
         trace!(
             message_count = messages.len(),
-            ?content_format,
             ?messages,
             ?tools,
             "applying chat template"
@@ -358,8 +356,8 @@ fn request_template_error(error: Error) -> Error {
 struct TemplateMessage<'a> {
     role: &'a str,
     content: TemplateContent,
-    // Developer-role messages may provide message-local tools in the same shape
-    // as top-level request tools.
+    // A tool declaration provides message-local tools in the same shape as
+    // top-level request tools.
     tools: Option<Vec<TemplateTool>>,
     // Reasoning-capable HF templates are inconsistent on the exact field name,
     // so expose both variants for compatibility.
@@ -431,18 +429,18 @@ struct TemplateToolDefinition {
 fn to_template_messages<'a>(
     messages: &'a [ChatMessage],
     tool_context: &ResolvedToolContext,
-    content_format: ChatTemplateContentFormat,
-    renders_tool_references: bool,
+    template: &CompiledChatTemplate,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<Vec<TemplateMessage<'a>>> {
     messages
         .iter()
         .map(|message| {
+            let content_format = template.content_format_for(message);
             to_template_message(
                 message,
                 tool_context,
                 content_format,
-                renders_tool_references,
+                template.renders_tool_references(content_format),
                 multimodal,
             )
         })
@@ -466,15 +464,42 @@ fn to_template_message<'a>(
             tool_calls: None,
             tool_call_id: None,
         },
-        ChatMessage::Developer { content, tools } => TemplateMessage {
+        ChatMessage::Developer { content } => TemplateMessage {
             role: "developer",
             content: to_template_content(content, tool_context, content_format, multimodal)?,
-            tools: tools.as_deref().map(to_template_tools),
+            tools: None,
             reasoning: None,
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
         },
+        // Only a template that names `developer` gets here
+        // (`DeveloperRole::lower`): the declaration is a message of its
+        // text's role with the tools. Without text it is a developer message
+        // with empty content: `""`, or `[]` when the template reads parts.
+        ChatMessage::ToolDeclaration { tools, text } => {
+            let empty = ChatContent::Parts(Vec::new());
+            let (role, content) = match text {
+                Some(OperatorText {
+                    role: OperatorRole::System,
+                    content,
+                }) => ("system", content),
+                Some(OperatorText {
+                    role: OperatorRole::Developer,
+                    content,
+                }) => ("developer", content),
+                None => ("developer", &empty),
+            };
+            TemplateMessage {
+                role,
+                content: to_template_content(content, tool_context, content_format, multimodal)?,
+                tools: Some(to_template_tools(tools)),
+                reasoning: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }
+        }
         ChatMessage::User { content } => TemplateMessage {
             role: "user",
             content: to_template_content(content, tool_context, content_format, multimodal)?,
@@ -492,7 +517,7 @@ fn to_template_message<'a>(
             let text_parts = content
                 .iter()
                 .filter_map(|block| match block {
-                    AssistantContentBlock::Text { text } => Some(ChatContentPart::text(text)),
+                    AssistantContentBlock::Text { text, .. } => Some(ChatContentPart::text(text)),
                     AssistantContentBlock::Reasoning { .. }
                     | AssistantContentBlock::ToolCall(_) => None,
                 })
@@ -800,11 +825,12 @@ mod tests {
     use super::{ChatTemplateContentFormatOption, HfChatRenderer, MultimodalRenderInfo};
     use crate::EffortValue;
     use crate::renderer::test_utils::{
-        assert_tool_search_keeps_prompt_prefix, tool_search_request,
+        assert_tool_declaration_lists_tools_up_front, assert_tool_search_keeps_prompt_prefix,
+        tool_declaration_request, tool_search_request,
     };
     use crate::request::{
         ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice,
-        GenerationPromptMode, ResolvedToolContext,
+        GenerationPromptMode, OperatorRole, ResolvedToolContext,
     };
     use crate::{AssistantContentBlock, ChatRenderer, Error, ErrorKind, InputAudioFormat, Result};
 
@@ -826,16 +852,13 @@ mod tests {
     #[test]
     fn dynamic_tools_are_exposed_as_effective_template_tools() {
         let messages = vec![
-            ChatMessage::developer(
-                "",
-                Some(vec![ChatTool {
-                    name: "lookup".to_string(),
-                    description: None,
-                    parameters: serde_json::json!({"type": "object"}),
-                    strict: None,
-                    defer_loading: None,
-                }]),
-            ),
+            ChatMessage::tool_declaration(vec![ChatTool {
+                name: "lookup".to_string(),
+                description: None,
+                parameters: serde_json::json!({"type": "object"}),
+                strict: None,
+                defer_loading: None,
+            }]),
             ChatMessage::user("hello"),
         ];
         let tool_context = ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap();
@@ -1017,15 +1040,15 @@ mod tests {
         // developer context update mid-conversation.
         let codex = sample_request(vec![
             ChatMessage::system("instructions"),
-            ChatMessage::developer("base", None),
+            ChatMessage::developer("base"),
             ChatMessage::user("question"),
             ChatMessage::assistant_text("answer"),
-            ChatMessage::developer("update", None),
+            ChatMessage::developer("update"),
             ChatMessage::user("follow-up"),
         ]);
         // The caller's own non-leading system message stays as sent.
         let caller_system = sample_request(vec![
-            ChatMessage::developer("base", None),
+            ChatMessage::developer("base"),
             ChatMessage::user("question"),
             ChatMessage::system("update"),
             ChatMessage::user("follow-up"),
@@ -1034,7 +1057,7 @@ mod tests {
         // No user turn follows the developer message: it joins the previous one.
         let before_assistant = sample_request(vec![
             ChatMessage::user("question"),
-            ChatMessage::developer("update", None),
+            ChatMessage::developer("update"),
             ChatMessage::assistant_text("answer"),
             ChatMessage::user("follow-up"),
         ]);
@@ -1068,7 +1091,7 @@ mod tests {
     /// Its tools are listed up front, so the message itself writes no turn,
     /// also when it opens the conversation.
     #[test]
-    fn developer_messages_with_only_tools_render_no_turn() {
+    fn tool_declarations_without_text_render_no_turn() {
         let tool = ChatTool {
             name: "lookup".to_string(),
             description: None,
@@ -1086,10 +1109,7 @@ mod tests {
             ResolvedToolContext::new(&up_front.messages, vec![tool.clone()], None, true).unwrap();
         for position in [0, history.len()] {
             let mut messages = history.to_vec();
-            messages.insert(
-                position,
-                ChatMessage::developer("", Some(vec![tool.clone()])),
-            );
+            messages.insert(position, ChatMessage::tool_declaration(vec![tool.clone()]));
             let added = sample_request(messages);
 
             for template in [QWEN3_0_6B_TEMPLATE, QWEN3_5_0_8B_TEMPLATE] {
@@ -1100,6 +1120,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Qwen3 renders a system message anywhere, and does not name
+    /// `developer`.
+    #[test]
+    fn tool_declaration_text_renders_as_its_message() {
+        assert_tool_declaration_lists_tools_up_front(|request| {
+            render(Some(QWEN3_0_6B_TEMPLATE), request).unwrap()
+        });
     }
 
     #[test]
@@ -1125,7 +1154,7 @@ mod tests {
             .unwrap()
         };
         let with_system = render(ChatMessage::system("base"));
-        assert_eq!(render(ChatMessage::developer("base", None)), with_system);
+        assert_eq!(render(ChatMessage::developer("base")), with_system);
         assert!(with_system.contains("<|vision_start|><|image_pad|><|vision_end|>"));
     }
 
@@ -1149,7 +1178,7 @@ mod tests {
                 .unwrap()
         };
         expect!["<developer>base<user>question<image>"]
-            .assert_eq(&render(ChatMessage::developer("base", None)));
+            .assert_eq(&render(ChatMessage::developer("base")));
         expect!["<system>base<user>question<image>"]
             .assert_eq(&render(ChatMessage::system("base")));
     }
@@ -1159,18 +1188,15 @@ mod tests {
         // A developer message after the leading run joins the user turn
         // next to it, so its media placeholder stays in media order.
         let request = sample_request(vec![
-            ChatMessage::developer("base", None),
+            ChatMessage::developer("base"),
             ChatMessage::user(vec![
                 ChatContentPart::text("question"),
                 ChatContentPart::image_url("data:image/png;base64,a"),
             ]),
-            ChatMessage::developer(
-                vec![
-                    ChatContentPart::text("update"),
-                    ChatContentPart::image_url("data:image/png;base64,b"),
-                ],
-                None,
-            ),
+            ChatMessage::developer(vec![
+                ChatContentPart::text("update"),
+                ChatContentPart::image_url("data:image/png;base64,b"),
+            ]),
         ]);
         let rendered = render_mm(
             QWEN3_5_0_8B_TEMPLATE,
@@ -1407,6 +1433,7 @@ mod tests {
                 ["a", "", "b"]
                     .map(|text| AssistantContentBlock::Text {
                         text: text.to_string(),
+                        phase: None,
                     })
                     .to_vec(),
             ),
@@ -1567,11 +1594,45 @@ mod tests {
         "#]].assert_eq(&rendered);
     }
 
+    /// A template that names `developer` gets a tool declaration as a message
+    /// of its text's role with the tools. Without text it is a developer
+    /// message with empty content: `""`, or `[]` when the template reads parts.
+    #[test]
+    fn tool_declaration_reaches_native_template_as_message_with_tools() {
+        let roles = [
+            Some(OperatorRole::System),
+            Some(OperatorRole::Developer),
+            None,
+        ];
+        let template = "{% set developer_role = 'developer' %}{{ messages[1].role }}|{{ messages[1].content }}|{{ messages[1].tools[0].function.name }}";
+        let rendered =
+            roles.map(|role| render(Some(template), &tool_declaration_request(role)).unwrap());
+        expect![[r#"
+            [
+                "system|policy|lookup",
+                "developer|policy|lookup",
+                "developer||lookup",
+            ]
+        "#]]
+        .assert_debug_eq(&rendered);
+
+        let template = "{% set developer_role = 'developer' %}{% for message in messages %}{{ message.role }}{% for part in message.content %}[{{ part.text }}]{% endfor %};{% endfor %}";
+        let rendered =
+            roles.map(|role| render(Some(template), &tool_declaration_request(role)).unwrap());
+        expect![[r#"
+            [
+                "user[question];system[policy];",
+                "user[question];developer[policy];",
+                "user[question];developer;",
+            ]
+        "#]]
+        .assert_debug_eq(&rendered);
+    }
+
     #[test]
     fn chat_template_preserves_developer_tools() {
-        let request = sample_request(vec![ChatMessage::developer(
-            "policy",
-            Some(vec![ChatTool {
+        let request = sample_request(vec![ChatMessage::tool_declaration_with_text(
+            vec![ChatTool {
                 name: "get_weather".to_string(),
                 description: Some("Get weather".to_string()),
                 parameters: serde_json::json!({
@@ -1581,7 +1642,9 @@ mod tests {
                 }),
                 strict: Some(true),
                 defer_loading: None,
-            }]),
+            }],
+            OperatorRole::Developer,
+            "policy",
         )]);
 
         let rendered = render(
@@ -1661,7 +1724,7 @@ mod tests {
         expect![[r#"
             (
                 "<user>a[IMG]b",
-                "<system>policy<user>a\n<image>\nb",
+                "<system>policy<user>a[IMG]b",
             )
         "#]]
         .assert_debug_eq(&(render(&image_request()), render(&with_system)));
@@ -1831,6 +1894,7 @@ mod tests {
             },
             AssistantContentBlock::Text {
                 text: "outer".to_string(),
+                phase: None,
             },
         ])]);
 
@@ -2074,6 +2138,7 @@ mod tests {
                 },
                 AssistantContentBlock::Text {
                     text: "Paris is the capital of France.".to_string(),
+                    phase: None,
                 },
             ]),
             ChatMessage::text(ChatRole::User, "Tell me about Paris more."),
@@ -2103,6 +2168,7 @@ mod tests {
                 },
                 AssistantContentBlock::Text {
                     text: "2".to_string(),
+                    phase: None,
                 },
             ]),
         ]);

@@ -340,6 +340,17 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         sched = self.connector_scheduler
         return sched is not None and sched.supports_load_range
 
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        sched = self.connector_scheduler
+        return sched is not None and sched.completes_divergent_hits
+
+    def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
+        sched = self.connector_scheduler
+        if sched is None:
+            return super().get_loaded_kv_cache_group_ids(request)
+        return sched.loaded_group_ids(request)
+
     def update_state_after_alloc_for_range(
         self, request: Request, blocks: KVCacheBlocks, load_range: KVLoadRange
     ) -> None:
