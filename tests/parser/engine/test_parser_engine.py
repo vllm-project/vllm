@@ -1136,6 +1136,70 @@ def test_qwen4_parser_opens_tool_calls_only_on_control_tokens():
     assert not tool_calls
 
 
+def test_qwen3_xml_strict_parser_opens_tool_calls_only_on_control_tokens():
+    """`qwen3_xml_strict` pairs with `qwen3` reasoning and drops bare `<function=`."""
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="qwen3_xml_strict",
+        reasoning_parser_name="qwen3",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    assert parser_cls.tool_parser_cls is not None
+    assert parser_cls.tool_parser_cls.structural_tag_model == "qwen_3_coder"
+
+    call = "<function=demo_fn>\n<parameter=path>\n/tmp/a\n</parameter>\n</function>\n"
+    wrapped = f"<tool_call>\n{call}</tool_call>"
+    request = _make_delegating_request()
+    request.tools = [MagicMock()]
+    token_text = {v: k for k, v in _VOCAB.items()}
+
+    def make_parser(*, enable_thinking: bool = False):
+        return parser_cls(
+            make_mock_tokenizer(_VOCAB),
+            chat_template_kwargs={"enable_thinking": enable_thinking},
+        )
+
+    def stream(token_ids: list[int], *, enable_thinking: bool = False):
+        parser = make_parser(enable_thinking=enable_thinking)
+        content, names = "", []
+        for i, token_id in enumerate(token_ids):
+            delta = parser.parse_delta(
+                token_text.get(token_id, chr(token_id)),
+                [token_id],
+                request,
+                prompt_token_ids=[1],
+                finished=i == len(token_ids) - 1,
+            )
+            if delta is None:
+                continue
+            content += delta.content or ""
+            names += [c.function.name for c in delta.tool_calls or [] if c.function]
+        return content, [name for name in names if name]
+
+    assert stream([ord(c) for c in call]) == (call, [])
+    assert stream([ord(c) for c in wrapped]) == (wrapped, [])
+    quoted_with_thinking = [ord("t"), _VOCAB["</think>"], *(ord(c) for c in wrapped)]
+    assert stream(quoted_with_thinking, enable_thinking=True) == (wrapped, [])
+    control = [_VOCAB["<tool_call>"], *map(ord, f"\n{call}"), _VOCAB["</tool_call>"]]
+    assert stream(control) == ("", ["demo_fn"])
+
+    _, content, tool_calls = make_parser().parse(
+        call,
+        request,
+        enable_auto_tools=True,
+        model_output_token_ids=[ord(c) for c in call],
+    )
+    assert content == call
+    assert not tool_calls
+
+    # Unlike `qwen4`, `qwen3_xml_strict` keeps default special-token spacing.
+    req = ChatCompletionRequest(model="m", messages=[{"role": "user", "content": "hi"}])
+    adjusted = make_parser().adjust_request(req)
+    params = adjusted.to_sampling_params(max_tokens=8, default_sampling_params={})
+    assert params.skip_special_tokens is False
+    assert params.spaces_between_special_tokens is True
+
+
 @pytest.mark.parametrize(
     ("request_kwargs", "spaces"),
     [({}, False), ({"spaces_between_special_tokens": True}, True)],

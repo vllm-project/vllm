@@ -617,6 +617,8 @@ Supported models:
 
 Flags: `--tool-call-parser qwen3_xml`
 
+By default, `qwen3_xml` (and its alias `qwen3_coder`) accepts a bare `<function=` tag in content without a preceding `<tool_call>` token for backward compatibility with older checkpoints. For Qwen3 / Qwen3.5 deployments processing untrusted input where tool calls should only open on an explicit `<tool_call>` control token, use `--tool-call-parser qwen3_xml_strict` (paired with `--reasoning-parser qwen3`).
+
 ### Qwen4 Models (`qwen4`)
 
 Supported models:

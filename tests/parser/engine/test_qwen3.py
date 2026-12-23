@@ -21,8 +21,12 @@ from tests.parser.engine.streaming_helpers import (
 )
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.qwen3 import (
+    THINK_END,
+    THINK_START,
     TOOL_CALL_END,
     TOOL_CALL_START,
+    Qwen3Parser,
+    Qwen3StrictParser,
     qwen3_config,
 )
 
@@ -1534,3 +1538,197 @@ def test_mimo_preserves_verbatim_parameter_values(
     )
     assert collect_function_name(results) == "run"
     assert json.loads(collect_tool_arguments(results)) == {"text": value}
+
+
+class TestStrictToolCallMode:
+    """Opt-in strict mode drops the bare `<function=` fallback in CONTENT."""
+
+    _VOCAB = {
+        THINK_START: 200,
+        THINK_END: 201,
+        TOOL_CALL_START: 202,
+        TOOL_CALL_END: 203,
+    }
+    _QUOTED_XML = (
+        "Refused payload:\n<tool_call>\n<function=demo_fn>\n<parameter=path>\n"
+        "/tmp/a\n</parameter>\n</function>\n</tool_call>\nNo tool called."
+    )
+
+    @pytest.fixture
+    def strict_tokenizer(self):
+        return make_mock_tokenizer(self._VOCAB)
+
+    @staticmethod
+    def _make_strict(tokenizer, mode: str, *, thinking: bool) -> Qwen3Parser:
+        chat_kwargs = {"enable_thinking": thinking}
+        if mode == "strict_cls":
+            return Qwen3StrictParser(tokenizer, chat_template_kwargs=chat_kwargs)
+        return Qwen3Parser(
+            tokenizer,
+            chat_template_kwargs=chat_kwargs,
+            allow_bare_func_prefix=False,
+        )
+
+    @pytest.mark.parametrize("thinking", [True, False], ids=["thinking", "no_thinking"])
+    @pytest.mark.parametrize("mode", ["strict_cls", "kwarg"])
+    def test_split_subword_quoted_xml_ignored_in_strict_mode(
+        self, strict_tokenizer, mock_request, thinking, mode
+    ):
+        """Quoted XML without `<tool_call>` control token ID stays content."""
+        sub_ids = [ord(c) for c in self._QUOTED_XML]
+        if thinking:
+            sub_ids = (
+                [ord(c) for c in "Reviewed fixture."]
+                + [self._VOCAB[THINK_END]]
+                + sub_ids
+            )
+        text = strict_tokenizer.decode(sub_ids)
+
+        # Default Qwen3Parser keeps the bare `<function=` fallback for compat.
+        _, _, default_tcs = Qwen3Parser(
+            strict_tokenizer, chat_template_kwargs={"enable_thinking": thinking}
+        ).parse(
+            text, mock_request, enable_auto_tools=True, model_output_token_ids=sub_ids
+        )
+        assert default_tcs is not None
+        assert [(tc.name, tc.arguments) for tc in default_tcs] == [
+            ("demo_fn", '{"path": "/tmp/a"}')
+        ]
+
+        # Strict mode ignores quoted XML and preserves it as plain content.
+        reasoning, content, strict_tcs = self._make_strict(
+            strict_tokenizer, mode, thinking=thinking
+        ).parse(
+            text, mock_request, enable_auto_tools=True, model_output_token_ids=sub_ids
+        )
+        assert strict_tcs is None
+        assert content == self._QUOTED_XML
+        assert reasoning == ("Reviewed fixture." if thinking else None)
+
+    @pytest.mark.parametrize("thinking", [True, False], ids=["thinking", "no_thinking"])
+    def test_genuine_control_token_preserved_after_quoted_xml(
+        self, strict_tokenizer, mock_request, thinking
+    ):
+        """Quoted split-subword XML stays content while a real call parses."""
+        real_body = (
+            "\n<function=real_fn>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n"
+        )
+        token_ids = (
+            (
+                [ord(c) for c in "Inspecting."] + [self._VOCAB[THINK_END]]
+                if thinking
+                else []
+            )
+            + [ord(c) for c in self._QUOTED_XML + "\n"]
+            + [self._VOCAB[TOOL_CALL_START]]
+            + [ord(c) for c in real_body]
+            + [self._VOCAB[TOOL_CALL_END]]
+        )
+        text = strict_tokenizer.decode(token_ids)
+
+        reasoning, content, tool_calls = Qwen3StrictParser(
+            strict_tokenizer, chat_template_kwargs={"enable_thinking": thinking}
+        ).parse(
+            text, mock_request, enable_auto_tools=True, model_output_token_ids=token_ids
+        )
+        assert reasoning == ("Inspecting." if thinking else None)
+        assert content == self._QUOTED_XML
+        assert tool_calls is not None
+        assert [(tc.name, tc.arguments) for tc in tool_calls] == [
+            ("real_fn", '{"city": "Tokyo"}')
+        ]
+
+    def test_parallel_genuine_tool_calls_preserved(
+        self, strict_tokenizer, mock_request
+    ):
+        body1 = "\n<function=f1>\n<parameter=a>1</parameter>\n</function>\n"
+        body2 = "\n<function=f2>\n<parameter=b>2</parameter>\n</function>\n"
+        token_ids = [
+            self._VOCAB[TOOL_CALL_START],
+            *(ord(c) for c in body1),
+            self._VOCAB[TOOL_CALL_END],
+            self._VOCAB[TOOL_CALL_START],
+            *(ord(c) for c in body2),
+            self._VOCAB[TOOL_CALL_END],
+        ]
+        text = strict_tokenizer.decode(token_ids)
+
+        _, content, tool_calls = Qwen3StrictParser(
+            strict_tokenizer, chat_template_kwargs={"enable_thinking": False}
+        ).parse(
+            text, mock_request, enable_auto_tools=True, model_output_token_ids=token_ids
+        )
+        assert content is None
+        assert tool_calls is not None
+        assert [(tc.name, tc.arguments) for tc in tool_calls] == [
+            ("f1", '{"a": "1"}'),
+            ("f2", '{"b": "2"}'),
+        ]
+
+    def test_streaming_split_subword_quoted_xml_vs_genuine_call(
+        self, strict_tokenizer, mock_request
+    ):
+        """Streaming `parse_delta` rejects split-subword XML and parses real calls."""
+        token_text = {v: k for k, v in self._VOCAB.items()}
+
+        def stream(token_ids: list[int]) -> tuple[str, list[tuple[str, str]]]:
+            strict_parser = Qwen3StrictParser(
+                strict_tokenizer, chat_template_kwargs={"enable_thinking": True}
+            )
+            content = ""
+            calls: dict[int, list[str]] = {}
+            for i, tid in enumerate(token_ids):
+                delta = strict_parser.parse_delta(
+                    token_text.get(tid, chr(tid)),
+                    [tid],
+                    mock_request,
+                    finished=i == len(token_ids) - 1,
+                )
+                if delta is None:
+                    continue
+                content += delta.content or ""
+                for tc in delta.tool_calls or []:
+                    entry = calls.setdefault(tc.index, ["", ""])
+                    if tc.function:
+                        if tc.function.name:
+                            entry[0] += tc.function.name
+                        if tc.function.arguments:
+                            entry[1] += tc.function.arguments
+            return content, [(name, args) for name, args in calls.values()]
+
+        quoted_ids = (
+            [ord(c) for c in "Thinking."]
+            + [self._VOCAB[THINK_END]]
+            + [ord(c) for c in self._QUOTED_XML]
+        )
+        assert stream(quoted_ids) == (self._QUOTED_XML, [])
+
+        real_body = (
+            "\n<function=demo_fn>\n<parameter=path>\n"
+            "/tmp/a\n</parameter>\n</function>\n"
+        )
+        real_ids = (
+            [ord(c) for c in "Thinking."]
+            + [self._VOCAB[THINK_END], self._VOCAB[TOOL_CALL_START]]
+            + [ord(c) for c in real_body]
+            + [self._VOCAB[TOOL_CALL_END]]
+        )
+        assert stream(real_ids) == ("", [("demo_fn", '{"path": "/tmp/a"}')])
+
+    def test_bare_func_prefix_text_only_default_vs_strict(
+        self, strict_tokenizer, mock_request
+    ):
+        bare = "<function=demo_fn>\n<parameter=path>/tmp/a</parameter>\n</function>"
+
+        default_res = Qwen3Parser(
+            strict_tokenizer, chat_template_kwargs={"enable_thinking": False}
+        ).extract_tool_calls(bare, mock_request)
+        assert default_res.tools_called is True
+        assert default_res.tool_calls[0].function.name == "demo_fn"
+
+        strict_res = Qwen3StrictParser(
+            strict_tokenizer, chat_template_kwargs={"enable_thinking": False}
+        ).extract_tool_calls(bare, mock_request)
+        assert strict_res.tools_called is False
+        assert strict_res.tool_calls == []
+        assert strict_res.content == bare
