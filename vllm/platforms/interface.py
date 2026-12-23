@@ -1337,7 +1337,7 @@ class Platform:
     @classmethod
     def free_device_memory(cls, device: torch.device | None = None) -> int:
         """Free bytes on device (None: the current one) to size memory from.
-        Platforms whose reported free memory is too low override this.
+        Platforms whose reported free memory is off override this.
         """
         from vllm.utils.mem_utils import device_memory_info
 

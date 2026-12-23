@@ -3,6 +3,9 @@
 """Finding amdgpu's exact VRAM counter from KFD topology and DRM sysfs, and free
 memory by it. Plain files in a temporary directory, so this runs without a GPU."""
 
+import functools
+import pathlib
+
 import pytest
 import torch
 
@@ -135,6 +138,45 @@ def test_no_kfd_topology(tmp_path):
     assert path is None and "no KFD topology" in reason
 
 
+class Clock:
+    """Time that passes only in sleep, which may change the exact count."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.events = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        while self.events and self.now >= self.events[0][0]:
+            self.events.pop(0)[1]()
+
+
+@pytest.fixture
+def exact_free(tmp_path, monkeypatch):
+    """Free memory of a 32 GB GPU whose exact count takes the values of `used`
+    at the given seconds, while HIP reports `reported_free`."""
+
+    def exact_free(reported_free, used):
+        path = _vram(tmp_path, used=used.pop(0))
+        clock = Clock()
+        clock.events = [
+            (at, functools.partial(pathlib.Path(path).write_text, f"{value}\n"))
+            for at, value in used.items()
+        ]
+        monkeypatch.setattr(rocm_device_memory, "time", clock)
+        monkeypatch.setitem(rocm_device_memory._vram_used_files, 0, path)
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda index: None)
+        monkeypatch.setattr(
+            torch.cuda, "mem_get_info", lambda index: (reported_free, 32 * GB)
+        )
+        return rocm_device_memory.exact_free_memory(torch.device("cuda:0"))
+
+    return exact_free
+
+
 @pytest.mark.parametrize(
     "reported_free",
     [
@@ -142,14 +184,14 @@ def test_no_kfd_topology(tmp_path):
         pytest.param(24 * GB, id="page-tables-left-out"),
     ],
 )
-def test_free_memory_follows_the_exact_count(root, monkeypatch, reported_free):
+def test_free_memory_follows_the_exact_count(exact_free, reported_free):
     """22 of 32 GB are free by the exact count, whichever way HIP's free memory
     is off."""
-    path = _vram(root, used=10 * GB)
-    monkeypatch.setitem(rocm_device_memory._vram_used_files, 0, path)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda index: None)
-    monkeypatch.setattr(
-        torch.cuda, "mem_get_info", lambda index: (reported_free, 32 * GB)
-    )
-    device = torch.device("cuda:0")
-    assert rocm_device_memory.exact_free_memory(device) == 22 * GB
+    assert exact_free(reported_free, {0: 10 * GB}) == 22 * GB
+
+
+@pytest.mark.parametrize("reported_free", [20 * GB, 24 * GB])
+def test_memory_still_being_erased_counts_as_free(exact_free, reported_free):
+    """A freed 15 GB buffer stays in the exact count for a second, until all of
+    it is erased."""
+    assert exact_free(reported_free, {0: 25 * GB, 1: 10 * GB}) == 22 * GB

@@ -97,7 +97,9 @@ def find_vram_used_file(
 # A reading is settled once the difference between the two counts has not risen
 # for this long. Freed memory stays in the exact count until the driver has
 # erased it (about 10 ms per GB on an R9700) while free memory shows it free at
-# once, which lowers what appears hidden.
+# once, which lowers what appears hidden. A buffer leaves the exact count only
+# when all of it is erased, so a pause does not settle a negative difference: it
+# is sampled for the longest time.
 SETTLE_SECONDS = 0.2
 MAX_SAMPLING_SECONDS = 2.0
 SAMPLE_INTERVAL_SECONDS = 0.002
@@ -142,7 +144,7 @@ def exact_free_memory(device: torch.device | None = None) -> int | None:
     Free memory as HIP reports it, corrected by the total less the exact count
     less HIP's free memory, sampled until that stops rising. The correction is
     negative when page tables take more than HIP's count sets aside for them. An
-    erase still pending afterwards only makes the result smaller. Other
+    erase still pending after that makes the result smaller. Other
     processes' allocations lower both counts alike. The exact count leaves out
     KFD's page-table reserve and RAS pages (about 80 MB on an R9700), which
     KV_CACHE_MARGIN_FLOOR_BYTES covers.
@@ -166,11 +168,12 @@ def exact_free_memory(device: torch.device | None = None) -> int | None:
             return None
         now = time.monotonic()
         # When another process allocated between the two counts, free memory may
-        # already show it: the later count then never makes too much seem hidden.
+        # already show it: the later count then does not make too much seem hidden.
         sample = total - max(used, used_after) - free
         if hidden is None or sample > hidden:
             hidden, last_rise = sample, now
-        if now - last_rise >= SETTLE_SECONDS or now - start >= MAX_SAMPLING_SECONDS:
+        settled = hidden >= 0 and now - last_rise >= SETTLE_SECONDS
+        if settled or now - start >= MAX_SAMPLING_SECONDS:
             break
         time.sleep(SAMPLE_INTERVAL_SECONDS)
     logger.info(
