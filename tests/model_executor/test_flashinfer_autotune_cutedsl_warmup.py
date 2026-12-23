@@ -2,12 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import socket
 import sys
+import time
 from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 
 import vllm.distributed.parallel_state as ps
 import vllm.model_executor.warmup.kernel_warmup as warmup
@@ -30,8 +35,7 @@ def _ev(*buckets: int) -> list[tuple[bool, int | str]]:
     return [(False, m) for m in buckets] + [(False, "mm")]
 
 
-@pytest.fixture
-def replay(monkeypatch):
+def _make_replay(monkeypatch):
     def run(
         cache_path,
         *,
@@ -41,7 +45,6 @@ def replay(monkeypatch):
         pp: int = 1,
         is_moe: bool = False,
         buckets: tuple[int, ...] = (1, 16, 128, 8192),
-        map_bucket=lambda b: b,
         world=None,
         tp=None,
         ep=None,
@@ -101,7 +104,6 @@ def replay(monkeypatch):
             (fi_utils, "has_flashinfer_autotune_v2", lambda: False),
             (fi_utils, "autotune", fake_autotune),
             (fi_utils, "flashinfer_get_hybrid_num_tokens_buckets", lambda _: buckets),
-            (fi_utils, "flashinfer_map_to_hybrid_bucket_uncapped", map_bucket),
             (warmup, "resolve_rank_flashinfer_autotune_file", lambda _: cache_path),
             (warmup, "flashinfer_autotune_skip_ops", lambda _: None),
             (warmup, "replayssm_autotune_warmup", lambda _: None),
@@ -118,6 +120,11 @@ def replay(monkeypatch):
         return recorded
 
     return run
+
+
+@pytest.fixture
+def replay(monkeypatch):
+    return _make_replay(monkeypatch)
 
 
 @pytest.mark.parametrize(
@@ -184,10 +191,28 @@ def test_cutedsl_cache_hit_off_grid_max_tokens(
             tuner=tuner,
             max_tokens=max_tokens,
             buckets=fi_moe_utils.get_hybrid_num_tokens_buckets(max_tokens),
-            map_bucket=fi_moe_utils.map_to_hybrid_bucket_uncapped,
         )
         == expected
     )
+
+
+class _RankTuner:
+    """Load per-rank winners without requiring FlashInfer in spawned processes."""
+
+    def __init__(self):
+        self._dirty = False
+        self._file_configs = {}
+        self.reject_load = False
+
+    def load_configs(self, path):
+        if self.reject_load:
+            return False
+        self._file_configs = json.loads(Path(path).read_text())
+        self._file_configs.pop("_metadata", None)
+        return True
+
+    def clear_cache(self):
+        self._file_configs.clear()
 
 
 @pytest.mark.parametrize(
@@ -241,16 +266,10 @@ def test_multirank_mixed_cutedsl_caches(
         entries += [_entry(128 + i, NON_CUTEDSL) for i in range(2 - len(entries))]
         p = tmp_path / f"autotune_rank{r}.json"
         p.write_text(json.dumps({"_metadata": {}, **dict(entries)}))
-        tuner = SimpleNamespace(
-            _file_configs={k: tuple(v) for k, v in entries},
-            _dirty=False,
-            load_configs=lambda _p: True,
-            clear_cache=lambda: None,
-        )
         actual.append(
             replay(
                 p,
-                tuner=tuner,
+                tuner=_RankTuner(),
                 max_tokens=256,
                 pp=pp,
                 is_moe=is_moe,
@@ -269,3 +288,92 @@ def test_multirank_mixed_cutedsl_caches(
         for members, _ in gathers[r]
         for p in members
     )
+
+
+@contextmanager
+def _rank_group(rank, tmp_path, pipes, monkeypatch):
+    if pipes is not None:
+        # Restricted sandboxes can disallow even loopback TCP.
+        peer = pipes[rank]
+
+        def gather(out, obj, *, group):
+            group.send(obj)
+            assert group.poll(30), "timed out waiting for peer"
+            out[rank], out[1 - rank] = obj, group.recv()
+
+        monkeypatch.setattr(dist, "all_gather_object", gather)
+        yield SimpleNamespace(
+            rank_in_group=rank,
+            world_size=2,
+            cpu_group=peer,
+            barrier=lambda: gather([None, None], None, group=peer),
+        )
+        return
+
+    dist.init_process_group(
+        "gloo",
+        init_method=(tmp_path / "store").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        yield SimpleNamespace(
+            rank_in_group=rank,
+            world_size=2,
+            cpu_group=dist.group.WORLD,
+            barrier=dist.barrier,
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def _mixed_cache_rank(rank, tmp_path, pipes):
+    with (
+        pytest.MonkeyPatch.context() as monkeypatch,
+        _rank_group(rank, tmp_path, pipes, monkeypatch) as world,
+    ):
+        path = tmp_path / f"rank{rank}.json"
+        # Same fingerprint, disjoint winners, largest bucket on the first rank.
+        key, winner = _entry(128 if rank == 0 else 16)
+        path.write_text(json.dumps({key: winner}))
+        replay = _make_replay(monkeypatch)
+        monkeypatch.setitem(sys.modules, "flashinfer.fused_moe.utils", None)
+        tuner = _RankTuner()
+        events = replay(path, tuner=tuner, world=world)
+        assert events == _ev(16, 128), (rank, events)
+        assert tuner._file_configs == {key: winner}
+
+        # An undecodable profile on just one peer forces a full replay.
+        if rank == 1:
+            path.write_text(json.dumps({"('op', 'runner', {}, ())": winner}))
+        events = replay(path, tuner=tuner, world=world)
+        assert events == _ev(1, 16, 128, 8192), (rank, events)
+
+        # Reject one file after fingerprint agreement. Both ranks must retune.
+        tuner.reject_load = rank == 1
+        events = replay(path, tuner=tuner, world=world)
+        assert events == [(True, 8192), (True, "mm")], (rank, events)
+        assert not tuner._file_configs
+
+
+def test_two_rank_mixed_cache_replay_and_miss(tmp_path, monkeypatch):
+    """Real collectives must agree on replay order and on a single rejected load."""
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo")
+    pipes = None
+    try:
+        socket.create_server(("127.0.0.1", 0)).close()
+    except PermissionError:
+        pipes = torch.multiprocessing.get_context("spawn").Pipe()
+
+    context = torch.multiprocessing.spawn(
+        _mixed_cache_rank, args=(tmp_path, pipes), nprocs=2, join=False
+    )
+    deadline = time.monotonic() + 90
+    while not context.join(timeout=max(0, deadline - time.monotonic())):
+        if time.monotonic() >= deadline:
+            for process in context.processes:
+                process.kill()
+            for process in context.processes:
+                process.join()
+            pytest.fail("mixed cache warmup timed out")
