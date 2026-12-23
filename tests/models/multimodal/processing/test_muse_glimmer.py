@@ -11,7 +11,7 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
     PlaceholderMetadataResolver,
     collect_ec_item_metadata,
 )
-from vllm.model_executor.models.muse_glimmer import MuseGlimmerMultiModalDataParser
+from vllm.models.muse_glimmer.common.model import MuseGlimmerMultiModalDataParser
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -33,6 +33,8 @@ def test_rejects_supplied_embeddings(modality: str, allow_missing: bool):
     grid = torch.tensor([[1, 4, 4]])
     embeds = torch.zeros(4, 16)
     data = {f"{modality}_grid_thw": grid, f"{modality}_embeds": embeds}
+    if modality == "video":
+        data["video_group_timestamps"] = torch.tensor([5.0])
     for item in (data, embeds.unsqueeze(0)):
         with pytest.raises(ValueError, match=f"Muse Glimmer.*{modality}_grid_thw"):
             parser.parse_mm_data({modality: item})
@@ -59,7 +61,11 @@ def test_metadata_only_roundtrip(modality: str):
     mm_config.enable_mm_embeds = True
     producer = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     prompt = producer.dummy_inputs.get_dummy_text({modality: 1})
-    item = Image.new("RGB", (224, 224)) if modality == "image" else _video(8, 224, 224)
+    if modality == "image":
+        item = Image.new("RGB", (224, 224))
+    else:
+        item = _video(8, 224, 224)
+        item[1]["frames_indices"] = list(range(10, 18))
     raw = producer(prompt, mm_items=producer.info.parse_mm_data({modality: [item]}))
 
     feature = MultiModalFeatureSpec(
@@ -73,9 +79,12 @@ def test_metadata_only_roundtrip(modality: str):
     )
     metadata = published[feature.identifier]["metadata"]
     key = f"{modality}_grid_thw"
-    grid = raw["mm_kwargs"].get_data()[key]
+    fields = feature.data.get_data()
+    grid = fields[key]
     assert isinstance(grid, torch.Tensor)
-    assert metadata == {key: grid[0].tolist()}
+    assert metadata[key] == grid.tolist()
+    if modality == "video":
+        assert metadata["video_group_timestamps"][0] == 5.0
 
     data = {modality: _get_embeds_data(modality, [metadata], producer)}
     with pytest.raises(ValueError, match="EC consumer"):
