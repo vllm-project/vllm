@@ -13,17 +13,11 @@ import torch.nn.functional as F
 if TYPE_CHECKING:
     from vllm.distributed import GroupCoordinator
 
-# Limit single-collective returns to measured vocabulary group sizes.
-# Embedding uses the same padded input byte limits across these sizes.
-_EMBED_ALL_REDUCE_BYTES = 32 << 20
+# Inclusive per-rank limits for the padded all-reduce input and all-gather output.
+_EMBED_ALL_REDUCE_BYTES = 48 << 20
 _GRAPH_EMBED_ALL_REDUCE_BYTES = 2 << 20
-# Inclusive LM head bytes per padded replica, calibrated on HCCL.
-# Group size -> (eager all-gather, eager all-to-all, graph all-gather).
-_VOCAB_RETURN_LIMITS = {
-    4: (19_824_640, 39_649_280, 4_336_640),
-    8: (8_673_280, 19_824_640, 2_168_320),
-    16: (16_727_040, 39_649_280, 4_026_880),
-}
+_LM_HEAD_ALL_GATHER_BYTES = 64 << 20
+_GRAPH_LM_HEAD_ALL_GATHER_BYTES = 16 << 20
 # Minimum per-destination block worth padding on the two-stage eager path.
 _LM_HEAD_DP_ALIGN_BYTES = 8 << 20
 
@@ -89,11 +83,7 @@ def reduce_embedding(
         if graph or _vocab_graph.get()
         else _EMBED_ALL_REDUCE_BYTES
     )
-    if (
-        tp_group.world_size > 1
-        and vocab_group.world_size in _VOCAB_RETURN_LIMITS
-        and partial.numel() * partial.element_size() <= limit
-    ):
+    if tp_group.world_size > 1 and partial.numel() * partial.element_size() <= limit:
         return _all_reduce_embedding(partial, rows, token_group, vocab_group)
     return _reduce_scatter_embedding(partial, rows, token_group, tp_group)
 
@@ -118,32 +108,6 @@ def _gather_columns(
     gathered = vocab_group.all_gather(columns, dim=0)
     local = gathered.view(shards, dp, capacity, width)[:, dp_group.rank_in_group]
     return _merge_columns(local, rows)
-
-
-def _scatter_columns(
-    columns: torch.Tensor,
-    rows: int,
-    vocab_group: "GroupCoordinator",
-    dp_group: "GroupCoordinator",
-) -> torch.Tensor:
-    shards, dp = vocab_group.world_size, dp_group.world_size
-    capacity, width = columns.shape[0] // dp, columns.shape[1]
-    # Each DP destination needs its rows on all of its PCP x TP ranks.
-    # HCCL is sensitive to alignment of each destination block. Pad only
-    # the tail of a whole block (at most 127 bytes), before replication.
-    length = capacity * width
-    extra = -length % (128 // columns.element_size())
-    if extra:
-        send = F.pad(columns.view(dp, 1, length), (0, extra))
-        send = send.expand(dp, shards // dp, -1).reshape(shards, length + extra)
-    else:
-        send = columns.view(dp, 1, capacity, width).expand(dp, shards // dp, -1, -1)
-        send = send.reshape(shards, capacity, width)
-    received = vocab_group.all_to_all_single(send)
-    del send
-    if extra:
-        received = received[:, :length].view(shards, capacity, width)
-    return _merge_columns(received, rows)
 
 
 def _exchange_columns(
@@ -206,17 +170,12 @@ def return_vocab_columns(
             return columns.new_empty((0, columns.shape[1] * vocab_group.world_size))
         return vocab_group.all_gather(columns, dim=-1)
     graph = graph or _vocab_graph.get()
-    shards = vocab_group.world_size
-    limits = _VOCAB_RETURN_LIMITS.get(shards)
-    if shards > dp_group.world_size and limits is not None:
-        eager_ag, eager_a2a, graph_ag = limits
-        # Each shard holds all DP replicas. Use the full padded width for
-        # one replica, independent of the local row count (possibly zero).
-        replica_bytes = (
-            columns.numel() * columns.element_size() * (shards // dp_group.world_size)
+    if vocab_group.world_size > dp_group.world_size:
+        limit = _GRAPH_LM_HEAD_ALL_GATHER_BYTES if graph else _LM_HEAD_ALL_GATHER_BYTES
+        # The full gather includes every padded DP replica, even on idle ranks.
+        gathered_bytes = (
+            columns.numel() * columns.element_size() * vocab_group.world_size
         )
-        if replica_bytes <= (graph_ag if graph else eager_ag):
+        if gathered_bytes <= limit:
             return _gather_columns(columns, rows, vocab_group, dp_group)
-        if not graph and replica_bytes <= eager_a2a:
-            return _scatter_columns(columns, rows, vocab_group, dp_group)
     return _exchange_columns(columns, rows, dp_group, pcp_tp_group, graph=graph)

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Check collective order, row ownership and padding without an accelerator."""
 
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -37,59 +36,44 @@ class _MetaGroup:
         return x.chunk(self.world_size, dim)[0]
 
 
-@pytest.mark.parametrize("graph,mib", [(False, 32), (True, 2)])
+@pytest.mark.parametrize("graph,mib", [(False, 48), (True, 2)])
 @pytest.mark.parametrize("size", [4, 8, 16, 32])
 def test_embedding_byte_limit(graph, mib, size):
     trace = []
     tokens = _MetaGroup(size // 2, trace)
     vocab = _MetaGroup(size, trace)
     tp = _MetaGroup(2, trace)
-    for extra in (0, 1):
+    for extra in (-1, 0, 1):
         trace.clear()
         width = (mib << 20) // (tokens.world_size * 2) + extra
         x = torch.empty(tokens.world_size, width, dtype=torch.bfloat16, device="meta")
         out = exchange.reduce_embedding(x, 1, tokens, vocab, tp, graph=graph)
         assert out.shape == (1, width)
-        if size == 32 or extra:
+        if extra > 0:
             assert trace == [("rs", size // 2), ("ar", 2)]
         else:
             assert trace == [("ar", size)]
 
 
 @pytest.mark.parametrize("rows", [0, 1])
-@pytest.mark.parametrize(
-    "size,dp,gather,scatter,graph",
-    [
-        (4, 2, 64, 128, 14),
-        (8, 2, 28, 64, 7),
-        (8, 4, 28, 64, 7),
-        (16, 2, 54, 128, 13),
-        (16, 8, 54, 128, 13),
-        (32, 4, 0, 0, 0),
-    ],
-)
-def test_lm_head_per_replica_byte_limits(rows, size, dp, gather, scatter, graph):
+@pytest.mark.parametrize("graph,mib", [(False, 64), (True, 16)])
+@pytest.mark.parametrize("size,dp", [(4, 2), (8, 2), (8, 4), (16, 2), (16, 8), (32, 4)])
+def test_lm_head_gathered_byte_limit(rows, graph, mib, size, dp):
     trace = []
     vocab = _MetaGroup(size, trace)
     replicas = _MetaGroup(dp, trace)
     peers = _MetaGroup(size // dp, trace)
     staged = [("a2a", dp)] + ([("ag", size // dp)] if rows else [])
-    ag, a2a = [("ag", size)], [("a2a", size)]
-    for capture, limit, at_limit, above in [
-        (False, gather, ag, a2a),
-        (False, scatter, a2a, staged),
-        (True, graph, ag, staged),
-    ]:
-        # Vary the width by one element to test an exact byte boundary even
-        # for a different dtype and a different number of padded rows.
-        for extra, expected in enumerate((at_limit, above)):
-            trace.clear()
-            width = max(1, limit * 154880 * 2 // (4 * size) + extra)
-            x = torch.empty(dp, width, dtype=torch.float32, device="meta")
-            with exchange.vocab_graph_context(capture):
-                out = exchange.return_vocab_columns(x, rows, vocab, replicas, peers)
-            assert out.shape == (rows, size * width)
-            assert trace == (expected if limit else staged)
+    # All ranks gather two padded rows per replica, even when locally idle.
+    padded_rows = dp * 2
+    for extra in (-1, 0, 1):
+        trace.clear()
+        width = (mib << 20) // (padded_rows * size * 4) + extra
+        x = torch.empty(padded_rows, width, dtype=torch.float32, device="meta")
+        with exchange.vocab_graph_context(graph):
+            out = exchange.return_vocab_columns(x, rows, vocab, replicas, peers)
+        assert out.shape == (rows, size * width)
+        assert trace == ([("ag", size)] if extra <= 0 else staged)
 
 
 @pytest.mark.parametrize("rows", [0, 2])
@@ -117,9 +101,9 @@ def test_embedding_folded_group(monkeypatch, rows, graph, tp_size):
 
 
 @pytest.mark.parametrize("rows", [0, 2])
-@pytest.mark.parametrize("route", ["gather", "scatter", "staged", "graph"])
+@pytest.mark.parametrize("gather", [False, True])
 @pytest.mark.parametrize("capacity,cols", [(3, 5), (4, 8)])
-def test_lm_head_shard_order(monkeypatch, rows, route, capacity, cols):
+def test_lm_head_shard_order(monkeypatch, rows, gather, capacity, cols):
     # Two DP replicas with two PCP x TP ranks each. Exercise both an
     # unaligned destination block and an exact 128-byte block.
     data = torch.arange(4 * 2 * capacity * cols, dtype=torch.float32)
@@ -130,37 +114,19 @@ def test_lm_head_shard_order(monkeypatch, rows, route, capacity, cols):
     dp = Mock(world_size=2, rank_in_group=1)
     pcp_tp = Mock(world_size=2, rank_in_group=1)
     vocab.all_gather.return_value = data.reshape(-1, cols)
-
-    def exchange_blocks(send):
-        # Verify both copies sent to each destination. Do not assume that
-        # the communication buffer ends just after the last valid element.
-        blocks = send.view(4, -1)
-        expected = data[3].view(2, -1).repeat_interleave(2, dim=0)
-        width = expected.shape[1]
-        assert blocks.shape[1] * blocks.element_size() == 128
-        torch.testing.assert_close(blocks[:, :width], expected)
-        assert not torch.count_nonzero(blocks[:, width:])
-        received = torch.full_like(blocks, torch.nan)
-        received[:, :width] = data[:, 1].reshape(4, -1)
-        return received.view_as(send)
-
-    vocab.all_to_all_single.side_effect = exchange_blocks
     dp.all_to_all_single.return_value = data[1::2, 1].reshape(-1, cols)
     pcp_tp.all_gather.return_value = local[[0, 2, 1, 3]].reshape(-1, cols)
-    gather = 4096 if route == "gather" else 0
-    scatter = 0 if route == "staged" else 4096
-    monkeypatch.setitem(exchange._VOCAB_RETURN_LIMITS, 4, (gather, scatter, 0))
-    out = exchange.return_vocab_columns(
-        columns, rows, vocab, dp, pcp_tp, graph=route == "graph"
+    monkeypatch.setattr(
+        exchange, "_LM_HEAD_ALL_GATHER_BYTES", data.nbytes if gather else 0
     )
+    out = exchange.return_vocab_columns(columns, rows, vocab, dp, pcp_tp)
     torch.testing.assert_close(out, local.transpose(0, 1).reshape(rows, 4 * cols))
     if not rows:
         assert out.untyped_storage().nbytes() == 0
-    staged = route in ("staged", "graph")
-    assert vocab.all_gather.call_count == int(route == "gather")
-    assert vocab.all_to_all_single.call_count == int(route == "scatter")
-    assert dp.all_to_all_single.call_count == int(staged)
-    assert pcp_tp.all_gather.call_count == int(staged and rows > 0)
+    assert vocab.all_gather.call_count == int(gather)
+    vocab.all_to_all_single.assert_not_called()
+    assert dp.all_to_all_single.call_count == int(not gather)
+    assert pcp_tp.all_gather.call_count == int(not gather and rows > 0)
 
 
 @pytest.mark.parametrize("rows", [0, 2, 3])
@@ -178,7 +144,8 @@ def test_lm_head_staged_alignment(monkeypatch, rows, mode):
     peers = Mock(world_size=2, rank_in_group=1)
     length = capacity * width
     block = length + (-length % 32) if mode == "eager" else length
-    monkeypatch.setitem(exchange._VOCAB_RETURN_LIMITS, 4, (0, 0, 0))
+    monkeypatch.setattr(exchange, "_LM_HEAD_ALL_GATHER_BYTES", 0)
+    monkeypatch.setattr(exchange, "_GRAPH_LM_HEAD_ALL_GATHER_BYTES", 0)
     monkeypatch.setattr(
         exchange, "_LM_HEAD_DP_ALIGN_BYTES", columns.nbytes // 2 + int(mode == "small")
     )
@@ -235,14 +202,14 @@ def test_lm_head_pure_dp_keeps_original_blocks(monkeypatch, single_peer):
 def test_dynamic_vocab_exchange(monkeypatch, graph):
     # Exercise each byte threshold with symbolic sizes. The local stand-ins
     # keep communication out of the fullgraph test.
-    peers = SimpleNamespace(
-        world_size=2,
-        rank_in_group=0,
-        all_to_all_single=lambda x: x,
-        all_gather=lambda x, dim: torch.cat((x, x), dim=dim),
-    )
-    vocab = SimpleNamespace(world_size=4, all_reduce=lambda x: x.clone())
-    monkeypatch.setitem(exchange._VOCAB_RETURN_LIMITS, 4, (0, 0, 0))
+    trace = []
+    peers = _MetaGroup(2, trace)
+    vocab = _MetaGroup(4, trace)
+    # At four rows per replica both collectives reach their inclusive limit.
+    prefix = "_GRAPH_" if graph else "_"
+    input_bytes = 2 * 4 * 5 * 4
+    monkeypatch.setattr(exchange, prefix + "EMBED_ALL_REDUCE_BYTES", input_bytes)
+    monkeypatch.setattr(exchange, prefix + "LM_HEAD_ALL_GATHER_BYTES", 4 * input_bytes)
     monkeypatch.setattr(exchange, "_LM_HEAD_DP_ALIGN_BYTES", 0)
 
     def run(x):
@@ -253,6 +220,13 @@ def test_dynamic_vocab_exchange(monkeypatch, graph):
         )
 
     compiled = torch.compile(run, backend="eager", fullgraph=True, dynamic=True)
-    for rows in (3, 5):
-        x = torch.arange(2 * rows * 5, dtype=torch.float32).view(2 * rows, 5)
-        torch.testing.assert_close(compiled(x), run(x))
+    for rows in (3, 4, 5, 3):
+        trace.clear()
+        local = torch.arange(rows * 5, dtype=torch.float32).view(rows, 5)
+        embedding, logits = compiled(local.repeat(2, 1))
+        torch.testing.assert_close(embedding, local)
+        torch.testing.assert_close(logits, local.repeat(1, 4))
+        if rows <= 4:
+            assert trace == [("ar", 4), ("ag", 4)]
+        else:
+            assert trace == [("rs", 2), ("ar", 2), ("a2a", 2), ("ag", 2)]
