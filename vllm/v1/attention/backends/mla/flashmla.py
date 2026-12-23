@@ -67,6 +67,12 @@ class FlashMLABackend(MLACommonBackend):
         return FlashMLAImpl
 
     @classmethod
+    def get_supported_head_sizes(cls) -> list[int]:
+        # The dense kernels are compiled for kv_lora_rank=512, with or without
+        # the 64 RoPE dims.
+        return [576, 512]
+
+    @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
         return capability.major in [9, 10]
 
@@ -88,8 +94,28 @@ class FlashMLABackend(MLACommonBackend):
 
             return is_flashmla_sparse_supported()[1]
         else:
+            from vllm.config import get_current_vllm_config_or_none
             from vllm.v1.attention.ops.flashmla import is_flashmla_dense_supported
 
+            if (
+                kv_cache_dtype is not None
+                and is_quantized_kv_cache(kv_cache_dtype)
+                and head_size != 576
+            ):
+                return (
+                    "FLASHMLA supports only head_size 576 with an fp8 kv-cache, "
+                    f"got {head_size}"
+                )
+            vllm_config = get_current_vllm_config_or_none()
+            if vllm_config is not None and vllm_config.model_config is not None:
+                kv_lora_rank = getattr(
+                    vllm_config.model_config.hf_text_config, "kv_lora_rank", None
+                )
+                if kv_lora_rank is not None and kv_lora_rank != 512:
+                    return (
+                        "FLASHMLA dense kernels require kv_lora_rank == 512, "
+                        f"got {kv_lora_rank}"
+                    )
             return is_flashmla_dense_supported()[1]
 
 

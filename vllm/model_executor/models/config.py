@@ -1095,10 +1095,10 @@ class EkaV1ForCausalLMConfig(VerifyAndUpdateConfig):
             and not attention_config.backend_per_kind
         ):
             # MLACommonBackend.get_supported_head_sizes() includes 320, which
-            # FlashMLA, FlashInferMLA, CutlassMLA (D_latent=512), and
-            # ROCM_AITER_MLA inherit even though their decode kernels assume
-            # kv_lora_rank=512 (head_size=576). Eka uses 256 + 64 = 320, which
-            # TRITON_MLA supports directly.
+            # FlashInferMLA, CutlassMLA (D_latent=512), and ROCM_AITER_MLA
+            # inherit even though their decode kernels assume kv_lora_rank=512
+            # (head_size=576). Eka uses 256 + 64 = 320, which TRITON_MLA
+            # supports directly.
             attention_config.backend = AttentionBackendEnum.TRITON_MLA
 
 
