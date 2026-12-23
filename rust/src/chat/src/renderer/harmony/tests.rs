@@ -16,7 +16,7 @@ use super::HarmonyChatRenderer;
 use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::error::{Error, ErrorKind};
-use crate::event::{AssistantContentBlock, AssistantToolCall};
+use crate::event::{AssistantContentBlock, AssistantToolCall, Phase};
 use crate::renderer::test_utils::{
     FixtureFile, FixtureRequestOptions, fixture_chat_request, tool_declaration_request,
     tool_search_request,
@@ -338,6 +338,34 @@ fn rejects_continue_final_assistant() {
 
     expect!["Harmony renderer does not support continue_final_message"]
         .assert_eq(&error.to_report_string());
+}
+
+#[test]
+fn writes_text_to_the_channel_its_phase_names() {
+    // One message that holds both phases: each text goes to its own channel,
+    // and the `final` answer drops the message's analysis.
+    let text = |text: &str, phase| AssistantContentBlock::Text {
+        text: text.to_string(),
+        phase: Some(phase),
+    };
+    let request = ChatRequest {
+        messages: vec![
+            ChatMessage::user("Weather?"),
+            ChatMessage::assistant_blocks(vec![
+                text("Checking.", Phase::Commentary),
+                AssistantContentBlock::Reasoning {
+                    text: "Dropped.".to_string(),
+                },
+                text("Sunny.", Phase::FinalAnswer),
+            ]),
+            ChatMessage::user("Thanks."),
+        ],
+        ..ChatRequest::for_test()
+    };
+
+    let rendered = render_prompt_text(&request);
+    let (_, conversation) = rendered.split_once("<|start|>user").unwrap();
+    expect!["<|message|>Weather?<|end|><|start|>assistant<|channel|>commentary<|message|>Checking.<|end|><|start|>assistant<|channel|>final<|message|>Sunny.<|end|><|start|>user<|message|>Thanks.<|end|><|start|>assistant"].assert_eq(conversation);
 }
 
 #[test]

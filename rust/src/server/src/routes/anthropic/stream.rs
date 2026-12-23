@@ -85,7 +85,7 @@ async fn stream_events(
             }
             ChatEvent::BlockStart { kind, .. } => {
                 let content_block = match kind {
-                    AssistantBlockKind::Text => OutputContentBlock::Text {
+                    AssistantBlockKind::Text { .. } => OutputContentBlock::Text {
                         text: String::new(),
                     },
                     AssistantBlockKind::Reasoning => OutputContentBlock::Thinking {
@@ -109,7 +109,7 @@ async fn stream_events(
                     delta_log.current.push_block_delta(kind, &delta);
                 }
                 let delta = match kind {
-                    AssistantBlockKind::Text => ContentDelta::TextDelta { text: delta },
+                    AssistantBlockKind::Text { .. } => ContentDelta::TextDelta { text: delta },
                     AssistantBlockKind::Reasoning => {
                         ContentDelta::ThinkingDelta { thinking: delta }
                     }

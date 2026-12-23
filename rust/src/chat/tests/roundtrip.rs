@@ -27,7 +27,7 @@ use vllm_chat::{
     AssistantContentBlock, AssistantMessage, AssistantMessageExt as _, AssistantToolCall,
     ChatEvent, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice, FinishReason,
     GenerationPromptMode, LoadModelBackendsOptions, ModelRegistry, NewChatOutputProcessorOptions,
-    ParserSelection, RendererSelection, ToolStrictLevel, load_model_backends,
+    ParserSelection, Phase, RendererSelection, ToolStrictLevel, load_model_backends,
     register_builtin_models,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
@@ -701,7 +701,8 @@ roundtrip_tests! {
     hy_v4 => [reasoning_and_content, continue_final_message, tool_call_mix],
     muse_spark => [reasoning_and_content, continue_final_message, tool_call_mix],
     muse_glimmer => [reasoning_and_content, continue_final_message], // Glimmer drops content on tool-call turns in history
-    gpt_oss => [tool_call_mix], // Harmony strips reasoning in history if there's no tool call
+    // Harmony strips reasoning in history if there's no tool call.
+    gpt_oss => [tool_call_mix, phased_commentary],
     inkling => [reasoning_and_content, tool_call_mix],
     ergo => [reasoning_and_content, continue_final_message, tool_call_mix],
     mistral_large4 => [reasoning_and_content, continue_final_message, tool_call_mix],
@@ -751,6 +752,7 @@ async fn run_roundtrip_reasoning_and_content_inner(
         }
         content.push(AssistantContentBlock::Text {
             text: expected_text.to_string(),
+            phase: None,
         });
         AssistantMessage { content }
     };
@@ -804,7 +806,7 @@ async fn run_roundtrip_continue_final_message_inner(
                 text: "Need compute 2 + 2 directly.".to_string(),
             });
         }
-        content.push(AssistantContentBlock::Text { text });
+        content.push(AssistantContentBlock::Text { text, phase: None });
         let mut request = roundtrip_request(
             "roundtrip-continue-final-message",
             vec![
@@ -853,6 +855,53 @@ async fn run_roundtrip_continue_final_message_inner(
     Ok(())
 }
 
+/// Run the fixed fixture of commentary before a tool call, labeled by phase,
+/// for a format whose message headers name it.
+async fn run_roundtrip_phased_commentary(
+    case: &RoundtripCase,
+    backends: &vllm_chat::LoadedModelBackends,
+) -> Result<()> {
+    let mut request = roundtrip_request(
+        "roundtrip-phased-commentary",
+        vec![ChatMessage::text(ChatRole::User, "Check Shanghai weather.")],
+        test_tools(),
+        Some(ChatToolChoice::Auto),
+        None,
+        case.thinking_behavior,
+    );
+    request.label_commentary = true;
+    let assistant = AssistantMessage {
+        content: vec![
+            AssistantContentBlock::Text {
+                text: "I will check the weather.\nCalling the tool now.".to_string(),
+                phase: Some(Phase::Commentary),
+            },
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: "functions.get_weather:0".to_string(),
+                name: "get_weather".to_string(),
+                arguments: r#"{"location":"Shanghai"}"#.to_string(),
+            }),
+        ],
+    };
+    let result = run_roundtrip(case, backends, &request, assistant.clone()).await?;
+
+    // The commentary renders and parses back with its phase.
+    assert_eq!(result.parsed_message.content[0], assistant.content[0]);
+    let tool_calls = result.parsed_message.tool_calls().collect::<Vec<_>>();
+    assert_eq!(
+        tool_calls.len(),
+        1,
+        "parsed message: {:#?}",
+        result.parsed_message
+    );
+    assert_eq!(tool_calls[0].arguments, r#"{"location":"Shanghai"}"#);
+    assert_eq!(
+        result.rerendered_closed_completion,
+        result.closed_completion
+    );
+    Ok(())
+}
+
 /// Run the fixed reasoning+multiple-tools fixture for one model/parser case,
 /// once per tool-choice variant.
 async fn run_roundtrip_tool_call_mix(
@@ -895,6 +944,7 @@ async fn run_roundtrip_tool_call_mix_inner(
     }];
     content.extend(expected_text.map(|text| AssistantContentBlock::Text {
         text: text.to_string(),
+        phase: None,
     }));
     let tool_calls = [
         AssistantContentBlock::ToolCall(AssistantToolCall {

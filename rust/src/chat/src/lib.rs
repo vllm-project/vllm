@@ -20,7 +20,7 @@ pub use backend::{
 pub use error::{Error, ErrorKind, Result};
 pub use event::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessage, AssistantMessageExt,
-    AssistantToolCall, ChatEvent, ChatTokenUsage,
+    AssistantToolCall, ChatEvent, ChatTokenUsage, Phase,
 };
 use futures::{StreamExt, TryStreamExt as _};
 pub use llm_multimodal::MediaContentPart;
