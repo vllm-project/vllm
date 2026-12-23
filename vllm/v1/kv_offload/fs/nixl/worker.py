@@ -180,6 +180,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         self._kv_tensors = [t.tensor for t in kv_caches.tensors]
         # A transfer was given up while it may still use the KV cache and NIXL.
         self._abandoned = False
+        # A transfer's files could not be released: post no more transfers.
+        self._stopped = False
         self._name = f"vllm-fs-{uuid.uuid4().hex}"
         self._agent: Any = nixl_agent(
             self._name,
@@ -342,8 +344,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         mem: list[tuple[int, int, int]] = []
         files: list[tuple[int, int, int]] = []
         try:
-            if self._abandoned:
-                raise RuntimeError("NIXL offloading worker abandoned a transfer")
+            if self._abandoned or self._stopped:
+                raise RuntimeError("NIXL offloading worker stopped after a failure")
             x.ready_event.synchronize()
             for path, ops in x.file_ops:
                 if x.is_store:
@@ -403,6 +405,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         files, and fail its future."""
         logger.error("Abandoning a NIXL transfer: %s", msg)
         self._abandoned = True
+        for tmp_path, _ in x.publish:
+            remove_temp_file(tmp_path)
         failure = AbandonedIOError(msg)
         failure.__cause__ = cause
         x.future.set_exception(failure)
@@ -426,10 +430,10 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             msg = f"NIXL transfer could not be released, keeping its files: {e}"
             # With a handle, it may still be in flight.
             in_flight = x.handle is not None
-            self._abandoned = True
             if in_flight:
                 self._abandon(x, msg, e)
             else:
+                self._stopped = True
                 for tmp_path, _ in x.publish:
                     remove_temp_file(tmp_path)
                 failure = RuntimeError(msg)
