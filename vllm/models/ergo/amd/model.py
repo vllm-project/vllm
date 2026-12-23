@@ -471,7 +471,6 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         if self.ring is not None:
             # a new step: the table half every path reads in it
             assert self.ring_step is not None
-            self.ring_step.add_(1)
             self.ring.set_phase(self.ring_step)
         if inputs_embeds is None and self.vocab_table is not None:
             from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import (

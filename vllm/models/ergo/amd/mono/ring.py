@@ -30,6 +30,7 @@ import torch
 import torch.distributed as dist
 
 from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
 
 from .. import ring_policy as RP
 from .common import peer as P
@@ -37,6 +38,19 @@ from .common import peer as P
 logger = init_logger(__name__)
 _BATCH = 16  # copies queued on the engines at a time
 _MARGIN = 256  # steps from the agreed current step to the switch
+
+
+@triton.jit
+def _set_phase_kernel(step_ptr, switch_ptr, phase_ptr, mirror_ptr):
+    step = tl.load(step_ptr) + 1
+    tl.store(step_ptr, step)
+    if mirror_ptr is not None:
+        tl.store(mirror_ptr, step)
+    # One read of the host-written word: the half and the switch step must come
+    # from the same value.
+    word = tl.load(switch_ptr)
+    half = word & 1
+    tl.store(phase_ptr, tl.where(step >= (word >> 1), half, 1 - half))
 
 
 def _alloc(nbytes: int) -> int:
@@ -128,21 +142,17 @@ class RingPool:
             self._start()
 
     def set_phase(self, step: torch.Tensor) -> None:
-        """Graph node before a step's first launch (`step`: the device step
-        counter, [0] = the step): the table half in force for the whole step,
-        and the step to host memory unless the caller keeps `mirror`. The full
-        ring has neither."""
+        """Graph node before a step's first launch. Counts the step (`step[0]`, on
+        the device) and sets the table half in force for all of it; the count
+        also goes to host memory unless the caller keeps `mirror`. The full ring
+        needs neither and does nothing."""
         if self.static:
             return
-        if self.own_mirror:
-            self.mirror.copy_(step[:1], non_blocking=True)
-        # one read of the host-written word: the half and the switch step must
-        # come from the same value
-        w = self.tables[RP.T_SWITCH : RP.T_SWITCH + 1].clone()
-        half = w & 1
-        past = step[:1] >= (w >> 1)
-        self.tables[RP.T_PHASE : RP.T_PHASE + 1].copy_(
-            torch.where(past, half, 1 - half)
+        _set_phase_kernel[(1,)](
+            step,
+            self.tables[RP.T_SWITCH :],
+            self.tables[RP.T_PHASE :],
+            self.mirror if self.own_mirror else None,
         )
 
     def _write(self, lo: int, words: np.ndarray) -> None:

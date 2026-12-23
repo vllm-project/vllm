@@ -60,15 +60,36 @@ def _experts(rank: int, device) -> dict[str, torch.Tensor]:
 def _drift(rp, rank: int) -> None:
     """Re-plans on counts that favour other experts than the load-time ones,
     so copies sit away from their experts' own indices."""
+    for k in range(4):
+        _replan(rp, rank, k)
+
+
+def _replan(rp, rank: int, k: int, step: int = 0, margin: int = 0) -> None:
     from vllm.models.ergo.amd.ring_policy import WINDOW
 
-    for k in range(4):
-        plan = None
-        if rank == 0:
-            e = np.arange(rp.world * rp.block)
-            total = sum((e * 13 + 7 * j) % rp.block for j in range(k + 1))
-            plan = rp.sched.replan({LAYER: total}, 2 * WINDOW * (k + 1), WINDOW)
-        rp.install(plan, lambda: 0, 0)
+    plan = None
+    if rank == 0:
+        e = np.arange(rp.world * rp.block)
+        total = sum((e * 13 + 7 * j) % rp.block for j in range(k + 1))
+        plan = rp.sched.replan({LAYER: total}, 2 * WINDOW * (k + 1), WINDOW)
+    rp.install(plan, lambda: step, margin)
+
+
+def _check_half_in_force(rp, rank: int, device) -> None:
+    """A re-plan at step 2 for step 5: steps before 5 read the half of the
+    tables in force until then, the others the new one."""
+    from vllm.models.ergo.amd.ring_policy import T_PHASE
+
+    step = torch.zeros(1, dtype=torch.int32, device=device)
+    old = rp.phase
+    for now in range(1, 8):
+        if now == 3:
+            _replan(rp, rank, 4, step=2, margin=3)
+            assert rp.phase != old
+        rp.set_phase(step)
+        torch.accelerator.synchronize()
+        assert step.item() == rp.mirror.item() == now
+        assert rp.tables[T_PHASE].item() == (old if now < 5 else rp.phase), now
 
 
 def _step(n: int, device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -138,6 +159,8 @@ def _check(rank: int, device, hot: int, w2_rows: bool) -> None:
                 assert cos(out, want, dim=1).min() >= 0.9999, n
         # non-vacuity: the plan moved picks to the next rank
         assert moved > 0
+        if not rp.static:
+            _check_half_in_force(rp, rank, device)
     finally:
         rp.close()
 

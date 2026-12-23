@@ -582,9 +582,10 @@ def _check_step(
         "k_scale": torch.full((1,), K_SCALE, device=device),
         "v_scale": torch.full((1,), V_SCALE, device=device),
     }
-    epoch[:1].add_(1)
-    if ring is not None:
+    if ring is not None and not ring.static:
         ring.set_phase(epoch)
+    else:
+        epoch[:1].add_(1)
     torch.accelerator.synchronize()
     torch.distributed.barrier(group=get_tp_group().cpu_group)
     K.run_layer(
