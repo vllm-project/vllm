@@ -21,7 +21,9 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import elapse_hang_timeout, positions_for
 from tests.v1.kv_offload.tiering.conftest import (
+    _wait_tiering_idle,
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
 )
@@ -44,8 +46,10 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.hang_watchdog import HangWatchdog
 from vllm.v1.kv_offload.tiering.base import ParentContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
+from vllm.v1.kv_offload.tiering.fs import manager as fs_manager
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
@@ -840,6 +844,106 @@ def test_finished_at_is_each_jobs_last_task():
         gate.set()
         pool.shutdown(wait=True)
     assert finished[2].finished_at < gate_opened_at < finished[1].finished_at
+
+
+_HANG_TIMEOUT_S = 0.25
+
+
+def test_stalled_pool_fails_unfinished_and_later_jobs(monkeypatch):
+    """Once the storage stalls, the pool fails the running job, the queued one
+    and every later one, and reports each exactly once."""
+    watchdog = HangWatchdog("test storage", _HANG_TIMEOUT_S)
+    pool = DualQueueThreadPool(
+        n_read_threads=1, n_write_threads=0, hang_watchdog=watchdog
+    )
+    started, gate = threading.Event(), threading.Event()
+    ran = []
+
+    def blocked_task():
+        started.set()
+        gate.wait(timeout=10)
+
+    try:
+        pool.enqueue_load(job_id=1, n_tasks=1, tasks=[blocked_task])
+        pool.enqueue_load(job_id=2, n_tasks=1, tasks=[lambda: ran.append(2)])
+        assert started.wait(timeout=5)
+        assert pool.get_finished() == []
+
+        elapse_hang_timeout(monkeypatch, _HANG_TIMEOUT_S)
+        finished = {f.job_id: f for f in pool.get_finished()}
+        assert watchdog.stalled
+        assert set(finished) == {1, 2}
+        assert not finished[1].success and not finished[2].success
+        # Only the job with a task still running can touch its buffers.
+        running_io_returned = finished[1].io_returned
+        assert running_io_returned is not None and not running_io_returned.is_set()
+        assert finished[2].io_returned is None
+
+        pool.enqueue_store(job_id=3, n_tasks=1, tasks=[lambda: ran.append(3)])
+        (rejected,) = pool.get_finished()
+        assert rejected.job_id == 3 and not rejected.success
+        assert rejected.io_returned is None
+
+        # wait_idle still waits for the blocked task: its buffers are not
+        # safe to reuse before it returns.
+        waiter = threading.Thread(target=pool.wait_idle)
+        waiter.start()
+        waiter.join(timeout=0.2)
+        assert waiter.is_alive(), "wait_idle returned while a task was blocked"
+        gate.set()
+        waiter.join(timeout=5)
+        assert not waiter.is_alive()
+        assert running_io_returned.is_set()
+        assert pool.get_finished() == []
+    finally:
+        gate.set()
+        pool.shutdown(wait=True)
+    assert ran == []
+
+
+def test_pool_whose_jobs_keep_finishing_does_not_stall(monkeypatch):
+    watchdog = HangWatchdog("test storage", _HANG_TIMEOUT_S)
+    pool = DualQueueThreadPool(
+        n_read_threads=1, n_write_threads=1, hang_watchdog=watchdog
+    )
+    try:
+        pool.enqueue_store(job_id=1, n_tasks=1, tasks=[lambda: None])
+        pool.wait_idle()
+        assert [f.job_id for f in pool.get_finished()] == [1]
+        # Idle for longer than the timeout.
+        elapse_hang_timeout(monkeypatch, _HANG_TIMEOUT_S)
+        assert pool.get_finished() == []
+        pool.enqueue_store(job_id=2, n_tasks=1, tasks=[lambda: None])
+        pool.wait_idle()
+        (finished,) = pool.get_finished()
+        assert finished.job_id == 2 and finished.success
+        assert not watchdog.stalled
+    finally:
+        pool.shutdown(wait=True)
+
+
+def test_stalled_pool_shutdown_leaves_blocked_worker_behind():
+    watchdog = HangWatchdog("test storage", _HANG_TIMEOUT_S)
+    pool = DualQueueThreadPool(
+        n_read_threads=1, n_write_threads=1, hang_watchdog=watchdog
+    )
+    started, gate = threading.Event(), threading.Event()
+
+    def blocked_task():
+        started.set()
+        gate.wait(timeout=10)
+
+    try:
+        pool.enqueue_load(job_id=1, n_tasks=1, tasks=[blocked_task])
+        assert started.wait(timeout=5)
+        # Returns although one worker cannot be joined.
+        pool.shutdown(wait=True)
+        assert watchdog.stalled
+        assert sum(t.is_alive() for t in pool._threads) == 1
+    finally:
+        gate.set()
+        for t in pool._threads:
+            t.join(timeout=5)
 
 
 def test_batch_lookup_c_extension(tmp_path):
@@ -1930,3 +2034,272 @@ class TestFSPromotion:
         # The claim still reflects the full originally-requested set
         assert set(job.keys) == set(all_keys)
         assert list(job.chunk_ids) == [0, 1, 2, 3]
+
+
+# ---------------------------------------------------------------------------
+# Hung storage (fs_hang_timeout_s)
+# ---------------------------------------------------------------------------
+
+_SCHEDULE_END = ScheduleEndContext(
+    new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+)
+
+
+class _HungCall:
+    """Stands in for a filesystem call: blocks until released, like a call
+    into a hung mount, then runs the real one."""
+
+    def __init__(self, real):
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self._real = real
+
+    def __call__(self, *args, **kwargs):
+        self.started.set()
+        self.release.wait(timeout=10)
+        return self._real(*args, **kwargs)
+
+
+@pytest.fixture
+def hang_fs_tier(tmp_path):
+    """An fs tier with `fs_hang_timeout_s`, built from config like a real one."""
+    tensor = _page_aligned_rand_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    lock = threading.Lock()
+    tier = SecondaryTierFactory.create_secondary_tier(
+        {
+            "type": "fs",
+            "root_dir": str(tmp_path),
+            "n_read_threads": 1,
+            "n_write_threads": 1,
+            "fs_hang_timeout_s": _HANG_TIMEOUT_S,
+        },
+        _parent_ctx(memoryview(tensor.numpy()), lock),
+        _MOCK_OFFLOADING_SPEC,
+    )
+    assert isinstance(tier, FileSystemTierManager)
+    hung_calls: list[_HungCall] = []
+    yield tier, lock, hung_calls
+    for call in hung_calls:
+        call.release.set()
+    tier.shutdown()
+
+
+@pytest.mark.parametrize(
+    "fs_hang_timeout_s", [0, -1.0, float("nan"), float("inf"), "5"]
+)
+def test_invalid_fs_hang_timeout_raises_at_construction(tmp_path, fs_hang_timeout_s):
+    tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
+    with pytest.raises(ValueError, match="fs_hang_timeout_s must be a positive"):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            fs_hang_timeout_s=fs_hang_timeout_s,
+        )
+
+
+def test_hung_lookup_takes_the_tier_out_of_service(hang_fs_tier, monkeypatch):
+    """A file check that never returns must not leave the request in RETRY,
+    and a tier whose storage hangs must not accept further work."""
+    tier, _, hung_calls = hang_fs_tier
+    hung = _HungCall(tier._lookup_manager.batch_lookup)
+    hung_calls.append(hung)
+    monkeypatch.setattr(tier._lookup_manager, "batch_lookup", hung)
+
+    assert tier.lookup(key(1), _CTX) is LookupResult.RETRY
+    tier.on_schedule_end(_SCHEDULE_END)
+    assert hung.started.wait(timeout=5)
+    tier.on_schedule_end(_SCHEDULE_END)
+    assert tier.lookup(key(1), _CTX) is LookupResult.RETRY
+
+    elapse_hang_timeout(monkeypatch, _HANG_TIMEOUT_S)
+    tier.on_schedule_end(_SCHEDULE_END)
+    assert tier.lookup(key(1), _CTX) is LookupResult.MISS
+    assert tier.lookup(key(2), _CTX) is LookupResult.MISS
+
+    # The thread pool shares the verdict: a store fails without touching
+    # the filesystem.
+    tier.submit_store(make_job(1, [key(3)], [0]))
+    (result,) = tier.get_finished_jobs()
+    assert result.job_id == 1 and not result.success
+    assert not os.path.exists(tier.file_mapper.get_file_name(key(3)))
+
+
+def test_hung_load_fails_and_defers_chunk_release(hang_fs_tier, monkeypatch):
+    """A load whose read never returns fails, so the request recomputes, but
+    the chunks the read may still write stay reserved until it returns."""
+    tier, _, hung_calls = hang_fs_tier
+    tier.submit_store(make_job(1, [key(1)], [0]))
+    assert all(r.success for r in drain(tier))
+
+    hung = _HungCall(fs_manager.batch_load_block)
+    hung_calls.append(hung)
+    monkeypatch.setattr(fs_manager, "batch_load_block", hung)
+    tier.submit_load(make_job(2, [key(1)], [1], is_promotion=True))
+    assert hung.started.wait(timeout=5)
+    assert list(tier.get_finished_jobs()) == []
+
+    elapse_hang_timeout(monkeypatch, _HANG_TIMEOUT_S)
+    (result,) = tier.get_finished_jobs()
+    assert result.job_id == 2 and not result.success
+    assert result.successful_keys is None
+    assert result.deferred_release is not None
+    assert not result.deferred_release.is_set()
+    assert tier._job_records == {}
+
+    # Later loads fail at once and lookups miss.
+    tier.submit_load(make_job(3, [key(1)], [2], is_promotion=True))
+    (rejected,) = tier.get_finished_jobs()
+    assert rejected.job_id == 3 and not rejected.success
+    assert rejected.deferred_release is None
+    assert tier.lookup(key(1), _CTX) is LookupResult.MISS
+
+    hung.release.set()
+    assert result.deferred_release.wait(timeout=5)
+    assert list(tier.get_finished_jobs()) == []
+
+
+def test_hung_store_is_reported_only_after_its_write_returns(hang_fs_tier, monkeypatch):
+    """Reporting a store unpins its primary chunks. A write still blocked at
+    the stall reads them, so its result is held until the write returns."""
+    tier, _, hung_calls = hang_fs_tier
+    hung = _HungCall(fs_manager.batch_store_block)
+    hung_calls.append(hung)
+    monkeypatch.setattr(fs_manager, "batch_store_block", hung)
+    tier.submit_store(make_job(1, [key(1)], [0]))
+    assert hung.started.wait(timeout=5)
+    assert list(tier.get_finished_jobs()) == []
+
+    elapse_hang_timeout(monkeypatch, _HANG_TIMEOUT_S)
+    assert list(tier.get_finished_jobs()) == []
+    assert tier._hang_watchdog.stalled
+
+    hung.release.set()
+    tier._pool.wait_idle()
+    (result,) = tier.get_finished_jobs()
+    assert result.job_id == 1 and not result.success
+    assert result.deferred_release is None
+    assert list(tier.get_finished_jobs()) == []
+    # The store is not advertised: the tier stays out of service.
+    assert tier.lookup(key(1), _CTX) is LookupResult.MISS
+
+
+def test_load_failed_by_stall_never_claims_primary_chunks(hang_fs_tier, monkeypatch):
+    """A load still waiting to claim its chunks when the storage stalls is
+    failed without a deferred release, so it must not claim them afterwards."""
+    tier, lock, hung_calls = hang_fs_tier
+    hung = _HungCall(fs_manager.batch_store_block)
+    hung_calls.append(hung)
+    monkeypatch.setattr(fs_manager, "batch_store_block", hung)
+
+    job = make_job(2, [key(1)], [1], is_promotion=True)
+    with lock:
+        # The load worker polls for the manager lock; the store worker
+        # blocks on the filesystem.
+        tier.submit_load(job)
+        tier.submit_store(make_job(1, [key(2)], [0]))
+        assert hung.started.wait(timeout=5)
+        assert list(tier.get_finished_jobs()) == []
+        elapse_hang_timeout(monkeypatch, _HANG_TIMEOUT_S)
+        (result,) = tier.get_finished_jobs()
+        assert result.job_id == 2 and not result.success
+        assert result.deferred_release is None
+
+    hung.release.set()
+    tier._pool.wait_idle()
+    assert isinstance(job, TieringTransferJob) and not job.is_materialized()
+
+
+def test_hung_promotion_through_tiering_manager(tmp_path, manager_lock, monkeypatch):
+    """End to end: a promotion whose read hangs stops holding its request in
+    RETRY, and its primary chunk is released only once the read returns."""
+    from vllm.v1.kv_offload.tiering.manager import (
+        CPUPrimaryTierOffloadingManager,
+        TieringOffloadingManager,
+    )
+
+    tensor = _page_aligned_zero_tensor(2, _BLOCK_ELEMENTS)
+    mock_region = MagicMock()
+    mock_region.create_kv_memoryview.return_value = memoryview(tensor.numpy())
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=2, mmap_region=mock_region)
+    tier = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        fs_hang_timeout_s=_HANG_TIMEOUT_S,
+    )
+    manager = TieringOffloadingManager(
+        primary_tier=primary, secondary_tiers=[tier], lock=manager_lock
+    )
+    hung = _HungCall(fs_manager.batch_load_block)
+
+    def store(req_id: str, keys: list[OffloadKey]) -> None:
+        ctx = ReqContext(req_id=req_id)
+        positions = positions_for(keys)
+        with manager.lock:
+            manager.on_new_request(ctx)
+            assert (
+                manager.prepare_store(
+                    keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE
+                )
+                is not None
+            )
+            manager.complete_store(
+                keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+        _wait_tiering_idle(manager)
+        with manager.lock:
+            manager.on_request_finished(ctx)
+
+    def step() -> None:
+        with manager.lock:
+            manager.on_schedule_end(_SCHEDULE_END)
+
+    try:
+        # key(1) reaches the fs tier, then leaves the 2-chunk primary tier.
+        store("store-target", [key(1)])
+        store("evict-primary", [key(2), key(3)])
+
+        ctx = ReqContext(req_id="promote")
+        with manager.lock:
+            manager.on_new_request(ctx)
+        monkeypatch.setattr(fs_manager, "batch_load_block", hung)
+        committed = False
+        deadline = time.monotonic() + 5.0
+        while not hung.started.is_set() and time.monotonic() < deadline:
+            with manager.lock:
+                # Lookup only discovers; commit_hits() starts the promotion.
+                if (
+                    manager.lookup(key(1), ctx) is LookupResult.HIT_PENDING
+                    and not committed
+                ):
+                    assert manager.commit_hits([key(1)], [16], ctx) is not None
+                    committed = True
+                manager.on_schedule_end(_SCHEDULE_END)
+            time.sleep(0.01)
+        assert hung.started.is_set(), "promotion never reached the filesystem"
+        step()
+        with manager.lock:
+            assert manager.lookup(key(1), ctx) is LookupResult.HIT_PENDING
+
+        elapse_hang_timeout(monkeypatch, _HANG_TIMEOUT_S)
+        step()
+        with manager.lock:
+            # The request recomputes the block instead of waiting for it.
+            assert manager.lookup(key(1), ctx) is LookupResult.MISS
+            # The blocked read may still write the chunk it claimed.
+            assert primary.num_deferred_release_chunks == 1
+
+        hung.release.set()
+        deadline = time.monotonic() + 5.0
+        while primary.num_deferred_release_chunks and time.monotonic() < deadline:
+            step()
+            time.sleep(0.01)
+        assert primary.num_deferred_release_chunks == 0
+        with manager.lock:
+            manager.on_request_finished(ctx)
+    finally:
+        hung.release.set()
+        manager.shutdown()

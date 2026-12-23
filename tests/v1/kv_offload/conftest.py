@@ -31,6 +31,15 @@ def elapse_p2p_retention_window(monkeypatch):
     monkeypatch.setattr(manager, "time", clock)
 
 
+def elapse_hang_timeout(monkeypatch, timeout_s: float) -> None:
+    """Move the HangWatchdog clock past `timeout_s`."""
+    from vllm.v1.kv_offload import hang_watchdog
+
+    offset = timeout_s + 1
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + offset)
+    monkeypatch.setattr(hang_watchdog, "time", clock)
+
+
 def make_offloading_config(
     *,
     spec_name: str | None = "CPUOffloadingSpec",
