@@ -14936,7 +14936,7 @@ async fn finish_weight_update_compares_weights_against_baseline() {
         (
             "collective_rpc",
             json!(["finish_weight_update", null, [], {"keep_incomplete": true}]),
-            json!([null]),
+            json!([false]),
         ),
         (
             "collective_rpc",
@@ -14946,7 +14946,7 @@ async fn finish_weight_update_compares_weights_against_baseline() {
         (
             "collective_rpc",
             json!(["finish_weight_update", null, [], {"keep_incomplete": true}]),
-            json!([null]),
+            json!([false]),
         ),
         (
             "collective_rpc",
@@ -14955,10 +14955,26 @@ async fn finish_weight_update_compares_weights_against_baseline() {
         ),
         (
             "collective_rpc",
-            json!(["confirm_weight_update", null, [], {}]),
+            json!(["confirm_weight_update", null, [false], {}]),
             json!([null]),
         ),
         ("set_weight_version", json!(["v2"]), json!(null)),
+        (
+            "collective_rpc",
+            json!(["finish_weight_update", null, [], {"keep_incomplete": true}]),
+            json!([true]),
+        ),
+        (
+            "collective_rpc",
+            json!(["compute_weight_checksums", null, ["draft"], {}]),
+            json!([{"draft:tp0:a": "2"}]),
+        ),
+        (
+            "collective_rpc",
+            json!(["confirm_weight_update", null, [true], {}]),
+            json!([null]),
+        ),
+        ("set_weight_version", json!(["v3"]), json!(null)),
     ];
     let (mut app, engine_task) = test_admin_app_with_engine_script(move |dealer, push| {
         boxed_test_future(async move {
@@ -14980,7 +14996,7 @@ async fn finish_weight_update_compares_weights_against_baseline() {
     })
     .await;
 
-    // Mismatch keeps weights incomplete and withholds version advancement.
+    // Target mismatch keeps weights incomplete and withholds version advancement.
     let (status, body) = post_json(
         &mut app,
         "/finish_weight_update",
@@ -14993,11 +15009,24 @@ async fn finish_weight_update_compares_weights_against_baseline() {
         json!({"message": "Weight update finished", "match": false, "mismatches": ["tp0:a"]})
     );
 
-    // Match confirms the update and advances weight_version.
+    // Target match confirms the update and advances weight_version.
     let (status, body) = post_json(
         &mut app,
         "/finish_weight_update",
         json!({"weight_version": "v2", "baseline": {"tp0:a": "1"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"message": "Weight update finished", "match": true, "mismatches": []})
+    );
+
+    // Draft match checks draft checksums, confirms draft, and advances weight_version.
+    let (status, body) = post_json(
+        &mut app,
+        "/finish_weight_update",
+        json!({"weight_version": "v3", "baseline": {"draft:tp0:a": "2"}}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);

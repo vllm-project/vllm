@@ -77,14 +77,14 @@ else
 fi
 ```
 
-For a target-only update, you can also pass the saved target baseline directly
-to `/finish_weight_update` (or bind `baseline` to
+You can also pass the saved `target` or `draft` baseline matching the active
+update session directly to `/finish_weight_update` (or bind `baseline` to
 `HTTPVLLMWeightSyncClient.finish_weight_update` so `trainer.send_weights()`
-raises `RuntimeError` on mismatch). Passing `baseline` during a draft weight
-update is rejected before finishing the session. When `baseline` is provided
-for a target update, the endpoint still returns HTTP 200 with `match` and
-`mismatches`, but keeps the target incomplete-update guard armed and withholds
-`weight_version` advancement unless `match` is `true` (while closing the active
+raises `RuntimeError` on mismatch). When `baseline` is provided, the endpoint
+verifies the updated model (`target` for `/start_weight_update`, `draft` for
+`/start_draft_weight_update`), still returns HTTP 200 with `match` and
+`mismatches`, and keeps that model's incomplete-update guard armed without
+advancing `weight_version` unless `match` is `true` (while closing the active
 session so a full retry can start):
 
 ```bash

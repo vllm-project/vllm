@@ -20,10 +20,10 @@ class _RecordingEngine:
         self,
         worker_checksums: list[dict[str, str]],
         *,
-        finish_error: Exception | None = None,
+        is_draft: bool = False,
     ) -> None:
         self.worker_checksums = worker_checksums
-        self.finish_error = finish_error
+        self.is_draft = is_draft
         self.calls: list[tuple[Any, ...]] = []
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
@@ -37,8 +37,8 @@ class _RecordingEngine:
         kwargs: dict | None = None,
     ) -> list[Any]:
         self.calls.append(("collective_rpc", method, args, kwargs))
-        if method == "finish_weight_update" and self.finish_error is not None:
-            raise self.finish_error
+        if method == "finish_weight_update":
+            return [self.is_draft]
         return [None]
 
     async def compute_weight_checksums(
@@ -90,7 +90,7 @@ def test_finish_with_matching_baseline_confirms_and_advances_version():
     assert engine.calls == [
         ("collective_rpc", "finish_weight_update", (), {"keep_incomplete": True}),
         ("compute_weight_checksums", "target"),
-        ("collective_rpc", "confirm_weight_update", (), None),
+        ("collective_rpc", "confirm_weight_update", (False,), None),
         ("update_weight_version", "v2"),
     ]
 
@@ -126,16 +126,39 @@ def test_finish_with_duplicate_checksum_keys_withholds_confirm_and_version():
     ]
 
 
-def test_finish_rejects_draft_update_with_baseline():
-    client, engine = _make_client(
-        [{"dp0:w": "1"}],
-        finish_error=RuntimeError("only supported for target"),
-    )
+def test_finish_draft_with_matching_baseline_checks_draft_and_confirms():
+    client, engine = _make_client([{"draft:dp0:w": "2"}], is_draft=True)
     response = client.post(
         "/finish_weight_update",
-        json={"weight_version": "v2", "baseline": {"dp0:w": "1"}},
+        json={"weight_version": "v3", "baseline": {"draft:dp0:w": "2"}},
     )
-    assert response.status_code == 500
+    assert response.status_code == 200
+    assert response.json() == {
+        "message": "Weight update finished",
+        "match": True,
+        "mismatches": [],
+    }
     assert engine.calls == [
         ("collective_rpc", "finish_weight_update", (), {"keep_incomplete": True}),
+        ("compute_weight_checksums", "draft"),
+        ("collective_rpc", "confirm_weight_update", (True,), None),
+        ("update_weight_version", "v3"),
+    ]
+
+
+def test_finish_draft_with_target_baseline_reports_mismatch_without_commit():
+    client, engine = _make_client([{"draft:dp0:w": "2"}], is_draft=True)
+    response = client.post(
+        "/finish_weight_update",
+        json={"weight_version": "v3", "baseline": {"dp0:w": "1"}},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "message": "Weight update finished",
+        "match": False,
+        "mismatches": ["dp0:w", "draft:dp0:w"],
+    }
+    assert engine.calls == [
+        ("collective_rpc", "finish_weight_update", (), {"keep_incomplete": True}),
+        ("compute_weight_checksums", "draft"),
     ]

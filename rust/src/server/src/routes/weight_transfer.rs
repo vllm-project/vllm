@@ -173,8 +173,8 @@ pub async fn finish_weight_update(
 
     let client = state.engine_core_client();
     let _recorder = METRICS.api_server.record_weight_operation("finish");
-    if request.baseline.is_some() {
-        client
+    let is_draft = if request.baseline.is_some() {
+        let results = client
             .collective_rpc(
                 "finish_weight_update",
                 None,
@@ -183,18 +183,27 @@ pub async fn finish_weight_update(
             )
             .await
             .map_err(|error| utility_call_error("finish_weight_update", error))?;
+        results.iter().any(|v| v.as_bool() == Some(true))
     } else {
         client
             .finish_weight_update()
             .await
             .map_err(|error| utility_call_error("finish_weight_update", error))?;
-    }
+        false
+    };
 
     let mismatches = match request.baseline {
-        Some(baseline) => Some(mismatches(
-            &weight_checksums(client, WeightCheckerModel::Target).await?,
-            &baseline,
-        )),
+        Some(baseline) => {
+            let model = if is_draft {
+                WeightCheckerModel::Draft
+            } else {
+                WeightCheckerModel::Target
+            };
+            Some(mismatches(
+                &weight_checksums(client, model).await?,
+                &baseline,
+            ))
+        }
         None => None,
     };
     let matched = mismatches.as_ref().map(Vec::is_empty);
@@ -204,7 +213,7 @@ pub async fn finish_weight_update(
                 .collective_rpc(
                     "confirm_weight_update",
                     None,
-                    Vec::<JsonValue>::new(),
+                    (is_draft,),
                     BTreeMap::<String, JsonValue>::new(),
                 )
                 .await
