@@ -14,7 +14,7 @@ use super::{
     Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput, token_id,
 };
 use crate::reasoning::last_reasoning_boundary;
-use crate::tool::{JsonStyle, Tool, ToolCallDelta};
+use crate::tool::{JsonStyle, Tool, ToolCallDelta, convert_integer_text};
 use crate::unified::parsing_failed;
 use crate::utils::recursion::ParserRecursionGuard;
 use crate::utils::{incomplete, parse_buffered_event, partial_prefix_len, safe_text_len_mul};
@@ -569,10 +569,10 @@ fn parse_gemma4_scalar(value: &str) -> Value {
         {
             return Value::Number(number);
         }
-    } else if let Ok(parsed) = value.parse::<i128>()
-        && let Some(number) = Number::from_i128(parsed)
+    } else if !value.contains('_')
+        && let Some(integer) = convert_integer_text(value)
     {
-        return Value::Number(number);
+        return integer;
     }
 
     Value::String(value.to_string())
