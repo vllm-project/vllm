@@ -1356,8 +1356,8 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(plan, positions_for(plan), waiter) is not None
 
     def test_unchanged_recommit_keeps_its_plan_when_room_shrinks(self, manager_setup):
-        """Guards against checking a retry again (passes without the fix): another
-        request's pins may be gone by the time the plan needs room."""
+        """An unchanged retry keeps its plan when another request's pins take its
+        room: they may be released before its promotions claim slots."""
         resident, secondary = to_keys(range(3)), to_keys(range(3, 6))
         other = ReqContext(req_id="other")
         self._start_request()
