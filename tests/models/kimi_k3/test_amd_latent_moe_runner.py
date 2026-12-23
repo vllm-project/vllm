@@ -17,7 +17,6 @@ from torch.multiprocessing import spawn
 from tests.utils import (
     ensure_current_vllm_config,
     init_test_distributed_environment,
-    multi_gpu_marks,
     multi_gpu_test,
 )
 from vllm._aiter_ops import rocm_aiter_ops
@@ -513,8 +512,6 @@ def test_falls_back_when_the_config_breaks_the_shard(
 
     assert not runner._tail_shardable
     assert runner._up_proj_shard_size == 0
-
-
 
 
 SHARD_SIZE = HIDDEN_SIZE // 8
