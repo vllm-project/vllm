@@ -125,21 +125,21 @@ def test_replicated_heads_read_one_replica():
     assert sources == [[0], [0], [1], [1]]
 
 
-def test_custom_head_slots_transfer_only_whole_pages():
-    """A plain spec cannot separate heads packed into custom slots."""
-
-    def spec(num_kv_heads: int) -> AttentionSpec:
-        return AttentionSpec(
-            block_size=BLOCK_SIZE,
-            num_kv_heads=num_kv_heads,
-            head_size=HEAD_SIZE,
-            dtype=torch.float32,
-            num_head_slots=2,
-            state_content_bytes=num_kv_heads * HEAD_SIZE * 4,
-        )
-
-    cache = torch.empty(NUM_BLOCKS, 2, BLOCK_SIZE, 4 * HEAD_SIZE, device="meta")
-    (view,) = spec(4).slice_for_tp_transfer(cache).values()
+@pytest.mark.parametrize("num_kv_heads", [2, 4])
+def test_custom_head_slots_transfer_only_whole_pages(num_kv_heads):
+    """Opaque slots stay together even when the slot and head counts match."""
+    spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=num_kv_heads,
+        head_size=HEAD_SIZE,
+        dtype=torch.float32,
+        num_head_slots=2,
+        state_content_bytes=num_kv_heads * HEAD_SIZE * 4,
+    )
+    cache = torch.empty(
+        NUM_BLOCKS, 2, BLOCK_SIZE, num_kv_heads * HEAD_SIZE, device="meta"
+    )
+    (view,) = spec.slice_for_tp_transfer(cache).values()
     assert view.shape[1] == 1 and view.numel() == cache.numel()
 
 
