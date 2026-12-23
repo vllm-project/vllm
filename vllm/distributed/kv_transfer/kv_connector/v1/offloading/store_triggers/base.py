@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from typing import ClassVar, Protocol
+from typing import ClassVar, NamedTuple, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     CachedBlockIds,
@@ -92,6 +92,17 @@ class StoreJobSink(Protocol):
     ) -> None:
         """Track the accepted keys and their positions in transfer order."""
         ...
+
+
+class StepOutputContext(NamedTuple):
+    """The scheduler's output for one step, with its block-pool effects."""
+
+    scheduler_output: SchedulerOutput
+    req_states: Mapping[ReqId, RequestOffloadState]
+    write_candidate_block_ids: frozenset[int]
+    zeroed_block_ids: frozenset[int]
+    # Whether the scheduler will call build_store_jobs() this step.
+    offers_stores: bool
 
 
 class StoreTriggerHandler(ABC):
@@ -192,7 +203,7 @@ class StoreTriggerHandler(ABC):
     ) -> None:
         """Called when the block pool gives blocks to a request.
 
-        Called before on_blocks_allocated() of the same step, also for a
+        Called before on_step_output() of the same step, also for a
         request that is not in the scheduler output of the step.
 
         Args:
@@ -205,29 +216,16 @@ class StoreTriggerHandler(ABC):
         """
         return
 
-    def on_blocks_allocated(self, block_ids: Collection[int]) -> None:
-        """Receive the blocks that the pool gave out in the current step.
+    def on_step_output(self, context: StepOutputContext) -> None:
+        """Receive the scheduler's output of the current step.
 
-        Called once per step, after the step's allocations and before
-        build_store_jobs(). Includes the blocks of all KV cache groups and the
-        destinations of block copies.
-
-        Args:
-            block_ids: the allocated block ids, without the null block. A
-                read-only snapshot: the scheduler keeps its own set.
-
-        """
-        return
-
-    def on_blocks_zeroed(self, block_ids: Collection[int]) -> None:
-        """Receive the blocks that the runner zeroes in the current step.
-
-        Called once per step, after on_blocks_allocated() and before the
-        step's chunks are recorded.
+        Called once per step, after the step's allocations (including
+        on_request_blocks_allocated()) and before build_store_jobs(), which
+        only runs when `context.offers_stores` is true.
 
         Args:
-            block_ids: the zeroed block ids, without the null block. A
-                read-only snapshot: the scheduler keeps its own set.
+            context: the step's output, its write-candidate and zeroed block
+                ids, and the tracked request states.
 
         """
         return
@@ -260,24 +258,6 @@ class StoreTriggerHandler(ABC):
             the request.
 
         """
-
-    def record_step_chunks(
-        self,
-        scheduler_output: SchedulerOutput,
-        req_states: Mapping[ReqId, RequestOffloadState],
-    ) -> None:
-        """Record the chunks that this step completes.
-
-        Called before the scheduler drops the block ids that a reused block
-        made stale, so a handler can still read the tail of a finished
-        request.
-
-        Args:
-            scheduler_output: the output of the current scheduler step.
-            req_states: the state of each tracked request.
-
-        """
-        return
 
     @abstractmethod
     def build_store_jobs(

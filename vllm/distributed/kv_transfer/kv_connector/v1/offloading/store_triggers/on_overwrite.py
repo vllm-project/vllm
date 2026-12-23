@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from itertools import chain
 
 from typing_extensions import override
 
@@ -19,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     SchedulerOffloadConfig,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
+    StepOutputContext,
     StoreJobSink,
     StoreTriggerHandler,
 )
@@ -164,8 +164,12 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         self._first_unrecorded_chunk_idxs: dict[ReqId, list[int]] = {}
         # block_id -> the key that the new owner expects in the block, or None
         # for new data, for the blocks given out in this step. Rebuilt every
-        # step, in on_request_blocks_allocated and on_blocks_allocated.
+        # step, in on_request_blocks_allocated and on_step_output.
         self._allocated_block_keys: dict[int, OffloadKey | None] = {}
+        # The chunks that this step's overwrites took out of the map, waiting
+        # for build_store_jobs() to offer them. Replaced, not appended, on
+        # every enabled step and consumed by build_store_jobs().
+        self._pending_overwritten: tuple[GpuChunk, ...] = ()
 
     @override
     def on_request_blocks_allocated(
@@ -182,41 +186,54 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
             num_hashed_blocks = len(req.block_hashes) // group_config.hashes_per_block
             for idx, bid in enumerate(group_block_ids, start):
                 # A null block holds nothing, and a block whose hash is not
-                # complete cannot be a prefix hit. on_blocks_allocated marks
+                # complete cannot be a prefix hit. on_step_output marks
                 # both as new data.
                 if bid != 0 and idx < num_hashed_blocks:
                     self._allocated_block_keys[bid] = block_key(req, group_config, idx)
 
     @override
-    def on_blocks_allocated(self, block_ids: Collection[int]) -> None:
-        """Mark the blocks of this step that no request claimed as new data."""
+    def on_step_output(self, context: StepOutputContext) -> None:
+        """Record the step's allocations, then take the overwrites."""
         # A block of a group that is not offloaded, a block with no hash yet,
         # gets new data. setdefault keeps the key that
         # on_request_blocks_allocated recorded for the same block: a computed
         # block holds the new chunk, and a copy destination holds a copy of
         # the chunk of its owner.
-        for bid in block_ids:
+        for bid in context.write_candidate_block_ids:
             self._allocated_block_keys.setdefault(bid, None)
-
-    @override
-    def on_blocks_zeroed(self, block_ids: Collection[int]) -> None:
-        """Drop the key of a zeroed block that already held its chunk."""
         # The runner zeroes a new block of a mixed-precision cache. A block
         # that already maps to the chunk its owner expects loses that data,
         # so a later reuse must offer the chunk, not keep it. A block with no
         # chunk yet is only being written for the first time.
-        for bid in block_ids:
+        for bid in context.zeroed_block_ids:
             if bid in self._overwrite_map.by_block:
                 self._allocated_block_keys[bid] = None
-
-    @override
-    def record_step_chunks(
-        self,
-        scheduler_output: SchedulerOutput,
-        req_states: Mapping[ReqId, RequestOffloadState],
-    ) -> None:
-        """Record this step's computed chunks, finished requests included."""
-        self._record_computed_chunks(scheduler_output, req_states)
+        if context.offers_stores:
+            # A request that finishes in this step computed its last chunks
+            # in a prior pass, so record them before the overwrites are
+            # taken: the store must still read the block that this step
+            # gives away.
+            self._record_computed_chunks(
+                context.scheduler_output, context.req_states, finished=True
+            )
+            # take_overwritten is destructive: it removes the chunks from the
+            # map. It may only run when build_store_jobs will offer them this
+            # step, or the chunks are silently lost — they must survive
+            # disabled steps so a later reuse of their blocks can still offer
+            # them.
+            self._pending_overwritten = tuple(
+                self._overwrite_map.take_overwritten(self._allocated_block_keys)
+            )
+            # A chunk that a scheduled request computes in this step is
+            # recorded after the take, so it is not offered with the old
+            # bytes that its reused block still holds.
+            self._record_computed_chunks(
+                context.scheduler_output, context.req_states, finished=False
+            )
+        # Per-request keys of this step were recorded during scheduling, so
+        # the reset must come last, and every step: a stale None entry would
+        # mask a still-computing chunk on the first step that offers stores.
+        self._allocated_block_keys = {}
 
     @override
     def build_store_jobs(
@@ -227,7 +244,6 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
     ) -> None:
         """Store the chunks that this step overwrites."""
         self._build_overwrite_store_jobs(sink)
-        self._allocated_block_keys = {}
 
     @override
     def on_load_scheduled(
@@ -311,6 +327,7 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         # and no pending load will ever report.
         self._overwrite_map.clear()
         self._allocated_block_keys = {}
+        self._pending_overwritten = ()
         self._first_unrecorded_chunk_idxs = {
             req_id: [0] * len(req_status.group_states)
             for req_id, req_status in req_states.items()
@@ -329,14 +346,23 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         self,
         scheduler_output: SchedulerOutput,
         req_states: Mapping[ReqId, RequestOffloadState],
+        *,
+        finished: bool,
     ) -> None:
-        """Record this step's computed chunks and advance each group."""
-        for req_id in chain(
-            scheduler_output.num_scheduled_tokens,
-            # A request that finishes in this step computes its last chunks
-            # here, so they must be recorded before the overwrites are taken.
-            scheduler_output.finished_req_ids or (),
-        ):
+        """Record the chunks of this step's finished or scheduled requests.
+
+        The finished requests are recorded before the overwrites are taken,
+        the scheduled ones after, so a chunk computed this step on a reused
+        block is not offered with the old bytes.
+        """
+        req_ids: Iterable[ReqId]
+        if finished:
+            req_ids = scheduler_output.finished_req_ids or ()
+        else:
+            req_ids = scheduler_output.num_scheduled_tokens
+        # The recording cursor only moves forward, so a request that appears
+        # in both passes records its chunks once.
+        for req_id in req_ids:
             req_status = req_states.get(req_id)
             if req_status is None:
                 continue
@@ -394,8 +420,9 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         # Two block sets can hold the same key, for example after two requests
         # computed the same prefix in one step. Store one copy of each key.
         unique_chunks: dict[OffloadKey, GpuChunk] = {}
-        for chunk in self._overwrite_map.take_overwritten(self._allocated_block_keys):
+        for chunk in self._pending_overwritten:
             unique_chunks.setdefault(chunk.key, chunk)
+        self._pending_overwritten = ()
         # Group-major for the GPU spec. Deepest first, so that the prefix gets
         # the newest rank.
         chunks = sorted(

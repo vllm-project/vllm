@@ -52,6 +52,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
     OnHandoffStoreHandler,
     OnOverwriteStoreHandler,
     OnPreemptionStoreHandler,
+    StepOutputContext,
     StoreTriggerHandler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
@@ -2181,14 +2182,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
         offers_stores = self._offloading_enabled and self.access_mode.can_write
         write_candidates = frozenset(self._current_batch_write_candidate_block_ids)
         zeroed = frozenset(self._current_batch_zeroed_block_ids)
+        step_context = StepOutputContext(
+            scheduler_output=scheduler_output,
+            req_states=self._req_status,
+            write_candidate_block_ids=write_candidates,
+            zeroed_block_ids=zeroed,
+            offers_stores=offers_stores,
+        )
         for handler in self._store_handlers.values():
-            handler.on_blocks_allocated(write_candidates)
-            handler.on_blocks_zeroed(zeroed)
-        if offers_stores:
-            # Record this step's chunks before a reused block id is dropped,
-            # so a request that finishes can still offer its tail.
-            for handler in self._store_handlers.values():
-                handler.record_step_chunks(scheduler_output, self._req_status)
+            handler.on_step_output(step_context)
         self._drop_reused_drain_blocks(scheduler_output, new_block_ids_end)
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],

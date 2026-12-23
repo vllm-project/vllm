@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
+    StepOutputContext,
     StoreTriggerHandler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_compute import (  # noqa: E501
@@ -21,5 +22,6 @@ __all__ = [
     "OnComputeStoreHandler",
     "OnPreemptionStoreHandler",
     "OnOverwriteStoreHandler",
+    "StepOutputContext",
     "StoreTriggerHandler",
 ]

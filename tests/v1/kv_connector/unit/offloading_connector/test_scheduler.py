@@ -97,6 +97,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
+    StepOutputContext,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_compute import (  # noqa: E501
     _MAX_DRAIN_DECLINES,
@@ -748,6 +749,30 @@ def _on_overwrite(scheduler: OffloadingConnectorScheduler) -> OnOverwriteStoreHa
     handler = scheduler._store_handlers[StoreTrigger.ON_OVERWRITE]
     assert isinstance(handler, OnOverwriteStoreHandler)
     return handler
+
+
+def _step_output(
+    scheduler: OffloadingConnectorScheduler,
+    *,
+    write_candidate_block_ids: frozenset[int] = frozenset(),
+    zeroed_block_ids: frozenset[int] = frozenset(),
+    offers_stores: bool = True,
+) -> StepOutputContext:
+    """A step context with no scheduled work, to drive a handler directly.
+
+    The scheduler_output is a minimal stand-in: handlers must tolerate a
+    request id they do not know. Extend the stand-in if a handler starts
+    reading another field.
+    """
+    return StepOutputContext(
+        scheduler_output=SimpleNamespace(
+            num_scheduled_tokens={}, finished_req_ids=set()
+        ),
+        req_states=scheduler._req_status,
+        write_candidate_block_ids=write_candidate_block_ids,
+        zeroed_block_ids=zeroed_block_ids,
+        offers_stores=offers_stores,
+    )
 
 
 def _partial_tail_store_jobs(
@@ -6296,12 +6321,9 @@ def test_overwrite_store_jobs_keep_null_placeholders(request_runner):
     ]
     overwrite_handler._overwrite_map.add(chunks)
     # One block of each chunk is enough to overwrite the chunk.
-    overwrite_handler._allocated_block_keys = {
-        10: None,
-        20: None,
-        30: None,
-        50: None,
-    }
+    overwrite_handler.on_step_output(
+        _step_output(scheduler, write_candidate_block_ids=frozenset({10, 20, 30, 50}))
+    )
 
     sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_OVERWRITE)
     overwrite_handler._build_overwrite_store_jobs(sink)
@@ -6455,7 +6477,9 @@ def test_overwrite_stores_one_copy_of_a_key(request_runner):
             GpuChunk("k1", 0, 1, (20, 21), ("b20", "b21")),
         ]
     )
-    overwrite_handler._allocated_block_keys = {10: None, 20: None}
+    overwrite_handler.on_step_output(
+        _step_output(scheduler, write_candidate_block_ids=frozenset({10, 20}))
+    )
 
     sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_OVERWRITE)
     overwrite_handler._build_overwrite_store_jobs(sink)
@@ -6479,14 +6503,18 @@ def test_allocated_blocks_of_other_groups_get_new_data(request_runner):
     scheduler = runner.connector_scheduler
     overwrite_handler = _on_overwrite(scheduler)
     req_status = SimpleNamespace(req=SimpleNamespace(block_hashes=[BlockHash(b"h0")]))
+    kept_key = make_offload_key(BlockHash(b"h0"), 0)
+    kept = GpuChunk("k5", 0, 0, (5,), (kept_key,))
+    dying = GpuChunk("k7", 0, 1, (7,), ("k7",))
+    overwrite_handler._overwrite_map.add([kept, dying])
 
     scheduler._notify_blocks_allocated(req_status, ([5], [7]), [0])
-    overwrite_handler.on_blocks_allocated({5, 7})
+    overwrite_handler.on_step_output(
+        _step_output(scheduler, write_candidate_block_ids=frozenset({5, 7}))
+    )
 
-    assert overwrite_handler._allocated_block_keys == {
-        5: make_offload_key(BlockHash(b"h0"), 0),
-        7: None,
-    }
+    assert overwrite_handler._pending_overwritten == (dying,)
+    assert list(overwrite_handler._overwrite_map.by_block[5]) == [kept]
 
 
 def test_copy_destination_keeps_the_block_key_of_its_owner(request_runner):
@@ -6502,6 +6530,9 @@ def test_copy_destination_keeps_the_block_key_of_its_owner(request_runner):
     overwrite_handler._allocated_block_keys = cast(
         dict[int, OffloadKey | None], {5: "b5"}
     )
+    kept = GpuChunk("k5", 0, 0, (5,), ("b5",))
+    dying = GpuChunk("k6", 0, 1, (6,), ("b6",))
+    overwrite_handler._overwrite_map.add([kept, dying])
     scheduler_output = SimpleNamespace(
         scheduled_new_reqs=[],
         scheduled_cached_reqs=SimpleNamespace(
@@ -6515,11 +6546,17 @@ def test_copy_destination_keeps_the_block_key_of_its_owner(request_runner):
     )
 
     scheduler._update_req_states(scheduler_output)
-    overwrite_handler.on_blocks_allocated(
-        scheduler._current_batch_write_candidate_block_ids
+    overwrite_handler.on_step_output(
+        _step_output(
+            scheduler,
+            write_candidate_block_ids=frozenset(
+                scheduler._current_batch_write_candidate_block_ids
+            ),
+        )
     )
 
-    assert overwrite_handler._allocated_block_keys == {5: "b5", 6: None}
+    assert overwrite_handler._pending_overwritten == (dying,)
+    assert list(overwrite_handler._overwrite_map.by_block[5]) == [kept]
 
 
 def test_zeroed_block_that_held_a_chunk_gets_new_data(request_runner):
@@ -6528,6 +6565,10 @@ def test_zeroed_block_that_held_a_chunk_gets_new_data(request_runner):
     The runner zeroes a hit block before its owner writes it again, so the
     chunk must be offered instead of kept. A block with no chunk yet only
     holds the data that this step writes, so its key stays.
+
+    Driving the zero path through the runner is not feasible with the
+    existing fixture helpers, so this calls `on_step_output` directly with
+    the step's zeroed block ids.
     """
     runner = request_runner(
         block_size=4,
@@ -6540,20 +6581,106 @@ def test_zeroed_block_that_held_a_chunk_gets_new_data(request_runner):
     )
     scheduler = runner.connector_scheduler
     overwrite_handler = _on_overwrite(scheduler)
-    overwrite_handler._overwrite_map.add([GpuChunk("k5", 0, 0, (5,), ("b5",))])
+    dying = GpuChunk("k5", 0, 0, (5,), ("k5",))
+    overwrite_handler._overwrite_map.add([dying])
     overwrite_handler._allocated_block_keys = cast(
         dict[int, OffloadKey | None], {5: "k5", 7: "k7"}
     )
 
-    overwrite_handler.on_blocks_zeroed({5, 7})
+    overwrite_handler.on_step_output(
+        _step_output(scheduler, zeroed_block_ids=frozenset({5, 7}))
+    )
 
-    assert overwrite_handler._allocated_block_keys == {5: None, 7: "k7"}
+    assert overwrite_handler._pending_overwritten == (dying,)
 
     sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_OVERWRITE)
     overwrite_handler._build_overwrite_store_jobs(sink)
     assert [
         cast(MockLoadStoreSpec, job.dst_spec).offload_keys for job in sink.jobs.values()
     ] == [["k5"]]
+
+
+def test_same_step_reuse_offers_only_the_old_key(request_runner):
+    """A chunk computed this step on a reused block is not offered with the
+    old bytes that the block still holds.
+
+    `_record_computed_chunks` is stubbed: the test fixes the recording
+    order, not candidate selection, which the finished-reuse test covers
+    end to end.
+    """
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        extra_config_overrides=_LAZY_EXTRA_CONFIG,
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger: generate_store_output(keys)
+    )
+    scheduler = runner.connector_scheduler
+    overwrite_handler = _on_overwrite(scheduler)
+    old = GpuChunk("kA", 0, 0, (5,), ("kA",))
+    overwrite_handler._overwrite_map.add([old])
+
+    def record_reused_chunk(scheduler_output, req_states, *, finished):
+        # Request B takes block 5 as new data and computes a chunk on it
+        # this step; recording the chunk adds it to the map. The finished
+        # pass names no request.
+        if finished:
+            return
+        overwrite_handler._overwrite_map.add([GpuChunk("kB", 0, 3, (5,), ("kB",))])
+
+    overwrite_handler._record_computed_chunks = record_reused_chunk
+    overwrite_handler.on_step_output(
+        _step_output(scheduler, write_candidate_block_ids=frozenset({5}))
+    )
+
+    sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_OVERWRITE)
+    overwrite_handler._build_overwrite_store_jobs(sink)
+    assert [
+        cast(MockLoadStoreSpec, job.dst_spec).offload_keys for job in sink.jobs.values()
+    ] == [["kA"]]
+
+
+def test_overwritten_chunks_survive_a_step_without_store_offers(request_runner):
+    """Chunks overwritten while no store is offered stay in the map, so a
+    later reuse of their blocks can still offer them."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        extra_config_overrides=_LAZY_EXTRA_CONFIG,
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger: generate_store_output(keys)
+    )
+    scheduler = runner.connector_scheduler
+    overwrite_handler = _on_overwrite(scheduler)
+    dying = GpuChunk("kA", 0, 0, (5,), ("kA",))
+    overwrite_handler._overwrite_map.add([dying])
+
+    # Offloading is disabled for this step, for example while async_init has
+    # not finished, so no store jobs are built.
+    overwrite_handler.on_step_output(
+        _step_output(
+            scheduler,
+            write_candidate_block_ids=frozenset({5}),
+            offers_stores=False,
+        )
+    )
+    assert list(overwrite_handler._overwrite_map.by_block[5]) == [dying]
+    assert overwrite_handler._allocated_block_keys == {}
+
+    overwrite_handler.on_step_output(
+        _step_output(scheduler, write_candidate_block_ids=frozenset({5}))
+    )
+    # The pool hands block 5 to new data again on the enabled step, so the
+    # chunk that survived the disabled step is offered now.
+    sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_OVERWRITE)
+    overwrite_handler._build_overwrite_store_jobs(sink)
+    assert [
+        cast(MockLoadStoreSpec, job.dst_spec).offload_keys for job in sink.jobs.values()
+    ] == [["kA"]]
 
 
 def test_lazy_finished_request_offers_the_chunk_of_a_reused_block():
