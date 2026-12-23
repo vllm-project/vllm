@@ -1784,6 +1784,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # a load can only be issued when no other jobs are pending.
         assert not req_status.transfer_jobs
         req_status.transfer_jobs.add(load_job_id)
+        # The accepted hit, after Core may have clipped the lookup.
+        req_status.update_num_hit_chunks(num_cached_tokens)
         loaded = dict(zip(keys_to_load, positions, strict=True))
         self._job_statuses[load_job_id] = TransferJobStatus(
             req_id=request.request_id,
@@ -2310,8 +2312,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     if valid_tokens > 0:
                         req_status.num_offload_hit_tokens = 0
                         req_status.update_num_hit_chunks(valid_tokens)
-                        for handler in self._store_handlers.values():
-                            handler.on_load_failed(req_status)
+                for handler in self._store_handlers.values():
+                    handler.on_load_finished(req_status)
                 transfers.append(
                     CompletedTransfer(
                         keys=job_status.keys,

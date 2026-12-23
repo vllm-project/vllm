@@ -7544,13 +7544,12 @@ def test_async_load_outcome_stores_recomputed_suffix(
 ):
     """A truncated async load must store a recomputed suffix the tier dropped.
 
-    With one full-attention group, block-error recovery rewinds computed
-    tokens to the surviving GPU prefix. If that prefix is still nonzero,
-    lookup does not run again, so the store cursor must not stay at the
-    pre-failure hit. A successful load still skips chunks that remain
-    readable. A CPU load failure keeps those chunks, so skipping the store
-    stays correct. A full failure still restarts from token 0 and stores
-    the recomputed prefix.
+    The store cursor follows the prefix that is valid after the load
+    finishes. A failed load that leaves a nonzero GPU prefix does not look
+    up the cache again, so the recomputed suffix is offered again and
+    `prepare_store` keeps a chunk the tier still holds. A successful load
+    still skips chunks that remain readable. A full failure still restarts
+    from token 0 and stores the recomputed prefix.
     """
     block_size = 4
     prefix_tokens = 24
@@ -8027,13 +8026,12 @@ def test_reset_cache(request_runner, async_scheduling: bool):
     # Record job counter to verify the reset counter is set correctly.
     job_counter_before_reset = runner.connector_scheduler._job_counter
 
-    # After update_state_after_alloc, the ON_COMPUTE progress is advanced to
-    # skip the loaded prefix; reset_cache must bring it back to 0.
+    # The load is still in flight, so the store cursor has not skipped the
+    # planned hit yet. reset_cache must leave that progress at 0.
     on_compute = _on_compute(runner.connector_scheduler)
     for req_status in runner.connector_scheduler._req_status.values():
         for idx in range(len(req_status.group_states)):
-            first_live_chunk_idx = on_compute.first_live_chunk_idx(req_status, idx)
-            assert first_live_chunk_idx is not None and first_live_chunk_idx > 0
+            assert on_compute.first_live_chunk_idx(req_status, idx) == 0
 
     # Reset the cache
     runner.scheduler_connector.reset_cache()
