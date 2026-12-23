@@ -75,18 +75,24 @@ class Qwen4ExpQSAFlashInferPrefillMetadata:
     workspace_size: int
 
 
-@dataclass
-class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
-    num_actual_tokens: int
-    max_query_len: int
+@dataclass(kw_only=True)
+class QSAPagedInput:
+    """The page table and kernel plans for one call over QSAPagedRows."""
+
     block_table: torch.Tensor
-    slot_mapping: torch.Tensor
     # Decode requests lead the batch.
     num_decodes: int
     num_decode_tokens: int
     flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
     nvfp4_primts: QSAPrimTSMetadata | None = None
     seq_lens: torch.Tensor | None = None
+
+
+@dataclass
+class Qwen4ExpQSANvidiaMetadata(QSAPagedInput, AttentionMetadata):
+    num_actual_tokens: int
+    max_query_len: int
+    slot_mapping: torch.Tensor
 
 
 class Qwen4ExpQSANvidiaMetadataBuilder(
@@ -114,6 +120,9 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             vllm_config.parallel_config
         )
         self.is_nvfp4 = kv_cache_spec.kv_quant_mode.is_nvfp4
+        self.use_primts = (
+            self.is_nvfp4 and current_platform.is_device_capability_family(100)
+        )
         self.use_flashinfer = not self.is_nvfp4 and is_flashinfer_qsa_supported(
             kv_cache_spec.dtype,
             self.block_size,
@@ -132,7 +141,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         self.num_heads = num_heads
         self.max_decode_query_len = 1 + vllm_config.num_speculative_tokens
         if self.is_nvfp4:
-            if not current_platform.is_device_capability_family(100):
+            if not self.use_primts:
                 return
             # Eager plans are bounded separately from CUDA Graph-owned plans.
             num_layers = len(self.layer_names)
@@ -181,57 +190,65 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         fast_build: bool = False,
     ) -> Qwen4ExpQSANvidiaMetadata:
         cm = common_attn_metadata
-        # Exact under adaptive verification, which trims drafts only on device.
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                cm, decode_threshold=self.reorder_batch_threshold or 1
-            )
-        )
-        metadata = Qwen4ExpQSANvidiaMetadata(
+        num_decodes, num_decode_tokens, prefill = self._plan_batch(cm, fast_build)
+        return Qwen4ExpQSANvidiaMetadata(
             num_actual_tokens=cm.num_actual_tokens,
             max_query_len=cm.max_query_len,
             block_table=cm.block_table_tensor,
             slot_mapping=cm.slot_mapping,
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,
-            flashinfer_prefill=None,
+            flashinfer_prefill=prefill,
+            nvfp4_primts=self._build_primts(cm),
             seq_lens=cm.seq_lens[: cm.num_reqs],
         )
-        if self.is_nvfp4 and cm.num_actual_tokens:
-            spec = cast(AttentionSpec, self.kv_cache_spec)
-            is_prefill = cm.max_query_len > self.max_decode_query_len
-            # SM100 runs PrimTS; SM80-90 use FlashInfer's default paged kernel
-            # and SM11x-12x the Triton split-K kernel.
-            if not current_platform.is_device_capability_family(100):
-                return metadata
-            metadata.nvfp4_primts = build_qsa_nvfp4_primts_metadata(
-                cm.query_start_loc_cpu[: cm.num_reqs + 1].tolist(),
-                self.num_heads,
-                spec.num_kv_heads,
-                spec.head_size,
-                spec.block_size,
-                min(
-                    cm.block_table_tensor.shape[1] * spec.block_size,
-                    self.max_seq_len_kv,
-                ),
-                self.block_topk,
-                self.block_size,
-                self.device,
-                is_prefill,
-                self.eager_plan_limit,
-                self.prefill_plan_limit,
-                num_tokens=cm.num_actual_tokens,
-                cache_group=tuple(self.layer_names),
-                workspace_buffer=current_workspace_manager().get_persistent(
-                    "qsa_nvfp4_primts_workspace",
-                    (self._primts_ws_bytes,),
-                    torch.uint8,
-                    zero_init=True,
-                ),
+
+    def _build_primts(
+        self, cm: CommonAttentionMetadata, first_request: int = 0, first_token: int = 0
+    ) -> QSAPrimTSMetadata | None:
+        if not self.use_primts or not cm.num_actual_tokens:
+            return None
+        spec = cast(AttentionSpec, self.kv_cache_spec)
+        offsets = cm.query_start_loc_cpu[first_request : cm.num_reqs + 1]
+        if first_token:
+            offsets = offsets - first_token
+        return build_qsa_nvfp4_primts_metadata(
+            offsets.tolist(),
+            self.num_heads,
+            spec.num_kv_heads,
+            spec.head_size,
+            spec.block_size,
+            min(
+                cm.block_table_tensor.shape[1] * spec.block_size,
+                self.max_seq_len_kv,
+            ),
+            self.block_topk,
+            self.block_size,
+            self.device,
+            cm.max_query_len > self.max_decode_query_len,
+            self.eager_plan_limit,
+            self.prefill_plan_limit,
+            num_tokens=cm.num_actual_tokens - first_token,
+            cache_group=tuple(self.layer_names),
+            workspace_buffer=current_workspace_manager().get_persistent(
+                "qsa_nvfp4_primts_workspace",
+                (self._primts_ws_bytes,),
+                torch.uint8,
+                zero_init=True,
+            ),
+        )
+
+    def _plan_batch(
+        self, cm: CommonAttentionMetadata, fast_build: bool
+    ) -> tuple[int, int, Qwen4ExpQSAFlashInferPrefillMetadata | None]:
+        # Exact under adaptive verification, which trims drafts only on device.
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+            split_decodes_and_prefills(
+                cm, decode_threshold=self.reorder_batch_threshold or 1
             )
-            return metadata
+        )
         if not self.use_flashinfer or fast_build or num_prefills == 0:
-            return metadata
+            return num_decodes, num_decode_tokens, None
         query_start_loc = cm.query_start_loc_cpu[num_decodes : cm.num_reqs + 1]
         from flashinfer.attention.prims_ts import make_q_token_kv_block_sparse_qo_indptr
 
@@ -244,16 +261,14 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         # A fresh pinned tensor per step: async scheduling builds the next step
         # while this copy may still be in flight.
         qo_indptr = qo_indptr.pin_memory().to(self.device, non_blocking=True)
-        return replace(
-            metadata,
-            flashinfer_prefill=Qwen4ExpQSAFlashInferPrefillMetadata(
-                seq_lens=cm.seq_lens[num_decodes : cm.num_reqs],
-                qo_indptr=qo_indptr,
-                block_size=self.block_size,
-                max_seq_len_kv=self.max_seq_len_kv,
-                workspace_size=self.workspace_size,
-            ),
+        prefill = Qwen4ExpQSAFlashInferPrefillMetadata(
+            seq_lens=cm.seq_lens[num_decodes : cm.num_reqs],
+            qo_indptr=qo_indptr,
+            block_size=self.block_size,
+            max_seq_len_kv=self.max_seq_len_kv,
+            workspace_size=self.workspace_size,
         )
+        return num_decodes, num_decode_tokens, prefill
 
     def update_block_table(
         self,

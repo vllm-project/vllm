@@ -804,67 +804,29 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
         topk_indices = self.topk_indices_buffer[start : start + num_tokens]
         index_group = self.index_group
         if isinstance(index_group, HiSparseMLAIndexGroup):
-            num_decode_tokens = attn_metadata.num_decode_tokens
-            hot_cache = index_group.physical_kv_cache(self.index_group_index)
-            prefill_cache = hot_cache
-            if (
-                num_decode_tokens == num_tokens
-                or index_group.cache(self.index_group_index).all_context_pages_on_device
-            ):
-                topk_slots, _ = index_group.convert_logical_to_physical_topk(
-                    self.index_group_index,
-                    topk_indices,
-                    attn_metadata,
-                    block_stride_rows=None,
-                    return_valid_counts=True,
-                )
-                decode_slots = topk_slots[:num_decode_tokens]
-                prefill_slots = topk_slots[num_decode_tokens:]
-            else:
-                if num_decode_tokens:
-                    decode_slots, _ = index_group.convert_logical_to_physical_topk(
-                        self.index_group_index,
-                        topk_indices[:num_decode_tokens],
-                        attn_metadata,
-                        block_stride_rows=None,
-                        return_valid_counts=True,
-                    )
-                prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
-                    self.index_group_index, kv_c_and_k_pe_cache, attn_metadata
-                )
-                prefill_slots, _ = triton_convert_req_index_to_global_index(
-                    req_ids,
-                    block_table,
-                    topk_indices[num_decode_tokens:],
-                    BLOCK_SIZE=attn_metadata.block_size,
-                    NUM_TOPK_TOKENS=topk_indices.shape[1],
-                    return_valid_counts=True,
-                )
+            # The two wrapper plans stay separate even when both read the same KV.
+            num_decode = attn_metadata.num_decode_tokens
             outputs = []
-            if num_decode_tokens:
-                outputs.append(
-                    self._run_mqa_kernel(
-                        q_nope[:num_decode_tokens],
-                        q_pe[:num_decode_tokens],
-                        hot_cache,
-                        decode_slots,
-                        attn_metadata.state,
-                        attn_metadata.block_size,
-                        layer,
+            for batch in index_group.mqa_inputs(
+                self.index_group_index, topk_indices, attn_metadata
+            ):
+                for part in batch.split_at(num_decode):
+                    state = (
+                        attn_metadata.state
+                        if part.rows.start < num_decode
+                        else attn_metadata.prefill_state
                     )
-                )
-            if num_decode_tokens < num_tokens:
-                outputs.append(
-                    self._run_mqa_kernel(
-                        q_nope[num_decode_tokens:],
-                        q_pe[num_decode_tokens:],
-                        prefill_cache,
-                        prefill_slots,
-                        attn_metadata.prefill_state,
-                        attn_metadata.block_size,
-                        layer,
+                    outputs.append(
+                        self._run_mqa_kernel(
+                            part.select_query(q_nope),
+                            part.select_query(q_pe),
+                            part.kv_cache,
+                            part.topk,
+                            state,
+                            attn_metadata.block_size,
+                            layer,
+                        )
                     )
-                )
             return torch.cat(outputs) if len(outputs) > 1 else outputs[0], None
 
         _, block_stride_rows = flat_kv_row_view(

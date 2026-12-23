@@ -19,6 +19,7 @@ import vllm.utils.gpu_sync_debug as gsd
 
 # isort: off
 import vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90 as sm90_mod
+from vllm.v1.attention.backends.mla import index_group as index_group_module
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90 import (
     FlashInferMLASparseSM90Backend,
@@ -236,42 +237,31 @@ def test_hisparse_forward_reads_physical_caches(
     HiSparse's physical indices, staged prefill rows the staging workspace,
     each through the state planned for those rows."""
     impl, _ = make_impl(0, "auto")
-    monkeypatch.setattr(
-        sm90_mod, "triton_convert_req_index_to_global_index", ref_convert
-    )
     num_prefill = num_tokens - num_decodes
     hot = torch.zeros(2, BLOCK_SIZE, HEAD, dtype=torch.bfloat16)
     staged = torch.zeros(3, BLOCK_SIZE, HEAD, dtype=torch.bfloat16)
     paged = torch.zeros(5, BLOCK_SIZE, HEAD, dtype=torch.bfloat16)
     index_group = object.__new__(HiSparseMLAIndexGroup)
-    mocks = {
-        "convert_logical_to_physical_topk": MagicMock(
-            side_effect=lambda _i, topk, *_a, **_k: (
-                torch.full_like(topk, 7),
-                torch.zeros(topk.shape[0], dtype=torch.int32),
-            )
-        ),
-        "physical_kv_cache": MagicMock(return_value=hot),
-        "cache": MagicMock(
-            return_value=SimpleNamespace(all_context_pages_on_device=on_device)
-        ),
-        "stage_prefill_rows": MagicMock(
-            return_value=(
-                staged,
-                torch.tensor([[2]], dtype=torch.int32),
-                torch.zeros(num_prefill, dtype=torch.int32),
-            )
-        ),
-    }
-    for name, mock in mocks.items():
-        monkeypatch.setattr(index_group, name, mock)
+    topk = impl.topk_indices_buffer[:num_tokens]
+    topk[:, 0] = torch.arange(num_tokens) + 3
+    batches = []
+    hot_rows = num_tokens if on_device else num_decodes
+    if hot_rows:
+        rows = slice(0, hot_rows)
+        batches.append(index_group_module.SparseMQAInput(rows, hot, topk[rows] + 4))
+    if hot_rows < num_tokens:
+        rows = slice(hot_rows, num_tokens)
+        batches.append(
+            index_group_module.SparseMQAInput(rows, staged, topk[rows] + 2 * BLOCK_SIZE)
+        )
+    monkeypatch.setattr(index_group, "mqa_inputs", MagicMock(return_value=batches))
     impl.index_group = index_group
     impl.index_group_index = 0
-    impl.topk_indices_buffer[:, :1] = 3
     state, prefill_state = FakeState(TOPK), FakeState(TOPK)
     for fake, rows in ((state, num_decodes or num_tokens), (prefill_state, 4)):
         fake.kv_indptr.copy_(torch.arange(fake.kv_indptr.numel()).clamp(max=rows))
     meta = SimpleNamespace(
+        hisparse_prefill=None,
         num_decode_tokens=num_decodes,
         topk_start=0,
         block_size=BLOCK_SIZE,
@@ -297,14 +287,16 @@ def test_hisparse_forward_reads_physical_caches(
             )
     if num_decodes == 0:
         assert prefill_state.wrapper.run_args is None
+    start = 0
     for fake, cache, slot, rows in expected_runs:
         assert fake.wrapper.run_args is not None
         q, _, ckv, _, _ = fake.wrapper.run_args
-        assert q.shape[0] == rows
+        torch.testing.assert_close(q, q_nope[start : start + rows])
         assert ckv.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
-        assert fake.kv_indices[:rows].tolist() == [slot] * rows
-    if num_prefill:
-        assert mocks["stage_prefill_rows"].called == (not on_device)
+        assert fake.kv_indices[:rows].tolist() == list(
+            range(slot + start, slot + start + rows)
+        )
+        start += rows
 
 
 @pytest.mark.parametrize(
@@ -325,11 +317,7 @@ def test_builder_plans_hisparse_prefill_rows_separately(
     builder.prefill_state = prefill_state
     builder._batch_rows = torch.arange(16, dtype=torch.int32)
     metadata = object.__new__(sm90_mod.FlashInferMLASparseSM90Metadata)
-    metadata.prefill = (
-        SimpleNamespace(route=SparseMLAPrefillRoute.SPARSE_MQA)
-        if num_decodes < num_tokens
-        else None
-    )
+    metadata.prefill = None
     metadata.req_id_per_token = None
     metadata.num_prefills = int(num_decodes < num_tokens)
     metadata.num_decode_tokens = num_decodes

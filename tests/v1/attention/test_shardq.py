@@ -656,13 +656,17 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                 assert getattr(layer.impl, "use_shardq", None) == enabled
                 metadata = builder.build(0, common)
                 assert (metadata.shardq is not None) == enabled
-                assert metadata.prefill is not None
-                expected = (
-                    SparseMLAPrefillRoute.SPARSE_MQA
-                    if enabled or hisparse
-                    else SparseMLAPrefillRoute.DENSE_MHA
-                )
-                assert metadata.prefill.route is expected, metadata.prefill.route
+                if hisparse:
+                    assert metadata.prefill is None
+                    assert metadata.hisparse_prefill is not None
+                else:
+                    assert metadata.prefill is not None
+                    expected = (
+                        SparseMLAPrefillRoute.SPARSE_MQA
+                        if enabled
+                        else SparseMLAPrefillRoute.DENSE_MHA
+                    )
+                    assert metadata.prefill.route is expected
 
             if hisparse:
                 mixed = create_common_attn_metadata(
@@ -691,9 +695,13 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                 assert isinstance(local, FlashMLASparseMetadata)
                 assert local.num_decodes == 0
                 assert local.num_decode_tokens == 0
-                assert local.prefill is not None
-                assert local.prefill.host_staging_plan is not None
-                assert local.prefill.host_staging_plan.first_request == 1
+                assert local.prefill is None
+                assert local.hisparse_prefill is not None
+                assert mixed_metadata.hisparse_prefill is not None
+                assert (
+                    local.hisparse_prefill.plan is mixed_metadata.hisparse_prefill.plan
+                )
+                assert local.hisparse_prefill.plan.first_request == 1
 
                 expected_ids = mixed_metadata.req_id_per_token[
                     mixed_metadata.shardq.local_token_ids
@@ -706,6 +714,9 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                     rtol=0,
                 )
 
+                torch.testing.assert_close(
+                    local.hisparse_prefill.req_ids, expected_ids - 1
+                )
                 local_fp8 = local.fp8_extra_metadata
                 assert isinstance(
                     local_fp8,
@@ -713,25 +724,28 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                 )
                 assert local_fp8.is_shardq_local is True
                 assert local_fp8.prefill is not None
-                torch.testing.assert_close(
-                    local_fp8.prefill.request_ids,
-                    local.req_id_per_token - mixed_metadata.num_decodes,
-                    atol=0,
-                    rtol=0,
-                )
-
+                assert local_fp8.prefill.request_ids is local.hisparse_prefill.req_ids
                 assert fp8_metadata.prefill is not None
+                assert (
+                    fp8_metadata.prefill.request_ids
+                    is mixed_metadata.hisparse_prefill.req_ids
+                )
                 full_chunks = fp8_metadata.prefill.chunks
-                full_by_start = {chunk.req_start_idx: chunk for chunk in full_chunks}
+                local_ids = mixed_metadata.shardq.local_token_ids_cpu
+                assert local_ids is not None
+                full_ids = local_ids + mixed_metadata.shardq.num_decode_tokens
                 covered = 0
                 for chunk in local_fp8.prefill.chunks:
                     start, stop = chunk.tokens_slice.start, chunk.tokens_slice.stop
                     assert 0 <= start < stop <= local_fp8.num_prefill_tokens
                     covered += stop - start
-                    full_chunk = full_by_start[chunk.req_start_idx]
-                    torch.testing.assert_close(
-                        chunk.block_table, full_chunk.block_table
+                    full_chunk = next(
+                        c
+                        for c in full_chunks
+                        if c.tokens_slice.start <= full_ids[start] < c.tokens_slice.stop
                     )
+                    assert full_ids[stop - 1] < full_chunk.tokens_slice.stop
+                    assert chunk.block_table is full_chunk.block_table
                     torch.testing.assert_close(
                         chunk.workspace_starts, full_chunk.workspace_starts
                     )

@@ -580,6 +580,15 @@ def max_decode_query_len(vllm_config: "VllmConfig") -> int:
     )
 
 
+def max_decode_tokens(vllm_config: "VllmConfig") -> int:
+    """Maximum number of decode tokens in a batch, including draft slots."""
+    scheduler = vllm_config.scheduler_config
+    return min(
+        scheduler.max_num_batched_tokens,
+        scheduler.max_num_seqs * max_decode_query_len(vllm_config),
+    )
+
+
 class AttentionMetadataBuilder(ABC, Generic[M]):
     # Does this backend/builder support CUDA Graphs for attention (default: no).
     # Do not access directly. Call get_cudagraph_support() instead.

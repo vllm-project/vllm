@@ -818,6 +818,45 @@ def nvfp4_owner(tmp_path, dist_init):
     return config, mtp.layers[0].self_attn
 
 
+@requires_primts_nvfp4
+def test_qsa_hisparse_primts_plans_follow_query_layout(nvfp4_owner, workspace_init):
+    """Only a mixed batch needs both full and prefill-only page plans."""
+    from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+
+    config, owner = nvfp4_owner
+    device = torch.device("cuda")
+    spec = owner.get_kv_cache_config(config).spec
+    builder = qsa_hisparse.Qwen4ExpQSAHiSparseMetadataBuilder(
+        spec, [owner.layer_name], config, device
+    )
+
+    def build(query_lens):
+        cm = create_common_attn_metadata(
+            BatchSpec(seq_lens=[16, 32], query_lens=query_lens),
+            spec.block_size,
+            device,
+            arange_block_indices=True,
+        )
+        return builder.build(0, cm)
+
+    decode = build([1, 1])
+    assert decode.decode_nvfp4_primts is not None
+    assert decode.nvfp4_primts is None and decode.staged_input is None
+
+    prefill = build([8, 8])
+    assert prefill.decode_nvfp4_primts is None
+    assert prefill.nvfp4_primts is not None and prefill.staged_input is not None
+    assert prefill.staged_input.nvfp4_primts is prefill.nvfp4_primts
+
+    mixed = build([1, 8])
+    assert mixed.decode_nvfp4_primts is not None and mixed.nvfp4_primts is not None
+    assert (
+        mixed.staged_input is not None and mixed.staged_input.nvfp4_primts is not None
+    )
+    assert mixed.staged_input.nvfp4_primts is not mixed.nvfp4_primts
+    torch.testing.assert_close(mixed.staged_input.seq_lens, mixed.seq_lens[1:])
+
+
 def _nvfp4_owner_runner(data, primts_metadata, seq_lens, is_prefill, out, nvfp4_owner):
     from vllm.forward_context import set_forward_context
     from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
@@ -2559,19 +2598,15 @@ def test_qsa_hisparse_decode_relabel_matches_paged_attention() -> None:
 
     expected = attend(kv_cache, block_ids, block_table, token_to_req, positions)
 
-    logical_units = torch.empty(
-        num_rows, block_topk + 1, device="cuda", dtype=torch.int32
-    )
     relabeled = qsa_hisparse.QSADecodeRows.empty(
         num_rows, block_topk, torch.device("cuda")
     )
-    qsa_hisparse.relabel_qsa_decode_rows(
+    logical_units = qsa_hisparse.relabel_qsa_decode_rows(
         block_ids,
         positions,
         token_to_req,
         seq_lens,
         compress_ratio,
-        logical_units,
         relabeled,
     )
     # What HiSparse residency resolves each logical unit to: its unit of the
@@ -2636,8 +2671,13 @@ def test_qsa_zero_partial_tail_skips_unresolved_pages() -> None:
 
 @requires_qsa_kernels
 @pytest.mark.parametrize("all_context_pages_on_device", [False, True])
+@pytest.mark.parametrize("first_query_len", [1, 2], ids=["mixed", "prefill"])
 def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
-    tmp_path, dist_init, workspace_init, all_context_pages_on_device: bool
+    tmp_path,
+    dist_init,
+    workspace_init,
+    all_context_pages_on_device: bool,
+    first_query_len: int,
 ) -> None:
     """Unequal active lengths and reordered state slots keep the right KV rows."""
     from dataclasses import replace
@@ -2710,7 +2750,17 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     )
     original[6].fill_(17)
     original[7].fill_(-19)
-    backing = original.flatten().clone()
+    cache = owner.hisparse_cache
+    assert cache is not None
+    runtime = cache.runtime
+    hot_blocks = cdiv(runtime.hot_buffer_stride * runtime.rows_per_unit, block_size)
+    hot_table = torch.arange(
+        num_blocks, num_blocks + 4 * hot_blocks, dtype=torch.int32, device="cuda"
+    ).view(4, hot_blocks)
+    backing = original.new_zeros(
+        (num_blocks + hot_table.numel(), block_size, row_width)
+    )
+    backing[:num_blocks].copy_(original.flatten(2))
     host_table = torch.tensor(
         [[1, 2, 0], [3, 4, 5], [6, 6, 6], [7, 7, 7]],
         device="cuda",
@@ -2722,9 +2772,13 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     # Residency uses persistent state rows, independent of this batch's order.
     state_indices = torch.tensor([1, 0, 2, 3], device="cuda", dtype=torch.int32)
     device_table = device_table.index_select(0, state_indices)
-    slots = torch.tensor([31, 32, 79, 80], device="cuda", dtype=torch.int64)
-    requests = torch.tensor([0, 0, 1, 1], device="cuda", dtype=torch.int32)
-    positions = torch.tensor([15, 16, 31, 32], device="cuda", dtype=torch.int64)
+    offsets = torch.tensor([0, first_query_len, 4], dtype=torch.int32)
+    requests = (torch.arange(4, device="cuda") >= first_query_len).int()
+    positions = torch.arange(4, device="cuda") + torch.where(
+        requests == 0, 17 - first_query_len, 33 - 4
+    )
+    slots = host_table[requests, positions // block_size].long() * block_size
+    slots += positions % block_size
     selection = torch.arange(33, device="cuda", dtype=torch.int32).expand(4, -1)
     selection = selection.masked_fill(selection > positions[:, None], -1)
     q = torch.zeros(4, 24, dim, device="cuda", dtype=torch.bfloat16)
@@ -2745,9 +2799,9 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     common = CommonAttentionMetadata(
         num_actual_tokens=4,
         num_reqs=2,
-        max_query_len=2,
-        query_start_loc=torch.tensor([0, 2, 4], device="cuda", dtype=torch.int32),
-        query_start_loc_cpu=torch.tensor([0, 2, 4], dtype=torch.int32),
+        max_query_len=4 - first_query_len,
+        query_start_loc=offsets.cuda(),
+        query_start_loc_cpu=offsets,
         max_seq_len=33,
         seq_lens=torch.tensor([17, 33], device="cuda", dtype=torch.int32),
         seq_lens_cpu_upper_bound=torch.tensor([17, 33], dtype=torch.int32),
@@ -2775,11 +2829,16 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
         all_metadata[side_cache.prefix] = QSAIndexerMetadataBuilder(
             spec, [side_cache.prefix], vllm_config, torch.device("cuda")
         ).build(0, replace(common, block_table_tensor=table.cuda()))
-    cache = owner.hisparse_cache
-    assert cache is not None
-    runtime = cache.runtime
+    runtime.bind_hot_cache(
+        backing.flatten().view(torch.uint8),
+        byte_offset=0,
+        block_stride=block_size * row_width * backing.element_size(),
+        num_blocks=backing.shape[0],
+        block_size=block_size,
+        block_table=hot_table,
+    )
     cache.bind_cache(
-        backing.view(torch.uint8),
+        backing.flatten().view(torch.uint8),
         byte_offset=0,
         block_stride=block_size * row_width * backing.element_size(),
         num_blocks=num_blocks,
@@ -2817,7 +2876,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
             * 0.5
         )
         expected = expected.flatten(1)[:, output_columns]
-        # Two active requests need five pages; max-length staging reserves six.
+        # Two prefill requests need five pages; max-length staging reserves six.
         # The unused capacity must not index row 2 of the two-row seq_lens.
         with (
             torch.inference_mode(),

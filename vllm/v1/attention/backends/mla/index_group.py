@@ -3,25 +3,67 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.utils.torch_utils import current_stream
-from vllm.v1.attention.backend import max_decode_query_len
+from vllm.v1.attention.backend import max_decode_tokens
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
-    HiSparsePrefillStagingPlan,
+    HiSparseTopKResult,
+    KVSource,
     create_hisparse_cache_handle,
 )
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.attention.sparse_mla_attention import (
+        SparseMLACommonMetadata,
+    )
+
+
+def _select_rows(tensor: torch.Tensor, rows: slice) -> torch.Tensor:
+    if rows.start == 0 and rows.stop == tensor.shape[0]:
+        return tensor
+    return tensor[rows]
+
+
+class SparseMQAInput:
+    """Query rows whose physical top-k indices address the same KV tensor."""
+
+    def __init__(
+        self, rows: slice, kv_cache: torch.Tensor, physical: HiSparseTopKResult
+    ) -> None:
+        self.rows = rows
+        self.kv_cache = kv_cache
+        self.topk, self.valid_counts = (
+            physical if isinstance(physical, tuple) else (physical, None)
+        )
+
+    def select_query(self, q: torch.Tensor) -> torch.Tensor:
+        return _select_rows(q, self.rows)
+
+    def split_at(self, boundary: int) -> Iterator[SparseMQAInput]:
+        if not self.rows.start < boundary < self.rows.stop:
+            yield self
+            return
+        for rows in (slice(self.rows.start, boundary), slice(boundary, self.rows.stop)):
+            local = slice(rows.start - self.rows.start, rows.stop - self.rows.start)
+            indices = self.topk[local]
+            counts = self.valid_counts
+            yield SparseMQAInput(
+                rows,
+                self.kv_cache,
+                indices if counts is None else (indices, counts[local]),
+            )
 
 
 @dataclass
@@ -46,7 +88,6 @@ class SparseMLAIndexGroup:
         *,
         row_width: int | None = None,
         kv_cache_dtype: str | None = None,
-        rows_per_unit: int = 1,
     ) -> int:
         layer_index = self.num_layers
         self.num_layers += 1
@@ -66,26 +107,6 @@ class SparseMLAIndexGroup:
 
     def prepare_for_batch(self, layer_index: int, attn_metadata: Any | None) -> None:
         pass
-
-    def gather_fp8_prefill(
-        self,
-        layer_index: int,
-        source_cache: torch.Tensor,
-        dst: torch.Tensor,
-        block_table: torch.Tensor,
-        workspace_starts: torch.Tensor,
-        batch_size: int,
-        attn_metadata: Any,
-        request_start: int,
-    ) -> torch.Event | None:
-        ops.cp_gather_and_upconvert_fp8_kv_cache(
-            source_cache,
-            dst,
-            block_table,
-            workspace_starts,
-            batch_size,
-        )
-        return None
 
     def convert_logical_to_physical_topk(
         self,
@@ -174,9 +195,6 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
     """Sparse index group with per-layer host-backed KV caches."""
 
     caches: list[HiSparseCacheHandle] = field(default_factory=list)
-    hisparse_group: Any | None = None
-    prefill_stream: torch.Stream | None = None
-    prefill_ready_events: list[torch.Event] = field(default_factory=list)
 
     def _current_stream(self) -> Any:
         return torch.accelerator.current_stream()
@@ -187,14 +205,11 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         *,
         row_width: int | None = None,
         kv_cache_dtype: str | None = None,
-        rows_per_unit: int = 1,
     ) -> int:
         assert vllm_config is not None
         assert row_width is not None
         assert kv_cache_dtype is not None
         layer_index = super().register_layer()
-        if self.prefill_stream is None:
-            self.prefill_stream = torch.Stream(device=self.logical_topk_indices.device)
         if kv_cache_dtype == "fp8_ds_mla":
             kv_dtype = torch.uint8
         else:
@@ -205,130 +220,71 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
             )
         cache = create_hisparse_cache_handle(
             vllm_config,
-            rows_per_unit * self.logical_topk_indices.shape[1],
-            is_index_group_leader=layer_index == 0,
+            self.logical_topk_indices.shape[1],
             row_width=row_width,
             kv_dtype=kv_dtype,
-            index_group=self,
-            rows_per_unit=rows_per_unit,
+            group_leader=self.caches[0] if self.caches else None,
+            copy_stream=self.side_stream,
+            logical_topk_ready=self.logical_topk_ready if self.has_indexer else None,
+            device=self.logical_topk_indices.device,
         )
         assert cache is not None
         self.caches.append(cache)
         cache.index_group_caches = self.caches
-        self.prefill_ready_events.append(torch.Event())
         return layer_index
 
     def cache(self, layer_index: int) -> HiSparseCacheHandle:
         return self.caches[layer_index]
 
-    def physical_kv_cache(self, layer_index: int) -> torch.Tensor:
-        cache = self.cache(layer_index)
-        return cache.runtime.hot.attention_cache
-
     def prepare_for_batch(self, layer_index: int, attn_metadata: Any | None) -> None:
         if layer_index == 0:
             self.cache(0).prepare_group_for_batch(attn_metadata)
 
-    def convert_logical_to_physical_topk(
+    def mqa_inputs(
         self,
         layer_index: int,
-        logical_topk_indices: torch.Tensor,
-        attn_metadata: Any,
+        topk: torch.Tensor,
+        attn_metadata: SparseMLACommonMetadata,
         *,
-        block_stride_rows: int | None,
-        return_valid_counts: bool,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return_valid_counts: bool = True,
+    ) -> Iterator[SparseMQAInput]:
         cache = self.cache(layer_index)
-        num_tokens = logical_topk_indices.shape[0]
-        req_id_per_token = attn_metadata.req_id_per_token[:num_tokens]
-        if num_tokens > cache.runtime.max_swap_rows or (
-            cache.all_context_pages_on_device
-            and cache.forward.num_decode_tokens < cache.forward.num_actual_tokens
+        for rows, source in cache.kv_batches(
+            topk.shape[0], attn_metadata.num_decode_tokens
         ):
-            # Prefill-sized batches do not fit the decode residency workspace.
-            # Prefills that read from host are staged before reaching this path.
-            assert cache.all_context_pages_on_device
-            leader = self.cache(0)
-            assert leader.view is not None and leader.block_table is not None
-            return self._convert_once(
-                layer_index,
-                logical_topk_indices,
-                req_id_per_token,
-                leader.block_table,
-                leader.view.block_size,
-                block_stride_rows=leader.view.attention_block_stride,
-                return_valid_counts=return_valid_counts,
-                idx_mapping=leader.runtime.request_state_indices,
-                topk_start=attn_metadata.topk_start,
-            )
-        host_block_table = cache.host_block_table
-        assert host_block_table is not None
-        return cache.resolve_residency(
-            req_id_per_token,
-            block_table=host_block_table,
-            logical_topk_indices=logical_topk_indices,
-            block_size=attn_metadata.block_size,
-            return_valid_counts=return_valid_counts,
-            num_valid_rows=attn_metadata.query_start_loc[-1:],
-        )
-
-    def stage_prefill_rows(
-        self, layer_index: int, kv_cache: torch.Tensor, attn_metadata: Any
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        cache = self.cache(layer_index)
-        prefill = attn_metadata.prefill
-        staging_plan = prefill.host_staging_plan if prefill is not None else None
-        assert staging_plan is not None
-        staged_cache = cache.stage_prefill_rows(kv_cache, staging_plan)
-        req_ids = attn_metadata.req_id_per_token[attn_metadata.num_decode_tokens :]
-        if staging_plan.first_request > 0:
-            req_ids = req_ids - staging_plan.first_request
-        return staged_cache, staging_plan.block_table, req_ids
-
-    def _prefill_gather_plan(
-        self, layer_index: int, attn_metadata: Any
-    ) -> HiSparsePrefillStagingPlan:
-        cache = self.cache(layer_index)
-        prefill = attn_metadata.prefill
-        plan = prefill.host_staging_plan if prefill is not None else None
-        assert plan is not None
-        cache.ensure_prefill_gpu_sources(plan)
-        assert plan.gpu_row_ids is not None
-        return plan
-
-    def gather_fp8_prefill(
-        self,
-        layer_index: int,
-        source_cache: torch.Tensor,
-        dst: torch.Tensor,
-        block_table: torch.Tensor,
-        workspace_starts: torch.Tensor,
-        batch_size: int,
-        attn_metadata: Any,
-        request_start: int,
-    ) -> torch.Event | None:
-        cache = self.cache(layer_index)
-        plan = self._prefill_gather_plan(layer_index, attn_metadata)
-        assert cache.view is not None and plan.gpu_row_ids is not None
-        row_width = source_cache.shape[-1]
-        prefill_stream = self.prefill_stream
-        assert prefill_stream is not None
-        block_table = plan.block_table[request_start : request_start + batch_size]
-        prefill_stream.wait_stream(torch.accelerator.current_stream())
-        with prefill_stream:
-            ops.cp_gather_and_upconvert_fp8_kv_cache(
-                cache.view.cache,
-                dst,
-                block_table,
-                workspace_starts,
-                batch_size,
-                host_cache=source_cache.view(-1, row_width),
-                host_row_ids=plan.row_ids,
-                device_row_ids=plan.gpu_row_ids,
-            )
-            ready = self.prefill_ready_events[layer_index]
-            ready.record(prefill_stream)
-        return ready
+            indices = _select_rows(topk, rows)
+            if source is KVSource.HOT:
+                kv_cache = cache.attention_cache
+                physical = cache.resolve_hot(
+                    indices, attn_metadata, return_valid_counts=return_valid_counts
+                )
+            elif source is KVSource.DEVICE:
+                pages = cache.device_pages()
+                kv_cache = pages.view.attention_cache
+                physical = self._convert_once(
+                    layer_index,
+                    indices,
+                    attn_metadata.req_id_per_token[rows],
+                    pages.block_table,
+                    pages.view.block_size,
+                    block_stride_rows=pages.view.attention_block_stride,
+                    return_valid_counts=return_valid_counts,
+                    idx_mapping=pages.state_indices,
+                    topk_start=attn_metadata.topk_start,
+                )
+            else:
+                prefill = attn_metadata.hisparse_prefill
+                assert prefill is not None
+                kv_cache = cache.stage_prefill_rows(prefill)
+                physical = triton_convert_req_index_to_global_index(
+                    prefill.req_ids,
+                    prefill.plan.block_table,
+                    indices,
+                    BLOCK_SIZE=attn_metadata.block_size,
+                    NUM_TOPK_TOKENS=topk.shape[1],
+                    return_valid_counts=return_valid_counts,
+                )
+            yield SparseMQAInput(rows, kv_cache, physical)
 
 
 class SparseMLAIndexGroupBuilder:
@@ -359,7 +315,6 @@ class SparseMLAIndexGroupBuilder:
         *,
         row_width: int | None = None,
         kv_cache_dtype: str | None = None,
-        rows_per_unit: int = 1,
     ) -> tuple[SparseMLAIndexGroup, int]:
         if is_index_producing_layer or self.current_group is None:
             group_cls = (
@@ -392,14 +347,9 @@ class SparseMLAIndexGroupBuilder:
             vllm_config,
             row_width=row_width,
             kv_cache_dtype=kv_cache_dtype,
-            rows_per_unit=rows_per_unit,
         )
         return group, group_index
 
 
 def get_sparse_mla_index_group_max_rows(vllm_config: VllmConfig) -> int:
-    scheduler_config = vllm_config.scheduler_config
-    return min(
-        scheduler_config.max_num_batched_tokens,
-        scheduler_config.max_num_seqs * max_decode_query_len(vllm_config),
-    )
+    return max_decode_tokens(vllm_config)
