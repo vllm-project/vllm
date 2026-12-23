@@ -839,6 +839,12 @@ class KVConnectorBase_V1(ABC):
         The connector may assume responsibility for freeing the blocks
         asynchronously by returning True.
 
+        Send and receive transfers are independent obligations. The scheduler
+        releases a finished request's blocks only after every obligation it
+        holds (a pending receive and/or a True return here) has completed.
+        Duplicate or late completions from ``get_finished`` are logged and
+        ignored by the scheduler.
+
         Returns:
             True if the request is being saved/sent asynchronously and blocks
             should not be freed until the request_id is returned from

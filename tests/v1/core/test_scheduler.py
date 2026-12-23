@@ -74,7 +74,7 @@ from vllm.v1.core.sched.diffusion_scheduler import (
 )
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.sched.scheduler import KV_XFER_RECV, KV_XFER_SEND, Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     MambaManager,
@@ -7773,6 +7773,282 @@ def test_abort_request_finished_recving():
     # verify request is deleted
     assert request.request_id not in scheduler.requests
     assert not scheduler.finished_recving_kv_req_ids
+
+
+def _waiting_remote_kv_scheduler():
+    """Scheduler with one request parked in WAITING_FOR_REMOTE_KVS.
+
+    The request is admitted through the real async-load path, so the scheduler
+    registers the receive obligation on its per-direction ledger.
+    """
+    scheduler = create_scheduler(
+        use_kv_connector=mock_kv(matched_tokens=16, is_async=True),
+        block_size=16,
+        num_blocks=64,
+    )
+    request = create_requests(num_requests=1, num_tokens=32)[0]
+    scheduler.add_request(request)
+    scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler._pending_kv_xfers.get(request.request_id) == {KV_XFER_RECV}
+    return scheduler, request
+
+
+def _update_kv_xfers(scheduler, **kwargs):
+    return scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(req_ids=[], kv_connector_output=KVConnectorOutput(**kwargs)),
+    )
+
+
+def test_abort_mid_recv_waits_for_both_directions_and_frees_once():
+    scheduler, request = _waiting_remote_kv_scheduler()
+    req_id = request.request_id
+
+    # The connector declares an async send (e.g. an offload store) while the
+    # request is aborted mid-receive.
+    scheduler._connector_finished = Mock(return_value=(True, None))
+    scheduler.finish_requests(req_id, RequestStatus.FINISHED_ABORTED)
+    assert request.status == RequestStatus.FINISHED_ABORTED
+    assert req_id in scheduler.requests
+    assert scheduler._pending_kv_xfers.get(req_id) == {KV_XFER_RECV, KV_XFER_SEND}
+
+    pool = scheduler.kv_cache_manager.block_pool
+    num_free_held = pool.get_num_free_blocks()
+
+    # Both directions report in the same scheduler step. Neither completion may
+    # free the blocks early, and the request is released only once after both.
+    _update_kv_xfers(
+        scheduler,
+        finished_recving={req_id},
+        finished_sending={req_id},
+    )
+
+    assert req_id not in scheduler.requests
+    assert req_id not in scheduler._pending_kv_xfers
+    assert req_id not in scheduler._kv_transfer_req_ids
+    assert pool.get_num_free_blocks() > num_free_held
+
+
+def test_kv_xfer_recv_first_keeps_blocks_until_send_done():
+    scheduler, request = _waiting_remote_kv_scheduler()
+    req_id = request.request_id
+    held_blocks = set(scheduler.kv_cache_manager.get_block_ids(req_id)[0])
+
+    scheduler._connector_finished = Mock(return_value=(True, None))
+    scheduler.finish_requests(req_id, RequestStatus.FINISHED_ABORTED)
+    pool = scheduler.kv_cache_manager.block_pool
+    num_free_held = pool.get_num_free_blocks()
+
+    # Receive completes first while the send is still in flight.
+    _update_kv_xfers(scheduler, finished_recving={req_id})
+    assert req_id in scheduler.requests
+    assert scheduler._pending_kv_xfers.get(req_id) == {KV_XFER_SEND}
+    assert pool.get_num_free_blocks() == num_free_held
+
+    # A new request must not be able to reuse the still-held blocks.
+    other = create_requests(num_requests=1, num_tokens=32, req_ids=["other"])[0]
+    scheduler.add_request(other)
+    scheduler.schedule()
+    other_blocks = set(scheduler.kv_cache_manager.get_block_ids(other.request_id)[0])
+    assert other_blocks.isdisjoint(held_blocks)
+
+    # The send completion releases the blocks.
+    num_free_before_release = pool.get_num_free_blocks()
+    _update_kv_xfers(scheduler, finished_sending={req_id})
+    assert req_id not in scheduler.requests
+    assert req_id not in scheduler._pending_kv_xfers
+    assert pool.get_num_free_blocks() > num_free_before_release
+
+
+def test_kv_xfer_send_first_keeps_blocks_until_recv_done():
+    scheduler, request = _waiting_remote_kv_scheduler()
+    req_id = request.request_id
+
+    scheduler._connector_finished = Mock(return_value=(True, None))
+    scheduler.finish_requests(req_id, RequestStatus.FINISHED_ABORTED)
+    pool = scheduler.kv_cache_manager.block_pool
+    num_free_held = pool.get_num_free_blocks()
+
+    # Send completes first while the receive is still in flight.
+    _update_kv_xfers(scheduler, finished_sending={req_id})
+    assert req_id in scheduler.requests
+    assert scheduler._pending_kv_xfers.get(req_id) == {KV_XFER_RECV}
+    assert pool.get_num_free_blocks() == num_free_held
+
+    _update_kv_xfers(scheduler, finished_recving={req_id})
+    assert req_id not in scheduler.requests
+    assert req_id not in scheduler._pending_kv_xfers
+    assert pool.get_num_free_blocks() > num_free_held
+
+
+def test_kv_xfer_duplicate_and_unknown_completions_are_ignored(caplog):
+    scheduler = create_scheduler(use_kv_connector=True)
+
+    # Completions for unknown requests must not crash the scheduler.
+    _update_kv_xfers(
+        scheduler,
+        finished_recving={"ghost-recv"},
+        finished_sending={"ghost-send"},
+    )
+    assert "ghost-recv" not in scheduler.requests
+    assert "ghost-send" not in scheduler.requests
+
+    # Completions for an active request must be ignored without changing its
+    # state or releasing its blocks.
+    active = create_requests(num_requests=1, req_ids=["active"])[0]
+    scheduler.add_request(active)
+    scheduler.schedule()
+    assert active.status == RequestStatus.RUNNING
+    active_blocks_before = list(
+        scheduler.kv_cache_manager.get_block_ids(active.request_id)[0]
+    )
+    _update_kv_xfers(
+        scheduler,
+        finished_recving={active.request_id},
+        finished_sending={active.request_id},
+    )
+    assert active.request_id in scheduler.requests
+    assert active.status == RequestStatus.RUNNING
+    assert (
+        list(scheduler.kv_cache_manager.get_block_ids(active.request_id)[0])
+        == active_blocks_before
+    )
+
+    # A duplicate finished_recving while a send is still pending must not
+    # release the held blocks early.
+    scheduler2, request = _waiting_remote_kv_scheduler()
+    req_id = request.request_id
+    scheduler2._connector_finished = Mock(return_value=(True, None))
+    scheduler2.finish_requests(req_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler2._pending_kv_xfers.get(req_id) == {KV_XFER_RECV, KV_XFER_SEND}
+    pool = scheduler2.kv_cache_manager.block_pool
+    num_free_held = pool.get_num_free_blocks()
+
+    _update_kv_xfers(scheduler2, finished_recving={req_id})
+    assert scheduler2._pending_kv_xfers.get(req_id) == {KV_XFER_SEND}
+    assert pool.get_num_free_blocks() == num_free_held
+
+    _update_kv_xfers(scheduler2, finished_recving={req_id})
+    assert req_id in scheduler2.requests
+    assert scheduler2._pending_kv_xfers.get(req_id) == {KV_XFER_SEND}
+    assert pool.get_num_free_blocks() == num_free_held
+
+    # Completing the send releases the blocks once; a duplicate send
+    # completion after release is ignored.
+    _update_kv_xfers(scheduler2, finished_sending={req_id})
+    assert req_id not in scheduler2.requests
+    assert req_id not in scheduler2._pending_kv_xfers
+    _update_kv_xfers(scheduler2, finished_sending={req_id})
+    assert req_id not in scheduler2.requests
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("no pending receive obligation" in msg for msg in messages)
+    assert any(
+        "Ignoring finished_recving for active request" in msg for msg in messages
+    )
+    assert any(
+        "Ignoring finished_sending for active request" in msg for msg in messages
+    )
+
+
+def test_kv_xfer_failed_recving_and_finished_recving_same_step():
+    scheduler, request = _waiting_remote_kv_scheduler()
+    scheduler.recompute_kv_load_failures = True
+    req_id = request.request_id
+    scheduler_output = scheduler.schedule()
+    scheduler.update_from_output(
+        scheduler_output,
+        ModelRunnerOutput(
+            req_ids=[],
+            kv_connector_output=KVConnectorOutput(
+                failed_recving={req_id},
+                finished_recving={req_id},
+            ),
+        ),
+    )
+
+    # The receive obligation is retired, and the request stays parked with
+    # both markers for the recompute path.
+    assert req_id in scheduler.requests
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert req_id in scheduler.finished_recving_kv_req_ids
+    assert req_id in scheduler.failed_recving_kv_req_ids
+    assert req_id not in scheduler._pending_kv_xfers
+    assert req_id not in scheduler._kv_transfer_req_ids
+
+    # Promoting the failed load clears the transfer markers without leaving
+    # stale ledger state behind.
+    scheduler.connector.get_num_new_matched_tokens = Mock(return_value=(0, False))
+    scheduler.schedule()
+    assert req_id not in scheduler.finished_recving_kv_req_ids
+    assert req_id not in scheduler.failed_recving_kv_req_ids
+    assert req_id not in scheduler._pending_kv_xfers
+    assert req_id not in scheduler._kv_transfer_req_ids
+
+
+def test_abort_deferred_async_load_drops_recv_obligation():
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    scheduler.defer_block_free = True
+    scheduler.defer_async_loads = True
+
+    # One in-flight step is needed for the deferred-load gate
+    # (sched_step_seq > processed_step_seq).
+    inflight = create_requests(
+        num_requests=1, num_tokens=33, max_tokens=5, req_ids=["inflight"]
+    )[0]
+    scheduler.add_request(inflight)
+    scheduler.schedule()
+    scheduler.schedule()
+
+    importer = create_requests(
+        num_requests=1, num_tokens=33, max_tokens=5, req_ids=["imp"]
+    )[0]
+    scheduler.add_request(importer)
+    with patch.object(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        return_value=(2 * scheduler.block_size, True),
+    ):
+        scheduler.schedule()
+
+    req_id = importer.request_id
+    assert importer.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert req_id in scheduler.deferred_loads
+    assert scheduler._pending_kv_xfers.get(req_id) == {KV_XFER_RECV}
+    assert req_id in scheduler._kv_transfer_req_ids
+
+    # The load was never submitted to the connector; aborting must drop the
+    # receive obligation instead of waiting for a completion that cannot come.
+    scheduler.finish_requests(req_id, RequestStatus.FINISHED_ABORTED)
+    assert req_id not in scheduler.requests
+    assert req_id not in scheduler.deferred_loads
+    assert req_id not in scheduler._pending_kv_xfers
+    assert req_id not in scheduler._kv_transfer_req_ids
+    assert scheduler.deferred_frees
+
+
+def test_kv_xfer_send_only_completion_releases_once():
+    scheduler = create_scheduler(use_kv_connector=True)
+    request = create_requests(num_requests=1)[0]
+    req_id = request.request_id
+    scheduler.add_request(request)
+    scheduler.schedule()
+
+    scheduler._connector_finished = Mock(return_value=(True, None))
+    scheduler.finish_requests(req_id, RequestStatus.FINISHED_ABORTED)
+    assert req_id in scheduler.requests
+    assert scheduler._pending_kv_xfers.get(req_id) == {KV_XFER_SEND}
+    pool = scheduler.kv_cache_manager.block_pool
+    num_free_held = pool.get_num_free_blocks()
+
+    _update_kv_xfers(scheduler, finished_sending={req_id})
+    assert req_id not in scheduler.requests
+    assert req_id not in scheduler._pending_kv_xfers
+    assert pool.get_num_free_blocks() > num_free_held
 
 
 @pytest.mark.parametrize("reported_by", ["worker", "scheduler"])

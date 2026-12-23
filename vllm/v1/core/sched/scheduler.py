@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from math import lcm
-from typing import Any
+from typing import Any, Literal
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
@@ -103,6 +103,12 @@ logger = init_logger(__name__)
 
 # Reports per prefill; the spacing is fixed by the work left at the first one.
 PREFILL_PROGRESS_UPDATES_PER_REQUEST = 32
+
+# Scheduler-owned KV transfer obligations (RFC #60986): a finished request's
+# blocks stay held until every registered direction has completed.
+KVXferDirection = Literal["recv", "send"]
+KV_XFER_RECV: KVXferDirection = "recv"
+KV_XFER_SEND: KVXferDirection = "send"
 
 
 class Scheduler(SchedulerInterface):
@@ -565,6 +571,11 @@ class Scheduler(SchedulerInterface):
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
+        # Per-request outstanding KV transfer obligations, keyed by request id
+        # and valued by direction (KV_XFER_RECV / KV_XFER_SEND). A finished
+        # request's blocks are released only once this ledger is empty, so the
+        # first completion of two in-flight directions cannot free them early.
+        self._pending_kv_xfers: dict[str, set[KVXferDirection]] = {}
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -1766,7 +1777,7 @@ class Scheduler(SchedulerInterface):
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-                    self._kv_transfer_req_ids.add(request.request_id)
+                    self._add_kv_xfer_obligation(request.request_id, KV_XFER_RECV)
                     num_async_kv_loads += 1
                     # Set num_computed_tokens even though KVs are not yet loaded.
                     # request.num_computed_tokens will not be used anywhere until
@@ -3693,16 +3704,26 @@ class Scheduler(SchedulerInterface):
 
         # Second pass: set status and free requests
         for request in valid_requests:
-            delay_free_blocks = False
             if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                # A deferred load never started, so it will not report done.
-                delay_free_blocks = (
-                    self.deferred_loads.pop(request.request_id, None) is None
-                    and request.request_id not in self.finished_recving_kv_req_ids
-                )
-                self.finished_recving_kv_req_ids.discard(request.request_id)
-                self.failed_recving_kv_req_ids.discard(request.request_id)
+                req_id = request.request_id
+                if self.deferred_loads.pop(req_id, None) is not None:
+                    # A deferred load never started, so it will not report
+                    # done: drop its receive obligation instead of waiting.
+                    self._retire_kv_xfer_obligation(req_id, KV_XFER_RECV)
+                elif req_id not in self.finished_recving_kv_req_ids:
+                    # Receive is still in flight. Requests admitted through
+                    # the scheduler already hold this obligation; register it
+                    # defensively for callers that set the state directly.
+                    self._add_kv_xfer_obligation(req_id, KV_XFER_RECV)
+                else:
+                    # The receive already completed; its obligation was
+                    # retired when that completion was processed.
+                    self._retire_kv_xfer_obligation(req_id, KV_XFER_RECV)
+                self.finished_recving_kv_req_ids.discard(req_id)
+                self.failed_recving_kv_req_ids.discard(req_id)
 
+            # Hold the blocks while any registered transfer obligation remains.
+            delay_free_blocks = bool(self._pending_kv_xfers.get(request.request_id))
             request.status = finished_status
             self._free_request(request, delay_free_blocks=delay_free_blocks)
             if delay_free_blocks:
@@ -3739,18 +3760,55 @@ class Scheduler(SchedulerInterface):
             self.finished_req_ids_dict[request.client_index].add(request_id)
 
         if connector_delay_free_blocks:
-            self._kv_transfer_req_ids.add(request_id)
-        delay_free_blocks |= connector_delay_free_blocks
-        if not delay_free_blocks:
+            self._add_kv_xfer_obligation(request_id, KV_XFER_SEND)
+            delay_free_blocks = True
+        if not delay_free_blocks and not self._pending_kv_xfers.get(request_id):
             self._free_blocks(request)
 
         return kv_xfer_params, ec_xfer_params
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
+        assert not self._pending_kv_xfers.get(request.request_id), (
+            f"Cannot free blocks of finished request {request.request_id} with "
+            f"pending KV transfer obligations: "
+            f"{self._pending_kv_xfers.get(request.request_id)}"
+        )
         self._free_request_blocks(request)
         del self.requests[request.request_id]
+        self._pending_kv_xfers.pop(request.request_id, None)
         self._kv_transfer_req_ids.discard(request.request_id)
+
+    def _add_kv_xfer_obligation(
+        self, request_id: str, direction: KVXferDirection
+    ) -> None:
+        """Register an outstanding KV transfer direction for a request."""
+        self._pending_kv_xfers.setdefault(request_id, set()).add(direction)
+        self._kv_transfer_req_ids.add(request_id)
+
+    def _retire_kv_xfer_obligation(
+        self, request_id: str, direction: KVXferDirection
+    ) -> bool:
+        """Mark one KV transfer direction complete.
+
+        Returns True when the direction was registered and has been retired.
+        """
+        pending = self._pending_kv_xfers.get(request_id)
+        if pending is None or direction not in pending:
+            return False
+        pending.discard(direction)
+        if not pending:
+            del self._pending_kv_xfers[request_id]
+            self._kv_transfer_req_ids.discard(request_id)
+        return True
+
+    def _free_if_kv_xfers_done(self, req_id: str) -> None:
+        """Release a finished request's blocks once no obligation remains."""
+        request = self.requests.get(req_id)
+        if request is None or self._pending_kv_xfers.get(req_id):
+            return
+        if request.is_finished():
+            self._free_blocks(request)
 
     @property
     def pause_state(self) -> PauseState:
@@ -4316,9 +4374,15 @@ class Scheduler(SchedulerInterface):
 
         The Worker side connectors add finished_recving and
         finished_sending reqs to the output.
-        * if finished_sending: free the blocks
-        # if finished_recving: add to state so we can
-            schedule the request during the next step.
+        * finished_recving retires the request's receive obligation and lets a
+          waiting request be scheduled; for a finished request the blocks are
+          freed once no send/recv obligation remains.
+        * finished_sending retires the send obligation and frees the blocks
+          once no other obligation remains.
+
+        Late, duplicate or otherwise unexpected completions are logged and
+        ignored instead of raising, so a connector contract violation cannot
+        crash EngineCore.
         """
         if self.connector is not None:
             self.connector.update_connector_output(kv_connector_output)
@@ -4326,20 +4390,48 @@ class Scheduler(SchedulerInterface):
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._kv_transfer_req_ids.discard(req_id)
-            req = self.requests[req_id]
-            if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                self.finished_recving_kv_req_ids.add(req_id)
-                self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
-            else:
-                assert RequestStatus.is_finished(req.status)
+            if not self._retire_kv_xfer_obligation(req_id, KV_XFER_RECV):
+                logger.warning(
+                    "Ignoring finished_recving for request %s with no pending "
+                    "receive obligation (duplicate, stale or unregistered).",
+                    req_id,
+                )
+            req = self.requests.get(req_id)
+            if req is None:
                 self._aborted_kv_loads.discard(req_id)
-                self._free_blocks(self.requests[req_id])
+                continue
+            if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                if req_id not in self.finished_recving_kv_req_ids:
+                    self.finished_recving_kv_req_ids.add(req_id)
+                    self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
+            elif RequestStatus.is_finished(req.status):
+                self._aborted_kv_loads.discard(req_id)
+                self._free_if_kv_xfers_done(req_id)
+            else:
+                logger.warning(
+                    "Ignoring finished_recving for active request %s in status %s.",
+                    req_id,
+                    req.status,
+                )
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._free_blocks(self.requests[req_id])
+            if not self._retire_kv_xfer_obligation(req_id, KV_XFER_SEND):
+                logger.warning(
+                    "Ignoring finished_sending for request %s with no pending "
+                    "send obligation (duplicate, stale or unregistered).",
+                    req_id,
+                )
+            req = self.requests.get(req_id)
+            if req is None:
+                continue
+            if not RequestStatus.is_finished(req.status):
+                logger.warning(
+                    "Ignoring finished_sending for active request %s in status %s.",
+                    req_id,
+                    req.status,
+                )
+                continue
+            self._free_if_kv_xfers_done(req_id)
 
     def _update_requests_with_invalid_blocks(
         self,
