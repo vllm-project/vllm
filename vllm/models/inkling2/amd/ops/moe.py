@@ -9,6 +9,7 @@ import math
 
 import torch
 
+from vllm.platforms.rocm import on_gfx950
 from vllm.triton_utils import tl, tldevice, triton
 
 from .linear import _k_group_tile, k_group_partials
@@ -659,7 +660,10 @@ def route(
     head = 1 << (hidden.bit_length() - 1)
     tail = hidden - head
     assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
-    if tokens <= FUSED_ROUTING_MAX_TOKENS:
+    # On gfx950 the slowdown from cooperative routing can persist into
+    # later batches that use the split path. Limit the workaround to Mini TP1.
+    mini = (hidden, experts, num_local, topk) == (2304, 128, 128, 8)
+    if tokens <= FUSED_ROUTING_MAX_TOKENS and not (mini and on_gfx950()):
         assert plan.tile >= tokens
         groups = triton.cdiv(hidden, 1024)
         block_n = 32
