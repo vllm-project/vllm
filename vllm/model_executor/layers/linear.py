@@ -673,7 +673,7 @@ class DCPGroupColumnParallelLinear(ColumnParallelLinear):
 
     @classmethod
     def get_layer_cls(
-        cls, parallel_config: ParallelConfig
+        cls, parallel_config: ParallelConfig, *, cuda_only: bool = False
     ) -> type[ColumnParallelLinear]:
         # The env var predates the config field and still wins if set explicitly.
         qrep = (
@@ -685,6 +685,7 @@ class DCPGroupColumnParallelLinear(ColumnParallelLinear):
             qrep
             and parallel_config.decode_context_parallel_size > 1
             and parallel_config.prefill_context_parallel_size == 1
+            and (not cuda_only or current_platform.is_cuda())
         ):
             return cls
         return ColumnParallelLinear

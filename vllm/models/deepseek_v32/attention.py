@@ -200,10 +200,8 @@ class DeepseekV32Attention(MLAAttention):
             )
 
         parallel_config = vllm_config.parallel_config
-        q_proj_cls = (
-            DCPGroupColumnParallelLinear.get_layer_cls(parallel_config)
-            if current_platform.is_cuda()
-            else ColumnParallelLinear
+        q_proj_cls = DCPGroupColumnParallelLinear.get_layer_cls(
+            parallel_config, cuda_only=True
         )
         super().__init__(
             dcp_q_replicate=q_proj_cls is DCPGroupColumnParallelLinear,
