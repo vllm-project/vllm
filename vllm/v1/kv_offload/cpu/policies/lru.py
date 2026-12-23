@@ -201,7 +201,7 @@ class LRUCachePolicy(CachePolicy):
         # store completes - i.e. ref_cnt -1 -> 0 # not in evictable list
         # all loads complete - i.e ref_cnt 1 -> 0  # not in evictable list
         # Increasing ranks append to the index tail.
-        for key in sorted(keys, key=self._ranks.__getitem__):
+        for key in sorted(keys, key=lambda k: (self._ranks[k], k)):
             self._push_evictable(key)
 
     @override
