@@ -244,15 +244,11 @@ class CopyPlanner:
         if self._frags_per_block:
             return sum(
                 size * counts[0]
-                for size, counts in zip(
-                    group_sizes, self._frags_per_block, strict=True
-                )
+                for size, counts in zip(group_sizes, self._frags_per_block, strict=True)
             )
         return sum(
             size * len(refs)
-            for size, refs in zip(
-                group_sizes, self.layer_refs_per_group, strict=True
-            )
+            for size, refs in zip(group_sizes, self.layer_refs_per_group, strict=True)
         )
 
     def _group_source_tps(
@@ -463,9 +459,9 @@ class CopyPlanner:
                         num_active_blocks, plan.num_frags
                     ),
                 )
-                all_sizes[op_idx:end_idx].reshape(
-                    num_active_blocks, plan.num_frags
-                )[:] = plan.frag_sizes
+                all_sizes[op_idx:end_idx].reshape(num_active_blocks, plan.num_frags)[
+                    :
+                ] = plan.frag_sizes
                 num_bytes += num_active_blocks * plan.total_bytes
                 op_idx = end_idx
         return op_idx, num_bytes
