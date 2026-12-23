@@ -49,7 +49,7 @@ except (ImportError, AttributeError):  # pragma: no cover - optional FlashInfer 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.decorators import ignore_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, LoRAConfig, VllmConfig
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -2006,6 +2006,12 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
 
     hf_to_vllm_mapper = WeightsMapper()
 
+    @staticmethod
+    def _configure_lora_targets(lora_config: LoRAConfig) -> None:
+        if lora_config.target_modules is None:
+            lora_config.target_modules = ["qkv_proj", "o_proj"]
+            logger.warning_once("Defaulting --lora-target-modules to qkv_proj o_proj.")
+
     def __init__(
         self,
         *,
@@ -2043,6 +2049,9 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
             )
         if layer_type is None:
             layer_type = self.decoder_layer_cls
+
+        if vllm_config.lora_config is not None:
+            self._configure_lora_targets(vllm_config.lora_config)
 
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=layer_type)
 

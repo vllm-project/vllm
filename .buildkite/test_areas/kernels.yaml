@@ -153,10 +153,15 @@ steps:
   - vllm/v1/attention/backends/mla/indexer.py
   - tests/model_executor/layers/test_mla_short_prefill_indexer.py
   - tests/models/deepseek_v41/nvidia/test_candidate_indexer.py
+  - vllm/models/deepseek_v41/nvidia/ops/mhc.py
+  - vllm/models/deepseek_v41/nvidia/ops/mhc_boundary.py
+  - tests/kernels/mhc/test_mhc_kernels.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
     - pytest -v -s tests/kernels/test_top_k_per_row.py
+    # DeepSeek-V4.1 CuTe DSL mHC boundary on SM90
+    - pytest -v -s tests/kernels/mhc/test_mhc_kernels.py -k boundary
     - >-
       pytest -v -s
       tests/model_executor/layers/test_mla_short_prefill_indexer.py
@@ -407,6 +412,22 @@ steps:
   commands:
     - pytest -v -s tests/models/ergo/test_mega_moe.py
 
+- label: ":nvidia: (B200) Ergo NVFP4 Checkpoint"
+  key: ergo-nvfp4-test-b200
+  timeout_in_minutes: 25
+  device: b200-k8s
+  num_devices: 1
+  source_file_dependencies:
+  - vllm/models/ergo/nvidia/
+  - vllm/model_executor/layers/quantization/compressed_tensors/
+  - vllm/model_executor/layers/fused_moe/layer.py
+  - vllm/model_executor/layers/fused_moe/experts/trtllm_nvfp4_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - tests/models/ergo/test_compressed_tensors_nvfp4.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/ergo/test_compressed_tensors_nvfp4.py
+
 - label: ":nvidia: (B200) MiniMax-M3 Model Tests"
   key: minimax-m3-model-tests-b200
   automatic_shard: true
@@ -453,10 +474,16 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/kernels/
+  - tests/models/muse_glimmer/test_decoder.py
+  - tests/models/muse_glimmer/test_decoder_kernels.py
   - tests/single_rank_group.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/kernels/
+    - >-
+        pytest -v -s
+        tests/kernels/
+        tests/models/muse_glimmer/test_decoder.py
+        tests/models/muse_glimmer/test_decoder_kernels.py
         --ignore=tests/kernels/attention
         --ignore=tests/kernels/core
         --ignore=tests/kernels/fla
@@ -492,12 +519,15 @@ steps:
       - csrc/
       - vllm/
       - tests/kernels/
+      - tests/models/muse_glimmer/test_amd_nvfp4.py
+      - tests/models/muse_glimmer/test_decoder_kernels.py
       - tests/single_rank_group.py
       - vllm/platforms/rocm.py
       # Keep the ROCm exclusions from #50519: incompatible FlyDSL TurboQuant
       # and a CUDA source check whose files are absent from the AMD test image.
       commands:
-      - pytest -v -s
+      - >-
+          pytest -v -s
           tests/kernels/test_apply_repetition_penalties.py
           tests/kernels/test_awq_int4_to_int8.py
           tests/kernels/test_bf16_skinny_gemm.py
@@ -525,6 +555,8 @@ steps:
           tests/kernels/test_onednn.py
           tests/kernels/test_relu2_fp8_quant.py
           tests/kernels/ultraquant
+          tests/models/muse_glimmer/test_amd_nvfp4.py
+          tests/models/muse_glimmer/test_decoder_kernels.py
           --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
       - pytest -v -s tests/kernels/test_fused_muse_spark_qknorm_rope_kv_insert.py -k rocm
 
@@ -810,17 +842,25 @@ steps:
   - csrc/gdn/
   - csrc/mamba/
   - tests/kernels/mamba
+  - tests/models/bailing_v3/
+  - vllm/models/bailing_v3/common/kda.py
+  - vllm/models/bailing_v3/common/ops/
+  - vllm/models/bailing_v3/nvidia/ops/
   - vllm/model_executor/layers/mamba/checkpoint.py
   - vllm/model_executor/layers/mamba/gdn
   - vllm/models/qwen3_5/
   - vllm/model_executor/layers/mamba/ops
   - vllm/third_party/flash_linear_attention/ops/fused_recurrent_replayssm.py
+  - vllm/third_party/flash_linear_attention/ops/kda.py
   - vllm/triton_utils/allocation.py
   - vllm/triton_utils/tensor_descriptor.py
   - vllm/v1/attention/backends/gdn_attn.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/kernels/mamba
+    - >-
+      pytest -v -s
+      tests/kernels/mamba
+      tests/models/bailing_v3
   mirror:
     amd:
       label: ":amd: (MI250) Mamba Kernels"
@@ -1015,6 +1055,10 @@ steps:
   - tests/kernels/quantization/nvfp4_utils.py
   - tests/kernels/test_fused_minimax_m3_qknorm_rope_kv_insert.py
   - tests/kernels/mamba/test_gdn_prefill_cutedsl.py
+  - tests/models/bailing_v3/
+  - vllm/models/bailing_v3/common/kda.py
+  - vllm/models/bailing_v3/common/ops/
+  - vllm/models/bailing_v3/nvidia/ops/
   - tests/kernels/test_bf16x3_router_gemm_cutedsl.py
   - tests/kernels/test_top_k_per_row.py
   - csrc/attention/dsa/fused_mqa_topk/
@@ -1066,6 +1110,7 @@ steps:
     - pytest -v -s tests/kernels/moe/test_flashinfer.py
     - pytest -v -s tests/kernels/moe/test_trtllm_nvfp4_moe.py
     - pytest -v -s tests/kernels/mamba/test_gdn_prefill_cutedsl.py
+    - pytest -v -s tests/models/bailing_v3/test_kda.py -k flashinfer
   mirror:
     amd:
       automatic_shard: true

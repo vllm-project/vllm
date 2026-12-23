@@ -684,15 +684,18 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     ctx = ReqContext(original.request_id)
     end = 1 + max(1, available_tokens // HISPARSE_BLOCK_SIZE)
     keys = [make_offload_key(h, 1) for h in original.block_hashes[:end]]
+    positions = [i * HISPARSE_BLOCK_SIZE for i in range(1, len(keys) + 1)]
     trigger = StoreTrigger.ON_COMPUTE
-    assert store.prepare_store(keys, ctx, trigger=trigger) is not None
+    assert store.prepare_store(keys, positions, ctx, trigger=trigger) is not None
 
     blocks, local, _, diverged = Scheduler._get_local_prefix_cache_hit(
         scheduler, resumed
     )
     assert local == 16 and not diverged
     assert connector.get_num_new_matched_tokens(resumed, local) == (None, False)
-    transfer = CompletedTransfer(keys, ctx, trigger, success=available_tokens > 0)
+    transfer = CompletedTransfer(
+        keys, positions, ctx, trigger, success=available_tokens > 0
+    )
     store.on_step_end(StepEndContext(transfers=[transfer]))
 
     blocks, local, _, diverged = Scheduler._get_local_prefix_cache_hit(
@@ -1213,7 +1216,7 @@ def test_hisparse_deferred_free_retains_host_blocks_until_fence():
     blocks = manager.pop_blocks_for_free(request)
     assert host_pool.get_num_free_blocks() < host_free
     assert blocks and any(host_pool.blocks[b.block_id] is b for b in blocks)
-    manager.block_pool.free_blocks(reversed(blocks))
+    manager.block_pool.free_blocks(blocks)
     assert host_pool.get_num_free_blocks() == host_free
     assert manager.block_pool.get_num_free_blocks() == device_free
 
@@ -1242,7 +1245,7 @@ def test_hisparse_host_cow_copy_is_drained_without_a_gpu_pool():
     assert len(copies) == 1
     assert copies[0].src_block_id == source_block.block_id
     assert copies[0].dst_block_id == new_blocks[0].block_id
-    source_manager.free("cow")
+    source_manager.block_pool.free_blocks(source_manager.pop_blocks_for_free("cow"))
     assert source_block.ref_cnt > 0 and new_blocks[0].ref_cnt > 0
     assert coordinator.has_pending_work()
     connector.update_connector_output(
@@ -1536,6 +1539,30 @@ def test_hisparse_admitted_async_loads_can_finish_with_nothing_running(
     scheduler.finished_recving_kv_req_ids.update(admitted)
     output = scheduler.schedule()
     assert output.num_scheduled_tokens.get("first", 0) > 0
+
+
+@pytest.mark.parametrize(
+    ("host_num_blocks", "num_tokens"),
+    # 40 tokens + a 5-token step fill 3 pages; 124 + 5 is capped at
+    # max_model_len (128), filling 8.
+    [(4, 40), (9, 124)],
+    ids=["room-in-last-page", "capped-at-max-model-len"],
+)
+def test_hisparse_import_counts_the_decode_step_once(
+    tmp_path, host_num_blocks, num_tokens
+):
+    """An import whose prompt and first spec decode step exactly fill the host
+    pool is admitted: the step is counted once, within max_model_len."""
+    matched_tokens = num_tokens - num_tokens % HISPARSE_BLOCK_SIZE
+    scheduler, _ = _make_hisparse_scheduler(
+        tmp_path, host_num_blocks, matched_tokens, num_speculative_tokens=4
+    )
+    request = make_request(
+        "import", list(range(num_tokens)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    scheduler.add_request(request)
+    scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
 
 def test_hisparse_import_reservation_does_not_gate_local_admissions(tmp_path):
@@ -3685,6 +3712,53 @@ def test_evict():
     assert manager.block_pool.free_block_queue.num_free_blocks == 7
 
 
+def test_hybrid_eviction_keeps_a_prefix_every_group_can_hit():
+    """Evicting half the cached blocks should preserve half the prefix."""
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(16, 28, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=16,
+    )
+    prompt = list(range(129))
+    req = make_request("0", prompt, 16, sha256)
+    assert manager.allocate_slots(req, len(prompt)) is not None
+    manager.free(req)
+
+    # Five blocks per group consume one partial block and four cached blocks.
+    pressure = make_request("1", [999] * 80, 16, sha256)
+    assert manager.allocate_slots(pressure, pressure.num_tokens) is not None
+    replay = make_request("2", prompt, 16, sha256)
+    assert manager.get_computed_blocks(replay)[1] == 64
+
+
+def test_hybrid_eviction_preserves_swa_positions_after_chunked_prefill():
+    """A skipped SWA prefix must not shift its blocks relative to FA."""
+    config = make_kv_cache_config(block_size=32, num_blocks=16)
+    swa = _swa_layer(
+        block_size=16,
+        sliding_window=32,
+        num_kv_heads=2,
+        head_size=1,
+        dtype=torch.float32,
+    )
+    config.kv_cache_groups.append(new_kv_cache_group(["swa"], swa))
+    manager = make_kv_cache_manager(config, max_model_len=8192, hash_block_size=16)
+    prompt = list(range(129))
+    req = make_request("0", prompt, 16, sha256)
+    assert manager.allocate_slots(req, 64) is not None
+    req.num_computed_tokens = 64
+    # The second chunk releases the first two SWA blocks.
+    assert manager.allocate_slots(req, len(prompt) - 64) is not None
+    manager.free(req)
+
+    # Eight allocations consume one unused block, both partial blocks, the
+    # two skipped SWA blocks and the last 32 tokens (one FA and two SWA).
+    pressure = make_request("1", [999] * 80, 16, sha256)
+    assert manager.allocate_slots(pressure, pressure.num_tokens) is not None
+    replay = make_request("2", prompt, 16, sha256)
+    assert manager.get_computed_blocks(replay)[1] == 96
+
+
 def test_hash_block_correct_reuse():
     """This tests when a previously cached block is reused as a new block,
     its hash metadata should be correctly reset.
@@ -3849,6 +3923,19 @@ def test_prefix_cache_hit_limit(kwargs, expected_limit):
     )
     assert request.prefix_cache_hit_limit == expected_limit
     assert request.skip_reading_external_kv == (expected_limit is not None)
+
+
+def test_attention_free_request_has_no_blocks_to_release():
+    manager = make_kv_cache_manager(
+        KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[]),
+        max_model_len=128,
+        enable_caching=False,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    req = make_request("0", list(range(32)), 16, sha256)
+    assert manager.allocate_slots(req, req.num_tokens) is not None
+    assert manager.pop_blocks_for_free(req) == []
 
 
 def test_basic_prefix_caching_disabled():
@@ -6295,11 +6382,13 @@ def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks
     assert (blocks is not None) is fits
 
 
-@pytest.mark.parametrize(("reserved_blocks", "fits"), [(4, True), (10, False)])
-def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
+@pytest.mark.parametrize(
+    ("reserved_blocks", "fits"), [(2, True), (3, False), (10, False)]
+)
+def test_full_sequence_admission_preserves_reserved_device_blocks(
     reserved_blocks, fits
 ):
-    """Reservations constrain the current allocation, not the entire prompt."""
+    """The full prompt must fit beside other requests' reserved blocks."""
     block_size = 16
     config = KVCacheConfig(
         num_blocks=11,  # Ten usable blocks after the null block.
@@ -8117,7 +8206,7 @@ def test_kv_cache_manager_encapsulation_helpers():
     # Deferred block return round-trip.
     popped = manager.pop_blocks_for_free(req)
     assert popped
-    manager.free_blocks(reversed(popped))
+    manager.free_blocks(popped)
     assert manager.get_num_free_blocks() == initial_free
 
     # Block-ID refcount pinning round-trip.

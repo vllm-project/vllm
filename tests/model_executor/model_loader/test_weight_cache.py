@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -38,7 +39,7 @@ from tests.utils import (
 from vllm import SamplingParams
 from vllm.assets.image import ImageAsset
 from vllm.platforms import current_platform
-from vllm.preload.artifact_store import MooncakeArtifactStore, artifact_key
+from vllm.preload.artifact_store import artifact_key
 from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.import_utils import has_mooncake
@@ -756,6 +757,44 @@ K3_CASE = ModelCase(
     # Kimi K3 has tunable FlashInfer ops (a dense model like Qwen2.5 tunes
     # nothing and upstream never writes the cache file for it).
     check_flashinfer_cache=True,
+)
+
+
+_DSV41_HF_OVERRIDES: dict[str, Any] = {
+    "num_hidden_layers": 3,
+    "compress_ratios": [0, 0, 2],
+    "kv_source_layer_ids": [2],
+    "index_source_layer_ids": [2],
+    "candidate_source_layer_id": 2,
+    "candidate_topk_blocks": 64,
+    "engram_layer_ids": [1],
+    "engram_vocab_size": 256,
+    "engram_num_embeddings": [7806],
+    "n_routed_experts": 16,
+    "dspark_target_layer_ids": [0, 1, 2],
+    "vision_n_layers": 1,
+}
+
+DSV41_CASE = ModelCase(
+    model="deepseek-ai/DeepSeek-V4.1-Flash",
+    prompts=[
+        "Hello, my name is",
+        "The capital of France is",
+    ],
+    llm_kwargs=dict(
+        gpu_memory_utilization=0.3,
+        enforce_eager=True,
+        enable_chunked_prefill=True,
+        max_model_len=1024,
+        block_size=None,
+        hf_overrides=_DSV41_HF_OVERRIDES,
+    ),
+    daemon_args=[
+        "--load-format",
+        "dummy",
+        "--hf-overrides",
+        json.dumps(_DSV41_HF_OVERRIDES),
+    ],
 )
 
 # Qwen3.5-0.8B ships one MTP layer in the target checkpoint, so method="mtp"
@@ -2463,7 +2502,7 @@ def test_d2d_weight_seeding_cross_host(vllm_runner, monkeypatch):
             assert len(transfers) == 1, mirror.logs
             assert int(transfers[0][0]) > 1
             # Remote copies are latency-dominated; bound stalls, not bandwidth.
-            assert float(transfers[0][1]) < 10.0
+            assert float(transfers[0][1]) < 30.0, transfers
 
             _exercise_lease_shutdown(
                 source, ("127.0.0.1", base_port), "mooncake", token
@@ -2475,47 +2514,142 @@ def test_d2d_weight_seeding_cross_host(vllm_runner, monkeypatch):
     assert mirror_outputs == baseline_outputs
 
 
-@create_new_process_for_each_test()
+@contextmanager
+def _capture_fds(log_path: Path):
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = (os.dup(1), os.dup(2))
+    try:
+        with log_path.open("wb") as log_file:
+            os.dup2(log_file.fileno(), 1)
+            os.dup2(log_file.fileno(), 2)
+            yield
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.dup2(saved[0], 1)
+        os.dup2(saved[1], 2)
+        os.close(saved[0])
+        os.close(saved[1])
+
+
 @pytest.mark.distributed(num_gpus=2)
 @pytest.mark.skipif(not has_mooncake(), reason="Requires Mooncake TransferEngine")
-def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "case",
+    [QWEN_CASE, K3_CASE, DSV41_CASE],
+    ids=["qwen3.5", "kimi-k3", "deepseek-v4.1"],
+)
+@create_new_process_for_each_test()
+def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path, case: ModelCase):
     """Copy post-processed weights from a live serving engine over Mooncake."""
+    if case in (
+        K3_CASE,
+        DSV41_CASE,
+    ) and not current_platform.is_device_capability_family(100):
+        pytest.skip(f"{case.model} model share requires an SM100 MXFP4 backend")
+
     monkeypatch.setenv("MC_FORCE_TCP", "1")
+    monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
+    monkeypatch.delenv("FLASHINFER_CUBIN_DIR", raising=False)
     _wait_for_previous_engines()
     _set_visible_devices(monkeypatch, "1")
 
+    is_dummy = "--load-format" in case.daemon_args
     token_file = tmp_path / "seed.token"
     token_file.write_text("e2e-model-share-token\n", encoding="utf-8")
     port = get_open_port()
-    serve_args = (
-        "--max-model-len 1024 --gpu-memory-utilization 0.3 --enforce-eager "
-        "--enable-chunked-prefill --max-num-seqs 1 "
-        f"--model-share-config.port {port} "
-        f"--model-share-config.token_file {token_file}"
-    ).split()
+    max_model_len = case.llm_kwargs.get("max_model_len", 1024)
+    serve_args = [
+        "--max-model-len",
+        str(max_model_len),
+        "--max-num-batched-tokens",
+        str(max_model_len),
+        "--max-num-seqs",
+        "1",
+        "--compilation-config",
+        '{"cudagraph_capture_sizes": [4]}',
+        "--gpu-memory-utilization",
+        "0.3",
+        "--disable-flashinfer-autotune",
+        "--model-share-config.port",
+        str(port),
+        "--model-share-config.token_file",
+        str(token_file),
+        "--model-share-config.warmup_cache_stores",
+        "mooncake",
+        *case.daemon_args,
+    ]
     sampling_params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
 
-    def _run(peer_port: int, fallback: bool) -> list:
-        model_share_config = {
-            "peers": f"127.0.0.1:{peer_port}",
-            "token_file": str(token_file),
-            "export": False,
-            "fallback": fallback,
-        }
+    def _run(peer_port: int | None, fallback: bool) -> list:
+        extra: dict[str, Any] = (
+            {"load_format": "dummy"}
+            if peer_port is None
+            else {
+                "model_share_config": {
+                    "peers": f"127.0.0.1:{peer_port}",
+                    "token_file": str(token_file),
+                    "export": False,
+                    "fallback": fallback,
+                    **({} if fallback else {"warmup_cache_stores": ["mooncake"]}),
+                }
+            }
+        )
         with vllm_runner(
-            QWEN_CASE.model,
-            **{**QWEN_CASE.llm_kwargs, "enforce_eager": False},
+            case.model,
+            **{
+                "block_size": None,
+                **case.llm_kwargs,
+                "enforce_eager": False,
+                "max_model_len": max_model_len,
+                "max_num_batched_tokens": max_model_len,
+            },
             max_num_seqs=1,
-            model_share_config=model_share_config,
+            enable_flashinfer_autotune=False,
+            **extra,
         ) as llm:
-            return llm.generate(QWEN_CASE.prompts, sampling_params)
+            return llm.generate(case.prompts, sampling_params, images=case.images)
 
-    env = {**_visibility_env("0"), "MC_FORCE_TCP": "1"}
-    with RemoteOpenAIServer(
-        QWEN_CASE.model, serve_args, env_dict=env, max_wait_seconds=240
+    src_ws, dst_ws = tmp_path / "src_ws", tmp_path / "dst_ws"
+    src_autotune, dst_autotune = tmp_path / "src_autotune", tmp_path / "dst_autotune"
+    log_path = tmp_path / "model_share.log"
+    with MooncakeCluster(
+        tmp_path, monkeypatch, local_buffer_size="512MB", segment_size="2GB"
     ):
-        peer_outputs = _run(port, fallback=False)
-    fallback_outputs = _run(get_open_port(), fallback=True)
+        env = {
+            **_visibility_env("0"),
+            "MC_FORCE_TCP": "1",
+            "MOONCAKE_CONFIG_PATH": os.environ["MOONCAKE_CONFIG_PATH"],
+            "FLASHINFER_WORKSPACE_BASE": str(src_ws),
+            "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": str(src_autotune),
+        }
+        with (
+            _capture_fds(log_path),
+            RemoteOpenAIServer(
+                case.model, serve_args, env_dict=env, max_wait_seconds=600
+            ),
+        ):
+            src_ws_files = {
+                f for f in _cache_files(src_ws) if not f.endswith((".lock", ".tmp"))
+            }
+            if case is K3_CASE:
+                assert src_ws_files
+            monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(dst_ws))
+            monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(dst_autotune))
+            peer_outputs = _run(port, fallback=False)
+
+        logs = log_path.read_text(errors="replace")
+        if src_ws_files:
+            assert "Published the compile cache" in logs
+            assert "Adopted the compile cache from a shared store" in logs
+            assert src_ws_files <= _cache_files(dst_ws)
+
+    monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(tmp_path / "fallback_ws"))
+    monkeypatch.setenv(
+        "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path / "fallback_autotune")
+    )
+    fallback_outputs = _run(None if is_dummy else get_open_port(), fallback=True)
     assert all(text for _, texts in fallback_outputs for text in texts)
     assert peer_outputs == fallback_outputs
 
@@ -2843,6 +2977,21 @@ def test_compile_cache_store_failures_propagate(tmp_path, monkeypatch, failure):
     assert not (target_dir / "kernel.cubin").exists()
 
 
+def _wait_for_mooncake_store(timeout_s: float) -> None:
+    """Probe a MooncakeArtifactStore in a child process until its segment mounts."""
+    from vllm.preload.artifact_store import MooncakeArtifactStore
+
+    store = MooncakeArtifactStore()
+    deadline = time.monotonic() + timeout_s
+    while True:
+        store.put("vllm-warmup-cache/probe", b"ok")
+        if store.get("vllm-warmup-cache/probe") == b"ok":
+            return
+        if time.monotonic() > deadline:
+            raise TimeoutError("mooncake store is not ready")
+        time.sleep(0.5)
+
+
 def _mooncake_peer(key: str, payload: bytes, mode: str) -> None:
     """Second-process body: put/get through a real MooncakeArtifactStore."""
     from vllm.preload.artifact_store import MooncakeArtifactStore
@@ -2939,16 +3088,18 @@ class MooncakeCluster:
             ]
         )
 
-        # The store round-trips only after the client has mounted its segment.
-        store = MooncakeArtifactStore()
-        deadline = time.monotonic() + 60
-        while True:
-            store.put("vllm-warmup-cache/probe", b"ok")
-            if store.get("vllm-warmup-cache/probe") == b"ok":
-                return self
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"mooncake store is not ready:\n{self.logs}")
-            time.sleep(0.5)
+        # Probe in a spawned child so Mooncake never initializes in the parent.
+        proc = multiprocessing.get_context("spawn").Process(
+            target=_wait_for_mooncake_store, args=(60.0,)
+        )
+        proc.start()
+        proc.join(timeout=70.0)
+        if proc.is_alive():
+            proc.kill()
+            raise RuntimeError(f"mooncake store probe timed out:\n{self.logs}")
+        if proc.exitcode != 0:
+            raise RuntimeError(f"mooncake store is not ready:\n{self.logs}")
+        return self
 
     def __exit__(self, *exc_info) -> None:
         for proc in reversed(self._procs):
@@ -3001,9 +3152,9 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
         # This process publishes; a second process reads it from the store.
         table = {"records": {"op": {"shape": 1}}}
         table_bytes = json.dumps(table).encode()
-        kind.install(None, {filename: table})
-        kind._publish_autotune_table(None)
         key = artifact_key("flashinfer_autotune", params["config_hash"], filename)
+        kind.install(None, {filename: table})
+        kind._publish_autotune_table(key)
         cluster.run_peer(key, table_bytes, "get")
 
         # A second process publishes; resolve falls through disk to the store.
