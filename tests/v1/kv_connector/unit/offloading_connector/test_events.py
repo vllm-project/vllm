@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
 import weakref
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -11,6 +12,7 @@ import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
+from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm import SamplingParams
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import (
@@ -54,6 +56,7 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.request import Request
 
@@ -453,6 +456,39 @@ def _real_request(
         pooling_params=None,
         block_hashes=block_hashes,
     )
+
+
+def test_direct_fs_releases_event_metadata(tmp_path):
+    spec = FSOffloadingSpec(
+        replace(
+            make_offloading_config(
+                spec_name="FSOffloadingSpec",
+                cpu_bytes_to_use=None,
+                extra_config={
+                    "root_dir": str(tmp_path),
+                    "self_describing_kv_events": True,
+                },
+            ),
+            enable_kv_cache_events=True,
+        )
+    )
+    tracker = OffloadingEventsTracker(spec.kv_events_config)
+    group = _group_config()
+    req = _real_request("req", list(range(12)), [_hash(i) for i in range(3)])
+    tracker.on_new_request(req, (group,))
+    keys = _record_chunks(tracker, req, group, 2)
+    tracker.record_lookup(req, group, 2, make_offload_key(req.block_hashes[2], 0))
+    tracker.on_request_removed(req.request_id)
+    [stored] = tracker.take_events(
+        [_stored_event(keys[:1], Medium.STORAGE, req_id=req.request_id, positions=[4])]
+    )
+    assert stored.token_ids == list(range(4))
+    tracker.prune_retired_requests()
+    assert not tracker._pending_event_metadata
+    [placeholder] = tracker.take_events(
+        [_stored_event(keys[1:], Medium.STORAGE, req_id=req.request_id, positions=[8])]
+    )
+    assert not placeholder.token_ids
 
 
 def test_retired_request_context_survives_until_pruned():
@@ -1023,7 +1059,7 @@ def test_pending_promotion_captures_payload_before_inventory(history, success):
 
     primary = CPUOffloadingManager(num_chunks=1, enable_events=True)
     ctx = ReqContext(req_id="promotion")
-    primary.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    primary.prepare_store([key], [1600], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     scheduler = SimpleNamespace(manager=primary, _events_tracker=tracker)
     # A present-but-unreadable chunk now counts as a hit; the commit/readiness
@@ -1049,7 +1085,9 @@ def test_pending_promotion_captures_payload_before_inventory(history, success):
         assert event.token_ids == req.all_token_ids
         assert event.block_hashes == [_wire_hash(_hash(0))]
 
-    primary.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=success)
+    primary.complete_store(
+        [key], [1600], ctx, trigger=StoreTrigger.ON_COMPUTE, success=success
+    )
     raw_events = list(primary.take_events())
     if success:
         assert raw_events[0].removal_expected
@@ -1100,12 +1138,12 @@ def test_partial_tail_pending_promotion_captures_payload_before_inventory(
 
     primary = CPUOffloadingManager(num_chunks=1, enable_events=True)
     ctx = ReqContext(req_id="partial-tail-promotion")
-    primary.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    primary.prepare_store([key], [boundary], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     req_status = SimpleNamespace(
         req=req,
         make_req_context=lambda *_: ctx,
-        register_boundary_key=lambda group_idx, b: key,
+        boundary_key=lambda group_idx, b: key,
     )
     scheduler = SimpleNamespace(
         config=SimpleNamespace(kv_group_configs=[group]),
@@ -1143,7 +1181,9 @@ def test_partial_tail_pending_promotion_captures_payload_before_inventory(
         if recurrent:
             assert event.kv_cache_spec_kind == KVCacheSpecKind.MAMBA.value
 
-    primary.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=success)
+    primary.complete_store(
+        [key], [boundary], ctx, trigger=StoreTrigger.ON_COMPUTE, success=success
+    )
     raw_events = list(primary.take_events())
     if success:
         assert raw_events[0].removal_expected
@@ -1178,7 +1218,7 @@ def test_partial_tail_lookup_retry_does_not_record_metadata():
     req_status = SimpleNamespace(
         req=req,
         make_req_context=lambda *_: ctx,
-        register_boundary_key=lambda group_idx, b: key,
+        boundary_key=lambda group_idx, b: key,
     )
     scheduler = SimpleNamespace(
         config=SimpleNamespace(kv_group_configs=[group]),
@@ -1204,7 +1244,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
 
     primary = CPUOffloadingManager(num_chunks=2, enable_events=True)
     ctx = ReqContext(req_id="bridge-promotion")
-    primary.prepare_store([bridge_key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    primary.prepare_store([bridge_key], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     group_state = SimpleNamespace(
         offload_keys=[bridge_key],
@@ -1217,7 +1257,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         max_load_tokens=None,
         partial_tail_boundary=None,
         group_states=[group_state],
-        register_boundary_key=lambda group_idx, b: tail_key,
+        register_boundary_key=lambda group, b: tail_key,
     )
     scheduler = SimpleNamespace(
         config=SimpleNamespace(
@@ -1247,7 +1287,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         == 0
     )
     primary.complete_store(
-        [bridge_key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+        [bridge_key], [16], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
     )
     [stored] = tracker.take_events(primary.take_events())
     assert isinstance(stored, BlockStored)
@@ -1260,7 +1300,9 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
     fail_tracker = _tracker()
     fail_primary = CPUOffloadingManager(num_chunks=2, enable_events=True)
     fail_ctx = ReqContext(req_id="bridge-promotion-fail")
-    fail_primary.prepare_store([bridge_key], fail_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    fail_primary.prepare_store(
+        [bridge_key], [16], fail_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     fail_scheduler = SimpleNamespace(
         config=scheduler.config,
         num_hash_lookahead_tokens=4,
@@ -1279,7 +1321,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
                 max_load_tokens=None,
                 partial_tail_boundary=None,
                 group_states=[group_state],
-                register_boundary_key=lambda group_idx, b: tail_key,
+                register_boundary_key=lambda group, b: tail_key,
             ),
             complete_hit=0,
             full_attention_hit_boundary=8,
@@ -1289,7 +1331,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         == 0
     )
     fail_primary.complete_store(
-        [bridge_key], fail_ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
+        [bridge_key], [16], fail_ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
     )
     assert list(fail_tracker.take_events(fail_primary.take_events())) == []
     assert bridge_key not in fail_tracker._pending_event_metadata
@@ -1332,12 +1374,12 @@ def test_partial_tail_multigroup_hit_pending_before_miss_captures_payload():
 
     primary = CPUOffloadingManager(num_chunks=2, enable_events=True)
     ctx = ReqContext(req_id="multigroup-partial")
-    primary.prepare_store([key0], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    primary.prepare_store([key0], [boundary], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     req_status = SimpleNamespace(
         req=req,
         make_req_context=lambda *_: ctx,
-        register_boundary_key=lambda group_idx, b: key0 if group_idx == 0 else key1,
+        boundary_key=lambda group_idx, b: key0 if group_idx == 0 else key1,
     )
     scheduler = SimpleNamespace(
         config=SimpleNamespace(kv_group_configs=[group0, group1]),
@@ -1353,7 +1395,9 @@ def test_partial_tail_multigroup_hit_pending_before_miss_captures_payload():
         probe=_LookupProbe(),
     ) == (False, False)
 
-    primary.complete_store([key0], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True)
+    primary.complete_store(
+        [key0], [boundary], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+    )
     [stored] = tracker.take_events(primary.take_events())
     assert isinstance(stored, BlockStored)
     assert stored.block_size == 4
@@ -1372,13 +1416,13 @@ def test_failed_pending_chunk_does_not_remove_shared_ready_prefix():
     ready_key, failed_key = [make_offload_key(_hash(i), 0) for i in (1, 2)]
     primary = CPUOffloadingManager(num_chunks=2, enable_events=True)
     ctx = ReqContext(req_id="shared-prefix")
-    primary.prepare_store([ready_key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    primary.prepare_store([ready_key], [3200], ctx, trigger=StoreTrigger.ON_COMPUTE)
     tracker.record_store(ready_req, group, 0, ready_key)
-    primary.complete_store([ready_key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    primary.complete_store([ready_key], [3200], ctx, trigger=StoreTrigger.ON_COMPUTE)
     [stored] = tracker.take_events(primary.take_events())
     assert stored.block_hashes == [_wire_hash(_hash(0)), _wire_hash(_hash(1))]
 
-    primary.prepare_store([failed_key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    primary.prepare_store([failed_key], [3200], ctx, trigger=StoreTrigger.ON_COMPUTE)
     scheduler = SimpleNamespace(manager=primary, _events_tracker=tracker)
     assert (
         OffloadingConnectorScheduler._maximal_prefix_lookup(
@@ -1387,7 +1431,7 @@ def test_failed_pending_chunk_does_not_remove_shared_ready_prefix():
         == 1
     )
     primary.complete_store(
-        [failed_key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
+        [failed_key], [3200], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
     )
     assert list(tracker.take_events(primary.take_events())) == []
     assert primary.lookup(ready_key, ctx) is LookupResult.HIT
@@ -1405,7 +1449,7 @@ def test_failed_pending_retry_preserves_replacement_metadata(success):
     ctx = ReqContext(req_id="retry")
     scheduler = SimpleNamespace(manager=primary, _events_tracker=tracker)
     for attempt in range(2):
-        primary.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        primary.prepare_store([key], [1600], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
         assert (
             OffloadingConnectorScheduler._maximal_prefix_lookup(
@@ -1415,7 +1459,7 @@ def test_failed_pending_retry_preserves_replacement_metadata(success):
         )
         if attempt == 0:
             primary.complete_store(
-                [key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
+                [key], [1600], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
             )
     # Drain the old failure only after the retry captured its metadata.
     old_cleanup = list(tracker.take_events(primary.take_events()))
@@ -1426,7 +1470,9 @@ def test_failed_pending_retry_preserves_replacement_metadata(success):
     assert inventory.token_ids == req.all_token_ids
     assert old_cleanup == []
     assert primary.lookup(key, ctx) is LookupResult.HIT_PENDING
-    primary.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=success)
+    primary.complete_store(
+        [key], [1600], ctx, trigger=StoreTrigger.ON_COMPUTE, success=success
+    )
     events = list(tracker.take_events(primary.take_events()))
     assert len(events) == int(success)
     assert key in tracker._pending_event_metadata

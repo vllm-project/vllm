@@ -108,6 +108,7 @@ pub(super) struct ContentCapabilities {
     /// Text parts in a message of each role.
     typed_user: bool,
     typed_system: bool,
+    typed_developer: bool,
     typed_assistant: bool,
     typed_tool: bool,
     /// Media parts per modality, rendered as something: the prompt differs
@@ -123,6 +124,7 @@ const PROBE_STRING: &str = "PROBE_STRING";
 const PROBE_USER: &str = "PROBE_USER";
 const PROBE_USER_2: &str = "PROBE_USER_2";
 const PROBE_SYSTEM: &str = "PROBE_SYSTEM";
+const PROBE_DEVELOPER: &str = "PROBE_DEVELOPER";
 const PROBE_ASSISTANT: &str = "PROBE_ASSISTANT";
 const PROBE_TOOL: &str = "PROBE_TOOL";
 
@@ -231,6 +233,13 @@ impl ContentCapabilities {
                 ],
                 &[PROBE_SYSTEM, PROBE_USER],
             ),
+            typed_developer: passes(
+                &[
+                    probe_message("developer", text_parts(&[PROBE_DEVELOPER])),
+                    probe_message("user", text_parts(&[PROBE_USER])),
+                ],
+                &[PROBE_DEVELOPER, PROBE_USER],
+            ),
             typed_assistant: passes(
                 &[
                     probe_message("user", text_parts(&[PROBE_USER])),
@@ -280,8 +289,13 @@ impl ContentCapabilities {
             ChatMessage::ToolResponse { content, .. } => {
                 self.typed_tool && self.renders_media(content) != Some(false)
             }
-            // Not probed: how the template handles these roles is unknown.
-            ChatMessage::Developer { .. } | ChatMessage::Custom { .. } => false,
+            // Lowered to another role before this, unless the template names
+            // it.
+            ChatMessage::Developer { content, .. } => {
+                self.typed_developer && self.renders_media(content) != Some(false)
+            }
+            // Not probed: how the template handles this role is unknown.
+            ChatMessage::Custom { .. } => false,
         }
     }
 
@@ -504,6 +518,7 @@ mod tests {
             string,
             typed_user,
             typed_system,
+            typed_developer,
             typed_assistant,
             typed_tool,
             typed_image,
@@ -524,6 +539,7 @@ mod tests {
             names(&[
                 (typed_user, "user"),
                 (typed_system, "system"),
+                (typed_developer, "developer"),
                 (typed_assistant, "assistant"),
                 (typed_tool, "tool"),
             ]),
@@ -560,6 +576,7 @@ mod tests {
             string: false,
             typed_user: false,
             typed_system: false,
+            typed_developer: false,
             typed_assistant: false,
             typed_tool: false,
             typed_image: false,
@@ -573,6 +590,7 @@ mod tests {
                     string: true,
                     typed_user: true,
                     typed_system: true,
+                    typed_developer: true,
                     typed_assistant: true,
                     typed_tool: true,
                     typed_image: true,
@@ -593,6 +611,7 @@ mod tests {
                     string: true,
                     typed_user: true,
                     typed_system: true,
+                    typed_developer: true,
                     typed_assistant: true,
                     typed_tool: true,
                     ..none
@@ -665,6 +684,14 @@ mod tests {
                 "developer_user",
                 vec![ChatMessage::developer("d", None), user()],
             ),
+            (
+                "developer_image",
+                vec![
+                    ChatMessage::developer("d", None),
+                    ChatMessage::user(vec![image()]),
+                ],
+            ),
+            ("custom_user", vec![ChatMessage::custom("c", "c"), user()]),
         ];
 
         let header = capabilities.iter().map(|(name, _)| format!(" {name:11}"));
@@ -694,7 +721,9 @@ mod tests {
             assistant          openai      string      openai      string      openai      string      string
             tool               openai      string      openai      string      openai      string      string
             tool_image         openai      string      string      string      openai      string      string
-            developer_user     string      string      string      string      openai      string      string"#]].assert_eq(&table);
+            developer_user     openai      string      openai      string      openai      string      string
+            developer_image    openai      string      string      string      openai      string      string
+            custom_user        string      string      string      string      openai      string      string"#]].assert_eq(&table);
     }
 
     /// Chat template constructs that decide the content format, each distilled
@@ -761,7 +790,16 @@ mod tests {
             (
                 "parts_only_unprobed_role",
                 PARTS_ONLY,
-                vec![ChatMessage::developer("d", None), ChatMessage::user("u")],
+                vec![ChatMessage::custom("c", "c"), ChatMessage::user("u")],
+            ),
+            // Developer content is printed; other roles may be parts.
+            (
+                "developer_content_printed",
+                "{%- for m in messages %}<{{ m.role }}>{%- if m.role == 'developer' or m.content is string %}{{ m.content }}{%- else %}{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- elif p.type == 'text' %}{{ p.text }}{%- endif %}{%- endfor %}{%- endif %}{%- endfor %}",
+                vec![
+                    ChatMessage::developer("d", None),
+                    ChatMessage::user(vec![image()]),
+                ],
             ),
             // Qwen3-ASR: text is dropped, audio becomes audio tokens.
             (
@@ -815,19 +853,20 @@ mod tests {
             .join("\n");
         expect![[r#"
             strings                    string string=true  parts=[] media=[]
-            parts_every_role           openai string=true  parts=[user,system,assistant,tool] media=[image,video]
-            tool_content_printed       string string=true  parts=[user,system,assistant] media=[]
+            parts_every_role           openai string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
+            tool_content_printed       string string=true  parts=[user,system,developer,assistant] media=[]
             system_content_printed     string string=true  parts=[user] media=[image]
             assistant_content_printed  string string=true  parts=[user] media=[image]
-            audio_skipped_image        openai string=true  parts=[user,system,assistant,tool] media=[image,video]
-            audio_skipped_audio        string string=true  parts=[user,system,assistant,tool] media=[image,video]
-            parts_only                 openai string=false parts=[user,system,assistant,tool] media=[image]
-            parts_only_unprobed_role   openai string=false parts=[user,system,assistant,tool] media=[image]
+            audio_skipped_image        openai string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
+            audio_skipped_audio        string string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
+            parts_only                 openai string=false parts=[user,system,developer,assistant,tool] media=[image]
+            parts_only_unprobed_role   openai string=false parts=[user,system,developer,assistant,tool] media=[image]
+            developer_content_printed  string string=true  parts=[user,system,assistant,tool] media=[image]
             audio_only                 openai string=false parts=[] media=[audio]
             tools_required             string string=true  parts=[] media=[]
             bos_token_concatenated     string string=true  parts=[] media=[]
             unused_part_macro          string string=true  parts=[] media=[]
-            macro_bound_to_content     openai string=true  parts=[user,system,assistant,tool] media=[image]
+            macro_bound_to_content     openai string=true  parts=[user,system,developer,assistant,tool] media=[image]
             custom_input_format        string string=false parts=[] media=[]"#]].assert_eq(&snapshot);
     }
 
