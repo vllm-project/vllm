@@ -1375,6 +1375,26 @@ def test_arc_prefers_non_retained_t2_chunk_over_retained_t1_chunk():
     assert [key for key, _ in evicted] == [frequent, recent]
 
 
+@pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])
+def test_lru_reused_prefix_stays_in_the_ordered_tail(reused_by: str):
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2, 3, 4])
+    _store_ready(manager, keys)
+    manager.on_request_finished(_EMPTY_REQ_CTX)
+    ctx = make_req_context("reader")
+    positions = positions_for(keys)
+    if reused_by == "prepare_load":
+        manager.prepare_load(keys, positions, ctx)
+        manager.complete_load(keys, ctx)
+    else:
+        manager.prepare_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    policy = manager._policy
+    assert isinstance(policy, LRUCachePolicy)
+    assert list(policy._indexes[False].tail) == list(reversed(keys))
+    assert not policy._indexes[False].sorted_ranks
+
+
 def test_lru_batch_eviction_failure_is_atomic():
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
     policy = manager._policy

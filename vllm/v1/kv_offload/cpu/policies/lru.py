@@ -203,6 +203,11 @@ class LRUCachePolicy(CachePolicy):
         self._push_evictable(key)
 
     @override
+    def mark_evictable_batch(self, keys: Sequence[OffloadKey]) -> None:
+        for key in reversed(keys):
+            self.mark_evictable(key)
+
+    @override
     def mark_non_evictable(self, key: OffloadKey) -> None:
         # key must have been evictable before it was pinned.
         retained = self._evictable.pop(key)

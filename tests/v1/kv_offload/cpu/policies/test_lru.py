@@ -381,21 +381,6 @@ def test_lru_finished_request_ranks_are_appended_to_the_tail():
     _assert_index_invariant(policy)
 
 
-def test_lru_reused_prefix_stays_in_the_ordered_tail():
-    policy = LRUCachePolicy(16)
-    keys = [_key(i) for i in range(8)]
-    positions = {key: (i + 1) * 16 for i, key in enumerate(keys)}
-    ctx = ReqContext(req_id="producer")
-    for i, key in enumerate(keys):
-        policy.insert(key, _ready_chunk(i), None, ctx)
-
-    policy.on_request_access(keys, positions, ReqContext(req_id="reader"))
-
-    assert list(policy._indexes[False].tail) == list(reversed(keys))
-    assert not policy._indexes[False].sorted_ranks
-    _assert_index_invariant(policy)
-
-
 def test_lru_running_request_chunks_are_evicted_by_provisional_rank():
     policy = LRUCachePolicy(16)
     running_keys = [_key(i) for i in range(4)]
