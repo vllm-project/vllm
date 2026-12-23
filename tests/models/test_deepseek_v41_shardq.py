@@ -205,6 +205,18 @@ def test_spec_decode_sized_run_stays_head_sharded(tp_rank, any_step_size):
     assert dsv41_shardq.build_dsv41_shardq(cm, config, CPU) is None
 
 
+def test_spec_decode_extra_slots_use_the_shared_decode_boundary(tp_rank):
+    """Drafter extra slots are part of max_decode_query_len, so eligibility
+    must keep the same decode/prefill boundary as build_shardq_split."""
+    cm = _metadata([4096, 4096], [3, 4096])
+    config = _config(min_tokens=1024, topk=512, num_spec=1)
+    split = shardq.build_shardq_split(cm, config)
+    assert split is not None
+    assert split.num_decode_tokens == 3
+    assert dsv41_shardq.dsv41_shardq_eligible(cm, config, split)
+    assert dsv41_shardq.build_dsv41_shardq(cm, config, CPU) is not None
+
+
 def test_every_rank_takes_the_same_decision(tp_rank, any_step_size):
     """Ranks must agree: one rank staying head-sharded would leave the others
     waiting in the exchange.  The width check reads the shared query lengths,
@@ -299,6 +311,20 @@ class _FakeShardQAttn:
 class _FakeShardQLayer:
     def __init__(self, attn) -> None:
         self.attn = attn if isinstance(attn, _FakeShardQAttn) else _FakeShardQAttn(attn)
+
+
+def test_candidate_source_and_later_layers_do_not_enable_shardq():
+    """Candidate source/consumers keep the batch-order top-k layout."""
+    from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
+
+    for layer_id, expected in ((19, True), (20, False), (24, False)):
+        attn = SimpleNamespace(
+            shardq_capable=True,
+            candidate_source_layer=20,
+            layer_id=layer_id,
+        )
+        DeepseekV4FlashMLAAttention.set_shardq_enabled(attn, True)
+        assert attn.use_shardq is expected
 
 
 def test_finalize_shardq_allocates_once_when_enabled():
