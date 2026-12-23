@@ -11,7 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
-    _RequestEventContext,
+    RequestEventContext,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestOffloadState,
@@ -57,7 +57,7 @@ class GpuChunk:
     # the self-describing payload of an ON_OVERWRITE store. It outlives the
     # request. Not compared: two chunks with the same key hold the same data,
     # from any request.
-    req_context: _RequestEventContext | None = field(default=None, compare=False)
+    event_context: RequestEventContext | None = field(default=None, compare=False)
 
 
 class OverwriteMap:
@@ -412,7 +412,7 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
                 block_key(req, group_config, idx) if group_block_ids[idx] else None
                 for idx in block_idxs
             ),
-            req_context=self._events_tracker.request_event_context(req.request_id),
+            event_context=self._events_tracker.request_event_context(req.request_id),
         )
 
     def _build_overwrite_store_jobs(self, sink: StoreJobSink) -> None:
@@ -453,7 +453,7 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
             return
         for chunk, _ in accepted:
             self._events_tracker.record_lazy_store(
-                chunk.req_context,
+                chunk.event_context,
                 group_configs[chunk.config_idx],
                 chunk.chunk_idx,
                 chunk.key,
