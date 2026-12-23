@@ -30,6 +30,7 @@ from typing import NamedTuple
 import pytest
 import torch
 
+from vllm.models.common.ops.fused_eh_norm import fused_eh_norm
 from vllm.models.deepseek_v32.common import kernels as K
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
@@ -1132,7 +1133,7 @@ def test_fused_eh_norm(num_tokens: int, cfg: ModelConfig):
     ew = torch.randn(cfg.hidden, device=dev, dtype=torch.bfloat16)
     hw = torch.randn(cfg.hidden, device=dev, dtype=torch.bfloat16)
 
-    out = K.fused_eh_norm(pos, embeds, prev, ew, hw, EPS)
+    out = fused_eh_norm(pos, embeds, prev, ew, hw, EPS)
 
     masked = torch.where(pos.unsqueeze(-1) == 0, torch.zeros_like(embeds), embeds)
     ref = torch.cat([rms_norm(masked, ew), rms_norm(prev, hw)], dim=-1)

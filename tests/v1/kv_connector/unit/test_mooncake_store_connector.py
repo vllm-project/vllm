@@ -4,6 +4,7 @@
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -63,7 +64,12 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
-from .utils import create_scheduler, create_vllm_config, set_mtp_config
+from .utils import (
+    as_single_stage,
+    create_scheduler,
+    create_vllm_config,
+    set_mtp_config,
+)
 
 
 def _make_vllm_config():
@@ -102,7 +108,7 @@ def _make_kv_cache_config() -> KVCacheConfig:
     """Single-group full-attention KVCacheConfig — enough for the connector
     constructor's validate() pass."""
     spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -114,6 +120,7 @@ def _make_kv_cache_config() -> KVCacheConfig:
         ],
         kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
@@ -131,7 +138,7 @@ def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
         dtypes=(torch.float32,),
         enable_prefix_caching=enable_prefix_caching,
     )
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -140,6 +147,7 @@ def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
             make_kv_cache_group(["mamba"], mamba_spec),
         ],
     )
+    return as_single_stage(kv_cache_config)
 
 
 def test_validation_accepts_aligned_mamba_after_block_size_rewrite():
@@ -189,7 +197,10 @@ def _make_mamba_no_prefix_caching_kv_cache_config(
                 ),
             ),
         )
-    return KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_role_vllm_config(kv_role: str, enable_lookup: bool, save_decode_cache: bool):
@@ -310,11 +321,13 @@ def test_scheduler_role_initializes_store_scheduler_only():
     mock_worker.assert_not_called()
     assert connector.connector_scheduler is mock_scheduler.return_value
     assert connector.connector_worker is None
-    block_pool = MagicMock()
+    kv_cache_manager = MagicMock()
 
-    connector.bind_gpu_block_pool(block_pool)
+    connector.bind_kv_cache_manager(kv_cache_manager)
     assert isinstance(mock_scheduler.return_value, MagicMock)
-    mock_scheduler.return_value.bind_gpu_block_pool.assert_called_once_with(block_pool)
+    mock_scheduler.return_value.bind_kv_cache_manager.assert_called_once_with(
+        kv_cache_manager
+    )
 
 
 def test_scheduler_reports_mooncake_cache_source():
@@ -1463,7 +1476,11 @@ def test_finish_during_prefill_saves_only_completed_kv(
             config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
         )
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
-    connector.bind_gpu_block_pool(pool)
+    kv_mgr: Any = SimpleNamespace(
+        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
+        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
+    )
+    connector.bind_kv_cache_manager(kv_mgr)
     owned = pool.get_new_blocks(2)
     block_ids = ([b.block_id for b in owned],)
     init_none_hash(sha256)
@@ -1580,7 +1597,11 @@ def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
             kv_config,
         )
     pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
-    connector.bind_gpu_block_pool(pool)
+    kv_mgr: Any = SimpleNamespace(
+        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
+        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
+    )
+    connector.bind_kv_cache_manager(kv_mgr)
     owned = pool.get_new_blocks(3)
     block_ids = ([b.block_id for b in owned[:2]], [owned[2].block_id])
     init_none_hash(sha256)
