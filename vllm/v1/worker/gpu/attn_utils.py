@@ -154,8 +154,8 @@ def get_kv_cache_layer_configs(
             layer_config = customize_layer_config(
                 attn_module.get_attn_backend(), layer_config, layer_name
             )
-            layer_parallel = parallel_config.for_group(attn_module.parallel_group)
-            if use_dcp and layer_parallel.decode_context_parallel_size == 1:
+            group_config = parallel_config.for_group(attn_module.parallel_group)
+            if use_dcp and group_config.decode_context_parallel_size == 1:
                 spec = replace(layer_config.spec, dcp_sharded=False)
                 layer_config = replace(layer_config, spec=spec)
             if attn_module.is_draft_layer:

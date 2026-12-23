@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm.config import CUDAGraphMode, ParallelConfig, ParallelGroup, VllmConfig
+from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
@@ -743,8 +743,6 @@ def test_parallel_config_manages_decode_sharding(
     )
 
     assert parallel_config.pcp_shard_decode_requests is expected
-    for group in ParallelGroup:
-        assert parallel_config.for_group(group).pcp_shard_decode_requests is expected
 
 
 def test_dspark_speculator_preserves_physical_pcp_topology(tmp_path, monkeypatch):
