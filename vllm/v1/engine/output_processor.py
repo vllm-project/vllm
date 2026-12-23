@@ -838,14 +838,8 @@ class OutputProcessor:
                     )
                 continue
 
-            # A progress-only frame has no token, pooling or terminal event, so
-            # it must not count as one.
-            if (
-                engine_core_output.remaining_prefill_tokens is not None
-                and not engine_core_output.new_token_ids
-                and engine_core_output.pooling_output is None
-                and engine_core_output.finish_reason is None
-            ):
+            if engine_core_output.remaining_prefill_tokens is not None:
+                # Prefill progress only; carries no output.
                 continue
 
             # 1) Compute stats for this iteration.
