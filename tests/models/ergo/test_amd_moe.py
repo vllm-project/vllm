@@ -16,6 +16,7 @@ from safetensors.torch import load_file, save_file
 
 from tests.models.ergo.test_mega_moe import (
     ENGINE_ARGS,
+    MEAN_GAP,
     SAMPLING_PARAMS,
     _assert_close,
     _prompt_logprobs,
@@ -30,15 +31,35 @@ from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 
 
-def _on_gfx950() -> bool:
-    if not current_platform.is_rocm():
-        return False
-    from vllm.platforms.rocm import on_gfx950
+def _aiter_experts() -> tuple[str, str | None, dict] | None:
+    """This GPU's AITER MXFP4 experts for Ergo, their activation format and the
+    engine args both arms need."""
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
-    return on_gfx950()
+        if on_gfx950():
+            return "ErgoAiterMxfp4Experts", None, {}
+        if on_gfx1250():
+            # The default, ROCM_ATTN, raises a hardware exception on gfx1250.
+            return (
+                "AiterTritonMxfp4Mxfp8Experts",
+                "mxfp8",
+                {"attention_backend": "TRITON_ATTN"},
+            )
+    return None
 
 
-pytestmark = pytest.mark.skipif(not _on_gfx950(), reason="gfx950 ROCm only")
+AITER_EXPERTS = _aiter_experts()
+pytestmark = pytest.mark.skipif(
+    AITER_EXPERTS is None, reason="gfx950 or gfx1250 ROCm only"
+)
+
+# amd_kernels' fused EP and its replicated shared expert run only with gfx950's
+# AITER experts.
+gfx950_only = pytest.mark.skipif(
+    AITER_EXPERTS is None or AITER_EXPERTS[0] != "ErgoAiterMxfp4Experts",
+    reason="gfx950 ROCm only",
+)
 
 _FP4_GRID = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
@@ -92,15 +113,18 @@ def test_aiter_mxfp4_matches_triton_experts(
     prompts = [
         TokensPrompt(prompt_token_ids=p) for p in _write_mxfp4_grid_checkpoint(tmp_path)
     ]
+    assert AITER_EXPERTS is not None
+    aiter_experts, activation, device_args = AITER_EXPERTS
     arms = {
         "TritonExperts": dict(moe_backend="triton"),
-        "ErgoAiterMxfp4Experts": dict(
+        aiter_experts: dict(
             moe_backend="aiter",
             quantization="online",
-            quantization_config={"moe": {"weight": "mxfp4", "activation": None}},
+            quantization_config={"moe": {"weight": "mxfp4", "activation": activation}},
         ),
     }
     bf16_args = {k: v for k, v in ENGINE_ARGS.items() if "quantization" not in k}
+    bf16_args |= device_args
     outputs = {}
     for experts, args in arms.items():
         with vllm_runner(
@@ -114,7 +138,9 @@ def test_aiter_mxfp4_matches_triton_experts(
             outputs[experts] = _prompt_logprobs(
                 llm.llm.generate(prompts, SAMPLING_PARAMS)
             )
-    _assert_close(outputs["TritonExperts"], outputs["ErgoAiterMxfp4Experts"])
+    # MXFP8 activations alone move the BF16 Triton arm by a mean of 0.08-0.09.
+    mean_gap = MEAN_GAP if activation is None else 0.15
+    _assert_close(outputs["TritonExperts"], outputs[aiter_experts], mean_gap=mean_gap)
 
 
 def _dummy_vllm_config(
@@ -253,10 +279,13 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
         max_tokens=1, temperature=0.0, logprobs=0, detokenize=False
     )
     greedy = SamplingParams(max_tokens=4, temperature=0.0, logprobs=0, detokenize=False)
+    assert AITER_EXPERTS is not None
+    _, activation, device_args = AITER_EXPERTS
     args = {k: v for k, v in ENGINE_ARGS.items() if "quantization" not in k} | dict(
         moe_backend="aiter",
         quantization="online",
-        quantization_config={"moe": {"weight": "mxfp4", "activation": None}},
+        quantization_config={"moe": {"weight": "mxfp4", "activation": activation}},
+        **device_args,
     )
     graphs = dict(compilation_config={"cudagraph_capture_sizes": [len(prompts)]})
     outputs, first, decoded = {}, {}, {}
@@ -393,6 +422,7 @@ def test_sp_reduce_scatter_fp32_rounds_once(monkeypatch, tp_size: int, aiter: bo
     multi_process_parallel(monkeypatch, tp_size, 1, _sp_reduce_scatter_fp32_rank)
 
 
+@gfx950_only
 @pytest.mark.parametrize("num_rows", [64, 333])
 @_spawned
 def test_replicated_shared_expert_mxfp8_matches_bf16(monkeypatch, num_rows: int):
@@ -503,6 +533,7 @@ class FusedEpProbe:
 _FUSED_EP_PROMPT_LENS = (515, 8201)
 
 
+@gfx950_only
 @_spawned_multi_gpu_test(num_gpus=8)
 def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatch):
     """TP8 + EP on Ergo's MoE shape: sharded prefill with `amd_kernels` fused
