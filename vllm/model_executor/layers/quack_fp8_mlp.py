@@ -474,7 +474,7 @@ def _deepgemm_mlp(
     SiLU-and-mul in the form the pass matched (`silu_custom_op`: vLLM's
     `silu_and_mul` kernel, else the native form as Inductor compiles it)."""
     # Registers torch.ops.vllm.fp8_gemm_nt_op.
-    from vllm.model_executor.kernels.linear.scaled_mm import deep_gemm  # noqa: F401
+    from vllm.model_executor.kernels.linear.fp8 import deep_gemm  # noqa: F401
     from vllm.model_executor.layers.quantization.utils.fp8_utils import (
         per_token_group_quant_fp8_packed_for_deepgemm,
     )

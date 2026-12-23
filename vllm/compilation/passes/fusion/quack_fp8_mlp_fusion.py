@@ -23,12 +23,9 @@ import torch
 from torch._higher_order_ops.auto_functionalize import auto_functionalized
 
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 
 from ..vllm_inductor_pass import VllmFusionPatternMatcherPass, VllmPatternReplacement
 from .matcher_utils import MatcherSiluAndMul
-
-logger = init_logger(__name__)
 
 _FP8_MIN, _FP8_MAX = -448.0, 448.0
 
@@ -116,7 +113,7 @@ class QuackFp8MlpFusionPass(VllmFusionPatternMatcherPass):
     def __init__(self, config: VllmConfig) -> None:
         super().__init__(config, "quack_fp8_mlp_fusion_pass")
         # Registers torch.ops.vllm.quack_fp8_mlp and fp8_gemm_nt_op.
-        from vllm.model_executor.kernels.linear.scaled_mm import (
+        from vllm.model_executor.kernels.linear.fp8 import (
             deep_gemm,  # noqa: F401
         )
         from vllm.model_executor.layers import quack_fp8_mlp  # noqa: F401

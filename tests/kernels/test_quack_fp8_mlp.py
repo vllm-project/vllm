@@ -9,7 +9,7 @@ import gc
 import pytest
 import torch
 
-from vllm.model_executor.kernels.linear.scaled_mm import deep_gemm  # noqa: F401
+from vllm.model_executor.kernels.linear.fp8 import deep_gemm  # noqa: F401
 from vllm.model_executor.layers import quack_fp8_mlp as qm
 from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 
@@ -24,7 +24,7 @@ MS = [1, 7, 127, 128, 129, 255, 256, 300, 511, 512, 777, 2048]
 
 def _block_fp8(w: torch.Tensor):
     """Quantize like a block-FP8 checkpoint, then post-process like
-    DeepGemmFp8BlockScaledMMKernel does with UE8M0 on. Returns the FP8
+    DeepGemmFp8BlockLinearKernel does with UE8M0 on. Returns the FP8
     weight, the packed scales and the dequantized FP32 weight."""
     from vllm.model_executor.layers.quantization.utils.fp8_utils import (
         deepgemm_post_process_fp8_weight_block,
@@ -253,7 +253,7 @@ def test_weight_operand_is_built_once_and_shares_values():
 
 
 class _Kernel:
-    """Duck-types DeepGemmFp8BlockScaledMMKernel for the load hook."""
+    """Duck-types DeepGemmFp8BlockLinearKernel for the load hook."""
 
     use_deep_gemm_e8m0 = True
     is_deep_gemm_supported = True

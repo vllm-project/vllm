@@ -13,7 +13,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.model_executor.kernels.linear.scaled_mm import deep_gemm  # noqa: F401
+from vllm.model_executor.kernels.linear.fp8 import deep_gemm  # noqa: F401
 from vllm.model_executor.layers import quack_fp8_mlp
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.quack_fp8_mlp import quack_fp8_mlp_available
@@ -51,7 +51,7 @@ class _Owner:
 
 class Fp8Mlp(torch.nn.Module):
     """quant -> DeepGEMM gate_up -> SiLU-and-mul -> quant -> DeepGEMM down_proj,
-    as Fp8BlockScaledMMLinearKernel emits it."""
+    as Fp8BlockLinearKernel emits it."""
 
     def __init__(self, use_e8m0: bool = True, extra_use: bool = False):
         super().__init__()

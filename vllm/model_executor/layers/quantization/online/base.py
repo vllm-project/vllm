@@ -13,8 +13,8 @@ from vllm.config.quantization import (
     _ONLINE_SHORTHANDS,
     QuantizationConfigArgs,
     QuantSpec,
+    layer_target_spec_scope,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
 )
@@ -51,6 +51,8 @@ from vllm.model_executor.layers.quantization.online.int4 import (
 )
 from vllm.model_executor.layers.quantization.online.int8 import (
     Int8OnlineMoEMethod,
+    Int8PerChannelLMHeadMethod,
+    Int8PerGroup32LMHeadMethod,
 )
 from vllm.model_executor.layers.quantization.online.lm_head import (
     OnlineLMHeadMethodBase,
@@ -89,6 +91,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
     kInt4Static32,
     kInt4Static32Asym,
+    kInt8Static32Sym,
     kInt8StaticChannelSym,
     kLutBStatic,
     kMxfp4Static,
@@ -97,14 +100,13 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
-logger = init_logger(__name__)
-
 
 class OnlineQuantizationSource(StrEnum):
     """Supported online quantization configuration sources."""
 
     linear = "linear"  # LinearBase
     moe = "moe"  # RoutedExperts
+    lm_head = "lm_head"  # ParallelLMHead
     targets = "targets"
 
 
@@ -118,6 +120,8 @@ _ONLINE_LINEAR_METHODS: dict[QuantKey, type] = {
     kNvfp4Static: Nvfp4WeightOnlyOnlineLinearMethod,
     # lm_head only (`OnlineLMHeadMethodBase`).
     kInt4Static32Asym: Int4PerGroup32AsymLMHeadMethod,
+    kInt8StaticChannelSym: Int8PerChannelLMHeadMethod,
+    kInt8Static32Sym: Int8PerGroup32LMHeadMethod,
 }
 
 # Online linear methods validated with `QuantSpec.hadamard_size`.
@@ -226,16 +230,37 @@ class OnlineQuantizationConfig(QuantizationConfig):
         args: QuantizationConfigArgs,
     ) -> None:
         super().__init__()
-        if args.linear is None and args.moe is None and args.targets is None:
+        if args.targets is None and all(
+            spec is None for spec in (args.linear, args.moe, args.lm_head)
+        ):
             raise ValueError(
                 "OnlineQuantizationConfig requires at least one of "
-                "quantization_config.linear, quantization_config.moe, or "
-                "quantization_config.targets to be set."
+                "quantization_config.linear, moe, lm_head or targets to be set."
             )
         self.args = args
         self.ignored_layers: list[str] = args.ignore
         self.quantized_layers: dict[str, tuple[str, str, str | None]] = {}
+        # `targets` patterns that selected at least one layer. Unlike
+        # `quantized_layers`, this also counts layers that keep their checkpoint
+        # weights, e.g. under an activation-only target.
+        self.matched_target_patterns: set[str] = set()
         self.online_quantization_time = 0.0
+
+    @property
+    def unmatched_selections(self) -> list[str]:
+        """`quantization_config.targets` patterns that selected no layer, in
+        config order, or `lm_head` if that field quantized no layer. Only
+        meaningful once every layer of the model is built."""
+        if self.args.lm_head is not None and all(
+            source != OnlineQuantizationSource.lm_head
+            for source, _, _ in self.quantized_layers.values()
+        ):
+            return ["lm_head"]
+        return [
+            pattern
+            for pattern in self.args.targets or ()
+            if pattern not in self.matched_target_patterns
+        ]
 
     @property
     def quantized_layer_summaries(self) -> list[str]:
@@ -323,8 +348,8 @@ class OnlineQuantizationConfig(QuantizationConfig):
             layer_cls, ParallelLMHead
         ):
             raise ValueError(
-                f"weight={spec.weight} quantizes only the lm_head: select it "
-                "with a quantization_config.targets pattern naming the "
+                f"weight={spec.weight} quantizes only the lm_head: set it in "
+                "quantization_config.lm_head or a targets pattern naming the "
                 f"lm_head, not for {layer_cls.__name__} layers."
             )
         # TODO: InputHadamardLinearMethod is format-agnostic; allow the
@@ -365,7 +390,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 return None
             source, quant_key_str, target_pattern, quant_spec, table = resolved_pattern
         else:
-            if issubclass(layer_cls, LinearBase):
+            if issubclass(layer_cls, ParallelLMHead):
+                source = OnlineQuantizationSource.lm_head
+                quant_spec = self.args.lm_head
+                table = _ONLINE_LINEAR_METHODS
+            elif issubclass(layer_cls, LinearBase):
                 source = OnlineQuantizationSource.linear
                 quant_spec = self.args.linear
                 table = _ONLINE_LINEAR_METHODS
@@ -398,8 +427,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
             # 128-aligned shards, neither validated on a padded, sharded vocab.
             raise NotImplementedError(
                 f"{prefix}: {quant_method_cls.__name__} does not support the "
-                "lm_head, use `fp8_per_channel` (or `fp8_per_channel_static` "
-                "with `activation: null`) or `int4_per_group_32_asym`."
+                "lm_head (not validated on its padded, sharded vocab), use "
+                "`fp8_per_channel` (or `fp8_per_channel_static` "
+                "with `activation: null`), `nvfp4_weight_only`, "
+                "`int4_per_group_32_asym`, `int8_per_channel_static` or "
+                "`int8_per_group_32`."
             )
         explicit = "activation" in quant_spec.fields_set
         quant_spec = QuantSpec(
@@ -464,6 +496,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 f"one target."
             )
         target_pattern = matches[0]
+        self.matched_target_patterns.add(target_pattern)
         target = self.args.targets[target_pattern]
         if isinstance(target, str):
             shorthand = _ONLINE_SHORTHANDS[target]
@@ -500,10 +533,27 @@ class OnlineQuantizationConfig(QuantizationConfig):
             table,
         )
 
+    def get_activation_override(
+        self, layer_cls: type[torch.nn.Module], prefix: str
+    ) -> QuantSpec | None:
+        """Return this layer's explicit activation override, including `null`."""
+        if self.args.targets is not None:
+            matched = self._resolve_targets_quant_method_metadata(prefix, layer_cls)
+            spec = matched[3] if matched is not None else None
+        elif issubclass(layer_cls, RoutedExperts):
+            spec = self.args.moe
+        elif issubclass(layer_cls, ParallelLMHead):
+            spec = self.args.lm_head
+        elif issubclass(layer_cls, LinearBase):
+            spec = self.args.linear
+        else:
+            return None
+        return spec if spec is not None and "activation" in spec.fields_set else None
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
-        # `targets` takes precedence over `moe` and `linear` and is exclusive.
+        # `targets` is exclusive with `linear`, `moe` and `lm_head`.
         resolved = self.resolve_quant_method_cls(type(layer), prefix)
         if resolved is not None:
             source, quant_key_str, target_pattern, quant_spec, quant_method_cls = (
@@ -524,21 +574,33 @@ class OnlineQuantizationConfig(QuantizationConfig):
                         "VLLM_RELOAD_MODE=direct"
                     )
                 return method
-            kwargs = {}
+            kwargs: dict[str, Any] = {}
             if quant_method_cls.accepts_activation_override:
                 kwargs["activation_quant_key"] = quant_spec.activation
             if isinstance(layer, RoutedExperts):
                 assert issubclass(quant_method_cls, OnlineMoEMethodBase)
+                if quant_method_cls is Mxfp4OnlineMoEMethod:
+                    # The normalized spec also marks an inferred default explicit.
+                    override = self.get_activation_override(type(layer), prefix)
+                    with layer_target_spec_scope(override):
+                        return quant_method_cls(moe=layer.moe_config, **kwargs)
                 return quant_method_cls(moe=layer.moe_config, **kwargs)
 
             assert issubclass(quant_method_cls, OnlineLinearBase)
+            if quant_method_cls is Mxfp4OnlineLinearMethod:
+                # The normalized spec also marks an inferred default explicit.
+                override = self.get_activation_override(type(layer), prefix)
+                with layer_target_spec_scope(override):
+                    linear_method = quant_method_cls(**kwargs)
+            else:
+                linear_method = quant_method_cls(**kwargs)
             if quant_spec.hadamard_size is not None:
                 return InputHadamardLinearMethod(
-                    quant_method_cls(**kwargs),
+                    linear_method,
                     quant_spec.hadamard_size,
                     rotate_weight=True,
                 )
-            return quant_method_cls(**kwargs)
+            return linear_method
 
         if isinstance(layer, LinearBase):
             return UnquantizedLinearMethod()
