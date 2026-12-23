@@ -1984,6 +1984,16 @@ class TieringOffloadingManager(OffloadingManager):
         return RequestOffloadingContext(policy=policy)
 
     @override
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        for tier in self.secondary_tiers:
+            tier.on_request_keys(keys, positions, req_context)
+
+    @override
     def on_request_finished(
         self,
         req_context: ReqContext,

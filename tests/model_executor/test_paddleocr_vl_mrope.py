@@ -8,7 +8,7 @@ from transformers import SiglipVisionConfig
 
 from vllm.model_executor.models.paddleocr_vl import (
     PaddleOCRVLForConditionalGeneration,
-    SiglipEncoder,
+    SiglipVisionTransformer,
 )
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -221,7 +221,8 @@ def test_paddleocr_vision_rope(default_vllm_config, dist_init):
     torch.manual_seed(831)
     config = SiglipVisionConfig(hidden_size=864, num_hidden_layers=1)
     with torch.device(current_platform.device_type):
-        encoder = SiglipEncoder(config)
+        vision = SiglipVisionTransformer(config)
+        encoder = vision.encoder
         hidden = torch.randn(1, 16, config.hidden_size)
     for param in encoder.parameters():
         param.uniform_(-0.03, 0.03)
@@ -232,11 +233,19 @@ def test_paddleocr_vision_rope(default_vllm_config, dist_init):
     inputs = []
     attn = encoder.layers[0].self_attn.attn
     attn.register_forward_pre_hook(lambda m, a, kw: inputs.append(kw), with_kwargs=True)
-    offsets = torch.tensor([0, 8, 16], dtype=torch.int32)
-    grids = [(1, 2, 4), (1, 4, 2)]
+    metadata = vision.prepare_encoder_metadata([(1, 2, 4), (1, 4, 2)])
+
+    def run_encoder():
+        encoder(
+            hidden,
+            cu_seqlens=metadata["cu_seqlens"],
+            rotary_pos_emb=metadata["rotary_pos_emb"],
+            max_seqlen=metadata["max_seqlen"],
+        )
+
     with torch.enable_grad():
-        encoder(hidden, offsets, grids)
-    encoder(hidden, offsets, grids)
+        run_encoder()
+    run_encoder()
     ref, actual = inputs
     assert torch.equal(actual["value"], ref["value"])
     for key in ("query", "key"):
