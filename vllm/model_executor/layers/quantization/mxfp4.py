@@ -1037,7 +1037,10 @@ class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
 
     @property
     def supports_eplb(self) -> bool:
-        return self.mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS
+        return self.mxfp4_backend in (
+            *FLASHINFER_MOE_EP_MXFP4_BACKENDS,
+            Mxfp4MoeBackend.MARLIN,
+        )
 
     def create_weights(self, layer: RoutedExperts, *args, **kwargs):
         super().create_weights(layer, *args, **kwargs)

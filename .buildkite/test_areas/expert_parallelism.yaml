@@ -54,9 +54,13 @@ steps:
   - vllm/distributed/eplb
   - vllm/v1/worker/gpu_worker.py
   - tests/distributed/test_eplb_execute.py
+  - tests/distributed/test_eplb_quant_scale_consistency.py
+  - vllm/model_executor/layers/quantization/mxfp4.py
+  - vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a4_nvfp4.py
   commands:
   - pytest -v -s tests/distributed/test_eplb_execute.py
   - pytest -v -s tests/distributed/test_eplb_spec_decode.py
+  - pytest -v -s tests/distributed/test_eplb_quant_scale_consistency.py -k marlin
   mirror:
     amd:
       automatic_shard: true
@@ -68,6 +72,9 @@ steps:
       timeout_in_minutes: 35
       depends_on:
       - image-build-amd
+      commands:
+      - pytest -v -s tests/distributed/test_eplb_execute.py
+      - pytest -v -s tests/distributed/test_eplb_spec_decode.py
       source_file_dependencies:
       - vllm/distributed/eplb
       - vllm/v1/worker/gpu_worker.py

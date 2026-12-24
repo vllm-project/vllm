@@ -14,18 +14,37 @@ indistinguishable from loading a checkpoint with permuted experts.
 
 import pytest
 import torch
+from transformers import MixtralConfig
 
-from vllm.config import VllmConfig, set_current_vllm_config
+from tests.config_utils import create_test_vllm_config
+from vllm.config import (
+    EPLBConfig,
+    KernelConfig,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
+from vllm.distributed import ensure_model_parallel_initialized, get_ep_group
+from vllm.distributed.eplb.eplb_communicator import create_eplb_communicator
+from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
+from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     RoutingMethodType,
 )
+from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
+from vllm.model_executor.layers.quantization.compressed_tensors import (
+    compressed_tensors,
+)
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
     CompressedTensorsW4A4Nvfp4MoEMethod,
 )
 from vllm.platforms import current_platform
+from vllm.v1.worker.workspace import init_workspace_manager
+
+from .eplb_utils import distributed_run, set_env_vars_and_device
 
 EPLB_NVFP4_BACKENDS = ["flashinfer_cutedsl", "flashinfer_trtllm"]
 
@@ -252,6 +271,134 @@ def test_nvfp4_eplb_rearrangement_matches_reload(backend: str) -> None:
             assert (actual is None) == (expected is None), name
             if actual is not None:
                 _assert_tensors_equal(actual, expected, f"quant_config.{name}")
+
+
+def _test_marlin_eplb(env, world_size: int, quantization: str) -> None:
+    set_env_vars_and_device(env)
+    rank = torch.distributed.get_rank()
+    device = torch.device(f"cuda:{rank}")
+    init_workspace_manager(device)
+    config = create_test_vllm_config(
+        MixtralConfig(
+            architectures=["MixtralForCausalLM"],
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            num_local_experts=8,
+            vocab_size=128,
+            max_position_embeddings=128,
+        ),
+        parallel_config=ParallelConfig(
+            data_parallel_size=world_size,
+            enable_expert_parallel=True,
+            enable_eplb=True,
+            eplb_config=EPLBConfig(num_redundant_experts=0),
+            all2all_backend="allgather_reducescatter",
+        ),
+        kernel_config=KernelConfig(moe_backend="marlin"),
+    )
+    weights = dict(
+        num_bits=4,
+        type="float",
+        strategy="group" if quantization == "mxfp4" else "tensor_group",
+        group_size=32 if quantization == "mxfp4" else 16,
+        symmetric=True,
+        dynamic=False,
+    )
+    quant_config = compressed_tensors.CompressedTensorsConfig.from_config(
+        {
+            "format": f"{quantization}-pack-quantized",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": weights,
+                    "input_activations": (
+                        weights | {"dynamic": "local"}
+                        if quantization == "nvfp4"
+                        else None
+                    ),
+                }
+            },
+        }
+    )
+    with set_current_vllm_config(config):
+        ensure_model_parallel_initialized(1, 1)
+        layer = FusedMoEFactory(
+            num_experts=8,
+            top_k=1,
+            hidden_size=128,
+            intermediate_size=256,
+            params_dtype=torch.bfloat16,
+            enable_eplb=True,
+            quant_config=quant_config,
+            prefix="model.layers.0.mlp.experts",
+        ).to(device)
+        experts = layer.routed_experts
+        generator = torch.Generator(device=device).manual_seed(1234)
+        with torch.no_grad():
+            for name, param in experts.named_parameters():
+                shape = (8, *param.shape[1:])
+                if param.dtype == torch.uint8 and "weight_scale" not in name:
+                    value = torch.randint(
+                        0, 256, shape, device=device, generator=generator
+                    ).to(param.dtype)
+                else:
+                    value = torch.arange(1, 9, device=device).reshape(
+                        8, *([1] * (param.ndim - 1))
+                    )
+                    value = value + 123 if param.dtype == torch.uint8 else value / 8
+                    value = value.expand(shape).to(param.dtype)
+                param.copy_(value.chunk(world_size)[rank])
+        experts.quant_method.process_weights_after_loading(experts)
+        state = layer.eplb_state
+        assert state is not None
+        state.should_record_tensor = torch.zeros((), dtype=torch.bool, device=device)
+        state.num_unpadded_tokens_tensors = [
+            torch.tensor(16, dtype=torch.int32, device=device)
+        ]
+        initial = torch.arange(8).reshape(1, 8)
+        load = torch.zeros((1, 8), dtype=torch.int32, device=device)
+        replicas = torch.ones((1, 8), dtype=torch.int32, device=device)
+        layer.set_eplb_state(0, load, initial.reshape(1, 8, 1).to(device), replicas)
+        hidden = torch.randn((16, 128), device=device, dtype=torch.bfloat16) / 16
+        scores = torch.full((16, 8), -10.0, device=device)
+        scores.scatter_(1, torch.arange(16, device=device).remainder(8)[:, None], 10.0)
+
+        def forward():
+            with set_forward_context(
+                {},
+                num_tokens=16,
+                num_tokens_across_dp=torch.tensor([16] * world_size),
+                vllm_config=config,
+            ):
+                return layer(hidden, scores)
+
+        before = forward()
+        assert torch.isfinite(before).all()
+        tensors = [
+            w.view(torch.uint8) if w.element_size() == 1 else w
+            for w in experts.get_expert_weights()
+        ]
+        buffer = [torch.empty_like(w) for w in tensors]
+        communicator = create_eplb_communicator(
+            get_ep_group(), "torch_nccl", [tensors], buffer
+        )
+        shuffled = initial.roll(4, dims=1)
+        rearrange_expert_weights_inplace(
+            initial, shuffled, [tensors], buffer, get_ep_group().cpu_group, communicator
+        )
+        logical_map = shuffled.argsort().reshape(1, 8, 1).to(device)
+        layer.set_eplb_state(0, load, logical_map, replicas)
+        torch.testing.assert_close(forward(), before, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("quantization", ["mxfp4", "nvfp4"])
+def test_marlin_eplb_preserves_outputs_after_cross_rank_migration(
+    quantization: str,
+) -> None:
+    distributed_run(_test_marlin_eplb, 2, quantization)
 
 
 def test_fp8_per_tensor_alphas_registered_and_aliased() -> None:
