@@ -1119,3 +1119,166 @@ class TestChatCompletionStreamToV2:
             "token_ids": [40],
             "logprobs": [-0.4],
         }
+
+    @pytest.mark.asyncio
+    async def test_logprobs_split_when_reasoning_and_tool_calls_share_a_chunk(self):
+        serving = _serving(is_reasoning_model=True)
+        items = [
+            _make_chunk(role="assistant"),
+            _make_chunk(
+                reasoning="plan",
+                tool_calls=[
+                    {
+                        "index": 0,
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "foo", "arguments": '{"x":42}'},
+                    }
+                ],
+                logprobs=[
+                    ("<|START_THINKING|>", -0.01),
+                    ("plan", -0.1),
+                    ("<|END_THINKING|>", -0.02),
+                    ("<|START_ACTION|>", -0.03),
+                    ("foo", -0.2),
+                    ('{"x":42}', -0.3),
+                ],
+                token_ids=[10, 11, 12, 13, 14, 15],
+            ),
+            _make_chunk(omit_choices=True),
+        ]
+
+        frames = await _drain(serving, items)
+        events = [_parse_event(frame) for frame in frames[:-1]]
+        content_deltas = [ev for ev in events if ev["type"] == "content-delta"]
+        tool_starts = [ev for ev in events if ev["type"] == "tool-call-start"]
+
+        assert len(content_deltas) == 1
+        assert content_deltas[0]["delta"]["message"]["content"]["thinking"] == "plan"
+        assert content_deltas[0]["logprobs"] == {
+            "text": "plan",
+            "token_ids": [10, 11],
+            "logprobs": [-0.01, -0.1],
+        }
+        assert len(tool_starts) == 1
+        assert "logprobs" not in tool_starts[0]
+
+    @pytest.mark.asyncio
+    async def test_logprobs_reasoning_and_tool_calls_without_markers(self):
+        # No boundary marker in the token texts: everything buffered is
+        # attributed to the thinking event rather than silently dropped.
+        serving = _serving(is_reasoning_model=True)
+        items = [
+            _make_chunk(role="assistant"),
+            _make_chunk(
+                reasoning="plan",
+                tool_calls=[
+                    {
+                        "index": 0,
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "foo", "arguments": "{}"},
+                    }
+                ],
+                logprobs=[("plan", -0.1), ("foo", -0.2)],
+                token_ids=[11, 12],
+            ),
+            _make_chunk(omit_choices=True),
+        ]
+
+        frames = await _drain(serving, items)
+        deltas = [
+            ev
+            for ev in (_parse_event(f) for f in frames[:-1])
+            if ev["type"] == "content-delta"
+        ]
+        assert len(deltas) == 1
+        assert deltas[0]["logprobs"]["token_ids"] == [11, 12]
+
+    @pytest.mark.asyncio
+    async def test_logprobs_split_reasoning_content_and_tool_calls_in_one_chunk(self):
+        serving = _serving(is_reasoning_model=True)
+        items = [
+            _make_chunk(role="assistant"),
+            _make_chunk(
+                reasoning="plan",
+                content="checking",
+                tool_calls=[
+                    {
+                        "index": 0,
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "foo", "arguments": '{"x":42}'},
+                    }
+                ],
+                logprobs=[
+                    ("<|START_THINKING|>", -0.01),
+                    ("plan", -0.1),
+                    ("<|END_THINKING|>", -0.02),
+                    ("checking", -0.15),
+                    ("<|START_ACTION|>", -0.03),
+                    ("foo", -0.2),
+                ],
+                token_ids=[10, 11, 12, 13, 14, 15],
+            ),
+            _make_chunk(omit_choices=True),
+        ]
+
+        frames = await _drain(serving, items)
+        deltas = [
+            ev
+            for ev in (_parse_event(f) for f in frames[:-1])
+            if ev["type"] == "content-delta"
+        ]
+        assert len(deltas) == 2
+        assert deltas[0]["logprobs"] == {
+            "text": "plan",
+            "token_ids": [10, 11],
+            "logprobs": [-0.01, -0.1],
+        }
+        assert deltas[1]["logprobs"] == {
+            "text": "checking",
+            "token_ids": [12, 13],
+            "logprobs": [-0.02, -0.15],
+        }
+
+    @pytest.mark.asyncio
+    async def test_logprobs_split_when_content_and_tool_calls_share_a_chunk(self):
+        serving = _serving(is_reasoning_model=True)
+        items = [
+            _make_chunk(role="assistant"),
+            _make_chunk(
+                content="checking",
+                tool_calls=[
+                    {
+                        "index": 0,
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "foo", "arguments": '{"x":42}'},
+                    }
+                ],
+                logprobs=[
+                    ("checking", -0.15),
+                    ("<|START_ACTION|>", -0.03),
+                    ("foo", -0.2),
+                    ('{"x":42}', -0.3),
+                ],
+                token_ids=[20, 21, 22, 23],
+            ),
+            _make_chunk(omit_choices=True),
+        ]
+
+        frames = await _drain(serving, items)
+        events = [_parse_event(frame) for frame in frames[:-1]]
+        content_deltas = [ev for ev in events if ev["type"] == "content-delta"]
+        tool_starts = [ev for ev in events if ev["type"] == "tool-call-start"]
+
+        assert len(content_deltas) == 1
+        assert content_deltas[0]["delta"]["message"]["content"]["text"] == "checking"
+        assert content_deltas[0]["logprobs"] == {
+            "text": "checking",
+            "token_ids": [20],
+            "logprobs": [-0.15],
+        }
+        assert len(tool_starts) == 1
+        assert "logprobs" not in tool_starts[0]
