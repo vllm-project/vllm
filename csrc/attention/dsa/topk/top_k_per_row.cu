@@ -4,7 +4,9 @@
 
 #include <torch/csrc/stable/macros.h>
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
 
 #ifndef USE_ROCM
   #include <cub/cub.cuh>
@@ -14,16 +16,47 @@
 
 namespace vllm {
 
+static inline __device__ uint32_t rawFloatBits(float x) {
+#ifdef USE_ROCM
+  return __float_as_uint(x);
+#else
+  uint32_t bits;
+  asm("mov.b32 %0, %1;" : "=r"(bits) : "f"(x));
+  return bits;
+#endif
+}
+
+static inline __device__ bool isNaNBits(uint32_t bits) {
+  return (bits & 0x7fffffffu) > 0x7f800000u;
+}
+
+// Total-order top-k key where smaller keys rank higher:
+// all NaNs (0) < +inf (0x007fffff) < finite < -inf (0xff800000).
+static inline __device__ uint32_t floatToOrderedKey(float x) {
+  const uint32_t bits = rawFloatBits(x);
+  if (isNaNBits(bits)) {
+    return 0u;
+  }
+  return (bits & 0x80000000u) ? bits : (~bits & 0x7fffffffu);
+}
+
+static inline __device__ float canonicalizeNaN(float x) {
+  const uint32_t bits = rawFloatBits(x);
+  return isNaNBits(bits) ? __uint_as_float(0x7fffffffu) : x;
+}
+
 template <int step>
 static inline __device__ uint32_t extractBinIdx(float x) {
   if constexpr (step == 0) {
+    if (isNaNBits(rawFloatBits(x))) {
+      return 0u;
+    }
     __half hx = __float2half(x);
     uint16_t bits = __half_as_ushort(hx);
     bits = (bits & 0x8000) ? bits : ~bits & 0x7fff;
     return bits >> 5;
   } else {
-    uint32_t bits = __float_as_uint(x);
-    bits = (bits & 0x80000000) ? bits : ~bits & 0x7fffffff;
+    const uint32_t bits = floatToOrderedKey(x);
 
     if constexpr (step == 1) {
       return bits >> 21;
@@ -40,8 +73,7 @@ static inline __device__ bool isPartialMatch(float x, uint32_t pattern) {
   if constexpr (shift == 0) {
     return true;
   }
-  uint32_t bits = __float_as_uint(x);
-  bits = (bits & 0x80000000) ? bits : ~bits & 0x7fffffff;
+  const uint32_t bits = floatToOrderedKey(x);
   return (bits ^ pattern) >> shift == 0;
 }
 
@@ -125,7 +157,7 @@ __device__ bool processHistogramStep(
     const int* indices, const float* logits, int rowEnd, uint32_t& logitPattern,
     int& thresholdBinIdx, SmemOutputType& smemOutput, int* smemThresholdBinIdx,
     int* smemFinalDstIdx, int* smemFinalBinSize, int* smemFoundTopKValues,
-    SmemFinalType& smemFinal, int stride1, int rowStart, int topK) {
+    SmemFinalType& smemFinal, int64_t stride1, int rowStart, int topK) {
   // Clear the histogram.
 #pragma unroll
   for (int idx = threadIdx.x; idx < kNumBins; idx += kNumThreadsPerBlock) {
@@ -162,10 +194,11 @@ __device__ bool processHistogramStep(
     vectorized_process(threadIdx.x, kNumThreadsPerBlock, logits + rowStart,
                        rowEnd - rowStart, distributeToBins);
   } else {
-    for (int idx = rowStart + threadIdx.x; idx < rowEnd;
-         idx += kNumThreadsPerBlock) {
-      float logit = logits[idx * stride1];
-      distributeToBins(logit, idx);
+    const int rowLen = rowEnd - rowStart;
+    for (int localIdx = threadIdx.x; localIdx < rowLen;
+         localIdx += kNumThreadsPerBlock) {
+      float logit = logits[static_cast<int64_t>(rowStart + localIdx) * stride1];
+      distributeToBins(logit, localIdx);
     }
   }
   if constexpr (useTopK512Optimization) {
@@ -233,13 +266,13 @@ __device__ bool processHistogramStep(
   // Resolve a -inf cutoff with exact tie emission, keeping sort padding out.
   const bool finalBinFits =
       smemFinalBinSize[0] <= kNumFinalItems &&
-      !(useTopK512Optimization && step < 3 &&
-        isPartialMatch<patternShift>(-INFINITY, logitPattern) &&
-        thresholdBinIdx == extractBinIdx<step>(-INFINITY));
+      !(step < 3 && isPartialMatch<patternShift>(-INFINITY, logitPattern) &&
+        thresholdBinIdx == static_cast<int>(extractBinIdx<step>(-INFINITY)));
 
   auto processBins = [&](float logit, int idx) {
     if (isPartialMatch<patternShift>(logit, logitPattern)) {
       uint32_t binIdx = extractBinIdx<step>(logit);
+      const float cleanLogit = canonicalizeNaN(logit);
       // Only write elements with binIdx < thresholdBinIdx when:
       // 1. This is step 0 and the threshold bin is small enough (no step 1)
       // 2. This is step >= 1 (where pattern matching filters correctly)
@@ -253,7 +286,7 @@ __device__ bool processHistogramStep(
           smemOutput[dstIdx] = indices[idx];
         } else if constexpr (multipleBlocksPerRow) {
           smemOutput[dstIdx] = idx + rowStart;
-          reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = logit;
+          reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = cleanLogit;
         } else {
           smemOutput[dstIdx] = idx;
         }
@@ -262,7 +295,7 @@ __device__ bool processHistogramStep(
         // Only fill the final items for sorting if the threshold bin fits
         if (binIdx == thresholdBinIdx && finalBinFits) {
           int dstIdx = atomicAdd(&smemFinalDstIdx[0], 1);
-          smemFinal.items.logits[dstIdx] = logit;
+          smemFinal.items.logits[dstIdx] = cleanLogit;
           if constexpr (mergeBlocks) {
             smemFinal.items.indices[dstIdx] = indices[idx];
           } else if constexpr (multipleBlocksPerRow) {
@@ -280,7 +313,7 @@ __device__ bool processHistogramStep(
               smemOutput[dstIdx] = indices[idx];
             } else if constexpr (multipleBlocksPerRow) {
               smemOutput[dstIdx] = idx + rowStart;
-              reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = logit;
+              reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = cleanLogit;
             } else {
               smemOutput[dstIdx] = idx;
             }
@@ -294,10 +327,13 @@ __device__ bool processHistogramStep(
     vectorized_process(threadIdx.x, kNumThreadsPerBlock, logits + rowStart,
                        rowEnd - rowStart, processBins);
   } else {
-    for (int idx = rowStart + threadIdx.x; idx < rowEnd;
-         idx += kNumThreadsPerBlock) {
-      float logit = logits[idx * stride1];
-      processBins(logit, idx);
+    // Pass segment-local index matching vectorized_process so
+    // multipleBlocksPerRow adds rowStart exactly once.
+    const int rowLen = rowEnd - rowStart;
+    for (int localIdx = threadIdx.x; localIdx < rowLen;
+         localIdx += kNumThreadsPerBlock) {
+      float logit = logits[static_cast<int64_t>(rowStart + localIdx) * stride1];
+      processBins(logit, localIdx);
     }
   }
 
@@ -320,7 +356,8 @@ template <int kNumThreadsPerBlock, int kNumBins, bool useRadixSort,
           typename IndexMap = ColumnIndex>
 static __device__ void topKPerRowJob(const int* indices, const float* logits,
                                      int rowStart, int rowEnd, int* outIndices,
-                                     float* outLogits, int stride1, int topK,
+                                     float* outLogits, int64_t stride1,
+                                     int topK,
                                      IndexMap indexMap = IndexMap{}) {
   static_assert(!deviceLengthAware || multipleBlocksPerRow != mergeBlocks);
   static_assert(!useTopK512Optimization || kNumThreadsPerBlock == 1024);
@@ -382,7 +419,8 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
          rowIt += kNumThreadsPerBlock) {
       if constexpr (multipleBlocksPerRow) {
         outIndices[rowIt] = rowIt + rowStart;
-        outLogits[rowIt] = logits[rowIt + rowStart];
+        outLogits[rowIt] = canonicalizeNaN(
+            logits[static_cast<int64_t>(rowIt + rowStart) * stride1]);
       } else {
         outIndices[rowIt] = indexMap(rowIt);
       }
@@ -391,7 +429,7 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
          rowIt += kNumThreadsPerBlock) {
       outIndices[rowIt] = -1;
       if constexpr (multipleBlocksPerRow) {
-        outLogits[rowIt] = useTopK512Optimization ? -INFINITY : -FLT_MAX;
+        outLogits[rowIt] = -INFINITY;
       }
     }
 
@@ -452,15 +490,17 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
     // sort the final items The logits of the elements to be sorted in the final
     // pass.
     auto insertionSort = [&]() {
-      // Sorting with insertion sort
+      // Sort using total-order keys so NaNs rank deterministically above +inf
+      // without index collisions.
       auto baseIdx = smemFoundTopKValues[0];
       for (int i = threadIdx.x; i < smemFinalDstIdx[0];
            i += kNumThreadsPerBlock) {
         int outIndex = 0;
-        auto logit = smemFinal.items.logits[i];
+        const uint32_t key = floatToOrderedKey(smemFinal.items.logits[i]);
         for (int j = 0; j < smemFinalDstIdx[0]; j++) {
-          auto otherLogit = smemFinal.items.logits[j];
-          if (logit < otherLogit || (logit == otherLogit && i < j)) {
+          const uint32_t otherKey =
+              floatToOrderedKey(smemFinal.items.logits[j]);
+          if (key > otherKey || (key == otherKey && i < j)) {
             outIndex++;
           }
         }
@@ -485,8 +525,8 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
 
 #pragma unroll
         for (int ii = 0; ii < kNumFinalItemsPerThread; ++ii) {
-          finalLogits[ii] = useTopK512Optimization ? -INFINITY : -FLT_MAX;
-          if constexpr (useTopK512Optimization) finalIndices[ii] = -1;
+          finalLogits[ii] = -INFINITY;
+          finalIndices[ii] = -1;
         }
 
         // Read the elements from SMEM.
@@ -534,13 +574,7 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
       outIndices[i] = smemOutput[i];
       outLogits[i] = reinterpret_cast<float*>(smemOutput + topK)[i];
     } else {
-      if (stride1 == 1) {
-        // stride1 == 1 will use vectorized_process, which indexes already skip
-        // the rowStart.
-        outIndices[i] = indexMap(smemOutput[i]);
-      } else {
-        outIndices[i] = indexMap(smemOutput[i] - rowStart);
-      }
+      outIndices[i] = indexMap(smemOutput[i]);
     }
   }
 }
@@ -548,7 +582,7 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
 template <int kNumThreadsPerBlock, bool useRadixSort>
 static __global__ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowPrefill(
     const float* logits, const int* rowStarts, const int* rowEnds,
-    int* outIndices, int stride0, int stride1, const int topK,
+    int* outIndices, int64_t stride0, int64_t stride1, const int topK,
     const int offsetIndex) {
   // The number of bins in the histogram.
   static constexpr int kNumBins = 2048;
@@ -571,10 +605,11 @@ static __global__ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowPrefill(
 template <int kNumThreadsPerBlock, bool useRadixSort,
           bool multipleBlocksPerRow = false, bool mergeBlocks = false>
 static __global__ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecode(
-    const float* logits, const int* seqLens, int* outIndices, int stride0,
-    int stride1, const int topK, int next_n, int seqLensIs2D = 0,
-    float* outLogits = nullptr, const int numBlocksToMerge = 0,
-    const int* indices = nullptr, int* rowOutIndices = nullptr) {
+    const float* logits, const int* seqLens, int* outIndices, int64_t stride0,
+    int64_t stride1, const int topK, int next_n, int maxRowLen,
+    int seqLensIs2D = 0, float* outLogits = nullptr,
+    const int numBlocksToMerge = 0, const int* indices = nullptr,
+    int* rowOutIndices = nullptr) {
   // The number of bins in the histogram.
   static constexpr int kNumBins = 2048;
 
@@ -593,6 +628,7 @@ static __global__ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecode(
   int seq_len = seqLensIs2D ? seqLens[rowIdx] : seqLens[batch_idx];
   int rowEnd =
       seqLensIs2D ? max(0, seq_len) : max(0, seq_len - next_n + next_n_idx + 1);
+  rowEnd = min(rowEnd, maxRowLen);
 
   // Local pointers to this block
   if constexpr (!multipleBlocksPerRow && !mergeBlocks) {
@@ -600,21 +636,27 @@ static __global__ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecode(
   } else if constexpr (multipleBlocksPerRow) {
     outLogits +=
         static_cast<int64_t>(rowIdx) * gridDim.y * topK + blockIdx.y * topK;
-    if (rowEnd <= topK) {
-      // Split blocks would pad to k with -FLT_MAX, which serializes the merge.
-      // Block 0 writes the row's indices to the output instead.
+    const int activeBlocks =
+        min(static_cast<int>(gridDim.y), max(1, rowEnd / topK));
+    if (activeBlocks == 1) {
+      // Fewer than 2 * topK elements: avoid sentinel padding in split buffers
+      // and let block 0 write the row's output directly.
       if (blockIdx.y > 0) return;
       outIndices = rowOutIndices + static_cast<int64_t>(rowIdx) * topK;
     } else {
-      const auto blockSize = rowEnd / gridDim.y;  // 16384 / 2 = 8192
-      rowStart = blockSize * blockIdx.y;          // 8192 * 1 = 8192
-      rowEnd = gridDim.y == blockIdx.y + 1 ? rowEnd : rowStart + blockSize;
+      if (static_cast<int>(blockIdx.y) >= activeBlocks) return;
+      const auto blockSize = rowEnd / activeBlocks;
+      rowStart = blockSize * blockIdx.y;
+      rowEnd = activeBlocks == static_cast<int>(blockIdx.y) + 1
+                   ? rowEnd
+                   : rowStart + blockSize;
       outIndices +=
           static_cast<int64_t>(rowIdx) * gridDim.y * topK + blockIdx.y * topK;
     }
   } else if constexpr (mergeBlocks) {
-    if (rowEnd <= topK) return;
-    rowEnd = numBlocksToMerge * topK;
+    const int activeBlocks = min(numBlocksToMerge, max(1, rowEnd / topK));
+    if (activeBlocks == 1) return;
+    rowEnd = activeBlocks * topK;
     indices += static_cast<int64_t>(rowIdx) * numBlocksToMerge * topK;
     outIndices += static_cast<int64_t>(rowIdx) * topK;
   }
@@ -638,9 +680,10 @@ constexpr int kGfx950C4ATwoSplitMinRowLength = 64 * 1024;
 template <int kNumThreadsPerBlock, bool mergeBlocks = false>
 static __global__
 __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecodeDeviceLengthAware(
-    const float* logits, const int* seqLens, int* outIndices, int stride0,
-    int stride1, const int topK, int next_n, int seqLensIs2D = 0,
-    float* outLogits = nullptr, const int* indices = nullptr) {
+    const float* logits, const int* seqLens, int* outIndices, int64_t stride0,
+    int64_t stride1, const int topK, int next_n, int maxRowLen,
+    int seqLensIs2D = 0, float* outLogits = nullptr,
+    const int* indices = nullptr, int* rowOutIndices = nullptr) {
   static constexpr int kNumBins = 2048;
   int rowIdx = blockIdx.x;
   int batch_idx = rowIdx / next_n;
@@ -648,23 +691,31 @@ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecodeDeviceLengthAware(
   int seq_len = seqLensIs2D ? seqLens[rowIdx] : seqLens[batch_idx];
   int rowEnd =
       seqLensIs2D ? max(0, seq_len) : max(0, seq_len - next_n + next_n_idx + 1);
-  const int activeBlocks = rowEnd >= kGfx950C4ATwoSplitMinRowLength
+  rowEnd = min(rowEnd, maxRowLen);
+  const int targetBlocks = rowEnd >= kGfx950C4ATwoSplitMinRowLength
                                ? kGfx950C4ALongRowNumBlocks
                                : kGfx950C4AShortRowNumBlocks;
+  const int activeBlocks = min(targetBlocks, max(1, rowEnd / topK));
   int rowStart = 0;
 
   if constexpr (!mergeBlocks) {
-    if (blockIdx.y >= activeBlocks) return;
-    const auto blockSize = rowEnd / activeBlocks;
-    rowStart = blockSize * blockIdx.y;
-    rowEnd = activeBlocks == blockIdx.y + 1 ? rowEnd : rowStart + blockSize;
-    outIndices +=
-        static_cast<int64_t>(rowIdx) * kGfx950C4AShortRowNumBlocks * topK +
-        blockIdx.y * topK;
     outLogits +=
         static_cast<int64_t>(rowIdx) * kGfx950C4AShortRowNumBlocks * topK +
         blockIdx.y * topK;
+    if (activeBlocks == 1) {
+      if (blockIdx.y > 0) return;
+      outIndices = rowOutIndices + static_cast<int64_t>(rowIdx) * topK;
+    } else {
+      if (blockIdx.y >= activeBlocks) return;
+      const auto blockSize = rowEnd / activeBlocks;
+      rowStart = blockSize * blockIdx.y;
+      rowEnd = activeBlocks == blockIdx.y + 1 ? rowEnd : rowStart + blockSize;
+      outIndices +=
+          static_cast<int64_t>(rowIdx) * kGfx950C4AShortRowNumBlocks * topK +
+          blockIdx.y * topK;
+    }
   } else {
+    if (activeBlocks == 1) return;
     rowEnd = activeBlocks * topK;
     indices +=
         static_cast<int64_t>(rowIdx) * kGfx950C4AShortRowNumBlocks * topK;
@@ -698,12 +749,15 @@ constexpr int kGfx950TopK512FewRowsOneBlockMaxRowLength = 36 * 1024;
 static_assert(kGfx950TopK512FewRowsOneBlockMaxRowLength <= 64 * 1024);
 
 __device__ bool gfx950TopK512FewRowsFitOneBlock(const int* seqLens, int numRows,
-                                                int next_n, int seqLensIs2D) {
+                                                int next_n, int seqLensIs2D,
+                                                int maxRowLen) {
   const int row = threadIdx.x % 32;
   int rowEnd = 0;
   if (row < numRows) {
-    rowEnd = seqLensIs2D ? seqLens[row]
-                         : seqLens[row / next_n] - next_n + row % next_n + 1;
+    rowEnd = min(maxRowLen,
+                 seqLensIs2D
+                     ? seqLens[row]
+                     : seqLens[row / next_n] - next_n + row % next_n + 1);
   }
   return __ballot(rowEnd > kGfx950TopK512FewRowsOneBlockMaxRowLength) == 0;
 }
@@ -731,21 +785,21 @@ template <int kNumThreadsPerBlock, bool mergeBlocks = false, typename... Pool>
 static __global__
 __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecode512DeviceLengthAware(
     const float* logits, const int* seqLens, int* outIndices,
-    int* outIndicesAux, float* outLogitsAux, int stride0, int next_n,
-    int seqLensIs2D, int maxBlocks, Pool... pool) {
+    int* outIndicesAux, float* outLogitsAux, int64_t stride0, int next_n,
+    int seqLensIs2D, int maxBlocks, int maxRowLen, Pool... pool) {
   #if defined(__gfx950__)
   constexpr int topK = 512;
   constexpr int kNumBins = 2048;
   const int rowIdx = blockIdx.x;
   const int rowEnd =
-      seqLensIs2D
-          ? max(0, seqLens[rowIdx])
-          : max(0, seqLens[rowIdx / next_n] - next_n + rowIdx % next_n + 1);
+      min(maxRowLen, seqLensIs2D ? max(0, seqLens[rowIdx])
+                                 : max(0, seqLens[rowIdx / next_n] - next_n +
+                                              rowIdx % next_n + 1));
   int activeBlocks = gfx950TopK512ActiveBlocks(rowEnd, gridDim.x, maxBlocks);
   if (gridDim.x <= 32 && activeBlocks > 1 &&
       rowEnd <= kGfx950TopK512FewRowsOneBlockMaxRowLength &&
-      gfx950TopK512FewRowsFitOneBlock(seqLens, gridDim.x, next_n,
-                                      seqLensIs2D)) {
+      gfx950TopK512FewRowsFitOneBlock(seqLens, gridDim.x, next_n, seqLensIs2D,
+                                      maxRowLen)) {
     activeBlocks = 1;
   }
   const auto indexMap = rowIndexMap(rowIdx, pool...);
@@ -800,6 +854,8 @@ static void launchGfx950TopK512(const torch::stable::Tensor& logits,
                                 Pool... pool) {
   constexpr int topK = 512;
   const auto numColumns = logits.size(1);
+  const int maxRowLen = static_cast<int>(
+      std::min<int64_t>(numColumns, std::numeric_limits<int>::max()));
   int multipleBlocksPerRowConfig = 1;
   if (numRows <= 32 &&
       numColumns > vllm::kGfx950TopK512FewRowsOneBlockMaxRowLength) {
@@ -819,8 +875,8 @@ static void launchGfx950TopK512(const torch::stable::Tensor& logits,
            stream>>>(logits.const_data_ptr<float>(),
                      seqLens.const_data_ptr<int>(),
                      indices.mutable_data_ptr<int>(), nullptr, nullptr,
-                     static_cast<int>(stride0), static_cast<int>(next_n),
-                     seqLensIs2D, multipleBlocksPerRowConfig, pool...);
+                     stride0, static_cast<int>(next_n), seqLensIs2D,
+                     multipleBlocksPerRowConfig, maxRowLen, pool...);
     return;
   }
   const auto outIndicesAux = torch::stable::empty(
@@ -835,9 +891,9 @@ static void launchGfx950TopK512(const torch::stable::Tensor& logits,
           logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
           indices.mutable_data_ptr<int>(),
           outIndicesAux.mutable_data_ptr<int>(),
-          outLogitsAux.mutable_data_ptr<float>(), static_cast<int>(stride0),
+          outLogitsAux.mutable_data_ptr<float>(), stride0,
           static_cast<int>(next_n), seqLensIs2D, multipleBlocksPerRowConfig,
-          pool...);
+          maxRowLen, pool...);
   constexpr int kNumThreadsPerBlockMerge = 1024;
   vllm::topKPerRowDecode512DeviceLengthAware<kNumThreadsPerBlockMerge, true>
       <<<numRows, kNumThreadsPerBlockMerge, topK * sizeof(int32_t), stream>>>(
@@ -845,7 +901,7 @@ static void launchGfx950TopK512(const torch::stable::Tensor& logits,
           indices.mutable_data_ptr<int>(),
           outIndicesAux.mutable_data_ptr<int>(),
           outLogitsAux.mutable_data_ptr<float>(), 0, static_cast<int>(next_n),
-          seqLensIs2D, multipleBlocksPerRowConfig, pool...);
+          seqLensIs2D, multipleBlocksPerRowConfig, maxRowLen, pool...);
 }
 #endif
 
@@ -863,6 +919,8 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
       logits.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
   const auto numColumns = logits.size(1);
+  const int maxRowLen = static_cast<int>(
+      std::min<int64_t>(numColumns, std::numeric_limits<int>::max()));
 
   // True if seqLens holds one effective length per logit row, false if it
   // holds one per request and the kernel derives the per-row offsets. A
@@ -885,9 +943,9 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
     vllm::topKPerRowDecode<kNumThreadsPerBlock, false>
         <<<numRows, kNumThreadsPerBlock, topK * sizeof(int32_t), stream>>>(
             logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
-            indices.mutable_data_ptr<int>(), static_cast<int>(stride0),
-            static_cast<int>(stride1), static_cast<int>(topK),
-            static_cast<int>(next_n), seqLensIs2D);
+            indices.mutable_data_ptr<int>(), stride0, stride1,
+            static_cast<int>(topK), static_cast<int>(next_n), maxRowLen,
+            seqLensIs2D);
   } else if (numColumns < kSplitWorkThreshold) {
     STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
         (vllm::topKPerRowDecode<kNumThreadsPerBlock, true>),
@@ -896,9 +954,9 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
     vllm::topKPerRowDecode<kNumThreadsPerBlock, true>
         <<<numRows, kNumThreadsPerBlock, topK * sizeof(int32_t), stream>>>(
             logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
-            indices.mutable_data_ptr<int>(), static_cast<int>(stride0),
-            static_cast<int>(stride1), static_cast<int>(topK),
-            static_cast<int>(next_n), seqLensIs2D);
+            indices.mutable_data_ptr<int>(), stride0, stride1,
+            static_cast<int>(topK), static_cast<int>(next_n), maxRowLen,
+            seqLensIs2D);
   } else {
     // Long sequences are run in two steps
 #ifdef USE_ROCM
@@ -923,10 +981,10 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
           <<<dim3(numRows, multipleBlocksPerRowConfig),
              kNumThreadsPerSplitBlock, 2 * topK * sizeof(int32_t), stream>>>(
               logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
-              outIndicesAux.mutable_data_ptr<int>(), static_cast<int>(stride0),
-              static_cast<int>(stride1), static_cast<int>(topK),
-              static_cast<int>(next_n), seqLensIs2D,
-              outLogitsAux.mutable_data_ptr<float>());
+              outIndicesAux.mutable_data_ptr<int>(), stride0, stride1,
+              static_cast<int>(topK), static_cast<int>(next_n), maxRowLen,
+              seqLensIs2D, outLogitsAux.mutable_data_ptr<float>(), nullptr,
+              indices.mutable_data_ptr<int>());
       constexpr int kNumThreadsPerBlockMerge = 1024;
       vllm::topKPerRowDecodeDeviceLengthAware<kNumThreadsPerBlockMerge, true>
           <<<numRows, kNumThreadsPerBlockMerge, topK * sizeof(int32_t),
@@ -934,7 +992,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
               outLogitsAux.const_data_ptr<float>(),
               seqLens.const_data_ptr<int>(), indices.mutable_data_ptr<int>(),
               multipleBlocksPerRowConfig * topK, 1, static_cast<int>(topK),
-              static_cast<int>(next_n), seqLensIs2D, nullptr,
+              static_cast<int>(next_n), maxRowLen, seqLensIs2D, nullptr,
               outIndicesAux.const_data_ptr<int>());
       return;
     }
@@ -969,10 +1027,9 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
           <<<dim3(numRows, multipleBlocksPerRowConfig),
              kNumThreadsPerSplitBlock, 2 * topK * sizeof(int32_t), stream>>>(
               logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
-              outIndicesAux.mutable_data_ptr<int>(), static_cast<int>(stride0),
-              static_cast<int>(stride1), static_cast<int>(topK),
-              static_cast<int>(next_n), seqLensIs2D,
-              outLogitsAux.mutable_data_ptr<float>(), 0, nullptr,
+              outIndicesAux.mutable_data_ptr<int>(), stride0, stride1,
+              static_cast<int>(topK), static_cast<int>(next_n), maxRowLen,
+              seqLensIs2D, outLogitsAux.mutable_data_ptr<float>(), 0, nullptr,
               indices.mutable_data_ptr<int>());
     } else {
       STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
@@ -982,10 +1039,9 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
           <<<dim3(numRows, multipleBlocksPerRowConfig), kNumThreadsPerBlock,
              2 * topK * sizeof(int32_t), stream>>>(
               logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
-              outIndicesAux.mutable_data_ptr<int>(), static_cast<int>(stride0),
-              static_cast<int>(stride1), static_cast<int>(topK),
-              static_cast<int>(next_n), seqLensIs2D,
-              outLogitsAux.mutable_data_ptr<float>(), 0, nullptr,
+              outIndicesAux.mutable_data_ptr<int>(), stride0, stride1,
+              static_cast<int>(topK), static_cast<int>(next_n), maxRowLen,
+              seqLensIs2D, outLogitsAux.mutable_data_ptr<float>(), 0, nullptr,
               indices.mutable_data_ptr<int>());
     }
 
@@ -997,8 +1053,8 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
         <<<numRows, kNumThreadsPerBlockMerge, topK * sizeof(int32_t), stream>>>(
             outLogitsAux.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
             indices.mutable_data_ptr<int>(), multipleBlocksPerRowConfig * topK,
-            1, static_cast<int>(topK), static_cast<int>(next_n), seqLensIs2D,
-            nullptr, multipleBlocksPerRowConfig,
+            1, static_cast<int>(topK), static_cast<int>(next_n), maxRowLen,
+            seqLensIs2D, nullptr, multipleBlocksPerRowConfig,
             outIndicesAux.const_data_ptr<int>());
   }
 }
@@ -1069,11 +1125,10 @@ void top_k_per_row_prefill(const torch::stable::Tensor& logits,
       topK * sizeof(int32_t)));
   vllm::topKPerRowPrefill<kNumThreadsPerBlock, false>
       <<<numInsertionBlocks, kNumThreadsPerBlock, topK * sizeof(int32_t),
-         stream>>>(logits.const_data_ptr<float>(),
-                   rowStarts.const_data_ptr<int>(),
-                   rowEnds.const_data_ptr<int>(),
-                   indices.mutable_data_ptr<int>(), static_cast<int>(stride0),
-                   static_cast<int>(stride1), static_cast<int>(topK), 0);
+         stream>>>(
+          logits.const_data_ptr<float>(), rowStarts.const_data_ptr<int>(),
+          rowEnds.const_data_ptr<int>(), indices.mutable_data_ptr<int>(),
+          stride0, stride1, static_cast<int>(topK), 0);
 
   if (numRows > kSortingAlgorithmThreshold) {
     int numRadixBlocks = numRows - kSortingAlgorithmThreshold;
@@ -1082,10 +1137,10 @@ void top_k_per_row_prefill(const torch::stable::Tensor& logits,
         topK * sizeof(int32_t)));
     vllm::topKPerRowPrefill<kNumThreadsPerBlock, true>
         <<<numRadixBlocks, kNumThreadsPerBlock, topK * sizeof(int32_t),
-           stream>>>(
-            logits.const_data_ptr<float>(), rowStarts.const_data_ptr<int>(),
-            rowEnds.const_data_ptr<int>(), indices.mutable_data_ptr<int>(),
-            static_cast<int>(stride0), static_cast<int>(stride1),
-            static_cast<int>(topK), kSortingAlgorithmThreshold);
+           stream>>>(logits.const_data_ptr<float>(),
+                     rowStarts.const_data_ptr<int>(),
+                     rowEnds.const_data_ptr<int>(),
+                     indices.mutable_data_ptr<int>(), stride0, stride1,
+                     static_cast<int>(topK), kSortingAlgorithmThreshold);
   }
 }
