@@ -143,14 +143,6 @@ variants:
           - "humming"
           - "--moe-backend"
           - "humming"
-      # 8x H200 (1128 GB) leaves about 38 GiB/GPU for KV after the
-      # 754B MXFP8 weights and multimodal activations, about 300K BF16-KV
-      # tokens (1.53x a 192K request). Cap the 1M default at 192K and keep
-      # BF16 KV (the guide covers the FP8 KV trade-off).
-      h200:
-        extra_args:
-          - "--max-model-len"
-          - "196608"
   fp8:
     precision: fp8
     model_id: "zai-org/GLM-5.4-FP8"
@@ -165,11 +157,6 @@ variants:
         # which outlasts the default 600 s engine-ready timeout.
         extra_env:
           VLLM_ENGINE_READY_TIMEOUT_S: "1800"
-      # 8x H200 leaves about 335K BF16-KV tokens (1.70x a 192K request).
-      h200:
-        extra_args:
-          - "--max-model-len"
-          - "196608"
   nvfp4:
     precision: nvfp4
     model_id: "Inferact/GLM-5.4-NVFP4"
@@ -533,7 +520,7 @@ guide: |
   [`Inferact/GLM-5.4-NVFP4`](https://huggingface.co/Inferact/GLM-5.4-NVFP4) is a smaller
   alternative (see below). One 4-GPU GB300 tray (TP4) holds the weights with room for
   KV cache; an 8-GPU B300 node runs TP8; two GB200 trays run TP8; an 8-GPU MI350X node
-  runs DP8 + EP8; an 8-GPU H200 node runs TP8 with BF16 KV cache and a 192K context cap.
+  runs DP8 + EP8; an 8-GPU H200 node runs TP8 with BF16 KV cache.
 
   A TP engine without expert parallelism decodes on GLM-5.4's specialized decode kernels;
   with data or expert parallelism the stock decode runs. On GB300 the presets cover the
@@ -608,8 +595,7 @@ guide: |
   Verified on 8× H200 (TP8) with both checkpoints. The recipe serves the **FP8**
   checkpoint (`zai-org/GLM-5.4-FP8`, 128x128 weight blocks) by default on Hopper: vLLM
   picks DeepGEMM for the linear layers and Triton W8A8 for the MoE, so no backend flags
-  are needed. The 8-GPU node holds about 335K BF16-KV tokens (1.70x a full 192K
-  request). A cold start loads 757 GB and JIT-compiles the DeepGEMM kernels, so the
+  are needed. The 8-GPU node holds about 335K BF16-KV tokens. A cold start loads 757 GB and JIT-compiles the DeepGEMM kernels, so the
   override raises `VLLM_ENGINE_READY_TIMEOUT_S` above the 600 s default; later starts
   reuse the kernel cache. MTP works on this checkpoint (mean acceptance length 3.3 of 4
   on GSM8K).
@@ -619,15 +605,11 @@ guide: |
   loader by removing `weight_block_size` with `--hf-overrides` while keeping the
   checkpoint's BF16 exclusions as compact wildcard patterns. Humming's MXFP8 W8A16
   linear and MoE kernels (`--linear-backend humming --moe-backend humming`) then serve
-  the weights without requantizing them, leaving about 300K BF16-KV tokens (1.53x a
-  192K request).
+  the weights without requantizing them, leaving about 300K BF16-KV tokens.
 
   Measured on 8× H200 (TP8), random 1K-in / 1K-out at 64 concurrent requests: the FP8
   checkpoint produces 1,386 output tok/s (44.5 ms median TPOT) and MXFP8 with Humming
   1,215 tok/s (50.8 ms). Both reach 98.5% on the first 200 GSM8K questions.
-
-  Both H200 configurations keep the BF16 KV cache and cap `--max-model-len` at 196,608
-  tokens.
 
   **FP8 KV cache on H200.** Add `--attention-backend FLASHMLA_SPARSE --kv-cache-dtype
   fp8_ds_mla` to store the KV cache in FP8. Name the backend: `--kv-cache-dtype fp8`
@@ -636,7 +618,7 @@ guide: |
 
   | | BF16 KV (default) | FP8 KV |
   |---|---|---|
-  | KV cache | 335K tokens (1.70x 192K) | 568K tokens (2.89x 192K) |
+  | KV cache | 335K tokens | 568K tokens |
   | 1K/1K median TPOT, 1 / 8 requests | 17.0 / 23.0 ms | 14.2 / 20.9 ms |
   | 1K/1K output throughput, 64 requests | 1,386 tok/s | 1,197 tok/s |
   | Mean TTFT, 1K input at 8 / 64 requests | 0.70 / 1.75 s | 1.21 / 3.76 s |
