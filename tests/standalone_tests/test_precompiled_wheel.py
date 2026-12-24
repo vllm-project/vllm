@@ -6,9 +6,11 @@
 import ast
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,19 +20,23 @@ from urllib.error import HTTPError, URLError
 
 # setup.py executes setup() on import; load only the wheel utility class.
 setup_path = Path(__file__).resolve().parents[2] / "setup.py"
-node = next(
+nodes = [
     node
     for node in ast.parse(setup_path.read_text()).body
-    if isinstance(node, ast.ClassDef) and node.name == "precompiled_wheel_utils"
-)
+    if (isinstance(node, ast.ClassDef) and node.name == "precompiled_wheel_utils")
+    or (isinstance(node, ast.Import) and node.names[0].name == "re")
+]
 namespace: dict[str, Any] = {
+    "zipfile": zipfile,
+    "shutil": shutil,
+    "_is_hip": lambda: namespace["VLLM_TARGET_DEVICE"] == "rocm",
     "subprocess": subprocess,
     "os": os,
     "logger": logging.getLogger("setup"),
     "envs": SimpleNamespace(VLLM_DOCKER_BUILD_CONTEXT=False, VLLM_USE_PRECOMPILED=True),
 }
 exec(
-    compile(ast.Module(body=[node], type_ignores=[]), str(setup_path), "exec"),
+    compile(ast.Module(body=nodes, type_ignores=[]), str(setup_path), "exec"),
     namespace,
 )
 wheel_utils = namespace["precompiled_wheel_utils"]
@@ -189,6 +195,73 @@ class TestDetermineWheelUrl(unittest.TestCase):
                 self.assertEqual(url, (location, None))
                 fetch.assert_not_called()
                 search.assert_not_called()
+
+
+class TestWheelExtraction(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+
+    def extract(self, target, members, *, extensions=True):
+        with zipfile.ZipFile("test.whl", "w") as wheel:
+            wheel.writestr("vllm/spinloop.abi3.so", b"")
+            for name, data in members.items():
+                wheel.writestr(f"vllm/{name}", data)
+        with patch.dict(namespace, VLLM_TARGET_DEVICE=target):
+            return wheel_utils.extract_precompiled_and_patch_package(
+                "test.whl",
+                None,
+                extract_extensions=extensions,
+                extract_rust_frontend=True,
+            )
+
+    def test_reject_before_writing_any_files(self):
+        core = {"_C.abi3.so": b""}
+        cuda = {**core, "cumem_allocator.abi3.so": b"libcuda.so.1"}
+        rocm = {**core, "cumem_allocator.abi3.so": b"libamdhip64.so.7"}
+        split = {
+            "_C_stable_libtorch.abi3.so": b"",
+            "_moe_C_stable_libtorch.abi3.so": b"",
+        }
+        for target, members in [
+            ("cuda", split),
+            ("cuda", {**cuda, **split}),
+            ("cuda", {**cuda, "_moe_C.abi3.so": b""}),
+            ("rocm", {**rocm, "_rocm_C.abi3.so": b""}),
+            ("cuda", core),
+            ("cuda", rocm),
+            ("rocm", cuda),
+            ("cpu", cuda),
+            ("cuda", {"cumem_allocator.abi3.so": b"libcuda.so.1"}),
+        ]:
+            with self.subTest(target=target, members=members):
+                with self.assertRaisesRegex(ValueError, "precompiled wheel"):
+                    self.extract(target, members)
+                self.assertFalse(Path("vllm").exists())
+
+    def test_matching_extensions(self):
+        for target, extra in [
+            ("cuda", {"cumem_allocator.abi3.so": b"libcuda.so.1"}),
+            ("rocm", {"cumem_allocator.abi3.so": b"libamdhip64.so.7"}),
+            ("cpu", {}),
+            ("cpu", {"_C_AVX2.abi3.so": b"", "_C_AVX512.abi3.so": b""}),
+            ("cpu", {"_C_SVE128.abi3.so": b"", "_C_SVE256.abi3.so": b""}),
+        ]:
+            with self.subTest(target=target, extra=extra):
+                members = {"_C.abi3.so": b"", **extra}
+                patch_data = self.extract(target, members)
+                self.assertCountEqual(
+                    patch_data["vllm"], ["spinloop.abi3.so", *members]
+                )
+
+    def test_rust_only_ignores_native_layout(self):
+        rust = {"vllm-rs": b"", "_rust_test.abi3.so": b""}
+        data = self.extract(
+            "cuda", {**rust, "_C_stable_libtorch.abi3.so": b""}, extensions=False
+        )
+        self.assertCountEqual(data["vllm"], rust)
 
 
 if __name__ == "__main__":
