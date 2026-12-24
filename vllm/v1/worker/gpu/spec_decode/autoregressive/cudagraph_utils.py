@@ -55,14 +55,24 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         progress_bar_desc: str = "Capturing CUDA graphs",
-        specialize_spec_tokens: bool = False,
+        specialize_spec_tokens: bool | None = None,
         slot_mappings_buffer: torch.Tensor | None = None,
     ) -> None:
-        if specialize_spec_tokens:
-            speculative_config = self.vllm_config.speculative_config
-            assert speculative_config is not None
+        # Only draft decode sets this flag. False means no per-K graphs,
+        # while prefill and multi-module MTP leave it unset.
+        spec = (
+            self.vllm_config.speculative_config
+            if specialize_spec_tokens is not None
+            else None
+        )
+        if (
+            spec is not None
+            and spec.uses_dynamic_speculative_decoding()
+            # Adaptive verification profiles dummy batches at the maximum K.
+            and (specialize_spec_tokens or not spec.enable_adaptive_verification)
+        ):
             dense_schedule = build_dynamic_sd_schedule_lookup(
-                speculative_config.num_speculative_tokens_per_batch_size,
+                spec.num_speculative_tokens_per_batch_size,
                 vllm_max_batch_size=self.max_num_reqs,
                 vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
             )
@@ -74,16 +84,27 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 for desc, k in zip(table, dense_schedule)
                 if k > 1
             }
-            widths = sorted(set(dense_schedule), reverse=True)
-            self._capture_descs = {
-                mode: [
-                    SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)
-                    for desc in descs
-                    for k in widths
-                    if (desc, k) in reachable
-                ]
-                for mode, descs in self._capture_descs.items()
-            }
+            if specialize_spec_tokens:
+                widths = sorted(set(dense_schedule), reverse=True)
+                self._capture_descs = {
+                    mode: [
+                        SpeculatorBatchDescriptor(
+                            **vars(desc), num_speculative_tokens=k
+                        )
+                        for desc in descs
+                        for k in widths
+                        if (desc, k) in reachable
+                    ]
+                    for mode, descs in self._capture_descs.items()
+                }
+            else:
+                # Prefill produces the first draft. Larger K values all
+                # replay the same single-step graph for this padded size.
+                needed = {desc for desc, _ in reachable}
+                self._capture_descs = {
+                    mode: [desc for desc in descs if desc in needed]
+                    for mode, descs in self._capture_descs.items()
+                }
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
@@ -109,12 +130,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
             )
 
             forward_kwargs = {}
-            # Only draft decode takes num_speculative_steps. Draft prefill can also
-            # have query length 1 when verification is disabled.
-            if (
-                self.decode_query_len == 1
-                and self.vllm_config.num_spec_tokens_for_verification > 0
-            ):
+            if specialize_spec_tokens is not None:
                 forward_kwargs["num_speculative_steps"] = (
                     desc.num_speculative_tokens
                     if isinstance(desc, SpeculatorBatchDescriptor)
