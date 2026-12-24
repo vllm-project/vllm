@@ -366,11 +366,12 @@ class FrontendArgs(BaseFrontendArgs):
     """If provided, the server will require one of these keys to be presented in
     the header.
 
-    Warning: this only authenticates endpoints under the `/v1`, `/v2`,
-    `/inference`, and `/cohere` path prefixes. Other endpoints on the same
-    server, including `/invocations` (which exposes the same inference
-    capabilities as `/v1`), remain unauthenticated. Do not rely on `--api-key`
-    alone to secure vLLM; see
+    Warning: this authenticates endpoints under the `/v1`, `/v2`,
+    `/inference`, and `/cohere` path prefixes, plus the root-level inference,
+    LoRA adapter, and operational control endpoints (e.g. `/invocations`,
+    `/pooling`, `/adapters`, `/abort_requests`). Other endpoints on the same
+    server remain unauthenticated. Do not rely on `--api-key` alone to secure
+    vLLM; see
     https://docs.vllm.ai/en/latest/usage/security.html#api-key-authentication-limitations
     for what it does and does not protect."""
     ssl_keyfile: str | None = None

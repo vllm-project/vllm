@@ -27,7 +27,8 @@ GUARDED_PREFIX = (
     "/is_scaling_elastic_ep",
     "/checkpoint",
     "/abort_requests",
-    "/fault_tolerance",
+    # LoRA adapter endpoints (SageMaker-compatible, root-level).
+    "/adapters",
 )
 
 
