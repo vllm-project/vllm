@@ -5587,6 +5587,8 @@ dependencies = [
  "pcre2",
  "rand 0.9.5",
  "regex",
+ "regex-automata",
+ "regex-syntax",
  "serde",
  "serde_json",
  "serde_path_to_error",
