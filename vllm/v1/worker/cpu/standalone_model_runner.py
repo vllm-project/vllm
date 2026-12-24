@@ -795,8 +795,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         num_reqs = len(req_ids)
 
         is_padding = self.input_buffers.is_padding[:num_tokens]
-        if envs.VLLM_MOE_SKIP_PADDING:
-            is_padding.fill_(False)
+        is_padding.fill_(False)
 
         num_scheduled_tokens = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
