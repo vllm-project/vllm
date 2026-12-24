@@ -28,6 +28,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.sampling_params import SamplingParams
 from vllm.utils.collection_utils import chunk_list
 from vllm.utils.hashing import sha256
+from vllm.v1.core import snapshot_prefix_cache
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
@@ -797,6 +798,64 @@ def test_only_preemption_saves_incomplete_prefill(preempt: bool):
     assert _hit(scheduler, prompt) == (48 if preempt else 0)
 
 
+def test_cached_end_finds_the_end_of_every_run(monkeypatch: pytest.MonkeyPatch):
+    scheduler = _scheduler([_fa_group()], num_blocks=8)
+    cache = _cache(scheduler)
+    hashes = _request(list(range(20 * BS))).block_hashes
+    for limit in range(21):
+        for end in range(limit + 1):
+            cached = set(hashes[:end])
+            monkeypatch.setattr(
+                cache.pool,
+                "get_cached_block_for_group",
+                lambda key, gid, cached=cached: key in cached or None,
+            )
+            for start in range(end + 1):
+                found = cache.cached_end(hashes, 0, start * BS, limit * BS)
+                assert found == end * BS, (start, end, limit)
+
+
+@pytest.mark.parametrize("num_cached", [0, 100, 511])
+def test_miss_skips_past_the_cached_attention(
+    num_cached: int, monkeypatch: pytest.MonkeyPatch
+):
+    """A waiting request repeats its lookup every step. A miss must neither read
+    every cached block nor try positions that no snapshot can reach."""
+    n = 512
+    scheduler = _scheduler([_fa_group(), _swa_group(4 * BS)], num_blocks=2 * n + 1)
+    cache = _cache(scheduler)
+    pool = cache.pool
+    session, fa, swa = _commit_windows(scheduler, (n,), 4)
+    # The attention stays cached, but nothing can resume from it.
+    scheduler.kv_cache_manager.evict_blocks({b.block_id for b in swa})
+
+    reads: list[str] = []
+
+    class Nodes(dict):
+        def get(self, key, default=None):
+            reads.append("snapshot")
+            return super().get(key, default)
+
+    get_cached_block = pool.get_cached_block_for_group
+
+    def get_block(*args):
+        reads.append("block")
+        return get_cached_block(*args)
+
+    monkeypatch.setattr(cache, "nodes", Nodes(cache.nodes))
+    monkeypatch.setattr(pool, "get_cached_block_for_group", get_block)
+    prompt = [*range(num_cached * BS), *([-1] * ((n - num_cached) * BS))]
+    _, node, length, extra = cache.match(_request(prompt).block_hashes, n * BS - 1)
+    assert (node, length, extra) == (None, 0, num_cached * BS)
+    assert reads.count("block") <= 4 * n.bit_length()
+    nearby = snapshot_prefix_cache._NUM_NEARBY_POSITIONS if num_cached else 0
+    assert reads.count("snapshot") <= nearby + num_cached
+
+    monkeypatch.undo()
+    pool.release_cache_held(cache.finish_request(session.request_id))
+    pool.free_blocks([*fa, *swa])
+
+
 def _oracle(scheduler: Scheduler):
     """Block mode's coordinator reading the snapshot pool."""
     coordinator = scheduler.kv_cache_manager.coordinator
@@ -868,11 +927,18 @@ SPEC_LAYOUTS = {
 )
 @pytest.mark.parametrize("seed", [0, 1])
 def test_match_equals_block_mode_finder(
-    layout: str, dcp: int, pmu: int | None, seed: int
+    layout: str,
+    dcp: int,
+    pmu: int | None,
+    seed: int,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """On the snapshot pool, the hit and the shared-prefix junction equal those
     of block mode's finder with the same partial hits. With speculative
     decoding, every decode step rejects a draft."""
+    if seed:
+        # These prompts are short. Bisect after the first miss.
+        monkeypatch.setattr(snapshot_prefix_cache, "_NUM_NEARBY_POSITIONS", 1)
     rng = random.Random(seed)
     spec = layout in SPEC_LAYOUTS
     groups = (SPEC_LAYOUTS if spec else LAYOUTS)[layout]()

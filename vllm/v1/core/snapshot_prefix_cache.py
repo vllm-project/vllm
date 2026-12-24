@@ -27,6 +27,10 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.prefix_cache_eviction import SnapshotLRU, VictimSelector
 from vllm.v1.core.snapshot import CachePartialBlock, Snapshot, SnapshotLayout
 
+# Positions that a lookup tries from the right before it bisects. One bisect costs
+# about as much as 30 to 70 tries.
+_NUM_NEARBY_POSITIONS = 32
+
 
 class _ReqState:
     __slots__ = ("current_snapshot", "cut", "committing", "num_hit", "remote_state")
@@ -137,11 +141,19 @@ class SnapshotCache:
         num_request_tokens: int,
         blocks: list[list[KVCacheBlock]],
     ) -> Snapshot | None:
-        """Search from the right. Only a long miss needs a KV upper bound."""
+        """Search back from the right, where the next turn of a chat resumes.
+        After a few misses, skip to the end of the cached attention."""
         layout = self.layout
         step = self.alignment
-        position = round_down(min(limit, self.max_position), step)
-        probe_at = position - 64 * step if position > 128 * step else 0
+        gid = layout.kv_group_ids[0]
+        size = layout.block_sizes[gid]
+        limit = min(limit, self.max_position)
+        if limit >= size and not self.pool.get_cached_block_for_group(
+            layout.key(hashes, size), gid
+        ):
+            limit = size - 1
+        position = round_down(limit, step)
+        bisect_at = position - _NUM_NEARBY_POSITIONS * step
         while position > 0:
             node = self.nodes.get(layout.key(hashes, position))
             if (
@@ -154,27 +166,31 @@ class SnapshotCache:
             ):
                 return node
             position -= step
-            if position and position == probe_at:
-                position = round_down(self.prefix_bound(hashes, position), step)
+            if position > 0 and position == bisect_at:
+                # A partial block can extend the last full one.
+                end = self.cached_end(hashes, gid, size, position) + size - 1
+                position = round_down(min(position, end), step)
         return None
 
-    def prefix_bound(self, hashes: Sequence[BlockHash], limit: int) -> int:
-        """A missing full-attention block rules out all snapshots past it. Prune
-        only at an observed miss: positive probes never imply a hit."""
-        layout = self.layout
-        gid = layout.kv_group_ids[0]
-        size = layout.block_sizes[gid]
-        lo, hi = 0, limit // size + 1
-        probe = 1
+    def cached_end(
+        self, hashes: Sequence[BlockHash], gid: int, start: int, limit: int
+    ) -> int:
+        """Return where the cached attention blocks from `start` on end. Most
+        runs end right there, so try the next block and then bisect. Eviction
+        can leave a gap, and the end can then lie past it. No snapshot does: it
+        holds every attention block before it."""
+        size = self.layout.block_sizes[gid]
+        per_block = size // self.layout.hash_block_size
+        # Block `lo` is cached and block `hi` is not, counting from 1.
+        lo, hi = start // size, limit // size + 1
+        probe = lo + 1
         while lo + 1 < hi:
-            if self.pool.get_cached_block_for_group(
-                layout.key(hashes, probe * size), gid
-            ):
+            if self.pool.get_cached_block_for_group(hashes[probe * per_block - 1], gid):
                 lo = probe
             else:
                 hi = probe
             probe = (lo + hi) // 2
-        return min(limit, hi * size - 1)
+        return lo * size
 
     def held_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
         """The pool's copy of `key` if a snapshot holds it (a block cached by
@@ -233,13 +249,7 @@ class SnapshotCache:
         layout = self.layout
         bs = layout.block_sizes[gid]
         hbs = layout.hash_block_size
-        end = position
-        for p in range(round_down(position, bs) + bs, limit + 1, bs):
-            if not self.pool.get_cached_block_for_group(
-                block_hashes[p // hbs - 1], gid
-            ):
-                break
-            end = p
+        end = max(position, self.cached_end(block_hashes, gid, position, limit))
         if not layout.allow_partial_hash_hits:
             return end
         top = min(limit, round_down(end, bs) + bs - hbs)
