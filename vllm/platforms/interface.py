@@ -816,6 +816,7 @@ class Platform:
 
         backend_classes = cls._find_non_ssm_backends(vllm_config)
         if not backend_classes:
+            cls._align_mamba_only_block_size(vllm_config)
             return
 
         # Phase 1: Pick a block size every attention backend supports (skip if
@@ -1005,6 +1006,36 @@ class Platform:
         #   cache_config.sibling_page_size_padded = shared_page
         if cache_config.mamba_page_size_padded is not None:
             cache_config.mamba_page_size_padded = shared_page
+
+    @classmethod
+    def _align_mamba_only_block_size(cls, vllm_config: "VllmConfig") -> None:
+        """For models without attention layers, round the block sizes up to the
+        Mamba layers' prefill checkpoint alignment.
+        """
+        from vllm.model_executor.layers.mamba.abstract import (
+            get_mamba_prefill_checkpoint_alignment,
+        )
+        from vllm.utils.math_utils import round_up
+
+        # None if prefix caching is off or the layers export no checkpoints.
+        alignment = get_mamba_prefill_checkpoint_alignment(vllm_config)
+        if alignment is None:
+            return
+
+        cache_config = vllm_config.cache_config
+        for name in ("block_size", "mamba_block_size"):
+            size = getattr(cache_config, name)
+            if size is None or size % alignment == 0:
+                continue
+            aligned_size = round_up(size, alignment)
+            logger.info(
+                "Setting %s to %d tokens (was %d) to match the Mamba prefill "
+                "checkpoint alignment.",
+                name,
+                aligned_size,
+                size,
+            )
+            setattr(cache_config, name, aligned_size)
 
     @classmethod
     def _align_hybrid_block_size(
