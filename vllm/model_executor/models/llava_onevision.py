@@ -1149,15 +1149,8 @@ class LlavaOnevisionForConditionalGeneration(
         vision_tower: CLIPVisionModel | SiglipVisionModel,
         pixel_values: torch.Tensor,
     ) -> torch.Tensor:
-        # NOTE: we skip the step to select the vision feature layer since
-        # this is already done inside the vision tower
-        video_features = vision_tower(
-            normalize_patch_pixels(self.input_norm, pixel_values, vision_tower.dtype),
-            feature_select_strategy=self.config.vision_feature_select_strategy,
-        )
-        video_features = self.multi_modal_projector(video_features)
-        video_features = self.apply_pooling(video_features)
-        return video_features
+        features = self._image_pixels_to_features(vision_tower, pixel_values)
+        return self.apply_pooling(self.multi_modal_projector(features))
 
     def _process_video_pixels(self, inputs: LlavaVideoPixelInputs):
         video_pixels = inputs["pixel_values_videos"]

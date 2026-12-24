@@ -3,12 +3,24 @@
 
 import pytest
 import torch
-from transformers import CLIPModel, CLIPVisionConfig, SiglipVisionConfig
+from transformers import (
+    BatchFeature,
+    CLIPModel,
+    CLIPVisionConfig,
+    Siglip2VisionConfig,
+    SiglipVisionConfig,
+)
 
 from vllm.model_executor.models.clip import CLIPVisionEmbeddings
-from vllm.model_executor.models.siglip import SiglipVisionEmbeddings
+from vllm.model_executor.models.siglip import (
+    SiglipVisionEmbeddings,
+    SiglipVisionTransformer,
+)
 from vllm.model_executor.models.utils import AutoWeightsLoader
-from vllm.transformers_utils.processors.patch_embedding import patchify_pixels
+from vllm.transformers_utils.processors.patch_embedding import (
+    patchify_inputs,
+    patchify_pixels,
+)
 
 from ....conftest import IMAGE_ASSETS, HfRunner, PromptImageInput, VllmRunner
 from ...utils import check_embeddings_close
@@ -57,6 +69,44 @@ def test_patch_projection_matches_conv2d(config_cls, embeddings_cls, size, flat_
     expected = expected + embeddings.position_embedding.weight
     for inputs in (pixels, patchify_pixels(pixels, config.patch_size)):
         torch.testing.assert_close(embeddings(inputs), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_siglip_casts_patch_inputs(default_vllm_config, dtype):
+    config = SiglipVisionConfig(
+        image_size=4, patch_size=2, hidden_size=12, num_hidden_layers=0
+    )
+    tower = SiglipVisionTransformer(config, require_post_norm=False).to(dtype)
+    kernel = torch.eye(12).reshape(12, 3, 2, 2)
+    weights = {
+        "embeddings.patch_embedding.weight": kernel,
+        "embeddings.patch_embedding.bias": torch.zeros(12),
+    }
+    tower.load_weights(weights.items())
+    pixels = torch.arange(48, dtype=torch.float32).reshape(1, 3, 4, 4)
+    patches = patchify_pixels(pixels, config.patch_size)
+    expected = patches.to(dtype) + tower.embeddings.position_embedding.weight
+    for inputs in (pixels, patches):
+        torch.testing.assert_close(tower(inputs), expected, rtol=0, atol=0)
+
+
+def test_patchify_inputs_respects_image_size_override():
+    config = SiglipVisionConfig(image_size=8, patch_size=2)
+    pixels = torch.arange(48, dtype=torch.float32).reshape(1, 3, 4, 4)
+    data = BatchFeature({"pixel_values_flat": pixels})
+    with pytest.raises(ValueError, match="Expected 8x8"):
+        patchify_inputs(data, config)
+    packed = patchify_inputs(data, config, image_size=4)
+    expected = torch.nn.functional.unfold(pixels, 2, stride=2).transpose(1, 2)
+    torch.testing.assert_close(packed["pixel_values_flat"], expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("shape", [(5, 12), (2, 5, 12)])
+def test_patchify_inputs_preserves_naflex_patches(shape):
+    patches = torch.empty(shape)
+    data = BatchFeature({"pixel_values": patches})
+    result = patchify_inputs(data, Siglip2VisionConfig(patch_size=2))
+    assert result["pixel_values"] is patches
 
 
 def _run_test(

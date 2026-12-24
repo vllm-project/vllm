@@ -331,11 +331,9 @@ class ColModernVBertForRetrieval(
         self,
         pixel_values: torch.Tensor,
     ) -> torch.Tensor:
-        # Idefics3ImageProcessor may return (batch, tiles, C, H, W);
-        # flatten to (batch*tiles, C, H, W) for SiglipVisionModel.
-        if pixel_values.dim() == 5:
-            b, t, c, h, w = pixel_values.shape
-            pixel_values = pixel_values.reshape(b * t, c, h, w)
+        # Direct Idefics3 inputs can still have a separate tile axis.
+        if pixel_values.ndim == 5:
+            pixel_values = pixel_values.flatten(0, 1)
         return self.connector(self.vision_model(pixel_values))
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:

@@ -42,9 +42,12 @@ def test_llava_onevision_pixel_layouts(config_cls, packed, ragged):
     assert videos.pixel_values_videos is pixels
 
     invalid = torch.empty(2, 3, *shape[:-1], shape[-1] + 1)
-    with pytest.raises(ValueError, match="expected"):
+    if ragged:
+        invalid = [pixels[0], invalid[1]]
+    error = "inconsistent shapes" if ragged else "expected"
+    with pytest.raises(ValueError, match=error):
         LlavaNextImagePixelInputs.from_tiles(invalid, None, config)
-    with pytest.raises(ValueError, match="expected"):
+    with pytest.raises(ValueError, match=error):
         LlavaVideoPixelInputs.from_frames(invalid, config)
 
 

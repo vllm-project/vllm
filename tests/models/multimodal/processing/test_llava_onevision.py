@@ -13,6 +13,7 @@ from pqdm.threads import pqdm
 from vllm import envs
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.models.vision import normalize_patch_pixels
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.parse import ImageSize
 from vllm.multimodal.processing import BaseMultiModalProcessor
@@ -243,11 +244,21 @@ def test_mm_device_do_normalize(model_id):
     raw = run(True)
     input_norm = build_mm_input_norm(ctx.model_config).to(device)
 
+    # Direct model calls may still supply BCHW pixels.
+    bchw = build_mm_input_norm(ctx.model_config, layout="bchw").to(device)
+    images = torch.arange(96, dtype=torch.uint8).reshape(2, 3, 4, 4).to(device)
+    torch.testing.assert_close(
+        normalize_patch_pixels(input_norm, images, torch.float32),
+        bchw(images, torch.float32),
+    )
+
     for key in ("pixel_values", "pixel_values_videos"):
         assert raw[key].dtype == torch.uint8
+        pixels = raw[key].flatten(0, 1).to(device)
+        expected = normalized[key].flatten(0, 1).to(device)
         torch.testing.assert_close(
-            input_norm(raw[key].flatten(0, 2).to(device), normalized[key].dtype),
-            normalized[key].flatten(0, 2).to(device),
+            normalize_patch_pixels(input_norm, pixels, expected.dtype),
+            expected,
             rtol=1e-5,
             atol=1e-6,
         )

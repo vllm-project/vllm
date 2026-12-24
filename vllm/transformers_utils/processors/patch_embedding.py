@@ -2,7 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import torch
-from transformers import BatchFeature, CLIPVisionConfig, SiglipVisionConfig
+from transformers import (
+    BatchFeature,
+    CLIPVisionConfig,
+    Siglip2VisionConfig,
+    SiglipVisionConfig,
+)
 
 PatchConfig = CLIPVisionConfig | SiglipVisionConfig
 
@@ -11,7 +16,8 @@ def patchify_pixels(
     pixels: torch.Tensor, patch_size: int, *, image_size: int | None = None
 ) -> torch.Tensor:
     """Pack images or tiles into channel-first patches, preserving batch axes."""
-    if pixels.ndim == 3:
+    # Already packed, either per image (NaFlex) or batched.
+    if pixels.ndim in (2, 3):
         return pixels
     if image_size is not None and pixels.shape[-2:] != (image_size, image_size):
         raise ValueError(f"Expected {image_size}x{image_size}, got {pixels.shape[-2:]}")
@@ -23,22 +29,23 @@ def patchify_pixels(
 
 
 def patchify_inputs(
-    data: BatchFeature, config: PatchConfig, *, image_size: int | None = None
+    data: BatchFeature,
+    config: PatchConfig | Siglip2VisionConfig,
+    *,
+    image_size: int | None = None,
 ) -> BatchFeature:
-    def patchify(pixels: torch.Tensor) -> torch.Tensor:
-        # SigLIP2 NaFlex already supplies patches.
-        if pixels.ndim <= 3:
-            return pixels
-        return patchify_pixels(
-            pixels, config.patch_size, image_size=image_size or config.image_size
-        )
+    # SigLIP2 NaFlex has no fixed image size.
+    size = image_size or getattr(config, "image_size", None)
 
     for key in ("pixel_values", "pixel_values_flat", "pixel_values_videos"):
         pixels = data.get(key)
         if isinstance(pixels, list):
-            data[key] = [patchify(item) for item in pixels]
+            data[key] = [
+                patchify_pixels(item, config.patch_size, image_size=size)
+                for item in pixels
+            ]
         elif isinstance(pixels, torch.Tensor):
-            data[key] = patchify(pixels)
+            data[key] = patchify_pixels(pixels, config.patch_size, image_size=size)
     return data
 
 

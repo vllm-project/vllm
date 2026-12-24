@@ -325,6 +325,7 @@ class SiglipVisionEmbeddings(nn.Module):
         patches = patchify_pixels(pixel_values, self.patch_size)
         embeddings = self.patch_embedding(patches)
 
+        # Packed patches use the configured grid and carry no image dimensions.
         if interpolate_pos_encoding and pixel_values.ndim == 4:
             height, width = pixel_values.shape[-2:]
             embeddings += self.interpolate_pos_encoding(embeddings, height, width)
