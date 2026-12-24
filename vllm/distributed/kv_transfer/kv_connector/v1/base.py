@@ -649,7 +649,8 @@ class KVConnectorBase_V1(ABC):
     def get_loadable_window_group_ids(
         self, request: "Request", end_token: int
     ) -> tuple[int, ...]:
-        """Complete SWA windows available at this endpoint for a range load.
+        """Complete SWA windows, or Mamba / ring-buffer states, available at
+        this endpoint for a range load.
 
         Resolve availability during prefix lookup, including window-only hits.
         Returning a group commits to restoring its whole window for the same
@@ -768,9 +769,10 @@ class KVConnectorBase_V1(ABC):
         destination blocks from the absolute token offsets. The token range
         loads full-attention groups only. Restore only the SWA groups named in
         `window_group_ids`, each with its full window at `window_end_token`.
-        An empty token range can carry a window-only load. Recurrent state is
-        not composable through this API. The scheduler may shorten the lookup's
-        prefix before assigning ranges. A later
+        An empty token range can carry a window-only load. A Mamba or
+        ring-buffer group named in `window_group_ids` is restored as its state
+        at `window_end_token`. The scheduler may shorten the lookup's prefix
+        before assigning ranges. A later
         `update_state_after_alloc(request, blocks, 0)` is allowed and must
         remain a no-load operation. Load failures follow the
         `get_block_ids_with_load_errors` contract.
