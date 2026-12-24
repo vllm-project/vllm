@@ -5,6 +5,7 @@
 import ipaddress
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -13,11 +14,16 @@ import psutil
 import zmq
 
 from vllm import envs
+from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
+    GPUBlocks,
+    HandoffBackend,
+    KVEvent,
+    OutgoingTransfer,
+    RequestInfo,
+)
+from vllm.distributed.kv_transfer.kv_connector.handoff.planner import HandoffBlocks
 from vllm.distributed.kv_transfer.kv_connector.utils import (
-    BlockIds,
     EngineId,
-    clip_ssm_state_blocks,
-    sliding_window_transfer_blocks,
     yield_req_data,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -36,14 +42,10 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import (
-    FullAttentionManager,
-    MambaManager,
-)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
@@ -51,7 +53,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class NixlBaseConnectorScheduler:
+class NixlBaseConnectorScheduler(HandoffBackend):
     """Base implementation of Scheduler side methods shared by pull and push."""
 
     # Emitted in kv_transfer_params so an external router can distinguish a
@@ -96,21 +98,8 @@ class NixlBaseConnectorScheduler:
             self.use_host_buffer = (
                 vllm_config.kv_transfer_config.kv_buffer_device == "cpu"
             )
-        self._is_hma_required = (
-            not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
-            # Also handle unlikely SW-only model case instead of checking num_groups>1.
-            and any(
-                not issubclass(g.manager_cls, FullAttentionManager)
-                for g in kv_cache_config.transfer_groups
-            )
-        )
-        self._has_mamba = kv_cache_config.has_mamba_layers
-        self._bounded_replay = any(
-            g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
-        )
-
-        # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
-        self._kv_cache_manager: KVCacheManager
+        # The blocks a host-buffer save copies, as a handoff would carry them.
+        self._transfer_blocks = HandoffBlocks(vllm_config, kv_cache_config)
 
         logger.info("Initializing NIXL Scheduler %s", engine_id)
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
@@ -123,12 +112,10 @@ class NixlBaseConnectorScheduler:
         self._handshake_data: dict[tuple[int, int], bytes] = {}
         self._registration_generation = 0
 
-        # Requests that need to start recv/send.
-        # New requests are added by update_state_after_alloc in
-        # the scheduler. Used to make metadata passed to Worker.
-        self._reqs_need_recv: dict[
-            ReqId, tuple[Request, BlockIds, tuple[int, ...], bool]
-        ] = {}
+        # Requests that need to start recv/send, added by `load`, each with
+        # the blocks to receive into and whether the request waits. Used to
+        # make metadata passed to Worker.
+        self._reqs_need_recv: dict[ReqId, tuple[RequestInfo, GPUBlocks, bool]] = {}
         self._reqs_need_save: dict[ReqId, Request] = {}
         # Reqs to send and their expiration time
         self._reqs_need_send: dict[ReqId, float] = {}
@@ -146,21 +133,6 @@ class NixlBaseConnectorScheduler:
         # Requests tracked since the last heartbeat round, sent right away.
         self._new_heartbeat_reqs: set[tuple[EngineId, ReqId]] = set()
 
-        # Blocks of each transfer group's sliding window (0 if none), used to
-        # clip the local attention window.
-        self.blocks_per_sw = [
-            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
-        ]
-
-        # Trailing scratch slots that mamba managers co-allocate per request
-        # for speculative decoding; None for non-SSM groups.
-        self._ssm_spec_blocks = [
-            g.manager_config.params.num_speculative_blocks
-            if isinstance(g.manager_config.params, MambaManager.Params)
-            else None
-            for g in kv_cache_config.transfer_groups
-        ]
-
         # Threshold to decide whether to compute kv cache locally
         # or pull from a remote node: minimum number of remote
         # tokens to amortize the xfer latencies
@@ -169,11 +141,8 @@ class NixlBaseConnectorScheduler:
                 "kv_recompute_threshold", 64
             )
         )
-        # Opt-in: widen the backoff down to the last Mamba prefix-cache
-        # checkpoint, see `_num_prefill_backoff_tokens`. Off by default because
-        # the decoder then prefills the tail inside its decode steps. P and D
-        # must agree on it (push mode's compatibility hash includes it).
-        self._mamba_checkpoint_backoff = bool(
+        # Push mode's compatibility hash includes it.
+        self.mamba_checkpoint_backoff = bool(
             vllm_config.kv_transfer_config.get_from_extra_config(
                 "mamba_checkpoint_backoff", False
             )
@@ -262,16 +231,12 @@ class NixlBaseConnectorScheduler:
                 self.side_channel_host = routable[0]
         self._stop_event.clear()
 
-    def on_new_request(self, request: "Request") -> None:
-        """Track a request that may need heartbeats."""
-        params = request.kv_transfer_params
-        if params is not None and params.get("do_remote_decode"):
-            self._truncate_request_for_prefill(request)
+    def _track_heartbeat(self, request: RequestInfo) -> None:
+        """Renew the prefill's lease on the blocks this decoder will read.
 
-        # NOTE (NickLucche) This excludes request meant for P, ie heartbeats are
-        # effectively disabled for Bidirectional KV transfer.
-        if params is None or not params.get("do_remote_prefill"):
-            return
+        Not for a prefill reading its decoder's blocks: heartbeats are
+        effectively disabled for bidirectional KV transfer."""
+        params = request.kv_transfer_params
         # Only track if all required remote fields are present.
         remote_engine_id = params.get("remote_engine_id")
         remote_request_id = params.get("remote_request_id")
@@ -320,49 +285,6 @@ class NixlBaseConnectorScheduler:
                 if not info.req_ids:
                     # Clean up empty engines so we don't leak a key when remote dies.
                     del self._heartbeat_by_engine[engine_id]
-
-    def get_exchange_clipped_blocks(
-        self, block_ids: BlockIds, clip_ssm: bool = True
-    ) -> BlockIds:
-        """Clip a request's block lists down to the transferable blocks.
-
-        Sliding-window groups keep only the in-window tail: the KV cache
-        manager allocates blocks for the entire sequence length and cleans up
-        out-of-window blocks only prior to the `request_finished_all_groups`
-        hook.
-
-        SSM groups keep only their state-bearing slot: the trailing
-        speculative scratch slots and everything before the running state
-        (null placeholders and the previous step's superseded state) go.
-
-        Use this at every block-id exchange point. Pass `clip_ssm=False`
-        for per-step partial lists (host-buffer save), where the SSM strip
-        does not apply.
-        """
-        if len(block_ids) == 0:
-            # No blocks to clip, e.g. a full prefix cache hit.
-            return block_ids
-        block_ids = self.kv_cache_config.select_transfer_block_ids(block_ids)
-        if not self._is_hma_required:
-            return block_ids
-        # NOTE (NickLucche) This logic is currently handled at the connector level
-        # because offloading connectors might want to receive the whole sequence even
-        # for SWA groups. We will abstract this logic once the interface is more stable
-        assert len(block_ids) == len(self.blocks_per_sw), (
-            "Number of KV cache groups must match"
-        )
-        clipped = []
-        for i, blocks in enumerate(block_ids):
-            if n_sw := self.blocks_per_sw[i]:
-                blocks = blocks[-n_sw:]
-            elif (
-                clip_ssm
-                and blocks
-                and (n_spec_blocks := self._ssm_spec_blocks[i]) is not None
-            ):
-                blocks = clip_ssm_state_blocks(blocks, n_spec_blocks)
-            clipped.append(blocks)
-        return tuple(clipped)
 
     def set_xfer_handshake_metadata(
         self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
@@ -460,138 +382,6 @@ class NixlBaseConnectorScheduler:
                     (identity, b"", encoded_data[(target_pp_rank, target_tp_rank)], ts)
                 )
 
-    def _prefill_backoff(self) -> int:
-        """Trailing prompt tokens the prefiller must not compute; the decoder
-        recomputes them locally.
-
-        Mamba needs h(N-1) so the decoder can derive h(N) itself. DSV41's sliding
-        window under bounded replay is not replayed after a P/D load, so it must
-        be laid out for the token the decoder recomputes. Multi-module
-        MTP needs to keep its whole lookahead window off of the prefiller, which
-        would otherwise embed the unverified drafts in the MTP layer's KV cache. The
-        decoder would never rebuild them, because the update is sized by the rejection
-        count, which is zero for the first decode.
-        """
-        return max(
-            1 if self._has_mamba or self._bounded_replay else 0,
-            self.vllm_config.num_reprefillable_tokens,
-        )
-
-    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
-        self._kv_cache_manager = kv_cache_manager
-
-    def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
-        """Trailing prompt tokens the prefiller skips and the decoder
-        recomputes: `_prefill_backoff()`. With `mamba_checkpoint_backoff`, it
-        is widened for a prefix-cached Mamba model down to the last checkpoint
-        a local prefill would cache. P then backs off up to one block and sends
-        a state that sits on a checkpoint; D recomputes the tail and caches
-        that state, so later D-local turns of the conversation hit it. Without
-        it, D holds no prefix-cached state for the prompt, but its steps stay
-        decode-only."""
-        backoff = self._prefill_backoff()
-        if backoff and num_prompt_tokens <= backoff:
-            return 0
-        if not self._mamba_checkpoint_backoff:
-            return backoff
-        # A prefill of n tokens checkpoints at or below n - 1; shift n so the
-        # cut also clears a wider backoff window (multi-module MTP).
-        checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
-            num_prompt_tokens - backoff + 1
-        )
-        if checkpoint > 0:
-            return num_prompt_tokens - checkpoint
-        return backoff
-
-    def _get_remote_prefill_token_count(self, request: "Request") -> int:
-        """D-side only. The number of prompt tokens to load from the prefiller:
-        the prompt minus `_num_prefill_backoff_tokens()`, mirroring P's cut.
-
-        In pull mode P also reports its count in `remote_num_tokens`, which
-        wins when the two sides disagree (e.g. a heterogeneous P that cuts at
-        a different Mamba checkpoint); that only costs a prefix-cache entry.
-        Push mode registers D's blocks before P finishes, so it relies on the
-        mirrored cut alone."""
-        num_prompt_tokens = len(request.prompt_token_ids or [])
-        backoff = self._prefill_backoff()
-        max_tokens = (
-            num_prompt_tokens - backoff
-            if backoff and num_prompt_tokens > backoff
-            else num_prompt_tokens
-        )
-        if request.skip_reading_external_kv:
-            # P doesn't truncate these, see `_truncate_request_for_prefill`.
-            return max_tokens
-        expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
-            num_prompt_tokens
-        )
-        params = request.kv_transfer_params or {}
-        remote_num_tokens = params.get("remote_num_tokens")
-        if not remote_num_tokens or remote_num_tokens == expected:
-            return expected
-        if remote_num_tokens <= max_tokens or not self._has_mamba:
-            # Attention KV is valid for any prefix of what P computed, and a
-            # recurrent state is valid exactly at P's count.
-            logger.warning_once(
-                "Prefiller stopped at %d of %d prompt tokens, but this decoder "
-                "expected %d; outputs are correct but the transferred state may "
-                "not be prefix-cached. Check that P and D run the same vLLM "
-                "version, block size, speculative config and "
-                "mamba_checkpoint_backoff setting.",
-                remote_num_tokens,
-                num_prompt_tokens,
-                expected,
-            )
-            return min(remote_num_tokens, max_tokens)
-        # The recurrent state sits past the tokens this decoder must recompute
-        # and can't be rewound.
-        logger.warning_once(
-            "Prefiller computed %d of %d prompt tokens, more than this decoder "
-            "can load (%d) for a recurrent model; recomputing the prompt "
-            "locally. Check that P and D agree on the speculative config.",
-            remote_num_tokens,
-            num_prompt_tokens,
-            max_tokens,
-        )
-        return 0
-
-    def _truncate_request_for_prefill(self, request: "Request") -> None:
-        """P-side only: drop the trailing `_num_prefill_backoff_tokens()`
-        prompt tokens so the prefiller stops short of what the decoder
-        recomputes locally. For Mamba that is the single token needed to yield
-        h(N-1), or the tail past a prefix-cache checkpoint; for multi-module
-        MTP it is the drafter's whole lookahead window.
-
-        Guarded by `_p_side_truncated` to avoid repeated truncation if the
-        request is preempted and rescheduled."""
-        backoff = self._num_prefill_backoff_tokens(request.num_prompt_tokens)
-        params = request.kv_transfer_params
-        if (
-            backoff
-            and params is not None
-            # Guard against repeated truncation after preemption/reschedule.
-            and not params.get("_p_side_truncated")
-            # A request that skips reading external KV (prompt logprobs)
-            # loads nothing on the decoder, which recomputes past its local hit.
-            and not request.skip_reading_external_kv
-        ):
-            if request.prompt_token_ids is not None:
-                del request.prompt_token_ids[-backoff:]
-            elif request.prompt_embeds is not None:
-                request.prompt_embeds = request.prompt_embeds[:-backoff]
-            else:
-                return
-
-            del request._all_token_ids[-backoff:]
-            request.num_prompt_tokens -= backoff
-            request.max_tokens = 1
-            hash_block_size = self.kv_cache_config.hash_block_size
-            assert hash_block_size is not None
-            request.truncate_block_hashes(
-                hash_block_size, self.vllm_config.num_hash_lookahead_tokens
-            )
-            params["_p_side_truncated"] = True
-
     def _build_save_meta(
         self,
         meta: NixlConnectorMetadata,
@@ -608,12 +398,10 @@ class NixlBaseConnectorScheduler:
             req = req_to_save
 
             assert req.kv_transfer_params is not None
-            clipped_block_id_groups = self.get_exchange_clipped_blocks(
-                new_block_id_groups, clip_ssm=False
-            )
+            blocks = self._transfer_blocks(new_block_id_groups, clip_state=False)
             meta.add_new_req_to_save(
                 request_id=req_id,
-                local_block_ids=clipped_block_id_groups,
+                local_block_ids=blocks.block_ids,
                 kv_transfer_params=req.kv_transfer_params,
             )
             assert scheduler_output.num_scheduled_tokens is not None
@@ -636,18 +424,12 @@ class NixlBaseConnectorScheduler:
         meta = NixlConnectorMetadata()
 
         # Loop through scheduled reqs and convert to ReqMeta.
-        for req_id, (
-            req,
-            block_ids,
-            cached,
-            awaiting_kvs,
-        ) in self._reqs_need_recv.items():
-            assert req.kv_transfer_params is not None
+        for req_id, (req, blocks, awaiting_kvs) in self._reqs_need_recv.items():
             meta.add_new_req_to_recv(
                 request_id=req_id,
-                local_block_ids=block_ids,
+                local_block_ids=blocks.block_ids,
                 kv_transfer_params=req.kv_transfer_params,
-                local_num_computed_blocks=cached,
+                local_first_blocks=blocks.first_blocks,
                 awaiting_kvs=awaiting_kvs,
             )
 
@@ -697,23 +479,64 @@ class NixlBaseConnectorScheduler:
     def has_pending_push_work(self) -> bool:
         return False
 
-    ############################################################
-    # Abstract methods that subclasses must implement
-    ############################################################
-
-    def get_num_new_matched_tokens(
-        self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
-        raise NotImplementedError
-
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
-        raise NotImplementedError
+        params = request.kv_transfer_params
+        if not params:
+            return
+        # Requests whose blocks a peer may read once they finish.
+        if params.get("do_remote_decode") or (
+            params.get("do_remote_prefill") and self.is_bidirectional_kv_xfer_enabled
+        ):
+            self._reqs_in_batch.add(request.request_id)
+        if self.use_host_buffer and params.get("do_remote_decode"):
+            # NOTE: when accelerator is not directly supported by Nixl,
+            # prefilled blocks need to be saved to host memory before transfer.
+            self._reqs_need_save[request.request_id] = request
 
-    def request_finished(
+    def on_events(self, events: Sequence[KVEvent]) -> None:
+        for event in events:
+            req_id = event.request_id
+            # Stop heartbeating for aborted requests that never reached
+            # finished_recving: normal path cleans up in update_connector_output.
+            self._stop_heartbeat(req_id)
+            if req_id not in self._reqs_need_send:
+                # No peer reads its blocks, e.g. an aborted prefill: workers
+                # stop tracking it.
+                self._reqs_not_processed.add(req_id)
+                self._reqs_need_save.pop(req_id, None)
+
+    def request_finished(self, request: "Request") -> tuple[bool, None]:
+        """Whether the workers report the request's blocks sent: if
+        `outgoing`, which core calls first, offered them to a peer."""
+        return request.request_id in self._reqs_need_send, None
+
+    def _outgoing_transfer(
         self,
-        request: "Request",
-        block_ids: BlockIds,
-    ) -> tuple[bool, dict[str, Any] | None]:
-        raise NotImplementedError
+        request: RequestInfo,
+        num_tokens: int,
+        blocks: GPUBlocks,
+        is_p_node: bool,
+        **params: Any,
+    ) -> OutgoingTransfer:
+        """The kv_transfer_params a peer reads or receives `blocks` with,
+        plus the mode's own `params`."""
+        parallel_config = self.vllm_config.parallel_config
+        return OutgoingTransfer(
+            dict(
+                do_remote_prefill=is_p_node,
+                do_remote_decode=not is_p_node,
+                remote_block_ids=blocks.block_ids,
+                remote_engine_id=self.engine_id,
+                remote_request_id=request.request_id,
+                remote_host=self.side_channel_host,
+                remote_port=self.side_channel_port,
+                tp_size=self.transfer_tp_size,
+                dcp_size=parallel_config.decode_context_parallel_size,
+                pp_size=parallel_config.pipeline_parallel_size,
+                remote_num_tokens=num_tokens,
+                transfer_mode=self._TRANSFER_MODE,
+                **params,
+            )
+        )

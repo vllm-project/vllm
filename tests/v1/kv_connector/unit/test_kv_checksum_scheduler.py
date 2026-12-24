@@ -502,7 +502,7 @@ def _cpu_scheduler(kv_cache_config: KVCacheConfig) -> KVChecksumScheduler:
     return KVChecksumScheduler(
         vllm_cfg,  # type: ignore[arg-type]
         SimpleNamespace(kv_cache_config=kv_cache_config),  # type: ignore[arg-type]
-        connector=None,  # type: ignore[arg-type]
+        hit_sources=None,  # type: ignore[arg-type]
     )
 
 
@@ -1029,7 +1029,7 @@ def test_load_from_a_cache_tier_is_not_checksummed(monkeypatch):
     consumer = _Engine("kv_consumer")
     transfer = _prefill(producer, create_request(1, NUM_TOKENS, do_remote_decode=True))
     monkeypatch.setattr(
-        consumer.scheduler.connector,
+        consumer.scheduler.handoff,
         "get_external_cache_hit_sources",
         lambda request, num_tokens: {CacheHitSource.HOST: num_tokens},
     )

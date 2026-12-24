@@ -9,7 +9,6 @@ validated by this test module.
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -17,12 +16,11 @@ import torch
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from vllm import SamplingParams
+from vllm.distributed.kv_transfer.kv_connector.handoff.planner import HandoffPlanner
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     resolve_connector_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
-    KVConnectorRole,
-    MooncakeConnector,
     MooncakeConnectorMetadata,
     MooncakeConnectorScheduler,
     TransferRegion,
@@ -55,6 +53,7 @@ from .test_mooncake_connector import (
     mooncake_register_worker,
 )
 from .utils import (
+    HandoffCore,
     create_request,
     create_scheduler,
     create_vllm_config,
@@ -143,19 +142,6 @@ def make_hybrid_gdn_scheduler(
 
 
 @pytest.mark.cpu_test
-def test_hybrid_gdn_remote_prefill_uses_mamba_n_minus_one():
-    scheduler = make_hybrid_gdn_scheduler(kv_role="kv_consumer")
-    request = create_request(num_tokens=10, do_remote_prefill=True)
-
-    num_new_tokens, is_async = scheduler.get_num_new_matched_tokens(
-        request, num_computed_tokens=0
-    )
-
-    assert num_new_tokens == request.num_prompt_tokens - 1
-    assert is_async is True
-
-
-@pytest.mark.cpu_test
 @pytest.mark.parametrize("mamba_checkpoint_backoff", [False, True])
 @pytest.mark.parametrize(
     "kv_role,expected_backoff_blocks,expected_default_blocks",
@@ -235,49 +221,6 @@ def test_hybrid_gdn_remote_prefill_keeps_local_attention_prefix(
 
 
 @pytest.mark.cpu_test
-def test_hybrid_gdn_remote_decode_truncates_prefill_before_cache_lookup():
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector",
-        kv_role="kv_producer",
-    )
-    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
-    connector = MooncakeConnector(
-        vllm_config,
-        KVConnectorRole.SCHEDULER,
-        make_hybrid_gdn_kv_cache_config(vllm_config.cache_config.block_size),
-    )
-    scheduler = connector.connector_scheduler
-    assert scheduler is not None
-    request = create_request(num_tokens=10, do_remote_decode=True)
-    original_tokens = list(request.prompt_token_ids)
-
-    connector.on_new_request(request)
-    assert request.prompt_token_ids == original_tokens[:-1]
-    assert request._all_token_ids == original_tokens[:-1]
-    assert request.num_prompt_tokens == len(original_tokens) - 1
-    assert request.max_tokens == 1
-    assert request.kv_transfer_params is not None
-    assert request.kv_transfer_params["_p_side_truncated"] is True
-
-    # Re-adding or rescheduling the request must not truncate another token.
-    scheduler.on_new_request(request)
-    assert request.prompt_token_ids == original_tokens[:-1]
-
-    # Prefix-cache matching must not mutate the request after its local lookup.
-    with patch.object(
-        scheduler,
-        "_truncate_mamba_request_for_prefill",
-        side_effect=AssertionError("late Mamba truncation"),
-    ):
-        num_new_tokens, is_async = scheduler.get_num_new_matched_tokens(
-            request, num_computed_tokens=0
-        )
-
-    assert num_new_tokens == 0
-    assert is_async is False
-
-
-@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "hash_block_size, num_lookahead, nixl_kept",
     [(16, 0, 2), (16, 1, 2), (16, 5, 2), (4, 9, 1), (4, 17, 0)],
@@ -320,9 +263,11 @@ def test_lookahead_hashes_follow_truncated_prefill(
     else:
         scheduler = scheduler_cls(config, "test-engine", kv_config)
     # No Mamba checkpoint cut: only the lookahead backoff truncates.
-    scheduler.bind_kv_cache_manager(
-        SimpleNamespace(get_state_checkpoint_tokens=lambda num_tokens: 0)
-    )
+    kv_cache_manager = SimpleNamespace(get_state_checkpoint_tokens=lambda num_tokens: 0)
+    # Core truncates the prefills a handoff connector hands off.
+    on_new_request = HandoffPlanner(
+        config, kv_config, scheduler, kv_cache_manager
+    ).on_new_request
     init_none_hash(sha256)
     hasher = get_request_block_hasher(hash_block_size, sha256, num_lookahead)
     tokens = list(range(3 * hash_block_size + num_lookahead))
@@ -340,7 +285,7 @@ def test_lookahead_hashes_follow_truncated_prefill(
     original_hashes = request.block_hashes.copy()
     assert len(original_hashes) == 3
 
-    scheduler.on_new_request(request)
+    on_new_request(request)
 
     assert request.block_hashes == original_hashes[:nixl_kept]
     assert all(a is b for a, b in zip(request.block_hashes, original_hashes))
@@ -357,7 +302,7 @@ def test_lookahead_hashes_follow_truncated_prefill(
     reference.append_output_token_ids(999)
     assert request.block_hashes == reference.block_hashes
     assert request.block_hashes != original_hashes
-    scheduler.on_new_request(request)
+    on_new_request(request)
     assert request.num_prompt_tokens == len(shortened_tokens)
     assert request.block_hashes == reference.block_hashes
     if isinstance(scheduler, (NixlConnectorScheduler, NixlPushConnectorScheduler)):
@@ -448,15 +393,28 @@ def test_logical_to_kernel_block_ids_expands_fa_not_gdn():
     assert sizes.tolist() == [64] * 17 + [256]
 
 
-def _bind_mooncake_mamba_checkpoints(scheduler: MooncakeConnectorScheduler) -> None:
+def _mooncake_core(kv_role: str, backoff: bool = True) -> HandoffCore:
+    """Core over a Mooncake scheduler with `mamba_checkpoint_backoff` set to
+    `backoff`, and a stand-in KVCacheManager that checkpoints every block."""
+    scheduler = make_hybrid_gdn_scheduler(kv_role, mamba_checkpoint_backoff=backoff)
     block_size = scheduler.block_size
-    scheduler.bind_kv_cache_manager(
+    return HandoffCore(
+        scheduler,
         SimpleNamespace(
             get_state_checkpoint_tokens=lambda num_tokens: (
                 (num_tokens - 1) // block_size * block_size
             )
-        )
+        ),
     )
+
+
+def _mooncake_decode_request(num_tokens: int) -> Request:
+    request = create_request(num_tokens=num_tokens, do_remote_prefill=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params.update(
+        transfer_id="xfer-0", remote_bootstrap_addr="prefill-host:8998"
+    )
+    return request
 
 
 @pytest.mark.cpu_test
@@ -473,17 +431,16 @@ def test_mooncake_mamba_checkpoint_cut(
     local prefill would cache, and D loads up to it without relying on P's
     `remote_num_tokens`. By default both stop at N-1 so D stays decode-only."""
     expected = expected_backoff if backoff else expected_default
-    p_sched = make_hybrid_gdn_scheduler("kv_producer", backoff)
-    d_sched = make_hybrid_gdn_scheduler("kv_consumer", backoff)
-    _bind_mooncake_mamba_checkpoints(p_sched)
-    _bind_mooncake_mamba_checkpoints(d_sched)
+    p_core = _mooncake_core("kv_producer", backoff)
+    d_core = _mooncake_core("kv_consumer", backoff)
 
     p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
-    p_sched.on_new_request(p_req)
+    p_core.on_new_request(p_req)
     assert p_req.num_prompt_tokens == expected
 
-    d_req = create_request(num_tokens=num_tokens, do_remote_prefill=True)
-    assert d_sched.get_num_new_matched_tokens(d_req, 0) == (expected, True)
+    d_req = _mooncake_decode_request(num_tokens)
+    d_core.on_new_request(d_req)
+    assert d_core.get_num_new_matched_tokens(d_req, 0) == (expected, True)
 
 
 @pytest.mark.cpu_test
@@ -497,13 +454,13 @@ def test_mooncake_mamba_checkpoint_cut_d_follows_prefiller(
 ):
     """D loads what P computed when `remote_num_tokens` disagrees with D's cut,
     and recomputes locally when P's recurrent state is past D's backoff."""
-    d_sched = make_hybrid_gdn_scheduler("kv_consumer", mamba_checkpoint_backoff=True)
-    _bind_mooncake_mamba_checkpoints(d_sched)
-    req = create_request(num_tokens=50, do_remote_prefill=True)
+    d_core = _mooncake_core("kv_consumer")
+    req = _mooncake_decode_request(50)
     assert req.kv_transfer_params is not None
     req.kv_transfer_params["remote_num_tokens"] = remote_num_tokens
+    d_core.on_new_request(req)
 
-    count, _ = d_sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    count, _ = d_core.get_num_new_matched_tokens(req, num_computed_tokens=0)
     assert count == expected
 
 

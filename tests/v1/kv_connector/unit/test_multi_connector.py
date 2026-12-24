@@ -1028,21 +1028,22 @@ def test_window_missing_at_shortened_endpoint_falls_back_before_allocation():
 
 @pytest.mark.parametrize("adopted", [32, 64, 80])
 @pytest.mark.cpu_test
-def test_shortened_fallback_validates_mooncake_window(adopted):
-    """Original-endpoint P/D capabilities cannot prove an earlier SWA window."""
+def test_shortened_fallback_validates_child_window(adopted):
+    """A child that restores every group at its own endpoint cannot prove an
+    earlier SWA window."""
     config = _range_config([{"endpoint": 64}])
     config.kv_transfer_config.kv_connector_extra_config["connectors"].append(
-        {"kv_connector": "MooncakeConnector", "kv_role": "kv_consumer"}
+        {"kv_connector": "DecodeBenchConnector", "kv_role": "kv_both"}
     )
     connector = MultiConnector(
         config, KVConnectorRole.SCHEDULER, _range_cache("bounded")
     )
-    request = create_request(num_tokens=97, do_remote_prefill=True)
-    assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
+    request = create_request(num_tokens=97)
+    assert connector.get_num_new_matched_tokens(request, 0) == (96, False)
     assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, 96) == (0, 1)
-    pd = connector.sub_connectors[1]
-    assert pd.get_loaded_kv_cache_group_ids(request) == (0, 1)
-    assert pd.get_loadable_window_group_ids(request, adopted) == ()
+    child = connector.sub_connectors[1]
+    assert child.get_loaded_kv_cache_group_ids(request) == (0, 1)
+    assert child.get_loadable_window_group_ids(request, adopted) == ()
     assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, adopted) == (0,)
 
 
@@ -1066,8 +1067,8 @@ def test_mooncake_window_hit_is_not_shortened_by_compute_budget(token_budget):
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert request.num_computed_tokens == 96
     assert request.request_id not in output.num_scheduled_tokens
-    assert scheduler.connector is not None
-    assert scheduler.connector.get_loaded_kv_cache_group_ids(request) == (0, 1)
+    # The P/D peer's load, not the range child's, restores both groups.
+    assert scheduler.handoff is not None and scheduler.handoff.loads(request)
 
 
 @pytest.mark.parametrize("policy", [None, "range_aware"])

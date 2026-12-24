@@ -444,7 +444,8 @@ async def test_layerwise_state_copy_waits_for_final_kv_and_excludes_scratch(recu
         else CircularBufferManager.config()
     )
     source_blocks = (1, 2, 3) if recurrent else (1,)
-    destination_blocks = (4, 5, 6) if recurrent else (4,)
+    # The decoder's destination is the state slot core plans for it.
+    destination_blocks = (4,)
     with _layerwise_copy_worker(spec=spec, manager_config=manager_config) as worker:
         name = worker.registered_regions[0].layer_name
         source = worker.device_kv_caches[name]

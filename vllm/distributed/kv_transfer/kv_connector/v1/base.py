@@ -815,10 +815,8 @@ class KVConnectorBase_V1(ABC):
 
         Called whenever the request enters the waiting queues, so must be cheap.
         A false positive holds back other async loads until a slot is free.
-        Defaults to the P/D `do_remote_prefill` flag.
         """
-        params = request.kv_transfer_params
-        return bool(params and params.get("do_remote_prefill"))
+        return False
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update KVConnector state from worker-side connectors output.

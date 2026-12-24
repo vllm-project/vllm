@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for MooncakeConnector HMA (Hybrid Memory Architecture) support.
 
-Covers sliding-window clipping, multi-group metadata shape, multi-group
-send trimming, and group counts when planning transfers.
+Covers multi-group metadata shape, the blocks a finished prefill sends,
+multi-group send trimming, and group counts when planning transfers.
 """
 
 import asyncio
@@ -52,150 +52,12 @@ from .test_mooncake_connector import (
     patch_worker_dependencies,
 )
 from .utils import (
+    HandoffCore,
     create_request,
     create_vllm_config,
     make_kv_cache_config,
     maybe_update_block_size,
 )
-
-
-# ---------------------------------------------------------------------------
-#  test_sw_sizes: blocks_per_sw computed from KVCacheConfig
-# ---------------------------------------------------------------------------
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "swa_enabled,expected_blocks_per_sw",
-    [
-        # SWA enabled: full attention (0) + sliding window (2048/16=128+1)
-        (True, [0, 128 + 1]),
-        # SWA disabled: only AttentionSpec (0)
-        (False, [0]),
-    ],
-)
-def test_sw_sizes(swa_enabled, expected_blocks_per_sw):
-    """blocks_per_sw is correctly computed based on SWA enabled/disabled."""
-    block_size = 16
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector",
-        kv_role="kv_both",
-        block_size=block_size,
-    )
-    # Override so HMA detection works
-    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
-    kv_cache_config = make_kv_cache_config(
-        block_size=block_size, swa_enabled=swa_enabled, sw_size=2048
-    )
-
-    assert vllm_config.kv_transfer_config is not None
-    scheduler = MooncakeConnectorScheduler(
-        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
-        vllm_config=vllm_config,
-        engine_id="test-engine",
-        kv_cache_config=kv_cache_config,
-    )
-    assert scheduler.blocks_per_sw == expected_blocks_per_sw
-
-
-# ---------------------------------------------------------------------------
-#  test_is_hma_required: derived from kv_cache_config groups
-# ---------------------------------------------------------------------------
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "swa_enabled,disable_hma,expected_is_hma",
-    [
-        (True, False, True),  # SWA group present, HMA enabled
-        (True, True, False),  # SWA group present, but HMA disabled
-        (False, False, False),  # FA only, HMA not needed
-    ],
-)
-def test_is_hma_required(swa_enabled, disable_hma, expected_is_hma):
-    """_is_hma_required is correctly derived from kv_cache_config."""
-    block_size = 16
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector",
-        kv_role="kv_both",
-        block_size=block_size,
-    )
-    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = disable_hma
-    kv_cache_config = make_kv_cache_config(
-        block_size=block_size, swa_enabled=swa_enabled
-    )
-
-    assert vllm_config.kv_transfer_config is not None
-    scheduler = MooncakeConnectorScheduler(
-        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
-        vllm_config=vllm_config,
-        engine_id="test-engine",
-        kv_cache_config=kv_cache_config,
-    )
-    assert scheduler._is_hma_required is expected_is_hma
-
-
-# ---------------------------------------------------------------------------
-#  test_get_sw_clipped_blocks: sliding-window clipping logic
-# ---------------------------------------------------------------------------
-@pytest.mark.cpu_test
-def test_get_sw_clipped_blocks():
-    """get_sw_clipped_blocks clips SWA group but keeps FA group intact."""
-    block_size = 16
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector",
-        kv_role="kv_both",
-        block_size=block_size,
-    )
-    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
-    # SW=128 tokens → 128/16 = 8 blocks + 1 = 9 blocks_per_sw
-    kv_cache_config = make_kv_cache_config(
-        block_size=block_size, swa_enabled=True, sw_size=128
-    )
-
-    assert vllm_config.kv_transfer_config is not None
-    scheduler = MooncakeConnectorScheduler(
-        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
-        vllm_config=vllm_config,
-        engine_id="test-engine",
-        kv_cache_config=kv_cache_config,
-    )
-    assert scheduler.blocks_per_sw == [0, 9]
-
-    # FA group: 20 blocks, SW group: 20 blocks (exceeds window)
-    fa_blocks = list(range(20))
-    sw_blocks = list(range(100, 120))
-    block_ids = (fa_blocks, sw_blocks)
-
-    clipped = scheduler.get_sw_clipped_blocks(block_ids)
-
-    # FA: untouched (blocks_per_sw[0] = 0)
-    assert clipped[0] == fa_blocks
-    # SW: clipped to last 9 blocks
-    assert clipped[1] == sw_blocks[-9:]
-    assert len(clipped[1]) == 9
-
-
-@pytest.mark.cpu_test
-def test_get_sw_clipped_blocks_noop_no_hma():
-    """get_sw_clipped_blocks is a no-op when HMA is not required."""
-    block_size = 16
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector",
-        kv_role="kv_both",
-        block_size=block_size,
-    )
-    # FA only → _is_hma_required = False
-    kv_cache_config = make_kv_cache_config(block_size=block_size, swa_enabled=False)
-
-    assert vllm_config.kv_transfer_config is not None
-    scheduler = MooncakeConnectorScheduler(
-        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
-        vllm_config=vllm_config,
-        engine_id="test-engine",
-        kv_cache_config=kv_cache_config,
-    )
-    assert scheduler._is_hma_required is False
-
-    block_ids = ([1, 2, 3],)
-    clipped = scheduler.get_sw_clipped_blocks(block_ids)
-    assert clipped == [[1, 2, 3]]
 
 
 # ---------------------------------------------------------------------------
@@ -298,10 +160,12 @@ def test_request_finished_with_hma_groups():
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
     )
+    core = HandoffCore(scheduler)
 
     request = create_request(request_id=1, do_remote_decode=True)
     assert request.kv_transfer_params is not None
     request.kv_transfer_params["transfer_id"] = request.request_id
+    core.on_new_request(request)
 
     from vllm.v1.request import RequestStatus
 
@@ -312,6 +176,7 @@ def test_request_finished_with_hma_groups():
     sw_blocks = list(range(100, 120))
     block_ids = (fa_blocks, sw_blocks)
 
+    core.planner.request_finished(request, block_ids)
     delay_free, _ = scheduler.request_finished(request, block_ids)
     assert delay_free is True
     assert request.request_id in scheduler._reqs_need_send

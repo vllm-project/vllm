@@ -81,11 +81,11 @@ class SchedulerConfig:
     load (e.g. a P/D NIXL pull) before they run: loads in progress, or finished
     and waiting for a running slot.
 
-    Setting it also lets requests the connector may load asynchronously
-    (`KVConnectorBase_V1.may_load_async`, by default P/D remote-prefill
-    requests) start their loads while the running batch is full, so they are
-    ready when a slot frees. `None` (default) keeps current behavior: no cap,
-    and loads start only when a running slot is free.
+    Setting it also lets requests that may load asynchronously (P/D
+    remote-prefill requests, or `KVConnectorBase_V1.may_load_async`) start
+    their loads while the running batch is full, so they are ready when a slot
+    frees. `None` (default) keeps current behavior: no cap, and loads start
+    only when a running slot is free.
     """
 
     max_async_kv_loads_per_step: int | None = Field(default=None, ge=1)

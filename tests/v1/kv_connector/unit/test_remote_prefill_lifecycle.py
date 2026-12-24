@@ -230,8 +230,8 @@ def test_async_kv_load_limits_do_not_block_local_requests(max_inflight, max_per_
     assert scheduler.running == [local]
 
 
-def test_inflight_kv_loads_follow_connector_may_load_async(monkeypatch):
-    """Only requests the connector's may_load_async flags start early loads."""
+def test_inflight_kv_loads_follow_may_load_async(monkeypatch):
+    """Only requests that may load async start early loads."""
     scheduler, block_size = _remote_scheduler(
         max_num_seqs=1, max_num_inflight_kv_loads=2
     )
@@ -241,9 +241,7 @@ def test_inflight_kv_loads_follow_connector_may_load_async(monkeypatch):
         )
         for _ in range(2)
     )
-    monkeypatch.setattr(
-        scheduler.connector, "may_load_async", lambda request: request is early
-    )
+    monkeypatch.setattr(scheduler, "_may_load_async", lambda request: request is early)
     local = create_request(block_size=block_size, num_tokens=block_size)
     scheduler.add_request(local)
     scheduler_output = scheduler.schedule()
@@ -257,6 +255,62 @@ def test_inflight_kv_loads_follow_connector_may_load_async(monkeypatch):
     assert scheduler.running == [local]
     assert early.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert late.status == RequestStatus.WAITING
+
+
+def _nixl_and_store_config(num_defers_before_matching: int = 0):
+    """NIXL next to a store that matches nothing, after deferring its answer
+    `num_defers_before_matching` times."""
+    store = {
+        "kv_connector": "MockKVConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "matched_tokens": 0,
+            "is_async": False,
+            "num_defers_before_matching": num_defers_before_matching,
+        },
+    }
+    return create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
+                store,
+            ]
+        },
+    )
+
+
+def test_remote_prefill_waits_for_a_pending_store_lookup():
+    """A store next to the handoff looks up every request, as its later hooks
+    expect: while its lookup is pending, a remote prefill waits too."""
+    scheduler = create_scheduler(_nixl_and_store_config(num_defers_before_matching=1))
+    request = create_request(num_tokens=48, do_remote_prefill=True)
+    scheduler.add_request(request)
+
+    scheduler_output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING
+    scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+    scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_declined_offer_does_not_wait_for_an_async_load_slot():
+    """A remote prefill whose offer the handoff declines prefills locally; a
+    store next to the handoff does not report the peer's load as its own."""
+    vllm_config = _nixl_and_store_config()
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = 1
+    scheduler = create_scheduler(vllm_config)
+    offered, declined = (
+        create_request(num_tokens=48, do_remote_prefill=True) for _ in range(2)
+    )
+    # The prefill had no blocks to send.
+    declined.kv_transfer_params["remote_block_ids"] = []
+    for request in (offered, declined):
+        scheduler.add_request(request)
+
+    assert list(scheduler.async_kv_waiting) == [offered]
+    assert list(scheduler.waiting) == [declined]
+    assert _kv_fetch_stages(scheduler)[0] == 1
 
 
 def test_basic_lifecycle():
@@ -983,8 +1037,8 @@ def test_async_load_reserves_blocks_for_inflight():
 
     # Partial external matches: req_a loads 1 block, req_b loads 4 blocks.
     with patch.object(
-        scheduler.connector,
-        "get_num_new_matched_tokens",
+        scheduler,
+        "_get_num_new_matched_tokens",
         side_effect=[(BLOCK_SIZE, True), (BLOCK_SIZE * 4, True)],
     ):
         scheduler.schedule()
@@ -1020,8 +1074,8 @@ def test_async_loads_both_admitted_when_pool_fits():
         scheduler.add_request(req)
 
     with patch.object(
-        scheduler.connector,
-        "get_num_new_matched_tokens",
+        scheduler,
+        "_get_num_new_matched_tokens",
         side_effect=[(BLOCK_SIZE, True), (BLOCK_SIZE, True)],
     ):
         scheduler.schedule()
@@ -1059,8 +1113,8 @@ def test_async_load_admitted_when_decode_step_adds_no_block(
     scheduler.add_request(request)
 
     with patch.object(
-        scheduler.connector,
-        "get_num_new_matched_tokens",
+        scheduler,
+        "_get_num_new_matched_tokens",
         return_value=(num_hit_tokens, True),
     ):
         scheduler.schedule()
@@ -1151,8 +1205,8 @@ def test_async_load_reserves_sliding_window_blocks_for_inflight():
         scheduler.add_request(req)
 
     with patch.object(
-        scheduler.connector,
-        "get_num_new_matched_tokens",
+        scheduler,
+        "_get_num_new_matched_tokens",
         return_value=(block_size * 64, True),
     ):
         scheduler_output = scheduler.schedule()
@@ -1232,9 +1286,7 @@ def test_parked_reservation_counts_shared_sliding_window_blocks():
         reserved.append(kwargs.get("reserved_blocks", 0))
         return allocate_slots(*args, **kwargs)
 
-    with patch.object(
-        scheduler.connector, "get_num_new_matched_tokens", side_effect=matched
-    ):
+    with patch.object(scheduler, "_get_num_new_matched_tokens", side_effect=matched):
         scheduler.add_request(req_a)
         scheduler.schedule()
         assert req_a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
@@ -1312,8 +1364,8 @@ def test_async_load_reserves_blocks_for_promotion_margin(
 
     # Both get a full external hit, so each would hold its whole prompt.
     with patch.object(
-        scheduler.connector,
-        "get_num_new_matched_tokens",
+        scheduler,
+        "_get_num_new_matched_tokens",
         side_effect=[(block_size * 4, True), (block_size * 3, True)],
     ):
         scheduler.schedule()
@@ -1383,8 +1435,8 @@ def test_async_load_does_not_double_reserve_mamba_spec_blocks(
         scheduler.add_request(req)
 
     with patch.object(
-        scheduler.connector,
-        "get_num_new_matched_tokens",
+        scheduler,
+        "_get_num_new_matched_tokens",
         side_effect=[(req.num_tokens, True) for req in reqs],
     ):
         scheduler.schedule()
@@ -1438,9 +1490,7 @@ def test_deferred_lookup_does_not_block_parked_load():
             return BLOCK_SIZE * 5, True
         return deferrals.pop() if deferrals else (0, False)
 
-    with patch.object(
-        scheduler.connector, "get_num_new_matched_tokens", side_effect=lookup
-    ):
+    with patch.object(scheduler, "_get_num_new_matched_tokens", side_effect=lookup):
         # Step 1: req_a's lookup is deferred; req_b is admitted as an async
         # load holding 5 of 7 usable blocks.
         scheduler.schedule()
