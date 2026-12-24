@@ -482,7 +482,10 @@ def test_render_matches_python(checkpoint: Checkpoint, tmp_path):
     ]
     found = {}
     with (
-        RemoteLaunchRenderServer(model, python_args) as python_server,
+        # Rust returns image tiles in the processor's original pixel layout.
+        RemoteLaunchRenderServer(
+            model, python_args, env_dict={"VLLM_MM_PREPACK_PATCHES": "0"}
+        ) as python_server,
         RustRenderServer(
             model, [*args, *checkpoint.rust_args], seed=None
         ) as rust_server,

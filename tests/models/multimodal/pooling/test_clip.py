@@ -65,6 +65,20 @@ def test_patch_projection_matches_conv2d(config_cls, embeddings_cls, size, flat_
         torch.testing.assert_close(embeddings(inputs), expected, rtol=0, atol=0)
 
 
+def test_siglip_rounds_projection_before_bias():
+    config = SiglipVisionConfig(image_size=1, patch_size=1, hidden_size=1)
+    embeddings = SiglipVisionEmbeddings(config).bfloat16()
+    weights = {
+        "patch_embedding.weight": torch.ones(1, 3, 1, 1),
+        "patch_embedding.bias": torch.tensor([-1.0]),
+        "position_embedding.weight": torch.zeros(1, 1),
+    }
+    AutoWeightsLoader(embeddings).load_weights(weights.items())
+    # BF16 rounds 1 + 2**-9 to 1. A fused bias would leave 2**-9.
+    patches = torch.tensor([[[1.0, 2**-9, 0.0]]], dtype=torch.bfloat16)
+    assert embeddings(patches).item() == 0
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_siglip_casts_patch_inputs(default_vllm_config, dtype):
     config = SiglipVisionConfig(

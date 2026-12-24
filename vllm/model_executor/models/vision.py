@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from transformers import BatchFeature, PreTrainedConfig
 
+from vllm import envs
 from vllm.config import MultiModalConfig, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -110,7 +111,7 @@ class BasePatchMultiModalProcessor(BaseMultiModalProcessor[_I]):
         data = super()._finalize_hf_mm_data(
             hf_data, hf_kwargs, passthrough_data, processed_data
         )
-        if not data:
+        if not data or not envs.VLLM_MM_PREPACK_PATCHES:
             return data
         config = self._get_patch_config()
         if config is None:

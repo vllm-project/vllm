@@ -323,7 +323,9 @@ class SiglipVisionEmbeddings(nn.Module):
         self, pixel_values: torch.Tensor, interpolate_pos_encoding: bool = False
     ) -> torch.Tensor:
         patches = patchify_pixels(pixel_values, self.patch_size)
-        embeddings = self.patch_embedding(patches)
+        # Match CUDA Conv2d rounding before the bias addition in low precision.
+        embeddings = nn.functional.linear(patches, self.patch_embedding.weight)
+        embeddings += self.patch_embedding.bias
 
         # Packed patches use the configured grid and carry no image dimensions.
         if interpolate_pos_encoding and pixel_values.ndim == 4:
