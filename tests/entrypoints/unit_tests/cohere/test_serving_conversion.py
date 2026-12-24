@@ -971,6 +971,7 @@ class TestApplyCohereTemplateKwargs:
                 response_format={"type": "json_object", "json_schema": schema}
             )
         )
+        assert result.chat_template_kwargs is not None
         assert result.chat_template_kwargs["response_format"] == {
             "type": "json_object",
             "json_schema": schema,
