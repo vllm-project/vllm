@@ -7514,6 +7514,9 @@ def test_async_load_fences_block_writes(
     if layout == "gdn-mtp":
         config.cache_config.prefix_match_unit = 4
         config.cache_config.prefix_cache_retention_interval = None
+        # The 7-block pool fits the producer's first prefill step, after which
+        # it finishes; its full-sequence reservation would not fit.
+        config.scheduler_config.scheduler_reserve_full_isl = False
         set_mtp_config(config)
         spec = replace(spec, dtype=torch.bfloat16)
         other_group = make_kv_cache_group(
@@ -7645,6 +7648,8 @@ def test_async_load_fences_block_writes(
         assert metadata.jobs_to_flush == stores_overwritten_by(
             set().union(*consumer_blocks)
         )
+        # The consumer reuses a block with an outstanding store.
+        assert metadata.jobs_to_flush
         return
     assert not load.sync
     assert not output.num_scheduled_tokens
@@ -7682,6 +7687,9 @@ def test_async_load_fences_block_writes(
         if store_finishes_during_load
         else stores_overwritten_by(set().union(*new_req.block_ids))
     )
+    if layout == "gdn-mtp":
+        # The consumer reuses a block with an outstanding store.
+        assert metadata.jobs_to_flush
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])

@@ -1014,8 +1014,15 @@ class Scheduler(SchedulerInterface):
                     else:
                         preempted_req = self.running[-1]
 
-                    # A deferred free will not help with immediate allocation.
-                    if not self._request_blocks_can_be_freed(preempted_req):
+                    # A deferred free cannot help now. An in-flight Mamba
+                    # prefill can retire its input state on completion, so
+                    # retry then before preempting the request itself.
+                    if not self._request_blocks_can_be_freed(preempted_req) or (
+                        preempted_req is request
+                        and self.need_mamba_block_aligned_split
+                        and request.is_prefill_chunk
+                        and request.num_in_flight_tokens > 0
+                    ):
                         break
 
                     if self.policy == SchedulingPolicy.PRIORITY:

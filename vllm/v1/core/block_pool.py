@@ -70,6 +70,16 @@ class BlockHashToBlockMap:
         block_id = self._cache.get(key)
         return None if block_id is None else self._blocks[block_id]
 
+    def get_referenced_duplicate(
+        self, key: BlockHashWithGroupId
+    ) -> KVCacheBlock | None:
+        """First in-use copy in insertion order, only for duplicated keys."""
+        for block_id in self._dup_ids.get(key, ()):
+            block = self._blocks[block_id]
+            if block.ref_cnt > 0:
+                return block
+        return None
+
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
         dup_ids = self._dup_ids.get(key)
@@ -813,13 +823,15 @@ class BlockPool:
         self._emit_block_removed_events(evicted_hashes)
         return True
 
-    def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
+    def touch(self, blocks: Sequence[KVCacheBlock], record_access: bool = True) -> None:
         """Touch a block increases its reference count by 1, and may remove
         the block from the free queue. This is used when a block is hit by
         another request with the same prefix.
 
         Args:
             blocks: A list of blocks to touch.
+            record_access: Report the touch to the metrics collector as a
+                cache access. False for an extra reference that is not a hit.
 
         """
         for block in blocks:
@@ -830,7 +842,7 @@ class BlockPool:
             if block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
-            if self.metrics_collector:
+            if self.metrics_collector and record_access:
                 self.metrics_collector.on_block_accessed(block)
 
     def is_block_writable(self, block: KVCacheBlock) -> bool:
