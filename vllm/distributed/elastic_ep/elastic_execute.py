@@ -6,6 +6,7 @@ from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from threading import Event
 from typing import TYPE_CHECKING
 
 import torch
@@ -116,6 +117,8 @@ class ElasticEPScalingExecutor:
         )
         self._async_future: Future[None] | None = None
         self._group_cleanup_future: Future[None] | None = None
+        self._policy_watch: Future[None] | None = None
+        self._policy_stop = Event()
 
     @property
     def worker(self):
@@ -285,6 +288,7 @@ class ElasticEPScalingExecutor:
             future.result()
 
     def shutdown(self) -> None:
+        self._policy_stop.set()
         try:
             self._wait_for_group_cleanup()
         finally:
@@ -317,6 +321,11 @@ class ElasticEPScalingExecutor:
             target_world_group = get_standby_world_group()
             assert target_world_group is not None
             sync_flashinfer_autotune_cache(self.worker.model_runner, target_world_group)
+        if new_dp_size > old_dp_size:
+            self._prepare_policy(
+                reconfig_request.new_data_parallel_master_ip,
+                reconfig_request.coord_store_port,
+            )
 
     def _prepare_eplb_communicator(self, eplb_group) -> None:
         assert eplb_group is not None
@@ -619,9 +628,6 @@ class ElasticEPScalingExecutor:
         eplb_state.expert_rearrangement_step = 0
         eplb_state.is_async = is_async_enabled
         # Start the async worker thread if it doesn't exist yet (idempotent).
-        # This is needed for new workers after scale-up: they create EplbState
-        # in setup_eplb_from_mapping() but don't start the thread there because
-        # groups aren't ready yet.
         eplb_state.start_async_loop()
         if get_ep_group().rank == 0:
             logger.info(
@@ -629,7 +635,70 @@ class ElasticEPScalingExecutor:
                 "scheduled" if run_async else "completed",
             )
 
+    def _prepare_policy(self, host: str, port: int) -> None:
+        state = self.worker.model_runner.eplb_state
+        if not state.is_async:
+            return
+        process = state.prepare_policy_process()
+        if state.async_worker is not None:
+            return
+        # External drain can abort without ever calling commit on the worker.
+        if not self.worker.vllm_config.parallel_config.data_parallel_external_lb:
+            return
+        from vllm.distributed.elastic_ep.external_elastic_ep import (
+            ExternalElasticEPScaleCoordinator,
+        )
+        from vllm.distributed.utils import get_cached_tcp_store_client
+
+        def watch_abort() -> None:
+            try:
+                store = get_cached_tcp_store_client(host, port)
+                key = ExternalElasticEPScaleCoordinator.key
+                epoch = store.get(key("current_epoch")).decode()
+                while not store.check([key(epoch, "error")]):
+                    if self._policy_stop.wait(1):
+                        return
+            except Exception:
+                logger.exception("Failed to monitor external scale-up")
+            if state.policy_process is process:
+                state.discard_prepared_policy()
+
+        self._policy_stop.clear()
+        try:
+            self._policy_watch = self._async_executor.submit(watch_abort)
+        except BaseException:
+            state.discard_prepared_policy()
+            raise
+
+    def _check_policy(self, is_existing_worker: bool) -> None:
+        state = self.worker.model_runner.eplb_state
+        if not state.is_async:
+            return
+        if self._policy_watch is not None:
+            self._policy_stop.set()
+            self._policy_watch.result()
+            self._policy_watch = None
+        # All workers must agree before any rank starts the mapping broadcast.
+        group = get_standby_world_group() if is_existing_worker else get_world_group()
+        assert group is not None
+        planner = state.policy_process
+        alive = planner is not None and planner.is_alive()
+        ready = torch.tensor([int(alive)], dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(
+            ready, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+        )
+        if not ready.item():
+            raise RuntimeError("Async EPLB policy process exited before scale-up")
+
     def commit_scale_up(self, is_existing_worker: bool) -> None:
+        try:
+            self._check_policy(is_existing_worker)
+            self._commit_scale_up(is_existing_worker)
+        except BaseException:
+            self.worker.model_runner.eplb_state.discard_prepared_policy()
+            raise
+
+    def _commit_scale_up(self, is_existing_worker: bool) -> None:
         if is_existing_worker:
             self.broadcast_expert_mapping()
             retired_groups = self.switch_and_prepare()
@@ -733,6 +802,8 @@ class ElasticEPScalingExecutor:
             kernel_warmup(self.worker, process_local_only=True)
         if self._can_reuse_fused_moe_kernel():
             self.warm_and_capture()
+        config = self.worker.vllm_config.parallel_config
+        self._prepare_policy(config.data_parallel_master_ip, config._coord_store_port)
 
     def warm_and_capture(self) -> None:
         # Not at module level: the frontend imports this module too.

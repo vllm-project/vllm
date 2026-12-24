@@ -183,8 +183,14 @@ class ElasticEPScalingState:
         elif state == ScaleUpExistingEngineState.COMMIT_SCALE_UP:
             if not self.commit_requested:
                 return False
-            self._commit_new_dp_group()
+            # Keep the old DP group until workers agree the planners are live.
+            check_policy = self.new_parallel_config.eplb_config.use_async
+            if not check_policy:
+                self._activate_new_dp_group()
+            self._sync_engine_state()
             self._collective_rpc("elastic_ep_execute", args=("commit_scale_up", True))
+            if check_policy:
+                self._activate_new_dp_group()
             self.state = ScaleUpExistingEngineState.COMPLETE
             self._update_parallel_config()
             self._send_reconfigure_finished()
@@ -242,7 +248,8 @@ class ElasticEPScalingState:
             if not self.commit_requested:
                 return False
             self._commit_scale_down(removing=False)
-            self._commit_new_dp_group()
+            self._activate_new_dp_group()
+            self._sync_engine_state()
             self._update_parallel_config()
             self.state = ScaleDownRemainingEngineState.COMPLETE
             self._send_reconfigure_finished()
@@ -372,14 +379,16 @@ class ElasticEPScalingState:
             logger.info("[Elastic EP] Synced KV cache memory size to new workers")
         return True
 
-    def _commit_new_dp_group(self):
-        old_dp_group = self.old_dp_group
-        stateless_destroy_torch_distributed_process_group(old_dp_group)
+    def _activate_new_dp_group(self) -> None:
+        assert self.new_dp_group is not None
+        stateless_destroy_torch_distributed_process_group(self.old_dp_group)
+        self.engine_core.dp_group = self.new_dp_group
+        self.engine_core.dp_rank = self.new_dp_group.rank()
+        self.engine_core.dp_store = self.new_dp_store
+
+    def _sync_engine_state(self) -> None:
         assert self.new_dp_group is not None
         new_dp_group = self.new_dp_group
-        self.engine_core.dp_group = new_dp_group
-        self.engine_core.dp_rank = new_dp_group.rank()
-        self.engine_core.dp_store = self.new_dp_store
         engines_running = int(self.engine_core.engines_running)
         current_wave = self.engine_core.current_wave
         step_counter = self.engine_core.step_counter
@@ -396,7 +405,7 @@ class ElasticEPScalingState:
         self.engine_core.current_wave = int(data[1])
         self.engine_core.step_counter = int(data[2])
         if new_dp_group.rank() == 0:
-            logger.info("[Elastic EP] Switched to new setup")
+            logger.info("[Elastic EP] Synchronized engine state")
 
     def _send_reconfigure_finished(self):
         assert self.new_dp_group is not None

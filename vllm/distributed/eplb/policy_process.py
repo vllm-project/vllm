@@ -152,6 +152,9 @@ class EplbPolicyProcess:
             self.close()
             raise EplbPolicyProcessError(str(exc)) from exc
 
+    def is_alive(self) -> bool:
+        return self._finalizer.alive and self._process.poll() is None
+
     def close(self) -> None:
         """Close IPC and reap the child, including an unresponsive policy."""
         self._finalizer()

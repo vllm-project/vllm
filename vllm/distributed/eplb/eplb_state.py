@@ -55,7 +55,7 @@ from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStats
-from .policy_process import EplbPolicyProcess
+from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
 from .rebalance_execute import (
     AsyncEplbLayerResult,
     copy_rows,
@@ -1314,6 +1314,23 @@ class EplbState:
                 self,
                 is_profile=is_profile,
             )
+
+    def prepare_policy_process(self) -> EplbPolicyProcess | None:
+        """Start the CPU planner without binding a worker to the current groups."""
+        if not self.is_async:
+            return None
+        if self.policy_process is None:
+            self.policy_process = EplbPolicyProcess(self.policy)
+        if not self.policy_process.is_alive():
+            self.discard_prepared_policy()
+            raise EplbPolicyProcessError("Async EPLB policy process exited")
+        return self.policy_process
+
+    def discard_prepared_policy(self) -> None:
+        """Only a planner without a transfer thread belongs to Prepare."""
+        if self.async_worker is None and self.policy_process is not None:
+            self.policy_process.close()
+            self.policy_process = None
 
     def stop_async_loop(self, timeout: float = 5) -> None:
         """Cancel and stop the async worker before releasing model resources."""

@@ -590,6 +590,47 @@ def test_ft_reset_skips_subsequent_model_planning_and_retired_group(
     assert target.pending_result is None
 
 
+@pytest.mark.parametrize("commit", [False, True])
+def test_prepared_policy_lifecycle(cpu_group, commit):
+    """Prepare owns only the planner. Commit must reuse it and abort must reap it."""
+    state = _State(device=current_platform.device_type)
+    assert state.prepare_policy_process() is None
+    state.is_async = True
+    process = state.prepare_policy_process()
+    assert process is not None
+    try:
+        assert state.async_worker is None
+        assert state.prepare_policy_process() is process
+        if commit:
+            state.start_async_loop()
+            assert state.policy_process is process
+            state.discard_prepared_policy()
+            assert process.is_alive()
+        else:
+            state.discard_prepared_policy()
+            assert not process.is_alive()
+            assert state.policy_process is None
+    finally:
+        state.stop_async_loop()
+    assert state.policy_process is None
+    assert not process.is_alive()
+
+
+def test_dead_prepared_policy_is_rejected(cpu_group):
+    state = _State(device=current_platform.device_type)
+    state.is_async = True
+    process = state.prepare_policy_process()
+    assert process is not None
+    try:
+        process.close()
+        with pytest.raises(EplbPolicyProcessError, match="exited"):
+            state.start_async_loop()
+        assert state.async_worker is None
+        assert state.policy_process is None
+    finally:
+        state.stop_async_loop()
+
+
 def _wait_for(condition) -> None:
     """Turn a hang of the async worker into a failure."""
     deadline = time.monotonic() + 60
