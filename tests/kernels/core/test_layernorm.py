@@ -7,7 +7,7 @@ import torch
 from tests.kernels.quant_utils import FP8_DTYPE
 from tests.kernels.utils import fp8_allclose, fp8_ulp_distance, opcheck
 from vllm import ir
-from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm, LayerNorm, RMSNorm
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -258,3 +258,30 @@ def test_gemma_rms_norm_mixed_input_weight_dtype(default_vllm_config) -> None:
 
     assert out.dtype == x.dtype
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("shape", [(0, 128), (3, 100), (2, 37, 1152), (256, 1024)])
+@pytest.mark.parametrize("add_scale", [False, True])
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_fused_add_layer_norm(
+    default_vllm_config,
+    shape: tuple[int, ...],
+    add_scale: bool,
+    dtype: torch.dtype,
+) -> None:
+    set_random_seed(0)
+    torch.set_default_device(CUDA_DEVICES[0])
+    hidden_size = shape[-1]
+    layer = LayerNorm(hidden_size, eps=1e-6, enforce_enable=True).to(dtype=dtype)
+    assert layer.weight is not None and layer.bias is not None
+    layer.weight.data.normal_(mean=1.0, std=0.1)
+    layer.bias.data.normal_(std=0.1)
+    x = torch.randn(*shape, dtype=dtype)
+    residual = torch.randn_like(x)
+    scale = torch.randn(hidden_size, dtype=dtype) * 0.1 + 1.0 if add_scale else None
+
+    ref_out, ref_res = layer.forward_native(x, residual, scale)
+    out, res = layer.forward_cuda(x, residual, scale)
+    torch.testing.assert_close(out, ref_out, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(res, ref_res, atol=1e-2, rtol=1e-2)

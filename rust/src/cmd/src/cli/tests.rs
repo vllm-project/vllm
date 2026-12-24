@@ -91,6 +91,26 @@ fn remote_generation_requires_the_worker_context_limit() {
 }
 
 #[test]
+fn remote_generation_rejects_unresolved_context_limit() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "org/model",
+        "--remote-generation-url",
+        "http://worker:50051",
+        "--max-model-len",
+        "auto",
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+
+    expect![["remote --max-model-len must be a positive token count, got `auto`"]]
+        .assert_eq(&args.remote_max_model_len().unwrap_err().to_string());
+}
+
+#[test]
 fn bench_serve_args_parse_without_managed_engine_repartition() {
     let cli = Cli::try_parse_from([
         "vllm-rs",
@@ -154,10 +174,7 @@ fn render_args_build_config_without_tls() {
         "-1",
         "--limit-mm-per-prompt",
         r#"{"image": 2, "video": {"count": 1, "num_frames": 32}}"#,
-        // Set through `VLLM_SKIP_MODEL_NAME_VALIDATION`, which binds this
-        // hidden flag.
         "--skip-model-name-validation",
-        "True",
     ])
     .unwrap();
 
@@ -240,6 +257,8 @@ fn serve_render_and_args_json_read_media_access_flags() {
             "cdn.example",
             "--allowed-local-media-path",
             "/srv/media",
+            "--media-fetch-max-retries",
+            "3",
         ];
         let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
         Cli::try_parse_from(args.chain(flags)).unwrap().command
@@ -263,6 +282,7 @@ fn serve_render_and_args_json_read_media_access_flags() {
             allowed_local_media_path: Some(
                 "/srv/media",
             ),
+            fetch_max_retries: 2,
         }
     "#]]
     .assert_debug_eq(&media_access);
@@ -270,7 +290,7 @@ fn serve_render_and_args_json_read_media_access_flags() {
     let args = parse_runtime_args_json(
         r#"{"model_tag": "Qwen/Qwen3-0.6B",
             "allowed_media_domains": ["media.example", "cdn.example"],
-            "allowed_local_media_path": "/srv/media"}"#,
+            "allowed_local_media_path": "/srv/media", "media_fetch_max_retries": 3}"#,
     )
     .unwrap();
     assert_eq!(args.media.media_access(), media_access);
@@ -422,7 +442,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         ),
                         generation_config: Auto,
                         override_generation_config: {},
-                        engine_ready_timeout_secs: 600,
+                        engine_ready_timeout_secs: None,
                         tool_call_parser: Auto,
                         reasoning_parser: Auto,
                         tool_strict_level: None,
@@ -439,6 +459,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         chat_template: None,
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
+                        anthropic_disabled_thinking_effort: None,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
@@ -1420,7 +1441,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     // Set through `VLLM_LOG_STATS_INTERVAL`,
     // `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION`,
     // `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`,
-    // `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`, `VLLM_SKIP_MODEL_NAME_VALIDATION`,
+    // `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`,
     // `VLLM_SERVER_DEV_MODE`, `VLLM_ALLOW_RUNTIME_LORA_UPDATING`,
     // `VLLM_MAX_N_SEQUENCES`, and `VLLM_MAX_COMPLETION_PROMPTS`, which bind
     // these hidden flags.
@@ -1468,6 +1489,8 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     ]);
     assert!(!config.server.api_server_options.skip_model_name_validation);
     assert!(!config.server.api_server_options.allow_runtime_lora_updating);
+    let config = parse(&["--skip-model-name-validation"]);
+    assert!(config.server.api_server_options.skip_model_name_validation);
     let config = parse(&["--http-max-request-body-size", "0"]);
     assert_eq!(
         config.server.api_server_options.request_body_limit_bytes,
@@ -2489,6 +2512,94 @@ fn serve_rejects_unknown_reasoning_effort_map_key() {
     assert!(error.to_string().contains("unknown variant `meduim`"));
 }
 
+/// `--anthropic-disabled-thinking-effort` becomes the `none` entry of
+/// `--reasoning-effort-map` on `serve`, `render` and `--args-json`, unless it
+/// is `auto` or the map has its own `none` entry.
+#[test]
+fn disabled_thinking_effort_lowers_into_the_none_entry() {
+    let mut actual = String::new();
+    for (effort, map) in [
+        (None, None),
+        (Some("auto"), None),
+        (Some("low"), None),
+        (Some("not-an-effort"), None),
+        (Some("low"), Some(r#"{"none":"none"}"#)),
+    ] {
+        let flags = (effort.into_iter())
+            .flat_map(|effort| ["--anthropic-disabled-thinking-effort", effort])
+            .chain(map.into_iter().flat_map(|map| ["--reasoning-effort-map", map]));
+        let parse = |subcommand| {
+            let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
+            Cli::try_parse_from(args.chain(flags.clone())).unwrap().command
+        };
+        let Command::Serve(serve) = parse("serve") else {
+            panic!("expected serve args");
+        };
+        let Command::Render(render) = parse("render") else {
+            panic!("expected render args");
+        };
+        let mut args_json = serde_json::json!({"model_tag": "Qwen/Qwen3-0.6B"});
+        if let Some(effort) = effort {
+            args_json["anthropic_disabled_thinking_effort"] = effort.into();
+        }
+        if let Some(map) = map {
+            args_json["reasoning_effort_map"] = serde_json::from_str(map).unwrap();
+        }
+        let args_json = args_json.to_string();
+        let frontend = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--dry-run",
+            "--args-json",
+            &args_json,
+        ])
+        .unwrap()
+        .frontend_config()
+        .unwrap()
+        .server
+        .reasoning_effort_map;
+
+        let lowered = serve.to_server_config().reasoning_effort_map;
+        assert_eq!(render.into_config().reasoning_effort_map, lowered);
+        assert_eq!(frontend, lowered);
+        let (effort, map) = (effort.unwrap_or("-"), map.unwrap_or("-"));
+        actual.push_str(&format!("{effort}, {map}: {lowered:?}\n"));
+    }
+    expect![[r#"
+        -, -: {}
+        auto, -: {}
+        low, -: {None: "low"}
+        not-an-effort, -: {None: "not-an-effort"}
+        low, {"none":"none"}: {None: "none"}
+    "#]]
+    .assert_eq(&actual);
+}
+
+/// `auto` hands `none` to the renderer; it means nothing for another effort.
+#[test]
+fn reasoning_effort_map_accepts_auto_only_for_none() {
+    let serve = |map| {
+        Cli::try_parse_from([
+            "vllm-rs",
+            "serve",
+            "Qwen/Qwen3-0.6B",
+            "--reasoning-effort-map",
+            map,
+        ])
+        .map_err(|error| error.to_string())
+    };
+    let args_json = |map| {
+        read_args_json(&format!(
+            r#"{{"model_tag":"Qwen/Qwen3-0.6B","reasoning_effort_map":{map}}}"#
+        ))
+    };
+    assert!(serve(r#"{"none":"auto"}"#).is_ok());
+    assert!(args_json(r#"{"none":"auto"}"#).is_ok());
+    let expected = "`auto` is a value only for `none`, not for `low`";
+    assert!(serve(r#"{"low":"auto"}"#).unwrap_err().contains(expected));
+    assert!(args_json(r#"{"low":"auto"}"#).unwrap_err().contains(expected));
+}
+
 #[test]
 fn serve_passes_api_keys_into_config() {
     let cli = Cli::try_parse_from([
@@ -2728,7 +2839,7 @@ fn frontend_args_json_applies_defaults() {
     let runtime = args.read_args_json().unwrap();
     assert_eq!(runtime.model.id, "Qwen/Qwen3-0.6B");
     assert_eq!(runtime.generation_config, GenerationConfigMode::Auto);
-    assert_eq!(runtime.engine_ready_timeout_secs, 600);
+    assert_eq!(runtime.engine_ready_timeout_secs, None);
     assert_eq!(runtime.tool_call_parser, ParserSelection::None);
     assert_eq!(runtime.reasoning_parser, ParserSelection::None);
     assert_eq!(runtime.renderer, RendererSelection::Auto);
@@ -3080,7 +3191,7 @@ fn frontend_args_json_accepts_supported_non_default_fields() {
         panic!("expected frontend args");
     };
     let runtime = args.read_args_json().unwrap();
-    assert_eq!(runtime.engine_ready_timeout_secs, 42);
+    assert_eq!(runtime.engine_ready_timeout_secs, Some(42));
     assert_eq!(runtime.model.revision.as_deref(), Some("release"));
     assert_eq!(runtime.generation_config, GenerationConfigMode::Vllm);
     assert_eq!(
@@ -3658,7 +3769,6 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
     for flags in [
         // Python's defaults are refused too when set explicitly: the Rust
         // frontend does not honor them.
-        ["--media-fetch-max-retries", "3"],
         ["--media-url-allow-redirects", "0"],
         ["--max-image-pixels", "178956970"],
         ["--max-audio-decode-duration-s", "600"],
@@ -3686,10 +3796,7 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
         "media_cache": "/tmp/media",
     }))
     .unwrap();
-    expect![
-        "VLLM_MEDIA_FETCH_MAX_RETRIES: only values up to 1 are implemented in Rust frontend, not 3"
-    ]
-    .assert_eq(&json(serde_json::json!({ "media_fetch_max_retries": 3 })).unwrap_err());
+
     expect!["VLLM_VIDEO_LOADER_BACKEND: unknown variant `identity`, expected `opencv`"]
         .assert_eq(&json(serde_json::json!({ "video_loader_backend": "identity" })).unwrap_err());
     expect!["VLLM_MAX_IMAGE_PIXELS: argument is not implemented in Rust frontend yet"]
@@ -3774,7 +3881,7 @@ fn args_json_tells_malformed_from_rejected() {
         (r#"{"model_tag":"m","tool_server":"demo"}"#, "rejected"),
         (r#"{"model_tag":"m","enable_cohere_api":true}"#, "rejected"),
         (
-            r#"{"model_tag":"m","media_fetch_max_retries":3}"#,
+            r#"{"model_tag":"m","media_fetch_max_retries":5000000000}"#,
             "rejected",
         ),
         (
@@ -4396,7 +4503,7 @@ fn serve_args_accept_handshake_aliases() {
                         ),
                         generation_config: Auto,
                         override_generation_config: {},
-                        engine_ready_timeout_secs: 600,
+                        engine_ready_timeout_secs: None,
                         tool_call_parser: Auto,
                         reasoning_parser: Auto,
                         tool_strict_level: None,
@@ -4413,6 +4520,7 @@ fn serve_args_accept_handshake_aliases() {
                         chat_template: None,
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
+                        anthropic_disabled_thinking_effort: None,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
@@ -4661,6 +4769,77 @@ fn serve_hybrid_lb_frontend_connects_only_its_ranks() {
 }
 
 #[test]
+fn engine_ready_timeout_applies_only_when_set() {
+    fn ready_timeout(transport_mode: TransportMode) -> Option<Duration> {
+        match transport_mode {
+            TransportMode::HandshakeOwner { ready_timeout, .. }
+            | TransportMode::Bootstrapped { ready_timeout, .. } => ready_timeout,
+        }
+    }
+    let serve = |flags: &[&str]| {
+        let args = parse_serve_flags(flags).unwrap();
+        let config = args.to_engine_core_config("tcp://127.0.0.1:29550".into(), &topology(&args));
+        ready_timeout(config.transport_mode)
+    };
+    let frontend = |args_json: &str| {
+        let cli = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--listen-fd",
+            "3",
+            "--input-listener-fd",
+            "999999",
+            "--output-listener-fd",
+            "999998",
+            "--args-json",
+            args_json,
+        ])
+        .unwrap();
+        let Command::Frontend(args) = cli.command else {
+            panic!("expected frontend args");
+        };
+        ready_timeout(args.into_config().unwrap().engine_core.transport_mode)
+    };
+
+    expect![[r#"
+        [
+            (
+                "serve",
+                None,
+            ),
+            (
+                "serve, explicit",
+                Some(
+                    42s,
+                ),
+            ),
+            (
+                "frontend",
+                None,
+            ),
+            (
+                "frontend, explicit",
+                Some(
+                    42s,
+                ),
+            ),
+        ]
+    "#]]
+    .assert_debug_eq(&[
+        ("serve", serve(&[])),
+        (
+            "serve, explicit",
+            serve(&["--engine-ready-timeout-secs", "42"]),
+        ),
+        ("frontend", frontend(r#"{"model_tag":"Qwen/Qwen3-0.6B"}"#)),
+        (
+            "frontend, explicit",
+            frontend(r#"{"model_tag":"Qwen/Qwen3-0.6B","engine_ready_timeout_secs":42}"#),
+        ),
+    ]);
+}
+
+#[test]
 fn serve_frontend_config_uses_dp_address_as_advertised_host() {
     let cli = Cli::try_parse_from([
         "vllm-rs",
@@ -4750,6 +4929,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                    fetch_max_retries: 0,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -4809,7 +4989,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     engine_start_index: 0,
                     engine_count: 4,
                     data_parallel_size: 4,
-                    ready_timeout: 600s,
+                    ready_timeout: None,
                     local_input_address: Some(
                         "<ipc input>",
                     ),
@@ -4917,6 +5097,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                    fetch_max_retries: 0,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -4976,7 +5157,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     engine_start_index: 0,
                     engine_count: 4,
                     data_parallel_size: 4,
-                    ready_timeout: 600s,
+                    ready_timeout: None,
                     local_input_address: None,
                     local_output_address: None,
                 },
@@ -5190,6 +5371,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                    fetch_max_retries: 0,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -5249,7 +5431,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     engine_start_index: 3,
                     engine_count: 1,
                     data_parallel_size: 4,
-                    ready_timeout: 600s,
+                    ready_timeout: None,
                 },
                 coordinator_mode: External {
                     address: "tcp://127.0.0.1:7000",

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -101,6 +102,7 @@ def _make_bare_scheduler(
     scheduler._gpu_block_pool = BlockPool(
         num_gpu_blocks=64, enable_caching=True, hash_block_size=hash_block_size
     )
+    scheduler.bind_kv_cache_manager(_pool_kv_manager(scheduler._gpu_block_pool))
     scheduler._num_workers = 1
     scheduler._next_store_job_id = 0
     scheduler._pinned_saves = {}
@@ -2096,10 +2098,19 @@ def store_scheduler() -> MooncakeStoreScheduler:
         return_value=_StubLookupClient(hit_tokens=16),
     ):
         scheduler = MooncakeStoreScheduler(config, cache)
-    scheduler.bind_gpu_block_pool(
-        BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
+    scheduler.bind_kv_cache_manager(
+        _pool_kv_manager(
+            BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
+        )
     )
     return scheduler
+
+
+def _pool_kv_manager(pool: BlockPool) -> Any:
+    return SimpleNamespace(
+        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
+        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
+    )
 
 
 def _make_offload_policy_request(
@@ -2303,7 +2314,7 @@ def _scheduled_save_case() -> tuple[
     ):
         scheduler = MooncakeStoreScheduler(config, kv_config)
     pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=16)
-    scheduler.bind_gpu_block_pool(pool)
+    scheduler.bind_kv_cache_manager(_pool_kv_manager(pool))
     tokens = list(range(32))
     request = Request(
         "admission",

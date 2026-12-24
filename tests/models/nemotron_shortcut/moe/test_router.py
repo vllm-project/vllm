@@ -15,7 +15,6 @@ from vllm.config import get_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.models.nemotron_shortcut.nvidia.moe import NemotronShortcutMoE
 from vllm.models.nemotron_shortcut.nvidia.moe.fused_topk import fused_logit_bias_topk
-from vllm.models.nemotron_shortcut.nvidia.moe.layer import dp_padding_rows
 from vllm.platforms import current_platform
 
 from ..utils import build, make_config
@@ -122,11 +121,3 @@ def test_layer_routes_with_the_kernel_unless_batch_invariant(
         routed = moe.experts.router.select_experts(hidden_states, logits)
     assert moe.fused_topk is not batch_invariant
     assert_bitwise(routed, torch_route(logits, bias, 6, sorted_ids=batch_invariant))
-
-
-def test_padding_rows_are_routed_normally_without_data_parallelism(dist_init):
-    """With one DP rank no engine pads to another's token count, and the
-    router keeps routing the CUDA graph padding rows as before."""
-    pad = torch.arange(8, device="cuda") >= 5
-    with set_forward_context(None, get_current_vllm_config(), is_padding=pad):
-        assert dp_padding_rows(8) is None

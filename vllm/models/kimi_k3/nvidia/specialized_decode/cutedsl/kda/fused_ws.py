@@ -283,7 +283,7 @@ class KdaFusedWS:
         psums = alloc(smem, Float32, (2, 64, 4))
         out_sums = alloc(smem, Float32, (2, 8, 4))
         dots = alloc(smem, Float32, (K, 2 * T + 1))
-        bars = smem.allocate(cutlass.Uint64, 12)
+        bars = smem.allocate_array(cutlass.Uint64, 12)
         state_full, state_empty, ops_full, done = bars, bars + 2, bars + 4, bars + 8
 
         if tid == 0:
@@ -360,8 +360,11 @@ class KdaFusedWS:
             if t_g == 0:
                 wait(state_empty, j % 2, scope="cta")
                 if j + 1 < count:
+                    fence_async_shared()  # page: generic reads before the refill
                     self.load_page(args, page, following, state_full)
             wait(ops_full + b, (j // 4) % 2, scope="cta")
+            # Lets ptxas prove the warp is converged: no slow fallback copy of the scan.
+            cute.arch.sync_warp()
             if meta[b, 0] != 0:
                 head, token, n = meta[b, 2], meta[b, 3], meta[b, 4]
                 rec, slot = meta[b, 5], meta[b, 6]
