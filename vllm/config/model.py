@@ -431,7 +431,7 @@ class ModelConfig:
     the weights while the engine is awake (e.g. a `collective_rpc` that modifies
     parameters in place); otherwise a later wake-up restores stale weights.
     Requires `enable_sleep_mode` with the `cumem` backend; not supported with
-    LoRA, whose adapter slots are rewritten while serving."""
+    LoRA, EPLB or elastic EP, which rewrite weights in place while serving."""
     enable_nccl_comm_suspend: bool = False
     """Enable releasing NCCL communicator memory during sleep mode
     (`ncclCommSuspend`/`ncclCommResume`). Experimental; when disabled

@@ -1919,16 +1919,20 @@ class VllmConfig:
                     "PD with decode_context_parallel_size > 1 is only "
                     "supported for MLA models."
                 )
-        if (
-            self.lora_config is not None
-            and self.model_config is not None
-            and self.model_config.sleep_reuse_cpu_backup
-        ):
-            raise ValueError(
-                "sleep_reuse_cpu_backup is not supported with LoRA: adapter "
-                "slots are rewritten while serving, so a reused CPU backup of "
-                "the weights could be stale."
-            )
+        if self.model_config is not None and self.model_config.sleep_reuse_cpu_backup:
+            # These rewrite weights in place while serving, so a reused CPU
+            # backup of the weights could be stale.
+            rewriters = {
+                "LoRA": self.lora_config is not None,
+                "EPLB": self.parallel_config.enable_eplb,
+                "elastic EP": self.parallel_config.enable_elastic_ep,
+            }
+            if enabled := [name for name, on in rewriters.items() if on]:
+                raise ValueError(
+                    "sleep_reuse_cpu_backup is not supported with "
+                    f"{', '.join(enabled)}: weights are rewritten in place while "
+                    "serving, so a reused CPU backup could be stale."
+                )
         if self.lora_config is not None:
             self.lora_config.verify_with_parallel_config(self.parallel_config)
             self.lora_config.verify_with_kernel_config(self.kernel_config)

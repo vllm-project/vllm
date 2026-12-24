@@ -24,7 +24,7 @@ Level 1 sleep will offload the model weights and discard the KV cache. The conte
 
 The CPU backup of the weights is kept after a wake-up. By default, every level 1 sleep still copies all weights to it again. When the weights do not change while the engine is awake, as when switching between models for serving, `--sleep-reuse-cpu-backup` (`LLM(..., sleep_reuse_cpu_backup=True)`) skips that copy: only the first sleep, and the first sleep after a weight change, copies the weights. This shortens the sleep and avoids a long device-to-host transfer, which otherwise competes with other copies on the same GPU, such as KV cache transfers of a disaggregated prefill instance.
 
-vLLM's own weight-update paths (`reload_weights` and weight transfer updates) invalidate the backup, so the next sleep copies again. Do not enable the option if something else writes into the weights while the engine is awake, for example a `collective_rpc` that modifies parameters in place: the next wake-up would restore the previous weights. It is not supported with LoRA.
+vLLM's own weight-update paths (`reload_weights` and weight transfer updates) invalidate the backup, so the next sleep copies again. Do not enable the option if something else writes into the weights while the engine is awake, for example a `collective_rpc` that modifies parameters in place: the next wake-up would restore the previous weights. It is not supported with LoRA, EPLB or elastic expert parallelism, which rewrite weights in place while serving.
 
 ### What level 2 keeps
 
