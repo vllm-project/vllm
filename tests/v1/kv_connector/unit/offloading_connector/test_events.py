@@ -439,6 +439,19 @@ def test_store_preserves_extra_keys_after_request_freed(
     """Async stores retain each block's namespace after Request cleanup."""
     block_hashes = [_hash(i) for i in range(4)]
     embeddings = torch.arange(32, dtype=torch.float32).reshape(16, 2)
+    adapter = ("adapter",) if with_lora else ()
+    extras: list[tuple[object, ...]]
+    if source == "salt":
+        extras = [("salt",), (), (), ()]
+    elif source == "multimodal":
+        extras = [(("img0", 1),), (("img1", 2),), (("img1", -2),), (("img1", -6),)]
+    else:
+        extras = [
+            (hashlib.sha256(embeddings[i : i + 4].numpy().tobytes()).digest(),)
+            for i in range(0, 16, 4)
+        ]
+    expected = [adapter + extra or None for extra in extras]
+
     request = Request(
         request_id="extra-keys",
         prompt_token_ids=list(range(16)),
@@ -465,10 +478,13 @@ def test_store_preserves_extra_keys_after_request_freed(
     for chunk_idx, key in enumerate(keys):
         if record_snapshot:
             tracker.record_store(request, group, chunk_idx, key)
+    tracker.on_request_removed(request.request_id)
     request_ref = weakref.ref(request)
-    del request
+    embeddings_ref = weakref.ref(embeddings)
+    del request, embeddings
     gc.collect()
     assert request_ref() is None
+    assert embeddings_ref() is None
 
     stores = list(
         tracker.take_events(
@@ -484,22 +500,38 @@ def test_store_preserves_extra_keys_after_request_freed(
             ]
         )
     )
-    adapter = ("adapter",) if with_lora else ()
-    extras: list[tuple[object, ...]]
-    if source == "salt":
-        extras = [("salt",), (), (), ()]
-    elif source == "multimodal":
-        extras = [(("img0", 1),), (("img1", 2),), (("img1", -2),), (("img1", -6),)]
-    else:
-        extras = [
-            (hashlib.sha256(embeddings[i : i + 4].numpy().tobytes()).digest(),)
-            for i in range(0, 16, 4)
-        ]
-    expected = [adapter + extra or None for extra in extras]
     assert [event.extra_keys for event in stores] == [expected[:2], expected[2:]]
     assert [event.lora_id for event in stores] == [7 if with_lora else None] * 2
     [removed] = tracker.take_events([_removed_event(keys)])
     assert removed.block_hashes == [_wire_hash(h) for h in block_hashes]
+
+
+@pytest.mark.cpu_test
+def test_store_after_decode_hashes_partial_and_empty_embedding_slices():
+    init_none_hash(sha256)
+    embeddings = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    request = Request(
+        "decode",
+        None,
+        SamplingParams(max_tokens=5),
+        None,
+        prompt_embeds=embeddings,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    tracker = _tracker()
+    tracker.on_new_request(request, (_group_config(blocks_per_chunk=2),))
+    request.append_output_token_ids([4, 5, 6, 7, 8])
+    key = make_offload_key(request.block_hashes[-1], 0)
+    tracker.on_request_removed(request.request_id)
+    del request
+
+    [stored] = tracker.take_events(
+        [_stored_event([key], req_id="decode", positions=[8])]
+    )
+    assert stored.extra_keys == [
+        (hashlib.sha256(embeddings.numpy().tobytes()).digest(),),
+        (hashlib.sha256(b"").digest(),),
+    ]
 
 
 @pytest.mark.parametrize("partial", [False, True])

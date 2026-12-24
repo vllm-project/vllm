@@ -24,10 +24,11 @@ the hashes of the blocks after the last null page, without tokens. A chunk with
 no captured store keeps the placeholder payload.
 """
 
+import hashlib
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import msgspec
 
@@ -65,8 +66,6 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
-    import torch
-
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
         GroupOffloadConfig,
     )
@@ -83,6 +82,7 @@ _MEDIUM_TO_EVENT_STR: dict[Medium, str] = {
 _PRIMARY_RESIDENCY_BIT = 1
 # Cap on retired request contexts kept when manager pending work never clears.
 _MAX_RETIRED_REQUEST_CONTEXTS = 64
+_EMPTY_EMBED_HASH = hashlib.sha256(b"").digest()
 
 
 class OffloadingEventGroupSpec(NamedTuple):
@@ -137,8 +137,8 @@ class _RequestEventContext:
     lora_request: "LoRARequest | None"
     cache_salt: str | None
     mm_features: list[MultiModalFeatureSpec]
-    prompt_embeds: "torch.Tensor | None"
-    _prompt_embeds_per_block_hashes: dict[tuple[int, int], bytes]
+    num_prompt_embeds: int
+    embed_hashes: dict[tuple[int, int], bytes] | None
     resumable: bool
     kv_transfer_params: dict[str, Any] | None
     group_configs: dict[int, "GroupOffloadConfig"]
@@ -146,6 +146,14 @@ class _RequestEventContext:
     pending_stores: dict[OffloadKey, _OffloadEventMetadata] = field(
         default_factory=dict
     )
+
+    def get_prompt_embeds_hash(self, start: int, end: int) -> bytes | None:
+        if self.embed_hashes is None:
+            return None
+        # Decode-only blocks hash an empty slice of the original tensor.
+        if start >= self.num_prompt_embeds:
+            return _EMPTY_EMBED_HASH
+        return self.embed_hashes[start, end]
 
 
 def describes_group(group_config: "GroupOffloadConfig") -> bool:
@@ -201,6 +209,8 @@ def _as_window_blocks(
         meta.parent_block_hash = meta.block_hashes[live_suffix_start - 1]
         meta.block_hashes = meta.block_hashes[live_suffix_start:]
         meta.extra_keys = meta.extra_keys[live_suffix_start:]
+        if meta.lookahead_token_ids is not None:
+            meta.lookahead_token_ids = meta.lookahead_token_ids[live_suffix_start:]
     return meta
 
 
@@ -213,9 +223,12 @@ def _block_extra_keys(
 ) -> tuple[tuple[Any, ...] | None, ...]:
     """Each block's hash extra keys, as the GPU block pool publishes them."""
     assert (end - start) % block_size == 0
-    if not (req.lora_request or req.mm_features or req.cache_salt) and (
-        req.prompt_embeds is None
-    ):
+    has_embeds = (
+        req.embed_hashes is not None
+        if isinstance(req, _RequestEventContext)
+        else req.prompt_embeds is not None
+    )
+    if not (req.lora_request or req.mm_features or req.cache_salt or has_embeds):
         return (None,) * ((end - start) // block_size)
     keys: list[tuple[Any, ...] | None] = []
     mm_idx = 0
@@ -225,7 +238,7 @@ def _block_extra_keys(
         block_end = block_start + block_size
         if num_hash_lookahead_tokens:
             block_keys, mm_idx = generate_lookahead_block_hash_extra_keys(
-                cast(Request, req),
+                req,
                 block_start,
                 block_end,
                 block_end + num_hash_lookahead_tokens,
@@ -233,7 +246,7 @@ def _block_extra_keys(
             )
         else:
             block_keys, mm_idx = generate_block_hash_extra_keys(
-                cast(Request, req), block_start, block_end, mm_idx
+                req, block_start, block_end, mm_idx
             )
         keys.append(block_keys)
     return tuple(keys)
@@ -283,6 +296,20 @@ class OffloadingEventsTracker:
         """Retain only the request fields needed for complete-chunk stores."""
         if not self.self_describing_enabled:
             return
+        num_prompt_embeds = 0
+        embed_hashes = None
+        if request.prompt_embeds is not None:
+            # Event blocks can span multiple hash blocks. Include the last
+            # partial slice in case decode tokens complete it later.
+            num_prompt_embeds = len(request.prompt_embeds)
+            embed_hashes = {}
+            sizes = {g.tokens_per_block for g in group_configs if describes_group(g)}
+            for size in sizes:
+                for start in range(0, num_prompt_embeds, size):
+                    end = start + size + self.num_hash_lookahead_tokens
+                    digest = request.get_prompt_embeds_hash(start, end)
+                    assert digest is not None
+                    embed_hashes[start, end] = digest
         self._retired_request_contexts.pop(request.request_id, None)
         self._request_contexts[request.request_id] = _RequestEventContext(
             block_hashes=request.block_hashes,
@@ -292,11 +319,8 @@ class OffloadingEventsTracker:
             mm_features=[
                 replace(feature, data=None) for feature in request.mm_features
             ],
-            # Retain the tensor for cache misses; the hash helper skips
-            # even cached digests if it is None. This keeps it alive for
-            # the context's lifetime, including undrained store events.
-            prompt_embeds=request.prompt_embeds,
-            _prompt_embeds_per_block_hashes=request._prompt_embeds_per_block_hashes,
+            num_prompt_embeds=num_prompt_embeds,
+            embed_hashes=embed_hashes,
             resumable=request.resumable,
             kv_transfer_params=request.kv_transfer_params,
             group_configs={config.group_idx: config for config in group_configs},

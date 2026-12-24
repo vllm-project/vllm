@@ -17,6 +17,7 @@ import torch
 
 import vllm.v1.core.kv_cache_planning as kv_cache_planning
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
+import vllm.v1.request as request_module
 from tests.v1.core.utils import (
     full_layer,
     mamba_layer,
@@ -74,7 +75,6 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     make_block_hash_with_group_id,
     null_head_len,
-    tensor_data,
     to_event_extra_keys,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -111,6 +111,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.metrics.stats import CachingMetrics, PrefixCacheStats
 from vllm.v1.request import Request
+from vllm.v1.utils import tensor_data
 
 pytestmark = pytest.mark.cpu_test
 
@@ -1215,13 +1216,13 @@ def test_generate_block_hash_extra_keys_prompt_embeds():
     # Test with prompt embeds for the first block
     extra_keys, _ = generate_block_hash_extra_keys(request, 0, 5, 0)
     expected_embeds = prompt_embeds[0:5]
-    expected_hash = hashlib.sha256(kv_cache_utils.tensor_data(expected_embeds)).digest()
+    expected_hash = hashlib.sha256(tensor_data(expected_embeds)).digest()
     assert extra_keys == (("prompt_embeds", expected_hash),)
 
     # Test with prompt embeds for the second block
     extra_keys, _ = generate_block_hash_extra_keys(request, 5, 10, 0)
     expected_embeds = prompt_embeds[5:10]
-    expected_hash = hashlib.sha256(kv_cache_utils.tensor_data(expected_embeds)).digest()
+    expected_hash = hashlib.sha256(tensor_data(expected_embeds)).digest()
     assert extra_keys == (("prompt_embeds", expected_hash),)
 
 
@@ -1237,14 +1238,13 @@ def test_generate_block_hash_extra_keys_prompt_embeds_cached(monkeypatch):
     )
 
     num_tensor_data_calls = 0
-    original_tensor_data = kv_cache_utils.tensor_data
 
     def counting_tensor_data(tensor: torch.Tensor):
         nonlocal num_tensor_data_calls
         num_tensor_data_calls += 1
-        return original_tensor_data(tensor)
+        return tensor_data(tensor)
 
-    monkeypatch.setattr(kv_cache_utils, "tensor_data", counting_tensor_data)
+    monkeypatch.setattr(request_module, "tensor_data", counting_tensor_data)
 
     extra_keys_1, _ = generate_block_hash_extra_keys(request, 0, 5, 0)
     extra_keys_2, _ = generate_block_hash_extra_keys(request, 0, 5, 0)
