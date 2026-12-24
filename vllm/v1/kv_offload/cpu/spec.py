@@ -70,12 +70,22 @@ def _all_workers_barrier() -> None:
 
 def run_on_rank0(fn: Callable[[], T]) -> T:
     """Run `fn` on rank 0 while the other workers wait, and return its
-    result on every worker."""
+    result on every worker. If it raises, every worker raises."""
     groups = _startup_groups()
-    is_rank0 = all(group.rank_in_group == 0 for group in groups)
-    result: Any = fn() if is_rank0 else None
+    result: Any = None
+    error: Exception | None = None
+    failure: str | None = None
+    if all(group.rank_in_group == 0 for group in groups):
+        try:
+            result = fn()
+        except Exception as e:
+            error, failure = e, repr(e)
     for group in groups:
-        result = group.broadcast_object(result)
+        result, failure = group.broadcast_object((result, failure))
+    if error is not None:
+        raise error
+    if failure is not None:
+        raise RuntimeError(f"Startup work failed on rank 0: {failure}")
     return result
 
 

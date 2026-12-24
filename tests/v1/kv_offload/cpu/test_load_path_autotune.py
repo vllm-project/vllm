@@ -75,6 +75,24 @@ def test_autotune_reduces_mixed_copy_sizes(monkeypatch: pytest.MonkeyPatch) -> N
     assert autotune_load_min_n([4096, 16384], 8192, HOST, CPU) is None
 
 
+def test_autotune_stops_at_the_first_size_that_forces_dma(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Largest first: a page too large to measure keeps the handler on DMA, so
+    the smaller pages are not timed."""
+    small, large = 32 * 1024, 128 * 1024
+    asked: list[int] = []
+
+    def measure(copy_size: int, *args) -> list[float] | None:
+        asked.append(copy_size)
+        return None if copy_size == large else [3.0, 1.5, 0.75, 0.5, 0.3]
+
+    monkeypatch.setattr(load_path_autotune, "_measure_copy_size", measure)
+
+    assert autotune_load_min_n([small, large], 8192, HOST, CPU) is None
+    assert asked == [large]
+
+
 def test_autotune_failure_keeps_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*args):
         raise RuntimeError("no batch memcpy")

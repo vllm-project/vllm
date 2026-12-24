@@ -41,19 +41,28 @@ def autotune_load_min_n(
 
     A transfer sends all of a handler's copy sizes in one call, so the
     per-size cutoffs are reduced to one: the largest, or DMA for everything
-    if any size never wins on Triton.
+    if any size never wins on Triton. Sizes are measured from the largest, the
+    likeliest to stay on DMA, and the rest are skipped once one does.
     """
-    min_n_by_size = {
-        size: _autotune_copy_size(size, bytes_per_chunk, host, device)
-        for size in copy_sizes
-    }
+    min_n_by_size: dict[int, int | None] = {}
+    for size in sorted(copy_sizes, reverse=True):
+        min_n = _autotune_copy_size(size, bytes_per_chunk, host, device)
+        min_n_by_size[size] = min_n
+        if min_n is None:
+            break
     min_ns = list(min_n_by_size.values())
     reduced = None if None in min_ns else max(m for m in min_ns if m is not None)
-    if len(set(min_ns)) > 1:
+    if len(copy_sizes) > 1:
         logger.info(
             "KV offload load handler mixes copy sizes (%s); using %s for all",
             ", ".join(
-                f"{size} B: {_describe(min_n)}" for size, min_n in min_n_by_size.items()
+                f"{size} B: "
+                + (
+                    _describe(min_n_by_size[size])
+                    if size in min_n_by_size
+                    else "not measured"
+                )
+                for size in copy_sizes
             ),
             _describe(reduced),
         )

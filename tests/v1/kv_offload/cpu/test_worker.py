@@ -36,6 +36,7 @@ from vllm.v1.kv_offload.cpu.engines.base import (
     CopyStream,
 )
 from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
+from vllm.v1.kv_offload.cpu.load_path_autotune import LoadPathAutotuneError
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
@@ -227,6 +228,23 @@ def test_autotune_runs_on_rank0_only(monkeypatch: pytest.MonkeyPatch) -> None:
         assert cpu_spec.run_on_rank0(functools.partial(measure, rank)) == 128
 
     assert measured_on == [0]
+
+
+def test_autotune_failure_on_rank0_reaches_every_rank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rank 0 broadcasts its failure before raising it, so the other ranks fail
+    too instead of waiting in the collective."""
+    sent: list[object] = []
+
+    def fail() -> int:
+        raise LoadPathAutotuneError("copies still in flight")
+
+    for rank, error in ((0, LoadPathAutotuneError), (1, RuntimeError)):
+        groups = [_FakeGroup(rank, sent)]
+        monkeypatch.setattr(cpu_spec, "_startup_groups", lambda g=groups: g)
+        with pytest.raises(error, match="copies still in flight"):
+            cpu_spec.run_on_rank0(fail)
 
 
 def test_autotune_stays_within_a_joining_elastic_replica(
