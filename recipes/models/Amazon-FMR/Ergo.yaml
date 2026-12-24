@@ -6,7 +6,7 @@ meta:
   provider: "Amazon FMR"
   description: "1.1T-parameter MoE (55B active): 256 non-gated ReLU² experts (top-8) + one shared expert with per-expert output RMSNorm, GQA attention with sliding window on 3 of every 4 layers, and a separately released DSpark draft."
   date_added: 2026-12-01
-  date_updated: 2026-12-15
+  date_updated: 2026-12-22
   tasks:
     - text
   performance_headline: "~200 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on two 4-GPU GB300 trays (DP2 x TP4)"
@@ -19,15 +19,19 @@ meta:
     h200: verified
     mi350x: verified
     mi355x: supported
+    mi300x: verified
+    mi325x: supported
 
 model:
   model_id: "Amazon-FMR/Ergo"
   min_vllm_version: "nightly"
   nightly_required: true
-  docker_image: "vllm/vllm-openai:amazon-fmr-ergo"
+  docker_image:
+    nvidia: "vllm/vllm-openai:amazon-fmr-ergo"
+    amd: "vllm/vllm-openai-rocm:nightly"
   install:
     docker:
-      note: "Serve from the dedicated Ergo image; no pip wheel is available yet."
+      note: "Serve from the dedicated Ergo image on NVIDIA, or the ROCm nightly on AMD; no pip wheel is available yet."
     pip: false
   default_frontend: rust
   architecture: moe
@@ -81,6 +85,8 @@ variants:
       - gb200
       - b300
       - h200
+      - mi300x
+      - mi325x
     # Routed experts ~1.08T params at 4.25 bits (~575 GB) plus the BF16
     # remainder with the shared expert replicated per GPU (~245 GB on 8 GPUs,
     # from the MXFP8 load measured on 8 x B300), x 1.2.
@@ -112,6 +118,24 @@ variants:
       - "online"
       - "--quantization-config"
       - '{"moe":"mxfp8"}'
+  nvfp4:
+    model_id: "RedHatAI/Ergo-NVFP4"
+    precision: nvfp4
+    supported_hardware:
+      - gb300
+      - gb200
+      - b200
+      - b300
+    # 75.9 GiB per GPU measured after load on 8 x B200 (TP8, EP8), ~652 GB,
+    # x 1.2.
+    vram_minimum_gb: 782
+    min_vllm_version: "0.36.0"
+    tp: 8
+    description: "Compressed-tensors quantization by Red Hat: NVFP4 W4A4 routed experts, FP8-block W8A8 attention and shared expert, BF16 remainder, FP32 embedding and LM head."
+    extra_args:
+      - "--moe-backend"
+      - "flashinfer_trtllm"
+      - "--disable-flashinfer-autotune"
   mxfp4_rocm:
     label: "MXFP4 (ROCm)"
     precision: mxfp4
@@ -171,7 +195,12 @@ strategy_hardware:
     mi350x: unsupported
     mi355x: unsupported
 
-hardware_overrides: {}
+hardware_overrides:
+  amd:
+    extra_env:
+      # Selects the aiter W4A16 MXFP4 experts; without it MXFP4 MoE falls back
+      # to the much slower dequantizing emulation.
+      VLLM_ROCM_USE_AITER: "1"
 
 strategy_overrides: {}
 
@@ -807,14 +836,14 @@ presets:
       Load balance: `--data-parallel-multi-port-external-lb` starts one API server per DP rank, on :8100 and :8101, and vllm-router >= 0.1.17 `--policy sticky_least_loaded` on :8000 fronts both: a session's first request (keyed by `X-Session-ID`) goes to the DP rank with the fewest active sessions and its later turns stay there, so they reuse that rank's prefix cache. Send a session key on every request, as in `gb300_dep2_tp4`.
 
   mi355x_agentx:
-    label: "AgentX TP8, EP8, amd_kernels + mono"
+    label: "AgentX TP8, EP8, amd_kernels + mono + sharded prefill"
     hardware: mi355x
     strategy: single_node_tep
     variants: [mxfp4_rocm]
     workload: "Agentic (InferenceX AgentX)"
-    description: "One TP8 + EP8 engine on one 8 x MI355X node with the amd_kernels Ergo routes and the mono decode kernel at every point: dual-batch overlap and six-token DSpark up to concurrency 16; no dual-batch overlap, shorter prefill intervals, eight-token DSpark and two memory-for-speed amd_kernels options at 32 and 64."
-    source: { label: "InferenceX #5655", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5655", key: "ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels", revision: bce90af49f2205f2daf72c3b7b460c3786ed21e1 }
-    image: "vllm/vllm-openai-rocm:amazon-fmr-ergo-36a9c105@sha256:2e8a615934d4f7bcdab8f24de7ca0e28c955b56fcc7db1c2ef4e411fc6018895"
+    description: "One TP8 + EP8 engine on one 8 x MI355X node with the amd_kernels Ergo routes, a token-sharded prefill (sequence-parallel residual stream, Ulysses attention, fused-EP MoE with an MXFP8 replicated shared expert) and the mono decode kernel up to concurrency 32: six-token DSpark up to concurrency 8, eight-token DSpark from 16, no dual-batch overlap, per-point scheduler settings and batch-sharded sampling at 32 and 64."
+    source: { label: "InferenceX #5737", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5737", key: "ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels", revision: 6297614ba25ed6071752c1f9280bf3346fa5c73f }
+    image: "vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d"
     select:
       features: { tool_calling: true, reasoning: true, spec_decoding: true }
     args:
@@ -823,91 +852,170 @@ presets:
       - "1048576"
       - "--override-generation-config"
       - '{"max_new_tokens": 131072}'
-      - "--monokernel"
     env:
       # The variant offers only the Python frontend (the dedicated ROCm image); this lane ran the Rust frontend.
       VLLM_USE_RUST_FRONTEND: "1"
       VLLM_ENGINE_READY_TIMEOUT_S: "7200"
       HSA_DISABLE_COREDUMP_ON_EXCEPTION: "1"
+      # Shard the residual stream by token across the TP ranks on steps of 2,048+ tokens.
+      VLLM_RESIDUAL_SP_MIN_TOKENS: "2048"
+      VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: "262144"
     json_args:
       "--speculative-config": { revision: dd6ea892381880c614a3b6167efb37ebd6dc781f, num_speculative_tokens: 6, attention_backend: TRITON_ATTN }
+      "--additional-config": { ulysses_prefill: full }
+      "--kernel-config": { amd_kernels: { ergo_fused_ep_prefill: true, ergo_fused_ep_shared_mxfp8: true, ergo_prefill_fp8kv_max_query_len: 8192, ergo_attn_proj_dual_weights: true, ergo_replicated_vocab_table: true } }
     points:
-      c1: &dbo_point
+      c1:
         label: "1"
         concurrency: 1
-        args: ["--max-num-seqs", "64", "--max-num-batched-tokens", "32768", "--prefill-schedule-interval", "96", "--enable-dbo", "--dbo-prefill-token-threshold", "2048", "--dbo-decode-token-threshold", "65536"]
-      c4: { <<: *dbo_point, label: "4", concurrency: 4 }
-      c8: { <<: *dbo_point, label: "8", concurrency: 8, default: true }
-      c16: { <<: *dbo_point, label: "16", concurrency: 16 }
+        args: ["--max-num-seqs", "16", "--max-num-batched-tokens", "8192", "--prefill-schedule-interval", "96", "--monokernel"]
+      c4:
+        label: "4"
+        concurrency: 4
+        args: ["--max-num-seqs", "16", "--max-num-batched-tokens", "8192", "--prefill-schedule-interval", "24", "--monokernel"]
+      c8:
+        label: "8"
+        concurrency: 8
+        default: true
+        args: ["--max-num-seqs", "16", "--max-num-batched-tokens", "8192", "--prefill-schedule-interval", "32", "--monokernel"]
+      c16:
+        label: "16"
+        concurrency: 16
+        args: ["--max-num-seqs", "24", "--max-num-batched-tokens", "8192", "--prefill-schedule-interval", "64", "--monokernel"]
+        json_args: &eight_draft
+          "--speculative-config": { num_speculative_tokens: 8 }
       c32:
         label: "32"
         concurrency: 32
-        args: ["--max-num-seqs", "24", "--max-num-batched-tokens", "8192", "--prefill-schedule-interval", "24"]
-        env: { VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: "262144" }
-        json_args: &large_c_json
-          "--speculative-config": { num_speculative_tokens: 8 }
-          "--kernel-config": { amd_kernels: { ergo_attn_proj_dual_weights: true, ergo_replicated_vocab_table: true } }
+        args: ["--max-num-seqs", "24", "--max-num-batched-tokens", "8192", "--prefill-schedule-interval", "24", "--monokernel", "--enable-batch-sharded-sampling"]
+        json_args: *eight_draft
       c64:
         label: "64"
         concurrency: 64
-        args: ["--max-num-seqs", "56", "--max-num-batched-tokens", "16384", "--prefill-schedule-interval", "22"]
-        env: { VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: "262144" }
-        json_args: *large_c_json
+        args: ["--max-num-seqs", "64", "--max-num-batched-tokens", "8192", "--prefill-schedule-interval", "8", "--enable-batch-sharded-sampling"]
+        json_args:
+          "--speculative-config": { num_speculative_tokens: 8 }
+          # 64 requests x 9 rows per decode step; the default capture size stops below that.
+          "--compilation-config": { max_cudagraph_capture_size: 576 }
+          # Memory for KV cache: the attention projection weights and the vocabulary table stay sharded.
+          "--kernel-config": { amd_kernels: { ergo_attn_proj_dual_weights: false, ergo_replicated_vocab_table: false } }
     runbook: |
       The MI355X AgentX lane `ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels` in
       [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/)
-      ([SemiAnalysisAI/InferenceX#5655](https://github.com/SemiAnalysisAI/InferenceX/pull/5655)),
+      ([SemiAnalysisAI/InferenceX#5737](https://github.com/SemiAnalysisAI/InferenceX/pull/5737)),
       on the MXFP4 checkpoint and the DSpark draft at revision `dd6ea892`. Throughput runs
       replaced block verification with synthetic rejection at the golden DSpark acceptance
       length (3.96 for six tokens, 4.28 for eight, thinking on); the commands above keep
-      block verification.
+      block verification. The per-point settings are the ones Andy Luo measured for this stack
+      in [andyluo7/ergo#2](https://github.com/andyluo7/ergo/pull/2), without his
+      `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (see below).
 
-      The image `amazon-fmr-ergo-36a9c105` is the vLLM nightly `44d15cc` with the Ergo ROCm
-      model (#71245), the `amd_kernels` Ergo routes (#74450, including
-      `VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER`), the mono decode kernel (#74493,
-      `--monokernel`) and `amd_kernels` `v20261215.01+4e5d7fd` (the tag #74450 pins). With the
-      package installed the routes are on by default: attention projection (fused QKV,
-      skinny WO), FP8-KV verify and prefill attention, sliding-window verify, the MoE
-      experts and router, shared and dense FFN, shared-expert overlap, fused layer
-      boundaries and the DSpark draft and verify kernels. A vLLM nightly carries all of this once #74450 and
-      #74493 are merged. Pull the pinned digest
-      (`docker pull vllm/vllm-openai-rocm:amazon-fmr-ergo-36a9c105@sha256:2e8a615934d4f7bcdab8f24de7ca0e28c955b56fcc7db1c2ef4e411fc6018895`),
-      not the `amazon-fmr-ergo` tag of the variant's install step.
+      The image `amazon-fmr-ergo-92248b2d` is the vLLM nightly `124544149` (it has the Ergo ROCm
+      model #71245, the `amd_kernels` Ergo routes #74450 and the mono decode kernel #74493)
+      with a Python overlay of #74613 (token-sharded residual stream), #74677 (DSpark draft
+      `fc` column-parallel at TP > 1), #75090 (fused-EP prefill MoE, MXFP8 replicated shared
+      expert, configurable FP8-KV prefill limit), #74744 (Ulysses prefill attention) and
+      [#75381](https://github.com/vllm-project/vllm/pull/75381) (FP32 ReduceScatter), on
+      `amd_kernels` `v20261215.01+4e5d7fd`. During token-sharded prefill, the layer-0 dense
+      FFN casts BF16 partials to FP32 before ReduceScatter across all eight TP ranks
+      and rounds the result to BF16 once.
 
-      - **Every point** runs `--monokernel`: a decode or verify step of up to 16 rows runs
-        each layer as one fused kernel. The draft runs on Triton attention.
-      - **Concurrency 1-16** run dual-batch overlap on prefill steps of 2048+ tokens (decode
-        steps stay below the 65,536-token decode threshold, so the monokernel never sees a
-        micro-batched step), 32,768-token steps, prefill admitted once every 96 engine
-        steps and six draft tokens.
-      - **Concurrency 32 and 64** (tuned by Aditya Nandakumar) run without dual-batch
-        overlap, with 8,192 / 16,384-token steps, prefill every 24 / 22 steps, eight draft
-        tokens, a 262,144-token context-parallel chunk for long prefills in AITER
-        FlashAttention, and two `amd_kernels` options that trade memory for speed: a second
-        copy of the attention projection weights (`ergo_attn_proj_dual_weights`) and the
-        vocabulary table replicated on every GPU (`ergo_replicated_vocab_table`).
+      Use this pinned image in place of the variant's `amazon-fmr-ergo` tag.
 
-      One-hour AgentX runs on one 8 x MI355X node (agentx-harness 1.0.14, trace set
-      `semianalysis_cc_traces_weka_062126`, a fresh server per point, single run per point,
-      not yet InferenceX CI runs). Concurrency 32 and 64 were measured with the concurrency
-      1-16 settings (dual-batch overlap, 32,768-token steps, interval 96, six draft tokens,
-      `--max-num-seqs` 64), not the settings above:
+      ```bash
+      docker pull vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d
+      ```
 
-      | Concurrency | Interactivity p50 / p90 (tokens/s/user) | Total tokens/s per GPU | TTFT p50 / p90 |
-      | --- | ---: | ---: | ---: |
-      | 8 | 338.5 / 282.0 | 7,431 | 0.54 / 1.37 s |
-      | 16 | 297.9 / 225.0 | 13,773 | 0.87 / 2.15 s |
-      | 32 (concurrency 1-16 settings) | 207.7 / 121.1 | 25,997 | 1.60 / 3.85 s |
-      | 64 (concurrency 1-16 settings) | 86.8 / 38.7 | 31,912 | 4.11 / 8.09 s |
+      - **Every point** shards the residual stream by token across the TP ranks on steps of
+        2,048 or more tokens (`VLLM_RESIDUAL_SP_MIN_TOKENS`), runs Ulysses prefill attention
+        (`--additional-config '{"ulysses_prefill":"full"}'`) and the fused-EP prefill MoE
+        with an MXFP8 replicated shared expert (`ergo_fused_ep_prefill`,
+        `ergo_fused_ep_shared_mxfp8`), serves prefill chunks of up to 8,192 new tokens
+        on the FP8-KV prefill kernel (`ergo_prefill_fp8kv_max_query_len`), takes 8,192-token
+        steps and uses a 262,144-token context-parallel chunk for long prefills in AITER
+        FlashAttention. No point runs dual-batch overlap: with TP8 + EP8 and one
+        data-parallel rank vLLM builds no micro-batch runner, so it changes no kernel and
+        only costs about 0.5 GiB of KV cache per GPU.
+      - **Concurrency 1-32** run `--monokernel`: a decode or verify step of up to 16 rows
+        runs each layer as one fused kernel. The draft runs on Triton attention. Concurrency
+        1, 4 and 8 run 16 sequences with prefill admitted every 96, 24 and 32 engine steps
+        and six draft tokens; concurrency 16 runs 24 sequences, every 64 steps and eight
+        draft tokens; concurrency 32 runs 24 sequences, every 24 steps, eight draft tokens
+        and batch-sharded sampling.
+      - **Concurrency 64** runs 64 sequences, prefill every 8 steps, eight draft tokens,
+        batch-sharded sampling and a 576-token decode CUDA graph capture size (64 requests of
+        nine rows each). It leaves out `--monokernel` (its steps are larger than 16 rows) and
+        keeps the attention projection weights and the vocabulary table sharded, which leaves
+        about 10 GiB more KV cache per GPU.
+      - Do not set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`: the captured sharded
+        stream uses the custom all-reduce, which cannot export buffers allocated under
+        expandable segments, and the server stops during CUDA graph capture.
 
-      With the concurrency 32 and 64 settings above, Aditya Nandakumar measured one-hour
-      runs on another MI355X node: p90 interactivity 116.8 at 28,250 total tokens/s per GPU
-      at concurrency 32, and 45.3 at 39,110 and 47.9 at 38,850 at concurrency 64 (two runs).
-      Concurrency 1 and 4 were not run for an hour.
+      InferenceX tested `92248b2d` in
+      [run 50185133846](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/50185133846).
 
-      Accuracy with block verification through the InferenceX eval path (concurrency 64,
-      the concurrency 1-16 settings with `--max-num-seqs` 128): GSM8K 5-shot strict match
-      0.9689, GPQA Diamond 0.9167.
+      **Historical results for `601890f5` (before the FP32 ReduceScatter fix).**
+      The accuracy and throughput figures below come from
+      [run 50153166262](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/50153166262).
+      At concurrency 64 with block verification, the evaluation recorded
+      GSM8K 5-shot strict match 0.9674, GPQA Diamond 0.9192, mean acceptance length 4.31
+      against the golden 4.28.
+
+      One-hour AgentX results of the same run (one 8 x MI355X node, a fresh server per point,
+      one run per point, trace set `semianalysis_cc_traces_weka_062126`, throughput with
+      synthetic rejection at the golden acceptance length), next to the previous lane
+      (`amazon-fmr-ergo-36a9c105`, InferenceX #5655, run 49660526613):
+
+      | Concurrency | Interactivity p50 / p90 (tokens/s/user) | Total tokens/s per GPU | TTFT p50 / p90 | Previous lane: p90 / tokens/s per GPU |
+      | --- | ---: | ---: | ---: | ---: |
+      | 1 | 527.5 / 507.3 | 3,566 | 0.17 / 0.56 s | 498.1 / 3,532 |
+      | 4 | 524.2 / 397.6 | 4,614 | 0.13 / 0.37 s | 388.6 / 4,953 |
+      | 8 | 444.8 / 315.2 | 7,868 | 0.21 / 0.53 s | 323.8 / 7,885 |
+      | 16 | 351.8 / 250.3 | 14,225 | 0.56 / 1.33 s | 240.8 / 14,035 |
+      | 32 | 247.7 / 149.4 | 28,743 | 0.41 / 1.20 s | 129.4 / 28,402 |
+      | 64 | 99.8 / 62.6 | 44,202 | 0.45 / 1.64 s | 51.2 / 39,300 |
+
+  mi300x_tp8: &ergo_mi300x_tp8
+    label: "TP8, EP8 (1 node)"
+    hardware: mi300x
+    strategy: single_node_tep
+    variants: [default]
+    workload: "Chat / agentic"
+    default: true
+    description: "One engine on one 8 x MI300X node: attention TP8, routed experts EP8 on aiter's Triton W4A16 kernel with the MXFP4 weights, attention and the DSpark draft (8 tokens) on ROCM_AITER_UNIFIED_ATTN."
+    select:
+      frontend: rust
+      features: { tool_calling: true, reasoning: true, spec_decoding: true }
+    # --draft-kv-pool is not in vLLM main yet.
+    remove_args: ["--draft-kv-pool"]
+    args:
+      - "--tensor-parallel-size"
+      - "8"
+      - "--attention-backend"
+      - "ROCM_AITER_UNIFIED_ATTN"
+    json_args:
+      --speculative-config: { attention_backend: "ROCM_AITER_UNIFIED_ATTN" }
+    env:
+      VLLM_USE_RUST_FRONTEND: "1"
+      VLLM_ROCM_USE_AITER: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "1800"
+    runbook: |
+      One engine on one 8 x MI300X (gfx942) node, 192 GB per GPU. Attention runs TP8 and the routed experts EP8 (32 per GPU). MI300X has no FP4 or MXFP8 matrix cores, so the experts stay MXFP4 in memory (the model takes 73.6 GiB per GPU, 82.9 GiB with the DSpark draft) and run as W4A16 on aiter's Triton `moe_gemm_a16w4`: the weights are dequantized in the kernel, and both expert GEMM inputs are rounded to MXFP8 values, as the experts were trained. The per-expert output RMSNorm runs on the unweighted GEMM2 rows before the top-k sum. `VLLM_ROCM_USE_AITER=1` selects this path; without it the MXFP4 experts fall back to a dequantizing emulation, which gave one user about 29 output tokens/s instead of about 190.
+
+      The target's and the DSpark draft's attention both run on `ROCM_AITER_UNIFIED_ATTN`, with a BF16 KV cache: it was the fastest attention backend measured here. Keep both flags, since ROCm does not pick it by default.
+
+      DSpark drafts 8 tokens per step. On GSM8K 56% of the drafted tokens were accepted (mean acceptance length 5.4), and against the target alone it gave about 3.7x the output tokens/s for one user (192 against 52) and about 1.9x at 64 concurrent requests (2,081 against 1,092). GSM8K accuracy was 97% either way. The KV cache holds about 6.3M tokens with DSpark and about 11.8M without.
+
+      The numbers above are one run each on vLLM main of 2026-12-17 with aiter 0.1.31.post1. The MXFP8 and BF16 variants need about 1.6 TB and do not fit on one 8 x MI300X node.
+
+  mi325x_tp8:
+    <<: *ergo_mi300x_tp8
+    label: "TP8, EP8 (1 node)"
+    hardware: mi325x
+    default: false
+    description: "The `mi300x_tp8` configuration on 8 x MI325X: same gfx942 kernels, 256 GB per GPU."
+    runbook: |
+      Same configuration as `mi300x_tp8`; MI325X is the same gfx942 architecture with 256 GB per GPU, so the extra memory goes to the KV cache. The numbers in the `mi300x_tp8` runbook were measured on MI300X.
 
 notes:
   - title: "Ergo on AMD Instinct MI350X and MI355X"
@@ -921,7 +1029,17 @@ notes:
       features: [spec_decoding]
     body: |
       The ROCm configuration uses eight draft tokens and AITER FlashAttention for the draft. The NVIDIA draft KV pool option is unavailable in this image.
-      The MI355X AgentX preset (`mi355x_agentx`) instead runs the draft on Triton attention with six draft tokens up to concurrency 16 and eight at 32 and 64, on its own image with the full context and the Rust frontend.
+      The MI355X AgentX preset (`mi355x_agentx`) instead runs the draft on Triton attention with six draft tokens up to concurrency 8 and eight from 16, on its own image with the full context and the Rust frontend.
+  - title: "FlashInfer autotuning on the NVFP4 checkpoint"
+    when:
+      variants: [nvfp4]
+    body: |
+      The command disables FlashInfer's autotuner. With this checkpoint the autotuner re-profiles its shape buckets once per MoE layer (~7 min x 63 layers on B200), and the cache lives inside the container, so a fresh container pays it again. Drop `--disable-flashinfer-autotune` for autotuned kernels at the cost of a long warmup.
+  - title: "NVFP4 build requirement"
+    when:
+      variants: [nvfp4]
+    body: |
+      The NVFP4 checkpoint needs vLLM with its compressed-tensors Ergo support: main since 2026-12-21, so vLLM 0.36.0+. An `amazon-fmr-ergo` image tag built before that date cannot load it; pull a newer tag.
 
 guide: |
   ## Runtime
@@ -939,8 +1057,11 @@ guide: |
   | `Amazon-FMR/Ergo` (default) | MXFP4 | as released, no quantization flag |
   | `Amazon-FMR/Ergo-mxfp8` | MXFP8 | as released, no quantization flag |
   | `Amazon-FMR/Ergo-bf16` | BF16 | `--quantization online --quantization-config '{"moe":"mxfp8"}'`: experts quantized to MXFP8 at load |
+  | `RedHatAI/Ergo-NVFP4` | NVFP4 | as released, no quantization flag |
 
-  Everything but the routed experts is BF16 in all three, with an FP32 embedding and LM head.
+  Everything but the routed experts is BF16 in the three Amazon-FMR checkpoints, with an FP32 embedding and LM head.
+
+  `RedHatAI/Ergo-NVFP4` is a compressed-tensors quantization of Ergo by Red Hat: NVFP4 W4A4 routed experts, FP8-block W8A8 attention and shared expert, BF16 remainder, and the same FP32 embedding and LM head. Its experts serve on FlashInfer's TRT-LLM NVFP4 kernels, so the DeepGEMM MegaMoE presets cover the Amazon-FMR checkpoints only; the NVFP4 variant carries its own MoE backend and disables the FlashInfer autotuner, whose per-layer warmup is costly with this checkpoint. Validated end to end on one 8 x B200 node (TP8, EP8, DSpark drafts) at parity with the MXFP4/MXFP8 siblings of the same model: GPQA-Diamond 0.901 (0.909 / 0.907), MMLU-Pro 0.870 (0.874 / 0.874), SWE-bench Verified 0.770 (0.764 / 0.774).
 
   ## Tokenizer
 
@@ -948,4 +1069,4 @@ guide: |
 
   ## References
 
-  - Model cards: [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo), [Amazon-FMR/Ergo-mxfp8](https://huggingface.co/Amazon-FMR/Ergo-mxfp8), [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16), [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark)
+  - Model cards: [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo), [Amazon-FMR/Ergo-mxfp8](https://huggingface.co/Amazon-FMR/Ergo-mxfp8), [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16), [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark), [RedHatAI/Ergo-NVFP4](https://huggingface.co/RedHatAI/Ergo-NVFP4)

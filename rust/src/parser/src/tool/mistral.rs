@@ -137,7 +137,7 @@ impl MistralToolParser {
     /// Apply one parsed event to parser state and output.
     fn apply_event(&mut self, event: MistralEvent, output: &mut ToolParserOutput) {
         match event {
-            MistralEvent::Text { len } => output.push_text(&self.buffer.text[..len]),
+            MistralEvent::Text { len } => output.push_text_prefix(&self.buffer, len),
             MistralEvent::ToolCallStart => self.mode = MistralMode::Name,
             MistralEvent::Name {
                 name,
@@ -202,7 +202,7 @@ impl ToolParser for MistralToolParser {
             })?
         {
             self.apply_event(event, output);
-            let _ = self.buffer.drain_prefix(consumed_len);
+            self.buffer.discard_prefix(consumed_len);
         }
 
         Ok(())
@@ -211,7 +211,7 @@ impl ToolParser for MistralToolParser {
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
         match self.mode {
-            MistralMode::Text => output.push_text(&self.buffer.text),
+            MistralMode::Text => output.push_text(self.buffer.take()),
             // Only whitespace can be left over after a complete call.
             MistralMode::BetweenCalls => {}
             MistralMode::Name | MistralMode::CallId { .. } | MistralMode::Arguments { .. } => {
@@ -222,11 +222,11 @@ impl ToolParser for MistralToolParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = MistralMode::Text;
         self.emitted_tool_count = 0;
         self.call_ids.clear();
-        std::mem::take(&mut self.buffer).text
+        std::mem::take(&mut self.buffer)
     }
 }
 

@@ -54,3 +54,8 @@ def is_non_negative_number(x: int | float) -> bool:
         and math.isfinite(x)
         and x >= 0
     )
+
+
+def is_positive_number(x: int | float) -> bool:
+    """Return whether `x` is a finite, positive int or float (excluding bool)."""
+    return is_non_negative_number(x) and x > 0
