@@ -135,6 +135,9 @@ def _bf16_mla_sparse_kernel(
             e_sum = e_sum * re_scale + tl.sum(p, 1)
             e_max = n_e_max
 
+    # A row with no valid key has e_sum == 0 (empty chunks are skipped); use 1
+    # so lse stays finite and acc / e_sum is 0 instead of 0/0.
+    e_sum = tl.where(e_sum == 0.0, 1.0, e_sum)
     max_logits = e_max * LOGE2
     # calculate lse (over the selected keys only, sink excluded)
     lse = max_logits + tl.log2(e_sum) * LOGE2
@@ -148,9 +151,6 @@ def _bf16_mla_sparse_kernel(
         sink_scale = tl.exp2(e_max - m_final)
         acc *= sink_scale[:, None]
         e_sum = e_sum * sink_scale + tl.exp2(sink2 - m_final)
-
-    # A row with no valid key (and no finite sink) has e_sum == 0; avoid 0/0.
-    e_sum = tl.where(e_sum == 0.0, 1.0, e_sum)
 
     # rescaling
     acc /= e_sum[:, None]

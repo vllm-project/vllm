@@ -169,8 +169,9 @@ def test_bf16_triton_sparse_mla_masked_chunks(device_str, dtype):
     assert torch.allclose(lse[:2], ref_lse[:2], atol=1e-3, rtol=1e-3)
     # A row with no valid key yields zeros (the reference's convention); its
     # lse/max_logits are large-negative finite rather than the reference's
-    # +inf/-inf placeholders, so only the output is compared here.
+    # +inf/-inf placeholders, so only check they are finite.
     assert torch.allclose(out[2], torch.zeros_like(out[2]))
+    assert lse[2].isfinite().all() and max_logits[2].isfinite().all()
 
 
 requires_xpu = pytest.mark.skipif(
