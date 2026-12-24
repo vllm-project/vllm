@@ -379,10 +379,10 @@ class SchedulerOutput:
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
 
-    # True when the lone-request exemption let a chunk exceed the configured
-    # long_prefill_token_threshold. The engine must not schedule the next
-    # batch behind this one, so a newly arrived request is seen before more
-    # uncapped work is committed.
+    # True when a single-stage (PP=1, DP=1) lone-request exemption let a
+    # chunk exceed the configured long_prefill_token_threshold. The engine
+    # must not schedule the next batch behind this one, so a newly arrived
+    # request is seen before more uncapped work is committed.
     has_uncapped_lone_prefill: bool = False
 
     # Whether no scheduled request can use the drafts proposed after this step

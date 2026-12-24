@@ -2316,6 +2316,30 @@ def test_long_prefill_threshold_ignored_when_alone():
     assert output.has_uncapped_lone_prefill
 
 
+@pytest.mark.parametrize(
+    ("pipeline_parallel_size", "data_parallel_size"),
+    [(4, 1), (1, 2)],
+)
+def test_long_prefill_threshold_keeps_schedule_ahead_on_multistage(
+    pipeline_parallel_size, data_parallel_size
+):
+    """PP and DP keep schedule-ahead behind an uncapped lone prefill."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=512,
+        max_model_len=2048,
+        async_scheduling=True,
+        long_prefill_token_threshold=128,
+        pipeline_parallel_size=pipeline_parallel_size,
+        data_parallel_size=data_parallel_size,
+    )
+    request = create_requests(num_requests=1, num_tokens=2000)[0]
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[request.request_id] == 512
+    assert not output.has_uncapped_lone_prefill
+
+
 @pytest.mark.skip_global_cleanup
 def test_long_prefill_threshold_short_step_keeps_schedule_ahead():
     """A lone request whose chunk stays within the threshold does not block

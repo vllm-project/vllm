@@ -1992,12 +1992,17 @@ class Scheduler(SchedulerInterface):
                 len(num_scheduled_tokens)
             ]
 
-        # The lone-request exemption may not stack up behind itself: if it
-        # let a chunk run above the configured threshold, the engine holds
-        # off scheduling the next batch so an arriving request re-engages
-        # the cap right behind the in-flight chunk.
+        # Only a single-stage engine holds off scheduling ahead of an uncapped
+        # lone-prefill chunk so an arriving request re-engages the cap. PP
+        # overlaps chunks across stages and DP can run lockstep dummy
+        # batches, so both keep schedule-ahead.
+        single_stage = (
+            self.parallel_config.pipeline_parallel_size == 1
+            and self.parallel_config.data_parallel_size == 1
+        )
         has_uncapped_lone_prefill = (
-            self.scheduler_config.long_prefill_token_threshold > 0
+            single_stage
+            and self.scheduler_config.long_prefill_token_threshold > 0
             and long_prefill_token_threshold == 0
             and any(
                 n > self.scheduler_config.long_prefill_token_threshold

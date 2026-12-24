@@ -15,6 +15,7 @@ import torch
 from transformers import AutoTokenizer
 
 import vllm.envs as envs
+from tests.v1.core.utils import create_requests, create_scheduler
 from vllm import LLM, SamplingParams
 from vllm.config import (
     CacheConfig,
@@ -543,6 +544,60 @@ def test_engine_core_no_schedule_ahead_of_uncapped_lone_prefill():
 
     while engine_core.scheduler.has_requests():
         engine_core.step_with_batch_queue()
+
+
+@pytest.mark.parametrize("threshold", [0, 128])
+@pytest.mark.parametrize(
+    ("pipeline_parallel_size", "data_parallel_size"),
+    [(4, 1), (1, 2)],
+)
+def test_multistage_lone_prefill_keeps_schedule_ahead(
+    threshold, pipeline_parallel_size, data_parallel_size
+):
+    """PP and DP launch a chunk every step while a lone prefill is uncapped."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=512,
+        max_model_len=2048,
+        async_scheduling=True,
+        long_prefill_token_threshold=threshold,
+        pipeline_parallel_size=pipeline_parallel_size,
+    )
+    config = scheduler.vllm_config
+    config.scheduler_config.async_scheduling = True  # turned off on CPU
+    config.parallel_config.data_parallel_size = data_parallel_size
+    core = MagicMock(
+        scheduler=scheduler,
+        vllm_config=config,
+        deferred_step=None,
+        num_executed_steps=0,
+        is_mm_encoder_only=False,
+        is_pooling_model=False,
+    )
+    core.batch_queue_size = config.max_concurrent_batches
+    core.batch_queue = deque()
+    core._should_throttle_prefills.return_value = False
+    core._wait_for_new_request.return_value = False
+    core._wait_for_output.side_effect = lambda future: future.result()
+    core._untimed_iteration_details.return_value = None
+
+    request = create_requests(num_requests=1, num_tokens=2000, max_tokens=1)[0]
+    scheduler.add_request(request)
+    computed = 0
+
+    def execute(scheduler_output, non_block):
+        nonlocal computed
+        computed += scheduler_output.total_num_scheduled_tokens
+        tokens = [7] if computed == 2000 else []
+        future = Future()
+        future.set_result(ModelRunnerOutput([request.request_id], [tokens]))
+        core.model_executor.sample_tokens.return_value = future
+        return future
+
+    core.model_executor.execute_model.side_effect = execute
+    executed = []
+    while computed < 2000:
+        executed.append(EngineCore.step_with_batch_queue(core)[1])
+    assert "".join("FT"[e] for e in executed) == "TTTT"
 
 
 @pytest.mark.parametrize("encoder_only", [True, False])
