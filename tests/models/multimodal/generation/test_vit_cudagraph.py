@@ -119,6 +119,20 @@ def lfm3_vl_chat_template(content: str) -> str:
     )
 
 
+def _granite4_vision_dummy_hf_overrides(hf_config):
+    """Shrink Granite 4 Vision while keeping valid deepstack/spatial maps."""
+    hf_config = dummy_hf_overrides(
+        hf_config,
+        model_arch="Granite4VisionForConditionalGeneration",
+        num_hidden_layers=8,
+    )
+    if hasattr(hf_config, "vision_config"):
+        hf_config.vision_config.update({"num_layers": 4, "num_hidden_layers": 4})
+    hf_config.deepstack_layer_map = [[-4, 0], [-3, 1], [-2, 2], [-1, 3]]
+    hf_config.spatial_target_layers = [4, 5, 6, 7]
+    return hf_config
+
+
 def _lfm3_vl_dummy_hf_overrides(hf_config):
     """Shrink LFM3-VL for dummy tests while keeping conv and attention layers."""
     # `dummy_hf_overrides` sets num_hidden_layers=1 and slices vision
@@ -382,6 +396,21 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         compilation_config_overrides={
             "encoder_cudagraph_token_budgets": [8192],
             "encoder_cudagraph_max_frames_per_batch": 4,
+        },
+        marks=[pytest.mark.core_model],
+    ),
+    "granite4_vision": VitCudagraphTestConfig(
+        model="ibm-granite/granite-vision-4.1-4b",
+        modalities=["image"],
+        image_prompt="<|user|>\n<image>\nWhat is in this image?\n<|assistant|>\n",
+        max_model_len=4096,
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [3168],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "hf_overrides": _granite4_vision_dummy_hf_overrides,
         },
         marks=[pytest.mark.core_model],
     ),
@@ -1560,6 +1589,184 @@ def test_lfm3_vl_conv2d_gather_isolates_frames_and_tail_padding(dist_init):
         swapped_out = conv(padded_x, conv_indices=padded_idx)[:n_valid]
         torch.testing.assert_close(swapped_out, swapped_eager, rtol=1e-3, atol=1e-3)
         assert not torch.allclose(swapped_out, eager, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
+    """Verify Granite4Vision encoder graph replay, NaN stripping, and guards."""
+    import json
+
+    import torch
+
+    from vllm.config import (
+        CompilationConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.models.granite4_vision import (
+        Granite4VisionForConditionalGeneration,
+    )
+    from vllm.model_executor.models.utils import StageMissingLayer
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    cfg_dir = tmp_path / "granite4_vision_tiny"
+    cfg_dir.mkdir()
+    tiny_cfg = {
+        "model_type": "granite4_vision",
+        "architectures": ["Granite4VisionForConditionalGeneration"],
+        "image_token_index": 32000,
+        "vision_feature_select_strategy": "full",
+        "downsample_rate": "2/4",
+        "projector_dropout": 0.0,
+        "deepstack_layer_map": [[-4, 0], [-3, 1], [-2, 2], [-1, 3]],
+        "spatial_vision_layer": -1,
+        "spatial_target_layers": [4, 5, 6, 7],
+        "image_grid_pinpoints": [[64, 64], [64, 128], [128, 64], [128, 128]],
+        "text_config": {
+            "model_type": "granite",
+            "vocab_size": 32064,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 8,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 2048,
+        },
+        "vision_config": {
+            "model_type": "siglip_vision_model",
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_attention_heads": 2,
+            "num_hidden_layers": 4,
+            "image_size": 64,
+            "patch_size": 8,
+        },
+    }
+    (cfg_dir / "config.json").write_text(json.dumps(tiny_cfg))
+    device = torch.device(current_platform.device_type, 0)
+    use_bf16 = current_platform.is_rocm() or current_platform.has_device_capability(80)
+    dtype = torch.bfloat16 if use_bf16 else torch.float16
+
+    # downsampled_side = (64 // 8) * (2/4) = 4 -> 16 tokens/tile; max 10 tiles.
+    vllm_cfg = VllmConfig(
+        model_config=ModelConfig(
+            str(cfg_dir),
+            dtype="bfloat16" if use_bf16 else "float16",
+            max_model_len=2048,
+            skip_tokenizer_init=True,
+        ),
+        compilation_config=CompilationConfig(
+            cudagraph_mm_encoder=True,
+            encoder_cudagraph_token_budgets=[160],
+            encoder_cudagraph_max_vision_items_per_batch=3,
+        ),
+    )
+    with set_current_vllm_config(vllm_cfg), set_default_torch_dtype(dtype):
+        model = (
+            Granite4VisionForConditionalGeneration(  # ty: ignore[abstract-class-instantiation]
+                vllm_config=vllm_cfg
+            )
+            .to(device)
+            .eval()
+        )
+    torch.manual_seed(0)
+    for name, param in model.named_parameters():
+        if "norm" in name.lower() and param.ndim == 1:
+            param.data.zero_() if "bias" in name else param.data.fill_(1.0)
+        else:
+            param.data.normal_(std=0.05)
+
+    cg_cfg = model.get_encoder_cudagraph_config()
+    assert cg_cfg.modalities == ["image"] and cg_cfg.out_hidden_size == 128 * 8
+    assert cg_cfg.paths["default"].min_token_budget == 16
+    mgr = EncoderCudaGraphManager(
+        vllm_config=vllm_cfg, device=device, dtype=dtype, model=model
+    )
+    assert mgr.path_token_budgets["default"] == [16 * i for i in range(1, 11)]
+    with graph_capture(device=device):
+        mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+    def make_padded_tiles(valid: int, padded: int, seed: int) -> torch.Tensor:
+        gen = torch.Generator(device=device).manual_seed(seed)
+        t = torch.full((padded, 3, 64, 64), float("nan"), device=device, dtype=dtype)
+        t[:valid] = torch.randn(
+            (valid, 3, 64, 64), generator=gen, device=device, dtype=dtype
+        )
+        return t
+
+    def run_and_check(batch, hits: int, misses: int):
+        eager = model.embed_multimodal(**batch)
+        before = mgr.get_cumulative_stats()
+        actual = mgr.execute(batch)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == hits
+        assert after["graph_misses"] - before["graph_misses"] == misses
+        assert len(actual) == len(eager)
+        for out, ref in zip(actual, eager):
+            assert out.shape == ref.shape and torch.isfinite(out).all()
+            torch.testing.assert_close(out, ref, rtol=0.016, atol=0.016)
+        return actual
+
+    with torch.inference_mode():
+        # Ragged list[Tensor]: 2 + 3 + 5 = 10 valid tiles (exact budget 160),
+        # exercising [2, 0, 1] reordering and NaN padding stripping on item 1.
+        list_batch = {
+            "pixel_values": [
+                make_padded_tiles(2, 2, 11),
+                make_padded_tiles(3, 5, 23),
+                make_padded_tiles(5, 5, 37),
+            ],
+            "image_sizes": torch.tensor([[64, 64], [20, 128], [128, 128]]),
+        }
+        specs = model.get_encoder_cudagraph_item_specs(list_batch)
+        assert [s.input_size for s in specs] == [2, 3, 5]
+        assert [s.get_path_output_tokens("default") for s in specs] == [32, 48, 80]
+        assert [s.output_tokens for s in specs] == [36, 34, 88]
+        empty = model.select_encoder_cudagraph_items(list_batch, [])
+        assert model.get_encoder_cudagraph_item_specs(empty) == []
+        cg_list = run_and_check(list_batch, 3, 0)
+        saved_first = [t.clone() for t in cg_list]
+
+        # Stacked 5D padded batch: 2 + 3 = 5 valid tiles (exact 5-tile
+        # budget 80), exercising [1, 0] reordering and NaN tail stripping.
+        stacked_batch = {
+            "pixel_values": torch.stack(
+                [make_padded_tiles(2, 5, 41), make_padded_tiles(3, 5, 53)]
+            ),
+            "image_sizes": torch.tensor([[64, 64], [128, 64]]),
+        }
+        run_and_check(stacked_batch, 2, 0)
+        for prev, snap in zip(cg_list, saved_first):
+            torch.testing.assert_close(prev, snap, rtol=0.0, atol=0.0)
+
+        # Budget-overflow eager fallback (3 x 5 = 15 tiles > 10).
+        overflow_batch = {
+            "pixel_values": torch.stack(
+                [
+                    make_padded_tiles(5, 5, 61),
+                    make_padded_tiles(5, 5, 73),
+                    make_padded_tiles(5, 5, 89),
+                ]
+            ),
+            "image_sizes": torch.tensor([[128, 128]] * 3),
+        }
+        run_and_check(overflow_batch, 0, 3)
+
+    saved_vt = model.vision_tower
+    model.vision_tower = StageMissingLayer("image_tower", saved_vt)
+    assert model.get_encoder_cudagraph_config().modalities == []
+    model.vision_tower = saved_vt
+
+    with gpu_sync_allowed():
+        model.spatial_projectors[0].out_linear.to("cpu")
+    assert model.get_encoder_cudagraph_config().modalities == []
 
 
 @pytest.mark.core_model
