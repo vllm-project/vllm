@@ -440,16 +440,19 @@ def test_non_decode_batches_fall_back_to_triton(nseq, tokens, max_q, reason):
     assert reason in impl._rejected
 
 
-@pytest.mark.parametrize("arch", ["gfx1150", "gfx1151", "gfx1153", "gfx1201"])
-def test_rdna_first_only_on_gfx115x(arch, monkeypatch):
-    """First on gfx1150..gfx1153; opt-in on RDNA4."""
+@pytest.mark.parametrize(
+    "arch", ["gfx1150", "gfx1151", "gfx1153", "gfx1200", "gfx1201"]
+)
+def test_rdna_first_only_on_gfx115x_and_gfx1200(arch, monkeypatch):
+    """First on gfx1150..gfx1153 and gfx1200; opt-in on gfx1201."""
     import vllm.platforms.rocm as rocm
     from vllm.v1.attention.backends.registry import AttentionBackendEnum as B
 
     monkeypatch.setattr(rocm, "on_gfx115x", lambda: arch.startswith("gfx115"))
-    monkeypatch.setattr(rocm, "on_rdna4", lambda: arch == "gfx1201")
+    monkeypatch.setattr(rocm, "on_gfx1200", lambda: arch == "gfx1200")
+    monkeypatch.setattr(rocm, "on_rdna4", lambda: arch in ("gfx1200", "gfx1201"))
     order = rocm._get_backend_priorities(use_mla=False, use_sparse=False)
-    if arch.startswith("gfx115"):
+    if arch.startswith("gfx115") or arch == "gfx1200":
         assert order[0] == B.ROCM_RDNA_ATTN
     else:
         assert B.ROCM_RDNA_ATTN not in order

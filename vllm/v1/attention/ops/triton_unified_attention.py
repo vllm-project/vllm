@@ -38,12 +38,12 @@ float8_info = torch.finfo(current_platform.fp8_dtype())
 MAX_3D_QUERY_LEN = 8
 
 # RDNA launch tuning: TRITON_ATTN's launch configs for gfx1201 (RDNA4) and gfx1100
-# (RDNA3).
+# (RDNA3). gfx1200 (RDNA4, 16 CUs) uses gfx1201's.
 is_gfx1201 = is_gfx1100 = False
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_gfx1100, on_gfx1201
+    from vllm.platforms.rocm import on_gfx1100, on_gfx1200, on_gfx1201
 
-    is_gfx1201 = on_gfx1201()
+    is_gfx1201 = on_gfx1201() or on_gfx1200()
     is_gfx1100 = on_gfx1100()
 
 # The tables are keyed by the padded head size (next power of 2), which the kernel's
