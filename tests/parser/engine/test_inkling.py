@@ -401,6 +401,13 @@ class TestIncrementalArgScan:
                     span, scan.last_colon, scan.last_key, None
                 ) == ParserEngine._safe_arg_prefix(span)
 
+    def test_string_value_extends_from_its_opening_quote(self):
+        scan = JsonMemberScan("args")
+        scan.feed('{"args":{"a": "')
+        extend = scan.extender()
+        assert extend is not None
+        assert extend("x") == "x"
+
     @pytest.mark.parametrize("args_text", _SCAN_CASES.values(), ids=_SCAN_CASES.keys())
     def test_chunking_does_not_change_arguments(
         self, mock_tokenizer, mock_request, args_text
@@ -1380,9 +1387,25 @@ class TestInkling2:
         matcher = self._json_grammar_matcher(parser, assistant="")
         assert self._accepts(matcher, f"{{}}{END_MESSAGE}")
 
-    def test_json_response_format_rejects_nonempty_continuation(self, parser):
+    def test_json_template_disables_request_continuation(self, mock_tokenizer):
+        parser = InklingParser(
+            mock_tokenizer, chat_template_kwargs={"continue_final_message": False}
+        )
+        matcher = self._json_grammar_matcher(parser, assistant="")
+        assert self._accepts(matcher, f"{MSG_MODEL}{TEXT_START}{{}}{END_MESSAGE}")
+
+    @pytest.mark.parametrize(
+        "template_kwargs, request_continue",
+        [({}, True), ({"continue_final_message": True}, False)],
+    )
+    def test_json_response_format_rejects_nonempty_continuation(
+        self, mock_tokenizer, template_kwargs, request_continue
+    ):
+        parser = InklingParser(mock_tokenizer, chat_template_kwargs=template_kwargs)
+        request = self._json_request(assistant="{")
+        request.continue_final_message = request_continue
         with pytest.raises(ValueError, match="nonempty assistant message"):
-            parser.adjust_request(self._json_request(assistant="{"))
+            parser.adjust_request(request)
 
     @pytest.mark.parametrize(
         "output",
