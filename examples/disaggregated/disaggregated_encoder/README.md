@@ -58,7 +58,7 @@ The vllm instances and `disagg_encoder_proxy` supports local URIs with ```{"url"
 ## Partial prefill while encoding
 
 With separate E, P and D instances, pass `--partial-prefill` to the proxy to
-send image chat requests to E and P concurrently. Enable chunked prefill on P.
+overlap image encoding with prefill. Enable chunked prefill on P.
 P can process the text before the first pending image, then resume through
 ready images and text in prompt order. An asynchronous KV fetch can also run
 while the images are in flight. D still receives the usual handoff after
@@ -79,16 +79,28 @@ both stages finish.
   ```
 
   Use the encoder output width including any additional vision features.
-  P obtains the row count and cache key from its own image processor. E checks
+  P derives the row count and cache key from the image features. E checks
   the requested shape before granting a read. A read arriving before publication
   uses the existing bounded retry path. Run matching versions on both ends.
 
-The early P request includes original images. Both stages must have access
-to the same immutable media and use matching processing options. This can
-duplicate preprocessing, so measure the tradeoff on your workload. The proxy
-uses the ordinary sequential path for combined PD, other modalities, missing
-peer routes and requests with existing EC handles. The token-level generate
-endpoint is unchanged. Custom routers can opt in via `partial_prefill: true`
+For `/inference/v1/generate`, start E, P and D with `--enable-scale-out`
+and send `token_ids` and image `content_parts`. Use the model’s image marker
+with `--image-fanout-token-id` to distribute images across encoders.
+The proxy asks E for an early handoff with the internal
+`X-vLLM-EC-Handoff: early` header. E returns expanded token IDs and
+metadata-only features in the first event. The proxy stitches fragments in
+prompt order and sends P the features without the images. E confirms
+completion in a final event. An error or a missing confirmation prevents
+the request from reaching D. Older E servers return the usual complete JSON
+response. Client streaming and non-streaming formats are unchanged.
+
+For `/v1/chat/completions`, the early P request still includes original
+images. Both stages must have access to the same immutable media and use
+matching processing options. This can duplicate preprocessing.
+
+The proxy uses the ordinary sequential path for combined PD, other modalities,
+missing peer routes and requests with existing EC handles.
+Custom routers can opt in via `partial_prefill: true`
 in the P request's `ec_transfer_params` alongside normal EC handles.
 
 ## EC connector and KV transfer

@@ -2084,3 +2084,29 @@ async def test_serve_tokens_returns_the_final_aux_objects(stream: bool):
         assert isinstance(response, GenerateTokensResponse)
         choice = response.model_dump(mode="json")["choices"][0]
         assert choice["aux_objects"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [True, False])
+async def test_early_ec_handoff_waits_for_publication(available):
+    serving = _build_serving_tokens(_mock_engine())
+    handoff = {
+        "prompt_token_ids": [1, 9, 9],
+        "features": {"mm_hashes": {"image": ["a"]}},
+    }
+    published = False
+
+    async def generate():
+        nonlocal published
+        published = True
+        output = _make_request_output("r", [], finish_reason="stop", finished=True)
+        output.ec_transfer_params = {"a": {"unavailable": not available}}
+        yield output
+
+    stream = serving._stream_ec_handoff(generate(), "r", handoff)
+    assert _parse_sse_chunks([await anext(stream)]) == [handoff]
+    assert not published
+    assert [event async for event in stream] == [
+        "data: [DONE]\n\n" if available else "data: [ERROR]\n\n"
+    ]
+    assert published

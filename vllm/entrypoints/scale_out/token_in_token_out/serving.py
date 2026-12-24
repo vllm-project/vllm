@@ -632,6 +632,29 @@ class ServingTokens(GenerateBaseServing):
                 processors=processors,
             )
 
+        # Internal E -> proxy protocol. The public Generate stream is unchanged.
+        if (
+            request.return_prompt_features
+            and raw_request is not None
+            and raw_request.headers.get("X-vLLM-EC-Handoff") == "early"
+            and self.engine_client.vllm_config.is_mm_encoder_only
+            and lora_request is None
+            and engine_input["type"] == "multimodal"
+            and set(engine_input["mm_hashes"]) == {"image"}
+        ):
+            features = request._response_prompt_features
+            assert features is not None
+            if features.mm_metadata and all(features.mm_metadata.get("image", [])):
+                return self._stream_ec_handoff(
+                    result_generator,
+                    request_id,
+                    {
+                        "prompt_token_ids": engine_input["prompt_token_ids"],
+                        "features": features.model_dump(),
+                        "media_fragment": bool(fragment),
+                    },
+                )
+
         return await self.serve_tokens_full_generator(
             request,
             result_generator,
@@ -640,6 +663,35 @@ class ServingTokens(GenerateBaseServing):
             request_metadata,
             derender_request=derender_request,
         )
+
+    async def _stream_ec_handoff(
+        self,
+        results: AsyncGenerator[RequestOutput, None],
+        request_id: str,
+        handoff: dict[str, Any],
+    ) -> AsyncGenerator[str, None]:
+        """Publish expanded placeholders before ViT finishes. Only acknowledge
+        success after the encoder has actually published the embeddings.
+        """
+        try:
+            yield "data: " + msgspec.json.encode(handoff).decode() + "\n\n"
+            final = None
+            async for output in results:
+                final = output
+            if final is None or not final.finished or not final.ec_transfer_params:
+                yield "data: [ERROR]\n\n"
+                return
+            for choice in final.outputs:
+                self._raise_if_error(choice.finish_reason, request_id)
+            if any(
+                isinstance(item, dict) and item.get("unavailable")
+                for item in final.ec_transfer_params.values()
+            ):
+                yield "data: [ERROR]\n\n"
+                return
+            yield "data: [DONE]\n\n"
+        finally:
+            await _close_result_generator(results, request_id)
 
     async def build_engine_input(
         self,

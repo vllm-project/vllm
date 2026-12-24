@@ -1508,6 +1508,10 @@ async def _read_generate_body(request: Request) -> dict:
         raise HTTPException(400, "Invalid Generate JSON") from err
     if not isinstance(body, dict):
         raise HTTPException(400, "Expected a Generate request object")
+    _validate_proxy_request(body, False)
+    sampling = body.get("sampling_params")
+    if isinstance(sampling, dict) and isinstance(sampling.get("extra_args"), dict):
+        _validate_proxy_request(sampling["extra_args"], False)
     parts = body.get("content_parts")
     if parts is not None and (
         not isinstance(parts, list)
@@ -1531,13 +1535,71 @@ async def _read_generate_body(request: Request) -> dict:
     return body
 
 
+@dataclass
+class _GenerateHandoff:
+    """Own early encoder streams for one attempt, including fragment fallback."""
+
+    stack: AsyncExitStack
+    pending: dict[aiohttp.ClientResponse, dict] = field(default_factory=dict)
+    peers: dict[str, dict] = field(default_factory=dict)
+
+    async def read(self, response: aiohttp.ClientResponse, url: str) -> dict:
+        # A legacy encoder still returns one ordinary JSON response.
+        if response.content_type != "text/event-stream":
+            return await response.json()
+        line = await response.content.readline()
+        if not line.startswith(b"data: ") or await response.content.readline() != b"\n":
+            raise HTTPException(502, "Missing encoder handoff")
+        try:
+            data = msgspec.json.decode(line[6:])
+            keys = data["features"]["mm_hashes"]["image"]
+            if not keys or not all(isinstance(key, str) for key in keys):
+                raise ValueError("Invalid image hashes")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise HTTPException(502, "Invalid encoder handoff") from exc
+        self.pending[response] = data
+        if url in IMAGE_PEERS:
+            for key in keys:
+                self.peers.setdefault(key, IMAGE_PEERS[url])
+        return data
+
+    async def confirm(self, response: aiohttp.ClientResponse) -> None:
+        if (await response.read()).strip() != b"data: [DONE]":
+            raise HTTPException(502, "Encoder failed after metadata handoff")
+
+    async def prefill(self, work: Awaitable[dict | None]) -> dict | None:
+        if not self.pending:
+            return await work
+        # On either failure, cancel the other stage before the next attempt.
+        tasks: list[asyncio.Future] = [asyncio.ensure_future(work)]
+        tasks.extend(asyncio.create_task(self.confirm(r)) for r in self.pending)
+        try:
+            return (await asyncio.gather(*tasks))[0]
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def _generate_stage(
     session: aiohttp.ClientSession,
     url: str,
     body: dict,
     headers: dict[str, str],
+    early: _GenerateHandoff | None = None,
 ) -> dict | None:
-    async with session.post(url + GENERATE_PATH, json=body, headers=headers) as resp:
+    async with AsyncExitStack() as stack:
+        if early is not None:
+            headers = {**headers, "X-vLLM-EC-Handoff": "early"}
+        # Expanded token IDs may exceed aiohttp's default line length.
+        resp = await (early.stack if early else stack).enter_async_context(
+            session.post(
+                url + GENERATE_PATH,
+                json=body,
+                headers=headers,
+                **({"read_bufsize": 4 << 20} if early else {}),
+            )
+        )
         if resp.status == 501 and body.get("encode_media_fragment"):
             error = (await resp.json()).get("error", {})
             if error.get("type") == "MediaFragmentUnsupported":
@@ -1546,7 +1608,7 @@ async def _generate_stage(
             if 400 <= resp.status < 500:
                 raise HTTPException(resp.status, (await resp.text())[:512])
             raise HTTPException(502, "A Generate worker failed")
-        result = await resp.json()
+        result = await early.read(resp, url) if early else await resp.json()
         if (
             body.get("encode_media_fragment")
             and result.get("media_fragment") is not True
@@ -1668,7 +1730,11 @@ def _generate_transfer_ids(prefix: str | None, response: dict) -> list[str]:
 
 
 async def _encode_generate(
-    body: dict, route: _Route, markers: dict[str, int], request_id: str
+    body: dict,
+    route: _Route,
+    markers: dict[str, int],
+    request_id: str,
+    early: _GenerateHandoff | None = None,
 ) -> dict:
     parts = body["content_parts"]
     token_ids = body["token_ids"]
@@ -1706,6 +1772,7 @@ async def _encode_generate(
             url,
             encoder_body,
             {"X-Request-Id": f"{request_id}:e:{uuid.uuid4().hex}"},
+            early,
         )
         return indices, transfer_prefix, response
 
@@ -1747,6 +1814,11 @@ async def _encode_generate(
                             "Could not cancel unused EC pushes", exc_info=True
                         )
     if stitched is None:
+        if early:
+            for resp in early.pending:
+                resp.close()
+            early.pending.clear()
+            early.peers.clear()
         indices, prefix, response = await encode(
             groups[0][0], list(range(len(parts))), False
         )
@@ -1760,6 +1832,8 @@ async def _encode_generate(
     params: dict[str, Any] = {}
     for _, _, response in successful:
         reported = response.get("ec_transfer_params") or {}
+        if early and any(response is event for event in early.pending.values()):
+            continue
         if not reported:
             raise HTTPException(
                 502, "The encoder did not return EC transfer parameters"
@@ -1774,6 +1848,12 @@ async def _encode_generate(
                 params[mm_hash] = value
     if route.consumer_zmq:
         params["ec_items"] = [{"transfer_id": tid} for tid in transfer_ids]
+    if early and early.pending:
+        params["partial_prefill"] = True
+        if not route.consumer_zmq:
+            params["image_peers"] = [
+                early.peers.get(key) for key in features["mm_hashes"]["image"]
+            ]
     prepared = {**body, "token_ids": token_ids, "features": features}
     prepared.pop("content_parts")
     for key in GENERATE_MEDIA_OPTIONS:
@@ -1787,12 +1867,13 @@ async def _prepare_generate(
     markers: dict[str, int],
     request_id: str,
     consumer_headers: dict[str, str],
+    early: _GenerateHandoff | None = None,
 ) -> dict:
     consumer_body = body
     if body.get("content_parts"):
         if body.get("features") is not None:
             raise HTTPException(400, "EPD proxy requires raw content_parts or features")
-        handoff = await _encode_generate(body, route, markers, request_id)
+        handoff = await _encode_generate(body, route, markers, request_id, early)
         ec_params = handoff["ec_transfer_params"]
         needs_raw_media = any(
             isinstance(item, dict) and item.get("unavailable")
@@ -1805,7 +1886,7 @@ async def _prepare_generate(
         )
         body = handoff
     if route.prefill:
-        response = await _generate_stage(
+        work = _generate_stage(
             prefill_session,
             route.prefill.url,
             {
@@ -1821,6 +1902,8 @@ async def _prepare_generate(
             },
             consumer_headers,
         )
+        response = await early.prefill(work) if early else await work
+        assert response is not None
         kv_params = response.get("kv_transfer_params")
         if (kv_params or {}).get("do_remote_prefill") is not True:
             raise HTTPException(502, "The prefill worker did not return KV parameters")
@@ -1851,9 +1934,24 @@ async def _generate_upstream(
     )
     retries = 0 if external_handoff else DECODE_RETRIES
     for attempt in range(retries + 1):
-        prepared = await _prepare_generate(
-            body, route, markers, request_id, consumer_headers
-        )
+        async with AsyncExitStack() as attempt_stack:
+            early = None
+            if (
+                PARTIAL_PREFILL
+                and route.prefill
+                and not NO_REWRITE
+                and not external_handoff
+                and body.get("content_parts")
+                and all(part["type"] == "image_url" for part in body["content_parts"])
+                and (
+                    route.consumer_zmq
+                    or all(url in IMAGE_PEERS for url in route.encoder_urls)
+                )
+            ):
+                early = _GenerateHandoff(attempt_stack)
+            prepared = await _prepare_generate(
+                body, route, markers, request_id, consumer_headers, early
+            )
         upstream = await decode_session.post(
             route.decode.url + GENERATE_PATH,
             json=prepared,
@@ -2346,7 +2444,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--partial-prefill",
         action="store_true",
-        help="Dispatch image chat requests to E and a separate P concurrently.",
+        help="Overlap image encoding and prefill for Chat and Generate.",
     )
     parser.add_argument(
         "--ec-encoder-peers",

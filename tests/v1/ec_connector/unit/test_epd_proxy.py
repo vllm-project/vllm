@@ -404,6 +404,15 @@ class TestProxyApi:
         response = client.post("/v1/chat/completions", json={"messages": [], **body})
         assert response.status_code == 400
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_generate_reserves_partial_prefill_routes(self, client, nested):
+        params = {"ec_transfer_params": {"partial_prefill": True, "image_peers": []}}
+        body = {"sampling_params": {"extra_args": params}} if nested else params
+        response = client.post(
+            proxy_module.GENERATE_PATH, json={"token_ids": [1], **body}
+        )
+        assert response.status_code == 400
+
     def test_proxy_serves_before_anything_registers(self, client):
         assert client.get("/health").status_code == 200
         assert client.get("/instances").json()["encode"]["live"] == []
@@ -808,3 +817,114 @@ async def test_partial_prefill_dispatches_before_encoder_returns(monkeypatch, mo
         assert params["ec_items"] == received["e"]["ec_transfer_params"]["ec_items"]
     else:
         assert params["image_peers"] == [peer]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["nixl", "mooncake", "legacy", "failed"])
+async def test_generate_partial_prefill_metadata_handoff(monkeypatch, backend):
+    """Hold E open until P has received both expanded image spans."""
+    received = {}
+    prefill = asyncio.Event()
+    completed = set()
+
+    async def worker(request):
+        name = request.match_info["stage"]
+        body = await request.json()
+        received[name] = body
+        if name.startswith("e"):
+            assert request.headers["X-vLLM-EC-Handoff"] == "early"
+            key = body["content_parts"][0]["uuid"]
+            data = {
+                "media_fragment": True,
+                "prompt_token_ids": [9, 9],
+                "features": {
+                    "mm_placeholders": {"image": [{"offset": 0, "length": 2}]},
+                    "mm_hashes": {"image": [key]},
+                    "mm_metadata": {"image": ["grid"]},
+                },
+            }
+            if backend == "legacy":
+                data["ec_transfer_params"] = {key: {"peer_host": name}}
+                completed.add(name)
+                return web.json_response(data)
+            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            await resp.write(b"data: " + msgspec.json.encode(data) + b"\n\n")
+            await prefill.wait()
+            completed.add(name)
+            failed = backend == "failed" and name == "e0"
+            await resp.write(b"data: [ERROR]\n\n" if failed else b"data: [DONE]\n\n")
+            return resp
+        if name == "p":
+            prefill.set()
+            return web.json_response(
+                {"kv_transfer_params": {"do_remote_prefill": True}}
+            )
+        assert completed == {"e0", "e1"}
+        return web.json_response({"choices": [{"token_ids": [42]}]})
+
+    monkeypatch.setattr(proxy_module, "PARTIAL_PREFILL", True)
+    monkeypatch.setattr(proxy_module, "encoder_rr_idx", 0)
+    upstream = web.Application()
+    upstream.router.add_post("/{stage}/inference/v1/generate", worker)
+    app = build_app(
+        EPDProxyConfig(probe_interval=0, media_fanout_token_ids={"image": 9})
+    )
+    async with (
+        TestServer(upstream) as server,
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://proxy") as c,
+    ):
+        peers = {}
+        for name, role in (
+            ("e0", ENCODE),
+            ("e1", ENCODE),
+            ("p", PREFILL),
+            ("d", DECODE),
+        ):
+            url = str(server.make_url(f"/{name}"))
+            addrs = (
+                ["tcp://consumer:1234"]
+                if backend == "mooncake" and role is PREFILL
+                else []
+            )
+            app.state.registry.register(InstanceRecord(role, url, addrs))
+            if role is ENCODE:
+                peers[url] = {"host": name, "port": 5559, "width": 32}
+        monkeypatch.setattr(proxy_module, "IMAGE_PEERS", peers)
+        try:
+            result = await asyncio.wait_for(
+                c.post(
+                    proxy_module.GENERATE_PATH,
+                    json={
+                        "token_ids": [1, 9, 2, 9, 3],
+                        "content_parts": [
+                            {"type": "image_url", "url": "http://image", "uuid": k}
+                            for k in ("a", "b")
+                        ],
+                    },
+                ),
+                timeout=5,
+            )
+        finally:
+            prefill.set()
+    p = received["p"]
+    assert "content_parts" not in p
+    assert p["token_ids"] == [1, 9, 9, 2, 9, 9, 3]
+    assert p["features"]["mm_hashes"]["image"] == ["a", "b"]
+    params = p["ec_transfer_params"]
+    assert bool(params.get("partial_prefill")) == (backend != "legacy")
+    if backend == "mooncake":
+        assert [x["transfer_id"] for x in params["ec_items"]] == [
+            received[e]["ec_transfer_params"]["transfer_id_prefix"] + ":0"
+            for e in ("e0", "e1")
+        ]
+    elif backend == "nixl":
+        assert params["image_peers"] == list(peers.values())
+    if backend == "failed":
+        assert result.status_code == 502
+        assert "d" not in received
+    else:
+        assert result.status_code == 200
+        assert "ec_transfer_params" not in received["d"]
+        assert received["d"]["features"] == p["features"]
