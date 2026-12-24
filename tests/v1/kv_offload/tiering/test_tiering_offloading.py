@@ -2772,6 +2772,54 @@ class TestTieringOffloadingManager:
         assert k1_chunk.ref_cnt == 0
         assert not self.manager._jobs
 
+    def test_peer_cannot_fetch_foreign_tp_rows(self, manager_setup):
+        """A peer receives raw bytes without the writer TP needed to unpack them."""
+        local, foreign = keys = to_keys([40, 41])
+        self._start_request()
+        primary = self.primary_tier
+        assert primary.prepare_write(keys, {}, _CTX) is not None
+        peer = ReqContext(req_id="peer")
+        parent = self.manager._tier_parents[self.secondary_tier2]
+        parent.on_new_request(peer)
+        # The source TP is only known when the promotion completes.
+        assert parent.lookup(foreign, peer) is LookupResult.HIT_PENDING
+        primary.set_chunk_source_tps(keys, {foreign: 4})
+        primary.complete_write(keys, {}, _CTX)
+
+        # Local device loads still get both rows and the correct copy plans.
+        spec = self.manager.prepare_load(keys, [16, 32], _CTX)
+        assert isinstance(spec, CPULoadStoreSpec)
+        assert spec.source_tps is not None and spec.source_tps.tolist() == [0, 4]
+        self.manager.complete_load(keys, _CTX)
+
+        claim = parent.claim_hits(keys, peer)
+        assert claim.job is not None and list(claim.job.keys) == [local]
+        assert claim.rejected_keys == [foreign]
+        assert primary.is_evictable(foreign)
+        assert parent.lookup(foreign, peer) is LookupResult.MISS
+        self.secondary_tier2.completed_jobs.append(
+            JobResult(job_id=claim.job.job_id, success=True)
+        )
+        self.manager._process_finished_jobs()
+        assert primary.is_evictable(local)
+        parent.on_request_finished(peer)
+
+    def test_request_level_store_excludes_foreign_tp_rows(
+        self, manager_setup, monkeypatch
+    ):
+        ctx = self._make_request_level_request(monkeypatch, "cascade")
+        local, foreign = keys = to_keys([40, 41])
+        primary = self.primary_tier
+        assert primary.prepare_write(keys, {}, ctx) is not None
+        primary.set_chunk_source_tps(keys, {foreign: 4})
+        primary.complete_write(keys, {}, ctx)
+        result = self.manager.prepare_store(
+            keys, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert result is not None and not result.keys_to_store
+        assert self._cascaded_keys_for(ctx.req_id) == [{local}]
+        assert primary.is_evictable(foreign)
+
     def test_claim_serves_residents_while_promotions_held(self, manager_setup):
         resident, secondary = to_keys([40, 41])
         self._start_request()
