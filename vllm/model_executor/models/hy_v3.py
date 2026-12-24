@@ -446,6 +446,7 @@ class HYV3Model(nn.Module, MixtureOfExperts):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
