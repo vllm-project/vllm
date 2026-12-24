@@ -16,6 +16,7 @@ from vllm.models.nemotron_shortcut.nvidia import (
     gdp_splitgather,
     mixfork,
 )
+from vllm.models.nemotron_shortcut.nvidia.gdp import plan_gdp_checkpoint_split
 from vllm.models.nemotron_shortcut.nvidia.gdp_splitnorm import split_heads_l2norm
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import gdp_gates
 from vllm.platforms import current_platform
@@ -40,9 +41,21 @@ def _rows(num_tokens: int, width: int, device, scale: float = 1.0) -> torch.Tens
     return buf.to(torch.bfloat16)[:, 64 : 64 + width]
 
 
-@pytest.mark.parametrize("lengths", [(5,), (64, 1, 130), (200, 3)])
+@pytest.mark.parametrize(
+    "lengths,strided,aligned_stride,offsets",
+    [
+        ((5,), False, False, None),
+        ((64, 1, 130), False, False, None),
+        ((200, 3), False, False, None),
+        ((1, 2, 63, 64, 65, 193), False, False, None),
+        ((200, 3), True, False, None),
+        ((64, 1, 130), False, True, (10, 0, 65)),
+    ],
+)
 @pytest.mark.parametrize("pdl", [False, True])
-def test_front_matches_the_three_kernels(lengths, pdl):
+def test_front_matches_the_three_kernels(
+    lengths, strided, aligned_stride, offsets, pdl
+):
     """The fused front end's value / key / query, g / beta and conv state
     windows equal causal_conv1d_fn -> split_heads_l2norm -> gdp_gates."""
     if pdl and not current_platform.is_arch_support_pdl():
@@ -51,10 +64,19 @@ def test_front_matches_the_three_kernels(lengths, pdl):
     torch.manual_seed(len(lengths))
     num_tokens, nseq = sum(lengths), len(lengths)
     x = _rows(num_tokens, CONV_DIM, device)
+    if aligned_stride:
+        # Async copies need a row stride divisible by 16.
+        # The projection slice above is a multiple of 8 only.
+        x = x.contiguous()
     weight = (torch.randn(CONV_DIM, 4, device=device) * 0.5).to(torch.bfloat16)
     # Conv state slots [slots, dim, kernel - 1 + draft tokens]; slot 0 is null.
     conv_state = torch.randn(nseq + 2, CONV_DIM, 5, device=device).to(torch.bfloat16)
     cache_indices = torch.arange(1, nseq + 1, device=device, dtype=torch.int32)
+    if strided:
+        # With no speculative decodes the slots can be a block table column.
+        table = cache_indices.new_zeros(nseq, 5)
+        table[:, 1] = cache_indices
+        cache_indices = table[:, 1]
     has_initial_state = torch.arange(nseq, device=device) % 2 == 0
     starts = torch.tensor([0, *lengths]).cumsum(0)
     query_start_loc = starts.to(device=device, dtype=torch.int32)
@@ -78,6 +100,21 @@ def test_front_matches_the_three_kernels(lengths, pdl):
     expected = split_heads_l2norm(conv, NV, NK, NQ)
     gates = gdp_gates(a, b, dt_bias, neg_exp_a, NH)
     assert expected is not None and gates is not None
+    operands = (*expected, *gates)
+    phase_rows = None
+    num_phase_rows = 0
+    valid_rows = [slice(None)]
+    if offsets is not None:
+        split = plan_gdp_checkpoint_split(list(offsets), list(lengths), device)
+        assert split is not None and split.tokens is not None
+        phase_rows = split.phase_rows
+        num_phase_rows = split.num_phase_rows
+        n1 = split.num_tokens_1
+        gathered = gdp_splitgather.gather(split.tokens, n1, operands)
+        assert phase_rows is not None and gathered is not None
+        operands = gathered
+        # The gap between phases is uninitialized.
+        valid_rows = [slice(n1), slice(gdp_splitgather.padded_n1(n1), None)]
     got = gdp_front.front(
         x,
         weight,
@@ -95,12 +132,16 @@ def test_front_matches_the_three_kernels(lengths, pdl):
         NQ,
         NH,
         pdl=pdl,
+        phase_rows=phase_rows,
+        num_phase_rows=num_phase_rows,
     )
     assert got is not None
     for name, actual, want in zip(
-        ("value", "key", "query", "g", "beta"), got, (*expected, *gates)
+        ("value", "key", "query", "g", "beta"), got, operands
     ):
-        assert _bits_equal(actual, want), name
+        assert actual.shape == want.shape, name
+        for rows in valid_rows:
+            assert _bits_equal(actual[rows], want[rows]), name
     assert _bits_equal(conv_state, expected_state)
 
 
@@ -238,3 +279,32 @@ def test_fork_matches_serial_order():
     torch.accelerator.synchronize()
     assert all(_bits_equal(s, c) for s, c in zip(serial, captured))
     assert torch.equal(total, serial[0].sum() + serial[1].sum())
+
+
+def test_checkpoint_split_shared_by_interleaved_groups():
+    """Interleaved groups reuse a split only for matching checkpoint layouts."""
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        MambaPrefillCheckpointMetadata,
+    )
+    from vllm.models.nemotron_shortcut.nvidia import gdp
+
+    device = torch.device(current_platform.device_type)
+
+    def checkpoint(offset: int) -> MambaPrefillCheckpointMetadata:
+        offsets = [0, offset, 0]
+        return MambaPrefillCheckpointMetadata(
+            torch.tensor(offsets, dtype=torch.int32, device=device),
+            torch.tensor([0, 1, 0], dtype=torch.int32, device=device),
+            offsets=offsets,
+            query_lens=[100, 200, 30],
+        )
+
+    group = checkpoint(64)
+    first = gdp._gdp_checkpoint_split(group, device)
+    assert first is not None
+    assert gdp._gdp_checkpoint_split(checkpoint(64), device) is first
+    other = gdp._gdp_checkpoint_split(checkpoint(128), device)
+    assert other is not None and other is not first
+    assert gdp._gdp_checkpoint_split(group, device) is first
+    assert other.cu_seqlens_1.tolist() == [0, 100, 228, 258]
+    assert first.cu_seqlens_1.tolist() == [0, 100, 164, 194]

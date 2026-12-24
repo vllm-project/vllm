@@ -46,9 +46,13 @@ use vllm_engine_core_client::protocol::output::{
     RequestError, StopReason, UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
-use vllm_engine_core_client::protocol::stats::PrefillStats;
+use vllm_engine_core_client::protocol::stats::{
+    PrefillStats, QueuedWorkload, SchedulerIterationDetails, SchedulerStats,
+};
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
-use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
+use vllm_engine_core_client::protocol::utility::{
+    EngineCoreUtilityRequest, UtilityOutput, UtilityResultEnvelope,
+};
 use vllm_engine_core_client::test_utils::{
     IpcNamespace, decode_add_request, decode_prompt_token_ids, spawn_mock_engine_task,
     spawn_mock_engine_task_with_ready,
@@ -691,13 +695,9 @@ fn render_fake_message_content(
     message: &ChatMessage,
     placeholder: &str,
 ) -> vllm_chat::Result<String> {
-    match message {
-        ChatMessage::System { content }
-        | ChatMessage::Developer { content, .. }
-        | ChatMessage::User { content }
-        | ChatMessage::ToolResponse { content, .. }
-        | ChatMessage::Custom { content, .. } => render_fake_content(content, placeholder),
-        ChatMessage::Assistant { .. } => message.text_content(),
+    match message.content() {
+        Some(content) => render_fake_content(content, placeholder),
+        None => message.text_content(),
     }
 }
 
@@ -7455,10 +7455,43 @@ async fn skip_special_tokens_defaults_to_generation_config() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn non_stream_chat_image_url_reaches_engine_mm_features() {
+async fn non_stream_chat_retries_image_url_before_sending_mm_features() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::get;
+    use base64::Engine as _;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let media = axum::Router::new().route(
+        "/image.png",
+        get({
+            let attempts = Arc::clone(&attempts);
+            async move || {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Vec::new());
+                }
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1)
+                    .unwrap();
+                (StatusCode::OK, png)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+    let origin = tokio::spawn(async move { axum::serve(listener, media).await.unwrap() });
+
     let (app, engine_task) = test_app_with_backend_and_engine_request_check(
         Arc::new(FakeChatBackend::with_multimodal_model_info(
-            qwen_multimodal_model_info(),
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                Default::default(),
+                &vllm_chat::multimodal::MediaAccess {
+                    allowed_domains: Some(vec!["127.0.0.1".to_string()]),
+                    fetch_max_retries: 1,
+                    ..Default::default()
+                },
+            ),
         )),
         |request| {
             let prompt_token_ids = decode_prompt_token_ids(request).expect("prompt token ids");
@@ -7498,7 +7531,7 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
                                 {
                                     "type": "image_url",
                                     "image_url": {
-                                        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                                        "url": url,
                                         "detail": "original"
                                     },
                                     "uuid": "image-1"
@@ -7513,6 +7546,8 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
         .await
         .expect("call app");
 
+    origin.abort();
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     engine_task.await.expect("mock engine task");
@@ -12332,6 +12367,164 @@ async fn non_stream_completions_still_succeed() {
     engine_task.await.expect("mock engine task");
 }
 
+/// A non-streaming chat or completions response carries an ORCA
+/// `endpoint-load-metrics` header in the format the request names, built from
+/// the engine's latest scheduler stats; it is left out when there are none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_non_stream_responses_report_orca_load_metrics() {
+    struct Case {
+        format: Option<&'static str>,
+        stream: bool,
+        send_stats: bool,
+        engine_core_client: bool,
+        status: StatusCode,
+        header: Option<&'static str>,
+    }
+    let ok = |format, header| Case {
+        format,
+        stream: false,
+        send_stats: true,
+        engine_core_client: true,
+        status: StatusCode::OK,
+        header,
+    };
+    let cases = [
+        ok(None, None),
+        ok(
+            Some("TEXT"),
+            Some(
+                "TEXT named_metrics.num_requests_running=4, \
+                 named_metrics.num_requests_waiting=3, \
+                 named_metrics.kv_cache_usage_perc=0.25, named_metrics.step_latency_ms=12.5, \
+                 named_metrics.prefill_tokens_queued=300",
+            ),
+        ),
+        ok(
+            Some("json"),
+            Some(
+                r#"JSON {"named_metrics":{"num_requests_running":4,"num_requests_waiting":3,"kv_cache_usage_perc":0.25,"step_latency_ms":12.5,"prefill_tokens_queued":300}}"#,
+            ),
+        ),
+        Case {
+            stream: true,
+            ..ok(Some("TEXT"), None)
+        },
+        Case {
+            send_stats: false,
+            ..ok(Some("TEXT"), None)
+        },
+        // A provided `Llm`, whose engines the server does not see.
+        Case {
+            engine_core_client: false,
+            ..ok(Some("TEXT"), None)
+        },
+        Case {
+            status: StatusCode::BAD_REQUEST,
+            ..ok(Some("xml"), None)
+        },
+    ];
+    for endpoint in ["/v1/chat/completions", "/v1/completions"] {
+        for case in &cases {
+            let ipc = IpcNamespace::new().expect("create ipc namespace");
+            let handshake_address = ipc.handshake_endpoint();
+            let submits = case.status == StatusCode::OK;
+            let send_stats = case.send_stats;
+            let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+                handshake_address.clone(),
+                // Engine index 0, so the client records this engine's stats.
+                0u16.to_le_bytes().to_vec(),
+                move |dealer, push| {
+                    boxed_test_future(async move {
+                        if !submits {
+                            return;
+                        }
+                        let add = recv_engine_message(dealer).await;
+                        let request = decode_add_request(&add);
+                        if send_stats {
+                            let stats = SchedulerStats {
+                                num_running_reqs: 4,
+                                num_waiting_reqs: 2,
+                                num_skipped_waiting_reqs: 1,
+                                kv_cache_usage: 0.25,
+                                iteration_records: vec![SchedulerIterationDetails {
+                                    elapsed_ms: Some(12.5),
+                                    ..Default::default()
+                                }],
+                                queued_workload: Some(QueuedWorkload {
+                                    sum_prefill_tokens: 300,
+                                }),
+                                ..Default::default()
+                            };
+                            let outputs = RequestBatchOutputs {
+                                scheduler_stats: Some(Box::new(stats)),
+                                ..Default::default()
+                            };
+                            send_outputs(push, outputs.into()).await;
+                        }
+                        send_outputs(
+                            push,
+                            engine_outputs_for_request(
+                                &request.request_id,
+                                default_stream_output_specs(),
+                            ),
+                        )
+                        .await;
+                    })
+                },
+            ));
+            let client = EngineCoreClient::connect(
+                EngineCoreClientConfig::new_single(handshake_address)
+                    .with_model_name("test-model")
+                    .with_local_input_output_addresses(
+                        Some(ipc.input_endpoint()),
+                        Some(ipc.output_endpoint()),
+                    ),
+            )
+            .await
+            .expect("connect client");
+            let chat =
+                ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
+            let mut state = AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat);
+            if case.engine_core_client {
+                state = state.with_engine_core_client();
+            }
+            let mut app = build_router(Arc::new(state));
+
+            let mut body = json!({"stream": case.stream});
+            if endpoint == "/v1/chat/completions" {
+                body["messages"] = json!([{"role": "user", "content": "hi"}]);
+            } else {
+                body["prompt"] = json!("hi");
+            }
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(endpoint)
+                .header("content-type", "application/json");
+            if let Some(format) = case.format {
+                request = request.header("endpoint-load-metrics-format", format);
+            }
+            let response = app
+                .call(request.body(Body::from(body.to_string())).expect("build request"))
+                .await
+                .expect("call app");
+            let status = response.status();
+            let header = response
+                .headers()
+                .get("endpoint-load-metrics")
+                .map(|value| value.to_str().expect("ascii header").to_string());
+            to_bytes(response.into_body(), usize::MAX).await.expect("drain response");
+            engine_task.await.expect("mock engine task");
+            let context = format!(
+                "{endpoint} format={:?} stream={} stats={} engine_core_client={}",
+                case.format, case.stream, case.send_stats, case.engine_core_client
+            );
+            assert_eq!(status, case.status, "{context}");
+            assert_eq!(header.as_deref(), case.header, "{context}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn chat_completions_header_request_id_takes_precedence() {
@@ -14687,34 +14880,56 @@ async fn collective_rpc_route_sends_expected_utility_call_and_returns_results() 
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn weight_checker_route_merges_worker_checksums_and_compares() {
-    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+async fn admin_app_with_utility_replies(
+    calls: Vec<(serde_json::Value, serde_json::Value)>,
+) -> (axum::Router, MockEngineTask) {
+    test_admin_app_with_engine_script(move |dealer, push| {
         boxed_test_future(async move {
-            let workers = Value::Array(vec![
-                Value::Map(vec![(Value::from("tp0:a"), Value::from("1"))]),
-                Value::Map(vec![(Value::from("tp1:a"), Value::from("2"))]),
-            ]);
-            for (method, result) in [
-                ("compute_weight_checksums", workers.clone()),
-                ("compute_weight_checksums", workers),
-                ("reset_weights", Value::Array(vec![Value::Nil, Value::Nil])),
-            ] {
-                let utility = recv_engine_message(dealer).await;
-                let payload = decode_value(&utility[1]).expect("decode utility payload");
-                let array = payload.as_array().expect("utility payload array");
-                assert_eq!(array[2], Value::from("collective_rpc"));
-                assert_eq!(
-                    array[3].as_array().expect("rpc args")[0],
-                    Value::from(method)
-                );
-                let call_id = array[1].as_u64().expect("call id");
-                let envelope = UtilityResultEnvelope::without_type_info(result);
-                send_outputs(push, utility_outputs(call_id, envelope)).await;
+            for (args, reply) in calls {
+                let frames = recv_engine_message(dealer).await;
+                let request: EngineCoreUtilityRequest =
+                    rmp_serde::from_slice(&frames[1]).expect("decode utility request");
+                assert_eq!(request.method_name, "collective_rpc");
+                assert_eq!(request.args, rmpv::ext::to_value(args).unwrap());
+                let call_id = request.call_id.as_u64().expect("call id");
+                send_outputs(push, utility_outputs(call_id, utility_result_value(reply))).await;
             }
         })
     })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_checker_route_merges_worker_checksums_and_compares() {
+    let conflict = "Weight checker requires a resident speculative draft model.";
+    let (mut app, engine_task) = admin_app_with_utility_replies(vec![
+        (
+            json!(["compute_weight_checksums", null, ["target"], {}]),
+            json!([{"tp0:a": "1"}, {"tp1:a": "2"}]),
+        ),
+        (
+            json!(["weight_checker_conflict", null, ["both", false], {}]),
+            json!([null, null]),
+        ),
+        (
+            json!(["compute_weight_checksums", null, ["both"], {}]),
+            json!([{"tp0:a": "1", "draft:tp0:a": "2"}]),
+        ),
+        (
+            json!(["reset_weights", null, ["target"], {}]),
+            json!([null]),
+        ),
+        (
+            json!(["weight_checker_conflict", null, ["draft", true], {}]),
+            json!([null]),
+        ),
+        (json!(["reset_weights", null, ["draft"], {}]), json!([null])),
+        (
+            json!(["weight_checker_conflict", null, ["both", true], {}]),
+            json!([null, conflict]),
+        ),
+    ])
     .await;
 
     let (status, body) =
@@ -14722,51 +14937,43 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({"checksums": {"tp0:a": "1", "tp1:a": "2"}}));
 
-    let baseline = json!({"tp0:a": "1", "tp1:a": "9", "tp2:a": "3"});
+    let baseline = json!({"tp0:a": "1", "draft:tp0:a": "9", "draft:tp2:a": "3"});
     let (status, body) = post_json(
         &mut app,
         "/weight_checker",
-        json!({"action": "compare", "baseline": baseline}),
+        json!({"action": "compare", "model": "both", "baseline": baseline}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body,
-        json!({"match": false, "mismatches": ["tp1:a", "tp2:a"]})
+        json!({"match": false, "mismatches": ["draft:tp0:a", "draft:tp2:a"]})
     );
 
-    let (status, body) = post_json(&mut app, "/weight_checker", json!({"action": "reset"})).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"status": "reset"}));
+    for model in ["target", "draft"] {
+        let request = json!({"action": "reset", "model": model});
+        let (status, body) = post_json(&mut app, "/weight_checker", request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"status": "reset"}));
+    }
+
+    let request = json!({"action": "reset", "model": "both"});
+    let (status, body) = post_json(&mut app, "/weight_checker", request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["message"], conflict);
     engine_task.abort_and_join().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn finish_weight_update_compares_weights_against_baseline() {
-    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
-        boxed_test_future(async move {
-            let workers = Value::Array(vec![Value::Map(vec![(
-                Value::from("tp0:a"),
-                Value::from("1"),
-            )])]);
-            for (method, result) in [
-                ("finish_weight_update", Value::Array(vec![Value::Nil])),
-                ("compute_weight_checksums", workers),
-            ] {
-                let utility = recv_engine_message(dealer).await;
-                let payload = decode_value(&utility[1]).expect("decode utility payload");
-                let array = payload.as_array().expect("utility payload array");
-                assert_eq!(
-                    array[3].as_array().expect("rpc args")[0],
-                    Value::from(method)
-                );
-                let call_id = array[1].as_u64().expect("call id");
-                let envelope = UtilityResultEnvelope::without_type_info(result);
-                send_outputs(push, utility_outputs(call_id, envelope)).await;
-            }
-        })
-    })
+    let (mut app, engine_task) = admin_app_with_utility_replies(vec![
+        (json!(["finish_weight_update", null, [], {}]), json!([null])),
+        (
+            json!(["compute_weight_checksums", null, ["target"], {}]),
+            json!([{"tp0:a": "1"}]),
+        ),
+    ])
     .await;
 
     let (status, body) = post_json(
@@ -14798,6 +15005,7 @@ async fn weight_checker_route_rejects_invalid_requests_before_engine_calls() {
         json!({"action": "frobnicate"}),
         json!({"action": "compare"}),
         json!({"action": "compare", "baseline": {"k": 1}}),
+        json!({"action": "checksum", "model": "invalid"}),
     ] {
         let (status, _) = post_json(&mut app, "/weight_checker", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
