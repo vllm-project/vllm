@@ -23,11 +23,11 @@ from vllm.v1.kv_offload.base import (
     CanonicalPageMapping,
     CopyRun,
 )
+from vllm.v1.kv_offload.canonical_layout import canonical_block_sizes
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
 from vllm.v1.kv_offload.cpu.endpoints import local as endpoint_module
 from vllm.v1.kv_offload.cpu.endpoints.local import (
     LocalCPUEndpoint,
-    _canonical_block_sizes,
     pin_mmap_region,
 )
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
@@ -201,7 +201,7 @@ def test_canonical_block_sizes_take_max_per_tensor():
     identity = CopyRun(0, 0, 512, 1, 512, 512)
     small = CanonicalPageMapping(2048, 512, (identity,), 1, 0, False)
     refs = [[_ref(_nhd_mapping(), 0), _ref(small, 0)], [_ref(small, 1)]]
-    assert _canonical_block_sizes(refs, 2) == [4096, 2048]
+    assert canonical_block_sizes(refs, 2) == [4096, 2048]
 
 
 @pytest.mark.parametrize("worker_slot_only", [False, True])

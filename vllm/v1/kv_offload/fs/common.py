@@ -46,9 +46,10 @@ class FileLayout:
     # the exact size, and their marks follow. It must then be a multiple of the host
     # page size, because direct I/O must not touch the page with the marks.
     min_size: int = 0
-    # Where this worker's KV starts.
+    # Where this worker's slot starts. Canonical pages start at 0 on every rank.
     slot_offset: int = 0
-    # Ranks that write a file together, and this worker's index among them.
+    # Ranks that store a file together, and this worker's index among them. With
+    # canonical_layout, not every one has bytes to write.
     num_ranks: int = 1
     rank_index: int = 0
 
@@ -60,7 +61,8 @@ class StoreFile:
     All ranks write into one temp file. Behind min_size, each rank has a byte in
     which it marks that it is done. The rank that finds all marks cuts them off and
     renames the file. So a reader never sees a file that lacks a rank's bytes, and no
-    rank waits for another. If a rank fails, the scheduler removes the temp file.
+    rank waits for another. If a rank fails, the scheduler removes the temp file. If
+    only other ranks have bytes for the file, a rank just calls begin() and finish().
 
     The temp file can disappear while ranks still write, and a backend may then
     create a new one. So each rank opens its descriptor for the mark before it

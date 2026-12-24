@@ -165,11 +165,11 @@ vllm serve <model> \
   }'
 ```
 
-Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model, parallel configuration and executor are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
+Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model, parallel configuration and executor (with [`canonical_layout`](#canonical-layout), the TP sizes can differ) are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
 `FSOffloadingSpec` and the [`fs` secondary tier](#filesystem-fs) of `TieringOffloadingSpec` can load each other's files from the same `root_dir` if their engines:
 
-- use the same configuration, without `canonical_layout`
+- use the same configuration (with [`canonical_layout`](#canonical-layout), the TP sizes can differ)
 - run on hosts with the same memory page size (otherwise, give them separate `root_dir`s)
 - have a world size of 1, or run on one host with the `mp` executor and without pipeline parallelism
 
@@ -212,7 +212,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `sync_load_budget_bytes` | no | `0` | both | Per-step budget of KV bytes (per GPU) loaded within the same step, so those requests run immediately instead of waiting a step for an async load. Hits that don't fit the remaining budget, or would leave nothing to compute, stay async. `0` disables. Treated as `0` for models with Mamba layers (e.g. Qwen3.5). |
 | `self_describing_kv_events` | no | `false` | both | Opt-in. When `true` *and* KV cache events are enabled (`--kv-events-config` with `enable_kv_cache_events`), the connector emits self-describing block-granular `BlockStored`/`BlockRemoved` payloads (constituent block hashes, whole-chunk `token_ids`, per-block `block_size`, parent hash, LoRA + group/cache-spec metadata) instead of the placeholder fallback, so external KV-event consumers can index offloaded blocks. Inert unless events are enabled. With `TieringOffloadingSpec`, a CPU promotion is self-describing when a local request observes its primary-tier `HIT` before event translation; otherwise its stored event may retain the placeholder, while a later `HIT` can backfill metadata for removal. Pending-removal/re-promotion races and externally initiated promotions may also produce placeholders, and consumers must ignore removals for unknown hashes. Recurrent (Mamba / linear-attention) state groups announce state checkpoints, with `kv_cache_spec_kind` `mamba`: an offloaded chunk or partial tail holds one recurrent state, valid at its last hash, so its `BlockStored` carries that single hash, its parent hash and an empty `token_ids`. Consumers align it by hash with the attention group's blocks; a hybrid prefix is reusable only up to a boundary where every group has a residency. A sliding-window or chunked-local attention chunk lists the hashes of the blocks after its last null page (a block that was behind the window when the chunk was stored), with the per-block `block_size` and an empty `token_ids`. A promoted chunk stays self-describing while the metadata captured at its store is kept; a chunk with no captured store keeps the placeholder fallback. In chunk mode (`block_size` > GPU block size, or `blocks_per_chunk` > 1), overlapping chunks re-announce shared per-block hashes, so consumers must reference-count (deduplicate) repeated store/remove announcements. |
 | `spec_module_path` | no | — | both | Python import path for a custom `OffloadingSpec` not in the built-in registry. Required only when `spec_name` is not built-in (advanced). |
-| `canonical_layout` | no | `false` | multi-tier | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, only `TieringOffloadingSpec` does. See [Canonical Layout](#canonical-layout). |
+| `canonical_layout` | no | `false` | multi-tier, direct storage | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, `TieringOffloadingSpec` and `FSOffloadingSpec` do. See [Canonical Layout](#canonical-layout). |
 
 ## Canonical Layout
 
@@ -222,8 +222,8 @@ With `"canonical_layout": true`, workers instead convert their local pages into 
 
 Having a single, well-defined representation enables several things:
 
-- **Sharing across tensor-parallel sizes.** Engines with different TP sizes, such as a TP=2 prefiller and a TP=4 decoder, read and write the same canonical pages, so secondary tiers (FS, object store, P2P) store them under one shared namespace.
-- **One copy of replicated KV.** For models where ranks hold identical KV bytes (for example MLA, or GQA with fewer KV heads than TP ranks), the ranks take turns storing each block, so the CPU tier holds one copy instead of one per rank.
+- **Sharing across tensor-parallel sizes.** Engines with different TP sizes, such as a TP=2 prefiller and a TP=4 decoder, read and write the same canonical pages, so secondary tiers (FS, object store, P2P) and direct storage keep them under one shared namespace. `FSOffloadingSpec` and the `fs` tier use the same files.
+- **One copy of replicated KV.** For models where ranks hold identical KV bytes (for example MLA, or GQA with fewer KV heads than TP ranks), the ranks take turns storing each block, so the CPU tier and each file hold one copy instead of one per rank.
 - **A well-defined storage format.** The byte layout of an offloaded block is fixed by a format version rather than by the writer's runtime configuration.
 
 ```bash
@@ -241,17 +241,19 @@ vllm serve <model> \
   }'
 ```
 
-Enable it on **every** instance that shares a secondary tier. The canonical format identity (format version and KV layout family) is part of the storage namespace, so canonical and direct-layout blocks never mix; an instance without `canonical_layout` doesn't see canonical blocks, and the reverse.
+Enable it on **every** instance that shares a secondary tier or a direct storage directory. The canonical format identity (format version and KV layout family) is part of the storage namespace, so canonical and direct-layout blocks never mix; an instance without `canonical_layout` doesn't see canonical blocks, and the reverse.
 
 Requirements and limitations:
 
 - Supported layers: full and sliding-window attention whose KV heads divide evenly across TP ranks, and MLA attention. Per-token-head KV-cache quantization isn't supported.
 - Tensor parallelism only: pipeline parallelism, prefill context parallelism (PCP), and decode context parallelism (DCP) are not supported, and the offload workers must be exactly the TP group.
 - Packed and cross-layer KV cache layouts are not supported.
-- Among the built-in specs, only `TieringOffloadingSpec` supports it. Others, including `CPUOffloadingSpec` and `FSOffloadingSpec`, fail at startup; for direct storage, use `TieringOffloadingSpec` with an `fs` secondary tier instead.
-- If `FSOffloadingSpec` wrote blocks with `canonical_layout: true` before it was rejected, give the `fs` tier a fresh `root_dir`. Those files hold a single worker's KV under canonical names, and the `fs` tier skips storing blocks whose files already exist.
+- Among the built-in specs, `TieringOffloadingSpec` and `FSOffloadingSpec` support it. `CPUOffloadingSpec` fails at startup.
+- With several workers, `FSOffloadingSpec` needs the `mp` executor and one host, and fails at startup otherwise. With another executor on one host, use `TieringOffloadingSpec` with an `fs` secondary tier.
+- With several workers, `FSOffloadingSpec` also needs each worker's part of a KV page to fill whole 4096-byte disk sectors, and fails at startup otherwise. With the default KV cache layout, that part has `KV heads per worker * GPU block size * 2 * head size * bytes per element` bytes, so 16-bit KV with a head size of 64, 128 or 256 qualifies with any block size that is a multiple of 16. The rule doesn't apply if all workers hold the same KV (MLA, or a single KV head), or to `TieringOffloadingSpec`.
+- If an older build of `FSOffloadingSpec` wrote blocks with `canonical_layout: true`, give `FSOffloadingSpec` and the `fs` tier a fresh `root_dir`. Those files have other offsets, or only one worker's KV, so loads of them can fail or return wrong KV, and both specs skip storing blocks whose files already exist.
 - If a layer can't be mapped to the canonical layout, the engine fails at startup with an error that says to remove `canonical_layout`, rather than silently storing non-portable bytes.
-- Every load and store goes through a scatter/gather copy instead of a straight page copy, which adds some transfer overhead. Leave it off if you need none of the capabilities above.
+- With `TieringOffloadingSpec`, every load and store goes through a scatter/gather copy instead of a straight page copy, which adds some transfer overhead. With the default KV cache layout, `FSOffloadingSpec` still needs one read or write per page. Leave it off if you need none of the capabilities above.
 
 ## CPU hint retention
 

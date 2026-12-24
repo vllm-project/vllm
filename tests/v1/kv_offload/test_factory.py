@@ -1097,6 +1097,12 @@ def test_unregistered_spec_without_module_path_raises():
         OffloadingSpecFactory.create_spec(config)
 
 
+def test_cpu_spec_rejects_canonical_layout():
+    config = make_offloading_config(canonical_layout=True)
+    with pytest.raises(ValueError, match="not supported by CPUOffloadingSpec"):
+        CPUOffloadingSpec(config)
+
+
 def test_cpu_spec_missing_cpu_bytes_to_use_raises():
     with pytest.raises(Exception, match="cpu_bytes_to_use must be specified"):
         _create_spec(cpu_bytes_to_use=None)

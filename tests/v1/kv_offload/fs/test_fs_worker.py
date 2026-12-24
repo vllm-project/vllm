@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the filesystem offloading worker base classes."""
 
+import ctypes
 import os
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -11,27 +13,39 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.tiering.conftest import make_gqa_offloading_spec
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    _layer_mapping,
+    _RankContext,
+)
+from vllm.utils.math_utils import round_down, round_up
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    CanonicalPageMapping,
     CompletedTransfer,
+    CopyRun,
     DevicePointers,
+    GPULoadStoreSpec,
     OffloadingWorker,
     ReqContext,
     StepEndContext,
     StoreTrigger,
     make_offload_key,
 )
+from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs import worker as fs_worker
 from vllm.v1.kv_offload.fs.common import FileLayout, FSLoadStoreSpec, StoreFile
-from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
+from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec, map_pages_as_is
 from vllm.v1.kv_offload.fs.worker import (
     FileOp,
     FSOffloadingWorker,
     ThreadPoolFSWorker,
 )
+from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 from vllm.v1.kv_offload.tiering.fs.io import batch_load_block
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
@@ -88,7 +102,7 @@ class RecordingFSWorker(FSOffloadingWorker):
             file_mapper=mapper,
             blocks_per_file=blocks_per_file,
             file_layout=FileLayout(),
-            kv_caches=kv_caches,
+            kv_caches=map_pages_as_is(kv_caches),
         )
         self.recorded: list[tuple[StoreFile, list[FileOp]]] = []
 
@@ -245,8 +259,11 @@ def _make_spec(root_dir, rank: int, world_size: int) -> FSOffloadingSpec:
 def _make_posix_worker(
     root_dir, rank: int = 0, world_size: int = 1
 ) -> OffloadingWorker:
+    # Without canonical_layout, the canonical mapping must not be used.
+    mapping = CanonicalPageMapping(16, 8, (CopyRun(0, 8, 8, 1, 8, 8),), 1, 0, True)
     kv_caches = CanonicalKVCaches(
-        [CanonicalKVCacheTensor(torch.empty(0), 8)], [[], [CanonicalKVCacheRef(0, 8)]]
+        [CanonicalKVCacheTensor(torch.empty(0), 8)],
+        [[], [CanonicalKVCacheRef(0, 8, mapping)]],
     )
     return _make_spec(root_dir, rank, world_size).get_worker(kv_caches)
 
@@ -261,6 +278,18 @@ def posix_worker(tmp_path) -> Iterator[OffloadingWorker]:
 def _load(worker: ThreadPoolFSWorker, path) -> None:
     [completion] = worker.submit_io([(str(path), [_OP])], False, MagicMock())
     completion.result()
+
+
+def test_rank_without_layers_of_a_group_stores_a_file(
+    posix_worker, tmp_path, monkeypatch
+):
+    """Pipeline stages can lack a group's layers, but lookups need all ranks' files."""
+    monkeypatch.setattr(torch, "Event", _DoneEvent)
+    no_ptrs = np.empty(0, dtype=np.uint64)
+    ptrs = DevicePointers(no_ptrs, no_ptrs, (1, 0), (0, 1), (0, 0))
+    posix_worker.submit_store(1, ptrs, FSLoadStoreSpec([make_offload_key(b"chunk", 0)]))
+    posix_worker.wait({1})
+    assert len(list(tmp_path.glob("**/*.bin"))) == 1
 
 
 def test_ranks_write_the_file_of_the_tier_together(tmp_path, monkeypatch):
@@ -433,3 +462,136 @@ def test_missing_file_raises_without_warning(posix_worker, tmp_path, monkeypatch
     with pytest.raises(FileNotFoundError):
         _load(posix_worker, tmp_path / "block.bin")
     warning.assert_not_called()
+
+
+class HostMemoryWorker(PosixFSWorker):
+    """PosixFSWorker for KV caches in host memory."""
+
+    def write_ops(self, file_path: str, ops: list[FileOp]) -> None:
+        with open(os.open(file_path, os.O_CREAT | os.O_WRONLY), "wb") as f:
+            # Direct I/O rewrites whole sectors, so other ranks' bytes in them get lost.
+            for op in ops:
+                start = round_down(op.file_offset, 4096)
+                end = round_up(op.file_offset + op.size_bytes, 4096)
+                os.pwrite(f.fileno(), bytes(end - start), start)
+            for op in ops:
+                data = ctypes.string_at(op.device_ptr, op.size_bytes)
+                os.pwrite(f.fileno(), data, op.file_offset)
+
+    def read_block(self, file_path: str, ops: list[FileOp]) -> None:
+        with open(file_path, "rb") as f:
+            for op in ops:
+                data = os.pread(f.fileno(), op.size_bytes, op.file_offset)
+                ctypes.memmove(op.device_ptr, data, op.size_bytes)
+
+
+def _rank_shards(kv: torch.Tensor, tp_size: int) -> list[torch.Tensor]:
+    """Each rank's KV heads of kv: (layers, blocks, tokens, heads, K and V)."""
+    shards = kv.chunk(min(tp_size, kv.shape[3]), dim=3)
+    return [
+        shards[rank * len(shards) // tp_size].contiguous() for rank in range(tp_size)
+    ]
+
+
+def _canonical_config(tp_size: int, kv: torch.Tensor, root_dir) -> OffloadingConfig:
+    """Two blocks per file, and a layout that scatters a rank's part of a page."""
+    num_layers, _, block_size, kv_heads, kv_dim = kv.shape
+    config = make_gqa_offloading_spec(
+        tp_size,
+        layout="LBNHC",
+        total_kv_heads=kv_heads,
+        block_size=block_size,
+        head_size=kv_dim // 2,
+    ).config
+    return replace(
+        config,
+        worker_kv_bytes_per_block=num_layers * config.worker_kv_bytes_per_block,
+        cache=replace(config.cache, blocks_per_chunk=2),
+        extra_config={
+            **config.extra_config,
+            "root_dir": str(root_dir),
+            "fs_backend": "HostMemoryWorker",
+            "fs_backend_module_path": __name__,
+        },
+    )
+
+
+def _canonical_worker(
+    config: OffloadingConfig, rank: int, total_kv_heads: int, kv_cache: torch.Tensor
+) -> tuple[OffloadingWorker, DevicePointers]:
+    """A rank's worker and pointers to all of its blocks."""
+    config = replace(config, parallel=replace(config.parallel, rank=rank))
+    _, num_blocks, block_size, num_kv_heads, kv_dim = kv_cache.shape
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=kv_dim // 2,
+        dtype=kv_cache.dtype,
+    )
+    context = _RankContext(config.parallel.tp_size, 1, 1, 1, total_kv_heads, rank)
+    page_size = spec.page_size_bytes
+    refs, tensors = [], []
+    for i, layer in enumerate(kv_cache):
+        mapping = _layer_mapping(spec, layer.transpose(1, 2), num_blocks, context)
+        refs.append(CanonicalKVCacheRef(i, page_size, mapping))
+        pages = layer.flatten(1).view(torch.int8)
+        tensors.append(CanonicalKVCacheTensor(pages, page_size))
+    kv_caches = CanonicalKVCaches(tensors, [refs])
+    blocks = GPULoadStoreSpec(list(range(num_blocks)), [num_blocks], [0])
+    return (
+        FSOffloadingSpec(config).get_worker(kv_caches),
+        resolve_device_pointers(blocks, kv_caches),
+    )
+
+
+@pytest.mark.parametrize(
+    "kv_heads, head_size",
+    [(4, 1024), (2, 1024), (1, 24)],
+    ids=["sharded", "partly-replicated", "replicated"],
+)
+@pytest.mark.parametrize("writer_tp, reader_tp", [(1, 4), (4, 2), (2, 1)])
+def test_canonical_files_load_at_another_tp_size(
+    monkeypatch, tmp_path, kv_heads, head_size, writer_tp, reader_tp
+):
+    """A file is the KV of its blocks with all heads, whatever the TP size,
+    padded to the CPU row. The ranks write each of its bytes once."""
+    monkeypatch.setattr(torch, "Event", _DoneEvent)
+    seed = torch.Generator().manual_seed(0)
+    kv = torch.randn(2, 8, 16, kv_heads, 2 * head_size, generator=seed).half()
+    hashes = [bytes([i] * 32) for i in range(4)]
+    files = FSLoadStoreSpec([make_offload_key(h, 0) for h in hashes])
+
+    config = _canonical_config(writer_tp, kv, tmp_path)
+    stored_bytes = 0
+    for rank, shard in enumerate(_rank_shards(kv, writer_tp)):
+        worker, ptrs = _canonical_worker(config, rank, kv_heads, shard)
+        worker.submit_store(1, ptrs, files)
+        worker.wait({1})
+        [result] = worker.get_finished()
+        assert result.transfer_size is not None
+        stored_bytes += result.transfer_size
+        worker.shutdown()
+    assert stored_bytes == kv.nbytes
+
+    config = _canonical_config(reader_tp, kv, tmp_path)
+    row_bytes = TieringOffloadingSpec(config).kv_bytes_per_chunk
+    assert {p.stem: p.read_bytes() for p in tmp_path.glob("**/*") if p.is_file()} == {
+        h.hex(): blocks.numpy().tobytes().ljust(row_bytes, b"\0")
+        for h, blocks in zip(hashes, kv.split(2, dim=1))
+    }
+
+    for rank, shard in enumerate(_rank_shards(kv, reader_tp)):
+        loaded = torch.zeros_like(shard, memory_format=torch.contiguous_format)
+        worker, ptrs = _canonical_worker(config, rank, kv_heads, loaded)
+        worker.submit_load(1, files, ptrs)
+        worker.wait({1})
+        assert torch.equal(loaded, shard)
+        worker.shutdown()
+
+
+def test_rejects_canonical_pages_with_two_writers_in_a_sector(tmp_path):
+    """Direct I/O rewrites whole sectors, so a rank could undo another's write."""
+    kv = torch.zeros(1, 2, 16, 2, 64).half()
+    config = _canonical_config(2, kv, tmp_path)
+    with pytest.raises(ValueError, match="128 bytes at offset 128"):
+        _canonical_worker(config, 1, 2, kv[:, :, :, 1:].contiguous())

@@ -26,6 +26,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
+from vllm.v1.kv_offload.canonical_layout import page_fragments
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
@@ -108,16 +109,11 @@ class CopyPlan(NamedTuple):
 
 def _build_copy_plan(ref: CanonicalKVCacheRef, device_to_cpu: bool) -> CopyPlan:
     """Unroll one data ref's mapped runs into a per-fragment CopyPlan."""
-    mapping = ref.mapping
-    assert mapping is not None
-    local: list[int] = []
-    canonical: list[int] = []
-    sizes: list[int] = []
-    for run in mapping.runs:
-        for i in range(run.num_fragments):
-            local.append(run.local_offset + i * run.local_stride)
-            canonical.append(run.canonical_offset + i * run.canonical_stride)
-            sizes.append(run.fragment_size)
+    assert ref.mapping is not None
+    fragments = page_fragments(ref.mapping)
+    local = [f.local_offset for f in fragments]
+    canonical = [f.canonical_offset for f in fragments]
+    sizes = [f.size for f in fragments]
     src, dst = (local, canonical) if device_to_cpu else (canonical, local)
     return CopyPlan(
         frag_offsets_src=np.asarray(src, dtype=np.uint64),

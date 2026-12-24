@@ -33,6 +33,7 @@ from vllm.v1.kv_offload.fs.gds import worker as gds_worker
 from vllm.v1.kv_offload.fs.gds.cufile_bindings import CUfileBoolConfigParameter
 from vllm.v1.kv_offload.fs.hipfile import worker as hipfile_worker
 from vllm.v1.kv_offload.fs.hipfile.hipfile_bindings import disable_compat_mode
+from vllm.v1.kv_offload.fs.spec import map_pages_as_is
 from vllm.v1.kv_offload.fs.worker import DirectIOFSWorker, FileOp
 
 _PAGE_SIZE = 4096
@@ -200,7 +201,7 @@ def _make_worker(backend, mapper, kv_caches, root_dir) -> DirectIOFSWorker:
         blocks_per_file=2,
         file_layout=FileLayout(min_size=3 * _PAGE_SIZE),
         device=kv_caches.tensors[0].tensor.device,
-        kv_caches=kv_caches,
+        kv_caches=map_pages_as_is(kv_caches),
         root_dir=str(root_dir),
         extra_config={backend.threads_key: 2},
     )

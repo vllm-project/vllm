@@ -14,6 +14,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches
+from vllm.v1.kv_offload.canonical_layout import canonical_block_sizes
 from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
@@ -33,23 +34,6 @@ _DEFERRED_PIN_CHUNK_BYTES = 8 << 20
 MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
 # Amortize per-call overhead with the bytes not registered in each row.
 MIN_HOST_REGISTER_SAVED_BYTES = 3 * 1024**2
-
-
-def _canonical_block_sizes(
-    layer_refs_per_group: list[list[CanonicalKVCacheRef]], num_tensors: int
-) -> list[int]:
-    """Canonical CPU bytes per device block for each tensor, taken from the refs'
-    mappings. Requires every ref to carry a mapping."""
-    canonical_bytes_per_block = [0] * num_tensors
-    for layer_refs in layer_refs_per_group:
-        for ref in layer_refs:
-            assert ref.mapping is not None
-            canonical_bytes_per_block[ref.tensor_idx] = max(
-                canonical_bytes_per_block[ref.tensor_idx],
-                ref.mapping.canonical_page_size_bytes,
-            )
-    assert all(size > 0 for size in canonical_bytes_per_block)
-    return canonical_bytes_per_block
 
 
 def pin_mmap_region(
@@ -190,9 +174,7 @@ class LocalCPUEndpoint(CPUEndpoint):
                 mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
             )
             canonical_bytes_per_block = (
-                _canonical_block_sizes(
-                    kv_caches.group_data_refs, len(kv_caches.tensors)
-                )
+                canonical_block_sizes(kv_caches.group_data_refs, len(kv_caches.tensors))
                 if canonical_layout
                 else None
             )

@@ -565,6 +565,7 @@ class SharedOffloadRegion:
         bytes within them, as described by its canonical mappings — unlike
         create_next_worker_view, which gives each worker a private
         cpu_page_size slot per row.
+        Direct FS files (fs/worker.py) use the same row layout.
 
         The trailing unused bytes exist only when the canonical pages sum to
         less than row_stride: page-alignment padding of the row, or
