@@ -85,20 +85,20 @@ def server_url():
 
 class TestSingleGPU:
     @pytest.mark.parametrize(
-        "payload",
+        "path,payload",
         [
-            {},
-            {"action": "frobnicate"},
-            {"action": "compare"},
-            {"action": "checksum", "model": "invalid"},
-            [],
-            None,
+            ("/weight_checker", {}),
+            ("/weight_checker", {"action": "frobnicate"}),
+            ("/weight_checker", {"action": "compare"}),
+            ("/weight_checker", {"action": "checksum", "model": "invalid"}),
+            ("/weight_checker", []),
+            ("/weight_checker", None),
+            ("/finish_weight_update", {"model": "invalid"}),
+            ("/finish_weight_update", {"model": None}),
         ],
     )
-    def test_invalid_request_returns_400(self, server_url, payload):
-        response = requests.post(
-            f"{server_url}/weight_checker", json=payload, timeout=10
-        )
+    def test_invalid_request_returns_400(self, server_url, path, payload):
+        response = requests.post(f"{server_url}{path}", json=payload, timeout=10)
         assert response.status_code == 400, response.text
         assert health(server_url) == 200
 
@@ -328,19 +328,18 @@ def test_eagle_reset_and_recover(eagle_checkpoints):
         draft_baseline = {key: baseline[key] for key in draft_keys}
         target_shared = {key.removeprefix("draft:") for key in shared}
         target_client = HTTPVLLMWeightSyncClient(url)
-        draft_client = DraftWeightSyncClient(url)
-        draft_verify_client = DraftWeightSyncClient(url)
-        draft_verify_client.finish_weight_update = partial(  # type: ignore[method-assign]
-            draft_verify_client.finish_weight_update,
-            baseline=draft_baseline,
-            model="draft",
-        )
-        both_verify_client = DraftWeightSyncClient(url)
-        both_verify_client.finish_weight_update = partial(  # type: ignore[method-assign]
-            both_verify_client.finish_weight_update,
-            baseline=baseline,
-            model="both",
-        )
+
+        def verify_draft(verify_baseline, verify_model):
+            client = DraftWeightSyncClient(url)
+            client.finish_weight_update = partial(  # type: ignore[method-assign]
+                client.finish_weight_update,
+                baseline=verify_baseline,
+                model=verify_model,
+            )
+            return client
+
+        draft_verify_client = verify_draft(draft_baseline, "draft")
+        both_verify_client = verify_draft(baseline, "both")
         draft_with_shared = nn.ModuleDict(
             {
                 **dict(draft.named_children()),
@@ -376,4 +375,4 @@ def test_eagle_reset_and_recover(eagle_checkpoints):
         finally:
             with torch.no_grad():
                 draft.fc.weight.copy_(orig_fc)
-            send_ipc_weights(draft_client, draft)
+            send_ipc_weights(draft_verify_client, draft)
