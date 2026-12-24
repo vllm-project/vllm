@@ -1388,6 +1388,32 @@ class EngineCoreProc(EngineCore):
 
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
     addresses: EngineZmqAddresses
+    _init_hooks: list[Callable[["EngineCoreProc"], None]] = []
+    _idle_hooks: list[Callable[["EngineCoreProc"], None]] = []
+
+    @classmethod
+    def register_init_hook(cls, hook: Callable[["EngineCoreProc"], None]) -> None:
+        """Register a callback invoked at the end of EngineCoreProc.__init__."""
+        if hook not in cls._init_hooks:
+            cls._init_hooks.append(hook)
+
+    @classmethod
+    def unregister_init_hook(cls, hook: Callable[["EngineCoreProc"], None]) -> None:
+        """Unregister a previously registered init hook."""
+        if hook in cls._init_hooks:
+            cls._init_hooks.remove(hook)
+
+    @classmethod
+    def register_idle_hook(cls, hook: Callable[["EngineCoreProc"], None]) -> None:
+        """Register a callback invoked before blocking on an empty input queue."""
+        if hook not in cls._idle_hooks:
+            cls._idle_hooks.append(hook)
+
+    @classmethod
+    def unregister_idle_hook(cls, hook: Callable[["EngineCoreProc"], None]) -> None:
+        """Unregister a previously registered idle hook."""
+        if hook in cls._idle_hooks:
+            cls._idle_hooks.remove(hook)
     # Whether _report_idle() last reported the engine as idle.
     _reported_idle = False
 
@@ -1536,6 +1562,9 @@ class EngineCoreProc(EngineCore):
                 refusal := self.checkpoint_prepare()
             ):
                 raise RuntimeError(refusal)
+
+        for hook in list(self._init_hooks):
+            hook(self)
 
     @contextmanager
     def _perform_handshakes(
@@ -1932,6 +1961,9 @@ class EngineCoreProc(EngineCore):
                     logger.debug("EngineCore waiting for work.")
                     waited = True
             block = self.process_input_queue_block
+            if block and self._idle_hooks and self.input_queue.empty():
+                for hook in list(self._idle_hooks):
+                    hook(self)
             try:
                 with get_watch_dog().disable():
                     req = self.input_queue.get(block=block)

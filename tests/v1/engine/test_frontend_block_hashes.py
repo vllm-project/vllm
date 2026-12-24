@@ -90,11 +90,41 @@ def test_spin_condition_wait_hooks_run_during_spin_until_readable():
         buffer=SimpleNamespace(get_metadata=get_metadata),
     )
 
-    on_wait = lambda cond: hook_calls.append("wait")
-    on_read = lambda cond: hook_calls.append("read")
+    def on_wait(cond):
+        hook_calls.append("wait")
+
+    def on_read(cond):
+        hook_calls.append("read")
+
     SpinCondition.register_wait_hooks(on_wait=on_wait, on_read=on_read)
     try:
         MessageQueue.spin_until_readable(reader, [], time.monotonic() + 5.0)
         assert waits == [REMOTE_POLL_WAIT_MS, REMOTE_POLL_WAIT_MS]
     finally:
         SpinCondition.unregister_wait_hooks(on_wait=on_wait, on_read=on_read)
+
+
+def test_engine_core_proc_init_and_idle_hooks():
+    from vllm.v1.engine.core import EngineCoreProc
+
+    seen: list[str] = []
+
+    def on_init(proc):
+        seen.append(f"init:{proc}")
+
+    def on_idle(proc):
+        seen.append(f"idle:{proc}")
+
+    EngineCoreProc.register_init_hook(on_init)
+    EngineCoreProc.register_idle_hook(on_idle)
+    try:
+        assert on_init in EngineCoreProc._init_hooks
+        assert on_idle in EngineCoreProc._idle_hooks
+        for hook in list(EngineCoreProc._init_hooks):
+            hook("eng")
+        for hook in list(EngineCoreProc._idle_hooks):
+            hook("eng")
+        assert seen == ["init:eng", "idle:eng"]
+    finally:
+        EngineCoreProc.unregister_init_hook(on_init)
+        EngineCoreProc.unregister_idle_hook(on_idle)
