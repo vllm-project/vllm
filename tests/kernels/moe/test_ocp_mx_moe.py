@@ -5284,6 +5284,49 @@ def test_rocm_mxfp4_round_up_hidden_and_intermediate(
     )
 
 
+@pytest.mark.skipif(
+    not (ROCM_GFX942 and is_aiter_found_and_supported() and has_quark()),
+    reason="Requires MI300 with aiter and amd-quark",
+)
+@pytest.mark.usefixtures("enable_rocm_aiter")
+@pytest.mark.parametrize("loader", ["quark", "packed"])
+@pytest.mark.parametrize("tuned_width,expected", [(128, 128), (256, 256), (None, 256)])
+def test_triton_w4a16_pads_to_128_only_if_tuned(
+    loader, tuned_width, expected, default_vllm_config, monkeypatch
+):
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+    from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
+    from vllm.model_executor.layers.quantization.quark.quark_moe import (
+        QuarkOCP_MX_MoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+        kMxfp4Static,
+    )
+
+    default_vllm_config.model_config = types.SimpleNamespace(
+        hf_config=None, quantization_config=None
+    )
+    config = replace(
+        make_dummy_moe_config(hidden_dim=4096, intermediate_size=128),
+        activation=MoEActivation.SILU,
+        routing_method=RoutingMethodType.Renormalize,
+        moe_backend="aiter",
+    )
+    if loader == "quark":
+        method = QuarkOCP_MX_MoEMethod(config, kMxfp4Static, kMxfp4Dynamic)
+    else:
+        method = PackedMxfp4MoEMethod(config, kMxfp4Dynamic)
+    monkeypatch.setattr(
+        "vllm._aiter_ops.is_triton_w4a16_tuned",
+        lambda gate_up, down: gate_up[0] == 2 * down[1] and down[1] == tuned_width,
+    )
+    assert method.maybe_roundup_sizes(
+        4096, 128, torch.bfloat16, config.moe_parallel_config
+    ) == (4096, expected)
+
+
 def _random_mxfp4_moe_layer(
     num_experts: int, hidden_size: int, intermediate_size: int, device: torch.device
 ) -> torch.nn.Module:
