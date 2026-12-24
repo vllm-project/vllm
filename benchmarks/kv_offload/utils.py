@@ -661,6 +661,17 @@ def compare(
     print(f"  Mode: {mode_b}")
     print(f"  Scenarios: {', '.join(sorted(b)) or 'None'}")
     for name in names:
+        # Tier capacities may differ by design. Only warn on known workload fields.
+        spec_a, spec_b = a[name].get("spec") or {}, b[name].get("spec") or {}
+        differences = [
+            f"{key}={spec_a[key]} -> {spec_b[key]}"
+            for key in ("concurrency", "phase", "prefix_tokens", "isl_tokens")
+            if key in spec_a and key in spec_b and spec_a[key] != spec_b[key]
+        ]
+        if differences:
+            changes = ", ".join(differences)
+            print(f"WARNING: workload differs for {name}: {changes}", file=sys.stderr)
+
         print(f"\n{name}")
         print(f"{'source':<8}  {'A':>14}  {'B':>14}  {'change':>9}  metric")
         for metric in METRICS:
