@@ -60,6 +60,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from . import resid_fast as _resid_fast
@@ -523,6 +524,23 @@ class ShortcutMoELayer(nn.Module):
         return self.moe_residual_connection.write(streams, moe_output)
 
 
+def _supports_expert_overlap(parallel: ParallelConfig | None) -> bool:
+    if (
+        parallel is None
+        or not parallel.enable_expert_parallel
+        or parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.use_ubatching
+        or parallel.enable_eplb
+    ):
+        return False
+    # Keep concurrent expert kernels to the validated DP and GPU layouts.
+    capability = {2: 100, 4: 103}.get(parallel.data_parallel_size)
+    return capability is not None and current_platform.is_device_capability(capability)
+
+
 class ShortcutMoEAttentionLayer(ShortcutMoELayer):
     def __init__(
         self,
@@ -548,6 +566,12 @@ class ShortcutMoEAttentionLayer(ShortcutMoELayer):
         )
         self.self_attn = NemotronShortcutAttentionLayer.attention(
             config, cache_config, quant_config, f"{prefix}.self_attn", sdsa_buffers
+        )
+        # Converted SDSA can fault in KV compaction when experts run beside it.
+        self.moe.runner.early_experts = (
+            _supports_expert_overlap(parallel_config)
+            and isinstance(self.self_attn, NemotronShortcutSparseAttention)
+            and getattr(self.self_attn.attn.core.impl, "nvfp4_native", False)
         )
 
     def mixer_projections(
@@ -621,6 +645,7 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
         self.mixer = NemotronShortcutGDPMixer(
             config, model_config, cache_config, quant_config, prefix=f"{prefix}.mixer"
         )
+        self.moe.runner.early_experts = _supports_expert_overlap(parallel_config)
 
     def mixer_projections(
         self, hidden_states: torch.Tensor

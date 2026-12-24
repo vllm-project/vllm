@@ -11,7 +11,8 @@ With data parallelism on the all-gather/reduce-scatter transport, the stages
 also take that transport off the compute stream. A side stream runs the
 routing and the all-gather while the mixer runs, and the reduce-scatter while
 the caller's shared experts run; the experts stage and the finish wait for
-it. The collectives, kernels and results are those of the synchronous path.
+it. In a full decode graph, eligible blocks can also run the routed
+experts on the side stream because they only need the block input.
 """
 
 from collections.abc import Callable, Sequence
@@ -77,7 +78,7 @@ class _Routed:
     # Whether the compute stream has yet to wait for that dispatch.
     dispatch_pending: bool = False
     # Keep the compute stream's buffers alive until it waits for the gather.
-    quantized: tuple | None = None
+    dispatch_inputs: tuple | None = None
 
 
 @dataclass
@@ -90,6 +91,8 @@ class _Combined:
     # Set while the side stream reduce-scatters it into `output`: it must live
     # until the compute stream waits for that.
     fused_output: torch.Tensor | None = None
+    # Early experts finish reading these inputs only when the combine joins.
+    routed: _Routed | None = None
 
 
 class StagedDispatch(NamedTuple):
@@ -164,6 +167,7 @@ class NemotronShortcutMoERunner(MoERunner):
             raise ValueError("pass the shared experts output to finish_staged")
         if self.moe_config.is_sequence_parallel:
             raise NotImplementedError("staged MoE does not support sequence parallel")
+        self.early_experts = False
         slots = 2 if self.enable_dbo else 1
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
@@ -248,7 +252,7 @@ class NemotronShortcutMoERunner(MoERunner):
     def run_staged_experts(
         self, dispatch: StagedDispatch, current_path_output: torch.Tensor
     ) -> torch.Tensor:
-        """Run the routed experts after `current_path_output` is computed."""
+        """Run any experts not already launched during dispatch."""
         return torch.ops.vllm.nemotron_shortcut_moe_experts(
             dispatch.dependency,
             current_path_output,
@@ -297,41 +301,62 @@ class NemotronShortcutMoERunner(MoERunner):
                 "the FP8 routed read needs the synchronous route"
             )
             logger.info_once(
-                "Nemotron Shortcut MoE: all-gather and reduce-scatter run on a "
-                "side stream, overlapped with the mixer and the shared experts"
+                "Nemotron Shortcut MoE: all-gather runs on a side stream, "
+                "overlapped with the mixer"
             )
             kernel = self._quant_method.moe_kernel
             assert kernel is not None
+            early = (
+                self.early_experts
+                and torch.cuda.is_current_stream_capturing()
+                and not in_piecewise_cudagraph()
+            )
             if _dispatch_quantizes(kernel.fused_experts):
                 # With the entire NVFP4 dispatch on the side stream, CUDA
                 # graph capture hit an illegal memory access. Keep routing
                 # and quantization together so only the gather crosses streams.
-                routed = self._route(hidden_states, router_logits, dispatch=False)
-                quantized = quantize_for_dispatch(kernel, routed.hidden_states)
+                local = self._route(hidden_states, router_logits, dispatch=False)
+                quantized = quantize_for_dispatch(kernel, local.hidden_states)
+                local.dispatch_inputs = quantized
 
-                def gather() -> DispatchedTokens:
-                    # The DP chunk sizes the collective takes.
+                def dispatch() -> _Routed:
                     with self._sequence_parallel_context():
-                        return gather_dispatch(
+                        local.tokens = gather_dispatch(
                             kernel,
-                            routed.hidden_states,
+                            local.hidden_states,
                             quantized,
-                            routed.topk_weights,
-                            routed.topk_ids,
+                            local.topk_weights,
+                            local.topk_ids,
                         )
+                    return local
 
-                routed.tokens = _launch_on_side_stream(
-                    hidden_states.device, self._dispatch_done, gather
-                )
-                routed.quantized = quantized
             else:
-                # The mixer reads neither the routing nor the dispatch.
-                routed = _launch_on_side_stream(
-                    hidden_states.device,
-                    self._dispatch_done,
-                    lambda: self._route(hidden_states, router_logits, dispatch=True),
-                )
-            routed.dispatch_pending = True
+                if early:
+                    # Inductor may reuse both inputs after the experts op,
+                    # which no longer waits for the side stream.
+                    hidden_states = hidden_states.clone()
+                    router_logits = router_logits.clone()
+
+                def dispatch() -> _Routed:
+                    local = self._route(hidden_states, router_logits, dispatch=True)
+                    if early:
+                        local.dispatch_inputs = (hidden_states, router_logits)
+                    return local
+
+            def launch() -> _Routed:
+                routed = dispatch()
+                if early:
+                    assert routed.tokens is not None
+                    with self._sequence_parallel_context():
+                        self._combined[slot] = self._run_dispatched_experts(
+                            routed, routed.tokens, early=True
+                        )
+                    routed.tokens = None
+                return routed
+
+            done = self._combine_done if early else self._dispatch_done
+            routed = _launch_on_side_stream(hidden_states.device, done, launch)
+            routed.dispatch_pending = not early
         else:
             routed = self._route(
                 hidden_states,
@@ -421,6 +446,8 @@ class NemotronShortcutMoERunner(MoERunner):
         if routed is None:
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
         self._routed[slot] = None
+        if self._combined[slot] is not None:
+            return torch.empty_like(dependency)
         with self._sequence_parallel_context():
             if routed.tokens is None:
                 combined = self._run_experts(routed)
@@ -444,9 +471,13 @@ class NemotronShortcutMoERunner(MoERunner):
         )
 
     def _run_dispatched_experts(
-        self, routed: _Routed, tokens: DispatchedTokens
+        self, routed: _Routed, tokens: DispatchedTokens, *, early: bool = False
     ) -> _Combined:
-        if routed.dispatch_pending:
+        if early:
+            # The first expert kernel uses PDL. A plain kernel between it
+            # and NCCL keeps it from starting before the gather completes.
+            tokens.topk_ids.new_full((1,), 1)
+        elif routed.dispatch_pending:
             current_stream().wait_event(self._dispatch_done)
         kernel = self._quant_method.moe_kernel
         assert kernel is not None
@@ -454,17 +485,20 @@ class NemotronShortcutMoERunner(MoERunner):
             kernel, self.routed_experts, tokens, self.routed_experts.activation
         )
         output = fused_output.new_empty(tokens.output_shape)
-        # The caller's shared experts overlap the reduce-scatter.
-        _launch_on_side_stream(
-            output.device,
-            self._combine_done,
-            lambda: combine_tokens(kernel, tokens, fused_output, output),
-        )
+        if early:
+            combine_tokens(kernel, tokens, fused_output, output)
+        else:
+            _launch_on_side_stream(
+                output.device,
+                self._combine_done,
+                lambda: combine_tokens(kernel, tokens, fused_output, output),
+            )
         return _Combined(
             output,
             routed.pre_transform_trunc_size,
             routed.post_transform_trunc_size,
             fused_output,
+            routed if early else None,
         )
 
     if TYPE_CHECKING:

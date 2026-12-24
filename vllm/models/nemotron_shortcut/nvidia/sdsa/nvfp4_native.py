@@ -7,8 +7,8 @@ kernel reads the selected tokens' packed values and block scales from the
 paged cache through the block table, with no FP8 copy of them. It decodes each
 token to the FP8 E4M3 bytes FlashInfer's conversion (compact_nvfp4_kv_cache)
 writes: E2M1 value times E4M3 block scale over 6, rounded to nearest and
-saturated (the 6 stays in the BMM scales). Per block of 16 values, the bytes of
-the 8 E2M1 magnitudes are computed once; each packed byte then selects its two
+saturated (the 6 stays in the BMM scales). For each group of eight values the
+bytes of all E2M1 magnitudes are computed; each packed byte then selects its two
 values' bytes (prmt), and the sign is XORed in.
 
 Q.K and P.V are E4M3 dots with FP32 accumulation, with keys and head dims on
@@ -23,17 +23,16 @@ rows: the accumulation order differs.
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
 
 _LOG2E = 1.4426950408889634
-# E2M1's largest magnitude: the decoded values are divided by it to fit E4M3.
-_E2M1_MAX = tl.constexpr(6.0)
 # P is scaled by E4M3's largest normal before it is rounded to E4M3.
 _P_SCALE = 448.0
 # Keys per tile, warps, pipeline stages and the register cap per thread of
 # the attention kernel; rows split their keys over 2 to _MAX_SPLITS programs
-# while they number fewer than the GPU's SMs.
+# to fill the GPU (see num_splits).
 _BLOCK_N = 64
 _NUM_WARPS = 8
 _NUM_STAGES = 3
@@ -42,68 +41,59 @@ _MAX_SPLITS = 16
 
 
 @triton.jit
-def _magnitude_bytes(sf):
-    """FP32 block scales `sf` -> (lo, hi, sign) int32: the E4M3 bytes the
-    conversion gives E2M1 magnitudes 0, 0.5, 1, 1.5 (lo, byte c for code c)
-    and 2, 3, 4, 6 (hi) under each scale, and the sign mask (0x80808080; 0 for
-    a NaN scale). The conversion's (m x sf) / 6 compiles to a product with
-    c = fl(1/6) = (1 + 2^-25) / 6, so for m = 1.5, 3, 6 it is sf / 4, sf / 2
-    and sf exactly (sf has 4 significant bits, and the 2^-25 relative excess
-    is below half an FP32 ulp); for m = 0, 0.5, 1, 2, 4 it is m times its
-    y1 = sf / 6, an exact scaling."""
-    y1 = sf / _E2M1_MAX
+def _select_bytes(packed, sf):
+    """Decode four packed bytes (eight consecutive dimensions) per lane.
+
+    Each 16-dimension block has one E4M3 scale, broadcast to its eight
+    packed bytes. Convert two copies together. The four half2 constants
+    are the successive pairs of E2M1 magnitudes divided by six, rounded
+    to nearest. For every E4M3 scale the products round to the same E4M3
+    bytes as FP32 multiplication followed by division by six. In particular
+    the half approximation to 1/6 has relative error -2**-12. For scales
+    whose significand is divisible by three, the product rounds back to the
+    exact value in half, including at an E4M3 midpoint.
+
+    Select each nibble's magnitude from lo or hi with prmt and XOR in
+    its sign, except for NaN scales whose output bytes are canonical.
+    """
     return tl.inline_asm_elementwise(
         asm="""{
-        .reg .b16 a, b, c, d;
-        .reg .f32 z, h1, h3, t2, t4, y3;
+        .reg .b16 a, b, c, d, scale;
+        .reg .b32 pair, coef, z, y, p, t, lo, hi, sign, m, h, x, g;
         .reg .pred isn;
-        mul.rn.f32 z, $3, 0f00000000;
-        mul.rn.f32 h1, $3, 0f3F000000;
-        mul.rn.f32 t2, $3, 0f40000000;
-        mul.rn.f32 t4, $3, 0f40800000;
-        mul.rn.f32 h3, $4, 0f3E800000;
-        mul.rn.f32 y3, $4, 0f3F000000;
-        cvt.rn.satfinite.e4m3x2.f32 a, h1, z;
-        cvt.rn.satfinite.e4m3x2.f32 b, h3, $3;
-        cvt.rn.satfinite.e4m3x2.f32 c, y3, t2;
-        cvt.rn.satfinite.e4m3x2.f32 d, $4, t4;
-        mov.b32 $0, {a, b};
-        mov.b32 $1, {c, d};
-        testp.notanumber.f32 isn, $4;
-        selp.b32 $2, 0, 0x80808080, isn;
-        }""",
-        constraints="=r,=r,=r,f,f",
-        args=[y1, sf],
-        dtype=(tl.int32, tl.int32, tl.int32),
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
-def _select_bytes(packed, lo, hi, sign):
-    """Packed uint8 E2M1 codes (4 consecutive bytes: 8 consecutive dims, low
-    nibble first) -> (first, second) uint8: the E4M3 bytes of dims 0-3 and 4-7
-    of each 4 packed bytes. prmt selects each code's magnitude byte (code & 7)
-    from its block's `lo` / `hi`; each nibble's bit 3, replicated by prmt and
-    masked by `sign`, is XORed in as the sign."""
-    return tl.inline_asm_elementwise(
-        asm="""{
-        .reg .b32 m, h, a, g;
+        mov.b32 {scale, _}, $3;
+        cvt.rn.f16x2.e4m3x2 pair, scale;
+        mov.b32 {scale, _}, pair;
+        mov.b32 coef, 0x2d550000;
+        mul.rn.f16x2 z, pair, coef;
+        mov.b32 coef, 0x34003155;
+        mul.rn.f16x2 y, pair, coef;
+        mov.b32 coef, 0x38003555;
+        mul.rn.f16x2 p, pair, coef;
+        mov.b32 coef, 0x3c003955;
+        mul.rn.f16x2 t, pair, coef;
+        cvt.rn.satfinite.e4m3x2.f16x2 a, z;
+        cvt.rn.satfinite.e4m3x2.f16x2 b, y;
+        cvt.rn.satfinite.e4m3x2.f16x2 c, p;
+        cvt.rn.satfinite.e4m3x2.f16x2 d, t;
+        mov.b32 lo, {a, b};
+        mov.b32 hi, {c, d};
+        setp.nan.f16 isn, scale, scale;
+        selp.b32 sign, 0, 0x80808080, isn;
         and.b32 m, $2, 0x77777777;
-        prmt.b32 $0, $3, $7, m;
+        prmt.b32 $0, lo, hi, m;
         shr.u32 h, m, 16;
-        prmt.b32 $1, $3, $7, h;
-        shl.b32 a, $2, 4;
-        prmt.b32 g, a, $2, 0xD9C8;
-        and.b32 g, g, $11;
+        prmt.b32 $1, lo, hi, h;
+        shl.b32 x, $2, 4;
+        prmt.b32 g, x, $2, 0xD9C8;
+        and.b32 g, g, sign;
         xor.b32 $0, $0, g;
-        prmt.b32 g, a, $2, 0xFBEA;
-        and.b32 g, g, $11;
+        prmt.b32 g, x, $2, 0xFBEA;
+        and.b32 g, g, sign;
         xor.b32 $1, $1, g;
         }""",
-        constraints="=r,=r,r,r,r,r,r,r,r,r,r,r,r,r,r",
-        args=[packed, lo, hi, sign],
+        constraints="=r,=r,r,r",
+        args=[packed, sf.to(tl.uint8, bitcast=True)],
         dtype=(tl.uint8, tl.uint8),
         is_pure=True,
         pack=4,
@@ -158,12 +148,11 @@ def _decode_fp8(
             mask=live[:, None],
             other=0.0,
         )
-    # Each packed byte's block scale: one layout conversion, the table shared.
+    # Broadcast each scale over its eight packed bytes.
     # Triton compiles only the HAS_SCALES branch it takes, and callers that
     # set HAS_SCALES pass `scales`, so `sf` is never None here.
     sf = tl.reshape(tl.broadcast_to(sf[:, :, None], (BLOCK_N, 16, 8)), (BLOCK_N, 128))  # ty: ignore[not-subscriptable]
-    lo, hi, sign = _magnitude_bytes(sf.to(tl.float32))
-    first, second = _select_bytes(packed, lo, hi, sign)
+    first, second = _select_bytes(packed, sf)
     dims = tl.join(
         tl.reshape(first, (BLOCK_N, 32, 4)), tl.reshape(second, (BLOCK_N, 32, 4))
     )
@@ -184,10 +173,14 @@ def _slots_kernel(
     PAGE: tl.constexpr,
     CHUNK: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
+    PDL: tl.constexpr,
 ):
     """Slots[row, j] = block_table[request, key // PAGE] * PAGE + key % PAGE for
     the row's live keys, else -1; with lengths, the chunks wholly past a row's
     length are skipped (the attention reads its slots below it only)."""
+    # Start attention setup even when this chunk has no keys.
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
     row = tl.program_id(0).to(tl.int64)
     first = tl.program_id(1) * CHUNK
     count = tl.load(Lengths + row) if HAS_LENGTHS else TOP_K
@@ -230,6 +223,8 @@ def _decode_kernel(
     HAS_LSE: tl.constexpr,
     P_SCALE: tl.constexpr,
     SPLITS: tl.constexpr,
+    PDL: tl.constexpr,
+    EARLY_V: tl.constexpr,
 ):
     """One row's heads [HB block], over split program_id(2) of its keys: the
     output and LSE, or with SPLITS > 1 the FP32 partial output and its
@@ -254,31 +249,38 @@ def _decode_kernel(
     # Row sums per key slot, reduced once at the end.
     l_acc = tl.zeros([BLOCK_N, HB], tl.float32)
     cols = lo + tl.arange(0, BLOCK_N)
+    if PDL:
+        # The slot kernel only writes Slots. Load Q and Lengths while
+        # it runs, then wait before consuming any slot.
+        tl.extra.cuda.gdc_wait()
     slot = tl.load(Slots + row * TOP_K + cols, mask=cols < hi, other=-1)
     group = tl.arange(0, 16)
     # The V scales of a tile are loaded a tile ahead: they are byte gathers
     # that the loop does not pipeline.
     live = slot >= 0
-    sl = tl.maximum(slot, 0).to(tl.int64)
+    # A 64-key page needs only 32-bit offsets within the page. Widen
+    # the page index before multiplying by either full cache stride.
+    slot_type: tl.constexpr = tl.int32 if EARLY_V else tl.int64
+    sl = tl.maximum(slot, 0).to(slot_type)
     sf_v = tl.load(
         VS
-        + (sl // PAGE)[:, None] * SF_PAGE_STRIDE
+        + (sl // PAGE).to(tl.int64)[:, None] * SF_PAGE_STRIDE
         + _scale_offsets(sl % PAGE, group, 1),
         mask=live[:, None],
         other=0.0,
     )
     for start in tl.range(lo, hi, BLOCK_N):
         live = slot >= 0
-        sl = tl.maximum(slot, 0).to(tl.int64)
-        page = sl // PAGE
+        sl = tl.maximum(slot, 0).to(slot_type)
+        page = (sl // PAGE).to(tl.int64)
         token = sl % PAGE
         cols = start + BLOCK_N + tl.arange(0, BLOCK_N)
         slot = tl.load(Slots + row * TOP_K + cols, mask=cols < hi, other=-1)
         next_live = slot >= 0
-        next_sl = tl.maximum(slot, 0).to(tl.int64)
+        next_sl = tl.maximum(slot, 0).to(slot_type)
         next_sf_v = tl.load(
             VS
-            + (next_sl // PAGE)[:, None] * SF_PAGE_STRIDE
+            + (next_sl // PAGE).to(tl.int64)[:, None] * SF_PAGE_STRIDE
             + _scale_offsets(next_sl % PAGE, group, 1),
             mask=next_live[:, None],
             other=0.0,
@@ -286,6 +288,21 @@ def _decode_kernel(
         k = _decode_fp8(
             K, KS, PAGE_STRIDE, SF_PAGE_STRIDE, page, token, live, BLOCK_N, 0
         )
+        if EARLY_V:
+            # Issue the independent V conversion ahead of QK and softmax.
+            v = _decode_fp8(
+                V,
+                VS,
+                PAGE_STRIDE,
+                SF_PAGE_STRIDE,
+                page,
+                token,
+                live,
+                BLOCK_N,
+                1,
+                sf_v,
+                True,
+            )
         sT = tl.dot(k, qT)  # [BLOCK_N, HB]
         sT = tl.where(live[:, None], sT * qk_scale_log2, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(sT, 0))
@@ -294,19 +311,20 @@ def _decode_kernel(
         p = tl.exp2(sT - m_use[None, :])
         l_acc = l_acc * alpha[None, :] + p
         p8 = (p * P_SCALE).to(tl.float8e4nv)  # [BLOCK_N, HB]
-        v = _decode_fp8(
-            V,
-            VS,
-            PAGE_STRIDE,
-            SF_PAGE_STRIDE,
-            page,
-            token,
-            live,
-            BLOCK_N,
-            1,
-            sf_v,
-            True,
-        )
+        if not EARLY_V:
+            v = _decode_fp8(
+                V,
+                VS,
+                PAGE_STRIDE,
+                SF_PAGE_STRIDE,
+                page,
+                token,
+                live,
+                BLOCK_N,
+                1,
+                sf_v,
+                True,
+            )
         accT = tl.dot(tl.trans(v), p8, accT * alpha[None, :])  # [256, HB]
         m_i = m_new
         sf_v = next_sf_v
@@ -425,7 +443,27 @@ def decode(
     top_k = positions.shape[1]
     k, v = kv
     k_scales, v_scales = kv_scales
-    splits = num_splits(rows, num_compute_units(query.device.index))
+    sms = num_compute_units(query.device.index)
+    capability = torch.cuda.get_device_capability(query.device)
+    tuned = capability == (10, 3) or (
+        capability == (10, 0) and sms == 152 and heads == 8
+    )
+    # Only the attention launch opts into programmatic dependency. Slot
+    # mapping still waits for all earlier writes, including Q and Lengths.
+    # At eight heads the handoff slowed down just past the last
+    # eight-split band on GB300. Keep ordinary launches for larger grids.
+    pdl = (
+        tuned
+        and top_k == 2048
+        and (heads == 32 or (heads == 8 and rows <= 171))
+        and current_platform.is_arch_support_pdl()
+    )
+    splits = num_splits(rows, sms, heads, top_k, capability)
+    # With eight heads, a shorter pipeline fits four CTAs per SM. For
+    # smaller grids prefer prefetching more keys within each CTA.
+    short_pipeline = (
+        tuned and sms == 152 and top_k == 2048 and heads == 8 and 38 < rows <= 228
+    )
     slots, part = scratch_views(*scratch, rows, top_k, heads, splits)
     chunk = min(1024 if lengths is None else 512, top_k)
     _slots_kernel[(rows, top_k // chunk)](
@@ -440,6 +478,7 @@ def decode(
         PAGE=k.shape[2],
         CHUNK=chunk,
         HAS_LENGTHS=lengths is not None,
+        PDL=pdl,
         num_warps=4,
     )
     heads_per_program = max(16, triton.next_power_of_2(heads))
@@ -470,8 +509,22 @@ def decode(
         HAS_LSE=lse is not None and splits == 1,
         P_SCALE=_P_SCALE,
         SPLITS=splits,
-        num_warps=_NUM_WARPS,
-        num_stages=_NUM_STAGES,
+        PDL=pdl,
+        launch_pdl=pdl,
+        # Start V early only for unsplit SM100 launches without lengths or LSE.
+        EARLY_V=(
+            capability == (10, 0)
+            and sms == 152
+            and heads == 32
+            and k.shape[2] == 64
+            and top_k == 2048
+            and 229 <= rows <= 304
+            and splits == 1
+            and lengths is None
+            and lse is None
+        ),
+        num_warps=4 if short_pipeline else _NUM_WARPS,
+        num_stages=1 if short_pipeline else _NUM_STAGES,
         maxnreg=_MAXNREG,
     )
     if splits > 1:
@@ -488,9 +541,17 @@ def decode(
         )
 
 
-def num_splits(rows: int, sms: int) -> int:
-    """Programs per row: one while the rows fill the GPU's `sms` SMs, else 2 to
-    _MAX_SPLITS, each over a share of the row's keys."""
+def num_splits(
+    rows: int, sms: int, heads: int, top_k: int, capability: tuple[int, int]
+) -> int:
+    """Split the keys to fill the SMs and shorten partial waves."""
+    if heads == 8 and capability in ((10, 0), (10, 3)) and sms == 152 and top_k == 2048:
+        # With four resident CTAs per SM, four splits cover 152 rows
+        # in a wave. Shorter grids can afford eight.
+        if 38 <= rows <= 114 or 153 <= rows <= 171:
+            return 8
+        if 115 <= rows <= 228 or 305 <= rows <= 380:
+            return 4
     splits = 1
     while splits < _MAX_SPLITS and rows * splits < sms:
         splits *= 2

@@ -57,6 +57,28 @@ def _mixer(heads: int, num_householder: int = 2) -> NemotronShortcutGDPMixer:
     return build(lambda: NemotronShortcutGDPMixer(config, prefix="gdp"))
 
 
+def test_decay_input_limit_tracks_weight_reloads():
+    mixer = _mixer(4)
+    mixer.g_clamp_value = 5.0
+    a = torch.tensor([[-1.0], [12.0]], device="cuda")
+    expected = mixer.clamp_decay_input(a)
+    mixer.process_weights_after_loading()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = mixer.clamp_decay_input(a)
+    graph.replay()
+    assert torch.equal(actual, expected)
+
+    # The same graph must enforce the decay bound with the new weights.
+    mixer.A_log.add_(0.5)
+    mixer.dt_bias.sub_(0.5)
+    mixer.process_weights_after_loading()
+    graph.replay()
+    decay = mixer.A_log.exp() * F.softplus(actual + mixer.dt_bias)
+    assert (actual[0] == -1).all()
+    torch.testing.assert_close(decay[1], torch.full_like(decay[1], 5.0))
+
+
 def _normalize(x: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     x = x.to(dtype)
     return x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6)
@@ -431,8 +453,10 @@ def test_prefill_replay_records_a_built_plan_only():
 
 
 @pytest.mark.parametrize("heads", [4, 10])
-@pytest.mark.parametrize("width", [1, 2, 6])
-@pytest.mark.parametrize("batch", [1, 40])
+@pytest.mark.parametrize(
+    ("width", "batch"),
+    [(w, 1) for w in range(1, 8)] + [(1, 40), (2, 40), (3, 40), (6, 40), (3, 68)],
+)
 def test_cuda_recurrence_matches_recurrence(width, batch, heads):
     """The MTP verify's CUDA recurrence against the recurrence in float64, as
     close as FlashInfer's kernel, with its slot handling; every tile and a
@@ -508,6 +532,20 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
         tile_out, tile_pool = run(gdp_recur.gdp_recur_mtp_cuda, config=config)
         assert torch.equal(tile_out, out) and torch.equal(tile_pool, pool), config
 
+    if width == 3:
+        # Reuse the input slot for the first snapshot. The large SM100
+        # tile stripes the two rows of each lane across the warp.
+        aliased = slots.clone()
+        aliased[:, 0] = read
+        alias_out, alias_pool = run(
+            gdp_recur.gdp_recur_mtp_cuda, slots=aliased, config=(64, 2, 4)
+        )
+        alias_expected = pool.clone()
+        alias_expected[read.long()] = pool[slots[:, 0].long()]
+        alias_expected[slots[:, 0].long()] = original[slots[:, 0].long()]
+        assert torch.equal(alias_out, out)
+        assert torch.equal(alias_pool, alias_expected)
+
     # One write slot (the read slot) instead of per-token snapshots: the
     # window's last state.
     final_out, final_pool = run(gdp_recur.gdp_recur_mtp_cuda, slots=None)
@@ -515,13 +553,15 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
     full = slots[:, -1] >= 0
     assert torch.equal(final_pool[read[full].long()], pool[slots[full, -1].long()])
 
-    # A negative read slot skips the row: no output, no state written.
-    skipped = read.clone()
-    skipped[0] = -1
-    skip_out, skip_pool = run(gdp_recur.gdp_recur_mtp_cuda, read=skipped)
-    assert torch.equal(skip_out[1:], out[1:]) and not skip_out[0].any()
-    row0 = slots[0][slots[0] >= 0].long()
-    assert torch.equal(skip_pool[row0], original[row0])
+    # Projection loads can overlap the index lookup. Neither end of the
+    # invalid range may cause a state access or a write to the output.
+    for invalid in (-1, len(original)):
+        skipped = read.clone()
+        skipped[0] = invalid
+        skip_out, skip_pool = run(gdp_recur.gdp_recur_mtp_cuda, read=skipped)
+        assert torch.equal(skip_out[1:], out[1:]) and not skip_out[0].any()
+        row0 = slots[0][slots[0] >= 0].long()
+        assert torch.equal(skip_pool[row0], original[row0])
 
     graph_pool = original.clone()
     graph_out = torch.zeros_like(out)
@@ -551,6 +591,8 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
     "lengths,offsets,phase_ordered",
     [
         ((300,), (100,), False),
+        ((200, 300, 150), (100, 127, 70), False),
+        ((200, 300, 150), (100, 127, 70), True),
         ((200, 300, 150), (100, 0, 70), False),
         ((90, 260), (0, 130), False),
         ((200, 300, 150), (100, 0, 70), True),

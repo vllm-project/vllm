@@ -58,6 +58,7 @@ from vllm.model_executor.models.utils import (
 from .model import (
     NemotronShortcutMoEAttentionLayer,
     ShortcutMoEAttentionLayer,
+    _supports_expert_overlap,
     load_nemotron_shortcut_weights,
 )
 from .sdsa import SdsaAttention, SdsaBuffers, SdsaConfig, allocate_sdsa_buffers
@@ -148,7 +149,9 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
         self.repeated_layer = bool(getattr(config, "mtp_use_repeated_layer", False))
         num_blocks = 1 if self.repeated_layer else self.num_mtp_layers
         share_indices = bool(getattr(config, "index_share_for_mtp_iteration", False))
-        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        parallel = vllm_config.parallel_config
+        dcp_size = parallel.decode_context_parallel_size
+        self.mask_unread = num_blocks == 1 and _supports_expert_overlap(parallel)
         if share_indices and dcp_size > 1:
             raise ValueError(
                 "Nemotron Shortcut MTP index sharing requires "
@@ -193,6 +196,11 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
                 raise ValueError("Nemotron Shortcut MTP index sharing requires SDSA")
             for attention in self._sparse_attentions:
                 attention.enable_mtp_index_sharing()
+
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        """Bind the speculator's persistent, rejection-adjusted row indices."""
+        if self.mask_unread:
+            self.layers["0"].block.moe.prefill_rows = rows
 
     def set_skip_topk(self, skip: bool) -> None:
         for attention in self._sparse_attentions:

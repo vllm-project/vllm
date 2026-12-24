@@ -449,7 +449,11 @@ def test_resid_bitwise():
 
 @cuda
 def test_glue_bitwise():
-    d = {**check_relu2((1, 6, 129, 1024)), **check_gnorm((1, 6, 129, 1024))}
+    # Include partial tiles, scale padding and both sides of each cutoff.
+    d = check_relu2((1, 6, 129, 1024))
+    d.update(check_relu2((12, 127, 128, 129), hs=(896, 1792, 7168)))
+    d.update(check_relu2((512, 513), hs=(2048,)))
+    d.update(check_gnorm((1, 6, 129, 144, 1024, 3276, 3277)))
     assert _all_ok(d), {k: v for k, v in d.items() if v != "ok"}
 
 
@@ -457,3 +461,62 @@ def test_glue_bitwise():
 def test_graph_equals_eager():
     d = check_graph((6, 1024))
     assert _all_ok(d), {k: v for k, v in d.items() if v != "ok"}
+
+
+@cuda
+@pytest.mark.parametrize(
+    "batch,heads,width", [(1, 10, 6), (3, 10, 5), (36, 10, 4), (24, 20, 3), (96, 40, 3)]
+)
+@torch.inference_mode()
+def test_gdp_gated_norm_replay(batch, heads, width):
+    """The last recurrence token must be visible before norm and packing."""
+    from vllm.models.nemotron_shortcut.nvidia import gdp_recur
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("SM100 or SM103 gated norm")
+    gen = torch.Generator(device="cuda").manual_seed(17)
+
+    def values(*shape, dtype=torch.bfloat16):
+        return torch.randn(shape, dtype=dtype, generator=gen, device="cuda")
+
+    rows = batch * width
+    slots = torch.arange(batch + rows, device="cuda", dtype=torch.int32)
+    read = slots[:batch].clone()
+    if batch > 1:
+        read[-1] = -1  # Keep at least one live request in every replay.
+    out = values(batch, width, heads, 64)
+    args = dict(
+        q=values(batch, width, heads, 128),
+        k=values(batch, width, 3, heads, 128),
+        v=values(batch, width, 3, heads, 64),
+        a=values(batch, width, heads),
+        b=values(batch, width, 3, heads),
+        A_log=values(heads, dtype=torch.float32),
+        dt_bias=values(heads, dtype=torch.float32),
+        initial_state=values(batch + rows, heads, 64, 128, dtype=torch.float32),
+        initial_state_indices=read,
+        ssm_state_indices=slots[batch:].view(batch, width),
+        output=out,
+    )
+    gate = values(rows, heads * 64)
+    w = values(heads * 64)
+    gs = torch.tensor(224.0, device="cuda")
+
+    def pack():
+        return rq.gated_norm_quant(out.view(rows, -1), gate, w, gs, 1e-5)
+
+    gdp_recur.gdp_recur_mtp_cuda(**args)
+    pack()  # Compile before capture.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out.zero_()
+        gdp_recur.gdp_recur_mtp_cuda(**args)
+        replay = pack()
+    for _ in range(4):
+        args["q"].normal_(generator=gen)
+        gate.normal_(generator=gen)
+        graph.replay()
+        # Compare against the same output after the producer has finished.
+        torch.accelerator.synchronize()
+        for actual, expected in zip(replay, pack()):
+            assert torch.equal(actual, expected)

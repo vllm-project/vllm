@@ -65,6 +65,43 @@ def _assert_same(got, ref):
         assert bad == 0, f"{bad} differing bytes"
 
 
+def test_sm103_relu2_all_bf16_inputs():
+    """Check both lanes including subnormals, signed zeros, infinities and NaNs."""
+    if not current_platform.is_device_capability(103):
+        pytest.skip("SM103 clamped ReLU squared")
+
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+
+    from vllm.models.nemotron_shortcut.nvidia.kernels import (
+        nemotron_shortcut_fc1_relu2q_sm100 as fc,
+    )
+
+    @cute.kernel
+    def check(x, ref, out):
+        block, _, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        i = block * 256 + tid
+        a, b = x[i], x[65535 - i]
+        alpha = cutlass.Float32(1.0)
+        _, _, u, v = fc._nemotron_shortcut_relu2_pair(alpha, a, b)
+        _, _, y, z = fc._nemotron_shortcut_relu2_pair(alpha, a, b, "sm103")
+        ref[i], ref[i + 65536] = u, v
+        out[i], out[i + 65536] = y, z
+
+    @cute.jit
+    def launch(x, ref, out):
+        check(x, ref, out).launch(grid=(256, 1, 1), block=(256, 1, 1))
+
+    bits = torch.arange(65536, device="cuda", dtype=torch.int32).short()
+    x = bits.view(torch.bfloat16).float()
+    ref = x.new_empty(2 * x.numel())
+    out = torch.empty_like(ref)
+    launch(from_dlpack(x), from_dlpack(ref), from_dlpack(out))
+    assert torch.equal(ref.view(torch.int32), out.view(torch.int32))
+
+
 def test_fused_equals_two_kernels():
     """The guard for FlashInfer upgrades: the kernel is adapted from FlashInfer
     v0.7.6.post1's dense GEMM, so a release that changes that GEMM shows up
