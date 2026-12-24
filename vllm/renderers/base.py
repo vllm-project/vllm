@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.renderers.chat_utils import (
         ChatCompletionMessageParam,
+        ChatTemplateContentFormat,
         ConversationMessage,
     )
     from vllm.renderers.fingerprint import (
@@ -312,6 +313,59 @@ class BaseRenderer(ABC, Generic[_T]):
             raise ValueError("Multi-modal processor not available for text-only models")
 
         return self.mm_processor
+
+    def _parse_chat_messages(
+        self,
+        messages: list["ChatCompletionMessageParam"],
+        params: ChatParams,
+        *,
+        content_format: "ChatTemplateContentFormat",
+        normalize_for_jinja: bool = True,
+    ) -> tuple[
+        list["ConversationMessage"],
+        MultiModalDataDict | None,
+        MultiModalUUIDDict | None,
+    ]:
+        """Parse chat messages with this renderer's multi-modal processor.
+
+        Renderers should call this instead of `parse_chat_messages`, which
+        builds a new processor when it is not given one.
+        """
+        from .chat_utils import parse_chat_messages
+
+        return parse_chat_messages(
+            messages,
+            self.model_config,
+            content_format=content_format,
+            media_io_kwargs=params.media_io_kwargs,
+            mm_processor_kwargs=params.mm_processor_kwargs,
+            normalize_for_jinja=normalize_for_jinja,
+            mm_processor=self.mm_processor,
+        )
+
+    async def _parse_chat_messages_async(
+        self,
+        messages: list["ChatCompletionMessageParam"],
+        params: ChatParams,
+        *,
+        content_format: "ChatTemplateContentFormat",
+        normalize_for_jinja: bool = True,
+    ) -> tuple[
+        list["ConversationMessage"],
+        MultiModalDataDict | None,
+        MultiModalUUIDDict | None,
+    ]:
+        from .chat_utils import parse_chat_messages_async
+
+        return await parse_chat_messages_async(
+            messages,
+            self.model_config,
+            content_format=content_format,
+            media_io_kwargs=params.media_io_kwargs,
+            mm_processor_kwargs=params.mm_processor_kwargs,
+            normalize_for_jinja=normalize_for_jinja,
+            mm_processor=self.mm_processor,
+        )
 
     @property
     def mm_processor_cache(self) -> BaseMultiModalProcessorCache | None:

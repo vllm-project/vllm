@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
 from typing import Any, cast
 
 from openai.types.chat import ChatCompletionFunctionToolParam
@@ -12,8 +13,6 @@ from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
-    parse_chat_messages,
-    parse_chat_messages_async,
 )
 from vllm.renderers.chat_utils.chat_message import (
     TEXT_PART_TYPES,
@@ -41,6 +40,12 @@ def _merge_k3_media_io_kwargs(
     media_io_kwargs: dict[str, dict[str, Any]] | None,
 ) -> dict[str, dict[str, Any]] | None:
     return merge_media_io_kwargs(_K3_MEDIA_IO_DEFAULTS, media_io_kwargs)
+
+
+def _with_k3_media_io_defaults(params: ChatParams) -> ChatParams:
+    return replace(
+        params, media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs)
+    )
 
 
 def _dump_k3_template_value(value: Any) -> Any:
@@ -332,13 +337,8 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages, tool_attrs = _order_k3_tool_messages(messages)
-        conversation, mm_data, mm_uuids = parse_chat_messages(
-            messages,
-            self.model_config,
-            content_format="openai",
-            media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
-            mm_processor_kwargs=params.mm_processor_kwargs,
-            mm_processor=self.mm_processor,
+        conversation, mm_data, mm_uuids = self._parse_chat_messages(
+            messages, _with_k3_media_io_defaults(params), content_format="openai"
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
@@ -357,13 +357,8 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages, tool_attrs = _order_k3_tool_messages(messages)
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
-            self.model_config,
-            content_format="openai",
-            media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
-            mm_processor_kwargs=params.mm_processor_kwargs,
-            mm_processor=self.mm_processor,
+        conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
+            messages, _with_k3_media_io_defaults(params), content_format="openai"
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)

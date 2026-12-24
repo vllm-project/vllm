@@ -5,8 +5,6 @@ from vllm.config import VllmConfig
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
-    parse_chat_messages,
-    parse_chat_messages_async,
 )
 from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
 from vllm.tokenizers.deepseek_v4 import DeepseekV4Tokenizer
@@ -77,13 +75,8 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, mm_data, mm_uuids = parse_chat_messages(
-            messages,
-            self.model_config,
-            content_format="openai",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
-            mm_processor=self.mm_processor,
+        conversation, mm_data, mm_uuids = self._parse_chat_messages(
+            messages, params, content_format="openai"
         )
 
         rendered = self._apply_chat_template(
@@ -99,13 +92,8 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
-            self.model_config,
-            content_format="openai",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
-            mm_processor=self.mm_processor,
+        conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
+            messages, params, content_format="openai"
         )
 
         rendered = await self._apply_chat_template_async(

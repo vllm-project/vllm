@@ -14,8 +14,6 @@ from vllm.config import VllmConfig
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
-    parse_chat_messages,
-    parse_chat_messages_async,
 )
 from vllm.tokenizers.ergo import (
     FUNCTION_END,
@@ -249,13 +247,8 @@ class ErgoRenderer(BaseRenderer[ErgoTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, _, _ = parse_chat_messages(
-            messages,
-            self.model_config,
-            content_format="string",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
-            mm_processor=self.mm_processor,
+        conversation, _, _ = self._parse_chat_messages(
+            messages, params, content_format="string"
         )
         return conversation, parse_dec_only_prompt(self._render(messages, params))
 
@@ -264,13 +257,8 @@ class ErgoRenderer(BaseRenderer[ErgoTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, _, _ = await parse_chat_messages_async(
-            messages,
-            self.model_config,
-            content_format="string",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
-            mm_processor=self.mm_processor,
+        conversation, _, _ = await self._parse_chat_messages_async(
+            messages, params, content_format="string"
         )
         token_ids = await self._render_async(messages, params)
         return conversation, parse_dec_only_prompt(token_ids)

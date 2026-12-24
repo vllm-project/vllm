@@ -145,7 +145,8 @@ def test_renderer_passes_response_format_to_tokenizer(
         tokenizer=mock_tokenizer,
     )
     monkeypatch.setattr(
-        "vllm.renderers.mistral.parse_chat_messages",
+        renderer,
+        "_parse_chat_messages",
         lambda *_args, **_kwargs: ([], None, None),
     )
 
