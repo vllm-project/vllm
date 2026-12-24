@@ -11,11 +11,12 @@ use vllm_tokenizer::test_utils::TestTokenizer;
 
 use super::Qwen4ChatRenderer;
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, assert_tool_search_keeps_prompt_prefix, fixture_chat_request, tool,
-    tool_search_request,
+    FixtureRequestOptions, assert_tool_declaration_lists_tools_up_front,
+    assert_tool_search_keeps_prompt_prefix, fixture_chat_request, tool, tool_search_request,
 };
 use crate::request::{
-    ChatContent, ChatContentPart, ChatMessage, GenerationPromptMode, ResolvedToolContext,
+    ChatContent, ChatContentPart, ChatMessage, GenerationPromptMode, OperatorRole,
+    ResolvedToolContext,
 };
 use crate::{AssistantContentBlock, AssistantToolCall, ChatRenderer, EffortValue};
 
@@ -143,18 +144,23 @@ fn assistant_text_trims_only_nonempty_outer_parts() {
         messages: vec![ChatMessage::assistant_blocks(vec![
             AssistantContentBlock::Text {
                 text: "  ".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: " first ".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: "".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: " second  ".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: " ".to_string(),
+                phase: None,
             },
         ])],
         ..crate::ChatRequest::for_test()
@@ -309,32 +315,24 @@ fn tool_references_render_as_schema_lines() {
     assert_eq!(sources, [(2, 2)]);
 }
 
-/// Qwen4 has no form for tools declared on a developer message: they are
-/// listed up front after the request's, and a developer message that carries
-/// only tools writes no turn.
+/// Qwen4 has no form for a tool declaration: its tools are listed up front
+/// after the request's, and it writes only its text, so no turn without text.
 #[test]
-fn developer_message_tools_are_listed_up_front() {
+fn declared_tools_are_listed_up_front() {
     let messages = vec![
         ChatMessage::user("weather in Paris?"),
-        ChatMessage::developer(
-            "",
-            Some(vec![tool(
-                "get_weather",
-                "Weather",
-                json!({"type": "object"}),
-                false,
-            )]),
-        ),
-        ChatMessage::developer(
+        ChatMessage::tool_declaration(vec![tool(
+            "get_weather",
+            "Weather",
+            json!({"type": "object"}),
+            false,
+        )]),
+        ChatMessage::tool_declaration_with_text(
+            vec![tool("get_time", "Time", json!({"type": "object"}), false)],
+            OperatorRole::Developer,
             "Prefer metric units.",
-            Some(vec![tool(
-                "get_time",
-                "Time",
-                json!({"type": "object"}),
-                false,
-            )]),
         ),
-        ChatMessage::developer("", None),
+        ChatMessage::developer(""),
     ];
     let tools = vec![tool("lookup", "Look up", json!({"type": "object"}), false)];
     let tool_context = ResolvedToolContext::new(&messages, tools, None, true).unwrap();
@@ -382,10 +380,10 @@ fn developer_message_tools_are_listed_up_front() {
     .assert_eq(&prompt);
 }
 
-/// A tools-only developer message between parallel tool results writes no
+/// A tool declaration without text between parallel tool results writes no
 /// turn, so the results still form one run and follow the call order.
 #[test]
-fn tools_only_developer_message_keeps_tool_results_in_call_order() {
+fn tool_declaration_without_text_keeps_tool_results_in_call_order() {
     let messages = vec![
         ChatMessage::user("lookup"),
         ChatMessage::assistant_blocks(vec![
@@ -407,10 +405,7 @@ fn tools_only_developer_message_keeps_tool_results_in_call_order() {
             ],
             "beta",
         ),
-        ChatMessage::developer(
-            "",
-            Some(vec![tool("city", "City", json!({"type": "object"}), false)]),
-        ),
+        ChatMessage::tool_declaration(vec![tool("city", "City", json!({"type": "object"}), false)]),
         ChatMessage::tool_response(
             vec![
                 ChatContentPart::text("result-alpha"),
@@ -446,6 +441,11 @@ fn tools_only_developer_message_keeps_tool_results_in_call_order() {
         .map(|source| (source.message_index, source.content_part_index))
         .collect();
     assert_eq!(sources, [(4, 1), (2, 1)]);
+}
+
+#[test]
+fn tool_declaration_text_renders_as_its_message() {
+    assert_tool_declaration_lists_tools_up_front(render);
 }
 
 /// A tool that a search loaded is not listed up front with the declared

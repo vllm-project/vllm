@@ -1304,6 +1304,29 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert count_hits(self.manager, keys[:5]) == 5
 
+    def test_each_tier_gets_a_key_report_once(self, manager_setup, monkeypatch):
+        """The manager forwards a report, and storing or committing the keys
+        does not repeat it."""
+        calls = []
+        tiers = (self.secondary_tier1, self.secondary_tier2)
+        for tier in tiers:
+            monkeypatch.setattr(
+                tier,
+                "on_request_keys",
+                lambda *args, tier=tier: calls.append((tier, *args)),
+            )
+        self._start_request()
+        keys, positions = to_keys(range(2)), [16, 32]
+        trigger = StoreTrigger.ON_COMPUTE
+        self.manager.on_request_keys(keys, positions, _CTX)
+        self.manager.prepare_store(keys, positions, _CTX, trigger=trigger)
+        self.manager.complete_store(
+            keys, positions, _CTX, trigger=trigger, success=True
+        )
+        self._simulate_on_schedule_end()
+        assert self.manager.commit_hits(keys, positions, _CTX) is not None
+        assert calls == [(tier, keys, positions, _CTX) for tier in tiers]
+
     def test_promotions_share_the_primary_space_across_requests(self, manager_setup):
         """A promotion queued for one request holds its room until it claims a
         slot, so another request's commit cannot count the same room."""
@@ -1334,6 +1357,41 @@ class TestTieringOffloadingManager:
         assert (
             self.manager.commit_hits(more[:5], [16, 32, 48, 64, 80], other) is not None
         )
+
+    @pytest.mark.parametrize("req_id", [_CTX.req_id, "other"])
+    def test_plan_must_fit_the_queued_promotions_it_waits_on(
+        self, manager_setup, req_id
+    ):
+        """Residents need room beside the promotions, whichever request queued them."""
+        resident, secondary = to_keys(range(3)), to_keys(range(3, 6))
+        waiter = ReqContext(req_id=req_id)
+        self._start_request()
+        self._start_request(waiter)
+        self._write_primary(resident, _CTX)
+        for key in secondary:
+            self.secondary_tier1.chunks[key] = True
+
+        # The primary has 5 slots.
+        assert self.manager.commit_hits(secondary, [16, 32, 48], _CTX) is not None
+        plan = secondary + resident
+        assert self.manager.commit_hits(plan, positions_for(plan), waiter) is None
+        plan = secondary + resident[:2]
+        assert self.manager.commit_hits(plan, positions_for(plan), waiter) is not None
+
+    def test_unchanged_recommit_keeps_its_plan_when_room_shrinks(self, manager_setup):
+        """An unchanged retry keeps its plan when another request's pins take its
+        room: they may be released before its promotions claim slots."""
+        resident, secondary = to_keys(range(3)), to_keys(range(3, 6))
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+        self._write_primary(resident, other)
+        for key in secondary:
+            self.secondary_tier1.chunks[key] = True
+
+        assert self.manager.commit_hits(secondary, [16, 32, 48], _CTX) is not None
+        assert self.manager.commit_hits(resident, [16, 32, 48], other) is not None
+        assert self.manager.commit_hits(secondary, [16, 32, 48], _CTX) is not None
 
     def test_shrinking_recommit_drops_the_promotions_of_dropped_keys(
         self, manager_setup
@@ -2845,6 +2903,35 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits([resident], [16], _CTX).sources == {
             resident: CacheHitSource.HOST
         }
+
+    def test_failed_request_can_wait_on_a_shared_promotion(self, manager_setup):
+        """A failed request can still use a promotion another request started."""
+        key = to_keys([0])[0]
+        residents = to_keys(range(1, 6))
+        reader = ReqContext(req_id="reader")
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(reader)
+        self._start_request(other)
+        self._write_primary(residents, reader)
+        self.secondary_tier1.chunks[key] = True
+
+        # A concurrent load takes all five slots before the promotion claims one.
+        self._commit_promotion([key])
+        positions = positions_for(residents)
+        assert self.manager.commit_hits(residents, positions, reader) is not None
+        self.manager.prepare_load(residents, positions, reader)
+        self._simulate_on_schedule_end()
+        self.manager.complete_load(residents, reader)
+        assert self.manager.lookup(key, _CTX) is LookupResult.MISS
+
+        self._commit_promotion([key], other)
+        assert self.manager.lookup(key, _CTX) is LookupResult.HIT_PENDING
+        pending = self.manager.commit_hits([key], [16], _CTX)
+        assert pending is not None and not pending.readable
+        self._simulate_on_schedule_end()
+        ready = self.manager.commit_hits([key], [16], _CTX)
+        assert ready is not None and ready.readable
 
     def test_commit_promotes_all_or_nothing(self, manager_setup):
         """When the primary tier cannot fit every promotion a commit needs,
