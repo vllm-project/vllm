@@ -1020,6 +1020,38 @@ def spec_decode_needs_target_embed(vllm_config: VllmConfig) -> bool:
     return not getattr(draft_cls, "has_own_embed_tokens", False)
 
 
+def resolve_language_model(model: nn.Module) -> nn.Module:
+    """Unwrap a multimodal model to its inner language model, or return `model`."""
+    get_lm = getattr(model, "get_language_model", None)
+    if callable(get_lm):
+        try:
+            return get_lm()
+        except NotImplementedError:
+            return getattr(model, "language_model", model)
+    return getattr(model, "language_model", model)
+
+
+def resolve_lm_head(
+    model: nn.Module,
+    language_model: nn.Module | None = None,
+    *,
+    fallback_tied_embed: bool = True,
+) -> nn.Module | None:
+    """Resolve the active output projection (`lm_head`, or tied `embed_tokens`)."""
+    lm = resolve_language_model(model) if language_model is None else language_model
+    lm_head = getattr(lm, "lm_head", None) or getattr(model, "lm_head", None)
+    if (
+        lm_head is None
+        and fallback_tied_embed
+        and getattr(getattr(lm, "config", None), "tie_word_embeddings", False)
+    ):
+        embed = getattr(getattr(lm, "model", None), "embed_tokens", None)
+        lm_head = getattr(embed, "base_layer", embed)
+    if isinstance(lm_head, PPMissingLayer):
+        return None
+    return lm_head
+
+
 def build_target_embed_for_drafter(
     model: nn.Module, vllm_config: VllmConfig, prefix: str = ""
 ) -> None:
@@ -1030,9 +1062,7 @@ def build_target_embed_for_drafter(
     """
     if not spec_decode_needs_target_embed(vllm_config):
         return
-    language_model = (
-        model.get_language_model() if hasattr(model, "get_language_model") else model
-    )
+    language_model = resolve_language_model(model)
     inner = getattr(language_model, "model", None)
     missing = getattr(inner, "embed_tokens", None) or getattr(inner, "embedding", None)
     if not isinstance(missing, PPMissingLayer):
