@@ -20,13 +20,6 @@ class RankSegments(NamedTuple):
     offsets: np.ndarray
     lengths: np.ndarray
 
-    def fill_query_start_loc(self, out: np.ndarray) -> None:
-        """Write cumulative token counts, repeating the last for padded requests."""
-        n = len(self.lengths)
-        out[0] = 0
-        np.cumsum(self.lengths, out=out[1 : n + 1])
-        out[n + 1 :] = out[n]
-
 
 @dataclass(frozen=True)
 class QueryPartition:

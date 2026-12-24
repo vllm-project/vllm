@@ -7,12 +7,12 @@ import numpy as np
 import torch
 
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed.parallel_state import get_pcp_group
+from vllm.distributed.parallel_state import get_max_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
-from vllm.v1.attention.ops.pcp import QueryPartition, RankSegments, zigzag_chunks
+from vllm.v1.attention.ops.pcp import QueryPartition, zigzag_chunks
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -68,6 +68,7 @@ class PCPManager:
         max_num_tokens: int | None = None,
         block_tables: BlockTables | None = None,
         dcp_world_size: int = 1,
+        dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
     ) -> None:
@@ -76,6 +77,7 @@ class PCPManager:
         self.pcp_rank = pcp_rank
         self.device = device
         self.dcp_world_size = dcp_world_size
+        self.dcp_rank = dcp_rank
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
         self.moe_gathers_tokens = moe_gathers_tokens
@@ -218,68 +220,96 @@ class PCPManager:
                 f"'{parallel_config.dcp_comm_backend}'."
             )
 
+    def replicated_requests(
+        self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+    ) -> np.ndarray:
+        """Per global request, whether every PCP rank gets the whole query."""
+        num_chunks = 2 * self.pcp_world_size
+        query_lens = np.asarray(num_scheduled_tokens, dtype=np.int64)
+        replicated = ~np.asarray(is_prefilling, dtype=np.bool_)
+        if self.dcp_world_size > 1:
+            chunk_sizes = (query_lens + num_chunks - 1) // num_chunks
+            drops_a_chunk = (num_chunks - 1) * chunk_sizes >= query_lens
+            replicated |= drops_a_chunk
+        return replicated
+
     def _partition_queries(
         self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> QueryPartition:
-        # Keep decodes first and each split prefill's first chunk full-sized.
+        """Zigzag prefills over the PCP ranks. Replicated requests are not split."""
+        # Batches are sorted by length, so a short prefill can precede a decode.
         order = np.argsort(is_prefilling, kind="stable")
-        world = self.pcp_world_size
+        replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
+        replicated = replicated[order, None]
         query_lens = num_scheduled_tokens[order, None]
-        chunk_lens = (query_lens + 2 * world - 1) // (2 * world)
-        whole = ~is_prefilling[order, None]
-        # A whole request is a single chunk 0. Its other chunks are empty.
+        num_chunks = 2 * self.pcp_world_size
+        chunk_sizes = (query_lens + num_chunks - 1) // num_chunks
+        chunk_sizes = np.where(replicated, query_lens, chunk_sizes)
+        # Chunk 0 of a replicated request is its whole query, the others are empty.
         if self.shard_decode_requests:
-            # Zero-token requests consume no round-robin ownership slot.
-            owners = (np.cumsum(query_lens > 0, axis=0, dtype=np.int32) - 1) % world
-            whole_chunks = np.abs(self._zigzag_chunks - owners)
-        else:
-            # DCP peers need identical rows. Replicate a prefill if the last
-            # chunk (rank zero's late chunk) would be empty.
-            whole |= (2 * world - 1) * chunk_lens >= query_lens
-            whole_chunks = self._zigzag_chunks // world
-        chunks = np.where(whole, whole_chunks, self._zigzag_chunks)
-        chunk_lens = np.where(whole, query_lens, chunk_lens)
-        offsets = np.minimum(chunks * chunk_lens, query_lens)
-        lengths = np.minimum(query_lens - offsets, chunk_lens)
+            # KV and hidden states are gathered back to every PCP rank, so
+            # decode ownership does not need to persist across steps. Use a
+            # compact decode-only ordinal to keep each step exactly
+            # balanced even when prefills and zero-token rows are present.
+            decode_ordinals = np.cumsum(query_lens > 0, axis=0, dtype=np.int32) - 1
+            owner_ranks = decode_ordinals % self.pcp_world_size
+            replicated_chunks = np.abs(self._zigzag_chunks - owner_ranks)
+        else:  # DCP requires decode queries on every participating rank.
+            replicated_chunks = self._zigzag_chunks // self.pcp_world_size
+        chunks = np.where(replicated, replicated_chunks, self._zigzag_chunks)
+        offsets = np.minimum(chunks * chunk_sizes, query_lens)
+        lengths = np.minimum(query_lens - offsets, chunk_sizes)
         return QueryPartition(order, offsets, lengths)
 
-    def _build_batch_partition(
+    def _build_batch_layout(
         self,
         num_scheduled_tokens: np.ndarray,
+        num_computed_tokens: np.ndarray,
         is_prefilling: np.ndarray,
         query_start_loc_np: np.ndarray,
         padded_num_tokens: int | None = None,
-    ) -> QueryPartition:
+    ) -> tuple[QueryPartition, list[int]]:
         partition = self._partition_queries(num_scheduled_tokens, is_prefilling)
-        counts = partition.token_counts
-        largest = int(counts.max())
+        per_rank_num_tokens = partition.token_counts.tolist()
+
+        # PCP=2 example:
+        #   global batch:       [A B C D E F G]
+        #   rank 0 / rank 1:    [A B G] / [C D E F]
+        #   padded gathered:    [A B G _ | C D E F]
+        #   hidden_restore_idx: [0, 1, 4, 5, 6, 7, 2]
+        #   padded_gather_idx:  [0, 1, 6, 0, 2, 3, 4, 5]
+        # Therefore global = gathered[hidden_restore_idx] and
+        # padded_gathered = global[padded_gather_idx].
+        hidden_restore_idx = np.empty(int(query_start_loc_np[-1]), dtype=np.int64)
         if padded_num_tokens is None:
-            padded_num_tokens = largest
-        elif padded_num_tokens < largest:
+            padded_num_tokens = max(per_rank_num_tokens)
+        elif padded_num_tokens < max(per_rank_num_tokens):
             raise ValueError(
                 "PCP padded token count is smaller than the largest rank-local "
-                f"batch: {padded_num_tokens} < {largest}."
+                f"batch: {padded_num_tokens} < {max(per_rank_num_tokens)}."
             )
-
-        # Rank-major gather includes graph padding, which repeats token zero.
-        # Restoring in reverse keeps each token's first occurrence, so only rank
-        # zero writes replicated KV.
-        size = padded_num_tokens * self.pcp_world_size
-        indices = np.zeros(size + int(query_start_loc_np[-1]), dtype=np.int64)
-        padded_gather_idx, hidden_restore_idx = indices[:size], indices[size:]
-        valid = np.arange(padded_num_tokens) < counts[:, None]
-        padded_gather_idx[valid.ravel()] = partition.token_ids(query_start_loc_np)
-        hidden_restore_idx[padded_gather_idx[::-1]] = np.arange(size)[::-1]
-        gathered_kv_write_mask = np.zeros(size, dtype=np.bool_)
+        num_expanded_tokens = padded_num_tokens * self.pcp_world_size
+        padded_gather_idx = np.zeros(num_expanded_tokens, dtype=np.int64)
+        gathered_kv_write_mask = np.zeros(num_expanded_tokens, dtype=np.bool_)
+        is_padding = np.arange(padded_num_tokens) >= partition.token_counts[:, None]
+        padded_gather_idx[~is_padding.ravel()] = partition.token_ids(query_start_loc_np)
+        # Replicated rows contain identical KV, so rank 0 is the canonical
+        # writer: assigning in reverse keeps each token's first occurrence.
+        hidden_restore_idx[padded_gather_idx[::-1]] = np.arange(
+            num_expanded_tokens, dtype=np.int64
+        )[::-1]
         gathered_kv_write_mask[hidden_restore_idx] = True
 
-        device_indices = async_tensor_h2d(indices, device=self.device)
-        self._padded_gather_idx = device_indices[:size]
-        self._hidden_restore_idx = device_indices[size:]
+        self._hidden_restore_idx = async_tensor_h2d(
+            hidden_restore_idx, device=self.device
+        )
+        self._padded_gather_idx = async_tensor_h2d(
+            padded_gather_idx, device=self.device
+        )
         self._gathered_kv_write_mask = async_tensor_h2d(
             gathered_kv_write_mask, device=self.device
         )
-        return partition
+        return partition, per_rank_num_tokens
 
     def get_num_tokens_for_dispatch(
         self,
@@ -336,19 +366,22 @@ class PCPManager:
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 padded_num_reqs = batch_desc.num_reqs
 
-        partition = self._build_batch_partition(
+        partition, per_rank_num_tokens = self._build_batch_layout(
             num_scheduled_tokens,
+            num_computed_tokens,
             is_prefilling,
             global_batch.query_start_loc_np,
             padded_num_tokens=padded_num_tokens,
         )
-        per_rank_num_tokens = partition.token_counts.tolist()
-        segments = partition.rank_segments(self.pcp_rank)
-        if not segments.lengths.size:
-            zero = np.zeros(1, dtype=np.int32)
-            segments = RankSegments(np.zeros(1, dtype=np.intp), zero, zero)
 
-        num_local_reqs = len(segments.lengths)
+        local_to_global_batch_req_idx_np, local_offsets, local_num_scheduled_tokens = (
+            partition.rank_segments(self.pcp_rank)
+        )
+        if not local_num_scheduled_tokens.size:
+            local_to_global_batch_req_idx_np = np.zeros(1, dtype=np.intp)
+            local_offsets = local_num_scheduled_tokens = np.zeros(1, dtype=np.int32)
+
+        num_local_reqs = len(local_num_scheduled_tokens)
         num_reqs_after_padding = self._resolve_num_reqs_after_padding(
             global_batch, padded_num_reqs, num_local_reqs
         )
@@ -359,14 +392,17 @@ class PCPManager:
             )
 
         local_start_pos_np = (
-            num_computed_tokens[segments.request_indices] + segments.offsets
+            num_computed_tokens[local_to_global_batch_req_idx_np] + local_offsets
         ).astype(np.int32, copy=False)
         local_to_global_req_idx_np = global_batch.idx_mapping_np[
-            segments.request_indices
+            local_to_global_batch_req_idx_np
         ]
-        local_req_ids = [global_batch.req_ids[i] for i in segments.request_indices]
+        local_req_ids = [
+            global_batch.req_ids[global_batch_req_idx]
+            for global_batch_req_idx in local_to_global_batch_req_idx_np
+        ]
 
-        num_local_tokens = int(segments.lengths.sum())
+        num_local_tokens = int(local_num_scheduled_tokens.sum())
         num_local_tokens_padded = (
             max(per_rank_num_tokens) if padded_num_tokens is None else padded_num_tokens
         )
@@ -418,7 +454,10 @@ class PCPManager:
         local_query_start_loc_np = np.empty(
             input_buffers.max_num_reqs + 1, dtype=np.int32
         )
-        segments.fill_query_start_loc(local_query_start_loc_np)
+        local_query_start_loc_np[0] = 0
+        local_query_start_loc_out = local_query_start_loc_np[1 : num_local_reqs + 1]
+        np.cumsum(local_num_scheduled_tokens, out=local_query_start_loc_out)
+        local_query_start_loc_np[num_local_reqs + 1 :] = num_local_tokens
         async_tensor_h2d(local_query_start_loc_np, out=input_buffers.query_start_loc)
         local_query_start_loc = input_buffers.query_start_loc[
             : num_reqs_after_padding + 1
@@ -456,7 +495,9 @@ class PCPManager:
                 gathered.ravel(), out=self._moe_is_padding[: gathered.size]
             )
 
-        local_prefill_len_np = global_batch.prefill_len_np[segments.request_indices]
+        local_prefill_len_np = global_batch.prefill_len_np[
+            local_to_global_batch_req_idx_np
+        ]
         local_num_computed_prefill_tokens_np = np.minimum(
             local_start_pos_np, local_prefill_len_np
         )
@@ -468,23 +509,27 @@ class PCPManager:
         local_has_prefill = bool(local_is_prefilling_np.any())
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_after_padding, dtype=np.int32)
         seq_lens_cpu_upper_bound_np[:num_local_reqs] = (
-            local_start_pos_np + segments.lengths
+            local_start_pos_np + local_num_scheduled_tokens
         )
-        request_seq_lens = global_batch.seq_lens_cpu_upper_bound.numpy()[
-            segments.request_indices
-        ]
-        shard_rows = None
+        dcp_local_seq_lens_cpu_upper_bound = None
         if self.dcp_world_size > 1:
-            # Rank 0 holds the largest shard of each whole request.
-            shard_rows = get_dcp_local_seq_lens(
-                torch.from_numpy(request_seq_lens),
+            # The largest DCP shard of each row's whole request, identical on
+            # every PCP rank: the sparse backends pad their KV gather to it.
+            request_seq_lens = (num_computed_tokens + num_scheduled_tokens)[
+                local_to_global_batch_req_idx_np
+            ]
+            real_dcp_local_seq_lens_cpu_upper_bound = get_dcp_local_seq_lens(
+                torch.from_numpy(request_seq_lens.astype(np.int32)),
                 self.dcp_world_size,
                 0,
                 self.cp_interleave,
             )
-            padding = num_reqs_after_padding - num_local_reqs
-            if padding:
-                shard_rows = torch.nn.functional.pad(shard_rows, (0, padding))
+            dcp_local_seq_lens_cpu_upper_bound = torch.zeros(
+                num_reqs_after_padding, dtype=torch.int32
+            )
+            dcp_local_seq_lens_cpu_upper_bound[:num_local_reqs].copy_(
+                real_dcp_local_seq_lens_cpu_upper_bound
+            )
 
         # Sampling uses the global batch after the hidden states are restored.
         self._local_batch = replace(
@@ -494,7 +539,7 @@ class PCPManager:
             num_reqs_after_padding=num_reqs_after_padding,
             idx_mapping=local_to_global_req_idx,
             idx_mapping_np=local_to_global_req_idx_np,
-            num_scheduled_tokens=segments.lengths,
+            num_scheduled_tokens=local_num_scheduled_tokens,
             num_tokens=num_local_tokens,
             num_tokens_after_padding=num_local_tokens_padded,
             query_start_loc=local_query_start_loc,
@@ -504,9 +549,13 @@ class PCPManager:
             dcp_local_seq_lens=None,
             pcp=PCPBatchMetadata(
                 global_num_tokens=global_batch.num_tokens,
-                global_query_lens_np=num_scheduled_tokens[segments.request_indices],
-                global_seq_lens_cpu_upper_bound_np=request_seq_lens,
-                dcp_local_seq_lens_cpu_upper_bound=shard_rows,
+                global_query_lens_np=num_scheduled_tokens[
+                    local_to_global_batch_req_idx_np
+                ],
+                global_seq_lens_cpu_upper_bound_np=global_batch.seq_lens_cpu_upper_bound.numpy()[
+                    local_to_global_batch_req_idx_np
+                ],
+                dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
                 max_num_segments=max(1, int(partition.segment_counts.max())),
             ),
             num_computed_tokens_np=local_start_pos_np,
@@ -746,6 +795,8 @@ def maybe_build_pcp_manager(
     cls.validate_config(vllm_config, supports_mm_inputs)
 
     pcp_rank = get_pcp_group().rank_in_group
+    dcp_size = parallel_config.max_dcp_size
+    dcp_rank = get_max_dcp_group().rank_in_group if dcp_size > 1 else 0
 
     return cls(
         pcp_world_size=pcp_size,
@@ -755,7 +806,8 @@ def maybe_build_pcp_manager(
         max_num_reqs=vllm_config.scheduler_config.max_num_seqs,
         max_num_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
         block_tables=block_tables,
-        dcp_world_size=parallel_config.max_dcp_size,
+        dcp_world_size=dcp_size,
+        dcp_rank=dcp_rank,
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
