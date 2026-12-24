@@ -61,6 +61,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
     RocmMxfp4IndexerMetadata,
 )
@@ -333,13 +334,19 @@ def _pack_topk_ragged_from_lens(
     return global_topk_ragged, topk_indptr, topk_lens
 
 
-def _mxfp4_decode_row_lens(
+def _decode_row_lens(
     attn_metadata: Any, indexer_prefix: str | None
 ) -> torch.Tensor | None:
     metadata = attn_metadata.get(indexer_prefix)
-    if not isinstance(metadata, RocmMxfp4IndexerMetadata):
+    if isinstance(metadata, RocmMxfp4IndexerMetadata):
+        return metadata.decode_step_row_lens
+    if not isinstance(metadata, DeepseekV32IndexerMetadata):
         return None
-    return metadata.decode_step_row_lens
+    decode = metadata.decode
+    # Under DCP, seq_lens counts only this rank's keys.
+    if decode is None or decode.requires_padding or decode.global_seq_lens is not None:
+        return None
+    return decode.seq_lens.reshape(-1)
 
 
 def compute_global_topk_ragged_indices_and_indptr(
@@ -1566,7 +1573,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             attn_metadata.block_table[:num_decodes],
             attn_metadata.block_size // self.compress_ratio,
             swa_metadata.is_valid_token[:num_decode_tokens],
-            row_lens=_mxfp4_decode_row_lens(
+            row_lens=_decode_row_lens(
                 get_forward_context().attn_metadata, self._index_k_cache_prefix
             ),
         )

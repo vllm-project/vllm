@@ -1677,7 +1677,15 @@ def rocm_aiter_sparse_attn_indexer(
     has_prefill = layer_attn_metadata.num_prefills > 0
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
     pcp_partitioned = layer_attn_metadata.pcp_partitioned
-    topk_indices_buffer[: hidden_states.shape[0]] = -1
+    # The in-tree decode top-k writes every entry of its rows, -1 past the end.
+    decode_only = (
+        has_decode
+        and not has_prefill
+        and num_decode_tokens == hidden_states.shape[0]
+        and topk_tokens == topk_indices_buffer.shape[1]
+    )
+    if not decode_only:
+        topk_indices_buffer[: hidden_states.shape[0]] = -1
 
     # during speculative decoding, k may be padded to the CUDA graph batch
     # size while slot_mapping only covers actual tokens.
@@ -1972,6 +1980,8 @@ def rocm_aiter_sparse_attn_indexer(
             num_columns=logits.shape[1],
             topk_tokens=topk_tokens,
         ):
+            if decode_only:
+                topk_indices.fill_(-1)
             rocm_aiter_ops.indexer_top_k_decode(
                 logits,
                 1,

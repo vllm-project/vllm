@@ -24,7 +24,7 @@ if not current_platform.is_rocm():
 from vllm.config import CUDAGraphMode
 from vllm.models.deepseek_v41.amd.rocm import (
     _compute_global_topk_ragged_indices_and_indptr_old,
-    _mxfp4_decode_row_lens,
+    _decode_row_lens,
     _pack_topk_ragged_from_lens,
     rocm_mxfp4_indexer_k_store,
     rocm_mxfp4_indexer_q_quant,
@@ -365,7 +365,7 @@ def _assert_packs_from_row_lens(out, md, block_table, block_size):
         block_size,
         torch.ones(n, dtype=torch.bool, device=DEVICE),
     )
-    row_lens = _mxfp4_decode_row_lens({"indexer": md}, "indexer")
+    row_lens = _decode_row_lens({"indexer": md}, "indexer")
     got = _pack_topk_ragged_from_lens(out[:n], row_lens, *args)
     assert got is not None
     want = _compute_global_topk_ragged_indices_and_indptr_old(out[:n], *args)
