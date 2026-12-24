@@ -11,6 +11,7 @@ the sublayer's RMSNorm, applied in the same kernel.
 import torch
 
 import vllm.envs as envs
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 
 from .norm import rsqrt
@@ -29,21 +30,33 @@ def _project_blend_kernel(
     RANK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    launch_pdl: tl.constexpr,
 ):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     stream = tl.program_id(2).to(tl.int64)
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    rank = tl.arange(0, RANK)
-    hidden = tl.load(
-        Hidden + (stream * tokens + rows[:, None]) * RANK + rank[None, :],
-        rows[:, None] < tokens,
-        other=0.0,
-    )
-    up = Up + (stream * 2 * D + cols[:, None]) * RANK + rank[None, :]
-    gain_w = tl.load(up, cols[:, None] < D, other=0.0)
-    forget_w = tl.load(up + D * RANK, cols[:, None] < D, other=0.0)
-    gain = tldevice.tanh(tl.dot(hidden, tl.trans(gain_w)))
-    forget = tldevice.tanh(tl.dot(hidden, tl.trans(forget_w)))
+    gain_acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    forget_acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for k0 in range(0, RANK, BLOCK_K):
+        ks = k0 + tl.arange(0, BLOCK_K)
+        k_mask = ks < RANK
+        hidden = tl.load(
+            Hidden + (stream * tokens + rows[:, None]) * RANK + ks[None, :],
+            (rows[:, None] < tokens) & k_mask[None, :],
+            other=0.0,
+        )
+        up = Up + (stream * 2 * D + cols[:, None]) * RANK + ks[None, :]
+        gain_w = tl.load(up, (cols[:, None] < D) & k_mask[None, :], other=0.0)
+        forget_w = tl.load(
+            up + D * RANK, (cols[:, None] < D) & k_mask[None, :], other=0.0
+        )
+        gain_acc = tl.dot(hidden, tl.trans(gain_w), gain_acc)
+        forget_acc = tl.dot(hidden, tl.trans(forget_w), forget_acc)
+    gain = tldevice.tanh(gain_acc)
+    forget = tldevice.tanh(forget_acc)
     mask = (rows[:, None] < tokens) & (cols[None, :] < D)
     offset = rows[:, None] * D + cols[None, :]
     dest = tl.load(Dest + stream * stride_dest_s + offset, mask, other=0.0)
@@ -53,6 +66,8 @@ def _project_blend_kernel(
         (1.0 - forget) * dest + gain * message,
         mask,
     )
+    if launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -64,7 +79,10 @@ def _stream_rms_norm_kernel(
     T,
     norm_eps,
     D: tl.constexpr,
+    launch_pdl: tl.constexpr,
 ):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     # Match _blend_rms_norm_kernel's head-tail reduction order.
     HEAD: tl.constexpr = triton.next_power_of_2(D + 1) // 2
     s = tl.program_id(0).to(tl.int64)
@@ -97,7 +115,7 @@ def project_blend_rms_norm(
     norm_weight: torch.Tensor,
     norm_eps: float,
 ) -> torch.Tensor:
-    """Apply the rank-64 up projection and gates before storing the FP32 blend."""
+    """Apply the controller up projection and gates before storing the FP32 blend."""
     streams, tokens, dim = message.shape
     rank = hidden.shape[-1]
     assert hidden.shape == (streams, tokens, rank) and hidden.is_contiguous()
@@ -109,11 +127,15 @@ def project_blend_rms_norm(
     out = message.new_empty((streams, tokens, dim), dtype=torch.bfloat16)
     if tokens:
         blend = torch.empty_like(message)
-        block_m, block_n, warps = (
-            (64, 128, 8)
-            if streams == 3 and tokens >= 2048 and not envs.VLLM_BATCH_INVARIANT
-            else (32, 64, 4)
+        block_m = 16
+        # Use narrower N tiles when the wider grid under-fills SM12x.
+        block_n = (
+            32
+            if streams * triton.cdiv(tokens, block_m) * triton.cdiv(dim, 64) < 512
+            else 64
         )
+        block_k = min(64, max(16, triton.next_power_of_2(rank)))
+        launch_pdl = current_platform.is_arch_support_pdl()
         _project_blend_kernel[
             (triton.cdiv(tokens, block_m), triton.cdiv(dim, block_n), streams)
         ](
@@ -128,7 +150,10 @@ def project_blend_rms_norm(
             RANK=rank,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
-            num_warps=warps,
+            BLOCK_K=block_k,
+            launch_pdl=launch_pdl,
+            num_warps=4,
+            num_stages=3,
         )
         _stream_rms_norm_kernel[(streams, tokens)](
             blend,
@@ -138,9 +163,8 @@ def project_blend_rms_norm(
             tokens,
             norm_eps,
             D=dim,
-            num_warps=(
-                16 if streams * tokens <= 256 and not envs.VLLM_BATCH_INVARIANT else 8
-            ),
+            launch_pdl=launch_pdl,
+            num_warps=8,
         )
     return out
 

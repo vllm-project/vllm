@@ -293,24 +293,55 @@ def test_attn_res_without_norm_returns_fp32_mix(num_stack, with_addend, tokens):
     torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-4)
 
 
-@pytest.mark.parametrize("tokens", [1, 300])
-def test_loop_blend_matches_per_stream_controllers(tokens):
-    """The stream-batched controllers (shared `dest` and norm weight, as a
-    local layer's q/k/v) equal each stream's reference controller followed by
-    its RMSNorm."""
+_SM12X_LOOP_BLEND_CASES = [
+    pytest.param(
+        tokens,
+        streams,
+        broadcast,
+        marks=pytest.mark.skipif(not _cuda_sm12x, reason="SM12x fused controller"),
+        id=case_id,
+    )
+    for tokens, streams, broadcast, case_id in (
+        (16, 3, False, "sm12x-16-s3"),
+        (33, 3, False, "sm12x-33-s3"),
+        (1025, 1, False, "sm12x-1025-s1"),
+        (4096, 3, True, "sm12x-4096-s3-bcast"),
+        (4096, 3, False, "sm12x-4096-s3"),
+    )
+]
+
+
+@pytest.mark.parametrize(
+    "tokens,streams,broadcast",
+    [
+        (1, 3, True),
+        (300, 3, True),
+        *_SM12X_LOOP_BLEND_CASES,
+    ],
+)
+def test_loop_blend_matches_per_stream_controllers(tokens, streams, broadcast):
+    """The stream-batched controllers equal each stream's reference controller
+    followed by its RMSNorm, and SM12x's fused up-projection is batch-invariant
+    across its tile boundary."""
     loop = import_module(f"{_LOOP_PACKAGE}.loop")
     Inkling2LoopDecoderLayer = loop.Inkling2LoopDecoderLayer
     Inkling2MessageController = loop.Inkling2MessageController
 
-    dim, rank, streams = 2304, 64, 3
+    torch.manual_seed(0)
+    dim, rank = 2304, 64
+    source_streams = 1 if broadcast else streams
     down = torch.randn(streams, rank, 2 * dim, device=DEVICE) * 0.02
     gain_forget = torch.randn(streams, 2 * dim, rank, device=DEVICE) * 0.1
     layer: Any = SimpleNamespace(
         controller_down=down.bfloat16(), controller_gain_forget=gain_forget.bfloat16()
     )
-    dest = torch.randn(1, tokens, dim, device=DEVICE).expand(streams, -1, -1)
+    dest = torch.randn(source_streams, tokens, dim, device=DEVICE).expand(
+        streams, -1, -1
+    )
     message = torch.randn(streams, tokens, dim, device=DEVICE)
-    norm_weight = torch.randn(1, dim, device=DEVICE).bfloat16().expand(streams, -1)
+    norm_weight = (
+        torch.randn(source_streams, dim, device=DEVICE).bfloat16().expand(streams, -1)
+    )
 
     out = Inkling2LoopDecoderLayer.blend(
         layer, slice(0, streams), dest, message, norm_weight, 1e-6
@@ -325,71 +356,24 @@ def test_loop_blend_matches_per_stream_controllers(tokens):
         ref = rms_norm(controller(dest[s], message[s]), norm_weight[s], 1e-6)
         torch.testing.assert_close(out[s].float(), ref.float(), atol=2e-2, rtol=2e-2)
 
+    if _cuda_sm12x and tokens == 4096 and not broadcast:
+        from vllm.models.inkling2.nvidia.ops.loop import project_blend_rms_norm
 
-@pytest.mark.skipif(not _cuda_sm12x, reason="SM12x prefill controller")
-@pytest.mark.parametrize(
-    "tokens,streams,broadcast",
-    [
-        (769, 1, False),
-        (1025, 3, True),
-        (2051, 3, False),
-        (4096, 3, True),
-        (4096, 3, False),
-    ],
-)
-def test_sm12x_prefill_controller_matches_bmm_and_blend(tokens, streams, broadcast):
-    from vllm.models.inkling2.nvidia.ops.loop import (
-        blend_rms_norm,
-        project_blend_rms_norm,
-    )
-
-    torch.manual_seed(0)
-    dim, rank = 2304, 64
-    source_streams = 1 if broadcast else streams
-    dest = torch.randn(source_streams, tokens, dim, device=DEVICE).expand(
-        streams, -1, -1
-    )
-    message = torch.randn(streams, tokens, dim, device=DEVICE)
-    norm = (
-        torch.randn(source_streams, dim, device=DEVICE).bfloat16().expand(streams, -1)
-    )
-    hidden = torch.randn(streams, tokens, rank, device=DEVICE).bfloat16()
-    up = (torch.randn(streams, 2 * dim, rank, device=DEVICE) * 0.08).bfloat16()
-
-    gates = torch.bmm(hidden, up.transpose(1, 2), out_dtype=torch.float32)
-    expected = blend_rms_norm(dest, message, gates, norm, 1e-6)
-    actual = project_blend_rms_norm(dest, message, hidden, up, norm, 1e-6)
-    torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
-
-
-@pytest.mark.skipif(not _cuda_sm12x, reason="SM12x prefill controller")
-def test_sm12x_prefill_controller_skipped_when_batch_invariant(monkeypatch):
-    import vllm.models.inkling2.nvidia.loop as loop_module
-
-    def fail(*args, **kwargs):
-        raise AssertionError("fused prefill controller should not run")
-
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    monkeypatch.setattr(loop_module, "project_blend_rms_norm", fail)
-
-    torch.manual_seed(0)
-    dim, rank, streams, tokens = 2304, 64, 3, 1025
-    layer: Any = SimpleNamespace(
-        controller_down=(
-            torch.randn(streams, rank, 2 * dim, device=DEVICE) * 0.02
-        ).bfloat16(),
-        controller_gain_forget=(
-            torch.randn(streams, 2 * dim, rank, device=DEVICE) * 0.08
-        ).bfloat16(),
-    )
-    dest = torch.randn(1, tokens, dim, device=DEVICE).expand(streams, -1, -1)
-    message = torch.randn(streams, tokens, dim, device=DEVICE)
-    norm = torch.randn(1, dim, device=DEVICE).bfloat16().expand(streams, -1)
-
-    out = loop_module.Inkling2LoopDecoderLayer.blend(
-        layer, slice(0, streams), dest, message, norm, 1e-6
-    )
-    assert out.dtype == torch.bfloat16 and out.shape == (streams, tokens, dim)
+        hidden = torch.randn(streams, tokens, rank, device=DEVICE).bfloat16()
+        full = project_blend_rms_norm(
+            dest, message, hidden, layer.controller_gain_forget, norm_weight, 1e-6
+        )
+        # Straddle both the ll_gemm (16/17) and block_n (32/64) boundaries.
+        for n in (1, 16, 32, 33, 300, 2048):
+            prefix = project_blend_rms_norm(
+                dest[:, :n].contiguous(),
+                message[:, :n].contiguous(),
+                hidden[:, :n].contiguous(),
+                layer.controller_gain_forget,
+                norm_weight,
+                1e-6,
+            )
+            torch.testing.assert_close(prefix, full[:, :n], atol=0, rtol=0)
 
 
 def _dense_conv(x, weight, dyn):

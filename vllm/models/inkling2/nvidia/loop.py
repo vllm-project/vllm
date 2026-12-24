@@ -18,7 +18,6 @@ from collections.abc import Sequence
 import torch
 from torch import nn
 
-import vllm.envs as envs
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -130,22 +129,25 @@ class Inkling2LoopDecoderLayer(Inkling2DecoderLayer):
         pair = pair_rms_norm(dest, message)
         down = self.controller_down[streams]
         up = self.controller_gain_forget[streams]
-        if use_sm12x_bf16_ll_gemm(pair, down):
-            hidden = sm12x_bf16_ll_gemm(pair, down)
-            gain_forget = sm12x_bf16_ll_gemm(hidden, up, out_dtype=torch.float32)
-        else:
-            hidden = torch.bmm(pair, down.transpose(1, 2))
-            if (
-                769 <= message.shape[1] <= 4096
-                and up.shape[1:] == (4608, 64)
-                and hidden.dtype == up.dtype == torch.bfloat16
-                and current_platform.is_device_capability_family(120)
-                and not envs.VLLM_BATCH_INVARIANT
-            ):
-                return project_blend_rms_norm(
-                    dest, message, hidden, up, norm_weight, norm_eps
-                )
-            gain_forget = torch.bmm(hidden, up.transpose(1, 2), out_dtype=torch.float32)
+        use_ll = use_sm12x_bf16_ll_gemm(pair, down)
+        hidden = (
+            sm12x_bf16_ll_gemm(pair, down)
+            if use_ll
+            else torch.bmm(pair, down.transpose(1, 2))
+        )
+        if (
+            hidden.dtype == up.dtype == torch.bfloat16
+            and up.shape[-1] <= 64
+            and current_platform.is_device_capability_family(120)
+        ):
+            return project_blend_rms_norm(
+                dest, message, hidden, up, norm_weight, norm_eps
+            )
+        gain_forget = (
+            sm12x_bf16_ll_gemm(hidden, up, out_dtype=torch.float32)
+            if use_ll
+            else torch.bmm(hidden, up.transpose(1, 2), out_dtype=torch.float32)
+        )
         return blend_rms_norm(dest, message, gain_forget, norm_weight, norm_eps)
 
 
