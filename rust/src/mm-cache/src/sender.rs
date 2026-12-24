@@ -226,6 +226,11 @@ pub struct MmCachePins<Entry: MmCacheEntry> {
 }
 
 impl<Entry: MmCacheEntry> MmCachePins<Entry> {
+    /// POSIX shm object name backing this cache.
+    pub fn shm_name(&self) -> &str {
+        self.cache.shm_name()
+    }
+
     /// See [`MmProcessorShmCache::is_cached`].
     pub fn is_cached(&self, hash: &str) -> bool {
         self.cache.is_cached(hash)

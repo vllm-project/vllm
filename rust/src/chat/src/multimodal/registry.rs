@@ -10,6 +10,7 @@ use llm_multimodal::{
 };
 
 use super::MmModality;
+use super::chunk::VideoChunkSpec;
 
 /// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
 /// for its own specs.
@@ -56,6 +57,8 @@ pub struct MultimodalRegistry {
     /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
     /// count, by checkpoint `model_type`.
     default_item_limits: HashMap<String, HashMap<MmModality, usize>>,
+    /// Per-model video temporal chunking layout, by checkpoint `model_type`.
+    video_chunk_specs: HashMap<String, VideoChunkSpec>,
 }
 
 impl MultimodalRegistry {
@@ -88,6 +91,17 @@ impl MultimodalRegistry {
     ) -> &mut Self {
         (self.default_item_limits.entry(model_type.to_string()).or_default())
             .insert(modality, limit);
+        self
+    }
+
+    /// Register how a model's video `MmKwargsItem` can be split into temporal
+    /// chunks under `--mm-encoder-max-patches-per-chunk`.
+    pub(crate) fn set_video_chunk_spec(
+        &mut self,
+        model_type: &str,
+        spec: VideoChunkSpec,
+    ) -> &mut Self {
+        self.video_chunk_specs.insert(model_type.to_string(), spec);
         self
     }
 
@@ -137,6 +151,12 @@ impl MultimodalRegistry {
     ) -> Option<usize> {
         let model_type = metadata.config_model_type()?;
         self.default_item_limits.get(model_type)?.get(&modality).copied()
+    }
+
+    /// Video temporal chunking layout for a loaded model, if supported.
+    pub(crate) fn video_chunk_spec(&self, metadata: &ModelMetadata<'_>) -> Option<VideoChunkSpec> {
+        let model_type = metadata.config_model_type()?;
+        self.video_chunk_specs.get(model_type).copied()
     }
 }
 

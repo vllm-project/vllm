@@ -42,6 +42,7 @@ use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
 
 mod audio;
 mod cache;
+mod chunk;
 mod expand;
 mod image;
 mod input;
@@ -54,6 +55,7 @@ mod timing;
 mod tracker;
 mod video;
 
+use self::chunk::{VideoChunkManifests, VideoChunkSpec, split_placeholder_ranges};
 use self::expand::expand_prompt_token_ids;
 pub use self::input::MultimodalInput;
 pub(crate) use self::models::register_builtin;
@@ -150,6 +152,9 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
+    video_chunk_spec: Option<VideoChunkSpec>,
+    mm_encoder_max_patches_per_chunk: Option<usize>,
+    video_chunk_manifests: Arc<VideoChunkManifests>,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -522,8 +527,11 @@ struct PreparedMedia {
     placeholder: ResolvedPlaceholder,
     /// One replacement per media item, in request order.
     replacements: Vec<Arc<PromptReplacement>>,
-    /// One entry per media item, aligned with `replacements`.
+    /// One entry per engine item (or per chunk when split), in request order.
     items: Vec<PreparedItem>,
+    /// Per-replacement chunk embed counts (empty inner `Vec` when unsplit;
+    /// empty outer `Vec` when no item in this modality was split).
+    chunk_embeds: Vec<Vec<usize>>,
 }
 
 impl PreparedMedia {
@@ -538,6 +546,7 @@ impl PreparedMedia {
             placeholder,
             replacements: replacements.into_iter().map(Arc::new).collect(),
             items,
+            chunk_embeds: Vec::new(),
         }
     }
 }
@@ -752,6 +761,8 @@ impl MultimodalModelInfo {
             })
             .collect();
 
+        let video_chunk_spec = registry.video_chunk_spec(&context.metadata());
+
         Ok(Some(Self {
             context,
             placeholder_token_ids,
@@ -761,7 +772,16 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
+            video_chunk_spec,
+            mm_encoder_max_patches_per_chunk: None,
+            video_chunk_manifests: Arc::new(VideoChunkManifests::default()),
         }))
+    }
+
+    /// Configure the native patch budget for temporal video chunking.
+    pub fn with_mm_encoder_max_patches_per_chunk(mut self, max_patches: Option<usize>) -> Self {
+        self.mm_encoder_max_patches_per_chunk = max_patches;
+        self
     }
 
     /// The error for a request carrying `modality`, which no lane serves.
@@ -1357,9 +1377,15 @@ impl MultimodalModelInfo {
 
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
 
-        let mut features = Vec::with_capacity(media_parts_len);
+        let expected_features: usize = prepared.iter().map(|media| media.items.len()).sum();
+        let mut features = Vec::with_capacity(expected_features.max(media_parts_len));
         for media in prepared {
             let media_ranges = ranges.remove(&media.modality).unwrap_or_default();
+            let media_ranges = if media.chunk_embeds.is_empty() {
+                media_ranges
+            } else {
+                split_placeholder_ranges(media_ranges, &media.chunk_embeds)?
+            };
             if media_ranges.len() != media.items.len() {
                 bail_multimodal!(
                     "number of expanded `{}` placeholders {} does not match number of media items {}",
@@ -1387,11 +1413,11 @@ impl MultimodalModelInfo {
         // ordered by their placeholder position in the prompt.
         features.sort_by_key(|feature| feature.mm_position.offset);
 
-        if features.len() != media_parts_len {
+        if features.len() != expected_features {
             bail_multimodal!(
-                "number of built multimodal features {} does not match number of media parts {}",
+                "number of built multimodal features {} does not match expected feature count {}",
                 features.len(),
-                media_parts_len
+                expected_features
             );
         }
         Ok(features)
@@ -1457,7 +1483,11 @@ impl MultimodalModelInfo {
         }
         tracker
             .fetch_all(media_parts, |modality, key| {
-                self.mm_cache_for(modality, mm_cache).is_some_and(|cache| cache.is_cached(key))
+                self.mm_cache_for(modality, mm_cache).is_some_and(|cache| {
+                    cache.is_cached(key)
+                        || (modality == Modality::Video
+                            && self.video_chunk_manifests.is_cached(cache, key))
+                })
             })
             .await
     }

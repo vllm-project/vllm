@@ -16,7 +16,7 @@ mod unsupported;
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -272,6 +272,9 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
+    /// Maximum number of vision patches per encoder chunk.
+    #[arg(long, value_name = "PATCHES")]
+    mm_encoder_max_patches_per_chunk: Option<NonZeroUsize>,
     /// Python's media access, fetching and decoding settings; the render
     /// server fetches media too.
     #[command(flatten)]
@@ -321,6 +324,7 @@ impl RenderArgs {
             dtype: self.dtype.model_dtype(),
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
+            mm_encoder_max_patches_per_chunk: self.mm_encoder_max_patches_per_chunk,
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
             tls,
@@ -598,6 +602,11 @@ pub struct SharedRuntimeArgs {
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
+
+    /// Maximum number of vision patches per multimodal encoder chunk.
+    #[arg(long, value_name = "PATCHES")]
+    #[serde(default)]
+    pub mm_encoder_max_patches_per_chunk: Option<NonZeroUsize>,
 
     /// Fraction of video tokens the engine prunes from each video; pruning is
     /// enabled when it is greater than 0. The Rust frontend's multimodal
@@ -1209,6 +1218,7 @@ impl SharedRuntimeArgs {
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
+            mm_encoder_max_patches_per_chunk: self.mm_encoder_max_patches_per_chunk,
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
@@ -1831,6 +1841,12 @@ impl ServeArgs {
             managed_engine
                 .python_args
                 .extend(["--default-mm-loras".to_string(), default_mm_loras]);
+        }
+        if let Some(max_patches) = self.runtime.mm_encoder_max_patches_per_chunk {
+            managed_engine.python_args.extend([
+                "--mm-encoder-max-patches-per-chunk".to_string(),
+                max_patches.to_string(),
+            ]);
         }
         managed_engine.into_config(
             self.runtime.model.id.clone(),

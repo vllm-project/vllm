@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from bisect import bisect_left, bisect_right, insort
-from collections import OrderedDict, defaultdict, deque
+from collections import defaultdict, deque
 from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -44,8 +44,6 @@ from ..inputs import (
     PlaceholderRange,
 )
 from ..parse import MultiModalDataItems, MultiModalUUIDItems, VideoProcessorItems
-from ..utils import argsort_mm_positions
-from ..vision_chunk import split_placeholder_by_embeds
 from .context import BaseProcessingInfo, TimingContext, profiling_media
 from .dummy_inputs import BaseDummyInputsBuilder, MultiModalDummyOptions
 from .inputs import EPD_VIDEO_PARTITION_KEY, ProcessorInputs
@@ -1031,17 +1029,11 @@ class HFMultiModalInputs(NamedTuple):
     instead of passing them to the HF processor."""
 
 
-_ChunkManifest: TypeAlias = tuple[
-    Sequence["ResolvedPromptUpdate"], list[tuple[str, int]]
-]
-
-
 class MultiModalProcessingResult(NamedTuple):
     prompt_ids: list[int]
     kwargs: MultiModalKwargsOptionalItems
     hashes: MultiModalHashes
     prompt_updates: MultiModalPromptUpdates
-    is_cached: MultiModalIsCached | None = None
 
 
 def _decode_with_added_spans(
@@ -1121,9 +1113,6 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         self.dummy_inputs = dummy_inputs
 
         self.data_parser = self.info.get_data_parser()
-        self._chunk_manifests: OrderedDict[tuple[int, str], _ChunkManifest] = (
-            OrderedDict()
-        )
 
     def get_dummy_inputs(
         self,
@@ -1525,71 +1514,14 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         """
         return prompt
 
-    def _split_mm_item_for_chunking(
-        self,
-        modality: str,
-        mm_item: MultiModalKwargsItem,
-        mm_hash: str,
-        max_patches_per_chunk: int,
-    ) -> list[tuple[MultiModalKwargsItem, str, int]] | None:
-        return None
-
-    def _get_mm_chunk_max_patches(self) -> int | None:
-        if (
-            type(self)._split_mm_item_for_chunking
-            is BaseMultiModalProcessor._split_mm_item_for_chunking
-        ):
-            return None
-        mm_config = self.info.ctx.model_config.multimodal_config
-        return (
-            mm_config.mm_encoder_max_patches_per_chunk
-            if mm_config is not None
-            else None
-        )
-
-    def _get_chunk_manifest(
-        self, cache: BaseMultiModalProcessorCache, mm_hash: str
-    ) -> _ChunkManifest | None:
-        manifest_key = (id(cache), mm_hash)
-        if (manifest := self._chunk_manifests.get(manifest_key)) is None:
-            return None
-        if all(cache.is_cached_item(chunk_hash) for chunk_hash, _ in manifest[1]):
-            self._chunk_manifests.move_to_end(manifest_key)
-            return manifest
-        del self._chunk_manifests[manifest_key]
-        return None
-
-    def _set_chunk_manifest(
-        self,
-        cache: BaseMultiModalProcessorCache,
-        mm_hash: str,
-        updates: Sequence[ResolvedPromptUpdate],
-        chunks: list[tuple[str, int]],
-    ) -> None:
-        if not all(cache.is_cached_item(chunk_hash) for chunk_hash, _ in chunks):
-            return
-        manifest_key = (id(cache), mm_hash)
-        self._chunk_manifests[manifest_key] = (tuple(updates), chunks)
-        self._chunk_manifests.move_to_end(manifest_key)
-        while len(self._chunk_manifests) > 4096:
-            self._chunk_manifests.popitem(last=False)
-
     def _get_cache_missing_items(
         self,
         cache: BaseMultiModalProcessorCache,
         mm_data_items: MultiModalDataItems,
         mm_hashes: MultiModalHashes,
     ) -> tuple[MultiModalIsCached, MultiModalDataItems]:
-        check_chunks = self._get_mm_chunk_max_patches() is not None
         mm_is_cached = {
-            modality: [
-                cache.is_cached_item(item_hash)
-                or self._get_chunk_manifest(cache, item_hash) is not None
-                for item_hash in hashes
-            ]
-            if check_chunks
-            else cache.is_cached(hashes)
-            for modality, hashes in mm_hashes.items()
+            modality: cache.is_cached(hashes) for modality, hashes in mm_hashes.items()
         }
 
         mm_missing_idxs = {
@@ -1924,47 +1856,6 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
         return mm_kwargs, mm_prompt_updates
 
-    def _assemble_deferred_mm_kwargs(
-        self,
-        cache: BaseMultiModalProcessorCache,
-        mm_hashes: MultiModalHashes,
-        mm_is_cached: MultiModalIsCached,
-        mm_missing_kwargs: MultiModalKwargsItems,
-        mm_missing_prompt_updates: MultiModalPromptUpdates,
-    ) -> tuple[MultiModalKwargsOptionalItems, MultiModalPromptUpdates]:
-        assembled_kwargs: dict[str, list[MultiModalKwargsItem | None]] = {
-            modality: [None] * len(hashes)
-            for modality, hashes in mm_hashes.items()
-            if hashes
-        }
-        assembled_prompt_updates: dict[str, list[Sequence[ResolvedPromptUpdate]]] = {
-            modality: [()] * len(hashes)
-            for modality, hashes in mm_hashes.items()
-            if hashes
-        }
-        for modality, hashes in mm_hashes.items():
-            missing_items = zip(
-                mm_missing_kwargs.get(modality, []),
-                mm_missing_prompt_updates.get(modality, []),
-            )
-            for item_idx, item_hash in enumerate(hashes):
-                if mm_is_cached[modality][item_idx]:
-                    manifest = self._get_chunk_manifest(cache, item_hash)
-                    updates = (
-                        manifest[0]
-                        if manifest is not None
-                        else cache.get_cached_prompt_updates(item_hash)
-                    )
-                else:
-                    raw_item, updates = next(missing_items)
-                    assembled_kwargs[modality][item_idx] = raw_item
-                assembled_prompt_updates[modality][item_idx] = [
-                    self._recompute_cached_prompt_update(update, item_idx)
-                    for update in updates
-                ]
-
-        return MultiModalKwargsItems(assembled_kwargs), assembled_prompt_updates
-
     def _apply_hf_processor(
         self,
         inputs: ProcessorInputs,
@@ -2052,22 +1943,6 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             missing_processor_kwargs,
             mm_missing_kwargs,
         )
-
-        if self._get_mm_chunk_max_patches() is not None:
-            mm_kwargs, mm_prompt_updates = self._assemble_deferred_mm_kwargs(
-                cache,
-                mm_hashes=mm_hashes,
-                mm_is_cached=mm_is_cached,
-                mm_missing_kwargs=mm_missing_kwargs,
-                mm_missing_prompt_updates=mm_missing_prompt_updates,
-            )
-            return MultiModalProcessingResult(
-                prompt_ids=self._postprocess_prompt(inputs.prompt),
-                kwargs=mm_kwargs,
-                hashes=mm_hashes,
-                prompt_updates=mm_prompt_updates,
-                is_cached=mm_is_cached,
-            )
 
         with timing_ctx.record("merge_mm_kwargs"):
             try:
@@ -2555,184 +2430,11 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             for modality, placeholders in mm_placeholders.items()
         }
 
-        mm_kwargs, mm_hashes = mm_res.kwargs, mm_res.hashes
-        if (max_patches := self._get_mm_chunk_max_patches()) is not None:
-            mm_kwargs, mm_hashes, mm_placeholder_ranges = (
-                self._expand_chunked_mm_inputs(
-                    mm_res=mm_res,
-                    mm_placeholder_ranges=mm_placeholder_ranges,
-                    max_patches=max_patches,
-                    cache=inputs.cache if mm_res.is_cached is not None else None,
-                )
-            )
-
         return mm_input(
             prompt_token_ids=prompt_ids,
-            mm_kwargs=mm_kwargs,
-            mm_hashes=mm_hashes,
+            mm_kwargs=mm_res.kwargs,
+            mm_hashes=mm_res.hashes,
             mm_placeholders=mm_placeholder_ranges,
-        )
-
-    def _expand_chunked_mm_inputs(
-        self,
-        mm_res: MultiModalProcessingResult,
-        mm_placeholder_ranges: Mapping[str, list[PlaceholderRange]],
-        max_patches: int,
-        cache: BaseMultiModalProcessorCache | None,
-    ) -> tuple[
-        MultiModalKwargsOptionalItems,
-        MultiModalHashes,
-        dict[str, list[PlaceholderRange]],
-    ]:
-        expanded_kwargs: dict[str, list[MultiModalKwargsItem | None]] = {}
-        expanded_hashes: dict[str, list[str]] = {}
-        expanded_placeholders = {
-            modality: list(ranges) for modality, ranges in mm_placeholder_ranges.items()
-        }
-        expanded_is_hit: dict[str, list[bool]] = {}
-        expanded_updates: dict[str, list[Sequence[ResolvedPromptUpdate]]] = {}
-        pending_manifests: list[
-            tuple[str, Sequence[ResolvedPromptUpdate], list[tuple[str, int]]]
-        ] = []
-        any_chunked = False
-
-        for modality, hashes in mm_res.hashes.items():
-            if not hashes:
-                continue
-            items = mm_res.kwargs.get(modality, [])
-            placeholders = mm_placeholder_ranges.get(modality, [])
-            is_cached_list = (
-                mm_res.is_cached[modality] if mm_res.is_cached is not None else None
-            )
-            prompt_updates_list = mm_res.prompt_updates.get(modality, [])
-            modality_kwargs: list[MultiModalKwargsItem | None] = []
-            modality_hashes: list[str] = []
-            modality_placeholders: list[PlaceholderRange] = []
-            modality_is_hit: list[bool] = []
-            modality_updates: list[Sequence[ResolvedPromptUpdate]] = []
-
-            for item_idx, (item, item_hash, placeholder) in enumerate(
-                zip(items, hashes, placeholders)
-            ):
-                is_hit = (
-                    is_cached_list[item_idx] if is_cached_list is not None else False
-                )
-                raw_updates = (
-                    prompt_updates_list[item_idx]
-                    if item_idx < len(prompt_updates_list)
-                    else ()
-                )
-                if (
-                    is_hit
-                    and cache is not None
-                    and (manifest := self._get_chunk_manifest(cache, item_hash))
-                    is not None
-                ):
-                    any_chunked = True
-                    chunk_specs = manifest[1]
-                    chunk_placeholders = split_placeholder_by_embeds(
-                        placeholder, [num_embeds for _, num_embeds in chunk_specs]
-                    )
-                    for (chunk_hash, _), chunk_placeholder in zip(
-                        chunk_specs, chunk_placeholders
-                    ):
-                        modality_kwargs.append(None)
-                        modality_hashes.append(chunk_hash)
-                        modality_placeholders.append(chunk_placeholder)
-                        modality_is_hit.append(True)
-                        modality_updates.append(())
-                elif (
-                    not is_hit
-                    and item is not None
-                    and (
-                        split := self._split_mm_item_for_chunking(
-                            modality, item, item_hash, max_patches
-                        )
-                    )
-                    and len(split) > 1
-                ):
-                    any_chunked = True
-                    chunk_specs = [
-                        (chunk_hash, num_embeds) for _, chunk_hash, num_embeds in split
-                    ]
-                    chunk_placeholders = split_placeholder_by_embeds(
-                        placeholder, [num_embeds for _, num_embeds in chunk_specs]
-                    )
-                    if cache is not None:
-                        pending_manifests.append((item_hash, raw_updates, chunk_specs))
-                    for (chunk_item, chunk_hash, _), chunk_placeholder in zip(
-                        split, chunk_placeholders
-                    ):
-                        modality_kwargs.append(chunk_item)
-                        modality_hashes.append(chunk_hash)
-                        modality_placeholders.append(chunk_placeholder)
-                        modality_is_hit.append(
-                            cache is not None and cache.is_cached_item(chunk_hash)
-                        )
-                        modality_updates.append(())
-                else:
-                    modality_kwargs.append(item)
-                    modality_hashes.append(item_hash)
-                    modality_placeholders.append(placeholder)
-                    modality_is_hit.append(is_hit)
-                    modality_updates.append(raw_updates)
-
-            expanded_kwargs[modality] = modality_kwargs
-            expanded_hashes[modality] = modality_hashes
-            expanded_placeholders[modality] = modality_placeholders
-            expanded_is_hit[modality] = modality_is_hit
-            expanded_updates[modality] = modality_updates
-
-        if cache is None:
-            if not any_chunked:
-                return mm_res.kwargs, mm_res.hashes, dict(mm_placeholder_ranges)
-            return (
-                MultiModalKwargsItems(expanded_kwargs),
-                expanded_hashes,
-                expanded_placeholders,
-            )
-
-        ordered_positions = [
-            (modality, item_idx)
-            for modality, item_idx in argsort_mm_positions(expanded_placeholders)
-            if modality in expanded_hashes
-        ]
-        try:
-            cached_items = {
-                expanded_hashes[modality][item_idx]: cache.get_cached_item(
-                    expanded_hashes[modality][item_idx]
-                )
-                for modality, item_idx in ordered_positions
-            }
-            for modality, item_idx in ordered_positions:
-                cache.touch_sender_cache_item(expanded_hashes[modality][item_idx])
-
-            for modality, item_idx in ordered_positions:
-                if expanded_is_hit[modality][item_idx]:
-                    item_hash = expanded_hashes[modality][item_idx]
-                    expanded_kwargs[modality][item_idx] = cache.get_and_update_item(
-                        cached_items.get(item_hash), item_hash
-                    )[0]
-
-            for modality, item_idx in ordered_positions:
-                if not expanded_is_hit[modality][item_idx]:
-                    item_hash = expanded_hashes[modality][item_idx]
-                    raw_item = expanded_kwargs[modality][item_idx]
-                    if raw_item is not None:
-                        cache_in = (raw_item, expanded_updates[modality][item_idx])
-                        expanded_kwargs[modality][item_idx] = cache.get_and_update_item(
-                            cache_in, item_hash
-                        )[0]
-
-            for item_hash, raw_updates, chunk_specs in pending_manifests:
-                self._set_chunk_manifest(cache, item_hash, raw_updates, chunk_specs)
-        finally:
-            cache.release_sender_touches()
-
-        return (
-            MultiModalKwargsItems(expanded_kwargs),
-            expanded_hashes,
-            expanded_placeholders,
         )
 
 

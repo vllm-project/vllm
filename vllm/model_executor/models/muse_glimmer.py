@@ -35,7 +35,6 @@ import bisect
 import itertools
 import math
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import replace
 from functools import cached_property
 from itertools import islice
 from typing import Annotated, Any, Literal
@@ -95,7 +94,6 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.multimodal.processing.processor import HFMultiModalInputs
-from vllm.multimodal.vision_chunk import hash_chunk, plan_unit_chunks, slice_mm_item
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
@@ -700,49 +698,6 @@ class MuseGlimmerMultiModalProcessor(
                 group_timestamps, dtype=torch.float32
             )
         return out
-
-    def _split_mm_item_for_chunking(
-        self, modality, mm_item, mm_hash, max_patches_per_chunk
-    ):
-        if (
-            modality != "video"
-            or self.info.ctx.get_mm_config().is_multimodal_pruning_enabled()
-            or "video_grid_thw" not in mm_item
-        ):
-            return None
-        grid_elem = mm_item["video_grid_thw"]
-        grid = grid_elem.data
-        num_frames, height, width = (int(x) for x in grid.reshape(-1))
-        frame_patches = height * width
-        spans = plan_unit_chunks(num_frames, frame_patches, max_patches_per_chunk)
-        if not spans:
-            return None
-        _, pool_factor = self.info.get_video_compression_ratio()
-        merge_len = (
-            self.info.get_hf_config().vision_config.merge_size * pool_factor
-        ) ** 2
-        embeds_per_frame = frame_patches // merge_len
-        hash_algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
-        chunks = []
-        for start, end in spans:
-            chunk_grid = grid.clone()
-            chunk_grid[..., 0] = end - start
-            chunk_item = slice_mm_item(
-                mm_item,
-                start=start,
-                end=end,
-                num_units=num_frames,
-                sliced_fields=("pixel_values_videos", "video_group_timestamps"),
-                overrides={"video_grid_thw": replace(grid_elem, data=chunk_grid)},
-            )
-            chunks.append(
-                (
-                    chunk_item,
-                    hash_chunk(hash_algorithm, mm_hash, start, end),
-                    (end - start) * embeds_per_frame,
-                )
-            )
-        return chunks
 
     def _get_mm_fields_config(
         self,

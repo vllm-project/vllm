@@ -64,6 +64,11 @@ impl HfChatBackend {
                 &options.media_access,
                 &registry.multimodal,
             )?
+            .map(|info| {
+                info.with_mm_encoder_max_patches_per_chunk(
+                    options.mm_encoder_max_patches_per_chunk.map(std::num::NonZeroUsize::get),
+                )
+            })
         };
         if multimodal_model_info.is_none() && !options.mm_processor_kwargs.is_empty() {
             bail_multimodal!("mm_processor_kwargs requires a supported multimodal processor");
@@ -351,6 +356,7 @@ mod tests {
                 default_chat_template_kwargs: HashMap::new(),
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),
+                mm_encoder_max_patches_per_chunk: None,
                 media_access: Default::default(),
                 skip_tokenizer_init: false,
                 hf_token: None,

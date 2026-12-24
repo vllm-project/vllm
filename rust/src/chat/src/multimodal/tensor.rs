@@ -242,7 +242,7 @@ fn tensor_as_usize_vec(tensor: &KwargValue) -> Result<Vec<usize>> {
 }
 
 /// Slice a flat row-major tensor along its first axis.
-fn slice_first_axis_range(
+pub(super) fn slice_first_axis_range(
     tensor: &WireTensor,
     start: usize,
     end: usize,
