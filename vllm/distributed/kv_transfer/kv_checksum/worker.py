@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-side KV checksum computation.
 
-Each worker computes its part of a block's checksum: the slices (layer, KV
-head) it holds, each weighed by its global layer and head (see
-`checksum.py`). Parts from all TP ranks and PP stages add up to the block's
-checksum. Drafter (speculative decoding) layers are not checksummed.
+Each worker weighs the KV it holds by global layer, head and token position
+(see `checksum.py`). Parts across TP, PCP and PP sum to the block's checksum.
+Drafter (speculative decoding) layers are not checksummed.
 
 The results stay on the device until the model runner copies them to host
 memory with the step's other outputs, on its output copy stream (see
@@ -28,11 +27,14 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     KVChecksumRecord,
     KVChecksumScheduled,
     ReplicaKey,
+    WorkerRank,
     kv_checksum_enabled,
 )
-from vllm.distributed.kv_transfer.kv_checksum.kernels import layers_checksum
+from vllm.distributed.kv_transfer.kv_checksum.kernels import DCPLayout, layers_checksum
 from vllm.distributed.kv_transfer.kv_connector.utils import draft_layer_names
 from vllm.distributed.parallel_state import (
+    get_dcp_world_size_and_rank,
+    get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -40,12 +42,16 @@ from vllm.distributed.parallel_state import (
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.core.kv_cache_planning import layer_tp_replicas
+from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    ComponentSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
+    MultiComponentSpec,
 )
 
 if TYPE_CHECKING:
@@ -55,6 +61,11 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+_NO_DCP = DCPLayout(0, 1, 1)
+
+# The integer pieces Mamba states are read as, by the size of their dtype.
+_MAMBA_PIECE_DTYPES = {2: torch.int16, 4: torch.int32}
 
 
 @dataclass
@@ -79,17 +90,22 @@ class _FusedLayers:
     dtype), each adding into its column of the group's checksums in one
     Triton launch."""
 
-    def __init__(self, views: list[_LayerView], columns: list[int]) -> None:
+    def __init__(
+        self, views: list[_LayerView], columns: list[int], dcp: DCPLayout
+    ) -> None:
+        self.dcp = dcp
         self.views = views
         self.aligned = all(view.pieces.data_ptr() % 16 == 0 for view in views)
+        # XPU addresses may exceed INT64_MAX. Preserve their bits while exposing
+        # the signed table expected by the kernel.
         self.layers = torch.tensor(
             [
                 [view.pieces.data_ptr(), view.first_slice, column]
                 for view, column in zip(views, columns)
             ],
-            dtype=torch.int64,
+            dtype=torch.uint64,
             device=views[0].pieces.device,
-        )
+        ).view(torch.int64)
 
     def accumulate(
         self,
@@ -118,6 +134,7 @@ class _FusedLayers:
             valid_tokens,
             out,
             self.aligned,
+            self.dcp,
         )
 
     def warm_up(self, num_columns: int) -> None:
@@ -137,7 +154,7 @@ class _GroupPlan:
     launches: list[_FusedLayers]
 
     @classmethod
-    def create(cls, views: list[_LayerView]) -> "_GroupPlan | None":
+    def create(cls, views: list[_LayerView], dcp: DCPLayout) -> "_GroupPlan | None":
         if not views:
             return None
         replica_keys = list(dict.fromkeys(view.replica_key for view in views))
@@ -150,6 +167,7 @@ class _GroupPlan:
             _FusedLayers(
                 same_layout,
                 [replica_keys.index(view.replica_key) for view in same_layout],
+                dcp,
             )
             for same_layout in layouts.values()
         ]
@@ -160,15 +178,59 @@ class _GroupPlan:
         return self.launches[0].views[0].pieces.device
 
 
-def _group_fingerprint(group: KVCacheGroup) -> int:
+def _mamba_components(
+    spec: MambaSpec, tp_size: int
+) -> list[tuple[str, ComponentSpec, torch.dtype, int]]:
+    """The name, spec, dtype and TP replicas of each component of a Mamba
+    layer's states, in the order of its `slice_for_tp_transfer` views."""
+    components = []
+    for (name, state), dtype in zip(spec.components.items(), spec.dtypes, strict=True):
+        parts = (
+            state.components if isinstance(state, MultiComponentSpec) else {"": state}
+        )
+        for part_name, part in parts.items():
+            assert isinstance(part, ComponentSpec)
+            replicas = _component_tp_replicas(spec, part, tp_size)
+            components.append((f"{name}/{part_name}", part, dtype, replicas))
+    return components
+
+
+def _component_tp_replicas(
+    spec: MambaSpec, component: ComponentSpec, tp_size: int
+) -> int:
+    """Consecutive TP ranks that hold the same copy of a Mamba component."""
+    if spec.tp_replicated:
+        return tp_size
+    max_shards = component.max_tp_shards
+    if max_shards is None or tp_size <= max_shards:
+        return 1
+    if tp_size % max_shards:
+        raise _UnsupportedGroupError(
+            f"Mamba component max_tp_shards {max_shards} does not divide TP {tp_size}"
+        )
+    return tp_size // max_shards
+
+
+def _group_fingerprint(group: KVCacheGroup, tp_size: int) -> int:
     """The sum of a hash of each of the group's layers on this worker."""
     total = 0
     for layer_name, spec in group.kv_cache_specs.items():
-        identity = (
-            layer_name,
-            type(spec).__name__,
-            str(getattr(spec, "dtype", None)),
-        )
+        identity: tuple = (layer_name, type(spec).__name__)
+        if isinstance(spec, MambaSpec):
+            # Global shapes, the same for every TP size and conv layout, except
+            # for a sharded state that the layer does not declare how to split.
+            identity += tuple(
+                (
+                    name,
+                    part.num_heads * tp_size // replicas,
+                    part.num_states,
+                    part.state_content_size_bytes,
+                    str(dtype),
+                )
+                for name, part, dtype, replicas in _mamba_components(spec, tp_size)
+            )
+        else:
+            identity += (str(getattr(spec, "dtype", None)),)
         digest = hashlib.sha256(repr(identity).encode()).digest()
         total += int.from_bytes(digest[:8], "little")
     return total % 2**64
@@ -247,6 +309,38 @@ def _attention_pieces(
     return pieces, _tp_replicas(spec, tp_size, uniform_kv_heads), spec.num_kv_heads
 
 
+def _mamba_caches(
+    spec: MambaSpec, cache: torch.Tensor, num_blocks: int, number: int, tp_size: int
+) -> list["_LayerCache"]:
+    """A Mamba layer's components, with one slice per global head of each.
+
+    Slices are numbered across the layer's components in global order, so a
+    rank holds the slices of its shard regardless of TP size or conv layout.
+    """
+    if cache.shape[:-1] != (num_blocks, 1, 1):
+        raise _UnsupportedGroupError(
+            f"its state cache of shape {tuple(cache.shape)} is not one page per block"
+        )
+    caches: list[_LayerCache] = []
+    first_head = 0
+    views = spec.slice_for_tp_transfer(cache.view(torch.uint8)).values()
+    for (_, _, dtype, replicas), view in zip(
+        _mamba_components(spec, tp_size), views, strict=True
+    ):
+        piece_dtype = _MAMBA_PIECE_DTYPES.get(dtype.itemsize)
+        if piece_dtype is None:
+            raise _UnsupportedGroupError(f"its {dtype} states are not 2 or 4 bytes")
+        heads = view.shape[1]
+        try:
+            # One token per block: a state is never partially valid.
+            pieces = view.view(piece_dtype).view(num_blocks, 1, heads, 1, -1)
+        except RuntimeError as e:
+            raise _UnsupportedGroupError("its states cannot be viewed by heads") from e
+        caches.append(_LayerCache(number, pieces, replicas, heads, first_head))
+        first_head += heads * (tp_size // replicas)
+    return caches
+
+
 def _as_pieces(cache: torch.Tensor, num_blocks: int) -> torch.Tensor:
     """A `[blocks, kernel_blocks, heads, tokens, pieces]` 8-byte piece view."""
     if cache.dim() != 4 or cache.shape[0] % num_blocks:
@@ -281,9 +375,13 @@ def _build_layer_views(
     group: KVCacheGroup,
     kv_caches: dict[str, torch.Tensor],
     num_blocks: int,
+    uniform_kv_heads: int | None,
+    *,
     tp_rank: int,
     tp_size: int,
-    uniform_kv_heads: int | None,
+    pcp_rank: int,
+    pcp_size: int,
+    dcp_size: int,
 ) -> list[_LayerView]:
     """The views of a group's layers, each KV cache counted once.
 
@@ -307,10 +405,13 @@ def _build_layer_views(
             owners[identity] = min(owners[identity], (number, layer_name))
             continue
         owners[identity] = (number, layer_name)
-        pieces, replicas, heads = _attention_pieces(
-            spec, cache, num_blocks, tp_size, uniform_kv_heads
-        )
-        entries[identity] = [_LayerCache(number, pieces, replicas, heads)]
+        if isinstance(spec, MambaSpec):
+            entries[identity] = _mamba_caches(spec, cache, num_blocks, number, tp_size)
+        else:
+            pieces, replicas, heads = _attention_pieces(
+                spec, cache, num_blocks, tp_size, uniform_kv_heads
+            )
+            entries[identity] = [_LayerCache(number, pieces, replicas, heads)]
 
     # The caches of one layer module (e.g. an attention's KV and its indexer's,
     # always on one PP stage) take consecutive slices, in layer name order.
@@ -337,14 +438,27 @@ def _build_layer_views(
         )
     views = []
     for layer in layers:
-        shard, replica = divmod(tp_rank, layer.replicas)
+        replicas = layer.replicas
+        shard, replica = divmod(tp_rank, replicas)
+        # DCP shards tokens across PCP first, then across TP copies of a head.
+        if dcp_size == 1:
+            replica += pcp_rank * replicas
+            replicas *= pcp_size
+        elif dcp_size > pcp_size:
+            dcp_tp = dcp_size // pcp_size
+            if replicas % dcp_tp:
+                raise _UnsupportedGroupError(
+                    f"DCP spans {dcp_tp} TP ranks but a head has {replicas} TP copies"
+                )
+            replica //= dcp_tp
+            replicas //= dcp_tp
         views.append(
             _LayerView(
                 layer.pieces,
                 first_slice=layer.number * MAX_KV_HEADS_PER_LAYER
                 + layer.first_head
                 + shard * layer.heads,
-                replica_key=(layer.replicas, replica),
+                replica_key=(replicas, replica),
             )
         )
     return views
@@ -384,13 +498,12 @@ class PendingKVChecksums:
 
     def __init__(
         self,
-        pp_rank: int,
-        tp_rank: int,
+        rank: WorkerRank,
         skipped_groups: frozenset[int],
         fingerprints: dict[int, int],
         received: dict[str, bytes],
     ):
-        self._rank = (pp_rank, tp_rank)
+        self._rank = rank
         self._skipped_groups = skipped_groups
         self._fingerprints = fingerprints
         self._received = received
@@ -436,7 +549,7 @@ class PendingKVChecksums:
                 )
                 row += num_rows
         return KVChecksumRecord(
-            *self._rank,
+            self._rank,
             checksums,
             self._skipped_groups,
             self._fingerprints,
@@ -461,9 +574,11 @@ class KVChecksumWorker:
         pp_rank: int,
         uniform_kv_heads: int | None,
         draft_layer_names: frozenset[str] = frozenset(),
+        pcp_rank: int = 0,
+        pcp_size: int = 1,
+        dcp: DCPLayout = _NO_DCP,
     ):
-        self.tp_rank = tp_rank
-        self.pp_rank = pp_rank
+        self._rank = (pp_rank, pcp_rank, tp_rank)
         # Per group: loads check every replica of this worker's layers, while
         # a producer only needs the first replica of each layer, as any replica
         # describes the same KV and consumers check each of theirs against it.
@@ -484,15 +599,18 @@ class KVChecksumWorker:
                     if name not in draft_layer_names
                 },
             )
-            self._fingerprints[group_id] = _group_fingerprint(group)
+            group_dcp = dcp if group.dcp_sharded else _NO_DCP
             try:
                 views = _build_layer_views(
                     group,
                     kv_caches,
                     kv_cache_config.num_blocks,
-                    tp_rank,
-                    tp_size,
                     uniform_kv_heads,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    pcp_rank=pcp_rank,
+                    pcp_size=pcp_size,
+                    dcp_size=group_dcp.size,
                 )
             except _UnsupportedGroupError as e:
                 logger.warning(
@@ -502,11 +620,12 @@ class KVChecksumWorker:
                 )
                 skipped_groups.add(group_id)
                 continue
-            self._block_sizes[group_id] = group.block_size
-            if recv_plan := _GroupPlan.create(views):
+            self._fingerprints[group_id] = _group_fingerprint(group, tp_size)
+            self._block_sizes[group_id] = resolve_dcp_kv_block_size(group, dcp.size)
+            if recv_plan := _GroupPlan.create(views, group_dcp):
                 self._recv_plans[group_id] = recv_plan
             if send_plan := _GroupPlan.create(
-                [view for view in views if view.replica_key[1] == 0]
+                [view for view in views if view.replica_key[1] == 0], group_dcp
             ):
                 self._send_plans[group_id] = send_plan
 
@@ -552,13 +671,12 @@ class KVChecksumWorker:
         }
 
         pending = PendingKVChecksums(
-            self.pp_rank,
-            self.tp_rank,
+            self._rank,
             self._skipped_groups,
             self._fingerprints,
             # Every worker's connector receives the producer's checksums, so
             # the first worker passes them on for all.
-            transfer_results.kv_checksums if self.pp_rank == self.tp_rank == 0 else {},
+            transfer_results.kv_checksums if self._rank == (0, 0, 0) else {},
         )
         self._compute(loaded, pending, self._recv_plans)
         self._compute(self._reqs_to_send, pending, self._send_plans)
@@ -624,12 +742,18 @@ def create_kv_checksum_worker(
     """This worker's KV checksum worker, or None if KV checksums are off."""
     if not kv_checksum_enabled(vllm_config):
         return None
+    pcp = get_pcp_group()
+    dcp_size, dcp_rank = get_dcp_world_size_and_rank()
+    interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
     return KVChecksumWorker(
         kv_cache_config,
         kv_caches,
         tp_rank=get_tensor_model_parallel_rank(),
         tp_size=get_tensor_model_parallel_world_size(),
         pp_rank=get_pp_group().rank_in_group,
+        pcp_rank=pcp.rank_in_group,
+        pcp_size=pcp.world_size,
+        dcp=DCPLayout(dcp_rank, dcp_size, interleave),
         uniform_kv_heads=_uniform_kv_heads(vllm_config),
         draft_layer_names=draft_layer_names(vllm_config),
     )

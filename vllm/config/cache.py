@@ -65,6 +65,10 @@ CacheDType = Literal[
     "nvfp4",
     "nvfp4_4over6",
     "mxfp4_mla",
+    # Recipes expanded by `CacheConfig` into per-attention-type dtypes; see
+    # `KV_CACHE_DTYPE_RECIPES`.
+    "nvfp4_swa_fp8",
+    "nvfp4_4over6_swa_fp8",
 ]
 
 # Mutable mirror of the CacheDType Literal. Custom dtypes registered by
@@ -173,6 +177,15 @@ def is_known_kv_cache_dtype(name: str) -> bool:
     return name in KV_CACHE_DTYPES
 
 
+# `--kv-cache-dtype` recipes: name -> (full-attention dtype, sliding-window
+# dtype). The full-attention dtype must be the more compressed one, since
+# sliding-window pages are padded up to the full-attention page.
+KV_CACHE_DTYPE_RECIPES: dict[str, tuple[CacheDType, CacheDType]] = {
+    "nvfp4_swa_fp8": ("nvfp4", "fp8"),
+    "nvfp4_4over6_swa_fp8": ("nvfp4_4over6", "fp8"),
+}
+
+
 MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
 MambaSSMDType = Literal["auto", "float32", "float16", "bfloat16", "int8", "fp8"]
 QUANTIZED_MAMBA_SSM_DTYPES: tuple[str, ...] = ("int8", "fp8")
@@ -261,6 +274,10 @@ class CacheConfig:
     to fp8.
     "nvfp4_4over6" uses the NVFP4 layout and selects between max/6 and max/4
     scales per 16 values by minimizing squared reconstruction error.
+    "nvfp4_swa_fp8" and "nvfp4_4over6_swa_fp8" store full-attention layers in
+    "nvfp4" / "nvfp4_4over6" and sliding-window layers in "fp8".
+    On dense MLA models, "nvfp4" stores the latent as NVFP4 and the RoPE dims as
+    fp8 (FLASHINFER_MLA on SM100/SM103).
     """
     is_attention_free: bool = False
     """Whether the model is attention-free. This is primarily set in
@@ -300,14 +317,18 @@ class CacheConfig:
     kv_cache_dtype_skip_layers: list[str] = field(default_factory=list)
     """Layer patterns to skip KV cache quantization. Accepts layer indices
     (e.g., '0', '2', '4') or attention type names (e.g., 'sliding_window')."""
+    sliding_window_cache_dtype: CacheDType | None = field(default=None, init=False)
+    """KV cache dtype of sliding-window layers; `None` follows `cache_dtype`.
+    Set only by the `KV_CACHE_DTYPE_RECIPES` recipes. Layers in
+    `kv_cache_dtype_skip_layers` keep the model dtype regardless."""
     mamba_page_size_padded: int | None = None
     """ Optional override for mamba page size; used by hybrid mamba/attention
     models to ensure exact alignment with attention page size."""
     skip_page_size_padded: int | None = None
     """Optional override for the page size of layers skipped from KV cache
-    quantization (`--kv-cache-dtype-skip-layers`); set during block-size
-    alignment so unquantized skip layers pad up to the quantized primary's
-    page."""
+    quantization (`--kv-cache-dtype-skip-layers`) and of sliding-window layers
+    under a `KV_CACHE_DTYPE_RECIPES` recipe; set during block-size alignment so
+    these higher-precision layers pad up to the quantized primary's page."""
     mamba_block_size: int | None = Field(default=None, gt=0)
     """Size of a contiguous cache block in number of tokens for mamba cache.
     Can be set only when prefix caching is enabled."""
@@ -339,8 +360,8 @@ class CacheConfig:
     Qwen4Exp): cache recent SSM inputs and skip the per-step full-state store,
     writing the checkpoint back only on flush. Triton and FlashInfer support
     Mamba prefix caching on and off. Mamba2 speculative decoding supports both
-    backends; Gated DeltaNet supports Triton standard decode only. Pipeline
-    parallelism is not supported. Flushes are most efficient when
+    backends; Gated DeltaNet supports Triton standard and speculative decode.
+    Pipeline parallelism is not supported. Flushes are most efficient when
     mamba_block_size is a multiple of replayssm_buffer_len, but this is not
     required."""
     use_kda_recoverssm: bool = field(default=False, init=False)
@@ -400,16 +421,28 @@ class CacheConfig:
     """Reserve the KV cache address range with device virtual memory and commit
     physical pages after warmup, so the cache is sized from the memory actually
     free after CUDA graph capture rather than from a profiling estimate. If
-    unspecified, enabled on CUDA and ROCm unless kv_cache_memory_bytes is set,
-    or NIXL on device memory has no IMEX channel; falls back to estimate-based
-    sizing where the driver lacks VMM support. Explicitly requesting it where
-    unsupported is an error. On unpartitioned discrete ROCm GPUs, the sizing
-    adds back free memory that HIP hides by counting each allocation as at
-    least 2 MiB, so gpu_memory_utilization bounds exact device memory use
-    there. When a KV connector registers the KV cache for RDMA or exports it to
-    another process, each segment is backed by a single physical allocation;
-    connectors declare this by overriding
+    unspecified, enabled on CUDA and ROCm (off on XPU) unless kv_cache_memory_bytes is
+    set, or NIXL on device memory has no IMEX channel; falls back to
+    estimate-based sizing where the driver lacks VMM support. Explicitly
+    requesting it where unsupported is an error. On unpartitioned discrete ROCm
+    GPUs, the sizing adds back free memory that HIP hides by counting each
+    allocation as at least 2 MiB, so gpu_memory_utilization bounds exact device
+    memory use there. When a KV connector registers the KV cache for RDMA or
+    exports it to another process, each segment is backed by a single physical
+    allocation; connectors declare this by overriding
     `KVConnectorBase_V1.kv_cache_access`."""
+
+    kv_cache_host_pinned: bool = False
+    """Back the KV cache with host-pinned memory instead of device memory.
+    Integrated (unified-memory) GPUs only, such as GB10 / DGX Spark or Thor, and
+    refused elsewhere: on those parts device allocations cannot be registered
+    for RDMA (no GPUDirect RDMA, no dma-buf) while host-pinned memory can. With
+    the NIXL connector the KV cache is then registered as DRAM and transferred
+    zero-copy, without the staging copy through a host bounce buffer.
+    The memory is THP-backed and registered with cudaHostRegister, which the
+    GPU caches in L2 on parts with sysmem full coherency, so prefill attention
+    and decode over shared prefixes run at device speed. Not supported with
+    sleep mode."""
 
     kv_offloading_size: float | None = None
     """Size of the KV cache offloading buffer in GiB. When TP > 1, this is
@@ -495,6 +528,27 @@ class CacheConfig:
             self.block_size = self.DEFAULT_BLOCK_SIZE
         else:
             self.user_specified_block_size = True
+        return self
+
+    @model_validator(mode="after")
+    def _expand_kv_cache_dtype_recipe(self) -> "CacheConfig":
+        recipe = KV_CACHE_DTYPE_RECIPES.get(self.cache_dtype)
+        if recipe is None:
+            return self
+        if "sliding_window" in self.kv_cache_dtype_skip_layers:
+            raise ValueError(
+                f"--kv-cache-dtype {self.cache_dtype} sets the sliding-window "
+                "KV cache dtype; it cannot be combined with "
+                "--kv-cache-dtype-skip-layers sliding_window."
+            )
+        full_attention_dtype, sliding_window_dtype = recipe
+        self.cache_dtype = full_attention_dtype
+        self.sliding_window_cache_dtype = sliding_window_dtype
+        logger.info(
+            "Expanded kv-cache recipe to cache_dtype=%s, sliding_window_cache_dtype=%s",
+            self.cache_dtype,
+            self.sliding_window_cache_dtype,
+        )
         return self
 
     @property

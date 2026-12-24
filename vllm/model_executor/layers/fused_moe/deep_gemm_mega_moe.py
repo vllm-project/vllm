@@ -23,6 +23,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_ep_group
 from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.prepare_megamoe import (
@@ -219,6 +220,35 @@ MEGA_MOE_FP8_BLOCK_SM90 = replace(
     routed=_FP8_BLOCK_WEIGHT,
     shared=(_FP8_BLOCK_WEIGHT,),
 )
+# NVFP4 weights from `transform_nvfp4_weights_for_sm90_mega_moe`, decoded to BF16.
+MEGA_MOE_NVFP4_SM90 = MegaMoEWeightFormat(
+    name="nvfp4_sm90",
+    mma_type="bf16xnvfp4",
+    kernel="bf16_nvfp4_mega_moe",
+    routed=_NVFP4_WEIGHT,
+    shared=(),
+    hidden_quant=None,
+    activations=frozenset({"situ"}),
+    sm90=True,
+)
+
+
+@dataclass(frozen=True)
+class MegaMoEStagedInputs:
+    """The symmetric buffer's input views for one launch, for a caller that
+    writes them itself in `prepare_megamoe_inputs`' layout and then calls
+    `forward(..., prestaged=True)`.
+
+    `x`: FP8 rows; `x_sf`: their UE8M0 scales per 32 columns, four packed
+    per int32 per 128 columns; `topk_idx`: int64 expert ids, -1 for rows in
+    `is_padding`; `topk_weights`: fp32 weights, 0 for those rows.
+    """
+
+    x: torch.Tensor
+    x_sf: torch.Tensor
+    topk_idx: torch.Tensor
+    topk_weights: torch.Tensor
+    is_padding: torch.Tensor | None
 
 
 def check_deep_gemm_mega_moe_supported(
@@ -239,8 +269,8 @@ def check_deep_gemm_mega_moe_supported(
     if current_platform.is_device_capability(90, device_id=device_id):
         if not (weight_format.sm90 or weight_format == MEGA_MOE_MXFP4):
             raise NotImplementedError(
-                "DeepGEMM MegaMoE on SM90 supports MXFP4 and block-FP8 experts "
-                f"only, not {weight_format.name}."
+                "DeepGEMM MegaMoE on SM90 supports MXFP4, block-FP8 and the "
+                f"SM90 NVFP4 format only, not {weight_format.name}."
             )
     elif not current_platform.is_device_capability_family(100, device_id=device_id):
         raise NotImplementedError("DeepGEMM MegaMoE requires SM90 or SM100 GPUs.")
@@ -408,6 +438,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self._kernel_kwargs = activation.kernel_kwargs()
         self._block_m_from_mean_tokens = self._kernel_takes_block_m_hint()
         self.eplb_state = EplbLayerState()
+        # Routed weights split over the GPU's locality domains (`localize_weights`)
+        self.localized = False
         # Max of w2_input_scale, set after loading.
         self.l2_activation_scale = 1.0
         # Shared-expert shards whose weight / scale loaded since the last SM90
@@ -445,6 +477,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
+
+    @staticmethod
+    def _group() -> GroupCoordinator:
+        return get_ep_group()
 
     @property
     def has_fused_shared_experts(self) -> bool:
@@ -626,6 +662,41 @@ class DeepGemmMegaMoEExperts(nn.Module):
         scale = getattr(self, f"{name}_weight_scale", None)
         return weight if scale is None else (weight, scale)
 
+    def localize_weights(self) -> bool:
+        """Home each routed weight's N slices in the GPU's locality domains
+        (B200: one per die), the domains whose SMs the MegaMoE scheduler gives
+        those N clusters, so that every expert streams from die-local memory.
+
+        Outputs are bitwise unchanged. The weights become `(domains, experts,
+        N / domains, K)`, which neither reloading nor EPLB handles, so callers
+        opt in once loading is done. Returns whether the weights moved.
+        """
+        from vllm.utils.deep_gemm import _import_deep_gemm
+
+        deep_gemm = _import_deep_gemm()
+        fmt = self.weight_format
+        if (
+            self.localized
+            or not hasattr(deep_gemm, "localize")
+            or fmt.uses_nvfp4_api
+            or fmt.routed.scale_group_k is None
+            or self.shared_spec is not None
+            or self.eplb_state.logical_to_physical_map is not None
+        ):
+            return False
+        domains = deep_gemm.get_num_locality_domains()
+        if domains < 2 or not deep_gemm.is_localization_available():
+            return False
+        # The kernel splits N over the domains in whole 2-SM clusters of up to
+        # 256 columns each, else runs one domain
+        params = [self.w13_weight, self.w2_weight]
+        if any(p.shape[-2] % (domains * 2 * 256) for p in params):
+            return False
+        for param in params:
+            param.data = deep_gemm.localize(param.data, dim=-2)
+        self.localized = True
+        return True
+
     @property
     def l1_weights(self) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self._kernel_weights("w13")
@@ -651,6 +722,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         expert_id: int,
         return_success: bool = False,
     ) -> bool | None:
+        if self.localized:
+            raise RuntimeError(f"{self.prefix}: localized weights cannot be reloaded")
         param_prefix = "w2_" if shard_id == "w2" else "w13_"
         if param_prefix not in weight_name:
             return False if return_success else None
@@ -975,7 +1048,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
-        group = get_ep_group().device_group
+        group = self._group().device_group
         key = (
             id(group),
             torch.accelerator.current_device_index(),
@@ -1040,7 +1113,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
         deep_gemm = _import_deep_gemm()
         args = (
-            get_ep_group().world_size,
+            self._group().world_size,
             self.num_experts,
             self.get_symm_buffer().num_max_tokens_per_rank,
             num_tokens,
@@ -1065,6 +1138,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
         )
 
     def get_expert_weights(self) -> list[torch.Tensor]:
+        if self.localized:
+            raise RuntimeError(f"{self.prefix}: EPLB cannot move localized weights")
+
         def _to_eplb_view(name: str, t: torch.Tensor) -> torch.Tensor:
             """Return a (num_local_experts, -1) view with contiguous memory layout."""
             assert t.shape[0] == self.num_local_experts
@@ -1104,7 +1180,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         return extract_layer_index(self.prefix)
 
     def _synchronize_first_launch(self) -> None:
-        ep_group = get_ep_group()
+        ep_group = self._group()
         key = (id(ep_group.cpu_group), torch.accelerator.current_device_index())
         if key in self._synchronized_ep_groups:
             return
@@ -1121,9 +1197,39 @@ class DeepGemmMegaMoEExperts(nn.Module):
             dp_metadata = get_forward_context().dp_metadata
             if dp_metadata is not None:
                 num_dp_tokens = int(dp_metadata.num_tokens_across_dp_cpu.sum())
-                return cdiv(num_dp_tokens, get_ep_group().world_size)
+                return cdiv(num_dp_tokens, self._group().world_size)
         # Warmup: every rank runs the same token counts.
         return num_tokens
+
+    def _padding_mask(self, num_tokens: int) -> torch.Tensor | None:
+        """Rows the launch leaves unrouted (the forward context's padding)."""
+        if not (envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available()):
+            return None
+        is_padding = get_forward_context().is_padding
+        return None if is_padding is None else is_padding[:num_tokens]
+
+    def staged_inputs(self, num_tokens: int) -> MegaMoEStagedInputs | None:
+        """The input views a caller fills to skip `prepare_megamoe_inputs`
+        for a launch of `num_tokens` rows, or None where only that staging
+        applies: other than MXFP8 dispatch, fused shared experts, EPLB or a
+        routing capture."""
+        if (
+            self.weight_format.hidden_quant != kMxfp8Dynamic
+            or self.weight_format.uses_nvfp4_api
+            or self.shared_spec is not None
+            or self.eplb_state.logical_to_physical_map is not None
+            or self.capture_fn is not None
+            or num_tokens > self.max_num_tokens
+        ):
+            return None
+        symm_buffer = self.get_symm_buffer()
+        return MegaMoEStagedInputs(
+            symm_buffer.x[:num_tokens],
+            symm_buffer.x_sf[:num_tokens],
+            symm_buffer.topk_idx[:num_tokens],
+            symm_buffer.topk_weights[:num_tokens],
+            self._padding_mask(num_tokens),
+        )
 
     def forward(
         self,
@@ -1131,6 +1237,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: nn.Module | None = None,
+        prestaged: bool = False,
     ) -> torch.Tensor:
         """Run the routed and shared experts on this rank's tokens.
 
@@ -1141,6 +1248,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
             shared_experts: Unfused shared MLP, run on `hidden_states` and
                 added to the output. Must be `None` when this layer fused the
                 shared expert at construction.
+            prestaged: The caller has written this launch's inputs into
+                `staged_inputs(num_tokens)`; `hidden_states` then only
+                gives the output's shape and is not read, and the routing
+                arguments are not read either.
 
         Returns:
             BF16 `[num_tokens, hidden_size]` routed plus shared expert output.
@@ -1158,12 +1269,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 f"sized for {self.max_num_tokens}."
             )
         self._synchronize_first_launch()
+        if prestaged and self.staged_inputs(num_tokens) is None:
+            raise ValueError(f"{self.prefix} cannot take prestaged inputs")
 
-        is_padding = None
-        if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
-            is_padding = get_forward_context().is_padding
-            if is_padding is not None:
-                is_padding = is_padding[:num_tokens]
+        is_padding = self._padding_mask(num_tokens)
 
         # Capture logical ids; staging maps them to EPLB physical replicas.
         if self.capture_fn is not None:
@@ -1215,7 +1324,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 l2_activation_scale=l2_activation_scale,
                 use_x_scales=True,
             )
-        else:
+        elif not prestaged:
             quantized = fmt.hidden_quant is not None
             prepare_megamoe_inputs(
                 hidden_states,
@@ -1231,6 +1340,14 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 hidden_quant=fmt.hidden_quant,
                 eplb_state=self.eplb_state,
             )
+        if fmt == MEGA_MOE_NVFP4_SM90:
+            del kwargs["activation_clamp"]
+            kwargs.update(
+                l1_global_scales=self.w13_weight_scale_2,
+                l2_global_scales=self.w2_weight_scale_2,
+            )
+        else:
+            kwargs["fast_math"] = self.fast_math
 
         if self.has_fused_shared_experts:
             kwargs["shared_l1_weights"] = self._kernel_weights("shared_l1")
@@ -1244,7 +1361,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
             self.l1_weights,
             self.l2_weights,
             symm_buffer,
-            fast_math=self.fast_math,
             **kwargs,
         )
         if shared_experts is not None:
