@@ -12,6 +12,7 @@ import uuid
 from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import Future
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -49,9 +50,19 @@ _MIN_POLL_S = 20e-6
 _MAX_POLL_S = 200e-6
 # In-flight transfers not finished after this are given up as stuck.
 _STUCK_S = 60
-# Agents and KV cache tensors that abandoned transfers may still use. They
-# outlive their worker, which init failure or shutdown drops.
-_KEPT_ALIVE: list[Any] = []
+
+
+@dataclass(slots=True)
+class _KeptResources:
+    """What abandoned transfers may still use: it outlives the worker, which
+    init failure or shutdown drops."""
+
+    agent: Any
+    kv_tensors: list[torch.Tensor]
+    vram_reg: Any
+
+
+_KEPT_ALIVE: list[_KeptResources] = []
 
 
 class _Xfer:
@@ -403,7 +414,6 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
     def _abandon(self, x: _Xfer, msg: str, cause: Exception | None = None) -> bool:
         """Keep a transfer that may still be in flight, with its handle and
         files, and fail its future."""
-        logger.error("Abandoning a NIXL transfer: %s", msg)
         self._abandoned = True
         for tmp_path, _ in x.publish:
             remove_temp_file(tmp_path)
@@ -466,8 +476,12 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
 
     def shutdown_backend(self) -> None:
         if self._abandoned:
-            logger.warning("Keeping NIXL resources that abandoned transfers may use")
-            _KEPT_ALIVE.append((self._agent, self._kv_tensors, self._vram_reg))
+            if self._agent is not None:
+                logger.warning("Keeping NIXL resources that abandoned transfers use")
+                _KEPT_ALIVE.append(
+                    _KeptResources(self._agent, self._kv_tensors, self._vram_reg)
+                )
+                self._agent = None
             return
         if self._vram_reg is not None:
             try:

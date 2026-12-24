@@ -214,6 +214,12 @@ class _AgentRef:
         self._fake.dropped = True
 
 
+@pytest.fixture(autouse=True)
+def kept_alive(monkeypatch) -> list:
+    monkeypatch.setattr(nixl_worker, "_KEPT_ALIVE", kept := [])
+    return kept
+
+
 @pytest.fixture
 def nixl(monkeypatch) -> FakeNixlAgent:
     fake = FakeNixlAgent()
@@ -419,13 +425,12 @@ def test_init_failure_raises_and_releases_everything(
 
 
 def test_hung_probe_fails_init_and_keeps_what_it_uses(
-    nixl, mapper, kv_caches, tmp_path, monkeypatch
+    nixl, mapper, kv_caches, tmp_path, monkeypatch, kept_alive
 ):
     """A probe transfer that never finishes is abandoned and fails init
     instead of hanging it. The agent and the KV cache stay alive, and the
     KV cache stays registered, because the transfer may still use them."""
     monkeypatch.setattr(nixl_worker, "_STUCK_S", 0.1)
-    monkeypatch.setattr(nixl_worker, "_KEPT_ALIVE", kept := [])
     nixl.hold = True
 
     try:
@@ -433,7 +438,7 @@ def test_hung_probe_fails_init_and_keeps_what_it_uses(
             _make_worker(mapper, kv_caches, tmp_path)
         _wait_until(lambda: not _dispatcher_alive())
         assert [t for t, _ in nixl.regs] == ["VRAM", "FILE"]
-        assert len(kept) == 1
+        assert len(kept_alive) == 1
     finally:
         nixl.complete()
     assert _files_under(tmp_path) == []
@@ -721,12 +726,11 @@ def test_unpollable_or_stuck_store_is_abandoned_without_its_temp_files(
 
 
 def test_failed_deregistration_stops_posting_without_pinning_the_kv_cache(
-    nixl, make_worker, kv_caches, tmp_path, monkeypatch
+    nixl, make_worker, kv_caches, tmp_path, kept_alive
 ):
     """If NIXL cannot close a released transfer's files, its job fails
     (not fatal) and its temp files are removed. No further transfer is
     posted, but the KV cache is not kept alive, as no transfer uses it."""
-    monkeypatch.setattr(nixl_worker, "_KEPT_ALIVE", kept := [])
     w = make_worker(kv_caches)
     ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
     nixl.fail = "deregister"
@@ -740,7 +744,7 @@ def test_failed_deregistration_stops_posting_without_pinning_the_kv_cache(
     with pytest.raises(RuntimeError, match="stopped"):
         next_store.result(timeout=_TIMEOUT_S)
     w.shutdown()
-    assert kept == []
+    assert kept_alive == []
 
 
 def test_short_file_is_removed_even_if_the_release_fails(
