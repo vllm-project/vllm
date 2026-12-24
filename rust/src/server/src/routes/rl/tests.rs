@@ -166,6 +166,57 @@ async fn finish_weight_update_compares_weights_against_baseline() {
     engine_task.abort_and_join().await;
 }
 
+/// The finish operation includes publishing the version, but not the baseline
+/// comparison.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn finish_operation_metrics_exclude_the_baseline_checksums() {
+    let metrics_before = METRICS.render().unwrap();
+    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            for (call, finishing, reply) in [
+                ("finish_weight_update", true, json!([null])),
+                ("step-1", true, json!(null)),
+                ("compute_weight_checksums", false, json!([{"tp0:a": "1"}])),
+            ] {
+                let frames = recv_engine_message(dealer).await;
+                let request: EngineCoreUtilityRequest =
+                    rmp_serde::from_slice(&frames[1]).expect("decode utility request");
+                assert_eq!(request.args[0], Value::from(call));
+                let metrics = METRICS.render().unwrap();
+                let labels = Some("operation=\"finish\"");
+                assert_eq!(
+                    metric_value(
+                        &metrics,
+                        "vllm:rl_weight_update_operations_in_flight",
+                        labels
+                    ),
+                    Some(if finishing { 1.0 } else { 0.0 }),
+                    "{call}"
+                );
+                assert_eq!(
+                    metric_delta(
+                        &metrics_before,
+                        &metrics,
+                        "vllm:rl_weight_update_operation_duration_seconds_count",
+                        labels,
+                    ),
+                    if finishing { 0.0 } else { 1.0 },
+                    "{call}"
+                );
+                let call_id = request.call_id.as_u64().expect("call id");
+                send_outputs(push, utility_outputs(call_id, utility_result_value(reply))).await;
+            }
+        })
+    })
+    .await;
+
+    let body = json!({"weight_version": "step-1", "baseline": {"tp0:a": "1"}});
+    let (status, body) = post_json(&mut app, "/finish_weight_update", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    engine_task.await.expect("mock engine task");
+}
+
 /// Like FastAPI, every body field being optional makes the body optional too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
