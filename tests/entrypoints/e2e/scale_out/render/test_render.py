@@ -199,6 +199,21 @@ async def test_completion_render_basic(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [[9999999], [1, 9999999]])
+async def test_completion_render_rejects_out_of_vocab_token_ids(client, prompt):
+    """User-visible /v1/completions/render must reject out-of-vocab token ids."""
+    response = await client.post(
+        "/v1/completions/render",
+        json={"model": MODEL_NAME, "prompt": prompt},
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["type"] == "BadRequestError"
+    assert "out of vocabulary" in error["message"]
+
+
+@pytest.mark.asyncio
 async def test_chat_completion_render_basic(client):
     """Test basic chat completion render endpoint."""
     # Make request to render endpoint
