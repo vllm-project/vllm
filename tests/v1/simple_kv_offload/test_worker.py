@@ -22,6 +22,7 @@ from vllm.platforms import current_platform
 if not current_platform.is_cuda_alike():
     pytest.skip("Requires CUDA or ROCm", allow_module_level=True)
 
+from tests.utils import create_new_process_for_each_test
 from tests.v1.attention.utils import dense_kv_cache_tensor
 from tests.v1.core.utils import (
     new_kv_cache_layer,
@@ -856,6 +857,12 @@ _LARGE_PAGE_SPEC = AttentionSpec(
 )
 
 
+@pytest.mark.skipif(
+    torch.cuda.memory.get_allocator_backend() != "native",
+    reason="needs the native CUDA or ROCm allocator",
+)
+# A fresh allocator: blocks left by earlier tests could split the segment.
+@create_new_process_for_each_test("spawn")
 def test_cpu_caches_round_trip_with_expandable_segments():
     """The KV cache sits in an expandable segment that maps and unmaps pages
     after it between store and load. The copies use virtual addresses, so the
@@ -867,7 +874,7 @@ def test_cpu_caches_round_trip_with_expandable_segments():
     set_alloc_conf(with_conf_flag(saved_conf, EXPANDABLE_SEGMENTS, True))
     worker = caches = raw = expected = None
     try:
-        if expandable_segments_enabled() is False:
+        if expandable_segments_enabled() is not True:
             pytest.skip("expandable_segments is not supported here")
         config, caches = _allocate(
             [f"layer.{i}" for i in range(num_layers)], num_blocks, _LARGE_PAGE_SPEC
@@ -909,19 +916,21 @@ def test_cpu_caches_round_trip_with_expandable_segments():
         _launch_and_wait(worker._backend, blocks, is_store=False)
         assert torch.equal(raw.cpu(), expected), "loaded bytes differ from stored"
     finally:
-        # shutdown() also unregisters the pinned host ranges, so a later
-        # test's registration can reuse those addresses.
-        if worker is not None:
-            worker.shutdown()
-        # Free the cache's pages while expandable_segments is still on, so the
-        # next test starts with no expandable segment left in the allocator.
-        del worker, caches, raw, expected
-        torch.accelerator.synchronize()
-        torch.accelerator.empty_cache()
-        set_alloc_conf(
-            with_conf_flag(
-                saved_conf,
-                EXPANDABLE_SEGMENTS,
-                conf_flag_enabled(saved_conf, EXPANDABLE_SEGMENTS),
+        try:
+            # shutdown() also unregisters the pinned host ranges, so a later
+            # test's registration can reuse those addresses.
+            if worker is not None:
+                worker.shutdown()
+            # Free the cache's pages while expandable_segments is still on, so
+            # the next test starts with no expandable segment in the allocator.
+            del worker, caches, raw, expected
+            torch.accelerator.synchronize()
+            torch.accelerator.empty_cache()
+        finally:
+            set_alloc_conf(
+                with_conf_flag(
+                    saved_conf,
+                    EXPANDABLE_SEGMENTS,
+                    conf_flag_enabled(saved_conf, EXPANDABLE_SEGMENTS),
+                )
             )
-        )

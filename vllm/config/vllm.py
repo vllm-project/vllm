@@ -1571,7 +1571,9 @@ class VllmConfig:
             "unset expandable_segments:True or enable the cumem allocator "
             "(sleep mode does this automatically and also "
             "routes KV allocations through CuMemAllocator's pool, where "
-            "expandable_segments is automatically disabled)."
+            "expandable_segments is automatically disabled). For CPU KV "
+            "offloading, the built-in SimpleCPUOffloadConnector works with "
+            "expandable_segments."
         )
 
     def _verify_sampling_replay_config(self) -> None:

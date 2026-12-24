@@ -807,8 +807,9 @@ values of its `kv_offload_backend` extra config (`cpu` and `disk`): it copies
 blocks by the KV tensors' virtual addresses and pins only host memory.
 
 `--kv-offloading-backend native` selects `SimpleCPUOffloadConnector` only when
-`VLLM_USE_SIMPLE_KV_OFFLOAD=1` is set. Without it, `native` selects
-`OffloadingConnector`, which is still rejected. For example:
+`--kv-offloading-size` is given and `VLLM_USE_SIMPLE_KV_OFFLOAD=1` is set.
+Without the variable, `native` selects `OffloadingConnector`, which is still
+rejected. For example:
 
 ```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VLLM_USE_SIMPLE_KV_OFFLOAD=1 vllm serve <model> --kv-offloading-backend native --kv-offloading-size 8
