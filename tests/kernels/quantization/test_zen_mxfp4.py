@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from tests.kernels.moe.test_cpu_fused_moe import _make_moe_config
+from tests.kernels.zentorch_utils import flush_zentorch_weight_caches
 from vllm.model_executor.kernels.linear import (
     _POSSIBLE_MXFP4_KERNELS,
     _check_activation_fallback,
@@ -47,6 +48,11 @@ if not current_platform.is_cpu():
     pytest.skip("skipping CPU-only tests", allow_module_level=True)
 
 N, K = 64, 256
+
+
+@pytest.fixture(autouse=True)
+def _fresh_zentorch_weight_caches():
+    flush_zentorch_weight_caches()
 
 
 def _random_codes(*shape: int) -> torch.Tensor:
