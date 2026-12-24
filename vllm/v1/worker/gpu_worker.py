@@ -2087,7 +2087,9 @@ class Worker(WorkerBase):
 
         # has_kv_transfer_group can be None during interpreter shutdown.
         if ensure_kv_transfer_shutdown is not None:
-            ensure_kv_transfer_shutdown()
+            ensure_kv_transfer_shutdown(
+                getattr(model_runner, "extensible_kv_cache", None)
+            )
         if ensure_ec_transfer_shutdown is not None:
             ensure_ec_transfer_shutdown()
         if self.profiler is not None:
