@@ -634,6 +634,17 @@ def test_kvcr_tier_serves_primary_pin_request(
     assert list(tier.get_finished_jobs()) == [JobResult(11, True)]
 
 
+def test_kvcr_enable_telemetry_rejects_a_string(monkeypatch):
+    with pytest.raises(ValueError, match="enable_telemetry must be a boolean"):
+        KVCRSecondaryTierManager.build_metric_definitions({"enable_telemetry": "false"})
+    with pytest.raises(ValueError, match="enable_telemetry must be a boolean"):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            enable_telemetry="false",  # type: ignore[arg-type]
+        )
+
+
 @pytest.mark.parametrize(
     ("metric_name", "labelnames", "labels", "value"),
     [
