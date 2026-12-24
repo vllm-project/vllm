@@ -1063,8 +1063,8 @@ async fn streams_thinking_and_tools_in_order_with_named_events() {
     assert_eq!(payloads[0]["message"]["stop_reason"], json!(null));
     assert_eq!(payloads[0]["message"]["content"], json!([]));
     assert_eq!(
-        payloads[0]["message"]["usage"]["output_tokens_details"],
-        json!({"thinking_tokens": 0})
+        payloads[0]["message"]["usage"].get("output_tokens_details"),
+        None
     );
     let signature = payloads
         .iter()

@@ -102,6 +102,8 @@ class _CountTokensChatRequest(ChatCompletionRequest):
 
 def _build_anthropic_usage(
     usage: UsageInfo | None,
+    *,
+    include_output_details: bool = True,
 ) -> AnthropicUsage:
     """Build an AnthropicUsage from UsageInfo.
 
@@ -138,7 +140,10 @@ def _build_anthropic_usage(
 
         kwargs["input_tokens"] = max(0, input_tokens)
 
-        if (output_details := usage.completion_tokens_details) is not None:
+        if (
+            include_output_details
+            and (output_details := usage.completion_tokens_details) is not None
+        ):
             kwargs["output_tokens_details"] = AnthropicOutputTokensDetails(
                 thinking_tokens=output_details.reasoning_tokens
             )
@@ -1146,7 +1151,9 @@ class AnthropicServingMessages(OpenAIServingChat):
                             model=origin_chunk.model,
                             stop_reason=None,
                             stop_sequence=None,
-                            usage=_build_anthropic_usage(origin_chunk.usage),
+                            usage=_build_anthropic_usage(
+                                origin_chunk.usage, include_output_details=False
+                            ),
                         ),
                     )
                     first_item = False

@@ -67,7 +67,7 @@ async fn stream_events(
                         prompt_cache_usage,
                     },
                     options.enable_prompt_tokens_details,
-                    count_reasoning_tokens.then_some(0),
+                    None,
                 );
                 y.yield_ok(MessageStreamEvent::MessageStart {
                     message: Box::new(MessagesResponse {
