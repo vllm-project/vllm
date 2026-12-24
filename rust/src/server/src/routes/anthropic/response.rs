@@ -64,7 +64,7 @@ pub(super) fn convert_output_blocks(
     let mut content = Vec::with_capacity(blocks.len());
     while let Some(block) = blocks.next() {
         content.push(match block {
-            AssistantContentBlock::Text { text } => OutputContentBlock::Text { text },
+            AssistantContentBlock::Text { text, .. } => OutputContentBlock::Text { text },
             AssistantContentBlock::Reasoning { text } => OutputContentBlock::Thinking {
                 thinking: text,
                 signature: thinking_signature(),
