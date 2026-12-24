@@ -23,6 +23,26 @@ flowchart LR
     CPU <--> SN["..."]
 ```
 
+## Loading a prefix from CPU and another connector
+
+For full-attention models, `OffloadingConnector` with `CPUOffloadingSpec` can
+share a load with another range-capable connector. Enable
+[piecewise prefix loading](disagg_prefill.md#piecewise-prefix-loading-with-multiconnector)
+by setting `"load_policy": "range_aware"` in the parent `MultiConnector`'s
+`kv_connector_extra_config`. List `OffloadingConnector` first to prefer the CPU
+cache.
+
+For example, suppose the GPU already holds blocks 0–1, the CPU cache covers
+blocks 0–7, and the next connector can supply blocks 0–9. The CPU restores
+blocks 2–7 and the next connector loads blocks 8–9. Both transfers use the
+same GPU block table. With asynchronous loads, decoding waits for both.
+
+Both connectors must support range loading and agree on synchronous or
+asynchronous loading. Leave `sync_load_budget_bytes` at its default of `0`
+when pairing CPU offload with an asynchronous source. If the two sources
+cannot share the load, `range_aware` selects the longest single-source hit.
+Without `load_policy`, the first connector with a hit serves the load.
+
 ## Per-request load control
 
 Individual requests can cap how many tokens are loaded from offloaded storage

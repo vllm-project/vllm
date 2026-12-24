@@ -482,6 +482,8 @@ class RequestOffloadState:
     # The last walk's full-attention hit boundary, so a refused commit can
     # still pin the junction for the recompute.
     junction_boundary: int | None = None
+    # An earlier connector may cover tokens between the GPU hit and this load.
+    load_start_token: int | None = None
     # Loaded attention keys cover their token positions. Recurrent state
     # supports the whole reused external prefix.
     load_key_ranges: list[tuple[int, int, OffloadKey]] = field(default_factory=list)

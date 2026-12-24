@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorTransferResults,
+    KVLoadRange,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -48,6 +49,7 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -227,6 +229,33 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(
             request, blocks, num_external_tokens
+        )
+
+    @cached_property
+    def supports_load_range(self) -> bool:
+        from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+        if self.connector_scheduler is None:
+            return False
+        groups = self.scheduler.config.kv_group_configs
+        extra = self._kv_transfer_config.kv_connector_extra_config
+        return (
+            OffloadingSpecFactory.get_spec_cls(extra) is CPUOffloadingSpec
+            and len(groups) == len(self._kv_cache_config.kv_cache_groups)
+            and all(g.manager_cls is FullAttentionManager for g in groups)
+        )
+
+    def update_state_after_alloc_for_range(
+        self, request: Request, blocks: KVCacheBlocks, load_range: KVLoadRange
+    ) -> None:
+        # The CPU worker can skip blocks within a chunk, so scheduler block
+        # alignment suffices even with multiple GPU blocks per CPU chunk.
+        assert self.supports_load_range and not load_range.window_group_ids
+        self.scheduler.update_state_after_alloc(
+            request,
+            blocks,
+            load_range.num_tokens,
+            load_start_token=load_range.start_token,
         )
 
     def build_connector_meta(
