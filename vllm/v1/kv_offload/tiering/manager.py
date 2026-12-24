@@ -1113,12 +1113,12 @@ class TieringOffloadingManager(OffloadingManager):
         self._maybe_process_finished_jobs()
         req_id = req_context.req_id
         state = self._get_req_state(req_context)
-        if not keys:
-            self._release_plan(req_id)
-            return None
         # Deduplicate once, retaining each key's position for promotion.
         position_of = key_positions(keys, positions)
         wanted = position_of.keys()
+        if not wanted or len(wanted) > self.primary_tier._num_chunks:
+            self._release_plan(req_id)
+            return None
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
         # A key the re-commit dropped needs no protection or promotion.
