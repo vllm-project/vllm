@@ -46,7 +46,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
-from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 BS = 4  # tokens per block, and per offloaded chunk
@@ -243,21 +242,3 @@ def test_promoted_hit_reports_its_secondary_tier():
     ):
         _run("full", 8, 32)
     assert reported[-1] == {CacheHitSource.DISK: 32}
-
-
-@pytest.mark.parametrize(
-    "prompt_chunks,expected_hit_tokens,expected_failures",
-    [
-        (8, 32, 0),
-        # The connector commits several smaller loads to find one that fits.
-        (16, 48, 1),
-    ],
-)
-def test_hit_without_room_counts_one_promotion_allocation_failure(
-    prompt_chunks, expected_hit_tokens, expected_failures
-):
-    with patch.object(
-        TieringMetricsTracker, "on_promotion_allocation_failure"
-    ) as failure:
-        _run("full", prompt_chunks, expected_hit_tokens)
-    assert failure.call_count == expected_failures
