@@ -161,10 +161,12 @@ the top level. Streaming responses include it in the final response carried by
 the `response.completed` or `response.incomplete` event; intermediate events do
 not include metrics.
 
-Metrics are omitted for Responses requests that perform multiple
+Timing metrics are omitted for Responses requests that perform multiple
 model-generation turns, such as built-in tool-call workflows, because the
 response retains timing data for only one generation turn while token usage is
-accumulated across all turns.
+accumulated across all turns. Speculative decoding acceptance metrics are
+additive, so for these requests they are summed across all turns and `metrics`
+carries only `speculative_decoding`.
 
 ## Relationship to Prometheus Metrics
 
