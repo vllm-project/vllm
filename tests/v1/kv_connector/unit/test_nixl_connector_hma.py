@@ -646,6 +646,29 @@ def test_full_local_hit_is_not_awaited_by_the_scheduler():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
+    "local,remote,per_block,remote_per_block,end,expected",
+    [
+        # Prefix hit on decode, no token limit.
+        ([9, 4], [6, 5, 8], 1, 1, None, ([9, 4], [5, 8], 0, 2)),
+        # Different tail padding and a shorter remote sliding window.
+        ([9, 4, 7, 3], [6], 4, 1, 3, ([7], [6], 2, 3)),
+        ([9, 4], [6, 5, 8, 2], 2, 4, 1, ([9], [6], 0, 1)),
+        # A fully cached group must not pull any remote blocks.
+        ([], [6, 5], 4, 2, 3, ([], [], 0, 0)),
+        ([9, 4], [], 2, 1, 2, ([], [], 2, 2)),
+    ],
+)
+def test_pair_contiguous_blocks(
+    local, remote, per_block, remote_per_block, end, expected
+):
+    ours, theirs, covered = bw._pair_contiguous_blocks(
+        np.asarray(local), remote, per_block, remote_per_block, end
+    )
+    assert (ours, theirs, covered.start, covered.stop) == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
     "local_ids,remote_ids,remote_rank,local_dcp_size,local_dcp_rank,"
     "remote_dcp_size,local_num_computed_blocks,expected_local,expected_remote",
     [

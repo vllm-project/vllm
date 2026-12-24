@@ -129,6 +129,31 @@ _INVALID_PEER_MAX_BACKOFF_S = 60.0
 _MAX_HYBRID_BLOCK_SPLIT = 128
 
 
+def _pair_contiguous_blocks(
+    local: np.ndarray,
+    remote: Sequence[int],
+    per_block: int,
+    remote_per_block: int,
+    end: int | None,
+) -> tuple[list[int], list[int], range]:
+    """Pair unsharded transfer blocks by their common suffix."""
+    # Each side pads the final logical block independently. After trimming
+    # both tails, the last valid position is the same on both sides.
+    local_stop, remote_stop = len(local), len(remote)
+    if end is not None:
+        local_pad = round_up(end, per_block) - end
+        remote_pad = round_up(end, remote_per_block) - end
+        local_stop = max(0, local_stop - local_pad)
+        remote_stop = max(0, remote_stop - remote_pad)
+    count = min(local_stop, remote_stop)
+    start = local_stop - count
+    return (
+        local[start:local_stop].tolist(),
+        list(remote[remote_stop - count : remote_stop]),
+        range(start, local_stop),
+    )
+
+
 def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
     """Sort transfer regions in model-layer order, then by cache name."""
     return tuple(
@@ -2943,32 +2968,30 @@ class NixlBaseConnectorWorker:
             remote_group
         ]
         local = expand_block_ids(local_block_ids, ratio)
-        remote = np.asarray(remote_block_ids, dtype=np.int64)
         end = None
         if num_tokens is not None:
             end = cdiv(num_tokens, remote_info.remote_block_size)
         if num_computed_blocks is None:
-            remote_dcp_size, remote_dcp_rank = 1, 0
-            positions = np.arange(-len(local), 0) + round_up(end or 0, per_block)
-            remote_positions = np.arange(-len(remote), 0) + round_up(
-                end or 0, remote_per_block
+            return _pair_contiguous_blocks(
+                local, remote_block_ids, per_block, remote_per_block, end
             )
-        else:
-            remote_dcp_size = remote_info.remote_dcp_size
-            remote_dcp_rank = remote_rank % remote_dcp_size
-            positions = transfer_block_positions(
-                len(local),
-                per_block,
-                dcp_size=self.dcp_size,
-                dcp_rank=self.dcp_rank,
-                num_computed_blocks=num_computed_blocks,
-            )
-            remote_positions = transfer_block_positions(
-                len(remote),
-                remote_per_block,
-                dcp_size=remote_dcp_size,
-                dcp_rank=remote_dcp_rank,
-            )
+
+        remote = np.asarray(remote_block_ids, dtype=np.int64)
+        remote_dcp_size = remote_info.remote_dcp_size
+        remote_dcp_rank = remote_rank % remote_dcp_size
+        positions = transfer_block_positions(
+            len(local),
+            per_block,
+            dcp_size=self.dcp_size,
+            dcp_rank=self.dcp_rank,
+            num_computed_blocks=num_computed_blocks,
+        )
+        remote_positions = transfer_block_positions(
+            len(remote),
+            remote_per_block,
+            dcp_size=remote_dcp_size,
+            dcp_rank=remote_dcp_rank,
+        )
         # Ours that the remote rank holds too, and its own, within the request.
         wanted = positions // per_block % remote_dcp_size == remote_dcp_rank
         available = np.ones(len(remote), dtype=bool)
