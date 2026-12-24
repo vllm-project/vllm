@@ -21,7 +21,7 @@ from vllm.models.deepseek_v32.amd.mtp import (
     DeepseekV32MultiTokenPredictor,
     DeepseekV32MultiTokenPredictorLayer,
 )
-from vllm.models.deepseek_v32.common.kernels import fused_eh_norm
+from vllm.models.common.ops.fused_eh_norm import fused_eh_norm
 from vllm.models.glm_loop.common.mrope import GlmLoopTextMRoPE
 from vllm.models.glm_loop.common.mxfp8 import remap_mxfp8_scales
 from vllm.platforms import current_platform

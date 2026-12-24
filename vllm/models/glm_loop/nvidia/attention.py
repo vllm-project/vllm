@@ -30,8 +30,8 @@ from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
-    DeepGemmFp8BlockScaledMMKernel,
+from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
+    DeepGemmFp8BlockLinearKernel,
 )
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -120,7 +120,7 @@ def _prequantized_kernel(layer: torch.nn.Module) -> Any:
     """The layer's DeepGEMM kernel if it takes packed-UE8M0 FP8 input as is."""
     kernel = getattr(getattr(layer, "quant_method", None), "fp8_linear", None)
     if (
-        isinstance(kernel, DeepGemmFp8BlockScaledMMKernel)
+        isinstance(kernel, DeepGemmFp8BlockLinearKernel)
         and kernel.is_deep_gemm_supported
         and kernel.use_deep_gemm_e8m0
         and kernel.apply_input_quant

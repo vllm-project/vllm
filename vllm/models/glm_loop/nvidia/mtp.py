@@ -18,7 +18,7 @@ from vllm.model_executor.layers.fused_embed_norm import fused_embed_eh_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.deepseek_mtp import SharedHead
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
-from vllm.models.deepseek_v32.common.kernels import fused_eh_norm
+from vllm.models.common.ops.fused_eh_norm import fused_eh_norm
 from vllm.models.deepseek_v32.nvidia.mtp import (
     DeepseekV32MTP,
     DeepseekV32MultiTokenPredictor,
