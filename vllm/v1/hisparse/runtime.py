@@ -342,17 +342,59 @@ def drop_hisparse_host_pool(vllm_config: VllmConfig) -> None:
     _host_pools.pop(vllm_config.instance_id, None)
 
 
+def hisparse_host_pool_offloaded(vllm_config: VllmConfig) -> bool:
+    """Whether a KV offloading connector with P2P manages the
+    HiSparse host pool, so the scheduler maps it."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is None:
+        return False
+    pending = [
+        (kv_transfer_config.kv_connector, kv_transfer_config.kv_connector_extra_config)
+    ]
+    while pending:
+        connector, extra_config = pending.pop()
+        extra_config = extra_config or {}
+        if connector == "MultiConnector":
+            pending.extend(
+                (child.get("kv_connector"), child.get("kv_connector_extra_config"))
+                for child in extra_config.get("connectors", [])
+            )
+        elif (
+            connector == "OffloadingConnector"
+            and extra_config.get("spec_name") == "TieringOffloadingSpec"
+            and any(
+                t.get("type") == "p2p"
+                for t in extra_config.get("secondary_tiers") or ()
+            )
+        ):
+            return True
+    return False
+
+
 def use_shared_hisparse_host_pool(vllm_config: VllmConfig) -> bool:
-    """Whether replicated MLA host KV can share one mmap per node."""
+    """Whether host KV is one mmap per node: shared by replicated MLA TP
+    ranks, or mapped by the scheduler when offloading tiers manage it."""
     parallel = vllm_config.parallel_config
-    return (
+    if not (
         get_hisparse_backend().supports_shared_host_pool
-        and parallel.tensor_parallel_size > 1
         and parallel.pipeline_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
         and parallel.world_size == parallel.tensor_parallel_size
-        and parallel.distributed_executor_backend == "mp"
+        and (parallel.world_size == 1 or parallel.distributed_executor_backend == "mp")
+    ):
+        return False
+    return parallel.tensor_parallel_size > 1 or hisparse_host_pool_offloaded(
+        vllm_config
+    )
+
+
+def hisparse_host_region_id(vllm_config: VllmConfig, leader_rank: int) -> str:
+    """Names the shared host pool of the node whose first TP rank is
+    `leader_rank`."""
+    return (
+        f"hisparse_{vllm_config.instance_id}_"
+        f"dp{vllm_config.parallel_config.data_parallel_index}_tp{leader_rank}"
     )
 
 
@@ -393,10 +435,8 @@ def allocate_hisparse_host_pools(
     tp_group = get_tp_group()
     local_world_size = vllm_config.parallel_config.local_world_size
     region = SharedOffloadRegion(
-        engine_id=(
-            f"hisparse_{vllm_config.instance_id}_"
-            f"dp{vllm_config.parallel_config.data_parallel_index}_"
-            f"tp{get_hisparse_host_leader_rank(vllm_config)}"
+        engine_id=hisparse_host_region_id(
+            vllm_config, get_hisparse_host_leader_rank(vllm_config)
         ),
         num_chunks=1,
         rank=0,
@@ -405,8 +445,10 @@ def allocate_hisparse_host_pools(
         barrier=tp_group.barrier,
         creator_memory_check=check_hisparse_host_memory,
         populate_shard=(tp_group.rank_in_group % local_world_size, local_world_size),
+        # The scheduler maps an offloaded pool last, and unlinks it.
         unlink_owner=(
-            tp_group.rank_in_group == get_hisparse_host_leader_rank(vllm_config)
+            not hisparse_host_pool_offloaded(vllm_config)
+            and tp_group.rank_in_group == get_hisparse_host_leader_rank(vllm_config)
         ),
         num_segments=REGION_SEGMENTS,
     )

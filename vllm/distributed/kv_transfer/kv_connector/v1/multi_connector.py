@@ -1134,6 +1134,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def has_pending_block_frees(self) -> bool:
         return any(c.has_pending_block_frees() for c in self._connectors)
 
+    def prepare_prefix_cache_reset(self) -> None:
+        for c in self._connectors:
+            c.prepare_prefix_cache_reset()
+
+    def set_wakeup_callback(self, callback: Callable[[], None]) -> None:
+        for c in self._connectors:
+            c.set_wakeup_callback(callback)
+
     def has_pending_push_work(self) -> bool:
         return any(c.has_pending_push_work() for c in self._connectors)
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import cached_property
 from typing import Any
 
@@ -48,6 +48,7 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -100,6 +101,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
         offloading_config = build_offloading_config(vllm_config, kv_cache_config)
         self._canonical_layout = offloading_config.canonical_layout
+        self._shares_hisparse_host = offloading_config.host_pool is not None
         validate_extra_config(offloading_config)
         spec = OffloadingSpecFactory.create_spec(offloading_config)
 
@@ -235,6 +237,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
 
+    def prepare_prefix_cache_reset(self) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.prepare_prefix_cache_reset()
+
+    def set_wakeup_callback(self, callback: Callable[[], None]) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.set_wakeup_callback(callback)
+
     def has_pending_push_work(self) -> bool:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.has_pending_push_work()
@@ -281,6 +291,15 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         self._kv_cache_manager = kv_cache_manager
         if self.connector_scheduler is not None:
             self.connector_scheduler.bind_core_block_ids(kv_cache_manager.get_block_ids)
+            if self._shares_hisparse_host:
+                self.connector_scheduler.attach_hisparse_host(
+                    get_hisparse_coordinator(
+                        kv_cache_manager,
+                        num_reprefillable_tokens=(
+                            self._vllm_config.num_reprefillable_tokens
+                        ),
+                    )
+                )
 
             def cached_block_ids(
                 block_hash: BlockHash, group_ids: list[int]

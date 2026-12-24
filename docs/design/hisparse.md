@@ -286,6 +286,23 @@ prefix extends beyond the device indexer prefix, the scheduler asks
 host prefix boundary. If that suffix is unavailable, all groups fall back to
 the shorter prefix they share.
 
+### Sharing the host pool over P2P
+
+Configure `HiSparseConnector` with `host_pool_gib` and `OffloadingConnector`
+with `spec_name: "TieringOffloadingSpec"`, `cpu_bytes_to_use`, and
+`secondary_tiers: [{"type": "p2p"}]` under
+`MultiConnector`. P2P transfers indexer blocks and the corresponding host
+pages together. Each engine needs a shared MLA host pool on one node,
+one block per chunk, and only P2P secondary tiers. Peers must agree on
+the page size of each layer. Their pool capacities may differ.
+
+Host pages are served and restored on the scheduler thread. An idle engine
+does not keep stepping: the tier-poll thread wakes it when a peer's request
+or a restore needs a step. A restored block stays pinned until its request
+computes past it or is freed, and a prefix-cache reset with
+`reset_connector=True` first drains P2P transfers and releases the host
+blocks they hold.
+
 ## Write-back transaction
 
 A device page cannot be released until its write-back has completed.

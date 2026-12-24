@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, NamedTuple
 
 
 def check_bool_option(key: str, value: Any) -> bool:
@@ -129,6 +129,34 @@ class OffloadingParallelConfig:
     per_rank_engine: bool = False
 
 
+class HostLayer(NamedTuple):
+    address: int
+    stride: int
+    page_bytes: int
+    num_blocks: int
+
+
+@dataclass(frozen=True, slots=True)
+class OffloadingHostPoolConfig:
+    """A host pool owned outside the offloading connector (the HiSparse host
+    pool) that serves as the primary tier of one cache group's blocks.
+
+    Every rank and the scheduler map it as one shared region. Block `b`'s
+    bytes are the concatenation of its page in each segment, the segment
+    `(offset, stride, nbytes)` placing it at `offset + b * stride`.
+    """
+
+    # SharedOffloadRegion engine id of the mapping.
+    region_id: str
+    # Original KVCacheConfig group index of the blocks in the pool.
+    group_id: int
+    tokens_per_block: int
+    num_blocks: int
+    # Bytes of the mapping.
+    total_bytes: int
+    segments: tuple[tuple[int, int, int], ...]
+
+
 @dataclass(frozen=True, slots=True)
 class OffloadingConfig:
     groups: tuple[OffloadingGroupConfig, ...]
@@ -156,6 +184,9 @@ class OffloadingConfig:
     canonical_layout: bool = False
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None
+    # Set when a host pool is the primary tier of one group (HiSparse source
+    # pages); that group is not in ``groups``, which the workers transfer.
+    host_pool: OffloadingHostPoolConfig | None = None
     # Identical GQA head copies per shard in a certified canonical TP layout.
     canonical_kv_replicas: int = 1
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.

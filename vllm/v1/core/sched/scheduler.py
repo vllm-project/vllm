@@ -3843,6 +3843,8 @@ class Scheduler(SchedulerInterface):
                 request = self.running.pop()
                 self._preempt_request(request, timestamp, drop_stale_output=True)
 
+        if reset_connector and self.connector is not None:
+            self.connector.prepare_prefix_cache_reset()
         reset_successful = self.kv_cache_manager.reset_prefix_cache()
         if reset_running_requests and not reset_successful:
             raise RuntimeError(

@@ -248,6 +248,7 @@ def _mp_hisparse_allocate_and_hold(
             parallel_config=SimpleNamespace(
                 data_parallel_index=0, local_world_size=local_world_size
             ),
+            kv_transfer_config=None,
         )
         _, region = runtime.allocate_hisparse_host_pools(
             config, [PAGE_SIZE], 4, PAGE_SIZE

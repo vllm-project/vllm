@@ -1472,6 +1472,8 @@ class EngineCoreProc(EngineCore):
                 executor_fail_callback,
                 internal_dp_balancing,
             )
+            if (kv_connector := self.scheduler.get_kv_connector()) is not None:
+                kv_connector.set_wakeup_callback(self._wake_busy_loop)
 
             # Initialize fault tolerance settings.
             self.enable_fault_tolerance = (
@@ -1912,6 +1914,10 @@ class EngineCoreProc(EngineCore):
                 *counts, kv_cache_usage=self.scheduler.get_kv_cache_usage()
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
+
+    def _wake_busy_loop(self) -> None:
+        """Thread-safe: make a busy loop blocked on input re-check for work."""
+        self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""

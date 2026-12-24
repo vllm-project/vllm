@@ -29,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiCo
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.hisparse import runtime as runtime_module
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
@@ -73,6 +74,44 @@ def test_cache_manager_binding_preserves_hisparse_and_legacy_pool_hooks(
     assert hisparse.connector_scheduler.coordinator is get_hisparse_coordinator(manager)
     assert isinstance(legacy.bind_gpu_block_pool, MagicMock)
     legacy.bind_gpu_block_pool.assert_called_once_with(manager.block_pool)
+
+
+@pytest.mark.parametrize("offloading_first", [False, True])
+def test_hisparse_coordinator_does_not_depend_on_binding_order(offloading_first):
+    """Whichever connector binds first builds the coordinator from the config."""
+    from math import lcm
+
+    from tests.v1.core.test_prefix_caching import make_hisparse_kv_cache_config
+
+    vllm_config = SimpleNamespace(num_reprefillable_tokens=1)
+    hisparse = object.__new__(HiSparseConnector)
+    hisparse._role = KVConnectorRole.SCHEDULER
+    hisparse._vllm_config = vllm_config
+    hisparse.connector_scheduler = HiSparseConnectorScheduler(async_speculative=False)
+    offloading = object.__new__(OffloadingConnector)
+    offloading._vllm_config = vllm_config
+    offloading._shares_hisparse_host = True
+    offloading.connector_scheduler = MagicMock()
+    connector = object.__new__(MultiConnector)
+    connector._connectors = (
+        [offloading, hisparse] if offloading_first else [hisparse, offloading]
+    )
+    kv_cache_config = make_hisparse_kv_cache_config(16, 16)
+    block_size = lcm(*(g.block_size for g in kv_cache_config.kv_cache_groups))
+    manager = KVCacheManager(
+        kv_cache_config,
+        max_model_len=128,
+        scheduler_block_size=block_size,
+        hash_block_size=block_size,
+    )
+
+    connector.bind_kv_cache_manager(manager)
+
+    coordinator = hisparse.connector_scheduler.coordinator
+    offloading.connector_scheduler.attach_hisparse_host.assert_called_once_with(
+        coordinator
+    )
+    assert coordinator.num_reprefillable_tokens == 1
 
 
 @pytest.mark.parametrize(("use_mla", "layout"), [(True, "BLHNC"), (False, "BLNHC")])

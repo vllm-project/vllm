@@ -424,56 +424,28 @@ def _multi_tier_manager(primary, tier_cls, second_cls, manager_lock, **kwargs):
     )
 
 
-def test_multi_tier_manager_keeps_the_engine_stepping_while_idle(manager_lock):
-    """With more than one secondary tier, a polled tier must keep the engine
-    stepping even when idle.
-
-    A tier-poll round can serve a peer whose claim promotes a chunk out of
-    another secondary tier. poll_tiers() never flushes promotions and only a
-    scheduler step collects their completions, so if the engine parked it would
-    never take that step and the load would strand. has_pending_work() is
-    consulted before the park, so it must stay True here.
-    """
+@pytest.mark.parametrize("second_cls", [_HitTier, _FakeTier])
+def test_idle_multi_tier_manager_lets_the_engine_idle(manager_lock, second_cls):
+    """A polled tier's serve can promote out of another secondary tier, but
+    the round that does wakes the engine for it, so an idle one need not
+    keep stepping."""
     num_chunks = 8
     primary = CPUPrimaryTierOffloadingManager(
         num_chunks=num_chunks,
         mmap_region=_mock_mmap_region(num_chunks),
     )
-    manager = _multi_tier_manager(primary, _FakeTier, _HitTier, manager_lock)
+    manager = _multi_tier_manager(primary, _FakeTier, second_cls, manager_lock)
     try:
         assert manager._tier_poll_thread is not None
-        assert manager.has_pending_work() is True
-    finally:
-        manager.shutdown()
-
-
-def test_two_polled_tiers_keep_the_engine_stepping_while_idle(manager_lock):
-    """Two polled tiers strand the same way as one polled plus one unpolled.
-
-    A serve on the first can promote out of the second, and poll_tiers() never
-    flushes it, so the keep-alive cannot key on the promoted tier being
-    unpolled.
-    """
-    num_chunks = 8
-    primary = CPUPrimaryTierOffloadingManager(
-        num_chunks=num_chunks,
-        mmap_region=_mock_mmap_region(num_chunks),
-    )
-    manager = _multi_tier_manager(primary, _FakeTier, _FakeTier, manager_lock)
-    try:
-        assert manager._tier_poll_thread is not None
-        assert manager.has_pending_work() is True
+        assert manager.has_pending_work() is False
     finally:
         manager.shutdown()
 
 
 def test_off_thread_promotion_is_flushed_by_the_next_step(manager_lock):
-    """An off-thread serve queues a promotion that only a step submits.
-
-    Shows the queue actually fills from the control thread, which is why a
-    multi-tier manager must keep the engine stepping (see
-    test_multi_tier_manager_keeps_the_engine_stepping_while_idle).
-    """
+    """An off-thread serve queues a promotion that only a step submits, so
+    the round wakes the engine and the manager reports work until a step
+    has submitted it."""
     num_chunks = 8
     primary = CPUPrimaryTierOffloadingManager(
         num_chunks=num_chunks,
@@ -481,11 +453,14 @@ def test_off_thread_promotion_is_flushed_by_the_next_step(manager_lock):
     )
     manager = _multi_tier_manager(primary, _PromotingTier, _HitTier, manager_lock)
     tier = manager.secondary_tiers[0]
+    woken = threading.Event()
+    manager.set_wakeup_callback(woken.set)
     try:
         assert tier.promoted.wait(_SETTLE_S), "control thread never served"
+        assert woken.wait(_SETTLE_S), "the round never woke the engine"
 
         with manager.lock:
-            assert manager._pending_load_submissions
+            assert manager.has_pending_work()
             manager.on_schedule_end(_EMPTY_SCHEDULE_END)
             assert not manager._pending_load_submissions
     finally:

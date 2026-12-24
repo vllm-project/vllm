@@ -53,6 +53,9 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Boundaries
 
+- The connector owns host block lifetimes. P2P maps logical block IDs to
+  layer pages using the local and peer layouts.
+
 - Carry state through an opaque slot handed back unchanged; a generic
   component must not import the caller's domain types.
 - Return only what the caller needs; do not make it derive state the owner

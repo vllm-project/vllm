@@ -3,7 +3,7 @@
 """Core abstractions for KV cache offloading in vLLM v1."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields
 from enum import Enum, auto
@@ -650,6 +650,16 @@ class OffloadingManager(ABC):
 
     def on_workers_ready(self) -> None:
         """Called with `lock` held once all workers can take transfers."""
+        return
+
+    def release_scheduler_blocks(self) -> None:
+        """Finish the transfers of blocks the scheduler's KV cache manager
+        owns and release them, ahead of its prefix cache reset."""
+        return
+
+    def set_wakeup_callback(self, callback: Callable[[], None]) -> None:
+        """Give a manager that works off the scheduler thread a way to ask for
+        a step: `callback` makes the engine step at least once more."""
         return
 
     def reset_cache(self) -> None:

@@ -631,6 +631,75 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
     assert worker.worker_kv_bytes_per_block == indexer.page_size_bytes
 
 
+def _hisparse_host_kv_cache_config(num_blocks: int, page: int) -> KVCacheConfig:
+    """The scheduler's config for a HiSparse host pool of two source layers.
+    Like every scheduler config, it places no tensors."""
+    spec = _full_attention_spec()
+    assert spec.page_size_bytes == page
+    source = make_kv_cache_group(["source.0", "source.1"], spec, host_resident=True)
+    indexer = make_kv_cache_group(
+        ["indexer"], _full_attention_spec(), role=KVCacheGroupRole.HISPARSE_INDEXER
+    )
+    return KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[source, indexer],
+        hisparse_host_num_blocks=num_blocks,
+        hisparse_host_block_stride=2 * page + 512,
+        hisparse_shared_host_pool=True,
+    )
+
+
+def _tiered_extra_config(**overrides) -> dict[str, Any]:
+    return {
+        "spec_name": "TieringOffloadingSpec",
+        "secondary_tiers": [{"type": "p2p"}],
+        **overrides,
+    }
+
+
+def test_hisparse_host_pool_is_described_by_layer_slabs():
+    """Tiers offload host blocks only when the scheduler knows the pool's
+    layer-major layout: one segment per layer slab, in address order."""
+    num_blocks = 8
+    page = _full_attention_spec().page_size_bytes
+    kv_cache_config = _hisparse_host_kv_cache_config(num_blocks, page)
+
+    untiered = build_offloading_config(_make_vllm_config(), kv_cache_config)
+    assert untiered.host_pool is None
+
+    config = _make_vllm_config(extra_config=_tiered_extra_config())
+    host_pool = build_offloading_config(config, kv_cache_config).host_pool
+    assert host_pool is not None
+    assert host_pool.group_id == 0
+    assert host_pool.num_blocks == num_blocks
+    assert host_pool.total_bytes == num_blocks * (2 * page + 512)
+    assert host_pool.segments == ((0, page, page), (num_blocks * page, page, page))
+
+
+@pytest.mark.parametrize(
+    "shared, extra_overrides, match",
+    [
+        (False, {}, "map it"),
+        (
+            True,
+            {"secondary_tiers": [{"type": "p2p"}, {"type": "fs"}]},
+            "layer-split",
+        ),
+        (True, {"blocks_per_chunk": 2}, "blocks_per_chunk=1"),
+    ],
+)
+def test_hisparse_host_pool_rejects_what_tiers_cannot_serve(
+    shared, extra_overrides, match
+):
+    config = _make_vllm_config(extra_config=_tiered_extra_config(**extra_overrides))
+    page = _full_attention_spec().page_size_bytes
+    kv_cache_config = _hisparse_host_kv_cache_config(8, page)
+    kv_cache_config.hisparse_shared_host_pool = shared
+    with pytest.raises(ValueError, match=match):
+        build_offloading_config(config, kv_cache_config)
+
+
 def test_zero_blocks_skips_tensor_layout_validation():
     kv_cache_config = _make_kv_cache_config()
     kv_cache_config.num_blocks = 0

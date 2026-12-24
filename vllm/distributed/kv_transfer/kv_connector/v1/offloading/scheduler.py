@@ -14,7 +14,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
@@ -30,6 +30,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.hisparse_host import (
+    HiSparseHostPrimary,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
@@ -59,6 +62,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boun
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -88,6 +92,10 @@ from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
+
+if TYPE_CHECKING:
+    from vllm.v1.hisparse.coordinator import HiSparseCoordinator
+    from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 
 logger = init_logger(__name__)
 
@@ -288,6 +296,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if group.host_resident in offload_pool_kinds
         )
         self.manager: OffloadingManager = spec.get_manager(self)
+        self._host_pool = spec.config.host_pool
+        self._host: HiSparseHostPrimary | None = None
+        # Whether a finished request's host blocks may still be published,
+        # which keeps its tiers open for their stores.
+        self._host_publication_pending: Callable[[ReqId], bool] = lambda _: False
         # Under async_init the engine serves without offloading until every
         # worker has reported ready.
         self._offloading_enabled = not spec.async_init
@@ -426,6 +439,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
     # class so an instance built without __init__ still reads False rather
     # than raising.
     _retry_drains = False
+    # Set off the scheduler thread when the manager asks for a step; cleared
+    # when a step starts building its metadata.
+    _step_requested = False
+    # Finished requests whose host blocks may still be published.
+    _awaiting_publication: AbstractSet[ReqId] = frozenset()
 
     # Holds the manager lock for the current schedule(), or None between steps.
     # Read and written only by the scheduler thread, so it needs no
@@ -491,6 +509,166 @@ class OffloadingConnectorScheduler(OffloadingParent):
         with self.manager.lock:
             yield
 
+    def attach_hisparse_host(self, coordinator: "HiSparseCoordinator") -> None:
+        """Make the HiSparse host pool the primary tier of its source group.
+
+        Beyond a request's host prefix, its source keys are restored from the
+        tiers into the pool, and the coordinator's published host blocks are
+        stored to them.
+        """
+        from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
+
+        host_pool = self._host_pool
+        manager = self.manager
+        assert host_pool is not None and isinstance(manager, TieringOffloadingManager)
+        block_pool = coordinator.get_host_block_pool()
+        assert block_pool is not None
+        assert coordinator.host_group_id == host_pool.group_id
+
+        def request_of(req_id: ReqId) -> Request | None:
+            req_status = self._req_status.get(req_id)
+            return None if req_status is None else req_status.req
+
+        self._host = HiSparseHostPrimary(
+            block_pool,
+            host_pool.group_id,
+            host_pool.tokens_per_block,
+            request_of=request_of,
+        )
+        self._host_publication_pending = coordinator.has_pending_publication
+        with self._manager_locked():
+            manager.attach_host_pool(self._host)
+        coordinator.add_publish_listener(
+            lambda request, blocks, first_new: self._on_host_published(
+                manager, request, blocks, first_new
+            )
+        )
+
+    def _on_host_published(
+        self,
+        manager: "TieringOffloadingManager",
+        request: Request,
+        blocks: Sequence[KVCacheBlock],
+        first_new: int,
+    ) -> None:
+        """Store a request's newly published host blocks to the tiers."""
+        host = self._host
+        assert host is not None
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None:
+            return
+        keys, positions, num_present = host.take_new_published(
+            request, blocks, first_new
+        )
+        if not keys:
+            return
+        req_status.boundary_keys.update(zip(keys, positions))
+        with nullcontext() if self._step_region is not None else manager.lock:
+            self._report_request_keys(req_status)
+            manager.complete_host_store(
+                keys,
+                positions,
+                req_status.make_req_context(),
+                num_present=num_present,
+            )
+
+    def _plan_host_restore(
+        self,
+        req_status: RequestOffloadState,
+        max_num_new_tokens: int | None,
+        probe: _LookupProbe,
+        inputs: LoadPlanInputs,
+    ) -> bool:
+        """Commit a load that needs host blocks restored before it.
+
+        The host prefix bounds the load at `max_num_new_tokens`, so restore
+        what the tiers hold beyond it; restored blocks count once a later
+        step's prefix lookup finds them.
+
+        Returns whether the request should wait. If not, it can only load up
+        to its host prefix: nothing needs a restore, or the manager refused.
+        """
+        host = self._host
+        assert host is not None
+        if max_num_new_tokens is None or probe.load_tier_filter is _PRIMARY_ONLY:
+            return False
+        probe = _LookupProbe(scheduling=probe.scheduling)
+        local_tokens = req_status.num_locally_computed_tokens
+        restore = self._lookup_host_restore(
+            req_status, local_tokens + max_num_new_tokens, probe
+        )
+        if restore is None:
+            return True
+        if not restore.keys:
+            return False
+        num_hit_tokens = self._lookup(
+            req_status,
+            max_num_new_tokens + len(restore.keys) * host.block_size,
+            probe=probe,
+        )
+        if num_hit_tokens is None:
+            return True
+        end = local_tokens + num_hit_tokens
+        num_keys = sum(position <= end for position in restore.positions)
+        host_keys = restore.keys[:num_keys]
+        if all(host.lookup(key) is LookupResult.HIT for key in host_keys):
+            return False
+        keys, positions = self._keys_to_commit(req_status, end)
+        keys.extend(host_keys)
+        positions.extend(restore.positions[:num_keys])
+        self._report_request_keys(req_status)
+        committed = self.manager.commit_hits(
+            keys, positions, req_status.make_req_context()
+        )
+        if committed is None:
+            req_status.partial_tail_boundary = None
+            req_status.load_sources = {}
+            return False
+        req_status.load_sources = dict(committed.sources)
+        req_status.committed_plan = CommittedLoadPlan(
+            tuple(keys), tuple(positions), inputs
+        )
+        return True
+
+    def _lookup_host_restore(
+        self,
+        req_status: RequestOffloadState,
+        num_host_tokens: int,
+        probe: _LookupProbe,
+    ) -> KeyBatch | None:
+        """Source keys to restore past the host prefix's `num_host_tokens`.
+
+        Returns them up to the first miss if any needs a restore, else an
+        empty batch; None while a tier has not converged.
+        """
+        host = self._host
+        assert host is not None
+        req = req_status.req
+        req_context = req_status.make_req_context()
+        batch = KeyBatch([], [])
+        restoring = False
+        block_size = host.block_size
+        num_blocks = min(
+            (req.num_tokens - 1) // block_size,
+            len(req.block_hashes) * self.config.tokens_per_hash // block_size,
+        )
+        first_block = num_host_tokens // block_size
+        for block_idx, key in enumerate(
+            host.keys_of(req, first_block, num_blocks), first_block
+        ):
+            result = _manager_lookup(self, key, req_context, probe=probe)
+            if result is LookupResult.RETRY:
+                return None
+            if result is LookupResult.MISS:
+                break
+            restoring |= result is LookupResult.HIT_PENDING
+            batch.keys.append(key)
+            batch.positions.append((block_idx + 1) * block_size)
+        if not restoring:
+            return KeyBatch([], [])
+        req_status.boundary_keys.update(zip(*batch))
+        return batch
+
     def _maybe_observe_lookup_async_delay(
         self, req_status: RequestOffloadState
     ) -> None:
@@ -518,6 +696,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _remove_request(self, req_id: ReqId) -> None:
         """Remove the state of a request, and tell each store handler."""
         del self._req_status[req_id]
+        if self._host is not None:
+            self._host.on_request_removed(req_id)
         self._events_tracker.on_request_removed(req_id)
         for handler in self._store_handlers.values():
             handler.on_request_removed(req_id)
@@ -1274,6 +1454,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._release_plan(req_status)
             elif self._recommit_pending_plan(req_status, plan):
                 return None
+        if self._host is not None and self._plan_host_restore(
+            req_status, max_num_new_tokens, probe, inputs
+        ):
+            return None
         num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
         if not num_hit_tokens:
             return num_hit_tokens
@@ -2086,6 +2270,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ) -> KVConnectorMetadata:
         # Every step reaches here, including the empty steps a held fence
         # keeps the engine taking when no request is left.
+        self._step_requested = False
         if (
             self._reset_fence
             and time.monotonic() - self._reset_fence_since > _RESET_FENCE_WARN_S
@@ -2168,17 +2353,23 @@ class OffloadingConnectorScheduler(OffloadingParent):
             scheduler_output.finished_req_ids
             or previous_drains
             or self._draining_req_ids
+            or self._awaiting_publication
         ):
+            awaiting_publication = set()
             for req_id, req_status in list(self._req_status.items()):
                 if not req_status.req.is_finished() or req_status.finished_signaled:
                     continue
                 if req_id in self._draining_req_ids:
+                    continue
+                if self._host_publication_pending(req_id):
+                    awaiting_publication.add(req_id)
                     continue
                 req_status.finished_signaled = True
                 self._report_request_keys(req_status)
                 self.manager.on_request_finished(req_status.make_req_context())
                 if not req_status.transfer_jobs:
                     self._remove_request(req_id)
+            self._awaiting_publication = awaiting_publication
         self._current_batch_load_jobs = {}
         self._current_batch_sync_loads = set()
         self._current_batch_sync_load_bytes = 0
@@ -2198,6 +2389,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._manager_results.stats_stale = True
         return meta
 
+    def set_wakeup_callback(self, callback: Callable[[], None]) -> None:
+        def request_step() -> None:
+            if not self._step_requested:
+                self._step_requested = True
+                callback()
+
+        self.manager.set_wakeup_callback(request_step)
+
     def has_pending_push_work(self) -> bool:
         """Whether the engine must keep stepping.
 
@@ -2212,12 +2411,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         A drain keeps it stepping when a transfer completed while it was
         pending, since a completion can free room for it.
+
+        So does a step the manager asked for from another thread, until a step
+        has started.
         """
         return self._retry_drains or self._has_pending_work()
 
     def _has_pending_work(self) -> bool:
         return (
-            bool(self._job_statuses)
+            self._step_requested
+            or bool(self._awaiting_publication)
+            or bool(self._job_statuses)
             or bool(self._reset_fence)
             or self._manager_results.pending
         )
@@ -2505,6 +2709,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """
         self._core_block_ids = core_block_ids
 
+    def prepare_prefix_cache_reset(self) -> None:
+        with self._manager_locked():
+            self.manager.release_scheduler_blocks()
+
     def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
         """Bind the scheduler's lookup of cached blocks for the store handlers.
 
@@ -2596,6 +2804,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._block_id_to_pending_jobs.clear()
         self._retry_drains = False
         self._draining_req_ids.clear()
+        self._awaiting_publication = frozenset()
         for handler in self._store_handlers.values():
             handler.reset()
 

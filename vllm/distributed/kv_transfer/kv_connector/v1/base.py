@@ -877,6 +877,21 @@ class KVConnectorBase_V1(ABC):
         """Whether pending transfers can release blocks instead of preemption."""
         return False
 
+    def prepare_prefix_cache_reset(self) -> None:
+        """Called before the scheduler resets its prefix cache together with
+        the connector's: finish transfers of the scheduler's KV cache blocks
+        and release those blocks, so the reset finds them free."""
+        return
+
+    def set_wakeup_callback(self, callback: Callable[[], None]) -> None:
+        """Give the scheduler-side connector a thread-safe `callback` that
+        wakes an idle engine.
+
+        A connector whose background thread leaves work for the next step
+        calls it after making has_pending_push_work() return True.
+        """
+        return
+
     def has_pending_push_work(self) -> bool:
         """Return True if the connector has push-mode work that requires
         the engine main loop to keep stepping (e.g. a P-side request whose

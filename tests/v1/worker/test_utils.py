@@ -340,7 +340,9 @@ def test_hisparse_shares_host_pool_only_for_tp(monkeypatch):
     monkeypatch.setattr(
         hisparse_runtime_module, "get_hisparse_backend", CUDAHiSparseBackend
     )
-    config = SimpleNamespace(parallel_config=_hisparse_parallel_config())
+    config = SimpleNamespace(
+        parallel_config=_hisparse_parallel_config(), kv_transfer_config=None
+    )
 
     assert hisparse_runtime_module.use_shared_hisparse_host_pool(config)
     config.parallel_config = _hisparse_parallel_config(
@@ -359,6 +361,54 @@ def test_hisparse_shares_host_pool_only_for_tp(monkeypatch):
     for overrides in unsupported:
         config.parallel_config = _hisparse_parallel_config(**overrides)
         assert not hisparse_runtime_module.use_shared_hisparse_host_pool(config)
+
+
+def _offloading_transfer_config(secondary_tiers, *, nested: bool):
+    offloading = {
+        "kv_connector": "OffloadingConnector",
+        "kv_connector_extra_config": {
+            "spec_name": "TieringOffloadingSpec",
+            "secondary_tiers": secondary_tiers,
+        },
+    }
+    if not nested:
+        return SimpleNamespace(**offloading)
+    return SimpleNamespace(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [{"kv_connector": "HiSparseConnector"}, offloading]
+        },
+    )
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_hisparse_tp1_host_pool_is_shared_only_when_tiers_offload_it(
+    monkeypatch, nested
+):
+    """The scheduler maps the host pool to offload it, so a lone rank
+    shares it exactly when an offloading connector has P2P enabled."""
+    monkeypatch.setattr(
+        hisparse_runtime_module, "get_hisparse_backend", CUDAHiSparseBackend
+    )
+    parallel = _hisparse_parallel_config(
+        tensor_parallel_size=1,
+        world_size=1,
+        local_world_size=1,
+        distributed_executor_backend="uni",
+    )
+    tiered = SimpleNamespace(
+        parallel_config=parallel,
+        kv_transfer_config=_offloading_transfer_config(
+            [{"type": "p2p"}], nested=nested
+        ),
+    )
+    assert hisparse_runtime_module.use_shared_hisparse_host_pool(tiered)
+
+    untiered = SimpleNamespace(
+        parallel_config=parallel,
+        kv_transfer_config=_offloading_transfer_config([{"type": "fs"}], nested=nested),
+    )
+    assert not hisparse_runtime_module.use_shared_hisparse_host_pool(untiered)
 
 
 def test_hisparse_host_leader_is_each_nodes_lowest_tp_rank(monkeypatch):
@@ -453,6 +503,7 @@ def test_hisparse_shared_host_pool_uses_one_replicated_mmap(
     config = SimpleNamespace(
         instance_id="instance",
         parallel_config=_hisparse_parallel_config(local_world_size=local_world_size),
+        kv_transfer_config=None,
     )
 
     pinned_pools, region = hisparse_runtime_module.allocate_hisparse_host_pools(
@@ -517,6 +568,7 @@ def test_shared_host_pool_tracks_successful_registrations(
     config = SimpleNamespace(
         instance_id="test",
         parallel_config=SimpleNamespace(data_parallel_index=0, local_world_size=1),
+        kv_transfer_config=None,
     )
     context = (
         pytest.raises(RuntimeError, match="Host memory registration failed")

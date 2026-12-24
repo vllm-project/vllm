@@ -23,7 +23,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     ScheduleEndContext,
 )
-from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.config import HostLayer, OffloadAccessMode
 from vllm.v1.kv_offload.tiering.backpressure import (
     BackpressureDetector,
 )
@@ -192,6 +192,7 @@ class ParentContext:
     lock: threading.Lock
     # The primary tier's KV buffer.
     kv_view: memoryview
+    host_layers: tuple[HostLayer, ...] = ()
 
 
 class ParentManager(ABC):

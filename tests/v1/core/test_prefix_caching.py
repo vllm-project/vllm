@@ -2167,6 +2167,37 @@ def test_hisparse_cleanup_publishes_only_finalized_terminal_pages(
     assert not coordinator.has_pending_work()
 
 
+def test_hisparse_publish_listener_sees_every_publication():
+    """Offloading tiers store each host publication, including the one a
+    finished request makes once its last copies land, and keep the request
+    until then."""
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    coordinator = get_hisparse_coordinator(manager)
+    published = []
+    coordinator.add_publish_listener(
+        lambda request, blocks, first_new: published.append(
+            (request.request_id, [b.block_id for b in blocks], first_new)
+        )
+    )
+    request = make_request("req", list(range(49)), HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, request, 33) is not None
+    host_blocks = [b.block_id for b in manager.get_blocks("req").blocks[0]]
+    _publish_hisparse_pages(manager)
+    assert published == [("req", host_blocks[:2], 0)]
+
+    request.num_computed_tokens = 33
+    assert _allocate_scheduled(manager, request, 16) is not None
+    command = _build_transfer_command(manager)
+    counts = {transfer.transfer_id: 1 for transfer in command.page_transfers}
+    request.status = RequestStatus.FINISHED_STOPPED
+    manager.free(request)
+    assert coordinator.has_pending_publication("req")
+
+    coordinator.update_transfers(counts, counts)
+    assert published[-1] == ("req", host_blocks[:3], 2)
+    assert not coordinator.has_pending_publication("req")
+
+
 @pytest.mark.parametrize("num_pages,reads_host", [(4, True), (3, False)])
 def test_hisparse_prefill_reads_host_once_it_fills_admission_window(
     num_pages, reads_host

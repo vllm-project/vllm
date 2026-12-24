@@ -70,7 +70,11 @@ from vllm.v1.kv_offload.base import (
     OffloadingParent,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import (
+    HostLayer,
+    OffloadingConfig,
+    OffloadingHostPoolConfig,
+)
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -441,6 +445,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             if merged or "backpressure" in tier_cfg:
                 tier_cfg["backpressure"] = merged
 
+        self._host_pool_mmap: SharedOffloadRegion | None = None
+
         # Set by create_worker when canonical_layout is enabled: True when
         # every layer's canonical bytes are parallelism-agnostic (portable),
         # False when some layers use the opaque fallback (exact-topology only)
@@ -500,6 +506,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 parent_ctx = ParentContext(
                     lock=threading.Lock(),
                     kv_view=primary_tier.get_kv_memoryview(),
+                    host_layers=self._map_host_pool(self.config.host_pool)
+                    if self.config.host_pool
+                    else (),
                 )
                 for i, tier_config in enumerate(self.secondary_tier_configs):
                     tier = SecondaryTierFactory.create_secondary_tier(
@@ -520,6 +529,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
+                    host_block_bytes=sum(
+                        layer.page_bytes for layer in parent_ctx.host_layers
+                    ),
                     offloading_parent=offloading_parent,
                 )
                 self._manager = tiering_manager
@@ -548,6 +560,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                             "Failed to abort scheduler mmap during "
                             "initialization cleanup"
                         )
+                if self._host_pool_mmap is not None:
+                    self._host_pool_mmap.abort_startup_cleanup()
+                    self._host_pool_mmap = None
                 raise
 
             logger.info(
@@ -572,6 +587,31 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 )
 
         return self._manager
+
+    def _map_host_pool(
+        self, host_pool: OffloadingHostPoolConfig
+    ) -> tuple[HostLayer, ...]:
+        """Map the host pool the workers created and kept for the scheduler."""
+        self._host_pool_mmap = SharedOffloadRegion(
+            engine_id=host_pool.region_id,
+            num_chunks=1,
+            rank=None,
+            kv_bytes_per_chunk=host_pool.total_bytes,
+            cpu_page_size=host_pool.total_bytes,
+            unlink_owner=True,
+            join_only=True,
+            num_segments=REGION_SEGMENTS,
+            populate=False,
+        )
+        for offset, stride, size in host_pool.segments:
+            end = offset + (host_pool.num_blocks - 1) * stride + size
+            if not 0 < size <= stride or offset < 0 or end > host_pool.total_bytes:
+                raise ValueError(f"Invalid host layer span [{offset}, {end})")
+        base = self._host_pool_mmap.base_tensor.data_ptr()
+        return tuple(
+            HostLayer(base + offset, stride, size, host_pool.num_blocks)
+            for offset, stride, size in host_pool.segments
+        )
 
     @classmethod
     @override

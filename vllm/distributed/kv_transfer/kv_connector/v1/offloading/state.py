@@ -498,8 +498,8 @@ class RequestOffloadState:
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
     # Context captured at request_finished() and reused by post-finish calls.
     finished_context: ReqContext | None = None
-    # Positions of the partial-tail keys selected for a load or a store, without
-    # those that end a chunk of their group.
+    # Positions of the keys selected for a load or a store that end no chunk of
+    # the configured groups: partial tails and HiSparse host blocks.
     boundary_keys: dict[OffloadKey, int] = field(default_factory=dict)
     # How far the manager knows the request's keys: the number of block hashes,
     # the last of them, and the number of boundary keys.

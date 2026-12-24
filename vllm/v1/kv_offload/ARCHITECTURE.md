@@ -22,7 +22,7 @@ Native offload core
         │     spec / manager / policy / transfer worker / shared region
         │        │  ParentManager / SecondaryTierManager
         │        └─ tiering/ secondary tiers (fs, obj, p2p, kvcr, example)
-        │              all via the CPU primary
+        │              via the CPU primary, plus optional host layers for p2p
         └─ fs/ direct path (FSOffloadingSpec)
               device memory to files, no CPU staging
 ```
@@ -43,6 +43,7 @@ Native offload core
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
+| `HostPool` | The primary tier of one group's keys held in a host pool that its owner allocates and evicts (the HiSparse host pool, implemented in the adapter); its blocks follow the CPU primary's rows. Only P2P moves its blocks. Changes its index only on the scheduler thread; off-thread calls are recorded and applied at step end, and the tier poll wakes the engine for that step. Its owner stores what it makes readable through the manager's `complete_host_store`, and releases its blocks ahead of a prefix-cache reset (`release_scheduler_blocks`). | Tiers; the owner's types reach core only through this interface. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across a process boundary, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
 | Store triggers (`on_compute`, `on_handoff`, `on_preemption`) | When finished/prompt/preempted chunks become store jobs. | Other triggers, transfer backends. |
@@ -55,9 +56,12 @@ Native offload core
    thread. When a tier runs work off-thread, the tiering manager's lock is the
    only shared entry point. No I/O, construction, or blocking wait on that
    thread; background drains and off-thread polling only where the tier opts in.
+   Off-thread work that needs a step wakes an idle engine through the
+   manager's `set_wakeup_callback`, rather than keeping it stepping.
    The tier-poll thread may invoke the connector's in-process `refresh_request`
-   only when every readable secondary tier opts into off-thread polling; that
-   call holds the manager lock and must never cross a process boundary.
+   only when every readable secondary tier opts into off-thread polling and
+   there is no `HostPool`; that call holds the manager lock and must never
+   cross a process boundary.
 2. **Bytes.** Only `OffloadingWorker` touches device memory. Managers deal in
    keys, block ids, specs, and pointers; a secondary tier moves bytes only
    between the primary tier and its own medium, through async jobs.

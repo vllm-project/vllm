@@ -401,6 +401,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     config_fields=config_fields,
                     backends=backends,
                     num_threads=int(num_threads),
+                    host_layers=parent_ctx.host_layers,
                     ucx_backend_params=ucx_backend_params,
                 )
             except Exception:
