@@ -129,6 +129,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `minicpm-v-4.7`            | `MiniCPMV4_7ForConditionalGeneration`         | `openbmb/MiniCPM-V-4.7-1B`                            |
 | `mistral3`                 | `Mistral3ForConditionalGeneration`            | `mistralai/Mistral-Small-3.2-24B-Instruct-2506`, etc. |
 | `moondream3`               | `Moondream3ForCausalLM`                       | `moondream/moondream3-preview`                        |
+| `muse-glimmer`             | `MuseGlimmerForCausalLM`                      | `meta-models/Muse-Glimmer-30B`                        |
 | `nano-nemotron-vl`         | `NemotronH_Nano_VL_V2`                        | `nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16`          |
 | `nano-nemotron-omni`       | `NemotronH_Nano_Omni_Reasoning_V3`            | `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4` |
 | `nemotron-omni`            | `NemotronH_Omni_Reasoning_V3`                 | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` |
