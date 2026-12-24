@@ -15,19 +15,22 @@ auto-clearing those when `mask_mod` is set; leaving `causal=True` would
 short out the mask_mod on SM90 and clip bidirectional ranges on SM100.
 """
 
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 import torch
+from transformers import PaliGemmaConfig
 
-from vllm.multimodal.inputs import PlaceholderRange
+from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.attention import Attention
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.platforms import current_platform
+from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.utils import (
-    compute_mm_prefix_ranges,
     fill_mm_prefix_query_ranges,
 )
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheLayout
+from vllm.v1.request import Request
 
 
 def _fa4_available() -> bool:
@@ -99,24 +102,6 @@ def _query_ranges(mm_ranges, query_lens, seq_lens):
     if num_tokens == 0:
         return None
     return torch.from_numpy(out[:num_tokens])
-
-
-def test_prompt_lens_make_the_whole_prompt_one_range():
-    """PaliGemma-style PrefixLM: every prompt token, not just the image, is
-    one bidirectional block, unless the prompt exceeds the sliding window."""
-    image = SimpleNamespace(
-        modality="image", mm_position=PlaceholderRange(offset=0, length=256)
-    )
-    features = [[image], []]
-
-    assert compute_mm_prefix_ranges(features) == {0: [(0, 255)], 1: []}
-    assert compute_mm_prefix_ranges(features, prompt_lens=[260, 5]) == {
-        0: [(0, 259)],
-        1: [(0, 4)],
-    }
-    assert compute_mm_prefix_ranges(
-        features, sliding_window=258, prompt_lens=[260, 5]
-    ) == {0: [(0, 255)], 1: [(0, 4)]}
 
 
 def test_matches_range_scan_semantics_with_context_offset():
@@ -210,6 +195,203 @@ def test_returns_none_when_no_range_covers_a_query_token():
     assert _query_ranges({0: [(1, 1)]}, query_lens=[4], seq_lens=[4]) is None
     # Decode rows: the query token is generated, so it is in no range.
     assert _query_ranges({0: [(1, 3)]}, query_lens=[1], seq_lens=[9]) is None
+
+
+def _make_mm_feature(
+    modality: str, offset: int, length: int, is_embed: torch.Tensor | None = None
+) -> MultiModalFeatureSpec:
+    return MultiModalFeatureSpec(
+        data=None,
+        modality=modality,
+        identifier=f"{modality}-{offset}",
+        mm_position=PlaceholderRange(offset=offset, length=length, is_embed=is_embed),
+    )
+
+
+def _make_new_request_data(
+    req_id: str,
+    mm_features: list[MultiModalFeatureSpec] | None = None,
+    prompt_token_ids: list[int] | None = None,
+) -> NewRequestData:
+    request = Request(
+        request_id=req_id,
+        prompt_token_ids=prompt_token_ids or list(range(16)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        mm_features=mm_features,
+    )
+    return NewRequestData.from_request(request, ([0],), request.prefill_token_ids)
+
+
+@pytest.mark.parametrize("backend", ["gpu", "cpu"])
+def test_default_model_state_mm_prefix_ranges(backend):
+    from vllm.v1.worker.cpu.model_states.default import (
+        DefaultModelState as CPUDefaultModelState,
+    )
+    from vllm.v1.worker.gpu.model_states.default import (
+        DefaultModelState as GPUDefaultModelState,
+    )
+
+    state_cls = GPUDefaultModelState if backend == "gpu" else CPUDefaultModelState
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model="tiny-random/gemma-3", skip_tokenizer_init=True)
+    )
+    sliding_window = vllm_config.model_config.get_sliding_window()
+    assert sliding_window is not None
+    new_req_data = _make_new_request_data(
+        "req-0",
+        [
+            _make_mm_feature(
+                "image", 1, 5, torch.tensor([False, False, True, True, True])
+            ),
+            _make_mm_feature("image", 7, sliding_window + 1),
+        ],
+    )
+
+    # Without a clamping Attention layer, spans wider than sliding_window drop.
+    state = state_cls(vllm_config, torch.nn.Module(), None, torch.device("cpu"))
+    assert not state.mm_prefix_clamp_sliding_window
+    state.add_request(0, new_req_data)
+    assert state.mm_prefix_ranges == {"req-0": [(3, 5)]}
+    state.remove_request("req-0")
+    assert state.mm_prefix_ranges == {}
+
+    # A clamping Attention layer preserves spans wider than sliding_window.
+    with set_current_vllm_config(vllm_config):
+        Attention(
+            num_heads=4,
+            head_size=64,
+            scale=0.125,
+            prefix="layers.0.attn",
+            mm_prefix_clamp_sliding_window=True,
+        )
+    clamped_state = state_cls(vllm_config, torch.nn.Module(), None, torch.device("cpu"))
+    assert clamped_state.mm_prefix_clamp_sliding_window
+    clamped_state.add_request(0, new_req_data)
+    assert clamped_state.mm_prefix_ranges == {
+        "req-0": [(3, 5), (7, 7 + sliding_window)]
+    }
+
+
+def test_paligemma_range_is_the_whole_prompt(tmp_path):
+    """Every prompt token, not just the image, is one bidirectional block,
+    unless the prompt exceeds the sliding window."""
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    PaliGemmaConfig(
+        architectures=["PaliGemmaForConditionalGeneration"],
+        text_config={"model_type": "gemma2", "sliding_window": 12},
+    ).save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=2048
+        )
+    )
+    state = DefaultModelState(vllm_config, torch.nn.Module(), None, torch.device("cpu"))
+    image = _make_mm_feature("image", 0, 8)
+
+    for req_id, mm_features, prompt_len in [
+        ("fits", [image], 12),
+        ("text", None, 5),
+        ("exceeds", [image], 13),
+    ]:
+        state.add_request(
+            0, _make_new_request_data(req_id, mm_features, list(range(prompt_len)))
+        )
+    assert state.mm_prefix_ranges == {
+        "fits": [(0, 11)],
+        "text": [(0, 4)],
+        "exceeds": [(0, 7)],
+    }
+
+
+def test_molmo3_bidirectional_ranges_images_and_video():
+    from vllm.model_executor.models.molmo3 import Molmo3ModelState, _build_image_tokens
+
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model="allenai/Molmo3-4B", skip_tokenizer_init=True)
+    )
+    hf_config = vllm_config.model_config.hf_config
+    state = Molmo3ModelState(vllm_config, torch.nn.Module(), None, torch.device("cpu"))
+
+    embed_token_ids = {hf_config.image_patch_id, hf_config.image_low_res_id}
+    image_0_tokens = _build_image_tokens((1, 2, 2, 2), hf_config)
+    image_1_tokens = _build_image_tokens((1, 1, 2, 1), hf_config)
+    frame_tokens = [hf_config.image_patch_id] * 4
+    video_tokens = [
+        hf_config.frame_start_token_id,
+        20,
+        *frame_tokens,
+        21,
+        *frame_tokens,
+        hf_config.frame_end_token_id,
+    ]
+    image_0_offset = 1
+    image_1_offset = image_0_offset + len(image_0_tokens) + 1
+    video_offset = image_1_offset + len(image_1_tokens) + 1
+    image_0_feature = _make_mm_feature(
+        "image",
+        image_0_offset,
+        len(image_0_tokens),
+        torch.tensor([token_id in embed_token_ids for token_id in image_0_tokens]),
+    )
+    image_1_feature = _make_mm_feature(
+        "image",
+        image_1_offset,
+        len(image_1_tokens),
+        torch.tensor([token_id in embed_token_ids for token_id in image_1_tokens]),
+    )
+    # is_embed is fragmented across layout tokens; ModelState emits 1 span/image,
+    # splits video frames at timestamps, merges <frame_end>, drops lone <frame_start>.
+    assert len(image_0_feature.mm_position.extract_embeds_range()) == 3
+
+    prompt_token_ids = [
+        10,
+        *image_0_tokens,
+        11,
+        *image_1_tokens,
+        12,
+        *video_tokens,
+        13,
+    ]
+    state.add_request(
+        0,
+        _make_new_request_data(
+            "req-0",
+            [
+                image_0_feature,
+                image_1_feature,
+                _make_mm_feature("video", video_offset, len(video_tokens)),
+            ],
+            prompt_token_ids,
+        ),
+    )
+    assert state.mm_prefix_ranges == {
+        "req-0": [
+            (image_0_offset, image_0_offset + len(image_0_tokens) - 1),
+            (image_1_offset, image_1_offset + len(image_1_tokens) - 1),
+            (video_offset + 2, video_offset + 5),
+            (video_offset + 7, video_offset + len(video_tokens) - 1),
+        ]
+    }
+
+
+def test_deepseek_v4_vl_model_state_pad_modulus():
+    from vllm.models.deepseek_v4.common.vl_model import DeepseekV4VLModelState
+
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model="tiny-random/gemma-3", skip_tokenizer_init=True)
+    )
+    state = DeepseekV4VLModelState(
+        vllm_config, torch.nn.Module(), None, torch.device("cpu")
+    )
+    for offset, expected_start in [(4, 7), (5, 7), (6, 7), (7, 7), (8, 11)]:
+        req_id = f"req-{offset}"
+        state.add_request(
+            0, _make_new_request_data(req_id, [_make_mm_feature("image", offset, 10)])
+        )
+        assert state.mm_prefix_ranges == {req_id: [(expected_start, offset + 9)]}
+        state.remove_request(req_id)
 
 
 # --------------------------------------------------------------------------- #

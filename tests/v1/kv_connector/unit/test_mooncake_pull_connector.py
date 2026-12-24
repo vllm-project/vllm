@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 from unittest.mock import patch
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -28,12 +29,10 @@ from vllm.config import set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnectorMetadata,
-    MooncakeXferMetadata,
     MooncakeXferResponse,
     MooncakeXferResponseStatus,
     PullReqMeta,
     SendBlockMeta,
-    TransferRegion,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_pull_connector import (  # noqa: E501
     MooncakePullConnector,
@@ -361,58 +360,17 @@ def pull_meta(
     )
 
 
-def producer_layout(block_len: int = 4096, base_addr: int = 0x1000):
-    return MooncakeXferMetadata(
-        remote_hostname="producer-host",
-        remote_port=12345,
-        remote_tp_size=1,
-        remote_tp_rank=0,
-        remote_pp_size=1,
-        physical_blocks_per_group=[1],
-        producer_cache_replicated=False,
-        layout_id=1,
-        req_blocks={},
-        kv_caches_base_addr=[base_addr],
-        block_lens=[block_len],
-        kv_block_lens=[block_len],
-        registered_layer_names=[LAYER],
-        registered_layer_indices=[0],
-        registered_group_indices=[0],
-    )
-
-
-def region(
-    layer_name: str,
-    group_index: int,
-    base_addr: int,
-    block_len: int,
-    layer_index: int = 0,
-) -> TransferRegion:
-    return TransferRegion(
-        layer_name=layer_name,
-        layer_index=layer_index,
-        base_addr=base_addr,
-        block_len=block_len,
-        kv_block_len=block_len,
-        group_index=group_index,
-    )
-
-
 @contextlib.contextmanager
-def decoder_worker(
-    kv_cache_config: KVCacheConfig | None = None,
-) -> Generator[MooncakePullConnectorWorker, None, None]:
+def decoder_worker() -> Generator[MooncakePullConnectorWorker, None, None]:
     vllm_config = create_vllm_config(
         kv_connector="MooncakePullConnector", kv_role="kv_consumer"
     )
     with patch_pull_worker_dependencies():
-        worker = make_worker(vllm_config, kv_cache_config or make_kv_cache_config())
-        worker.kv_caches_base_addr = [0x2000]
-        worker.block_len_per_layer = [4096]
-        worker.kv_block_len_per_layer = [4096]
-        worker.registered_layer_names = [LAYER]
-        worker.registered_layer_indices = [0]
-        worker.registered_group_indices = [0]
+        config, caches = allocate_layer(
+            vllm_config, make_kv_cache_config(num_kv_heads=1), 12
+        )
+        worker = make_worker(vllm_config, config)
+        worker.register_kv_caches(caches)
         try:
             yield worker
         finally:
@@ -590,21 +548,21 @@ def test_plan_reads_addresses_producer_and_local_blocks(
 ):
     block_len = 4096
     pull_metas = {"d-req": pull_meta("d-req", "xfer", [[10, 11]], "p-engine", 1)}
-    consumer = [region(LAYER, 0, 0x2000, block_len)]
-    producer = [region(LAYER, 0, 0x1000, block_len)]
-
     with decoder_worker() as worker:
+        meta = worker._build_xfer_metadata({}, include_regions=True)
+        (region,) = meta.regions
+        meta.regions = [msgspec.structs.replace(region, base_addr=0x1000)]
+        layout, error = worker._resolve_peer_layout("producer", meta, None)
+        assert error is None and layout is not None
         local_ptrs, remote_ptrs, lengths, err_reqs, err_msg = worker._plan_reads(
-            producer_layout(block_len),
             pull_metas,
             {"d-req": ("xfer", resolved_ids)},
-            consumer,
-            producer,
+            layout.plan,
         )
 
     assert (err_reqs, err_msg) == ([], None)
     np.testing.assert_array_equal(remote_ptrs, expected_remote)
-    np.testing.assert_array_equal(local_ptrs, [0x2000 + 10 * block_len])
+    np.testing.assert_array_equal(local_ptrs, [region.base_addr + 10 * block_len])
     np.testing.assert_array_equal(lengths, expected_lengths)
 
 
