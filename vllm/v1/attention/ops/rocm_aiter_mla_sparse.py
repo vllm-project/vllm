@@ -14,7 +14,11 @@ import torch.nn.functional as F
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, get_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
@@ -1557,11 +1561,21 @@ def _paged_mqa_scores_op(
 
 def _paged_mqa_scores_workspace(
     op: ModuleType, max_rows: int, max_len: int, device: torch.device
-) -> torch.Tensor:
+) -> torch.Tensor | None:
+    def allocate() -> torch.Tensor | None:
+        from vllm.v1.attention.backends.mla.indexer import _use_flattening
+
+        config = get_current_vllm_config_or_none()
+        rows_per_request = 1
+        if config and not _use_flattening(config):
+            rows_per_request += config.num_speculative_tokens
+        if rows_per_request > 1:
+            return None
+        return op.paged_mqa_scores_workspace(max_rows, max_len, device)
+
     # Persistent: a launch leaves it ready for the next one.
     return current_workspace_manager().get_persistent_resource(
-        ("aiter_paged_mqa_scores", max_len),
-        lambda: op.paged_mqa_scores_workspace(max_rows, max_len, device),
+        ("aiter_paged_mqa_scores", max_len), allocate
     )
 
 
@@ -1590,7 +1604,7 @@ def _paged_mqa_scores(
     workspace = None
     if candidate_write:
         workspace = _paged_mqa_scores_workspace(op, 256, max_model_len, q_fp8.device)
-        if rows > workspace.shape[0]:
+        if workspace is None or rows > workspace.shape[0]:
             return None
     return op.paged_mqa_scores(
         q_fp8,

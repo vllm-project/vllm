@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.platforms import current_platform
 
 
@@ -168,6 +169,21 @@ def test_large_batches_keep_the_separate_launches(
 ):
     step = _make_step(rows, 1000)
     _decode(monkeypatch, step, _listed_blocks(step[2]), write)
+    assert joined.called == joins
+
+
+@pytest.mark.parametrize(("draft_tokens", "joins"), [(0, True), (1, False), (3, True)])
+@torch.inference_mode()
+def test_one_draft_token_claims_no_workspace(joined, monkeypatch, draft_tokens, joins):
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _paged_mqa_scores_workspace
+
+    op = pytest.importorskip("aiter.ops.asm.paged_mqa_scores")
+    monkeypatch.setattr(VllmConfig, "num_speculative_tokens", draft_tokens)
+    with set_current_vllm_config(VllmConfig()):
+        claimed = _paged_mqa_scores_workspace(op, 16, MAX_MODEL_LEN, "cuda")
+    assert (claimed is not None) == joins
+    step = _make_step(4, 1000)
+    _decode(monkeypatch, step, _listed_blocks(step[2]), write=True)
     assert joined.called == joins
 
 
