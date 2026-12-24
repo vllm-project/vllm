@@ -388,6 +388,7 @@ Options: `peers`, `ranks_per_node`, `export` (`true`), `port` (`29700`),
 for store requirements and trust boundaries — caches pull before load/warmup
 and push after warmup).
 EPLB / elastic EP / sleep mode (export) unsupported; drafts load from disk.
+Engines running with `export=false` support in-place `reload_weights` (for example after level-2 sleep/wake) from a live peer while preserving tensor virtual addresses and captured CUDA graphs, falling back to disk when `fallback=true`.
 Control-plane TCP is unencrypted JSON with a shared token; use on trusted networks only.
 
 ## Sharing warmup caches through Mooncake (optional)

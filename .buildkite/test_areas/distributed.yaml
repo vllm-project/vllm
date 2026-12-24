@@ -1276,6 +1276,7 @@ steps:
     tests/model_executor/model_loader/test_weight_cache.py::test_mooncake_warmup_cache_store_e2e
     tests/model_executor/model_loader/test_weight_cache.py::test_d2d_weight_seeding_cross_host
     tests/model_executor/model_loader/test_weight_cache.py::test_engine_model_share_e2e
+    tests/model_executor/model_loader/test_weight_cache.py::test_engine_model_share_sleep_reload_e2e
   mirror:
     amd:
       automatic_shard: true

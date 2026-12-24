@@ -1862,3 +1862,118 @@ class TestModelHookOnSplitLoad:
         assert model.hook_saw == [(5.0, 6.0)]
         if lora:
             assert model.a is wrapper
+
+
+def test_meta_initialized_model_layerwise_reload():
+    """Models built on meta via `runtime_scratch_device` reload cleanly.
+
+    Covers:
+    - `record_metadata_for_reloading` resolves `restore_device` from
+      `runtime_scratch_device` instead of recording `meta`.
+    - Meta storage identity distinguishes independent non-persistent buffers
+      from parameter-alias non-persistent buffers (e.g. `MambaMixer2.conv_weights`).
+    - `_register_processed_tensors` preserves `persistent=False` and custom
+      loader attributes (e.g. `weight_loader`, `output_dim`) on `SKIP_TENSORS`
+      such as `bias`.
+    - `reset_layerwise_reload_state` clears online-processing state left open
+      during meta init so subsequent layerwise reload is not skipped.
+    """
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        get_layerwise_info,
+        initialize_online_processing,
+        reset_layerwise_reload_state,
+    )
+    from vllm.model_executor.model_loader.utils import _register_processed_tensors
+    from vllm.model_executor.utils import runtime_scratch_device, set_weight_attrs
+
+    class _MetaInitModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv1d = torch.nn.Conv1d(2, 2, 2, bias=False)
+            self.weight = torch.nn.Parameter(torch.empty(2, 2))
+            self.bias = torch.nn.Parameter(torch.empty(4), requires_grad=False)
+            set_weight_attrs(
+                self.bias,
+                {"output_dim": 0, "weight_loader": self._load_sharded_bias},
+            )
+            self.register_buffer(
+                "conv_weights",
+                self.conv1d.weight.view(2, 4),
+                persistent=False,
+            )
+            self.register_buffer("ephemeral", torch.empty(2), persistent=False)
+
+        @staticmethod
+        def _load_sharded_bias(
+            param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id: int
+        ) -> None:
+            offset = shard_id * 2
+            param.data[offset : offset + 2].copy_(loaded_weight)
+
+        def load_weights(self, weights):
+            params = dict(self.named_parameters())
+            for name, tensor, *extra in weights:
+                param = params[name]
+                loader = getattr(param, "weight_loader", default_weight_loader)
+                loader(param, tensor, *extra)
+
+    target_device = torch.device("cpu")
+    with torch.device("meta"), runtime_scratch_device(target_device):
+        model = _MetaInitModel()
+        record_metadata_for_reloading(model)
+        # Simulate online quantization leaving layerwise loading open on init.
+        initialize_online_processing(model)
+
+    info = get_layerwise_info(model)
+    assert info.restore_device == target_device
+    assert "ephemeral" in info.restore_metadata[1]
+    assert "conv_weights" not in info.restore_metadata[1]
+    assert "bias" not in info.restore_metadata[0]
+
+    conv_w = torch.full((2, 2, 2), 5.0)
+    processed = {
+        "conv1d.weight": conv_w,
+        "weight": torch.full((2, 2), 1.0),
+        "bias": torch.zeros(4),
+        "conv_weights": conv_w.view(2, 4),
+        "ephemeral": torch.full((2,), 7.0),
+    }
+    manifest = {
+        "tensors": {
+            "conv1d.weight": {"is_param": True},
+            "weight": {"is_param": True},
+            "bias": {"is_param": True},
+            "conv_weights": {"is_param": False},
+            "ephemeral": {"is_param": False},
+        }
+    }
+    _register_processed_tensors(model, processed, manifest, aliases={})
+    reset_layerwise_reload_state(model)
+
+    assert "ephemeral" in model._non_persistent_buffers_set
+    assert "conv_weights" in model._non_persistent_buffers_set
+    assert getattr(model.bias, "output_dim", None) == 0
+    assert model.bias.weight_loader.__name__ == "_load_sharded_bias"
+
+    weight_ptr = model.weight.data_ptr()
+    bias_ptr = model.bias.data_ptr()
+    conv_ptr = model.conv1d.weight.data_ptr()
+
+    initialize_layerwise_reload(model)
+    model.load_weights(
+        [
+            ("weight", torch.full((2, 2), 13.0)),
+            ("bias", torch.tensor([1.0, 2.0]), 0),
+            ("bias", torch.tensor([3.0, 4.0]), 1),
+            ("conv1d.weight", torch.full((2, 2, 2), 9.0)),
+        ]
+    )
+    finalize_layerwise_reload(model, SimpleNamespace(dtype=torch.float32))
+
+    assert model.weight.data_ptr() == weight_ptr
+    assert model.bias.data_ptr() == bias_ptr
+    assert model.conv1d.weight.data_ptr() == conv_ptr
+    assert torch.equal(model.weight, torch.full((2, 2), 13.0))
+    assert torch.equal(model.bias, torch.tensor([1.0, 2.0, 3.0, 4.0]))
+    assert torch.equal(model.conv1d.weight, torch.full((2, 2, 2), 9.0))
+    assert torch.equal(model.ephemeral, torch.full((2,), 7.0))

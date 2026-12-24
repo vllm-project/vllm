@@ -17,7 +17,12 @@ from vllm.distributed.parallel_state import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.preload.ipc_backends.base import IPCBackendBase, StorageRecord
-from vllm.preload.protocol import WeightCacheState, check_weight_cache_loader_support
+from vllm.preload.protocol import (
+    WeightCacheKey,
+    WeightCacheState,
+    check_ipc_quant_support,
+    check_weight_cache_loader_support,
+)
 from vllm.preload.transport import SeedConfig, SeedTransport
 from vllm.preload.utils import (
     build_weight_cache_key,
@@ -28,6 +33,7 @@ from vllm.preload.warmup_cache.base import WarmupCache
 from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
 from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
+from vllm.preload.weight_seed.inplace import fill_into
 from vllm.preload.weight_seed.seed import WeightShardSeed
 from vllm.preload.weight_seed.utils import build_manifest
 from vllm.tracing import instrument
@@ -67,6 +73,7 @@ class ModelShareEngine:
         ipc_backend: IPCBackendBase | None = None,
         warmup_cache_stores: Iterable[str] = (),
         compile_cache_adopt_timeout_s: float = 0.0,
+        cache_key: WeightCacheKey | None = None,
     ) -> None:
         self.vllm_config = vllm_config
         self.model_config = model_config
@@ -83,8 +90,10 @@ class ModelShareEngine:
                 adopt_timeout_s=compile_cache_adopt_timeout_s,
             ),
         ]
-        self.cache_key = build_weight_cache_key(
-            vllm_config, model_config, is_draft=is_draft
+        self.cache_key = (
+            cache_key
+            if cache_key is not None
+            else build_weight_cache_key(vllm_config, model_config, is_draft=is_draft)
         )
         self.seed = WeightShardSeed(
             cache_key=self.cache_key,
@@ -104,6 +113,7 @@ class ModelShareEngine:
         model_config: ModelConfig | None = None,
         *,
         export: bool = False,
+        cache_key: WeightCacheKey | None = None,
     ) -> "ModelShareEngine":
         """Create a model share engine from `vllm_config.model_share_config`."""
         config = vllm_config.model_share_config
@@ -140,6 +150,7 @@ class ModelShareEngine:
             global_rank=rank,
             device_index=device_index,
             warmup_cache_stores=config.warmup_cache_stores,
+            cache_key=cache_key,
         )
 
     def pull_before_load(self) -> None:
@@ -201,6 +212,87 @@ class ModelShareEngine:
                 _PENDING_ASYNC_LOADS[model] = stack.pop_all().close
         logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
         return model
+
+    @instrument(span_name="Reload model")
+    def reload_weights(self, model: torch.nn.Module) -> None:
+        """Reload this rank's post-processed weights in place from the peer."""
+        from vllm.model_executor.model_loader.reload.lifecycle import (
+            maybe_rewrap_lora,
+            maybe_unwrap_lora,
+        )
+        from vllm.model_executor.model_loader.utils import (
+            _load_device,
+            process_weights_after_loading,
+        )
+        from vllm.model_executor.utils import weights_already_processed
+
+        if (
+            self.transport._seed_config.listen is not None
+            or self.seed.state is not None
+        ):
+            raise ValueError("Cannot reload weights on an exporting ModelShareEngine")
+        check_weight_cache_loader_support(
+            self.vllm_config, self.model_config, is_draft=self.is_draft
+        )
+        wait_for_async_model_load(model)
+        target_device, device_index = _load_device(
+            self.vllm_config.load_config, self.vllm_config
+        )
+        device = (
+            torch.device("cpu")
+            if target_device.type == "cpu"
+            else torch.device(target_device.type, device_index)
+        )
+
+        maybe_unwrap_lora(model)
+        try:
+            check_ipc_quant_support(model)
+            tensors, kinds, target_aliases = collect_tensors(model)
+            live_tensors = dict(tensors)
+            param_names = {n for n, k in kinds.items() if k != "buffer"}
+            for alias_name, canonical_name in target_aliases.items():
+                live_tensors[alias_name] = tensors[canonical_name]
+                if canonical_name in param_names:
+                    param_names.add(alias_name)
+
+            payload = self.transport.fetch(self.seed, None)
+            assert payload is not None
+            manifest, seed = payload["manifest"], payload["seed"]
+            aliases = payload.get("aliases") or {}
+            attrs = payload.get("attrs") or {}
+            try:
+                fill_into(
+                    get_mover(seed["backend"]),
+                    manifest,
+                    seed,
+                    live_tensors,
+                    device,
+                    required_names=param_names,
+                    aliases=aliases,
+                )
+            except BaseException:
+                with suppress(Exception):
+                    acknowledge_lease(self.transport)
+                raise
+
+            try:
+                acknowledge_lease(self.transport)
+            except Exception as e:
+                logger.warning(
+                    "Failed to acknowledge weight-cache lease after reload: %s", e
+                )
+
+            for name, value in attrs.items():
+                setattr(model, name, value)
+            with weights_already_processed():
+                process_weights_after_loading(model, self.model_config, device)
+            logger.info(
+                "Reloaded %d tensors in place from peer (%s)",
+                len(manifest["tensors"]),
+                seed["backend"],
+            )
+        finally:
+            maybe_rewrap_lora(model)
 
     # TODO(Isotr0py, liusy58): Refactor WeightCacheState and split share().
     def share(self, target: torch.nn.Module | WeightCacheState) -> None:

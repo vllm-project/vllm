@@ -18,6 +18,7 @@ from vllm.preload.protocol import (
     parse_seed_address,
     verify_socket_owner,
 )
+from vllm.preload.utils import EXPORTED_MODEL_ATTRS
 
 _CONNECT_TIMEOUT_S = 5.0
 
@@ -241,6 +242,13 @@ def validate_weights_payload(
     for key in ("aliases", "attrs"):
         if payload.get(key) is not None and not isinstance(payload[key], dict):
             raise ValueError(f"Seed daemon returned malformed {key}")
+    attrs = payload.get("attrs")
+    if attrs is not None:
+        for attr_name, attr_val in attrs.items():
+            if attr_name not in EXPORTED_MODEL_ATTRS or not isinstance(attr_val, bool):
+                raise ValueError(
+                    f"Seed daemon returned disallowed model attr {attr_name!r}"
+                )
     cache_config = payload.get("cache_config")
     if not isinstance(cache_config, dict):
         raise ValueError("Seed daemon returned a malformed cache key")

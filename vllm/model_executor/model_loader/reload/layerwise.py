@@ -16,6 +16,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     finalize_model_weights,
 )
+from vllm.model_executor.utils import get_runtime_scratch_device
 
 from .meta import (
     SKIP_LOAD_TENSORS,
@@ -38,6 +39,7 @@ logger = init_logger(__name__)
 __all__ = [
     "get_layerwise_info",
     "record_metadata_for_reloading",
+    "reset_layerwise_reload_state",
     "initialize_layerwise_reload",
     "finalize_layerwise_processing",
     "finalize_layerwise_reload",
@@ -58,6 +60,13 @@ LAYERWISE_INFO: WeakKeyDictionary[torch.nn.Module, LayerReloadingInfo] = (
 LOADING_LAYERS: WeakSet[torch.nn.Module] = WeakSet()
 
 
+def _default_restore_device() -> torch.device:
+    device = torch.get_default_device()
+    if device.type == "meta":
+        return get_runtime_scratch_device() or device
+    return device
+
+
 def get_layerwise_info(layer: torch.nn.Module) -> LayerReloadingInfo:
     """Get information related to restoring and layerwise processing. If no previous
     information existed, a new entry is constructed
@@ -65,7 +74,7 @@ def get_layerwise_info(layer: torch.nn.Module) -> LayerReloadingInfo:
     if layer not in LAYERWISE_INFO:
         LAYERWISE_INFO[layer] = LayerReloadingInfo(
             restore_metadata=({}, {}),
-            restore_device=torch.get_default_device(),
+            restore_device=_default_restore_device(),
         )
 
     return LAYERWISE_INFO[layer]
@@ -77,10 +86,23 @@ def record_metadata_for_reloading(model: torch.nn.Module):
     Stores parameter and buffer metadata as meta tensors for restoration.
     Must be called before `initialize_layerwise_reload`.
     """
+    restore_device = _default_restore_device()
     for layer in model.modules():
         info = get_layerwise_info(layer)
         info.restore_metadata = capture_layer_to_meta(layer)
-        info.restore_device = torch.get_default_device()
+        info.restore_device = restore_device
+
+
+def reset_layerwise_reload_state(model: torch.nn.Module) -> None:
+    """Clear active online-processing state left over from meta-device init."""
+    for layer in model.modules():
+        info = LAYERWISE_INFO.get(layer)
+        if info is not None and info.can_load():
+            for tensor in get_layer_tensors(layer).values():
+                if _get_weight_loader(tensor).__name__ == "online_process_loader":
+                    tensor.weight_loader = _get_original_loader(tensor)
+            LOADING_LAYERS.discard(layer)
+            info.reset()
 
 
 def max_layer_reload_bytes(model: torch.nn.Module) -> int:

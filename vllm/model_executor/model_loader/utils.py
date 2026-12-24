@@ -26,6 +26,10 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+from vllm.model_executor.model_loader.reload.layerwise import (
+    reset_layerwise_reload_state,
+)
+from vllm.model_executor.model_loader.reload.meta import SKIP_MODULES, SKIP_TENSORS
 from vllm.model_executor.model_loader.weight_tying import maybe_retie_word_embeddings
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces import SupportsQuant
@@ -536,6 +540,7 @@ def build_model_from_processed_weights(
         with weights_already_processed():
             process_weights_after_loading(model, model_config, target_device)
         _materialize_remaining_meta_tensors(model, resolved_device)
+        reset_layerwise_reload_state(model)
     return model.eval()
 
 
@@ -573,18 +578,25 @@ def _register_processed_tensors(
         module = modules.get(module_name)
         if module is None:
             raise RuntimeError(f"Cached tensor {name} has no matching module")
-        module._parameters.pop(leaf, None)
+        persistent = leaf not in module._non_persistent_buffers_set
+        old_param = module._parameters.pop(leaf, None)
         module._buffers.pop(leaf, None)
         if is_param:
-            obj: torch.Tensor = (
-                tensor
-                if isinstance(tensor, nn.Parameter)
-                else nn.Parameter(tensor, requires_grad=False)
-            )
+            if isinstance(tensor, nn.Parameter):
+                obj: torch.Tensor = tensor
+            else:
+                obj = nn.Parameter(tensor, requires_grad=False)
+                if old_param is not None and (
+                    leaf in SKIP_TENSORS
+                    or module.__class__.__name__ in SKIP_MODULES
+                    or getattr(module, "_skip_layerwise_reload", False)
+                ):
+                    obj.__class__ = old_param.__class__
+                    obj.__dict__ = old_param.__dict__.copy()
             module.register_parameter(leaf, obj)
         else:
             obj = tensor
-            module.register_buffer(leaf, obj)
+            module.register_buffer(leaf, obj, persistent=persistent)
         registered[name] = obj
 
     for name, tensor in tensors.items():
