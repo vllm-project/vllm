@@ -241,7 +241,8 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         if checkpoints:
             for groups in checkpoints.values():
                 for gid, block in groups.items():
-                    if not block.cache_ref_cnt:
+                    # A connector may be copying it, and still needs its key.
+                    if not block.cache_ref_cnt and block.ref_cnt <= 1:
                         cache.pools[gid].evict_blocks((block.block_id,))
 
     def _publish_blocks(

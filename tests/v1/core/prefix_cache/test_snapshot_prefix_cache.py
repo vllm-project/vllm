@@ -2017,6 +2017,26 @@ def test_cpu_offload_restores_snapshot(lazy):
     assert _hit(scheduler, tokens) == 64
 
 
+def test_eager_cpu_store_completes_after_its_snapshot_is_gone():
+    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
+
+    scheduler, offload = _cpu_offload_scheduler(lazy=False)
+    cache = _cache(scheduler)
+    scheduler.add_request(_request(list(range(30)), max_tokens=3))
+    events = [_offload_step(scheduler)]
+    (node,) = cache.nodes.values()
+    assert node.state is not None
+    key = node.state[0][0].block_hash
+    cache._remove(node)
+    scheduler.kv_cache_manager.block_pool.release_cache_held(cache._take_released())
+    events += [_offload_step(scheduler) for _ in range(5)]
+    for event in events:
+        if event >= 0:
+            simulate_store_completion(offload, event)
+    assert not offload.has_pending_stores()
+    assert offload.cpu_block_pool.cached_copies(key)
+
+
 def test_lazy_cpu_store_recovers_an_evicted_conversation():
     """Small allocations evict a whole conversation at once, then reuse its
     blocks a few at a time. The store must get to copy them before that."""
