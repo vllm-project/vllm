@@ -54,8 +54,7 @@ from vllm.v1.kv_offload.base import (
     StepResult,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingMetrics
-from vllm.v1.kv_offload.cpu.hints import OUTCOME_APPLIED, PREFETCH_ACTION_TYPE
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager, key_positions
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
@@ -99,6 +98,8 @@ _TIER_POLL_JOIN_TIMEOUT_S = 5.0
 # A hint only warms the cache; a tier that never settles must not keep the
 # hint's job (and its request state) open forever.
 _PREFETCH_RETRY_TIMEOUT_S = 10.0
+# How many hint jobs may be open at once.
+_MAX_OPEN_PREFETCH_JOBS = 32
 
 
 @dataclass(slots=True)
@@ -607,8 +608,6 @@ class TieringOffloadingManager(OffloadingManager):
         self._promotion_failed_requests: set[str] = set()
         # Open prefetch hints, keyed by the synthetic request id owning each.
         self._prefetch_jobs: dict[str, PrefetchJob] = {}
-        # (action_type, outcome) counts of the prefetch hints accepted here.
-        self._prefetch_hint_outcomes: dict[tuple[str, str], int] = {}
 
     @override
     def on_workers_ready(self) -> None:
@@ -1251,36 +1250,30 @@ class TieringOffloadingManager(OffloadingManager):
         if not keys or not self.secondary_tiers:
             return
         assert len(keys) == len(positions)
+        if len(self._prefetch_jobs) >= _MAX_OPEN_PREFETCH_JOBS:
+            logger.debug(
+                "Dropping prefetch hint: %d hint jobs are already open",
+                len(self._prefetch_jobs),
+            )
+            return
         # The id is unguessable so no client request can collide with a hint.
-        # The job keeps the carrier's tier restriction, but not its hints: a
-        # copied envelope would re-apply its retains to the job.
+        # The job keeps the carrier's tier filter but not its hints or p2p
+        # session fields: those belong to the carrier, not to this synthetic
+        # request.
         job_context = replace(
             req_context,
             req_id=f"kv-prefetch-{uuid.uuid4().hex}",
             kv_hints=None,
+            kv_transfer_params=None,
         )
-        try:
-            self.on_new_request(job_context)
-        except Exception:
-            self._finish_unregistered_hint(job_context)
-            raise
+        self.on_new_request(job_context)
         self._prefetch_jobs[job_context.req_id] = PrefetchJob(
             req_context=job_context,
             keys=tuple(keys),
             positions=tuple(positions),
             retry_deadline=time.monotonic() + _PREFETCH_RETRY_TIMEOUT_S,
         )
-        labels = (PREFETCH_ACTION_TYPE, OUTCOME_APPLIED)
-        self._prefetch_hint_outcomes[labels] = (
-            self._prefetch_hint_outcomes.get(labels, 0) + 1
-        )
-
-    def _finish_unregistered_hint(self, req_context: ReqContext) -> None:
-        """Release a hint's request from tiers that saw it before failure."""
-        self.primary_tier.on_request_finished(req_context)
-        for tier in self.secondary_tiers:
-            tier.on_request_finished(req_context)
-        self._metrics.on_request_finished(req_context)
+        self._metrics.on_prefetch_hint_accepted()
 
     def _advance_prefetch_jobs(self) -> None:
         """Converge, commit, promote, and close every open hint's job."""
@@ -1328,10 +1321,9 @@ class TieringOffloadingManager(OffloadingManager):
     def _prefetch_job_done(self, req_id: str) -> bool:
         """Whether the hint's own work is over.
 
-        A hint that landed its keys holds no pins after the step's release
-        pass, since its request is not scheduled. One that is still getting
-        keys promoted either holds pins or has its promotion jobs open. Keys
-        another request promotes are not this hint's work to wait for.
+        A hint holding commit pins waits, through `_plan_has_pending_key`, on
+        keys in its plan that are not yet pinned, including a promotion another
+        request started. Keys outside its plan are not waited on.
         """
         state = self._req_state[req_id]
         return not state.promotion_job_ids and not state.commit_pins
@@ -2195,20 +2187,35 @@ class TieringOffloadingManager(OffloadingManager):
         Record request-level and cascade opt-out decisions separately.
         """
         state = RequestState(req_context=req_context)
-        self._metrics.on_new_request(req_context)
-        for tier_idx, tier in enumerate(self.secondary_tiers):
-            if tier_idx == exclude_tier_idx:
-                continue
-            tier_ctx = tier.on_new_request(req_context)
-            if not tier_ctx.receives_stores:
-                if state.skip_cascade_tiers is None:
-                    state.skip_cascade_tiers = set()
-                state.skip_cascade_tiers.add(tier_idx)
-            if tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL:
-                if state.request_level_tiers is None:
-                    state.request_level_tiers = set()
-                state.request_level_tiers.add(tier_idx)
-        self.primary_tier.on_new_request(req_context)
+        finishers: list[Callable[[ReqContext], None]] = []
+        try:
+            self._metrics.on_new_request(req_context)
+            finishers.append(self._metrics.on_request_finished)
+            for tier_idx, tier in enumerate(self.secondary_tiers):
+                if tier_idx == exclude_tier_idx:
+                    continue
+                tier_ctx = tier.on_new_request(req_context)
+                finishers.append(tier.on_request_finished)
+                if not tier_ctx.receives_stores:
+                    if state.skip_cascade_tiers is None:
+                        state.skip_cascade_tiers = set()
+                    state.skip_cascade_tiers.add(tier_idx)
+                if tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL:
+                    if state.request_level_tiers is None:
+                        state.request_level_tiers = set()
+                    state.request_level_tiers.add(tier_idx)
+            self.primary_tier.on_new_request(req_context)
+            finishers.append(self.primary_tier.on_request_finished)
+        except Exception:
+            for finish in reversed(finishers):
+                try:
+                    finish(req_context)
+                except Exception:
+                    logger.exception(
+                        "Failed to roll back registration of request %s",
+                        req_context.req_id,
+                    )
+            raise
         self._req_state[req_context.req_id] = state
 
         policy = (
@@ -2512,13 +2519,6 @@ class TieringOffloadingManager(OffloadingManager):
         if stats is not None and stats.is_empty():
             stats = None
 
-        prefetch_stats = self._take_prefetch_hint_stats()
-        if prefetch_stats is not None:
-            if stats is None:
-                stats = prefetch_stats
-            else:
-                stats.aggregate(prefetch_stats)
-
         self._metrics.record_backpressure(self.secondary_tiers)
         self._metrics.record_tier_ready(self.secondary_tiers)
         metrics_stats = self._metrics.take_stats()
@@ -2538,18 +2538,6 @@ class TieringOffloadingManager(OffloadingManager):
             else:
                 stats.aggregate(tier_stats)
 
-        return stats
-
-    def _take_prefetch_hint_stats(self) -> OffloadingConnectorStats | None:
-        """Drain the prefetch hints this manager accepted into a stats payload."""
-        if not self._prefetch_hint_outcomes:
-            return None
-        stats = OffloadingConnectorStats()
-        for labels, count in self._prefetch_hint_outcomes.items():
-            stats.increase_counter(
-                CPUOffloadingMetrics.HINT_ACTIONS, count, labelvalues=labels
-            )
-        self._prefetch_hint_outcomes.clear()
         return stats
 
     @override

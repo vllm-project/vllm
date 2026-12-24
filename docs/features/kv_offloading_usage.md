@@ -78,9 +78,12 @@ the load it precedes: the connector names the chunks the load path itself would
 read for a load ending at the hinted prefix, per KV cache group, and hands them
 to the offloading manager. A group that loads only its sliding window (hybrid
 models) is keyed over that window alone, so its first chunks are not asked for;
-a DFlash group is keyed from its anchor chunk, as a real load is. Every
-`cpu.prefetch` action the request carries is handed over. A connector that does
-not read offloaded KV ignores prefetch hints, and only a tiering manager
+a DFlash group is skipped because its anchor depends on the full request length,
+which a hint does not carry. Only the first four `cpu.prefetch` actions in a
+request are considered, an action naming more than 1024 block hashes is ignored,
+and at most 32 hint jobs stay open at once; further hints are dropped until
+earlier jobs settle. A connector that does not read offloaded KV ignores
+prefetch hints, and only a tiering manager
 promotes: a CPU-only, filesystem-direct, or write-only connector has nothing to
 promote and does not count the hint as applied. The manager's `prefetch()` owns
 the job from then on, so it starts promoting the chunks from secondary tiers

@@ -4985,6 +4985,25 @@ def _make_hint_tiering(num_chunks: int):
     ), sec
 
 
+def _make_hint_tiering_with_tiers(num_chunks: int, tier_types: list[str]):
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=num_chunks, mmap_region=_mock_mmap_region(num_chunks)
+    )
+    lock = threading.Lock()
+    view = primary.get_kv_memoryview()
+    tiers = [
+        MetricsSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(view, lock),
+            tier_type=tier_type,
+        )
+        for tier_type in tier_types
+    ]
+    return TieringOffloadingManager(
+        lock=lock, primary_tier=primary, secondary_tiers=tiers
+    ), tiers
+
+
 _PREFETCH_STEP = ScheduleEndContext((), (), ())
 
 
@@ -5150,6 +5169,7 @@ def test_prefetch_keeps_the_carrier_tier_filter_and_drops_its_hints():
     carrier = ReqContext(
         "carrier",
         kv_hints=KvHintsEnvelope("0.1", "carrier", [retain]),
+        kv_transfer_params={"remote_decoder": "p2p"},
         load_tier_filter=TierFilter(matchers=(TierMatcher(locality=Locality.LOCAL),)),
     )
     looked_up = []
@@ -5159,6 +5179,7 @@ def test_prefetch_keeps_the_carrier_tier_filter_and_drops_its_hints():
     (job,) = mgr._prefetch_jobs.values()
     assert job.req_context.load_tier_filter is carrier.load_tier_filter
     assert job.req_context.kv_hints is None
+    assert job.req_context.kv_transfer_params is None
     assert job.req_context.session_id is carrier.session_id
 
     mgr.on_schedule_end(_PREFETCH_STEP)
@@ -5198,40 +5219,89 @@ def test_prefetch_probes_each_key_once_and_reprobes_only_retry_keys():
     assert calls == [(key, False) for key in retry_keys]
 
 
-def test_prefetch_releases_earlier_tiers_when_registration_raises(monkeypatch):
-    mgr, sec = _make_hint_tiering(2)
+def test_on_new_request_rolls_back_only_registered_tiers(monkeypatch):
+    mgr, (first, failing) = _make_hint_tiering_with_tiers(
+        2, ["test_metrics_0", "test_metrics_1"]
+    )
     finished = []
 
     def fail_on_new_request(ctx):
         raise RuntimeError("registration failed")
 
-    monkeypatch.setattr(sec, "on_new_request", fail_on_new_request)
-    primary_finished = mgr.primary_tier.on_request_finished
-    secondary_finished = sec.on_request_finished
+    monkeypatch.setattr(failing, "on_new_request", fail_on_new_request)
+    original_finish = first.on_request_finished
 
-    def primary_cleanup(ctx):
-        finished.append(("primary", ctx.req_id))
-        primary_finished(ctx)
-
-    def secondary_cleanup(ctx):
+    def finish_first(ctx):
         finished.append(("secondary", ctx.req_id))
-        secondary_finished(ctx)
+        original_finish(ctx)
 
-    monkeypatch.setattr(mgr.primary_tier, "on_request_finished", primary_cleanup)
-    monkeypatch.setattr(sec, "on_request_finished", secondary_cleanup)
+    monkeypatch.setattr(first, "on_request_finished", finish_first)
+    monkeypatch.setattr(
+        failing,
+        "on_request_finished",
+        lambda ctx: finished.append(("failing", ctx.req_id)),
+    )
+    monkeypatch.setattr(
+        mgr.primary_tier,
+        "on_request_finished",
+        lambda ctx: finished.append(("primary", ctx.req_id)),
+    )
+
+    with pytest.raises(RuntimeError, match="registration failed"):
+        mgr.on_new_request(ReqContext("carrier"))
+
+    assert finished == [("secondary", "carrier")]
+    assert "carrier" not in mgr._req_state
+    assert "carrier" not in mgr._metrics._request_states
+    assert "carrier" not in mgr.primary_tier._request_accesses
+    assert not mgr.has_pending_work()
+    stats = mgr.get_stats()
+    assert stats is None or (
+        CPUOffloadingMetrics.HINT_ACTIONS not in stats.data["data"]
+    )
+
+
+def test_prefetch_rollback_contains_cleanup_errors(monkeypatch):
+    mgr, (first, failing) = _make_hint_tiering_with_tiers(
+        2, ["test_metrics_0", "test_metrics_1"]
+    )
+    hint_ids = []
+
+    def fail_on_new_request(ctx):
+        hint_ids.append(ctx.req_id)
+        raise RuntimeError("registration failed")
+
+    def fail_cleanup(ctx):
+        raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(failing, "on_new_request", fail_on_new_request)
+    monkeypatch.setattr(first, "on_request_finished", fail_cleanup)
 
     with pytest.raises(RuntimeError, match="registration failed"):
         mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
 
-    assert [kind for kind, _ in finished] == ["primary", "secondary"]
-    (hint_id,) = {req_id for _, req_id in finished}
-    assert hint_id.startswith("kv-prefetch-")
-    assert hint_id not in mgr._req_state
+    (hint_id,) = hint_ids
     assert hint_id not in mgr._metrics._request_states
-    assert hint_id not in mgr.primary_tier._request_accesses
+    assert hint_id not in mgr._req_state
     assert mgr._prefetch_jobs == {}
     assert not mgr.has_pending_work()
-    assert mgr._prefetch_hint_outcomes == {}
+
+
+def test_prefetch_caps_open_hint_jobs(monkeypatch):
+    from vllm.v1.kv_offload.tiering import manager as manager_module
+
+    mgr, sec = _make_hint_tiering(2)
+    monkeypatch.setattr(manager_module, "_MAX_OPEN_PREFETCH_JOBS", 1)
+
+    mgr.prefetch(to_keys([1]), [16], _prefetch_ctx())
+    mgr.prefetch(to_keys([2]), [32], _prefetch_ctx())
+
+    assert len(mgr._prefetch_jobs) == 1
+    stats = mgr.get_stats()
+    assert stats is not None
+    assert stats.data["data"][CPUOffloadingMetrics.HINT_ACTIONS] == {
+        ("cpu.prefetch", "applied"): 1
+    }
 
 
 def test_prefetch_counts_applied_only_at_the_tiering_handover():

@@ -17,6 +17,10 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.utils import EOS_TOKEN_ID
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    _MAX_PREFETCH_ACTIONS,
+    _MAX_PREFETCH_HASHES,
+)
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
@@ -179,7 +183,7 @@ def test_hint_keys_a_sliding_window_group_only_where_it_loads(request_runner):
     assert windowed_positions == (28, 32)
 
 
-def test_a_dflash_hint_keys_the_anchor_load(request_runner):
+def test_a_dflash_hint_skips_the_anchored_draft_group(request_runner):
     runner = make_runner(
         request_runner,
         kv_cache_groups=[
@@ -197,12 +201,9 @@ def test_a_dflash_hint_keys_the_anchor_load(request_runner):
     add_hint(runner, HINT_HASHES)
 
     full_keys, full_positions = chunk_plan(0, len(HINT_HASHES))
-    draft_keys, draft_positions = chunk_plan(6, 2, group_idx=1)
-    # 32 hinted tokens with a 7-token reach: the drafter reads chunks 6 and 7.
-    assert handed_over(runner) == [
-        (full_keys + draft_keys, full_positions + draft_positions, "carrier")
-    ]
-    assert draft_positions == (28, 32)
+    # The drafter's anchor depends on the full request length, which the hint
+    # does not carry. Its group is skipped rather than keyed from a guess.
+    assert handed_over(runner) == [(full_keys, full_positions, "carrier")]
 
 
 def test_a_hint_without_a_whole_chunk_is_declined(request_runner):
@@ -267,6 +268,26 @@ def test_every_prefetch_action_is_handed_over(request_runner):
         (first_keys, first_positions, "carrier"),
         (second_keys, second_positions, "carrier"),
     ]
+
+
+def test_only_the_first_prefetch_actions_are_handed_over(request_runner):
+    runner = make_runner(request_runner)
+    keys, positions = chunk_plan(0, 2)
+
+    add_hint(runner, *[HINT_HASHES[:2]] * (_MAX_PREFETCH_ACTIONS + 1))
+
+    assert handed_over(runner) == [(keys, positions, "carrier")] * _MAX_PREFETCH_ACTIONS
+
+
+def test_an_oversized_prefetch_hint_is_declined(request_runner):
+    runner = make_runner(request_runner)
+    oversized = tuple(
+        bytes([0xB0, i % 256, i // 256]) * 4 for i in range(_MAX_PREFETCH_HASHES + 1)
+    )
+
+    add_hint(runner, oversized)
+
+    assert handed_over(runner) == []
 
 
 def test_a_connector_that_does_not_read_ignores_hints(request_runner):
