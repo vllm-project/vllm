@@ -66,8 +66,8 @@ from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .ops.qsa_nvfp4 import qsa_store_nvfp4_cache
+from .ops.sequence_parallel import get_full_num_tokens, is_hc_sp_active, sp_gather
 from .qsa_indexer import QSAIndexer
-from .sequence_parallel import get_full_num_tokens, is_hc_sp_active, sp_gather
 
 
 class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):

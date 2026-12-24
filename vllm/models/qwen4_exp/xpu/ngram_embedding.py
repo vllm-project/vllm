@@ -41,7 +41,7 @@ from .host_staged_embedding import (
     Qwen4ExpPLEHostMemoryEmbedding,
     Qwen4ExpPLEHostStagedEmbedding,
 )
-from .sequence_parallel import is_hc_sp_active, sp_combine
+from .ops.sequence_parallel import is_hc_sp_sharded, sp_combine
 
 logger = init_logger(__name__)
 
@@ -647,7 +647,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         output_dtype = embeddings.dtype
         if is_fp8(embeddings):
             embeddings = embeddings.view(torch.int8)
-        embeddings = sp_combine(embeddings, self.use_reduce_scatter, is_hc_sp_active())
+        embeddings = sp_combine(embeddings, self.use_reduce_scatter, is_hc_sp_sharded())
         return embeddings.view(output_dtype)
 
     def forward(
