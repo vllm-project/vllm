@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Real-engine regression for shared in-flight Mooncake Store loads.
 
-Two requests that hit the same stored prefix enter the scheduler together.
+Two requests that hit the same stored prefix enter the same scheduling step.
 With `shared_load_wait_ms > 0` the second request defers to the first
 request's in-flight load and later reuses the loaded blocks from the local
 prefix cache instead of issuing another Store GET. The test checks one Store
@@ -24,7 +24,7 @@ from collections.abc import Iterator
 import pytest
 
 from tests.models.utils import check_logprobs_close
-from vllm import SamplingParams, TokensPrompt
+from vllm import RequestOutput, SamplingParams, TokensPrompt
 from vllm.config import KVTransferConfig
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
@@ -165,14 +165,24 @@ def test_overlapping_shared_prefix_loads_once(vllm_runner) -> None:
         _reset_gpu_prefix_cache(llm)
         load_gets_before = _store_operation_count(llm, "load_get")
 
-        outputs = llm.generate(
-            [
-                TokensPrompt(prompt_token_ids=prompt),
-                TokensPrompt(prompt_token_ids=prompt),
-            ],
-            params,
-            use_tqdm=False,
-        )
+        # Hold scheduling while both prompts are added so the first step sees
+        # both requests. With the default multiprocess engine, a plain
+        # generate() adds prompts one at a time while the engine is already
+        # stepping, so the second request could arrive after the first load
+        # published its blocks and match them through plain prefix caching.
+        llm.sleep(level=0, mode="keep")
+        try:
+            llm.enqueue(
+                [
+                    TokensPrompt(prompt_token_ids=prompt),
+                    TokensPrompt(prompt_token_ids=prompt),
+                ],
+                params,
+                use_tqdm=False,
+            )
+        finally:
+            llm.wake_up(tags=["scheduling"])
+        outputs = llm.wait_for_completion(output_type=RequestOutput, use_tqdm=False)
         load_gets_after = _store_operation_count(llm, "load_get")
         control = llm.generate(
             [TokensPrompt(prompt_token_ids=prompt, cache_salt="cold-control")],

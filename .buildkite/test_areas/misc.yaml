@@ -208,6 +208,29 @@ steps:
       depends_on:
       - image-build-amd
 
+# The shared KV Connectors steps exclude vllm/distributed/kv_transfer/ from
+# their triggers, so a Mooncake Store implementation change would not run the
+# shared-load engine regression. Run it whenever the connector changes.
+- label: ":nvidia: (H200 MIG 35GB) V1 Mooncake Store Connector"
+  device: h200_35gb
+  key: v1-mooncake-store-connector
+  automatic_shard: true
+  timeout_in_minutes: 45
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/
+    - vllm/distributed/kv_transfer/kv_connector/v1/base.py
+    - vllm/distributed/mooncake_store.py
+    - tests/v1/kv_connector/unit/test_mooncake_store_shared_load_e2e.py
+    - tests/utils.py
+    - tests/models/utils.py
+    - tests/conftest.py
+    - .buildkite/scripts/check-kv-connectors.sh
+  working_dir: "/vllm-workspace/"
+  commands:
+    - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
+    - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    - pytest -v -s tests/v1/kv_connector/unit/test_mooncake_store_shared_load_e2e.py
+
 # The shared KV Connectors steps above exclude vllm/distributed/kv_transfer/ from
 # their triggers, and CUDA skips MoRIIO's mori/aiter-gated tests. Run the whole
 # MoRIIO suite on ROCm whenever the connector or its tests change.
