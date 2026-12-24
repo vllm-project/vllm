@@ -1198,3 +1198,81 @@ def test_zaya_serving_defaults_for_diffusion_checkpoints_only(
     if not diffusion:
         assert config.kernel_config.moe_backend == "auto"
         assert config.kernel_config.linear_backend == "auto"
+
+
+@pytest.fixture(scope="module")
+def lara_mini_tiny_random(tmp_path_factory) -> str:
+    """A random tiny Lara Mini with every token mixer and a 16-token window."""
+    HF_EXAMPLE_MODELS.get_hf_info("LaraMiniForCausalLM").check_transformers_version(
+        on_fail="skip"
+    )
+    import torch
+    from transformers import AutoTokenizer, LaraMiniConfig, LaraMiniForCausalLM
+
+    config = LaraMiniConfig(
+        num_hidden_layers=5,
+        layer_types=[
+            "linear_attention",
+            "sliding_attention",
+            "linear_attention",
+            "full_attention",
+            "sliding_attention",
+        ],
+        hidden_size=256,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        num_experts=8,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        sliding_window=16,
+        initializer_range=0.2,
+    )
+    torch.manual_seed(0)
+    model = LaraMiniForCausalLM(config).to(torch.bfloat16)
+    path = tmp_path_factory.mktemp("lara_mini_tiny_random")
+    model.save_pretrained(path)
+    # Lara Mini shares the Qwen3 vocabulary; its own repo is gated
+    AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B").save_pretrained(path)
+    return str(path)
+
+
+def test_lara_mini(
+    hf_runner,
+    vllm_runner,
+    example_prompts,
+    lara_mini_tiny_random,
+) -> None:
+    """Lara Mini interleaves Gated DeltaNet, sliding-window RoPE and global NoPE
+    attention. Prompts past the window, prefilled in chunks and then served from
+    the prefix cache, must match Transformers."""
+    max_tokens, num_logprobs = 32, 5
+    # Hybrid models enlarge the cache block to fit the GDN state, so prompts must
+    # span whole blocks to be cached
+    prompts = [prompt * 20 for prompt in example_prompts]
+    with hf_runner(lara_mini_tiny_random) as hf_model:
+        hf_outputs = hf_model.generate_greedy_logprobs_limit(
+            prompts, max_tokens, num_logprobs
+        )
+
+    with vllm_runner(
+        lara_mini_tiny_random,
+        max_num_seqs=MAX_NUM_SEQS,
+        enable_chunked_prefill=True,
+        max_num_batched_tokens=32,
+        enable_prefix_caching=True,
+    ) as vllm_model:
+        # The first pass prefills cold, the second hits the prefix cache
+        for _ in range(2):
+            vllm_outputs = vllm_model.generate_greedy_logprobs(
+                prompts, max_tokens, num_logprobs
+            )
+            check_logprobs_close(
+                outputs_0_lst=hf_outputs,
+                outputs_1_lst=vllm_outputs,
+                name_0="hf",
+                name_1="vllm",
+            )
+        probe = vllm_model.llm.generate(prompts, SamplingParams(max_tokens=1))
+        assert all(output.num_cached_tokens > 0 for output in probe)
