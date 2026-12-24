@@ -1541,6 +1541,30 @@ def test_hisparse_admitted_async_loads_can_finish_with_nothing_running(
     assert output.num_scheduled_tokens.get("first", 0) > 0
 
 
+@pytest.mark.parametrize(
+    ("host_num_blocks", "num_tokens"),
+    # 40 tokens + a 5-token step fill 3 pages; 124 + 5 is capped at
+    # max_model_len (128), filling 8.
+    [(4, 40), (9, 124)],
+    ids=["room-in-last-page", "capped-at-max-model-len"],
+)
+def test_hisparse_import_counts_the_decode_step_once(
+    tmp_path, host_num_blocks, num_tokens
+):
+    """An import whose prompt and first spec decode step exactly fill the host
+    pool is admitted: the step is counted once, within max_model_len."""
+    matched_tokens = num_tokens - num_tokens % HISPARSE_BLOCK_SIZE
+    scheduler, _ = _make_hisparse_scheduler(
+        tmp_path, host_num_blocks, matched_tokens, num_speculative_tokens=4
+    )
+    request = make_request(
+        "import", list(range(num_tokens)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    scheduler.add_request(request)
+    scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
 def test_hisparse_import_reservation_does_not_gate_local_admissions(tmp_path):
     """Like the GPU pool's, the host reservation only gates async loads; a
     local admission runs and can be preempted, so it cannot strand an import."""
@@ -2471,7 +2495,10 @@ def make_kv_cache_config_three_types(
 
 
 @pytest.mark.parametrize("draft_sharded", [True, False])
-def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded):
+@pytest.mark.parametrize(
+    "evicted_group", [None, 1, 2], ids=["intact", "draft", "mamba"]
+)
+def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded, evicted_group):
     """Prefix lookup must use each group's DCP size, not the process-wide one.
 
     Target MLA is sharded; draft MLA can opt out and Mamba stays replicated.
@@ -2553,6 +2580,21 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded):
     ]
 
     manager.free(req0)
+    if evicted_group is not None:
+        manager.block_pool.evict_blocks(
+            {computed_blocks.blocks[evicted_group][-1].block_id}
+        )
+    connector_blocks, local_hit, _, hit_diverged = (
+        manager.get_computed_blocks_for_connector(req1)
+    )
+    if evicted_group == 1:
+        # Draft KV cannot be restored by the Mamba-only transfer fast path.
+        assert local_hit == manager.get_computed_blocks(req1)[1] == 0
+        assert not hit_diverged
+    else:
+        assert local_hit == len(common_token_ids)
+        assert hit_diverged == (evicted_group == 2)
+    manager.truncate_computed_blocks(connector_blocks, local_hit)
     manager.free(req1)
 
 
@@ -6384,11 +6426,13 @@ def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks
     assert (blocks is not None) is fits
 
 
-@pytest.mark.parametrize(("reserved_blocks", "fits"), [(4, True), (10, False)])
-def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
+@pytest.mark.parametrize(
+    ("reserved_blocks", "fits"), [(2, True), (3, False), (10, False)]
+)
+def test_full_sequence_admission_preserves_reserved_device_blocks(
     reserved_blocks, fits
 ):
-    """Reservations constrain the current allocation, not the entire prompt."""
+    """The full prompt must fit beside other requests' reserved blocks."""
     block_size = 16
     config = KVCacheConfig(
         num_blocks=11,  # Ten usable blocks after the null block.
@@ -8199,9 +8243,36 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.get_num_free_blocks() < initial_free
 
     fa_bid = manager.get_block_ids(req.request_id)[0][0]
+    expected_fa_hash = make_block_hash_with_group_id(req.block_hashes[1], 0)
     assert manager.has_cached_block(req.block_hashes[1], 0) is True
     assert manager.has_cached_block(BlockHash(b"missing"), 0) is False
+    assert manager.get_cached_block_id(req.block_hashes[1], 0) == fa_bid
+    assert manager.get_cached_block_id(BlockHash(b"missing"), 0) is None
+    assert manager.is_block_unmaterialized(fa_bid) is True
+    assert manager.is_block_unmaterialized(0) is False
+    manager.new_step_starts()
+    assert manager.is_block_unmaterialized(fa_bid) is False
     assert manager.get_num_cached_tokens_per_group(req) == (32, 32)
+
+    # Hash metadata inspection (primary, partial secondary alias, and null block).
+    fa_info = manager.get_block_hash_info(fa_bid)
+    assert fa_info.block_id == fa_bid
+    assert fa_info.block_hash == expected_fa_hash
+    assert fa_info.secondary_hashes == ()
+    assert fa_info.num_tokens == 32
+
+    partial_alias = make_block_hash_with_group_id(req.block_hashes[0], 0)
+    manager.block_pool._insert_block_hash(
+        partial_alias, manager.block_pool.blocks[fa_bid], num_tokens=None
+    )
+    fa_info_with_alias = manager.get_block_hash_info(fa_bid)
+    assert fa_info_with_alias.secondary_hashes == (partial_alias,)
+
+    null_info = manager.get_block_hash_info(0)
+    assert null_info.block_id == 0
+    assert null_info.block_hash is None
+    assert null_info.secondary_hashes == ()
+    assert null_info.num_tokens is None
 
     # Deferred block return round-trip.
     popped = manager.pop_blocks_for_free(req)
@@ -8209,8 +8280,42 @@ def test_kv_cache_manager_encapsulation_helpers():
     manager.free_blocks(popped)
     assert manager.get_num_free_blocks() == initial_free
 
-    # Block-ID refcount pinning round-trip.
-    manager.touch_block_ids([fa_bid])
-    assert manager.get_num_free_blocks() == initial_free - 1
+    # Bounded eviction-order scan of free blocks.
+    assert list(manager.iter_free_block_hashes(0)) == []
+    assert list(manager.iter_free_block_hashes(-1)) == []
+    first_three = list(manager.iter_free_block_hashes(3))
+    assert len(first_three) == 3
+    all_free = list(manager.iter_free_block_hashes(initial_free + 5))
+    assert len(all_free) == initial_free
+    assert [info.block_id for info in all_free[:3]] == [
+        info.block_id for info in first_three
+    ]
+    assert all_free[0].block_hash is None
+    fa_scan_entry = next(info for info in all_free if info.block_id == fa_bid)
+    assert fa_scan_entry == fa_info_with_alias
+
+    # Block-ID refcount pinning and deprioritization round-trip.
+    mamba_bid = next(
+        info.block_id
+        for info in all_free
+        if info.block_hash is not None and info.block_id != fa_bid
+    )
+    uncached_bid = all_free[0].block_id
+    manager.touch_block_ids([fa_bid, mamba_bid])
+    assert manager.get_num_free_blocks() == initial_free - 2
     manager.free_block_ids([fa_bid])
+    assert manager.get_num_free_blocks() == initial_free - 1
+    # Deprioritizing skips still-referenced and uncached blocks, moving only
+    # free cached blocks ahead of normal LRU entries.
+    manager.deprioritize_block_ids([fa_bid, uncached_bid, mamba_bid, 0])
+    free_after_deprio = [
+        info.block_id for info in manager.iter_free_block_hashes(initial_free)
+    ]
+    assert free_after_deprio[0] == uncached_bid
+    assert mamba_bid not in free_after_deprio
+    manager.free_block_ids([mamba_bid])
+    free_final = [
+        info.block_id for info in manager.iter_free_block_hashes(initial_free)
+    ]
+    assert free_final.index(fa_bid) < free_final.index(mamba_bid)
     assert manager.get_num_free_blocks() == initial_free

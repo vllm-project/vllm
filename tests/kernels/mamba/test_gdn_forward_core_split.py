@@ -10,6 +10,7 @@ chunk-versus-update tolerances.
 from __future__ import annotations
 
 import dataclasses
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -36,6 +37,7 @@ from vllm.third_party.flash_linear_attention.ops.index import (
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
 pytestmark = pytest.mark.skipif(
@@ -118,7 +120,8 @@ def _run_forward_core(layer, cfg, meta, mixed_qkv, b, a):
 requires_flashinfer_gdn = pytest.mark.skipif(
     not current_platform.is_cuda()
     or not (
-        current_platform.is_device_capability(90)
+        current_platform.is_device_capability_family(80)
+        or current_platform.is_device_capability(90)
         or (
             current_platform.get_cuda_runtime_major() >= 13
             and (
@@ -127,7 +130,7 @@ requires_flashinfer_gdn = pytest.mark.skipif(
             )
         )
     ),
-    reason="FlashInfer GDN needs SM90, or SM100/SM120 with CUDA 13.",
+    reason="FlashInfer GDN needs SM8.x or SM90, or SM100/SM120 with CUDA 13.",
 )
 
 
@@ -263,26 +266,29 @@ def test_forward_core_split_matches_unified(
 @requires_flashinfer_gdn
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
-    "num_decodes,prefill_lens",
+    "num_decodes,prefill_lens,context_parallel",
     # Many short prefills take FlashInfer's regular route, a few with 8k tokens
-    # its context-parallel route.
-    [(2, [13] * 48), (0, [300, 8192])],
+    # its context-parallel route, which clears the null slot instead of skipping
+    # the dummy row's write.
+    [(2, [13] * 48, False), (0, [300, 8192], True)],
 )
 @torch.inference_mode()
 def test_flashinfer_prefill_correctness(
-    dist_init, state_dtype, num_decodes, prefill_lens
+    dist_init, state_dtype, num_decodes, prefill_lens, context_parallel
 ):
     """FlashInfer reads and writes the prefill states in place in the cache,
     Triton/FLA, the reference, gathers and scatters them. Every other prefill
     is fresh: it starts from the zero state, not from the stale state in its
-    slot. The slots outside the batch, such as the null slot, keep their
-    contents."""
+    slot. The slots outside the batch keep their contents. A dummy row, as in
+    CUDA-graph capture, points at the null slot and writes no state there: the
+    context-parallel route leaves it zeroed, the other route untouched."""
     device = torch.device("cuda")
     gen = torch.Generator(device=device).manual_seed(0)
 
     def randn(*shape, dtype=torch.bfloat16):
         return torch.randn(*shape, device=device, generator=gen).to(dtype)
 
+    prefill_lens = [*prefill_lens, 8]  # the fresh dummy row
     batch = BatchSpec(
         seq_lens=[64] * num_decodes
         + [length + 37 * (i % 2) for i, length in enumerate(prefill_lens)],
@@ -294,6 +300,7 @@ def test_flashinfer_prefill_correctness(
     # Block zero is the null slot, not a live request's recurrent state.
     common = common.replace(block_table_tensor=common.block_table_tensor + 1)
     pool_size = int(common.block_table_tensor.max().item()) + 1
+    common.block_table_tensor[-1] = NULL_BLOCK_ID
     config = _make_vllm_config("qwen", "triton").model_config.hf_text_config
     h, hv = config.linear_num_key_heads, config.linear_num_value_heads
     k, v = config.linear_key_head_dim, config.linear_value_head_dim
@@ -303,8 +310,8 @@ def test_flashinfer_prefill_correctness(
     )
     num_tokens = batch.compute_num_tokens()
     conv_state = randn(pool_size, *conv_shape) * 0.05
+    # The null slot holds a stale state too, so that a write to it shows.
     ssm_state = randn(pool_size, *ssm_shape, dtype=state_dtype)
-    ssm_state[0] = 0
     # Slow decay, so that a stale state read by a fresh prefill shows.
     a_log = randn(hv, dtype=torch.float32) * 0.1 - 8
     dt_bias = randn(hv, dtype=torch.float32) * 0.1
@@ -341,15 +348,23 @@ def test_flashinfer_prefill_correctness(
             dt_bias,
             conv_weight,
         )
-        out = _run_forward_core(layer, cfg, meta, mixed_qkv, b, a)
+        # The context-parallel route needs fewer (sequence, head) pairs than
+        # SMs: pin the count so that the route taken does not depend on the GPU.
+        with patch.object(current_platform, "num_compute_units", return_value=1024):
+            out = _run_forward_core(layer, cfg, meta, mixed_qkv, b, a)
         results.append((out, *layer.kv_cache))
 
     (out_ref, conv_ref, ssm_ref), (out, conv, ssm) = results
     atol = rtol = 2e-2 if state_dtype == torch.float32 else 6e-2
-    torch.testing.assert_close(out, out_ref, atol=atol, rtol=rtol)
+    # The conv kernel skips null-block rows: the dummy row's output is undefined.
+    real = slice(None, -prefill_lens[-1])
+    torch.testing.assert_close(out[real], out_ref[real], atol=atol, rtol=rtol)
     torch.testing.assert_close(conv, conv_ref, atol=0, rtol=0)
     assert meta.non_spec_state_indices_tensor is not None
     in_batch = torch.zeros(pool_size, dtype=torch.bool, device=device)
     in_batch[meta.non_spec_state_indices_tensor.long()] = True
+    in_batch[NULL_BLOCK_ID] = False
     torch.testing.assert_close(ssm[in_batch], ssm_ref[in_batch], atol=atol, rtol=rtol)
+    if context_parallel:
+        ssm_state[NULL_BLOCK_ID] = 0
     assert torch.equal(ssm[~in_batch], ssm_state[~in_batch])

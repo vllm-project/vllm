@@ -43,8 +43,9 @@ def _file_mapper(
     pp_size: int = 1,
     pcp_size: int = 1,
     rank: int = 0,
+    mapper_cls: type[FileMapper] = FileMapper,
 ) -> FileMapper:
-    return FileMapper(
+    return mapper_cls(
         root_dir=root_dir,
         model_name="test",
         tokens_per_hash=16,
@@ -316,7 +317,16 @@ def test_all_ranks_lookup_answers_each_key_alone(tmp_path):
     """In one batch, each key hits only on its own complete set of files, here
     at TP=2 with one key missing _r0 and another missing _r1."""
     root = str(tmp_path)
-    r0, r1 = _file_mapper(root, tp_size=2), _file_mapper(root, tp_size=2, rank=1)
+    mapped = []
+
+    class RecordingFileMapper(FileMapper):
+        def get_file_names(self, keys, rank):
+            keys = list(keys)
+            mapped.extend((key, rank) for key in keys)
+            return super().get_file_names(keys, rank)
+
+    r0 = _file_mapper(root, tp_size=2, mapper_cls=RecordingFileMapper)
+    r1 = _file_mapper(root, tp_size=2, rank=1)
     only_r1, only_r0, both = _key(1), _key(2), _key(3)
     for mapper, key in [(r1, only_r1), (r0, only_r0), (r0, both), (r1, both)]:
         _write_file(mapper, key)
@@ -324,6 +334,7 @@ def test_all_ranks_lookup_answers_each_key_alone(tmp_path):
     try:
         keys = [only_r1, only_r0, both]
         assert list(lookup.batch_lookup(keys, _CTX)) == [False, False, True]
+        assert (only_r1, 1) not in mapped
     finally:
         lookup.shutdown()
 
