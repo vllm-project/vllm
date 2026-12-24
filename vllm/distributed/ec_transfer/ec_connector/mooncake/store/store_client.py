@@ -18,7 +18,7 @@ from typing import Any
 
 import torch
 
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
     TensorSpec,
 )
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
