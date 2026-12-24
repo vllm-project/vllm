@@ -1275,8 +1275,7 @@ class PaddleOCRVLForConditionalGeneration(
         del max_frames_per_batch, path, axis_keys
         vision_cfg = self.config.vision_config
         m = self.visual.spatial_merge_size
-        # Capture one full-budget sequence. prepare_encoder_metadata pads
-        # cu_seqlens to max_batch_size independently of the patch capacity.
+        # Capture the exact token budget; cu_seqlens is padded separately.
         grid_config = [(1, m, token_budget * m)]
         total_patches = sum(t * h * w for t, h, w in grid_config)
 
