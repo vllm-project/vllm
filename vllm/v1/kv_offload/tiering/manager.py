@@ -110,6 +110,8 @@ class RequestState:
     req_context: ReqContext
     pending_primary_store_keys: int = 0
     is_finished: bool = False
+    # A promotion was refused because the primary tier had no room for it.
+    is_promotion_refused: bool = False
     request_level_tiers: set[int] | None = None
     skip_cascade_tiers: set[int] | None = None
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
@@ -1311,7 +1313,13 @@ class TieringOffloadingManager(OffloadingManager):
             bool(self.primary_tier.is_evictable(key)) for key in residents
         )
         num_needed = len(keys) + num_evictable + len(self._unallocated_promotion_keys)
-        return num_needed <= self.primary_tier.get_num_available_chunks()
+        if num_needed <= self.primary_tier.get_num_available_chunks():
+            return True
+        # The caller may ask again for fewer keys, or on a later step.
+        if keys and not state.is_promotion_refused:
+            state.is_promotion_refused = True
+            self._metrics.on_promotion_allocation_failure()
+        return False
 
     def _queue_promotion(
         self,
