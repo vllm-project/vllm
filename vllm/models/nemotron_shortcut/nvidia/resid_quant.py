@@ -1442,18 +1442,9 @@ def forward_backbone(
     model, streams: torch.Tensor, aux_hidden_states: list[torch.Tensor]
 ) -> torch.Tensor:
     """resid_fast.forward_backbone with the folds."""
-    layers = list(model.layers)
-    pre = _rf._orig_pre(layers[0], streams)
-    for i, layer in enumerate(layers):
-        nxt = layers[i + 1] if i + 1 < len(layers) else None
-        spec = _next_spec_q(model, nxt)
-        capture = i + 1 in model.aux_hidden_state_layers
-        streams, pre = _layer_fast_q(
-            layer, streams, pre, spec, store=nxt is not None or capture
-        )
-        if capture:
-            aux_hidden_states.append(model._read_aux_hidden(streams))
-    return pre[0]
+    return _rf.forward_backbone(
+        model, streams, aux_hidden_states, _next_spec_q, _layer_fast_q
+    )
 
 
 # ----------------------------------------------------------------------------- latent fc2 norm + quant

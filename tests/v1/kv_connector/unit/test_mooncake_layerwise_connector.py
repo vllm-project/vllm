@@ -160,7 +160,10 @@ def _copy_destination_metadata(worker, destinations, requests):
     return msgspec.structs.replace(
         metadata,
         remote_engine_id="decode-engine",
-        kv_caches_base_addr=[tensor.data_ptr() for tensor in destinations],
+        regions=[
+            msgspec.structs.replace(region, base_addr=tensor.data_ptr())
+            for region, tensor in zip(metadata.regions, destinations, strict=True)
+        ],
     )
 
 
@@ -224,6 +227,41 @@ async def test_layerwise_missing_layers_only_fail_the_affected_request(num_peers
 
 
 @pytest.mark.asyncio
+async def test_layerwise_tp_slice_preserves_page_stride():
+    """Adjacent blocks each need the second half of the producer's KV heads."""
+    name = "model.layers.0.self_attn"
+
+    def spec(heads):
+        return AttentionSpec(
+            block_size=16, num_kv_heads=heads, head_size=8, dtype=torch.float16
+        )
+
+    with _layerwise_copy_worker(kv_role="kv_consumer", spec=spec(2)) as decoder:
+        target = decoder.device_kv_caches[name]
+        target.zero_()
+        remote = msgspec.structs.replace(
+            _copy_destination_metadata(decoder, [target], {"a": (5, 6)}),
+            remote_tp_size=2,
+            remote_tp_rank=1,
+        )
+    with _layerwise_copy_worker(spec=spec(4)) as producer:
+        source = producer.device_kv_caches[name]
+        for block in (1, 2):
+            for head in range(4):
+                source[block, head].fill_(10 * block + head)
+        await producer.send_kv_to_decode(b"decode", AsyncMock(), remote)
+        producer.process_decode_ready_requests()
+        task = mooncake_connector.SendTask(
+            "a",
+            producer.requests_to_send["a"].destinations[remote.worker_key],
+            name,
+            mooncake_connector._BlockSlice((1, 2), (5, 6), 32),
+        )
+        producer._send_batch("decode:9000", (task,), torch.Event())
+        assert torch.equal(target[5:7], source[1:3, 2:])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("source_blocks", [(1, 2), (2, 1), (1, 3)])
 @pytest.mark.parametrize(
     "block_outer", [False, True], ids=["layer-outer", "block-outer"]
@@ -249,9 +287,9 @@ async def test_layerwise_batch_copies_each_request_and_layer(
                 req_id,
                 worker.requests_to_send[req_id].destinations[remote.worker_key],
                 name,
-                (blocks,),
-                (remote_blocks,),
-                2 * worker.logical_block_size,
+                mooncake_connector._BlockSlice(
+                    blocks, remote_blocks, 2 * worker.logical_block_size
+                ),
             )
             for req_id, blocks, remote_blocks in (
                 ("a", source_blocks, (5, 6)),
@@ -348,7 +386,7 @@ async def test_layerwise_prefix_copy_waits_for_complete_blocks_and_destination(
         SlidingWindowManager.config(sliding_window=17) if windowed else None
     )
     with _layerwise_copy_worker(manager_config=manager_config) as worker:
-        name = worker.registered_layer_names[0]
+        name = worker.registered_regions[0].layer_name
         source = worker.device_kv_caches[name]
         destination = torch.zeros_like(source)
         source[1].fill_(7)
@@ -408,7 +446,7 @@ async def test_layerwise_state_copy_waits_for_final_kv_and_excludes_scratch(recu
     source_blocks = (1, 2, 3) if recurrent else (1,)
     destination_blocks = (4, 5, 6) if recurrent else (4,)
     with _layerwise_copy_worker(spec=spec, manager_config=manager_config) as worker:
-        name = worker.registered_layer_names[0]
+        name = worker.registered_regions[0].layer_name
         source = worker.device_kv_caches[name]
         source[1].fill_(7)
         source[2:4].fill_(99)
@@ -724,13 +762,21 @@ def test_layerwise_rejects_unsupported_execution_mode(role, graph, error):
 
 
 @pytest.mark.asyncio
-async def test_layerwise_rejects_request_protocol_before_copy():
+@pytest.mark.parametrize(
+    "version,needs_draft,error",
+    [(0, False, "same transfer_mode"), (1, True, "same drafter")],
+)
+async def test_layerwise_rejects_incompatible_handshake_before_copy(
+    version, needs_draft, error
+):
     with _layerwise_copy_worker() as worker:
         source = next(iter(worker.device_kv_caches.values()))
         destination = torch.zeros_like(source)
         remote = _copy_destination_metadata(worker, [destination], {"a": (3,)})
-        remote = msgspec.structs.replace(remote, protocol_version=0)
-        with pytest.raises(ValueError, match="same transfer_mode"):
+        remote = msgspec.structs.replace(
+            remote, protocol_version=version, requires_draft_context_kv=needs_draft
+        )
+        with pytest.raises(ValueError, match=error):
             await worker.send_kv_to_decode(b"decode", AsyncMock(), remote)
         assert not torch.any(destination)
 
@@ -750,7 +796,7 @@ async def test_layerwise_ack_without_another_model_thread_poll(complete_before_s
         acknowledged.set()
 
     with _layerwise_copy_worker(before_copy=before_copy) as worker:
-        name = worker.registered_layer_names[0]
+        name = worker.registered_regions[0].layer_name
         source = worker.device_kv_caches[name]
         source[1].fill_(11)
         destination = torch.zeros_like(source)
@@ -871,7 +917,7 @@ async def test_async_layerwise_cancellation_drains_recurrent_send_before_reuse(
         manager_config=MambaManager.config(),
         before_copy=before_copy,
     ) as worker:
-        name = worker.registered_layer_names[0]
+        name = worker.registered_regions[0].layer_name
         source = worker.device_kv_caches[name]
         source[1].fill_(11)
         destination = torch.zeros_like(source)
@@ -946,7 +992,7 @@ def test_layerwise_rejects_preemption_before_dispatch():
 @pytest.mark.asyncio
 async def test_layerwise_cancel_without_pending_send_releases_once(phase):
     with _layerwise_copy_worker() as worker:
-        name = worker.registered_layer_names[0]
+        name = worker.registered_regions[0].layer_name
         source = worker.device_kv_caches[name]
         source[1].fill_(11)
         destination = torch.zeros_like(source)
@@ -1127,13 +1173,11 @@ def test_layerwise_validates_kernel_split_on_remapped_remote_group():
         # Peer places the layer in group 1 while local places it in group 0.
         remapped_ok = msgspec.structs.replace(
             remote,
-            registered_group_indices=[1],
-            registered_shared_group_ids=[[1]],
+            regions=[msgspec.structs.replace(remote.regions[0], group_index=1)],
             physical_blocks_per_group=[2, 1],
         )
-        local_regions, remote_regions = worker._prepare_layerwise_regions(remapped_ok)
-        assert len(local_regions) == len(remote_regions) == 1
-        assert remote_regions[0].group_index == 0
+        layers = worker._prepare_layerwise_regions(remapped_ok)
+        assert layers[name].remote_group == 1
 
         remapped_mismatch = msgspec.structs.replace(
             remapped_ok, physical_blocks_per_group=[1, 2]
