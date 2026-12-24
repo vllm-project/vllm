@@ -414,6 +414,8 @@ class Scheduler(SchedulerInterface):
             if self.num_spec_tokens
             else 0
         )
+        # The local hit of the request whose connector lookup is running.
+        self._lookup_local_hit = (self.kv_cache_manager.empty_kv_cache_blocks, 0)
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
@@ -1308,6 +1310,10 @@ class Scheduler(SchedulerInterface):
                         partial_tail = num_new_local_computed_tokens % self.block_size
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
+                        )
+                        self._lookup_local_hit = (
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
                         )
                         ext_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
@@ -4084,9 +4090,24 @@ class Scheduler(SchedulerInterface):
                 self._kv_fetch_counts[stage] += 1
 
     def _get_admission_limits(
-        self, request: Request, load_kv_async: bool
+        self, request: Request, num_external_computed_tokens: int, load_kv_async: bool
     ) -> AdmissionLimits:
-        """What `allocate_slots` allows a waiting request in `schedule`."""
+        """What `allocate_slots` asks of a waiting request in `schedule`, with
+        the local hit of its lookup."""
+        new_computed_blocks, num_new_computed_tokens = self._lookup_local_hit
+        partial_tail = num_new_computed_tokens % self.block_size
+        if partial_tail:
+            # The external hit replaces a local sub-block tail.
+            num_new_computed_tokens -= partial_tail
+            new_computed_blocks = self.kv_cache_manager.truncate_computed_blocks(
+                new_computed_blocks, num_new_computed_tokens
+            )
+        full_sequence_must_fit = self.scheduler_reserve_full_isl or load_kv_async
+        if not full_sequence_must_fit:
+            # The accepted hit may be rounded down to a block.
+            num_external_computed_tokens -= (
+                num_external_computed_tokens % self.block_size
+            )
         num_available_blocks = self.kv_cache_manager.get_num_free_blocks()
         if self.running and request.status in (
             RequestStatus.WAITING,
@@ -4094,10 +4115,20 @@ class Scheduler(SchedulerInterface):
         ):
             num_available_blocks -= self.kv_cache_manager.watermark_blocks
         if load_kv_async:
-            num_available_blocks -= self._inflight_prefill_reserved_blocks()
+            num_available_blocks -= (
+                self._inflight_prefill_reserved_blocks()
+                + self.kv_cache_manager.num_recyclable_hit_blocks(new_computed_blocks)
+            )
         return AdmissionLimits(
+            self.kv_cache_manager.get_num_blocks_to_admit(
+                request,
+                new_computed_blocks,
+                num_new_computed_tokens,
+                num_external_computed_tokens,
+                full_sequence_must_fit=full_sequence_must_fit,
+                num_decode_step_tokens=self._decode_step_tokens,
+            ),
             num_available_blocks,
-            min(request.num_tokens + self._decode_step_tokens, self.max_model_len),
         )
 
     def _inflight_prefill_reserved_blocks(self) -> int:

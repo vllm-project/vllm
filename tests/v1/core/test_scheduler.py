@@ -63,6 +63,7 @@ from vllm.outputs import RequestError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -9700,12 +9701,28 @@ def test_admission_limits_follow_allocate_slots():
     assert reserved > 0
 
     available = manager.get_num_free_blocks() - 3
-    num_tokens = waiting.num_tokens + 5
-    assert scheduler._get_admission_limits(waiting, False) == (available, num_tokens)
-    assert scheduler._get_admission_limits(waiting, True) == (
+    required = cdiv(waiting.num_tokens + 5, scheduler.block_size)
+    assert scheduler._get_admission_limits(waiting, 0, False) == (required, available)
+    assert scheduler._get_admission_limits(waiting, 0, True) == (
+        required,
         available - reserved,
-        num_tokens,
     )
+
+
+def test_admission_limits_count_the_local_hit():
+    """A local hit another request holds takes no free blocks."""
+    scheduler = create_scheduler(
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        num_blocks=6,
+        enable_prefix_caching=True,
+    )
+    holder, waiting = create_requests(2, num_tokens=80, same_prompt=True)
+    for request in (holder, waiting):
+        scheduler.add_request(request)
+        scheduler.schedule()
+    assert waiting.status == RequestStatus.WAITING
+
+    assert scheduler._get_admission_limits(waiting, 0, False) == (1, 0)
 
 
 def test_failed_load_reservation_keeps_new_async_loads_out():

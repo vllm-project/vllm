@@ -192,7 +192,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     def _admission_limits(
         self,
-    ) -> Callable[["Request", bool], AdmissionLimits] | None:
+    ) -> Callable[["Request", int, bool], AdmissionLimits] | None:
         """The scheduler's admission limits, or None if an allocation may
         reclaim more."""
         manager = self._kv_cache_manager

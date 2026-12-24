@@ -63,10 +63,7 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import (
-    FullAttentionManager,
-    MambaManager,
-)
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
@@ -275,12 +272,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ):
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
-        )
-        self._reserve_full_isl = vllm_config.scheduler_config.scheduler_reserve_full_isl
-        self._full_attention_group_configs = tuple(
-            group
-            for group in self.config.kv_group_configs
-            if issubclass(group.manager_cls, FullAttentionManager)
         )
         self._group_configs_by_id = {
             config.group_idx: config for config in self.config.kv_group_configs
@@ -1160,7 +1151,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         request: Request,
         num_computed_tokens: int,
         max_num_new_tokens: int | None = None,
-        admission_limits: Callable[[Request, bool], AdmissionLimits] | None = None,
+        admission_limits: Callable[[Request, int, bool], AdmissionLimits] | None = None,
     ) -> tuple[int | None, bool]:
         """Get number of new tokens that can be loaded beyond the
         num_computed_tokens.
@@ -1171,11 +1162,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 computed tokens for this request
             max_num_new_tokens (int | None): cap on the number of tokens that
                 may be loaded beyond `num_computed_tokens`, if any.
-            admission_limits (Callable[[Request, bool], AdmissionLimits] | None):
-                the scheduler's admission limits for a request, given whether
-                its KV loads asynchronously, if known. A hit whose
-                full-attention blocks exceed the available blocks is returned
-                without committing it.
+            admission_limits (Callable[[Request, int, bool], AdmissionLimits] | None):
+                the scheduler's admission limits for a request, given its hit
+                tokens and whether its KV loads asynchronously, if known. A
+                hit whose required blocks exceed the available blocks is
+                returned without committing it.
 
         Returns:
             A tuple with the following elements:
@@ -1266,17 +1257,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_status: RequestOffloadState,
         max_num_new_tokens: int | None,
         probe: _LookupProbe,
-        admission_limits: Callable[[Request, bool], AdmissionLimits] | None = None,
+        admission_limits: Callable[[Request, int, bool], AdmissionLimits] | None = None,
     ) -> int | None:
         """Commit a waiting plan again while its keys are pending; otherwise
         walk and commit a new one, as the tiers may have changed meanwhile.
 
         Returns the hit count once the committed set is readable, None while
         pending, and 0 if nothing can be committed. A readable hit whose
-        required full-attention blocks exceed the blocks `admission_limits`
-        makes available is returned uncommitted: its GPU allocation fails, so
-        the request keeps its place without pinning. An unreadable one is
-        committed, so its promotion starts while the request waits.
+        required blocks exceed the blocks `admission_limits` makes available
+        is returned uncommitted: its GPU allocation fails, so the request
+        keeps its place without pinning. An unreadable one is committed, so
+        its promotion starts while the request waits.
         """
         inputs = req_status.load_plan_inputs(max_num_new_tokens)
         plan = req_status.committed_plan
@@ -1292,29 +1283,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if admission_limits is not None:
             start = req_status.num_locally_computed_tokens
             end = start + num_hit_tokens
-            groups = self._full_attention_group_configs
-            load_kv_async = not self._admits_sync_load(
-                req_status, start, num_hit_tokens
+            limits = admission_limits(
+                req_status.req,
+                num_hit_tokens,
+                not self._admits_sync_load(req_status, start, num_hit_tokens),
             )
-            limits = admission_limits(req_status.req, load_kv_async)
-            # Core's full-sequence fit check covers the flag and any async load.
-            if self._reserve_full_isl or load_kv_async:
-                min_new_blocks = sum(
-                    cdiv(limits.num_full_sequence_tokens, group.tokens_per_block)
-                    - start // group.tokens_per_block
-                    for group in groups
-                )
-            else:
-                # One block of slack per group keeps this a lower bound, as the
-                # scheduler may round the accepted hit down to a block.
-                min_new_blocks = sum(
-                    cdiv(end, group.tokens_per_block)
-                    - start // group.tokens_per_block
-                    - 1
-                    for group in groups
-                )
             if (
-                min_new_blocks > limits.num_available_blocks
+                limits.num_required_blocks > limits.num_available_blocks
                 and probe.readable_keys.issuperset(
                     self._keys_to_commit(req_status, end).keys
                 )

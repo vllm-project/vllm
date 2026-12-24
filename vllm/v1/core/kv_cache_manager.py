@@ -316,16 +316,50 @@ class KVCacheManager:
     ) -> int:
         """Return blocks `request` still needs to hold its full sequence plus
         `num_extra_tokens`, within max_model_len."""
-        full_num_tokens = min(request.num_tokens, self.max_model_len)
+        return self.get_num_blocks_to_admit(
+            request,
+            self.empty_kv_cache_blocks,
+            num_new_computed_tokens=0,
+            num_external_computed_tokens=0,
+            full_sequence_must_fit=True,
+            num_decode_step_tokens=num_extra_tokens,
+        )
+
+    def get_num_blocks_to_admit(
+        self,
+        request: Request,
+        new_computed_blocks: KVCacheBlocks,
+        num_new_computed_tokens: int,
+        num_external_computed_tokens: int,
+        full_sequence_must_fit: bool,
+        num_decode_step_tokens: int,
+    ) -> int:
+        """Return blocks `allocate_slots` needs free to admit `request` with
+        a hit: for its full sequence and first decode step if
+        `full_sequence_must_fit`, else for the hit alone."""
+        num_local_computed_tokens = (
+            request.num_computed_tokens + num_new_computed_tokens
+        )
+        total_computed_tokens = min(
+            num_local_computed_tokens + num_external_computed_tokens,
+            self.max_model_len,
+        )
+        num_tokens_main_model = total_computed_tokens
+        num_tokens = total_computed_tokens
+        if full_sequence_must_fit:
+            num_tokens_main_model = min(request.num_tokens, self.max_model_len)
+            num_tokens = min(
+                num_tokens_main_model + num_decode_step_tokens, self.max_model_len
+            )
         return self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
-            num_tokens=min(full_num_tokens + num_extra_tokens, self.max_model_len),
-            new_computed_blocks=self.empty_kv_cache_blocks.blocks,
+            num_tokens=num_tokens,
+            new_computed_blocks=new_computed_blocks.blocks,
             num_encoder_tokens=0,
-            total_computed_tokens=request.num_computed_tokens,
-            num_local_computed_tokens=request.num_computed_tokens,
-            num_tokens_main_model=full_num_tokens,
-            apply_admission_cap=True,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            apply_admission_cap=full_sequence_must_fit,
             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
             num_prompt_tokens=request.num_prompt_tokens,
         )
