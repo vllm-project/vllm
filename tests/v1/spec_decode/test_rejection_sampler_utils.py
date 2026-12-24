@@ -18,7 +18,6 @@ from vllm.v1.watermarking.spec_decode import (
     _resolve_watermark_key,
     watermarked_rejection_sample,
 )
-from vllm.v1.worker.gpu.sample import topk_topp_triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.states import SamplingStates
@@ -2227,6 +2226,8 @@ def test_topk_rejection_sample_matches_reference(
     """Top-k-first rejection sampling matches apply_top_k_top_p + rejection_sample
     bit-for-bit across dtypes, tie/NaN/-inf edge rows, and mixed greedy/sampling
     batches without host-device synchronization."""
+    from vllm.v1.worker.gpu.sample import topk_topp_triton
+
     if not topk_topp_triton.is_supported(vocab_size):
         pytest.skip("topk_topp_triton is not supported on this device/vocab_size")
     torch.manual_seed(42)
@@ -2313,7 +2314,9 @@ def test_topk_rejection_sample_matches_reference(
     )
 
     n_keep = min(int(top_ks[temps != 0.0].max().item()), vocab_size)
+    prev_sync_mode = None
     if DEVICE.type == "cuda":
+        prev_sync_mode = torch.cuda.get_sync_debug_mode()
         torch.cuda.set_sync_debug_mode("error")
     try:
         fast_sampled, fast_num = topk_rejection_sample(
@@ -2332,8 +2335,8 @@ def test_topk_rejection_sample_matches_reference(
             use_fp64=use_fp64,
         )
     finally:
-        if DEVICE.type == "cuda":
-            torch.cuda.set_sync_debug_mode("default")
+        if prev_sync_mode is not None:
+            torch.cuda.set_sync_debug_mode(prev_sync_mode)
 
     assert torch.equal(fast_num, ref_num)
     for r in range(num_reqs):
@@ -2381,6 +2384,8 @@ def test_rejection_sampler_topk_first_end_to_end_and_fallbacks(
     """Verify RejectionSampler._verify selects the top-k-first path on eligible
     batches, matches the full-vocab fallback bit-for-bit, and falls back
     whenever unsupported sampling features are active."""
+    from vllm.v1.worker.gpu.sample import topk_topp_triton
+
     if not topk_topp_triton.is_supported(VOCAB_SIZE):
         pytest.skip("topk_topp_triton is not supported on this device")
     torch.manual_seed(7)

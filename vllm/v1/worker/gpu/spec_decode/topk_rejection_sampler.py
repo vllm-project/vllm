@@ -47,11 +47,14 @@ def _num_sms(device: torch.device) -> int:
     return 1
 
 
-def topk_workspace_bytes(num_logits: int, vocab_size: int) -> int:
-    """Estimated bytes for the 2-level group-max workspace."""
+def topk_workspace_bytes(
+    num_logits: int, vocab_size: int, n_keep: int = MAX_TOPK
+) -> int:
+    """Estimated bytes for the 2-level group-max and kept top-k workspace."""
     groups = triton.cdiv(vocab_size, _GROUP_SIZE)
     supergroups = triton.cdiv(vocab_size, _SG_SIZE)
-    return num_logits * (groups + supergroups) * 4
+    k_pad = max(_MIN_K_PAD, triton.next_power_of_2(max(1, n_keep)))
+    return num_logits * ((groups + supergroups) * 4 + k_pad * 12 + 12)
 
 
 @triton.jit
