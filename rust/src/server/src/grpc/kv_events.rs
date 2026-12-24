@@ -39,7 +39,7 @@ impl KvEventsServiceImpl {
 #[tonic::async_trait]
 impl pb::kv_events_server::KvEvents for KvEventsServiceImpl {
     type SubscribeKvEventsStream =
-        Pin<Box<dyn Stream<Item = Result<pb::KvEventBatch, Status>> + Send>>;
+        Pin<Box<dyn Stream<Item = Result<pb::SubscribeKvEventsResponse, Status>> + Send>>;
 
     async fn subscribe_kv_events(
         &self,
@@ -79,7 +79,7 @@ async fn kv_event_responses(
     mut live: broadcast::Receiver<Arc<SequencedKvEventBatch>>,
     data_parallel_rank: u32,
     shutdown: CancellationToken,
-    mut y: TryYielder<pb::KvEventBatch, Status>,
+    mut y: TryYielder<pb::SubscribeKvEventsResponse, Status>,
 ) -> Result<(), Status> {
     loop {
         let batch = tokio::select! {
@@ -102,7 +102,9 @@ async fn kv_event_responses(
                 return Err(Status::unavailable("the KV event relay stopped"));
             }
         };
-        y.yield_ok(batch_to_proto(sequence_number, batch)).await;
+        let batch = batch_to_proto(sequence_number, batch);
+        let item = Some(pb::subscribe_kv_events_response::Item::Batch(batch));
+        y.yield_ok(pb::SubscribeKvEventsResponse { item }).await;
     }
 }
 

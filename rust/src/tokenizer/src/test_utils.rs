@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::{AddedTokens, DecodedText, IncrementalDecoder, Result, Tokenizer};
+use crate::{
+    AddedTokens, DecodedText, EncodingWithSpecialTokensMask, IncrementalDecoder, Result, Tokenizer,
+};
 
 const FIRST_CONFIGURED_TOKEN_ID: u32 = 256;
 
@@ -236,6 +238,18 @@ impl Tokenizer for TestTokenizer {
         Ok(ids)
     }
 
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<EncodingWithSpecialTokensMask> {
+        let token_ids = self.encode(text, true)?;
+        let mut special_tokens_mask = vec![false; token_ids.len()];
+        if self.bos_token_id.is_some() {
+            special_tokens_mask[0] = true;
+        }
+        Ok(EncodingWithSpecialTokensMask {
+            token_ids,
+            special_tokens_mask,
+        })
+    }
+
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         let mut output = String::new();
         let mut pending_bytes = Vec::new();
@@ -262,6 +276,13 @@ impl Tokenizer for TestTokenizer {
         }
         Self::flush_bytes(&mut pending_bytes, &mut output);
         Ok(output)
+    }
+
+    fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
+        match self.id_to_token.get(&token_id) {
+            Some(token) => Some(token.text.clone().into_bytes()),
+            None => u8::try_from(token_id).ok().map(|byte| vec![byte]),
+        }
     }
 
     fn token_to_id(&self, token: &str) -> Option<u32> {

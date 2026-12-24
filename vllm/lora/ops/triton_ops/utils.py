@@ -326,6 +326,10 @@ def get_lora_op_configs(
 
 FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS = 256
 
+# Above this many tokens the base GEMM keeps the GPU busy, so the aux-stream
+# overlap saves less than zero-filling and adding the separate LoRA output.
+LORA_DUAL_STREAM_MAX_TOKENS = 128
+
 
 def get_fused_moe_lora_two_kernel_config(
     op_type: str,
@@ -418,11 +422,7 @@ def supports_pdl(device: torch.device | None = None) -> bool:
     """Refer to: https://github.com/triton-lang/triton/blob/v3.5.0/python/tutorials/11-programmatic-dependent-launch.py."""
     # PDL requires compute capability SM90 or above
 
-    return (
-        current_platform.is_cuda()
-        and current_platform.has_device_capability(90)
-        and not envs.VLLM_LORA_DISABLE_PDL
-    )
+    return current_platform.is_cuda() and current_platform.has_device_capability(90)
 
 
 @lru_cache
