@@ -70,8 +70,9 @@ class MooncakeECConfig:
     push_wait_timeout_s: float
     pool_size: int
     cross_encoder_cache: bool = False
-    store_max_pending_items: int = 32
+    store_max_pending_items: int | None = None
     store_max_pending_bytes: int = 2 * 1024**3
+    store_max_put_pool_bytes: int | None = None
     store_read_buffer_bytes: int = 128 * 1024**2
 
     @classmethod
@@ -101,6 +102,20 @@ class MooncakeECConfig:
         shared_reuse = get("cross_encoder_cache", False)
         if not isinstance(shared_reuse, bool):
             raise ValueError("cross_encoder_cache must be a boolean")
+        read_buffer_bytes = _positive_int(
+            "store_read_buffer_bytes", get("store_read_buffer_bytes", 128 * 1024**2)
+        )
+        if any(
+            get(key, None) is not None
+            for key in (
+                "store_prefetch",
+                "store_prefetch_buffer_bytes",
+                "store_prefetch_workers",
+            )
+        ):
+            raise ValueError(
+                "Store payload prefetch was removed; remove store_prefetch options"
+            )
         if shared_reuse:
             if not ec_config.is_encode_only:
                 raise ValueError(
@@ -144,13 +159,22 @@ class MooncakeECConfig:
             ),
             pool_size=registered_buffer_size,
             cross_encoder_cache=shared_reuse,
-            store_max_pending_items=_positive_int(
-                "store_max_pending_items", get("store_max_pending_items", 32)
+            store_max_pending_items=(
+                _positive_int(
+                    "store_max_pending_items", get("store_max_pending_items", None)
+                )
+                if get("store_max_pending_items", None) is not None
+                else None
             ),
             store_max_pending_bytes=_positive_int(
                 "store_max_pending_bytes", get("store_max_pending_bytes", 2 * 1024**3)
             ),
-            store_read_buffer_bytes=_positive_int(
-                "store_read_buffer_bytes", get("store_read_buffer_bytes", 128 * 1024**2)
+            store_max_put_pool_bytes=(
+                _positive_int(
+                    "store_max_put_pool_bytes", get("store_max_put_pool_bytes", None)
+                )
+                if get("store_max_put_pool_bytes", None) is not None
+                else None
             ),
+            store_read_buffer_bytes=read_buffer_bytes,
         )

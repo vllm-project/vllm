@@ -334,6 +334,18 @@ class ECConnectorBase(ABC):
         """
         return True
 
+    def prepare_encoder_inputs(
+        self,
+        request: "Request",
+        input_ids: list[int],
+        blocked_input_id: int | None = None,
+    ) -> bool:
+        """Prepare core-selected inputs; False defers execution until ready.
+
+        A blocked input may join an existing load but must not start a new one.
+        """
+        return True
+
     def requires_encoder_cache_readmission(
         self, request: "Request", input_id: int
     ) -> bool:

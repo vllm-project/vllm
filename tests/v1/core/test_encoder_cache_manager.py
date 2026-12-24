@@ -644,3 +644,45 @@ def test_create_manager_keeps_custom_constructor_compatible(enable_events):
 
     expected = [ECStored(mm_hashes=["img1"], medium="GPU")] if enable_events else []
     assert manager.take_events() == expected
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_reservation_is_hidden_until_completion(success):
+    from tests.v1.core.utils import create_requests
+
+    owner, other = create_requests(
+        num_requests=2,
+        num_tokens=4,
+        mm_hashes_list=[["image"], ["image"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=4)] for _ in range(2)],
+    )
+    manager = EncoderCacheManager(4, enable_events=True)
+    assert manager.can_allocate(owner, 0, 4, 0)
+    manager.reserve(owner, 0)
+    assert manager.num_free_slots == manager.num_freeable_slots == 0
+    assert manager.get_cached_num_encoder_embeds(other, 0) is None
+    assert not manager.check_and_update_cache(other, 0)
+    assert not manager.can_allocate(other, 0, 4, 0)
+    assert not manager.take_events()
+
+    if success:
+        manager.cache_output(owner, 0)
+        assert manager.num_free_slots == manager.num_freeable_slots == 0
+        assert manager.get_cached_num_encoder_embeds(other, 0) == 4
+        assert manager.check_and_update_cache(other, 0)
+        assert manager.take_events() == [ECStored(["image"], "GPU")]
+        manager.cache_output(owner, 0)
+        assert not manager.take_events()
+    else:
+        assert manager.try_rollback_allocations(owner, [0])
+        assert manager.num_free_slots == manager.num_freeable_slots == 4
+        assert manager.get_cached_num_encoder_embeds(other, 0) is None
+        assert not manager.take_events()
+        assert manager.can_allocate(other, 0, 4, 0)
+        manager.allocate(other, 0)
+        assert manager.num_free_slots == 0
+        assert manager.get_cached_num_encoder_embeds(other, 0) == 4
+
+    manager.free(owner)
+    manager.free(other)
+    assert manager.num_freeable_slots == 4

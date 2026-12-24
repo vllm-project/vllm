@@ -101,6 +101,7 @@ class EncoderCacheManager:
         self.cached: dict[str, set[str]] = {}
         # mm_hash of mm_data => number of cached encoder embeddings
         self.num_embeds_by_hash: dict[str, int] = {}
+        self._pending: set[str] = set()
         # request_id => set of input_ids cached for that request
         self.request_cached_ids: dict[str, set[int]] = {}
         # request_id => mm_hash => number of that request's cached input_ids
@@ -134,6 +135,7 @@ class EncoderCacheManager:
             self.num_free_slots += self.freeable.pop(mm_hash)
             del self.cached[mm_hash]
             del self.num_embeds_by_hash[mm_hash]
+            self._pending.discard(mm_hash)
             # Also invalidate any connector state created by the allocation.
             if invalidate and mm_hash not in self.freed:
                 self.freed.append(mm_hash)
@@ -192,6 +194,7 @@ class EncoderCacheManager:
         """
         self.cached.clear()
         self.num_embeds_by_hash.clear()
+        self._pending.clear()
         self.request_cached_ids.clear()
         self.request_hash_refs.clear()
         self.freeable.clear()
@@ -219,7 +222,7 @@ class EncoderCacheManager:
         """
         mm_hash = request.mm_features[input_id].identifier
         # Not cached at all
-        if mm_hash not in self.cached:
+        if mm_hash not in self.cached or mm_hash in self._pending:
             return False
 
         # Cached but currently not referenced by any request
@@ -232,10 +235,12 @@ class EncoderCacheManager:
         return True
 
     def get_cached_num_encoder_embeds(
-        self, request: Request, input_id: int
+        self, request: Request, input_id: int, *, include_pending: bool = False
     ) -> int | None:
-        """Return the encoder-embedding count stored for a cached input."""
+        """Return a cached input's count, optionally including pending reservations."""
         mm_hash = request.mm_features[input_id].identifier
+        if not include_pending and mm_hash in self._pending:
+            return None
         return self.num_embeds_by_hash.get(mm_hash)
 
     def can_allocate(
@@ -278,6 +283,8 @@ class EncoderCacheManager:
         output but only the state of EncoderCacheManager.
 
         """
+        if request.mm_features[input_id].identifier in self._pending:
+            return False
         num_embeds = request.get_num_encoder_embeds(input_id)
 
         # Not enough compute budget
@@ -305,6 +312,7 @@ class EncoderCacheManager:
         num_embeds = self.freeable.pop(mm_hash)
         del self.cached[mm_hash]
         del self.num_embeds_by_hash[mm_hash]
+        self._pending.discard(mm_hash)
         self.num_free_slots += num_embeds
         if report:
             self.freed.append(mm_hash)
@@ -363,7 +371,17 @@ class EncoderCacheManager:
             This method assumes can_allocate() returned True for the same input.
 
         """
+        self.reserve(request, input_id)
+        self.cache_output(request, input_id)
+
+    def reserve(self, request: Request, input_id: int) -> None:
+        """Reserve capacity and a reference without exposing a cache hit or event.
+
+        The caller must pass `can_allocate` first and retain its reference until
+        `cache_output` or `try_rollback_allocations` completes the reservation.
+        """
         mm_hash = request.mm_features[input_id].identifier
+        assert mm_hash not in self._pending
         request_id = request.request_id
         if mm_hash not in self.cached:
             self.cached[mm_hash] = set()
@@ -385,6 +403,15 @@ class EncoderCacheManager:
         self._add_cached_input_id(request_id, input_id, mm_hash)
         self.num_free_slots -= num_encoder_embeds
         self.num_freeable_slots -= num_encoder_embeds
+        self._pending.add(mm_hash)
+
+    def cache_output(self, request: Request, input_id: int) -> None:
+        """Make a reserved output reusable and record its Stored event once."""
+        mm_hash = request.mm_features[input_id].identifier
+        if mm_hash not in self._pending:
+            return
+        assert input_id in self.get_cached_input_ids(request)
+        self._pending.remove(mm_hash)
         self._record_event(ECStored([mm_hash], MEDIUM_GPU))
 
     def _add_cached_input_id(
