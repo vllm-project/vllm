@@ -357,6 +357,7 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     worker = region_pull_worker
     worker.tp_rank = tp_rank
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
+    worker._group_dcp_sharded = (True, False)
     worker._dcp_replicated_groups = {1}
     stage = remote_stage(worker, "P")
     worker.remote_group_ids = {"P": [0, 1]}
