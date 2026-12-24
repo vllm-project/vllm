@@ -282,7 +282,10 @@ def test_moe_sp_equivalence(monkeypatch) -> None:
 
 def _run_qsa_prefill(rank: int, port: int, tp_size: int = 4) -> None:
     from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
-    from vllm.models.qwen4_exp.nvidia.ops.qsa_grouped_prefill import QSAKVGroupPrefill
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_grouped_prefill import (
+        QSAKVGroupPrefill,
+        QSALocalTopK,
+    )
 
     device = torch.device(f"cuda:{rank}")
     torch.accelerator.set_device_index(rank)
@@ -358,6 +361,47 @@ def _run_qsa_prefill(rank: int, port: int, tp_size: int = 4) -> None:
                     assert peer_plan.peer is not None
                     peer_plan.peer.warmup()
                     plans.append(peer_plan)
+                    # Each source owns a consecutive shard, each destination
+                    # consumes every fourth row. Check the last, padded shard.
+                    if peer_plan.striped is not None and num_rows in (4096, 4097):
+                        cols = torch.arange(512, dtype=torch.int32)
+                        visible = ((positions + 1) // 4).int()[:, None]
+                        sharded = torch.where(
+                            cols < visible, (rows[:, None] + cols) % visible, -1
+                        )
+                        width = (num_rows + 7) // 8
+                        shard = sharded.new_full((width, 512), -1)
+                        actual = sharded[rank * width : (rank + 1) * width]
+                        shard[: len(actual)].copy_(actual)
+                        baseline = qsa_sparse_paged_attention(
+                            query,
+                            key,
+                            value,
+                            sharded,
+                            table,
+                            requests,
+                            True,
+                            output_gate=gate,
+                            positions=positions,
+                            compress_ratio=4,
+                        )
+                        result = query.new_full((num_rows + 1, *query.shape[1:]), 17)
+                        peer_plan.striped.warmup()
+                        peer_plan.run(
+                            query,
+                            key,
+                            value,
+                            torch.full_like(sharded, -1),
+                            table,
+                            requests,
+                            result[1:],
+                            gate,
+                            positions,
+                            4,
+                            exchange=QSALocalTopK(shard),
+                        )
+                        torch.testing.assert_close(result[1:], baseline, atol=0, rtol=0)
+                        assert torch.all(result[0] == 17)
                 for transport in plans:
                     for overlap in (False, True):
                         result = query.new_full((num_rows + 1, *query.shape[1:]), 17)

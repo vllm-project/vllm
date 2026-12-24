@@ -68,7 +68,7 @@ from .ops.qsa_flashinfer import (
     is_flashinfer_qsa_supported,
     qsa_sparse_paged_prefill,
 )
-from .ops.qsa_grouped_prefill import QSAInputExchange, QSAKVGroupPrefill
+from .ops.qsa_grouped_prefill import QSAInputExchange, QSAKVGroupPrefill, QSALocalTopK
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
 from .ops.qsa_nvfp4 import (
     qsa_nvfp4_paged_attention,
@@ -353,7 +353,7 @@ class Qwen4ExpQSAImpl(
         output_gate: torch.Tensor,
         block_indices: torch.Tensor,
         positions: torch.Tensor,
-        prefill_exchange: QSAInputExchange | None = None,
+        prefill_exchange: QSAInputExchange | QSALocalTopK | None = None,
     ) -> torch.Tensor:
         """Run sparse attention over the owner's indexer-selected K/V rows."""
         num_tokens = attn_metadata.num_actual_tokens
@@ -399,7 +399,7 @@ class Qwen4ExpQSAImpl(
         *,
         use_prefill_config: bool,
         block_table: torch.Tensor | None = None,
-        prefill_exchange: QSAInputExchange | None = None,
+        prefill_exchange: QSAInputExchange | QSALocalTopK | None = None,
     ) -> None:
         """Attend `rows` over one paged K/V cache with the platform's kernel.
 
@@ -533,7 +533,7 @@ class Qwen4ExpQSAImpl(
         use_prefill_config: bool,
         *,
         shard_prefill: bool = False,
-        prefill_exchange: QSAInputExchange | None = None,
+        prefill_exchange: QSAInputExchange | QSALocalTopK | None = None,
     ) -> None:
         if rows.query.shape[0] == 0:
             return
@@ -996,6 +996,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
             main_kv_cache = self.impl.kv_view(device_view)
         prefill_exchange = None
+        local_topk = None
         on_main_q_ready = None
         shard_prefill = (
             self.use_fused_qsa_prepare or self.indexer.automatic_prefill
@@ -1013,7 +1014,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     query[prefill_rows], gate[prefill_rows]
                 )
 
-            on_main_q_ready = start_prefill_exchange
+            # The MTP draft can reuse the full selection on later steps.
+            rows = num_tokens - main_metadata.num_decode_tokens
+            if (
+                self.topk_positions_buffer is None
+                and sharding.striped is not None
+                and 2048 < rows <= sharding.striped.max_rows
+            ):
+                local_topk = QSALocalTopK()
+            else:
+                on_main_q_ready = start_prefill_exchange
 
         try:
             selected, main_outputs = self.indexer(
@@ -1026,6 +1036,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 main_kv_cache=main_kv_cache,
                 on_main_q_ready=on_main_q_ready,
                 allow_auto_sharding=shard_prefill,
+                local_topk=local_topk,
             )
             if selected.shape != (num_tokens, self.indexer.block_topk):
                 raise RuntimeError("QSA indexer returned an invalid selection shape")
@@ -1065,7 +1076,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 output_gate=output_gate,
                 block_indices=selected,
                 positions=selected_positions,
-                prefill_exchange=prefill_exchange,
+                prefill_exchange=local_topk or prefill_exchange,
             )
         finally:
             if prefill_exchange is not None:

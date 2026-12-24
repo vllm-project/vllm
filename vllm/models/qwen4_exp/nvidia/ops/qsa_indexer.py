@@ -18,6 +18,8 @@ from vllm.utils.math_utils import round_up
 if TYPE_CHECKING:
     from vllm.distributed.parallel_state import GroupCoordinator
 
+    from .qsa_grouped_prefill import QSALocalTopK
+
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
@@ -714,6 +716,7 @@ def qsa_select_paged_prefill(
     topk_backend: str = "auto",
     *,
     tp_group: "GroupCoordinator | None" = None,
+    local_topk: "QSALocalTopK | None" = None,
 ) -> None:
     """Score and select compressed prefill blocks in bounded chunks.
 
@@ -732,6 +735,8 @@ def qsa_select_paged_prefill(
         max_seq_len: Longest context length in the batch this step.
         topk_backend: One of QSA_TOPK_BACKENDS.
         tp_group: Optional group owning disjoint query rows with replicated K.
+        local_topk: With a TP group, hand off just its local rows for direct
+            exchange. The rest of block_indices is then undefined.
 
     """
     assert token_topk % compress_ratio == 0
@@ -792,7 +797,10 @@ def qsa_select_paged_prefill(
 
     if tp_group is not None:
         del logits_workspace, topk_workspace
-        block_indices.copy_(tp_group.all_gather(local_indices, dim=0)[:rows])
+        if local_topk is not None:
+            local_topk.indices = local_indices
+        else:
+            block_indices.copy_(tp_group.all_gather(local_indices, dim=0)[:rows])
 
 
 __all__ = [

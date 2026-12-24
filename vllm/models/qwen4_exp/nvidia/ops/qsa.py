@@ -137,16 +137,19 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     launch_pdl: tl.constexpr = False,
+    peer_outputs=None,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
-    request = tl.load(token_to_req_ptr + row)
+    # Each TP8 consumer handles every fourth row within its KV group.
+    source_row = row if peer_outputs is None else row * 4
+    request = tl.load(token_to_req_ptr + source_row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
 
-    position = tl.load(positions_ptr + row)
+    position = tl.load(positions_ptr + source_row)
     valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
 
     head_offsets = tl.arange(0, BLOCK_M)
@@ -263,23 +266,37 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         # Preserve the unfused path's BF16 attention-output rounding before
         # applying the gate in FP32.
         normalized_output = normalized_output.to(output_ptr.dtype.element_ty)
-        output_gate = tl.load(
-            output_gate_ptr
-            + row * stride_output_gate_row
-            + (first_head + head_offsets[:, None]) * stride_output_gate_head
-            + dim_offsets[None, :],
-            mask=output_mask,
-            other=0.0,
-        ).to(tl.float32)
-        normalized_output = normalized_output.to(tl.float32) * tl.sigmoid(output_gate)
-        tl.store(
-            output_ptr
-            + row * stride_output_row
-            + (first_head + head_offsets[:, None]) * stride_output_head
-            + dim_offsets[None, :],
-            normalized_output,
-            mask=output_mask,
-        )
+        if peer_outputs is not None:
+            # Write BF16 directly to the head owners before their local gates.
+            local_heads: tl.constexpr = GROUP_SIZE // 4
+            owner = head_offsets // local_heads
+            linear = (source_row * local_heads + head_offsets % local_heads) * HEAD_DIM
+            for i in tl.static_range(4):
+                tl.store(
+                    peer_outputs[i] + linear[:, None] + dim_offsets[None, :],
+                    normalized_output,
+                    mask=(owner[:, None] == i) & output_mask,
+                )
+        else:
+            output_gate = tl.load(
+                output_gate_ptr
+                + row * stride_output_gate_row
+                + (first_head + head_offsets[:, None]) * stride_output_gate_head
+                + dim_offsets[None, :],
+                mask=output_mask,
+                other=0.0,
+            ).to(tl.float32)
+            normalized_output = normalized_output.to(tl.float32) * tl.sigmoid(
+                output_gate
+            )
+            tl.store(
+                output_ptr
+                + row * stride_output_row
+                + (first_head + head_offsets[:, None]) * stride_output_head
+                + dim_offsets[None, :],
+                normalized_output,
+                mask=output_mask,
+            )
     else:
         partial_lse = tl.where(
             has_values,
@@ -931,6 +948,7 @@ def _qsa_sparse_paged_splitk(
     positions: torch.Tensor,
     compress_ratio: int,
     unsharded_rows: int | None = None,
+    peer_outputs: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """The split-K kernel (and merge) at _select_config's config."""
     is_fp8 = k_cache.dtype != torch.bfloat16
@@ -944,6 +962,10 @@ def _qsa_sparse_paged_splitk(
     block_n, partial_warps, num_tiles, num_splits = _select_config(
         config_rows, k_cache.shape[2], use_prefill_config, selection_width, is_fp8
     )
+
+    if peer_outputs is not None:
+        assert num_splits == 1 and num_tiles > 0 and len(peer_outputs) == 4
+        assert group_size in (8, 12) and k_cache.shape[2] == 1
 
     # Split=1 writes output directly and compiles out all workspace accesses.
     if num_splits == 1:
@@ -1002,6 +1024,7 @@ def _qsa_sparse_paged_splitk(
         num_warps=partial_warps,
         num_stages=2,
         launch_pdl=use_pdl,
+        peer_outputs=peer_outputs,
     )
     if num_splits == 1:
         return out
@@ -1035,6 +1058,7 @@ def warmup_qsa_sparse_paged_attention(
     block_topk: int,
     compress_ratio: int,
     prefill_min_rows: int | None = None,
+    peer_outputs: tuple[torch.Tensor, ...] | None = None,
 ) -> tuple[tuple[int | str, ...], ...]:
     """Warm split-K/merge, or the Blackwell FP8 kernel where it runs."""
     selection_width = qsa_selection_width(block_topk, compress_ratio)
@@ -1168,6 +1192,7 @@ def warmup_qsa_sparse_paged_attention(
             num_warps=warps,
             num_stages=2,
             launch_pdl=use_pdl,
+            peer_outputs=peer_outputs,
             grid=(num_rows, num_kv_heads, num_splits),
         )
         if num_splits > 1:

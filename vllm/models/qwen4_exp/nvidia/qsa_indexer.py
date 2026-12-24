@@ -29,6 +29,7 @@ from ..common.qsa_indexer import (
 from .ops.qsa_prepare import qsa_prepare
 
 if TYPE_CHECKING:
+    from .ops.qsa_grouped_prefill import QSALocalTopK
     from .qsa import Qwen4ExpQSAAttention
 
 
@@ -426,6 +427,7 @@ class QSAIndexer(nn.Module):
         main_kv_cache: torch.Tensor | None = None,
         on_main_q_ready: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
         allow_auto_sharding: bool = False,
+        local_topk: "QSALocalTopK | None" = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Update indexer caches and select compressed blocks from pre-projected Q/K.
 
@@ -439,7 +441,8 @@ class QSAIndexer(nn.Module):
         its Q and gate from `qkv`, returned as the second element (None
         otherwise). `qkv`, `slot_mapping` and `main_kv_cache` are only
         read in that mode. `on_main_q_ready` can start transferring those
-        queries and gates before Top-K selection.
+        queries and gates before Top-K selection. With a local Top-K shard,
+        only its rows and any leading decode rows have valid indices.
         """
         metadata = self._metadata()
         if metadata is None:
@@ -655,6 +658,7 @@ class QSAIndexer(nn.Module):
                 compressed_metadata.max_seq_len,
                 self.topk_backend,
                 tp_group=tp_group,
+                local_topk=local_topk,
             )
         return out, main_outputs
 

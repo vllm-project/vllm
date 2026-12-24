@@ -9,7 +9,7 @@ import torch.distributed as dist
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.triton_utils import tl, triton
 
-from .qsa import qsa_sparse_paged_attention
+from .qsa import _qsa_sparse_paged_splitk, qsa_sparse_paged_attention
 
 
 # Each CTA targets one of the TP ranks sharing a KV head. The forward
@@ -110,6 +110,154 @@ class _QSAPeerExchange:
         output.copy_(self.peers[self.rank][: output.numel()].view_as(output))
 
 
+@triton.jit(do_not_specialize=["rows", "rank"])
+def _stripe_query(
+    query,
+    peers,
+    rows,
+    rank,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Four ranks share a KV head. Adjacent query positions often cost very
+    # different amounts of work at the start of a causal prefill.
+    pid = tl.program_id(0)
+    dest = pid % 4
+    out = peers[0]
+    for i in tl.static_range(1, 4):
+        if dest == i:
+            out = peers[i]
+    lane = (pid // 4) * BLOCK + tl.arange(0, BLOCK)
+    row = (lane // WIDTH) * 4 + dest
+    valid = row < rows
+    q = tl.load(query + row * WIDTH + lane % WIDTH, mask=valid)
+    grouped = (lane // WIDTH * 4 + rank) * WIDTH + lane % WIDTH
+    tl.store(out + grouped, q, mask=valid)
+
+
+@triton.jit(do_not_specialize=["rows", "first"])
+def _stripe_indices(indices, peers, rows, first):
+    local_row = tl.program_id(0)
+    row = first + local_row
+    if row < rows:
+        # Both KV heads need the same selected blocks for this row.
+        dest = row % 4
+        a = peers[0]
+        b = peers[4]
+        for i in tl.static_range(1, 4):
+            if dest == i:
+                a = peers[i]
+                b = peers[i + 4]
+        col = tl.arange(0, 512)
+        value = tl.load(indices + local_row * 512 + col)
+        slot = (row // 4) * 512 + col
+        tl.store(a + slot, value)
+        tl.store(b + slot, value)
+
+
+@triton.jit(do_not_specialize=["size"])
+def _apply_local_gate(output, raw, gate, size):
+    head = tl.program_id(0) * 8 + tl.arange(0, 8)
+    ix = head[:, None] * 256 + tl.arange(0, 256)[None, :]
+    valid = head[:, None] < size // 256
+    x = tl.load(raw + ix, mask=valid)
+    g = tl.load(gate + ix, mask=valid)
+    tl.store(output + ix, x.to(tl.float32) * tl.sigmoid(g.to(tl.float32)), mask=valid)
+
+
+class _StripedPrefill:
+    """TP8 only. Q, ungated output and two copies of the selected indices."""
+
+    def __init__(self, peer: _QSAPeerExchange, rank: int) -> None:
+        self.peer = peer
+        self.rank = rank
+        buf = peer.peers[peer.rank]
+        # Each local row holds 4 query slices, 4 returns and 512 int32 IDs.
+        cap = buf.numel() // (8 * peer.width + 1024)
+        self.max_rows = cap * 4
+        span = self.max_rows * peer.width
+        self.queries = buf[:span]
+        self.raw = buf[span : 2 * span]
+        self.outputs = tuple(p[span + peer.rank * peer.width :] for p in peer.peers)
+        self.indices = tuple(
+            peer.handle.get_buffer(i, buf.size(), buf.dtype)[2 * span :].view(
+                torch.int32
+            )
+            for i in range(8)
+        )
+
+    def _send(self, query: torch.Tensor, ids: torch.Tensor, rows: int) -> None:
+        peer = self.peer
+        block = 2048
+        tiles = triton.cdiv(triton.cdiv(rows, 4) * peer.width, block)
+        _stripe_query[(max(1, tiles) * 4,)](
+            query, peer.peers, rows, peer.rank, peer.width, block
+        )
+        _stripe_indices[(ids.shape[0],)](
+            ids, self.indices, rows, self.rank * ids.shape[0], num_warps=2
+        )
+
+    def warmup(self) -> None:
+        self._send(self.queries, self.indices[self.rank][:1], 0)
+        _apply_local_gate[(1,)](self.queries, self.raw, self.queries, 0)
+
+    def run(
+        self,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        indices: torch.Tensor,
+        block_table: torch.Tensor,
+        token_to_req: torch.Tensor,
+        output: torch.Tensor,
+        output_gate: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> None:
+        rows, heads, dim = query.shape
+        assert 2048 < rows <= self.max_rows
+        assert indices.shape == (triton.cdiv(rows, 8), 512)
+        assert indices.dtype == torch.int32 and indices.is_contiguous()
+        r = self.peer.rank
+        count = triton.cdiv(rows - r, 4)
+        local_q = self.queries[: count * 4 * self.peer.width].view(
+            count, heads * 4, dim
+        )
+        local_ids = self.indices[self.rank][: count * 512].view(count, 512)
+        # No other TP operation borrows this workspace until the owner has
+        # applied its gate. All three regions are disjoint on every rank.
+        self.peer.handle.barrier(channel=0)
+        self._send(query.contiguous(), indices, rows)
+        self.peer.handle.barrier(channel=1)
+        _qsa_sparse_paged_splitk(
+            local_q,
+            key_cache,
+            value_cache,
+            local_ids,
+            block_table,
+            token_to_req[r::4],
+            True,
+            output,
+            output_gate.view_as(query),
+            dim**-0.5,
+            1.0,
+            positions=positions[r::4],
+            compress_ratio=4,
+            unsharded_rows=rows,
+            peer_outputs=self.outputs,
+        )
+        self.peer.handle.barrier(channel=0)
+        _apply_local_gate[(triton.cdiv(output.numel(), 2048),)](
+            output, self.raw, output_gate.contiguous(), output.numel()
+        )
+
+
+@dataclass
+class QSALocalTopK:
+    """Only the local TP shard is valid until the grouped attention consumes it."""
+
+    indices: torch.Tensor | None = None
+
+
 @dataclass
 class QSAInputExchange:
     """Keep both NCCL buffers alive until the receive is ready to consume."""
@@ -149,11 +297,14 @@ class QSAKVGroupPrefill:
         self.rank = tp_group.rank_in_group
         self.replicas = replicas
         self.peer = None
+        self.striped: _StripedPrefill | None = None
         self.max_rows = 0
         if peer_width is not None:
             assert replicas in (2, 4) and self.world_size == 2 * replicas
             self.peer = _QSAPeerExchange(tp_group, peer_width)
             self.max_rows = self.peer.max_rows
+            if self.world_size == 8 and peer_width in (512, 768):
+                self.striped = _StripedPrefill(self.peer, self.rank)
 
     def launch_query_exchange(
         self,
@@ -211,9 +362,25 @@ class QSAKVGroupPrefill:
         positions: torch.Tensor,
         compress_ratio: int,
         *,
-        exchange: QSAInputExchange | None = None,
+        exchange: QSAInputExchange | QSALocalTopK | None = None,
     ) -> None:
         rows, heads, head_dim = query.shape
+        if isinstance(exchange, QSALocalTopK):
+            if exchange.indices is not None:
+                assert self.striped is not None and compress_ratio == 4
+                self.striped.run(
+                    query,
+                    key_cache,
+                    value_cache,
+                    exchange.indices,
+                    block_table,
+                    token_to_req,
+                    output,
+                    output_gate,
+                    positions,
+                )
+                return
+            exchange = None
         offset = 0
         if exchange is None:
             exchange = self.launch_query_exchange(query, output_gate, async_op=False)
