@@ -524,8 +524,23 @@ The filesystem tier (`type: "fs"`) writes blocks to a filesystem directory.
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
+| `fs_hang_timeout_s` | no | unset | Seconds the filesystem may go without completing any lookup, load, or store, while one is outstanding, before the tier treats it as hung (see [Hung Storage](#hung-storage)). Unset waits indefinitely. |
 
 Each thread group prefers its own queue but pulls from the other when its primary queue is empty, so a write-heavy or read-heavy burst won't leave the off-priority queue waiting. Size the totals to your storage's effective concurrency.
+
+#### Hung Storage
+
+Storage that fails returns an error, and the tier recomputes the affected blocks. Network storage such as NFS or CephFS can instead stop responding while the mount stays present, and a call into it then never returns. Without `fs_hang_timeout_s`, a request that needs the tier waits for as long as the storage does.
+
+With `fs_hang_timeout_s` set, the tier watches whether its lookups, loads, and stores complete. Once none completes for that long while at least one is outstanding, the tier goes out of service:
+
+- Lookups miss, so requests recompute their blocks instead of waiting.
+- Unfinished loads and stores fail, and so does every later one.
+- The tier does not come back when the storage does. Restart the engine to use it again.
+
+A call that is already blocked cannot be interrupted. The CPU chunks it reads or writes stay reserved until it returns, and resetting the cache waits for it.
+
+Progress is measured per job, so set the timeout well above the slowest load or store the storage completes when healthy; a job that legitimately takes longer takes the tier out of service.
 
 #### On-Disk Layout
 

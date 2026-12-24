@@ -15,15 +15,20 @@ except ImportError:
 from vllm.v1.kv_offload.async_lookup import AsyncLookupManager
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.hang_watchdog import HangWatchdog
 
 
 class FsAsyncLookupManager(AsyncLookupManager):
     """Async existence checks for files named by a FileMapper."""
 
     def __init__(
-        self, file_mapper: FileMapper, tier_type: str, all_ranks: bool = False
+        self,
+        file_mapper: FileMapper,
+        tier_type: str,
+        all_ranks: bool = False,
+        hang_watchdog: HangWatchdog | None = None,
     ) -> None:
-        super().__init__(tier_type=tier_type)
+        super().__init__(tier_type=tier_type, hang_watchdog=hang_watchdog)
         self._file_mapper = file_mapper
         # Direct FS: each worker reads its own file, so a hit needs all of them.
         self._ranks = tuple(file_mapper.ranks) if all_ranks else (file_mapper.rank,)

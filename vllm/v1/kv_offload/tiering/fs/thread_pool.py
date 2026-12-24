@@ -5,15 +5,23 @@ Two queues (load, store) and two sets of threads:
 - Load-priority threads: drain the load queue first, then the store queue.
 - Store-priority threads: drain the store queue first, then the load queue.
 Load jobs are enqueued to the load queue; store jobs to the store queue.
+
+Hung storage
+------------
+A task blocked on storage that stopped responding never returns, and its thread
+cannot be interrupted. A pool given a HangWatchdog reports every get_finished()
+to it. Once the watchdog declares the storage stalled, the pool fails every
+unfinished job, and every job enqueued afterwards, without running it.
 """
 
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable
 from typing import Generic, NamedTuple, TypeVar
 
 from vllm.logger import init_logger
+from vllm.v1.kv_offload.hang_watchdog import HangWatchdog
 
 logger = init_logger(__name__)
 
@@ -26,6 +34,10 @@ class FinishedJob(NamedTuple, Generic[_JobIdT]):
     transfer_time: float
     # `time.monotonic()` when the job's last task finished.
     finished_at: float
+    # Only for a job failed by a storage stall while one of its tasks was
+    # running: set when the last such task returns. Until then the task may
+    # still touch the buffers it was given.
+    io_returned: threading.Event | None = None
 
 
 class JobState(Generic[_JobIdT]):
@@ -41,6 +53,7 @@ class JobState(Generic[_JobIdT]):
         "_success",
         "_transfer_time",
         "_lock",
+        "io_returned",
     )
 
     def __init__(self, job_id: _JobIdT, n_tasks: int) -> None:
@@ -50,6 +63,8 @@ class JobState(Generic[_JobIdT]):
         self._success = True
         self._transfer_time = 0.0
         self._lock = threading.Lock()
+        # See FinishedJob.io_returned. Guarded by the pool's lock.
+        self.io_returned: threading.Event | None = None
 
     @property
     def job_id(self) -> _JobIdT:
@@ -66,6 +81,16 @@ class JobState(Generic[_JobIdT]):
                 self._success = False
             return self._completed == self._n_tasks, self._success, self._transfer_time
 
+    def fail_unstarted(self, n_unstarted: int) -> bool:
+        """Fail the job and forget `n_unstarted` tasks that will never run.
+
+        Returns whether a task of the job is still running.
+        """
+        with self._lock:
+            self._n_tasks -= n_unstarted
+            self._success = False
+            return self._completed < self._n_tasks
+
 
 class DualQueueThreadPool(Generic[_JobIdT]):
     """Thread pool with two task queues (load and store) and two thread groups.
@@ -81,7 +106,19 @@ class DualQueueThreadPool(Generic[_JobIdT]):
         n_read_threads: int,
         n_write_threads: int,
         thread_name_prefix: str = "fs_secondary_tier",
+        hang_watchdog: HangWatchdog | None = None,
     ) -> None:
+        """Args:
+        n_read_threads: Number of load-priority threads.
+        n_write_threads: Number of store-priority threads.
+        thread_name_prefix: Prefix of the worker thread names.
+        hang_watchdog: Decides whether the storage the tasks run on has
+            stalled. None waits for every task indefinitely.
+
+        """
+        self._hang_watchdog = hang_watchdog
+        # Whether the unfinished jobs were failed because the storage stalled.
+        self._failed_unfinished = False
         self._load_q: deque[tuple[Callable, JobState[_JobIdT]]] = deque()
         self._store_q: deque[tuple[Callable, JobState[_JobIdT]]] = deque()
         lock = threading.Lock()
@@ -90,7 +127,8 @@ class DualQueueThreadPool(Generic[_JobIdT]):
         self._stop = False
         self._threads: list[threading.Thread] = []
         self._finished_q: deque[FinishedJob[_JobIdT]] = deque()
-        self._inflight_jobs = 0  # guarded by _condition
+        # Jobs with a task queued or running; guarded by _condition.
+        self._unfinished: set[JobState[_JobIdT]] = set()
 
         for i in range(n_read_threads):
             t = threading.Thread(
@@ -119,9 +157,11 @@ class DualQueueThreadPool(Generic[_JobIdT]):
         tasks: Iterable[Callable],
     ) -> None:
         """Enqueue load tasks for a job (high-priority for load-priority threads)."""
+        if self._fail_if_stalled(job_id):
+            return
         state = JobState(job_id, n_tasks)
         with self._condition:
-            self._inflight_jobs += 1
+            self._unfinished.add(state)
             for fn in tasks:
                 self._load_q.append((fn, state))
             self._condition.notify(n_tasks)
@@ -133,19 +173,25 @@ class DualQueueThreadPool(Generic[_JobIdT]):
         tasks: Iterable[Callable],
     ) -> None:
         """Enqueue store tasks for a job (high-priority for store-priority threads)."""
+        if self._fail_if_stalled(job_id):
+            return
         state = JobState(job_id, n_tasks)
         with self._condition:
-            self._inflight_jobs += 1
+            self._unfinished.add(state)
             for fn in tasks:
                 self._store_q.append((fn, state))
             self._condition.notify(n_tasks)
 
     def get_finished(self) -> list[FinishedJob[_JobIdT]]:
-        # No lock needed: deque is thread-safe for concurrent append/popleft,
-        # and the manager is the sole popper.
-        jobs = []
-        while self._finished_q:
-            jobs.append(self._finished_q.popleft())
+        jobs = self._pop_finished()
+        watchdog = self._hang_watchdog
+        if watchdog is not None and not self._failed_unfinished:
+            # Unlocked read of _unfinished: the next call sees a job that
+            # finishes or is enqueued concurrently.
+            watchdog.observe_drain("transfer jobs", len(jobs), len(self._unfinished))
+            if watchdog.stalled:
+                self._fail_unfinished()
+                jobs.extend(self._pop_finished())
         return jobs
 
     def wait_idle(self) -> None:
@@ -156,22 +202,74 @@ class DualQueueThreadPool(Generic[_JobIdT]):
         completed jobs may still be sitting in `_finished_q` waiting
         for `get_finished()` to drain them.
 
+        That holds for a job failed by a storage stall too: this waits for a
+        task still blocked in I/O, however long the storage takes to return.
+
         If shutdown has started, use shutdown(wait=True) to join workers
         instead; queued tasks may have been discarded.
         """
         with self._idle:
-            self._idle.wait_for(lambda: self._stop or self._inflight_jobs == 0)
+            self._idle.wait_for(lambda: self._stop or not self._unfinished)
 
     def shutdown(self, wait: bool = True) -> None:
+        """Discard queued tasks and stop the workers.
+
+        With `wait`, joins them; given a HangWatchdog, a worker blocked in a
+        task is left behind once the watchdog gives up on it.
+        """
         with self._condition:
             self._stop = True
             self._load_q.clear()
             self._store_q.clear()
             self._condition.notify_all()
             self._idle.notify_all()
-        if wait:
+        if not wait:
+            return
+        if self._hang_watchdog is None:
             for t in self._threads:
                 t.join()
+        else:
+            self._hang_watchdog.join(self._threads)
+
+    def _pop_finished(self) -> list[FinishedJob[_JobIdT]]:
+        # No lock needed: deque is thread-safe for concurrent append/popleft,
+        # and the manager is the sole popper.
+        jobs = []
+        while self._finished_q:
+            jobs.append(self._finished_q.popleft())
+        return jobs
+
+    def _fail_if_stalled(self, job_id: _JobIdT) -> bool:
+        """Fail `job_id` without running it if the storage has stalled."""
+        watchdog = self._hang_watchdog
+        if watchdog is None or not watchdog.stalled:
+            return False
+        self._finished_q.append(FinishedJob(job_id, False, 0.0, time.monotonic()))
+        return True
+
+    def _fail_unfinished(self) -> None:
+        """Fail every unfinished job once the storage has stalled.
+
+        Queued tasks are discarded. A running task cannot be interrupted: its
+        job is failed now and stays in `_unfinished` until the task returns,
+        which sets the job's `io_returned`.
+        """
+        with self._condition:
+            self._failed_unfinished = True
+            n_unstarted = Counter(state for _, state in (*self._load_q, *self._store_q))
+            self._load_q.clear()
+            self._store_q.clear()
+            now = time.monotonic()
+            for state in list(self._unfinished):
+                if state.fail_unstarted(n_unstarted[state]):
+                    state.io_returned = threading.Event()
+                else:
+                    self._unfinished.remove(state)
+                self._finished_q.append(
+                    FinishedJob(state.job_id, False, 0.0, now, state.io_returned)
+                )
+            if not self._unfinished:
+                self._idle.notify_all()
 
     def _worker(self, load_priority: bool) -> None:
         # Wait for tasks, process from primary queue first, fall back to secondary.
@@ -206,7 +304,13 @@ class DualQueueThreadPool(Generic[_JobIdT]):
                     state.job_id, success, total_time, start_time + transfer_time
                 )
                 with self._condition:
-                    self._finished_q.append(finished)
-                    self._inflight_jobs -= 1
-                    if self._inflight_jobs == 0:
-                        self._idle.notify_all()
+                    # Absent: failed by a storage stall with no task running,
+                    # and reported then.
+                    if state in self._unfinished:
+                        self._unfinished.remove(state)
+                        if state.io_returned is None:
+                            self._finished_q.append(finished)
+                        else:
+                            state.io_returned.set()
+                        if not self._unfinished:
+                            self._idle.notify_all()

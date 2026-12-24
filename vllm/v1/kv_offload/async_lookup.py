@@ -35,6 +35,13 @@ after worker shutdown. In-flight lookups with no remaining request references
 are retained until drained or reset, allowing new requests to share
 the same probe; a successful store drops such an orphan instead (see
 mark_present()).
+
+Hung storage
+------------
+A probe on storage that stops responding blocks the worker, and every later
+batch queues behind it. A tier that passes a HangWatchdog has drain_results()
+report to it; once the watchdog declares the storage stalled, lookup() answers
+every key as a miss without consulting the worker again.
 """
 
 import queue
@@ -46,6 +53,7 @@ from enum import Enum, auto
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
+from vllm.v1.kv_offload.hang_watchdog import HangWatchdog
 
 logger = init_logger(__name__)
 
@@ -90,8 +98,18 @@ class AsyncLookupManager(ABC):
     def __init__(
         self,
         tier_type: str,
+        hang_watchdog: HangWatchdog | None = None,
     ) -> None:
+        """Args:
+        tier_type: Tier type identifier, used in thread and log names.
+        hang_watchdog: Decides whether the storage behind batch_lookup() has
+            stalled. None waits for every probe indefinitely.
+
+        """
         self._tier_type = tier_type
+        self._hang_watchdog = hang_watchdog
+        # Keys posted to the worker whose results are not drained yet.
+        self._num_in_flight = 0
 
         # key → LookupState; scheduler-owned, no lock needed.
         self._lookup_state: dict[OffloadKey, LookupState] = {}
@@ -153,6 +171,9 @@ class AsyncLookupManager(ABC):
             None  — result not yet available; retry next step.
 
         """
+        if self._hang_watchdog is not None and self._hang_watchdog.stalled:
+            # Also answers the retries of keys still in flight.
+            return False
         if self._need_to_drain:
             self.drain_results()
             self._need_to_drain = False
@@ -189,6 +210,7 @@ class AsyncLookupManager(ABC):
             state.phase = LookupPhase.IN_FLIGHT
             in_flight_batch.append((key, req_context, generation))
         if in_flight_batch:
+            self._num_in_flight += len(in_flight_batch)
             self._lookup_queue.put(in_flight_batch)
 
     def drain_results(self) -> None:
@@ -196,11 +218,13 @@ class AsyncLookupManager(ABC):
 
         Called from lookup(), flush(), and shutdown() on the scheduler thread.
         """
+        num_drained = 0
         while True:
             try:
                 entries, hits = self._pending_results.get_nowait()
             except queue.Empty:
                 break
+            num_drained += len(entries)
             # Checked here because an assertion in the worker thread would only
             # kill that thread and leave its lookups in flight forever.
             assert len(hits) == len(entries), (
@@ -225,6 +249,11 @@ class AsyncLookupManager(ABC):
                 )
                 state.result = result
                 state.phase = LookupPhase.RESOLVED
+        self._num_in_flight -= num_drained
+        if self._hang_watchdog is not None:
+            self._hang_watchdog.observe_drain(
+                "lookups", num_drained, self._num_in_flight
+            )
 
     def mark_miss(self, keys: Collection[OffloadKey]) -> None:
         """Force the cached verdict for `keys` to False after a failed load, so
@@ -291,9 +320,16 @@ class AsyncLookupManager(ABC):
                 break
 
     def shutdown(self) -> None:
-        """Stop the worker thread and drain completed lookups."""
+        """Stop the worker thread and drain completed lookups.
+
+        With a HangWatchdog, a worker blocked in a probe is left behind once
+        the watchdog gives up on it.
+        """
         self._lookup_queue.put(None)  # unblock _worker from _lookup_queue.get()
-        self._thread.join()
+        if self._hang_watchdog is None:
+            self._thread.join()
+        else:
+            self._hang_watchdog.join([self._thread])
         self.drain_results()
 
     # ------------------------------------------------------------------

@@ -12,9 +12,17 @@ Load path:
 
 File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
               (hash-based subdirectories to limit directory fan-out)
+
+Hung storage:
+    With `fs_hang_timeout_s` set, a HangWatchdog shared by the lookup manager
+    and the thread pool takes the tier out of service once the filesystem
+    stops completing work (see hang_watchdog.py). A job whose I/O is blocked
+    at that point cannot be interrupted, so the tier keeps the primary chunks
+    it works on reserved until the call returns.
 """
 
 import json
+import math
 import os
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -34,6 +42,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
+from vllm.v1.kv_offload.hang_watchdog import HangWatchdog
 from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     JobId,
@@ -48,7 +57,10 @@ from vllm.v1.kv_offload.tiering.fs.io import (
     batch_store_block,
     probe_o_direct,
 )
-from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+from vllm.v1.kv_offload.tiering.fs.thread_pool import (
+    DualQueueThreadPool,
+    FinishedJob,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
@@ -104,6 +116,7 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: Locality | str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        fs_hang_timeout_s: float | None = None,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -121,8 +134,21 @@ class FileSystemTierManager(SecondaryTierManager):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
+        fs_hang_timeout_s: Seconds the filesystem may complete no lookup,
+            load or store, while one is outstanding, before the tier treats
+            it as hung and goes out of service. None (default) waits
+            indefinitely.
 
         """
+        if fs_hang_timeout_s is not None and not (
+            isinstance(fs_hang_timeout_s, (int, float))
+            and math.isfinite(fs_hang_timeout_s)
+            and fs_hang_timeout_s > 0
+        ):
+            raise ValueError(
+                "fs_hang_timeout_s must be a positive number of seconds, got "
+                f"{fs_hang_timeout_s!r}"
+            )
         super().__init__(
             offloading_spec,
             parent_ctx,
@@ -174,13 +200,26 @@ class FileSystemTierManager(SecondaryTierManager):
                 tier_type,
             )
 
+        self._hang_watchdog = (
+            HangWatchdog(
+                f"KV offload tier '{tier_type}' at {root_dir}", fs_hang_timeout_s
+            )
+            if fs_hang_timeout_s is not None
+            else None
+        )
+        # Stores failed by a storage stall whose write is still blocked.
+        self._blocked_stores: list[FinishedJob] = []
+
         self._pool: DualQueueThreadPool[JobId] = DualQueueThreadPool(
             n_read_threads,
             n_write_threads,
             thread_name_prefix="vllm_kv_py_fs",
+            hang_watchdog=self._hang_watchdog,
         )
 
-        self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
+        self._lookup_manager = FsAsyncLookupManager(
+            self.file_mapper, self.tier_type, hang_watchdog=self._hang_watchdog
+        )
         # Set while drain_jobs() / shutdown waits on the pool
         self._draining = False
 
@@ -218,7 +257,7 @@ class FileSystemTierManager(SecondaryTierManager):
 
         def load_task() -> None:
             try:
-                materialized = self._materialize_under_lock(job_metadata)
+                materialized = self._materialize_under_lock(record)
             except Exception as exc:
                 # Allocation raised an error that must be propagated
                 # to the scheduler thread.
@@ -227,7 +266,6 @@ class FileSystemTierManager(SecondaryTierManager):
             if not materialized:
                 return
 
-            record.transferred_blocks = 0
             keys = list(job_metadata.keys)
             # TODO (varun): Path generation is expensive. Consider doing in
             # Scheduler thread.
@@ -271,9 +309,47 @@ class FileSystemTierManager(SecondaryTierManager):
             # Raise allocation errors in scheduler thread.
             raise next(iter(self._job_errors.values()))
         results = []
+        if self._blocked_stores:
+            still_blocked = []
+            for blocked in self._blocked_stores:
+                assert blocked.io_returned is not None
+                if blocked.io_returned.is_set():
+                    results.append(JobResult(job_id=blocked.job_id, success=False))
+                else:
+                    still_blocked.append(blocked)
+            self._blocked_stores = still_blocked
         for finished in self._pool.get_finished():
             job_id = finished.job_id
             record = self._job_records.pop(job_id)
+
+            if finished.io_returned is not None:
+                # Failed by a storage stall while its I/O was blocked; that
+                # I/O may still resume.
+                if not record.job.is_promotion:
+                    # A blocked write still reads the primary chunks, which
+                    # the manager unpins once the store is reported. Hold the
+                    # result until the write returns, so a resumed write
+                    # cannot publish a block whose chunk was reused.
+                    self._blocked_stores.append(finished)
+                    continue
+                # A blocked read still writes the primary chunks the job
+                # claimed, so the manager must keep them reserved until it
+                # returns. transferred_blocks is set under the manager lock,
+                # exactly when the job claims its chunks.
+                claimed_chunks = (
+                    record.transferred_blocks is not None and record.job.keys
+                )
+                results.append(
+                    JobResult(
+                        job_id=job_id,
+                        success=False,
+                        finished_at=finished.finished_at,
+                        deferred_release=(
+                            finished.io_returned if claimed_chunks else None
+                        ),
+                    )
+                )
+                continue
 
             block_count = record.transferred_blocks
             transfer_bytes = (
@@ -332,7 +408,7 @@ class FileSystemTierManager(SecondaryTierManager):
         finally:
             self._draining = False
 
-    def _materialize_under_lock(self, transfer_job: TransferJob) -> bool:
+    def _materialize_under_lock(self, record: _JobRecord) -> bool:
         """Determine if the manager_lock can be acquired and materialize
         job under the lock.
         Returns True, if lock acquired and materialization successful.
@@ -344,7 +420,16 @@ class FileSystemTierManager(SecondaryTierManager):
                 return False
             if self.manager_lock.acquire(timeout=_MANAGER_LOCK_POLL_S):
                 try:
-                    return transfer_job.materialize()
+                    if self._hang_watchdog is not None and self._hang_watchdog.stalled:
+                        # The job was, or is about to be, failed by the stall;
+                        # it must not claim primary chunks after that.
+                        return False
+                    if not record.job.materialize():
+                        return False
+                    # Under the lock, so get_finished_jobs() can tell whether
+                    # a job it fails for a stall has claimed primary chunks.
+                    record.transferred_blocks = 0
+                    return True
                 finally:
                     self.manager_lock.release()
 

@@ -5170,7 +5170,7 @@ class TestTieringOffloadingManagerWithFsTier:
         for tier in fs_tiers:
             pool = tier._pool
             with pool._idle:
-                if pool._idle.wait_for(lambda: pool._inflight_jobs == 0, timeout=5):  # noqa: B023
+                if pool._idle.wait_for(lambda: not pool._unfinished, timeout=5):  # noqa: B023
                     continue
             # Teardown must not join a worker that failed to finish.
             self.exit_on_failure = True
