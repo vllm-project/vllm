@@ -906,6 +906,8 @@ def test_builder_slots_address_its_kernel_pages(dcp_rank, expected) -> None:
         slot_mapping=torch.full((8,), -1, device="cuda"),  # 6 tokens, 2 padding
         num_actual_tokens=6,
         num_reqs=3,
+        max_query_len=3,
+        query_start_loc_cpu=torch.tensor([0, 3, 4, 6], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 3, 4, 6], dtype=torch.int32, device="cuda"),
         seq_lens=torch.tensor([66, 1, 0], dtype=torch.int32, device="cuda"),
         block_table_tensor=torch.tensor(
@@ -913,6 +915,44 @@ def test_builder_slots_address_its_kernel_pages(dcp_rank, expected) -> None:
         ),
     )
     assert builder.kernel_page_slots(common).tolist() == expected
+
+
+@torch.inference_mode()
+def test_uniform_slots_skip_missing_positions_and_padding() -> None:
+    rows = 300
+    slots = torch.full((2 * rows + 2,), -1, device="cuda")
+    config = worker_config(20, 8192, len(slots))
+    spec = AttentionSpec(
+        block_size=PAGE, num_kv_heads=1, head_size=HEAD, dtype=torch.bfloat16
+    )
+    builder = backend.SdsaPagesMetadataBuilder(spec, ["core"], config, slots.device)
+    starts = torch.arange(3, dtype=torch.int32) * rows
+    common = CommonAttentionMetadata(
+        query_start_loc=starts.cuda(),
+        query_start_loc_cpu=starts,
+        seq_lens=torch.tensor([1, rows], dtype=torch.int32, device="cuda"),
+        num_reqs=2,
+        num_actual_tokens=len(slots),
+        max_query_len=rows,
+        max_seq_len=rows,
+        block_table_tensor=torch.arange(10, dtype=torch.int32, device="cuda").view(
+            2, 5
+        ),
+        slot_mapping=slots,
+    )
+    expected = slots.clone()
+    expected[rows - 1] = 0
+    expected[rows : 2 * rows] = 5 * PAGE + torch.arange(rows, device="cuda")
+    assert torch.equal(builder.build(0, common).slot_mapping, expected)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mapped = builder.kernel_page_slots(common)
+    # A shorter replay can advance the padded row's length between draft steps.
+    common.query_start_loc[-1] = rows
+    graph.replay()
+    expected[rows:] = -1
+    assert torch.equal(mapped, expected)
 
 
 @pytest.mark.parametrize("top_k", [512, 2048])
