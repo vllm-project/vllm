@@ -147,6 +147,7 @@ _TEXT_GENERATION_MODELS = {
     "Lfm2MoeForCausalLM": ("lfm2_moe", "Lfm2MoeForCausalLM"),
     "Lfm3ForCausalLM": ("lfm3", "Lfm3ForCausalLM"),
     "LagunaForCausalLM": ("laguna", "LagunaForCausalLM"),
+    "LaraMiniForCausalLM": ("lara_mini", "LaraMiniForCausalLM"),
     "Llama4ForCausalLM": ("llama4", "Llama4ForCausalLM"),
     "LongcatFlashForCausalLM": ("longcat_flash", "LongcatFlashForCausalLM"),
     "LongcatFlashNgramForCausalLM": (
@@ -347,6 +348,7 @@ _SEQUENCE_CLASSIFICATION_MODELS = {
     ),
     # [Multimodal]
     "D3ForSequenceClassification": ("d3", "D3ForSequenceClassification"),
+    "JevForAudioDecision": ("qwen_audio_jev", "JevForAudioDecision"),
     "JinaVLForRanking": ("jina_vl", "JinaVLForSequenceClassification"),
     "LlamaNemotronVLForSequenceClassification": (
         "nemotron_vl",

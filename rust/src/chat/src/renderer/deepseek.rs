@@ -23,7 +23,8 @@ use crate::EffortValue;
 use crate::error::{Error, Result};
 use crate::reasoning::ReasoningControl;
 use crate::request::{
-    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ResolvedToolContext,
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, OperatorRole, OperatorText,
+    ResolvedToolContext,
 };
 use crate::{AssistantContentBlock, AssistantMessageExt, AssistantToolCall};
 
@@ -199,7 +200,11 @@ pub(super) fn render_request_with_media_order(
             || synthetic_tool_system
             || matches!(
                 messages.first(),
-                Some(ChatMessage::System { .. } | ChatMessage::Developer { .. })
+                Some(
+                    ChatMessage::System { .. }
+                        | ChatMessage::Developer { .. }
+                        | ChatMessage::ToolDeclaration { .. }
+                )
             ))
     {
         out.control(SYSTEM_SP_TOKEN);
@@ -209,7 +214,7 @@ pub(super) fn render_request_with_media_order(
     }
 
     // Whether the tool instructions are already in the prompt: request tools
-    // are listed before any later developer message.
+    // are listed before any later tool declaration.
     let mut tools_introduced = !request_tools.is_empty();
     let mut render_index = 0isize;
     if synthetic_tool_system {
@@ -234,7 +239,9 @@ pub(super) fn render_request_with_media_order(
         render_index += 1;
 
         match message {
-            ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+            ChatMessage::System { .. }
+            | ChatMessage::Developer { .. }
+            | ChatMessage::ToolDeclaration { .. } => {
                 // As deepseek-recipe, V4.1 renders a developer message as a
                 // system turn (V4 has none left: `v4_messages`). One that
                 // opens the conversation takes the request tools; otherwise
@@ -250,15 +257,12 @@ pub(super) fn render_request_with_media_order(
                 render_system_message(
                     &mut out,
                     tool_context,
-                    Some((message_index, content)),
+                    message.content().map(|content| (message_index, content)),
                     tools,
                     dialect,
                     &mut media_order,
                 )?;
-                if let ChatMessage::Developer {
-                    tools: Some(tools), ..
-                } = message
-                {
+                if let ChatMessage::ToolDeclaration { tools, .. } = message {
                     // Deferred tools wait for a tool search result, as
                     // request tools do.
                     let listed = tools.iter().filter(|tool| !is_deferred(tool)).collect::<Vec<_>>();
@@ -292,7 +296,7 @@ pub(super) fn render_request_with_media_order(
                 // An assistant turn after another entry opens with the
                 // assistant token, as deepseek-recipe writes it, also after
                 // the synthetic tool system or another assistant turn (both
-                // appear when V4 drops a developer message). One that opens
+                // appear when V4 drops a message). One that opens
                 // the conversation keeps Python's bare form.
                 if current_render_index > 0 {
                     write_assistant_transition(
@@ -335,8 +339,8 @@ pub(super) fn render_request_with_media_order(
     }
 
     // The generation prompt follows any last message but an assistant turn.
-    // Check the request's own messages: a trailing developer message that V4
-    // drops still asks for it.
+    // Check the request's own messages: a trailing message that V4 drops
+    // still asks for it.
     if request.chat_options.add_generation_prompt()
         && !matches!(request.messages.last(), Some(ChatMessage::Assistant { .. }))
     {
@@ -414,22 +418,40 @@ fn invalid_v41_reasoning_effort() -> Error {
 
 /// V4 has no developer turn. As deepseek-recipe converts a developer message
 /// for V4, its content becomes user content, joined with the user content
-/// next to it, and its tools are listed up front with the request tools
-/// (`ResolvedToolContext::listed_tools`). One with no content renders nothing.
-/// The returned messages keep no developer message. Dropping one shifts the
-/// message indices after it, which is safe because V4 addresses nothing by
+/// next to it. One with no content renders nothing. A tool declaration is
+/// converted as the message its text is, and renders nothing without text: its
+/// tools are listed up front with the request tools
+/// (`ResolvedToolContext::listed_tools`).
+/// The returned messages keep neither. Dropping one shifts the message
+/// indices after it, which is safe because V4 addresses nothing by
 /// message index: it renders no media, the only index-addressed input.
 fn v4_messages(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]> {
-    if !messages.iter().any(|message| matches!(message, ChatMessage::Developer { .. })) {
+    let is_converted = |message: &ChatMessage| {
+        matches!(
+            message,
+            ChatMessage::Developer { .. } | ChatMessage::ToolDeclaration { .. }
+        )
+    };
+    if !messages.iter().any(is_converted) {
         return Cow::Borrowed(messages);
     }
     messages
         .iter()
         .filter_map(|message| match message {
-            ChatMessage::Developer { content, .. } if content.is_empty() => None,
-            ChatMessage::Developer { content, .. } => Some(ChatMessage::User {
+            ChatMessage::Developer { content } if content.is_empty() => None,
+            ChatMessage::Developer { content }
+            | ChatMessage::ToolDeclaration {
+                text:
+                    Some(OperatorText {
+                        role: OperatorRole::Developer,
+                        content,
+                    }),
+                ..
+            } => Some(ChatMessage::User {
                 content: content.clone(),
             }),
+            // System text stays a system message.
+            ChatMessage::ToolDeclaration { text, .. } => text.clone().map(ChatMessage::from),
             message => Some(message.clone()),
         })
         .collect()
@@ -443,22 +465,17 @@ fn needs_synthetic_tool_system(messages: &[ChatMessage], request_tools: &[ChatTo
     !request_tools.is_empty()
         && !matches!(
             messages.first(),
-            Some(ChatMessage::System { .. } | ChatMessage::Developer { .. })
+            Some(
+                ChatMessage::System { .. }
+                    | ChatMessage::Developer { .. }
+                    | ChatMessage::ToolDeclaration { .. }
+            )
         )
 }
 
 /// Return whether any rendered message carries tool schemas.
 fn rendered_tools_present(messages: &[ChatMessage], request_tools: &[ChatTool]) -> bool {
-    !request_tools.is_empty()
-        || messages.iter().any(|message| {
-            matches!(
-                message,
-                ChatMessage::Developer {
-                    tools: Some(tools),
-                    ..
-                } if !tools.is_empty()
-            )
-        })
+    !request_tools.is_empty() || messages.iter().any(|message| message.declared_tools().is_some())
 }
 
 /// Find the last user-like turn after inline tool-response merging.
@@ -508,7 +525,9 @@ fn is_user_like_entry(message: &ChatMessage, message_index: usize, dialect: DsDi
             && message_index > 0
             && matches!(
                 message,
-                ChatMessage::System { .. } | ChatMessage::Developer { .. }
+                ChatMessage::System { .. }
+                    | ChatMessage::Developer { .. }
+                    | ChatMessage::ToolDeclaration { .. }
             ))
 }
 
@@ -962,7 +981,7 @@ fn write_assistant_reasoning(out: &mut PromptWriter<'_>, content: &[AssistantCon
 /// blank line like any other content parts.
 fn write_assistant_text(out: &mut PromptWriter<'_>, content: &[AssistantContentBlock]) {
     let texts = content.iter().filter_map(|block| match block {
-        AssistantContentBlock::Text { text } => Some(text.as_str()),
+        AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
         _ => None,
     });
     for (index, text) in texts.enumerate() {
