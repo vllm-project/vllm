@@ -142,3 +142,26 @@ def test_sparse_decoder_layer_forwards_limit_to_fused_moe(stub_heavy_ops):
     )
     assert captured["swiglu_limit"] == 7.0
     assert isinstance(layer.mlp.shared_experts.act_fn, _ClampActivation)
+
+def test_attention_without_sliding_window_disables_it(stub_heavy_ops):
+    config = _base_config(sliding_window=None, layer_types=["sliding_attention"])
+    attention = cohere.Cohere2MoeAttention(
+        config, prefix="model.layers.0.self_attn"
+    )
+    assert attention.sliding_window is None
+
+
+def test_attention_with_zero_sliding_window_disables_it(stub_heavy_ops):
+    config = _base_config(sliding_window=0, layer_types=["sliding_attention"])
+    attention = cohere.Cohere2MoeAttention(
+        config, prefix="model.layers.0.self_attn"
+    )
+    assert attention.sliding_window is None
+
+
+def test_attention_with_sliding_window_adds_one(stub_heavy_ops):
+    config = _base_config(sliding_window=7, layer_types=["sliding_attention"])
+    attention = cohere.Cohere2MoeAttention(
+        config, prefix="model.layers.0.self_attn"
+    )
+    assert attention.sliding_window == 8
