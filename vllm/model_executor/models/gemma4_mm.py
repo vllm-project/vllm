@@ -126,6 +126,7 @@ from .vision import (
 
 if TYPE_CHECKING:
     from vllm.lora.layers.replicated_linear import ReplicatedLinearWithLoRA
+    from vllm.lora.punica_wrapper import PunicaWrapperBase
     from vllm.model_executor.layers.quantization import QuantizationConfig
     from vllm.v1.worker.encoder_cudagraph_defs import (
         EncoderCudaGraphCaptureInputs,
@@ -1143,6 +1144,13 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
 # ---------------------------------------------------------------------------
 
 
+def _audio_lora_inactive(wrapper: "PunicaWrapperBase") -> bool:
+    # A mixed-modality mapping can include rows from another encoder. If all
+    # adapters are off, the kernels ignore it. Reuse the flag already on CPU.
+    meta = getattr(wrapper, "token_mapping_meta", None)
+    return wrapper.no_lora if meta is None else bool(meta.no_lora_flag_cpu.item())
+
+
 @contextmanager
 def _pack_audio_lora_rows(
     layers: Sequence[tuple[str, "ReplicatedLinearWithLoRA"]],
@@ -1160,6 +1168,8 @@ def _pack_audio_lora_rows(
             wrapper.token_lora_indices.numel() != rows
             or wrapper.sampler_indices.numel() != len(lengths)
         ):
+            if _audio_lora_inactive(wrapper):
+                continue
             raise ValueError(
                 "Gemma 4 requires an adapter mapping for this audio batch only."
             )
@@ -1215,6 +1225,8 @@ class _Gemma4AudioAttentionWithLoRA(Gemma4AudioAttention):
             # The encoder runner supplies one prompt mapping entry per audio item.
             slots = wrapper.sampler_indices
             if slots.numel() != batch_size:
+                if _audio_lora_inactive(wrapper):
+                    return relative_keys
                 raise ValueError("Expected one Gemma 4 audio adapter slot per clip.")
             safe_slots = slots.clamp_min(0)
             lora_a = relative_proj.lora_a_stacked[0][safe_slots, 0]

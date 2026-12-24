@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tests.models.registry import HF_EXAMPLE_MODELS
-from tests.models.utils import check_logprobs_close
+from tests.models.utils import _logprob_value, check_logprobs_close
 from vllm import SamplingParams
 from vllm.assets.audio import AudioAsset
 from vllm.lora.request import LoRARequest
@@ -231,7 +231,7 @@ def test_ragged_audio_with_different_adapters(
                 LoRARequest(str(i := next(next_id)), i, adapter_paths[index])
                 for index in indices
             ]
-            return runner.generate_w_logprobs(
+            outputs = runner.generate_w_logprobs(
                 [prompt] * len(indices),
                 SamplingParams(
                     temperature=0, max_tokens=4, ignore_eos=True, logprobs=5
@@ -239,12 +239,17 @@ def test_ragged_audio_with_different_adapters(
                 audios=[[ragged_clips[index]] for index in indices],
                 lora_request=requests,
             )
+            assert len(outputs) == len(indices)
+            for ids, _, logprobs in outputs:
+                assert logprobs is not None and len(logprobs) == len(ids) == 4
+                for token, step in zip(ids, logprobs, strict=True):
+                    assert np.isfinite(_logprob_value(step[token]))
+            return outputs
 
         singles = [generate([index])[0] for index in range(2)]
         for order in ([0, 1], [1, 0]):
-            for actual, index in zip(generate(order), order):
+            for actual, index in zip(generate(order), order, strict=True):
                 expected = singles[index]
-                assert len(actual[0]) == len(expected[0]) == 4
                 check_logprobs_close(
                     outputs_0_lst=[actual],
                     outputs_1_lst=[expected],
@@ -290,7 +295,11 @@ def test_gemma4_relative_positions_use_each_clips_adapter(
     from transformers.models.gemma4 import Gemma4AudioConfig
     from transformers.models.gemma4.modeling_gemma4 import Gemma4AudioAttention
 
-    from vllm.model_executor.models.gemma4_mm import _Gemma4AudioAttentionWithLoRA
+    from vllm.lora.layers import LoRAMapping
+    from vllm.model_executor.models.gemma4_mm import (
+        _Gemma4AudioAttentionWithLoRA,
+        _pack_audio_lora_rows,
+    )
 
     torch.manual_seed(0)
     config = Gemma4AudioConfig(
@@ -337,6 +346,19 @@ def test_gemma4_relative_positions_use_each_clips_adapter(
             )
         torch.testing.assert_close(actual[1], expected_base[1], rtol=0, atol=0)
         assert not torch.allclose(actual[0], expected_base[0], rtol=1e-3, atol=1e-3)
+
+        # Only the first item is audio. The other items share the mapping
+        # but run in a different encoder call. No item requests an adapter.
+        layer.punica_wrapper.update_metadata(
+            LoRAMapping([0] * sum(lengths), [0] * len(lengths), is_prefill=True),
+            [1, 2],
+            3,
+            64,
+        )
+        features = [torch.empty(seq_length * 4, 2)]
+        with _pack_audio_lora_rows([("relative_k_proj", layer)], features):
+            single, _ = attention(hidden[:1], positions)
+        torch.testing.assert_close(single, expected_base[:1], rtol=tol, atol=tol)
 
 
 @pytest.mark.core_model
