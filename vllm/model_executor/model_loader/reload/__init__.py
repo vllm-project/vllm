@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-Layerwise weight reloading utilities for vLLM.
+"""Layerwise weight reloading utilities for vLLM.
 
 This module provides functionality to reload model weights layer-by-layer,
 which is useful for weight updates without full model reconstruction.
@@ -22,8 +21,17 @@ __all__ = [
     "initialize_layerwise_reload",
     "finalize_layerwise_processing",
     "finalize_layerwise_reload",
-    "set_torchao_reload_attrs",
-    "support_quantized_model_reload_from_hp_weights",
+    "finish_reload",
+    "LoadPlan",
+    "SparsePlan",
+    "check_plannable",
+    "check_sparse_plannable",
+    "load_planned",
+    "plan_loads",
+    "maybe_rewrap_lora",
+    "maybe_unwrap_lora",
+    "start_reload",
+    "weight_update_active",
 ]
 
 from .layerwise import (
@@ -32,7 +40,18 @@ from .layerwise import (
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
-from .torchao_decorator import (
-    set_torchao_reload_attrs,
-    support_quantized_model_reload_from_hp_weights,
+from .lifecycle import (
+    finish_reload,
+    maybe_rewrap_lora,
+    maybe_unwrap_lora,
+    start_reload,
+    weight_update_active,
+)
+from .plan import (
+    LoadPlan,
+    SparsePlan,
+    check_plannable,
+    check_sparse_plannable,
+    load_planned,
+    plan_loads,
 )

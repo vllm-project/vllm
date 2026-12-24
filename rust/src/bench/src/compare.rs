@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use fs_err as fs;
+
 use crate::error::{BenchError, Result};
 
 /// Metric definition for comparison: name, JSON key, and whether lower is better.
@@ -14,6 +16,11 @@ const METRICS: &[MetricDef] = &[
     MetricDef {
         label: "Request throughput (req/s)",
         key: "request_throughput",
+        lower_is_better: false,
+    },
+    MetricDef {
+        label: "Input throughput (inputs/s)",
+        key: "input_sequence_throughput",
         lower_is_better: false,
     },
     MetricDef {
@@ -271,8 +278,8 @@ fn print_diff_row(metric: &MetricDef, a: f64, b: f64) {
 }
 
 fn load_result_json(path: &str) -> Result<serde_json::Value> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| BenchError::Config(format!("Cannot read result file '{path}': {e}")))?;
+    let content = fs::read_to_string(path)
+        .map_err(|e| BenchError::Config(format!("Cannot read result file: {e}")))?;
 
     // Support JSONL: take the last line (most recent run)
     let json_str = content.lines().rfind(|l| !l.trim().is_empty()).unwrap_or(&content);

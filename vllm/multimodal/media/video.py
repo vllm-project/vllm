@@ -1,28 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 import pybase64
+import torch
 from PIL import Image
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.utils.serial_utils import numpy2tensor, tensor2base64
+from vllm.utils.sparse_utils import check_numpy_payload_size, load_torch_payload
 
-from ..video import VIDEO_LOADER_REGISTRY
+from ..video import VIDEO_LOADER_REGISTRY, DecodedFrames
+from ..video_decoders import (
+    SampledFramesCharge,
+    charging_sampled_frames,
+    incompatible_backend_options,
+)
 from .base import MediaIO, MediaWithBytes
-from .image import ImageMediaIO
+from .image import MAGIC_NUMPY_PREFIX, ImageMediaIO
 
 logger = init_logger(__name__)
 
 
-class VideoMediaIO(MediaIO[MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]]):
+def _frame_to_hwc(frame: MediaWithBytes[Image.Image | torch.Tensor]) -> npt.NDArray:
+    """Convert a frame loaded by `ImageMediaIO` to an HWC array."""
+    if isinstance(frame.media, torch.Tensor):
+        return frame.media.permute(1, 2, 0).numpy()
+    return np.asarray(frame)
+
+
+class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]):
     """Configuration values can be user-provided either by --media-io-kwargs or
     by the runtime API field "media_io_kwargs". Ensure proper validation and
     error handling.
+
+    Use --media-io-kwargs '{"video": {"backend": "torchcodec",
+    "device": "cuda"}}' to decode with NVDEC and keep frames on the GPU,
+    which pairs with a device-side multi-modal processor
+    (--mm-processor-device, EPD encode-only instances).
     """
 
     @classmethod
@@ -35,7 +57,12 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]]):
             # Decoder GPU memory is reserved from the startup value.
             runtime_kwargs = dict(runtime_kwargs)
             runtime_kwargs.pop("hw_decoders", None)
+            runtime_kwargs.pop("max_width", None)
+            runtime_kwargs.pop("max_height", None)
             runtime_kwargs.pop("pool_size", None)
+            # The decode device determines which device the decoded frames
+            # (and thus the processor pipeline) live on; startup-only.
+            runtime_kwargs.pop("device", None)
 
             # Block request-level selection of GPU video backends that
             # were not configured (and VRAM-reserved) at startup.
@@ -63,15 +90,31 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]]):
                 merged.pop("fps", None)
             elif "fps" in runtime_kwargs and "num_frames" not in runtime_kwargs:
                 merged.pop("num_frames", None)
+
+            requested_backend = runtime_kwargs.get("backend")
+            static_backend = (default_kwargs or {}).get("backend")
+            if requested_backend and requested_backend != static_backend:
+                for name in incompatible_backend_options(
+                    static_backend, requested_backend
+                ):
+                    merged.pop(name, None)
         return merged
 
     def __init__(
         self,
         image_io: ImageMediaIO,
         num_frames: int = 32,
+        *,
+        max_filesize_mb: int | float | None = None,
         **kwargs,
     ) -> None:
-        super().__init__()
+        super().__init__(
+            max_filesize_mb=(
+                envs.VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB
+                if max_filesize_mb is None
+                else max_filesize_mb
+            )
+        )
 
         self.image_io = image_io
         self.num_frames = num_frames
@@ -90,19 +133,52 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]]):
             kwargs.pop("video_backend", None) or envs.VLLM_VIDEO_LOADER_BACKEND
         )
         self.kwargs = kwargs
+        self.video_loader_backend = video_loader_backend
         self.video_loader = VIDEO_LOADER_REGISTRY.load(video_loader_backend)
+
+    def _io_config(
+        self, image_io_config: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Decode settings that altered the result relative to the source bytes."""
+        config: dict[str, Any] = {
+            "video_backend": self.video_loader_backend,
+            "num_frames": self.num_frames,
+        }
+        if self.kwargs:
+            config["video_kwargs"] = dict(self.kwargs)
+        if image_io_config is not None:
+            config["image_io"] = image_io_config
+        return config
 
     def load_bytes(
         self, data: bytes
-    ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
-        video = self.video_loader.load_bytes(
-            data, num_frames=self.num_frames, **self.kwargs
-        )
-        return MediaWithBytes(video, data)
+    ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+        self._validate_encoded_size(len(data))
+        budget = getattr(self.image_io, "decoded_budget", None)
+        # Decoders charge the sampled frames before decoding them, so an
+        # oversized sample is rejected before its frames are allocated.
+        frames_charge = None if budget is None else SampledFramesCharge(budget.charge)
+        with charging_sampled_frames(frames_charge):
+            video = self.video_loader.load_bytes(
+                data, num_frames=self.num_frames, **self.kwargs
+            )
+        frames = video[0] if isinstance(video, tuple) else video
+        shape = getattr(frames, "shape", None)
+        if frames_charge is not None and shape is not None and len(shape) >= 3:
+            decoded_bytes = (
+                frames.numel() * frames.element_size()
+                if isinstance(frames, torch.Tensor)
+                else frames.nbytes
+            )
+            # Charge what the decoder did not charge up front, e.g. a custom
+            # loader or frames a loader duplicated after decoding.
+            frames_charge(max(0, decoded_bytes - frames_charge.charged_bytes))
+        return MediaWithBytes(video, data, self._io_config())
 
     def load_base64(
         self, media_type: str, data: str
-    ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
+    ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+        self._validate_base64_size(data)
         if media_type.lower() == "video/jpeg":
             load_frame = partial(
                 self.image_io.load_base64,
@@ -116,11 +192,23 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]]):
             else:
                 frame_parts = data.split(",")
 
-            frames = np.stack(
-                [np.asarray(load_frame(frame_data)) for frame_data in frame_parts]
-            )
+            hwc_frames = [
+                _frame_to_hwc(load_frame(frame_data)) for frame_data in frame_parts
+            ]
+            budget = getattr(self.image_io, "decoded_budget", None)
+            if budget is not None and hwc_frames:
+                # np.stack allocates a second copy of every frame while the
+                # per-frame arrays are still live. Charge it before that
+                # allocation so an oversized sequence is refused first.
+                budget.charge(sum(f.nbytes for f in hwc_frames))
+            frames = np.stack(hwc_frames)
             total = int(frames.shape[0])
             fps = float(self.kwargs.get("fps", 1))
+            if not math.isfinite(fps):
+                raise ValueError(f"fps must be a finite number, got {fps}")
+            if fps <= 0:
+                # Treat fps <= 0 as unset, like a request without fps.
+                fps = 1.0
 
             # validate and extract frames_indices
             frames_indices = self.kwargs.get("frames_indices")
@@ -154,7 +242,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]]):
                 if not isinstance(duration, (int, float)) or duration < 0:
                     raise ValueError("duration must be a non-negative number")
             else:
-                duration = total_num_frames / fps if fps > 0 else 0.0
+                duration = total_num_frames / fps
 
             metadata = {
                 "total_num_frames": total_num_frames,
@@ -164,13 +252,27 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]]):
                 "frames_indices": frames_indices,
                 "do_sample_frames": self.kwargs.get("do_sample_frames", False),
             }
-            return MediaWithBytes((frames, metadata), data.encode())
+            image_io = self.image_io
+            return MediaWithBytes(
+                (frames, metadata),
+                data.encode(),
+                self._io_config(
+                    {
+                        "image_mode": getattr(image_io, "image_mode", None),
+                        "image_backend": getattr(image_io, "image_backend", None),
+                        "rgba_background_color": getattr(
+                            image_io, "rgba_background_color", None
+                        ),
+                    }
+                ),
+            )
 
-        return self.load_bytes(pybase64.b64decode(data))
+        return self.load_bytes(pybase64.b64decode(data, validate=True))
 
     def load_file(
         self, filepath: Path
-    ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
+    ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+        self._validate_encoded_size(filepath.stat().st_size)
         with filepath.open("rb") as f:
             data = f.read()
 
@@ -194,3 +296,38 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]]):
 
         msg = "Only JPEG format is supported for now."
         raise NotImplementedError(msg)
+
+
+class VideoEmbeddingMediaIO(MediaIO[torch.Tensor]):
+    """Video embedding MediaIO implementation.
+
+    Configuration values can be user-provided either by --media-io-kwargs or
+    by the runtime API field "media_io_kwargs". Ensure proper validation and
+    error handling.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+
+    def _load_pickled_torch(self, data: bytes) -> torch.Tensor:
+        return load_torch_payload(data, parameter="video_embeds")
+
+    def _load_numpy(self, data: bytes) -> torch.Tensor:
+        check_numpy_payload_size(data, parameter="video_embeds")
+        with BytesIO(data) as buffer:
+            return numpy2tensor(np.load(buffer))
+
+    def load_bytes(self, data: bytes) -> torch.Tensor:
+        if data[:6] == MAGIC_NUMPY_PREFIX:
+            return self._load_numpy(data)
+
+        return self._load_pickled_torch(data)
+
+    def load_base64(self, media_type: str, data: str) -> torch.Tensor:
+        return self.load_bytes(pybase64.b64decode(data, validate=True))
+
+    def load_file(self, filepath: Path) -> torch.Tensor:
+        return self.load_bytes(filepath.read_bytes())
+
+    def encode_base64(self, media: torch.Tensor) -> str:
+        return tensor2base64(media)

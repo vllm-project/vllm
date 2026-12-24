@@ -9,16 +9,34 @@ import uvloop
 
 import vllm
 import vllm.envs as envs
+from vllm.config import VllmConfig
 from vllm.entrypoints.cli.types import CLISubcommand
+from vllm.entrypoints.common.cli_args import (
+    make_arg_parser,
+    propagate_flash_late_interaction,
+    validate_parsed_serve_args,
+)
+from vllm.entrypoints.common.stale_rust_frontend import warn_if_rust_frontend_stale
+from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.entrypoints.launchers.api_server.entry import run_server, setup_server
-from vllm.entrypoints.openai.cli_args import make_arg_parser, validate_parsed_serve_args
-from vllm.entrypoints.openai.dp_supervisor import run_dp_supervisor
-from vllm.entrypoints.serve.utils.api_utils import VLLM_SUBCMD_PARSER_EPILOG
+from vllm.entrypoints.launchers.dp_supervisor import run_dp_supervisor
+from vllm.entrypoints.launchers.frontend_selection import select_frontend
+from vllm.entrypoints.launchers.launcher import (
+    _ENGINE_TEARDOWN_S,
+    create_server_socket,
+)
 from vllm.logger import init_logger
+from vllm.reasoning import ReasoningParserManager
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.network_utils import get_tcp_uri
-from vllm.v1.engine.utils import CoreEngineProcManager, launch_core_engines
+from vllm.utils.numa_utils import resolve_numa_bind
+from vllm.utils.system_utils import get_mp_context
+from vllm.v1.engine.utils import (
+    CoreEngineProcManager,
+    _configure_uniproc_startup_threads,
+    launch_core_engines,
+)
 from vllm.v1.executor import Executor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
@@ -30,6 +48,9 @@ from vllm.v1.utils import (
 
 logger = init_logger(__name__)
 
+# Time Python API servers get to return final responses after the engines exit.
+_API_SERVER_FLUSH_S = 5.0
+
 DESCRIPTION = """Launch a local OpenAI-compatible API server to serve LLM
 completions via HTTP. Defaults to Qwen/Qwen3-0.6B if no model is specified.
 
@@ -37,6 +58,19 @@ Search by using: `--help=<ConfigGroup>` to explore options by section (e.g.,
 --help=ModelConfig, --help=Frontend)
   Use `--help=all` to show all available flags at once.
 """
+
+
+def starts_headless(args: argparse.Namespace) -> bool:
+    """Whether `vllm serve` runs `run_headless`, which launches no frontend.
+
+    `ServeSubcommand.cmd` routes with it, after filling in the default
+    `--api-server-count` (at least 1), and `validate` hands it to the frontend
+    selection before that."""
+    if getattr(args, "grpc", False) or args.data_parallel_multi_port_external_lb:
+        return False
+    return args.headless or (
+        args.api_server_count is not None and args.api_server_count < 1
+    )
 
 
 class ServeSubcommand(CLISubcommand):
@@ -51,7 +85,7 @@ class ServeSubcommand(CLISubcommand):
             args.model = args.model_tag
 
         if getattr(args, "grpc", False):
-            from vllm.entrypoints.grpc_server import serve_grpc
+            from vllm.entrypoints.launchers.grpc_server import serve_grpc
 
             uvloop.run(serve_grpc(args))
             return
@@ -132,7 +166,7 @@ class ServeSubcommand(CLISubcommand):
         # Elastic EP currently only supports running with at most one API server.
         if getattr(args, "enable_elastic_ep", False) and args.api_server_count > 1:
             logger.warning(
-                "Elastic EP only supports running with with at most one API server. "
+                "Elastic EP only supports running with at most one API server. "
                 "Capping api_server_count from %d to 1.",
                 args.api_server_count,
             )
@@ -140,7 +174,7 @@ class ServeSubcommand(CLISubcommand):
 
         if is_multi_port:
             run_dp_supervisor(args)
-        elif args.api_server_count < 1:
+        elif starts_headless(args):
             run_headless(args)
         elif args.api_server_count > 1 or rust_frontend_path:
             run_multi_api_server(args)
@@ -150,7 +184,11 @@ class ServeSubcommand(CLISubcommand):
             uvloop.run(run_server(args))
 
     def validate(self, args: argparse.Namespace) -> None:
+        # The checks read `VLLM_USE_RUST_FRONTEND` only to refuse a forced `0`,
+        # so they can run before `auto` is resolved; everything after reads the
+        # resolved value.
         validate_parsed_serve_args(args)
+        select_frontend(args, headless=starts_headless(args))
 
     def subparser_init(
         self, subparsers: argparse._SubParsersAction
@@ -172,19 +210,45 @@ def cmd_init() -> list[CLISubcommand]:
     return [ServeSubcommand()]
 
 
+def _supports_direct_launch(args: argparse.Namespace, config: VllmConfig) -> bool:
+    parallel = config.parallel_config
+    return (
+        envs.VLLM_USE_RUST_FRONTEND is True
+        and config.shutdown_timeout == 0
+        and parallel.nnodes == 1
+        and parallel.node_rank == 0
+        and parallel.data_parallel_size == parallel.data_parallel_size_local == 1
+        and parallel.data_parallel_rank == 0
+        and parallel.distributed_executor_backend in ("mp", "uni")
+        and not (
+            args.data_parallel_rank is not None
+            or args.data_parallel_start_rank is not None
+            or args.data_parallel_external_lb
+            or args.data_parallel_hybrid_lb
+            or args.data_parallel_multi_port_external_lb
+            or args.headless_client_handshake_address
+        )
+        and not parallel.numa_bind
+    )
+
+
 def run_headless(args: argparse.Namespace):
     if args.api_server_count > 1:
         raise ValueError("api_server_count can't be set in headless mode")
 
+    if args.reasoning_parser_plugin and len(args.reasoning_parser_plugin) > 3:
+        ReasoningParserManager.import_reasoning_parser(args.reasoning_parser_plugin)
+
+    if args.data_parallel_hybrid_lb:
+        raise ValueError("data_parallel_hybrid_lb is not applicable in headless mode")
+
     # Create the EngineConfig.
     engine_args = vllm.AsyncEngineArgs.from_cli_args(args)
+    propagate_flash_late_interaction(args, engine_args)
     usage_context = UsageContext.OPENAI_API_SERVER
     vllm_config = engine_args.create_engine_config(
         usage_context=usage_context, headless=True
     )
-
-    if engine_args.data_parallel_hybrid_lb:
-        raise ValueError("data_parallel_hybrid_lb is not applicable in headless mode")
 
     parallel_config = vllm_config.parallel_config
     local_engine_count = parallel_config.data_parallel_size_local
@@ -233,16 +297,45 @@ def run_headless(args: argparse.Namespace):
         handshake_address,
     )
 
+    # A colocated frontend that serves only these engines (the Rust frontend in
+    # hybrid or external DP LB) also handshakes with them for their I/O.
+    client_handshake_address = args.headless_client_handshake_address
+
+    # Tracing reads the collected stats without enabling stat logging.
+    collect_stats = (
+        not engine_args.disable_log_stats
+        or vllm_config.observability_config.otlp_traces_endpoint is not None
+    )
+
+    executor_class = Executor.get_class(vllm_config)
+    if _supports_direct_launch(args, vllm_config):
+        # Forced spawn can make auto NUMA binding eligible, so resolve it first.
+        get_mp_context()
+        if not resolve_numa_bind(parallel_config, 0, 0):
+            from vllm.v1.engine.core import EngineCoreProc
+
+            with _configure_uniproc_startup_threads(executor_class, 1):
+                logger.info("Running EngineCore in the headless process")
+                EngineCoreProc.run_engine_core(
+                    vllm_config=vllm_config,
+                    local_client=False,
+                    handshake_address=handshake_address,
+                    executor_class=executor_class,
+                    collect_stats=collect_stats,
+                )
+            return
+
     # Create the engines.
     engine_manager = CoreEngineProcManager(
         local_engine_count=local_engine_count,
         start_index=vllm_config.parallel_config.data_parallel_rank,
         local_start_index=0,
         vllm_config=vllm_config,
-        local_client=False,
+        local_client=client_handshake_address is not None,
         handshake_address=handshake_address,
         executor_class=Executor.get_class(vllm_config),
-        log_stats=not engine_args.disable_log_stats,
+        collect_stats=collect_stats,
+        client_handshake_address=client_handshake_address,
     )
 
     try:
@@ -268,6 +361,8 @@ def run_multi_api_server(args: argparse.Namespace):
         raise ValueError(
             "VLLM_RUST_FRONTEND_PATH does not support api_server_count > 1"
         )
+    if rust_frontend_path:
+        warn_if_rust_frontend_stale(rust_frontend_path)
 
     if num_api_servers > 1:
         setup_multiprocess_prometheus()
@@ -286,10 +381,22 @@ def run_multi_api_server(args: argparse.Namespace):
     signal.signal(signal.SIGINT, signal_handler)
 
     listen_address, sock = setup_server(args, reuse_port=num_api_servers > 1)
+    # `--grpc-port` is only accepted for the Rust frontend, which inherits this
+    # listener like the HTTP one. gRPC follows the HTTP TCP host, or IPv4
+    # loopback when HTTP uses a Unix socket.
+    grpc_sock = None
+    if args.grpc_port is not None:
+        grpc_host = "127.0.0.1" if args.uds else (args.host or "")
+        grpc_sock = create_server_socket((grpc_host, args.grpc_port), reuse_port=False)
 
     engine_args = vllm.AsyncEngineArgs.from_cli_args(args)
+    propagate_flash_late_interaction(args, engine_args)
     engine_args._api_process_count = num_api_servers
     engine_args._api_process_rank = -1
+    if rust_frontend_path:
+        # vllm-rs has no multimodal processor cache yet, so the engine's
+        # receiver cache would never be hit.
+        engine_args.mm_processor_cache_gb = 0
 
     usage_context = UsageContext.OPENAI_API_SERVER
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
@@ -300,7 +407,11 @@ def run_multi_api_server(args: argparse.Namespace):
         )
 
     executor_class = Executor.get_class(vllm_config)
-    log_stats = not engine_args.disable_log_stats
+    # Tracing reads the collected stats without enabling stat logging.
+    collect_stats = (
+        not engine_args.disable_log_stats
+        or vllm_config.observability_config.otlp_traces_endpoint is not None
+    )
 
     parallel_config = vllm_config.parallel_config
     dp_rank = parallel_config.data_parallel_rank
@@ -310,22 +421,13 @@ def run_multi_api_server(args: argparse.Namespace):
         None
     )
 
-    from vllm.v1.engine.utils import get_engine_zmq_addresses
+    from vllm.v1.engine.utils import bind_engine_zmq_listeners
 
-    # Defer port allocation to the child's bind() to avoid TOCTOU, except
-    # for Rust front-end and Ray DP, which can't see the post-bind rebind
-    # (CLI-arg subprocess / pickled-into-actor snapshot respectively) and
-    # so pre-allocate driver-side -- reintroducing the original race only
-    # there.
-    is_ray_dp = parallel_config.data_parallel_backend == "ray"
-    addresses = get_engine_zmq_addresses(
-        vllm_config,
-        num_api_servers,
-        defer_api_server_ports=not (rust_frontend_path or is_ray_dp),
-    )
+    zmq_listeners = bind_engine_zmq_listeners(vllm_config, num_api_servers)
+    addresses = zmq_listeners.addresses
 
     with launch_core_engines(
-        vllm_config, executor_class, log_stats, addresses
+        vllm_config, executor_class, collect_stats, addresses
     ) as engine_launch:
         local_engine_manager = engine_launch.engine_manager
         coordinator = engine_launch.coordinator
@@ -335,6 +437,7 @@ def run_multi_api_server(args: argparse.Namespace):
         )
 
         if rust_frontend_path:
+            engine_launch.assign_kv_event_addresses = grpc_sock is not None
             if parallel_config.local_engines_only:
                 expected_engine_start_index = parallel_config.data_parallel_rank
                 expected_engine_count = parallel_config.data_parallel_size_local
@@ -345,13 +448,15 @@ def run_multi_api_server(args: argparse.Namespace):
             api_server_manager = RustFrontendProcessManager(
                 binary_path=rust_frontend_path,
                 sock=sock,
+                grpc_sock=grpc_sock,
                 args=args,
-                input_address=addresses.inputs[0],
-                output_address=addresses.outputs[0],
+                input_listener=zmq_listeners.inputs[0],
+                output_listener=zmq_listeners.outputs[0],
                 engine_start_index=expected_engine_start_index,
                 engine_count=expected_engine_count,
                 data_parallel_size=parallel_config.data_parallel_size,
                 stats_update_address=stats_update_address,
+                model_config=vllm_config.model_config,
             )
         else:
             # Start API server(s).
@@ -360,21 +465,11 @@ def run_multi_api_server(args: argparse.Namespace):
                 sock=sock,
                 args=args,
                 num_servers=num_api_servers,
-                input_addresses=addresses.inputs,
-                output_addresses=addresses.outputs,
+                input_listeners=zmq_listeners.inputs,
+                output_listeners=zmq_listeners.outputs,
                 stats_update_address=stats_update_address,
                 tensor_queue=engine_launch.tensor_queue,
             )
-
-            if not is_ray_dp:
-                # Forward each child's bound endpoints to the engine handshake
-                # (runs on ``with`` exit). Skipped for Ray DP, where addresses
-                # are pre-allocated above and Ray actors already hold them.
-                actual_inputs, actual_outputs = (
-                    api_server_manager.gather_actual_addresses()
-                )
-                addresses.inputs = actual_inputs
-                addresses.outputs = actual_outputs
 
         # Set frontend processes to watch during engine startup.
         # If any of these processes exit before the engines are up, the engine startup
@@ -400,8 +495,24 @@ def run_multi_api_server(args: argparse.Namespace):
                 deadline if deadline is None else max(deadline - time.monotonic(), 0.0)
             )
 
-        api_server_manager.shutdown(timeout=timeout)
-        if local_engine_manager:
-            local_engine_manager.shutdown(timeout=to_timeout(shutdown_by))
+        if isinstance(api_server_manager, APIServerProcessManager):
+            # Stopping Python API servers closes their engine sockets and fails
+            # their in-flight requests, so drain the engines first. The Rust
+            # frontend drains itself and is stopped first, as before.
+            if shutdown_requested:
+                api_server_manager.start_draining()
+            if local_engine_manager:
+                # Time past the drain deadline to deliver the aborts.
+                local_engine_manager.shutdown(
+                    timeout=timeout + _ENGINE_TEARDOWN_S if timeout else timeout
+                )
+            # Time to return the final responses (None uses the default grace).
+            api_server_manager.shutdown(
+                timeout=None if timeout is None else _API_SERVER_FLUSH_S
+            )
+        else:
+            api_server_manager.shutdown(timeout=timeout)
+            if local_engine_manager:
+                local_engine_manager.shutdown(timeout=to_timeout(shutdown_by))
         if coordinator:
             coordinator.shutdown(timeout=to_timeout(shutdown_by))

@@ -14,10 +14,10 @@ if TYPE_CHECKING:
     from .inc import INCConfig
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class INCLayerConfig:
     bits: int
-    group_size: int
+    group_size: int | tuple[int, int]
     sym: bool
     packing_format: str
     backend: str
@@ -44,32 +44,33 @@ class INCLayerConfig:
     def is_mxfp8(self) -> bool:
         return "mx_fp" in self.data_type and self.bits == 8
 
+    @property
+    def is_fp8_block(self) -> bool:
+        return (
+            self.data_type == "fp"
+            and self.bits == 8
+            and self.sym
+            and self.quantized
+            and self.packing_format == "auto_round:fp8"
+            and isinstance(self.group_size, tuple)
+            and len(self.group_size) == 2
+        )
+
 
 class INCConfigParser:
     def __init__(self, config: "INCConfig") -> None:
         self._config = config
 
     def resolve(self, layer: "torch.nn.Module", layer_name: str) -> INCLayerConfig:
-        bits, group_size, sym = self._resolve_raw(layer, layer_name)
-        return INCLayerConfig(
-            bits=bits,
-            group_size=group_size,
-            sym=sym,
-            packing_format=self._config.packing_format,
-            backend=self._config.backend,
-            data_type=self._config.data_type,
-            quantized=bits < 16,
-        )
+        return self._resolve_raw(layer, layer_name)
 
     def get_layer_config(
         self, layer: "torch.nn.Module", layer_name: str
-    ) -> tuple[int, int, bool]:
+    ) -> tuple[int, int | tuple[int, int], bool]:
         layer_config = self.resolve(layer, layer_name)
         return layer_config.bits, layer_config.group_size, layer_config.sym
 
-    def _resolve_raw(
-        self, layer: "torch.nn.Module", layer_name: str
-    ) -> tuple[int, int, bool]:
+    def _resolve_raw(self, layer: "torch.nn.Module", layer_name: str) -> INCLayerConfig:
         REGEX_SPECIAL_CHARS = set(r"*+?^$()[]{}|\\")
 
         def is_explicitly_configured(name: str) -> bool:
@@ -91,52 +92,35 @@ class INCConfigParser:
                     continue
             return False
 
-        def get_config(name: str, quantized: bool = True) -> tuple[int, int, bool]:
-            if not self._config.extra_config:
-                return (
-                    self._config.weight_bits if quantized else 16,
-                    self._config.group_size if quantized else -1,
-                    self._config.sym if quantized else True,
-                )
-
-            if name in self._config.extra_config:
-                cfg = self._config.extra_config[name]
-                return (
-                    cfg.get("bits", self._config.weight_bits if quantized else 16),
-                    cfg.get(
-                        "group_size",
-                        self._config.group_size if quantized else -1,
-                    ),
-                    cfg.get("sym", self._config.sym if quantized else True),
-                )
-
-            regex_special_chars = set(r"*+?^$()[]{}|\\")
-            for pattern, cfg in self._config.extra_config.items():
-                if not isinstance(pattern, str) or not any(
-                    c in regex_special_chars for c in pattern
-                ):
-                    continue
-
-                try:
-                    if re.search(re.compile(pattern), name) is not None:
-                        return (
-                            cfg.get(
-                                "bits",
-                                self._config.weight_bits if quantized else 16,
-                            ),
-                            cfg.get(
-                                "group_size",
-                                self._config.group_size if quantized else -1,
-                            ),
-                            cfg.get("sym", self._config.sym if quantized else True),
-                        )
-                except re.error:
-                    continue
-
-            return (
-                self._config.weight_bits if quantized else 16,
-                self._config.group_size if quantized else -1,
-                self._config.sym if quantized else True,
+        def get_config(name: str, quantized: bool = True) -> INCLayerConfig:
+            overrides = self._config.extra_config or {}
+            cfg = overrides.get(name)
+            if cfg is None:
+                for pattern, candidate in overrides.items():
+                    if not isinstance(pattern, str) or not any(
+                        c in REGEX_SPECIAL_CHARS for c in pattern
+                    ):
+                        continue
+                    try:
+                        if re.search(pattern, name) is not None:
+                            cfg = candidate
+                            break
+                    except re.error:
+                        continue
+            cfg = cfg or {}
+            bits = cfg.get("bits", self._config.weight_bits if quantized else 16)
+            return INCLayerConfig(
+                bits=bits,
+                group_size=self._normalize_group_size(
+                    cfg.get("group_size", self._config.group_size if quantized else -1)
+                ),
+                sym=cfg.get("sym", self._config.sym if quantized else True),
+                packing_format=cfg.get("packing_format", self._config.packing_format),
+                backend=cfg.get("backend", self._config.backend),
+                data_type=self._config._normalize_data_type(
+                    cfg.get("data_type", self._config.data_type)
+                ),
+                quantized=bits < 16,
             )
 
         if self._config.extra_config and layer_name in self._config.extra_config:
@@ -194,3 +178,26 @@ class INCConfigParser:
                     )
 
         return get_config(layer_name, quantized)
+
+    @staticmethod
+    def _normalize_group_size(
+        group_size: int | list[int] | tuple[int, int],
+    ) -> int | tuple[int, int]:
+        """Normalize INC group_size into either an int or a 2-D int tuple."""
+        if isinstance(group_size, (list, tuple)):
+            if len(group_size) != 2 or not all(
+                isinstance(value, int) for value in group_size
+            ):
+                raise ValueError(
+                    "INC block-wise FP8 requires group_size to be a 2-D "
+                    f"integer sequence, but found {group_size!r}."
+                )
+            return (group_size[0], group_size[1])
+
+        if not isinstance(group_size, int):
+            raise ValueError(
+                "INC group_size must be an int or a 2-D integer sequence, "
+                f"but found {type(group_size).__name__}."
+            )
+
+        return group_size

@@ -3,11 +3,16 @@
 
 import torch
 
-from vllm.model_executor.layers.quantization.utils.humming_utils import (
-    apply_humming_linear,
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.humming import (
     convert_linear_layer_to_humming_standard,
-    get_humming_linear_compute_config,
-    prepare_humming_linear_layer_config,
+    humming_executed_input_quant_key,
+    prepare_humming_linear,
+    quant_key_to_input_schema,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kMxfp8Dynamic,
 )
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
@@ -17,6 +22,16 @@ from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
 class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
     """Humming GEMM Kernel for MXFP8."""
+
+    backend = "humming"
+
+    weight_quant_config = {
+        "quant_method": "humming",
+        "dtype": "float8e4m3",
+        "scale_dtype": "float8e8m0",
+        "group_size": 32,
+        "weight_scale_type": "group",
+    }
 
     @classmethod
     def is_supported(
@@ -37,33 +52,31 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
     def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
+    @classmethod
+    def executed_activation_key(
+        cls, activation_quant_key: QuantKey | None
+    ) -> QuantKey | None:
+        # Always converts for MXFP8 activations, whatever the layer requests.
+        return humming_executed_input_quant_key(cls.weight_quant_config, kMxfp8Dynamic)
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.weight_scale.data = layer.weight_scale.data.view(torch.float8_e8m0fnu)
         name_map = {"weight": "weight", "weight_scale": "weight_scale"}
 
-        quant_config = {
-            "quant_method": "humming",
-            "dtype": "float8e4m3",
-            "scale_dtype": "float8e8m0",
-            "group_size": 32,
-            "weight_scale_type": "group",
-        }
-
         convert_linear_layer_to_humming_standard(layer=layer, name_map=name_map)
-        self.layer_config = prepare_humming_linear_layer_config(layer, quant_config)
-        self.compute_config = get_humming_linear_compute_config()
-        self.locks = torch.zeros(1024, dtype=torch.int32, device=layer.weight.device)
+        input_schema = quant_key_to_input_schema(kMxfp8Dynamic)
+        self.humming = prepare_humming_linear(
+            layer, self.weight_quant_config, input_schema=input_schema
+        )
 
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return apply_humming_linear(
-            layer,
-            x,
-            layer_config=self.layer_config,
-            compute_config=self.compute_config,
-            locks=self.locks,
-        )
+        return self.humming(x, skip_bias_add=bias is None)

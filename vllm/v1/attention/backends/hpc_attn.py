@@ -16,9 +16,8 @@ from typing_extensions import override
 
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
-from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -33,10 +32,6 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, KVCacheSpec
-
-logger = init_logger(__name__)
-
-FP8_DTYPE = current_platform.fp8_dtype()
 
 
 def _get_fp8_dtype_for_kv_cache(kv_cache_dtype: str) -> torch.dtype:
@@ -216,8 +211,13 @@ class HpcAttnMetadataBuilder(AttentionMetadataBuilder[HpcAttnMetadata]):
         if num_prefills > 0:
             qo_indptr_cpu = common_attn_metadata.query_start_loc_cpu
             prefill_start = num_decodes
-            qo_indptr_prefill_cpu = (
-                qo_indptr_cpu[prefill_start:] - qo_indptr_cpu[prefill_start]
+            qo_indptr_prefill_cpu = torch.empty(
+                num_prefills + 1, dtype=torch.int32, pin_memory=PIN_MEMORY
+            )
+            torch.subtract(
+                qo_indptr_cpu[prefill_start:],
+                qo_indptr_cpu[prefill_start],
+                out=qo_indptr_prefill_cpu,
             )
             qo_indptr = qo_indptr_prefill_cpu.to(self.device, non_blocking=True)
 
@@ -267,7 +267,6 @@ class HpcAttentionBackend(AttentionBackend):
     KV cache layout: LBNHC (num_blocks, num_kv_heads, block_size, 2 * head_size).
     """
 
-    accept_output_buffer: bool = True
     supported_dtypes: ClassVar[list[torch.dtype]] = [
         torch.float16,
         torch.bfloat16,
@@ -282,7 +281,7 @@ class HpcAttentionBackend(AttentionBackend):
     forward_includes_kv_cache_update: bool = True
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return [64]
 
     @staticmethod
@@ -375,8 +374,6 @@ class HpcAttentionImpl(AttentionImpl[HpcAttnMetadata]):
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
-
-        self.num_queries_per_kv = num_queries_per_kv
 
         if sliding_window is None:
             self.sliding_window = (-1, -1)

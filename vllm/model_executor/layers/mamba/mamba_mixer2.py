@@ -2,10 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import itertools
+from collections.abc import Callable, Hashable, Sequence
+from functools import cache
+from typing import Self
+
 import torch
 from torch import nn
 
-from vllm.config import CacheConfig, ModelConfig, get_current_vllm_config
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
+from vllm.config.cache import QUANTIZED_MAMBA_SSM_DTYPES
+from vllm.config.mamba import MambaBackendEnum
 from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
@@ -21,10 +29,12 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.abstract import MambaBase, ReplaySSMPlan
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
+    create_conv_temporal_state_spec,
     is_conv_state_dim_first,
 )
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
@@ -35,20 +45,36 @@ from vllm.model_executor.layers.mamba.ops.layernorm_gated import rms_norm_gated
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_output_only import (  # noqa: E501
     selective_state_update_replayssm_output_only,
 )
+from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (  # noqa: E501
+    replayssm_materialize,
+    selective_state_update_replayssm_spec,
+)
 from vllm.model_executor.layers.mamba.ops.ssd_combined import (
     mamba_chunk_scan_combined_varlen,
 )
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import selective_state_update
+from vllm.model_executor.layers.mamba.ops.ssd_flashinfer import (
+    FLASHINFER_SSD_HEAD_DIM,
+    FLASHINFER_SSD_STATE_SIZE,
+    mamba_chunk_scan_flashinfer,
+)
+from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
+    dequantize_ssm_state,
+    quantize_ssm_state,
+)
+from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+    plan_replayssm_decode,
+    selective_state_update,
+    selective_state_update_replayssm_flashinfer,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import (
     LoaderFunction,
-    composed_weight_loader,
     sharded_weight_loader,
+    transformed_weight_loader,
 )
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -58,8 +84,21 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.worker.replayssm_utils import _cuda_i64_ptrs, _cuda_i64_slot_strides
 
 logger = init_logger(__name__)
+
+# Max length of the SSD autotune warmup, in chunks.
+_SSD_WARMUP_MAX_CHUNKS = 32
+
+
+def _view_mtp_decode_tensor(
+    tensor: torch.Tensor, decode_batch: int, spec_query_len: int
+) -> torch.Tensor:
+    return tensor.view(decode_batch, spec_query_len, *tensor.shape[1:])
+
 
 # Added by the IBM Team, 2024
 
@@ -171,6 +210,13 @@ class Mixer2RMSNormGated(CustomOp):
             norm_before_gate=False,
         )
 
+    def forward_xpu(
+        self,
+        x: torch.Tensor,
+        gate: torch.Tensor,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return self.forward_cuda(x, gate)
+
 
 def mamba_v2_sharded_weight_loader(
     shard_spec: list[tuple[int, int, float]],
@@ -217,13 +263,14 @@ def mamba_v2_sharded_weight_loader(
             # - the ignore is for a mundane mypy error as it does not
             #   seem to handle slices well.
             # https://github.com/python/mypy/issues/2410
-            param.data[
-                boundary : (boundary + take), ...  # type: ignore[misc]
-            ] = loaded_weight[
-                loaded_start_idx : (
-                    loaded_start_idx + take
-                )  # type: ignore[misc]
-            ]  # type: ignore[misc]
+            target_slice = param.data[boundary : (boundary + take), ...]
+            target_slice.copy_(
+                loaded_weight[
+                    loaded_start_idx : (
+                        loaded_start_idx + take
+                    )  # type: ignore[misc]
+                ].view(target_slice.shape)
+            )
 
             # move indexing boundaries
             boundary += shard_size
@@ -232,12 +279,56 @@ def mamba_v2_sharded_weight_loader(
     return loader
 
 
+# Output slices of the Mamba2 input projection, in row order.
+MAMBA2_IN_PROJ_SLICES = ("z", "x", "B", "C", "dt")
+
+
+def _in_proj_group_name(group: tuple[str, ...]) -> str:
+    if len(group) == len(MAMBA2_IN_PROJ_SLICES):
+        return "in_proj"
+    return "_".join(group) + "_proj"
+
+
+def _in_proj_groups(
+    quant_config: QuantizationConfig | None, prefix: str
+) -> list[tuple[str, ...]]:
+    """Group in_proj slices by weight format, one GEMM per format."""
+    if quant_config is None:
+        return [MAMBA2_IN_PROJ_SLICES]
+    groups: dict[Hashable, list[str]] = {}
+    for name in MAMBA2_IN_PROJ_SLICES:
+        key = quant_config.get_linear_format(f"{prefix}.{name}_proj")
+        groups.setdefault(key, []).append(name)
+    return [tuple(group) for group in groups.values()]
+
+
+def mamba2_in_proj_stacked_mapping(
+    model: nn.Module, quant_config: QuantizationConfig | None
+) -> dict[str, tuple[str, int]]:
+    """Map per-slice in_proj checkpoint tensors into each mixer's groups."""
+    if (
+        quant_config is not None
+        and type(quant_config).get_linear_format is QuantizationConfig.get_linear_format
+    ):
+        return {}
+    return {
+        f".{name}.{slice_name}_proj.": (
+            f".{name}.{_in_proj_group_name(group)}.",
+            index,
+        )
+        for name, mixer in model.named_modules()
+        if isinstance(mixer, MambaMixer2)
+        for group in mixer.in_proj_groups
+        if len(group) > 1
+        for index, slice_name in enumerate(group)
+    }
+
+
 # Adapted from transformers.models.mamba.modeling_mamba.MambaMixer
 # --8<-- [start:mamba_mixer2]
 @PluggableLayer.register("mamba_mixer2")
 class MambaMixer2(MambaBase, PluggableLayer):
-    """
-    Compute ∆, A, B, C, and D the state space parameters and compute
+    """Compute ∆, A, B, C, and D the state space parameters and compute
     the `contextualized_states`. A, D are input independent
     (see Mamba paper [1] Section 3.5.2 "Interpretation of A"
     for why A isn't selective) ∆, B, C are input-dependent
@@ -297,13 +388,31 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
         self.ssm_state_size = ssm_state_size
         self.conv_kernel_size = conv_kernel_size
+        self._checkpoint_exporter = MambaPrefillCheckpointExporter(
+            state_len=conv_kernel_size - 1
+        )
         self.activation = activation
 
         self.intermediate_size = intermediate_size
         self.head_dim = head_dim
         self.num_heads = num_heads
+        # 8-bit SSM state stores an FP32 scale per state row as the third state.
+        self.ssm_state_quantized = (
+            cache_config is not None
+            and cache_config.mamba_ssm_cache_dtype in QUANTIZED_MAMBA_SSM_DTYPES
+        )
+        if self.ssm_state_quantized and (
+            self.head_dim != 64 or self.ssm_state_size != 128
+        ):
+            raise ValueError(
+                "8-bit --mamba-ssm-cache-dtype requires head_dim 64 and "
+                f"ssm_state_size 128; got head_dim {self.head_dim}, "
+                f"ssm_state_size {self.ssm_state_size}"
+            )
 
         self.n_groups = n_groups
+        # n_groups before extra groups pad it to a multiple of the TP size.
+        self.model_n_groups = n_groups
         if n_groups % self.tp_size != 0:
             # - for TP we shard conv_dim by sharding on n_groups,
             # - but if n_groups cannot divide tp_size, we need to
@@ -315,6 +424,13 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
         self.groups_ssm_state_size = self.n_groups * self.ssm_state_size
         self.conv_dim = intermediate_size + 2 * self.groups_ssm_state_size
+
+        self.in_proj_groups = _in_proj_groups(quant_config, prefix)
+        if len(self.in_proj_groups) > 1 and n_groups % self.tp_size != 0:
+            raise ValueError(
+                "Mamba2 in_proj slices with different weight formats require the "
+                "tensor parallel size to divide n_groups."
+            )
 
         if n_groups % self.tp_size == 0:
             self.conv1d = MergedColumnParallelLinear(
@@ -329,19 +445,27 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 prefix=f"{prefix}.conv1d",
             )
 
-            self.in_proj = MergedColumnParallelLinear(
-                input_size=hidden_size,
-                output_sizes=[
-                    intermediate_size,
-                    intermediate_size,
-                    self.groups_ssm_state_size,
-                    self.groups_ssm_state_size,
-                    self.num_heads,
-                ],
-                bias=use_bias,
-                quant_config=quant_config,
-                prefix=f"{prefix}.in_proj",
+            slice_sizes = dict(
+                zip(
+                    MAMBA2_IN_PROJ_SLICES,
+                    (
+                        intermediate_size,
+                        intermediate_size,
+                        self.groups_ssm_state_size,
+                        self.groups_ssm_state_size,
+                        self.num_heads,
+                    ),
+                )
             )
+            for group in self.in_proj_groups:
+                self._make_group(
+                    group,
+                    hidden_size,
+                    [slice_sizes[name] for name in group],
+                    use_bias,
+                    quant_config,
+                    prefix,
+                )
         else:
             # This is the n_groups == 1 case,
             # where we need to duplicate groups if TP>1.
@@ -426,17 +550,18 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 tp_rank,
             )
 
-            # Apply the custom weight loader to in_proj.weight
+            # Apply the custom weight loader to in_proj.weight and its scales.
             # Works for both non-quantized (Parameter) and quantized
             # (ModelWeightParameter which extends BasevLLMParameter)
-            if isinstance(self.in_proj.weight, BasevLLMParameter):
-                # For BasevLLMParameter subclasses (quantized layers like FP8)
-                # These have a weight_loader property that can be directly set
-                self.in_proj.weight.weight_loader = mamba_loader
-            else:
-                # For standard Parameter (non-quantized layers)
-                delattr(self.in_proj.weight, "weight_loader")
-                set_weight_attrs(self.in_proj.weight, {"weight_loader": mamba_loader})
+            for attr_name in ("weight", "weight_scale", "input_scale"):
+                param = getattr(self.in_proj, attr_name, None)
+                if param is not None:
+                    if isinstance(param, BasevLLMParameter):
+                        param.weight_loader = mamba_loader
+                    else:
+                        if hasattr(param, "weight_loader"):
+                            delattr(param, "weight_loader")
+                        set_weight_attrs(param, {"weight_loader": mamba_loader})
 
         # unsqueeze to fit conv1d weights shape into the linear weights shape.
         # Can't do this in `weight_loader` since it already exists in
@@ -461,7 +586,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.use_rms_norm = use_rms_norm
 
         set_weight_attrs(self.D, {"weight_loader": sharded_weight_loader(0)})
-        a_weight_loader = composed_weight_loader(
+        a_weight_loader = transformed_weight_loader(
             sharded_weight_loader(0), lambda x: -torch.exp(x.float())
         )
         set_weight_attrs(self.A, {"weight_loader": a_weight_loader})
@@ -511,22 +636,42 @@ class MambaMixer2(MambaBase, PluggableLayer):
             else None
         )
         self.mamba_config = vllm_config.mamba_config
+        self.use_flashinfer_replayssm = vllm_config.use_flashinfer_replayssm
+        self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
+        self.use_flashinfer_prefill = (
+            self.mamba_config.prefill_backend == MambaBackendEnum.FLASHINFER
+        )
+        if self.use_flashinfer_prefill and (
+            self.head_dim != FLASHINFER_SSD_HEAD_DIM
+            or self.ssm_state_size != FLASHINFER_SSD_STATE_SIZE
+            or (model_config is not None and model_config.dtype != torch.bfloat16)
+        ):
+            raise ValueError(
+                "--mamba-prefill-backend flashinfer requires bfloat16 activations, "
+                f"head_dim {FLASHINFER_SSD_HEAD_DIM} and ssm_state_size "
+                f"{FLASHINFER_SSD_STATE_SIZE}; got head_dim {self.head_dim}, "
+                f"ssm_state_size {self.ssm_state_size}"
+            )
+        self.D_bf16_cache: torch.Tensor | None = None
+        self.D_bf16_version = -1
         if self.use_replayssm and self.num_heads % self.tp_size != 0:
             raise ValueError(
                 "--use-replayssm requires tensor-parallel heads to divide evenly"
             )
-        # The tuple is (conv_state, ssm_state); with the cached (ReplaySSM) decode
-        # kernel enabled it is (conv_state, ssm_state, x_cache, dt_cache, B_cache).
-        _n_state = 5 if self.use_replayssm else 2
+        # ReplaySSM appends the x/B/dt rings and the int32 ring trackers
+        # (ring_start, num_committed) to (conv_state, ssm_state).
+        _n_state = 6 if self.use_replayssm else 2
+        _n_state += int(self.ssm_state_quantized)
         self.kv_cache = tuple(torch.tensor([]) for _ in range(_n_state))
+        # Triton plans each decode step in one layer per cache group.
+        self._plans_replayssm_decode = True
+        # Stochastic-rounding seed slot, bound by
+        # assign_replayssm_decode_planners(); the first layer also
+        # holds the whole buffer and refreshes it once per step.
+        self._replayssm_rand_seed: torch.Tensor | None = None
+        self._replayssm_rand_seeds: torch.Tensor | None = None
 
         self.num_spec = vllm_config.num_speculative_tokens
-        if self.num_spec > 0:
-            self.register_buffer(
-                "_decode_state_offsets",
-                torch.arange(1 + self.num_spec, dtype=torch.int32).unsqueeze(0),
-                persistent=False,
-            )
 
         # Pre-compute sizes for forward pass
         self.tped_intermediate_size = self.intermediate_size // self.tp_size
@@ -546,15 +691,78 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # Check if running on Blackwell (SM100+) for kernel tuning
         self.is_blackwell = current_platform.is_device_capability_family(100)
 
+    def _make_group(
+        self,
+        group: tuple[str, ...],
+        input_size: int,
+        output_sizes: list[int],
+        bias: bool,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> None:
+        name = _in_proj_group_name(group)
+        if len(group) == 1:
+            layer = ColumnParallelLinear(
+                input_size,
+                output_sizes[0],
+                bias=bias,
+                quant_config=quant_config,
+                prefix=f"{prefix}.{name}",
+            )
+        else:
+            if quant_config is not None and quant_config.get_linear_format(
+                f"{prefix}.{name}"
+            ) != quant_config.get_linear_format(f"{prefix}.{group[0]}_proj"):
+                # Copy first: packed_modules_mapping may be the model class's dict.
+                quant_config.packed_modules_mapping = {
+                    **quant_config.packed_modules_mapping,
+                    name: [f"{s}_proj" for s in group],
+                }
+            layer = MergedColumnParallelLinear(
+                input_size=input_size,
+                output_sizes=output_sizes,
+                bias=bias,
+                quant_config=quant_config,
+                prefix=f"{prefix}.{name}",
+            )
+            layer.requires_shared_weight_global_scale = True
+        setattr(self, name, layer)
+
+    def _project_in(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return gate (`z`) and conv + SSM input (`in_proj` or `x, B, C, dt`)."""
+        if len(self.in_proj_groups) == 1:
+            projected_states = self.in_proj(hidden_states)[0]
+            gate = projected_states[..., : self.tped_intermediate_size]
+            return gate, projected_states
+        slices: dict[str, torch.Tensor] = {}
+        ssm_in: torch.Tensor | None = None
+        rest = MAMBA2_IN_PROJ_SLICES[1:]
+        for group in self.in_proj_groups:
+            layer = getattr(self, _in_proj_group_name(group))
+            out, _ = layer(hidden_states)
+            if group == rest:
+                ssm_in = out
+            else:
+                slices.update(
+                    zip(group, out.split(layer.output_partition_sizes, dim=-1))
+                )
+        if ssm_in is None:
+            ssm_in = torch.cat([slices[name] for name in rest], dim=-1)
+        return slices["z"], ssm_in
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         mup_vector: torch.Tensor | None = None,
     ):
         # 1. Gated MLP's linear projection
-        projected_states, _ = self.in_proj(hidden_states)
+        gate, projected_states = self._project_in(hidden_states)
         if mup_vector is not None:
+            assert len(self.in_proj_groups) == 1, "mup_vector needs a fused in_proj"
             projected_states = projected_states * mup_vector
+            gate = projected_states[..., : self.tped_intermediate_size]
 
         # 2. Prepare inputs for conv + SSM
         ssm_output = torch.empty(
@@ -579,13 +787,20 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # GatedRMSNorm internally applying SiLU to the gate
         # SiLU is applied internally before normalization, unlike standard
         # norm usage
-        gate = projected_states[..., : self.tped_intermediate_size]
         hidden_states = self.norm(ssm_output, gate)
 
         # 5. Final linear projection
         output, _ = self.out_proj(hidden_states)
 
         return output
+
+    def D_bf16(self) -> torch.Tensor:
+        """`D` cast to bfloat16 for FlashInfer's SSD, refreshed whenever the
+        float32 parameter is (re)loaded."""
+        if self.D_bf16_cache is None or self.D_bf16_version != self.D._version:
+            self.D_bf16_cache = self.D.detach().to(torch.bfloat16)
+            self.D_bf16_version = self.D._version
+        return self.D_bf16_cache
 
     def _warmup_ssd_kernels(self, projected_states: torch.Tensor) -> None:
         """Run a minimal SSD forward pass to trigger Triton autotuning
@@ -610,13 +825,16 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
         # Triton's autotuner includes tensor dtypes in its cache key,
         # so state_dtype must match what real inference uses.
-        ssm_state_dtype = self.get_state_dtype()[1]
+        ssm_state_dtype = (
+            torch.float32 if self.ssm_state_quantized else self.get_state_dtype()[1]
+        )
 
-        # SSD kernel autotune keys depend on dtype and head dimensions,
-        # not on sequence length or batch size, so a single shape suffices.
-        seqlen = chunk_size
+        # Prefill-sized warmup: the profile run has max_num_batched_tokens rows.
+        nchunks = max(
+            1, min(_SSD_WARMUP_MAX_CHUNKS, projected_states.shape[0] // chunk_size)
+        )
+        seqlen = nchunks * chunk_size
         batch = 1
-        nchunks = seqlen // chunk_size  # = 1
 
         x = torch.randn(seqlen, nheads, headdim, device=device, dtype=dtype)
         dt = torch.randn(seqlen, nheads, device=device, dtype=dtype)
@@ -633,12 +851,18 @@ class MambaMixer2(MambaBase, PluggableLayer):
         )
         seq_idx = torch.zeros(nchunks, device=device, dtype=torch.int32)
         out = torch.empty(seqlen, nheads, headdim, device=device, dtype=dtype)
+        final_states = torch.empty(
+            batch, nheads, headdim, dstate, device=device, dtype=ssm_state_dtype
+        )
+        final_state_indices = torch.zeros(batch, device=device, dtype=torch.int32)
 
         # Two kernels (_state_passing_fwd, _chunk_scan_fwd) use
-        # HAS_INITSTATES as a constexpr, producing separate compiled
-        # binaries. Warm up both code paths so neither triggers
-        # JIT compilation during inference.
-        for use_initial_states in (False, True):
+        # HAS_INITSTATES as a constexpr, and _state_passing_fwd also
+        # HAS_FINAL_STATES, producing separate compiled binaries. Warm up
+        # all code paths so none triggers JIT compilation during inference.
+        for use_initial_states, write_final_states in itertools.product(
+            (False, True), repeat=2
+        ):
             initial_states = (
                 torch.randn(
                     batch,
@@ -671,15 +895,39 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     dt_softplus=True,
                     dt_limit=(0.0, float("inf")),
                     state_dtype=ssm_state_dtype,
+                    final_states_out=final_states if write_final_states else None,
+                    final_state_indices=(
+                        final_state_indices if write_final_states else None
+                    ),
                 )
             except Exception:
                 logger.warning(
                     "Mamba2 SSD kernel warmup failed for layer %s "
-                    "(initial_states=%s). First inference may experience "
-                    "latency spike or OOM due to autotuner.",
+                    "(initial_states=%s, final_states=%s). First inference may "
+                    "experience latency spike or OOM due to autotuner.",
                     self.prefix,
                     use_initial_states,
+                    write_final_states,
                     exc_info=True,
+                )
+
+        if self.use_flashinfer_prefill:
+            for use_initial_states in (False, True):
+                mamba_chunk_scan_flashinfer(
+                    x,
+                    dt,
+                    self.A,
+                    B,
+                    C,
+                    self.D_bf16(),
+                    self.dt_bias,
+                    cu_seqlens,
+                    out,
+                    final_states,
+                    final_state_indices,
+                    torch.ones(batch, device=device, dtype=torch.bool)
+                    if use_initial_states
+                    else None,
                 )
 
         logger.debug("Mamba2 SSD kernel warmup completed for layer %s", self.prefix)
@@ -690,8 +938,11 @@ class MambaMixer2(MambaBase, PluggableLayer):
         projected_states: torch.Tensor,
         output: torch.Tensor,
     ):
+        if len(self.in_proj_groups) == 1:
+            # The fused in_proj output still holds the gate (z) up front.
+            projected_states = projected_states[..., self.tped_intermediate_size :]
         hidden_states_B_C, dt = torch.split(
-            projected_states[..., self.tped_intermediate_size :],
+            projected_states,
             [self.tped_conv_size, self.tped_dt_size],
             dim=-1,
         )
@@ -704,13 +955,15 @@ class MambaMixer2(MambaBase, PluggableLayer):
         attn_metadata_raw = forward_context.attn_metadata
 
         assert self.cache_config is not None
-        mamba_block_size = self.cache_config.mamba_block_size
-        is_mamba_cache_all = self.cache_config.mamba_cache_mode == "all"
+        use_spec_decode = self.num_spec > 0
+        ssm_state_quantized = self.ssm_state_quantized
+        ring_start = prev_num_accepted = None
 
         attn_metadata: AttentionMetadata | None = None
         if attn_metadata_raw is not None:
             assert isinstance(attn_metadata_raw, dict)
-            attn_metadata = attn_metadata_raw[self.prefix]
+            attn_metadata = attn_metadata_raw.get(self.prefix)
+        if attn_metadata is not None:
             assert isinstance(attn_metadata, Mamba2AttentionMetadata)
             # conv_state must be (..., dim, width-1) for the conv kernels.
             # DS layout stores it that way directly; SD layout needs a
@@ -722,7 +975,11 @@ class MambaMixer2(MambaBase, PluggableLayer):
             )
             ssm_state = self.kv_cache[1]
             if self.use_replayssm:
-                x_cache, dt_cache, B_cache = self.kv_cache[2:]
+                # The x/B/dt rings precede the ring trackers, the last state.
+                x_cache, B_cache, dt_cache = self.kv_cache[-4:-1]
+                ring_start = self._replayssm_ring_start
+                if self.use_replayssm_trackers:
+                    prev_num_accepted = self._replayssm_prev_num_accepted
             else:
                 x_cache = dt_cache = B_cache = None
             has_initial_states_p = attn_metadata.has_initial_states_p
@@ -734,10 +991,13 @@ class MambaMixer2(MambaBase, PluggableLayer):
             last_chunk_indices_p = attn_metadata.last_chunk_indices_p
             state_indices_tensor_p = attn_metadata.state_indices_tensor_p
             state_indices_tensor_d = attn_metadata.state_indices_tensor_d
+            replayssm_state_indices_d = attn_metadata.replayssm_state_indices_d
             num_accepted_tokens = attn_metadata.num_accepted_tokens
             query_start_loc_d = attn_metadata.query_start_loc_d
             num_decodes = attn_metadata.num_decodes
             num_decode_tokens = attn_metadata.num_decode_tokens
+            checkpoint_chunk_idx = attn_metadata.checkpoint_chunk_idx
+            checkpoint_meta = attn_metadata.checkpoint_meta
 
         if attn_metadata is None:
             # V1 profile run -- warm up SSD kernels so that autotuning
@@ -767,45 +1027,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
             dim=0,
         )
 
-        if is_mamba_cache_all:
-            # If prefix caching is enabled, retrieve the relevant variables
-            # for prefill and decode
-            block_idx_last_computed_token_d, block_idx_last_computed_token_p = (
-                torch.split(
-                    attn_metadata.block_idx_last_computed_token,
-                    [num_decodes, num_prefills],
-                    dim=0,
-                )
-            )
-            block_idx_last_scheduled_token_d, block_idx_last_scheduled_token_p = (
-                torch.split(
-                    attn_metadata.block_idx_last_scheduled_token,
-                    [num_decodes, num_prefills],
-                    dim=0,
-                )
-            )
-            if attn_metadata.block_idx_last_scheduled_token_prev_step is not None:
-                block_idx_last_scheduled_token_prev_step_d, _ = torch.split(
-                    attn_metadata.block_idx_last_scheduled_token_prev_step,
-                    [num_decodes, num_prefills],
-                    dim=0,
-                )
-            else:
-                block_idx_last_scheduled_token_prev_step_d = None
-            # Prefill-only variables:
-            block_idx_first_scheduled_token_p = (
-                attn_metadata.block_idx_first_scheduled_token_p
-            )
-            num_computed_tokens_p = attn_metadata.num_computed_tokens_p
-        else:
-            block_idx_last_computed_token_p = None
-            block_idx_last_scheduled_token_p = None
-            block_idx_first_scheduled_token_p = None
-            block_idx_last_scheduled_token_d = None
-            block_idx_last_computed_token_d = None
-            block_idx_last_scheduled_token_prev_step_d = None
-            num_computed_tokens_p = None
-
         preallocated_ssm_out_d, preallocated_ssm_out_p = torch.split(
             output[:num_actual_tokens],
             [num_decode_tokens, num_prefill_tokens],
@@ -818,15 +1039,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
             # - It will read the initial states for every sequence,
             #   that has "has_initial_states_p" == True,
             #   from "cache_indices", using "state_indices_tensor_p".
-            # - It updates the "conv_state" cache in positions pointed
-            #   to by "state_indices_tensor_p".
-            #   In particular, it will always write the state at the
-            #   sequence end.
-            #   In addition, "block_idx_first_scheduled_token_p" and
-            #   "block_idx_last_scheduled_token_p"
-            #   are provided (which are pointers into
-            #   "state_indices_tensor_p"), it will write additional cache
-            #   states aligned at "block_size_to_align".
+            # - It writes the state at the sequence end to the "conv_state"
+            #   cache in positions pointed to by "state_indices_tensor_p".
             x = hidden_states_B_C_p.transpose(
                 0, 1
             )  # this is the form that causal-conv see
@@ -838,11 +1052,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 conv_states=conv_state,
                 has_initial_state=has_initial_states_p,
                 cache_indices=state_indices_tensor_p,
-                block_idx_first_scheduled_token=block_idx_first_scheduled_token_p,
-                block_idx_last_scheduled_token=block_idx_last_scheduled_token_p,
-                initial_state_idx=block_idx_last_computed_token_p,
-                num_computed_tokens=num_computed_tokens_p,
-                block_size_to_align=mamba_block_size,
                 metadata=attn_metadata,
                 query_start_loc=query_start_loc_p,
             ).transpose(0, 1)[:num_prefill_tokens]
@@ -852,167 +1061,126 @@ class MambaMixer2(MambaBase, PluggableLayer):
             )
 
             # 3. State Space Model sequence transformation
-            initial_states = None
-            if has_initial_states_p is not None and prep_initial_states:
-                assert state_indices_tensor_p is not None
-                kernel_ssm_indices = state_indices_tensor_p
-                if is_mamba_cache_all:
-                    kernel_ssm_indices = state_indices_tensor_p.gather(
-                        1, block_idx_last_computed_token_p.unsqueeze(1)
-                    ).squeeze(1)
-                initial_states = torch.where(
-                    has_initial_states_p[:, None, None, None],
-                    ssm_state[kernel_ssm_indices],
-                    0,
-                )
-
             # NOTE: final output is an in-place update of out tensor
             assert preallocated_ssm_out_p is not None
-            varlen_states = mamba_chunk_scan_combined_varlen(
-                hidden_states_p.view(
-                    num_prefill_tokens, self.num_heads // self.tp_size, self.head_dim
-                ),
-                dt_p,
-                self.A,
-                B_p.view(num_prefill_tokens, self.n_groups // self.tp_size, -1),
-                C_p.view(num_prefill_tokens, self.n_groups // self.tp_size, -1),
-                chunk_size=chunk_size,
-                D=self.D,
-                z=None,
-                dt_bias=self.dt_bias,
-                seq_idx=seq_idx_p,
-                cu_seqlens=query_start_loc_p,
-                cu_chunk_seqlens=cu_chunk_seqlen_p,
-                last_chunk_indices=last_chunk_indices_p,
-                initial_states=initial_states,
-                return_intermediate_states=is_mamba_cache_all,
-                dt_softplus=True,
-                dt_limit=(0.0, float("inf")),
-                out=preallocated_ssm_out_p.view(num_prefill_tokens, -1, self.head_dim),
-                state_dtype=ssm_state.dtype,
-            )
-
-            if is_mamba_cache_all:
-                assert mamba_block_size is not None
-                assert state_indices_tensor_p is not None
-                assert block_idx_first_scheduled_token_p is not None
-                assert block_idx_last_scheduled_token_p is not None
-                assert last_chunk_indices_p is not None
-                assert num_computed_tokens_p is not None
-
-                # The chunk_stride is the number of chunks per mamba block
-                # e.g., if mamba_block_size = 512 and chunk_size = 256,
-                # then chunk_stride = 2
-                chunk_stride = mamba_block_size // chunk_size
-
-                # The per-sequence loop below uses these as Python scalars.
-                # TODO avoid sync here?
-                with gpu_sync_allowed():
-                    block_idx_first_cpu = block_idx_first_scheduled_token_p.tolist()
-                    block_idx_last_cpu = block_idx_last_scheduled_token_p.tolist()
-                    num_computed_tokens_p_cpu = num_computed_tokens_p.tolist()
-                    last_chunk_indices_p_cpu = last_chunk_indices_p.tolist()
-
-                # Save state for sequences with more than just final state
-                for seq_idx in range(num_prefills):
-                    # Block index for the first scheduled token
-                    block_idx_first_scheduled_token = block_idx_first_cpu[seq_idx]
-
-                    # Block index for the last scheduled token
-                    block_idx_last_scheduled_token = block_idx_last_cpu[seq_idx]
-
-                    # Number of blocks that need to be written
-                    n_blocks_to_fill = (
-                        block_idx_last_scheduled_token - block_idx_first_scheduled_token
-                    )
-
-                    # Skip sequences that don't have any blocks to fill
-                    if n_blocks_to_fill == 0:
-                        continue
-
-                    # Look up the state indices
-                    cache_blocks_to_fill = state_indices_tensor_p[
-                        seq_idx,
-                        block_idx_first_scheduled_token:block_idx_last_scheduled_token,
-                    ]
-
-                    # First chunk index for this sequence
-                    if seq_idx == 0:
-                        first_chunk = 0
-                    else:
-                        first_chunk = 1 + last_chunk_indices_p_cpu[seq_idx - 1]
-
-                    # First chunk that is aligned on the mamba block boundary
-                    first_aligned_chunk = first_chunk + chunk_stride - 1
-
-                    # Calculate the number of computed tokens that were not
-                    # already cached
-                    num_unaligned_computed_tokens = (
-                        num_computed_tokens_p_cpu[seq_idx] % mamba_block_size
-                    )
-
-                    if num_unaligned_computed_tokens > 0:
-                        # If the number of computed tokens is not block aligned,
-                        # then we need to shift the index accordingly
-                        first_aligned_chunk -= (
-                            num_unaligned_computed_tokens // chunk_size
-                        )
-
-                    # Get states to write
-                    from_where = varlen_states[
-                        first_aligned_chunk : first_aligned_chunk
-                        + n_blocks_to_fill * chunk_stride : chunk_stride
-                    ]
-
-                    # Write the states
-                    ssm_state[cache_blocks_to_fill] = from_where
-
-                # For all seqs, store the last state (note: might be partial):
-                assert state_indices_tensor_p is not None
-                ssm_state[
-                    state_indices_tensor_p.gather(
-                        1, block_idx_last_scheduled_token_p.unsqueeze(1)
-                    ).squeeze(1)
-                ] = varlen_states[last_chunk_indices_p]
-
+            assert state_indices_tensor_p is not None
+            has_checkpoints = checkpoint_chunk_idx is not None
+            if self.use_flashinfer_prefill and not has_checkpoints:
+                assert query_start_loc_p is not None
+                mamba_chunk_scan_flashinfer(
+                    hidden_states_p.view(
+                        num_prefill_tokens,
+                        self.num_heads // self.tp_size,
+                        self.head_dim,
+                    ),
+                    dt_p,
+                    self.A,
+                    B_p.view(num_prefill_tokens, self.n_groups // self.tp_size, -1),
+                    C_p.view(num_prefill_tokens, self.n_groups // self.tp_size, -1),
+                    self.D_bf16(),
+                    self.dt_bias,
+                    query_start_loc_p,
+                    preallocated_ssm_out_p.view(num_prefill_tokens, -1, self.head_dim),
+                    ssm_state,
+                    state_indices_tensor_p,
+                    has_initial_states_p if prep_initial_states else None,
+                )
             else:
+                initial_states = None
+                if has_initial_states_p is not None and prep_initial_states:
+                    assert state_indices_tensor_p is not None
+                    if ssm_state_quantized:
+                        initial_states = dequantize_ssm_state(
+                            ssm_state,
+                            self.ssm_state_scale,
+                            state_indices_tensor_p,
+                            has_initial_states_p,
+                        )
+                    else:
+                        initial_states = torch.where(
+                            has_initial_states_p[:, None, None, None],
+                            ssm_state[state_indices_tensor_p],
+                            0,
+                        )
+                # Without checkpoints, the SSD scan writes each sequence's final
+                # state straight into its ssm_state slot.
+                varlen_states = mamba_chunk_scan_combined_varlen(
+                    hidden_states_p.view(
+                        num_prefill_tokens,
+                        self.num_heads // self.tp_size,
+                        self.head_dim,
+                    ),
+                    dt_p,
+                    self.A,
+                    B_p.view(num_prefill_tokens, self.n_groups // self.tp_size, -1),
+                    C_p.view(num_prefill_tokens, self.n_groups // self.tp_size, -1),
+                    chunk_size=chunk_size,
+                    D=self.D,
+                    z=None,
+                    dt_bias=self.dt_bias,
+                    seq_idx=seq_idx_p,
+                    cu_seqlens=query_start_loc_p,
+                    cu_chunk_seqlens=cu_chunk_seqlen_p,
+                    last_chunk_indices=last_chunk_indices_p,
+                    initial_states=initial_states,
+                    return_intermediate_states=has_checkpoints,
+                    dt_softplus=True,
+                    dt_limit=(0.0, float("inf")),
+                    out=preallocated_ssm_out_p.view(
+                        num_prefill_tokens, -1, self.head_dim
+                    ),
+                    state_dtype=torch.float32
+                    if ssm_state_quantized
+                    else ssm_state.dtype,
+                    final_states_out=None
+                    if has_checkpoints or ssm_state_quantized
+                    else ssm_state,
+                    final_state_indices=None
+                    if has_checkpoints or ssm_state_quantized
+                    else state_indices_tensor_p,
+                )
+
+            if has_checkpoints:
                 # update ssm states
-                # - varlen state is a (num_prefills, nheads, headdim, dstate)
+                # - varlen state is a (num_chunks, nheads, headdim, dstate)
                 #   tensor
-                assert state_indices_tensor_p is not None
-                ssm_state[state_indices_tensor_p] = varlen_states
+                final_states = varlen_states[last_chunk_indices_p]
+                assert checkpoint_meta is not None
+                assert query_start_loc_p is not None
+                self._checkpoint_exporter.export(
+                    checkpoint_meta,
+                    raw_qkv=x.transpose(0, 1),
+                    conv_state=conv_state,
+                    recurrent_checkpoint=None if ssm_state_quantized else varlen_states,
+                    recurrent_state=None if ssm_state_quantized else ssm_state,
+                    cu_seqlens=query_start_loc_p,
+                    recurrent_rows=checkpoint_chunk_idx,
+                )
+                if not ssm_state_quantized:
+                    ssm_state[state_indices_tensor_p] = final_states
+            if ssm_state_quantized:
+                self.store_quantized_ssm_state(
+                    final_states if has_checkpoints else varlen_states,
+                    state_indices_tensor_p,
+                )
+                if has_checkpoints:
+                    assert checkpoint_meta is not None
+                    self.store_quantized_ssm_state(
+                        varlen_states,
+                        checkpoint_meta.state_indices,
+                        source_indices=checkpoint_chunk_idx,
+                    )
+            if (
+                ring_start is not None
+                and not self.use_replayssm_trackers
+                and self._plans_replayssm_decode
+            ):
+                # Triton decode appends to the ring that prefill leaves empty.
+                ring_start.index_fill_(0, state_indices_tensor_p.long(), 0)
 
         # Process decode requests
         if has_decode:
             assert state_indices_tensor_d is not None
-            if is_mamba_cache_all:
-                if self.num_spec > 0:
-                    assert block_idx_last_scheduled_token_prev_step_d is not None
-                    input_indices = (
-                        block_idx_last_scheduled_token_prev_step_d.unsqueeze(1)
-                        + self._decode_state_offsets
-                    )
-                    output_indices = (
-                        block_idx_last_scheduled_token_d.unsqueeze(1)
-                        + self._decode_state_offsets
-                    )
-                    state_indices_tensor_d_input = state_indices_tensor_d.gather(
-                        1, input_indices
-                    )
-                    state_indices_tensor_d_output = state_indices_tensor_d.gather(
-                        1, output_indices
-                    )
-                else:
-                    state_indices_tensor_d_input = state_indices_tensor_d.gather(
-                        1, block_idx_last_computed_token_d.unsqueeze(1)
-                    ).squeeze(1)
-                    state_indices_tensor_d_output = state_indices_tensor_d.gather(
-                        1, block_idx_last_scheduled_token_d.unsqueeze(1)
-                    ).squeeze(1)
-            else:
-                # Without caching, read and write in-place to the same blocks:
-                state_indices_tensor_d_input = state_indices_tensor_d
-                state_indices_tensor_d_output = state_indices_tensor_d
 
             # 2. Convolution sequence transformation
             hidden_states_B_C_d = causal_conv1d_update(
@@ -1022,11 +1190,15 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 self.conv1d.bias,
                 self.activation,
                 conv_state_indices=state_indices_tensor_d,
-                block_idx_last_scheduled_token=block_idx_last_scheduled_token_d,
-                initial_state_idx=block_idx_last_computed_token_d,
                 num_accepted_tokens=num_accepted_tokens,
                 query_start_loc=query_start_loc_d,
-                max_query_len=state_indices_tensor_d.size(-1),
+                # ReplaySSM keeps one physical state block while a speculative
+                # decode call still processes the full target + draft window.
+                max_query_len=(
+                    1 + self.num_spec
+                    if self.use_replayssm and use_spec_decode
+                    else state_indices_tensor_d.size(-1)
+                ),
             )
 
             hidden_states_d, B_d, C_d = self.split_hidden_states_B_C_fn(
@@ -1059,35 +1231,144 @@ class MambaMixer2(MambaBase, PluggableLayer):
             )
             if self.use_replayssm:
                 assert self.replayssm_buffer_len is not None
-                selective_state_update_replayssm_output_only(
-                    ssm_state,
-                    hidden_states_d,
-                    dt_d,
-                    A_d,
-                    B_d,
-                    C_d,
-                    D_d,
-                    dt_bias,
-                    dt_softplus=True,
-                    x_cache=x_cache,
-                    dt_cache=dt_cache,
-                    B_cache=B_cache,
-                    bc_pre=attn_metadata.bc_pre_scratch,
-                    write_pos=attn_metadata.write_pos_d,
-                    is_flush=attn_metadata.is_flush_d,
-                    max_cache_len=self.replayssm_buffer_len,
-                    state_batch_indices=state_indices_tensor_d_input,
-                    out=preallocated_ssm_out_d,
-                    # Stochastic Rounding for the vanilla decode path is read
-                    # from mamba_config inside ssu_dispatch; the replay kernel
-                    # isn't a dispatch backend, so pass it here.
-                    enable_stochastic_rounding=(
-                        self.mamba_config.enable_stochastic_rounding
-                    ),
-                    cache_philox_rounds=(
-                        self.mamba_config.stochastic_rounding_philox_rounds
-                    ),
-                )
+                if self.use_replayssm_trackers:
+                    # Both kernels replay a window of ring_len - (1 + num_spec).
+                    assert x_cache is not None
+                    assert (
+                        x_cache.size(2) == self.replayssm_buffer_len + 1 + self.num_spec
+                    )
+                if self.mamba_config.backend == MambaBackendEnum.FLASHINFER:
+                    assert ring_start is not None
+                    assert prev_num_accepted is not None
+                    assert attn_metadata.replayssm_scratch is not None
+                    fi_cu_seqlens = query_start_loc_d
+                    fi_max_seqlen = None
+                    if use_spec_decode:
+                        spec_query_len = 1 + self.num_spec
+                        fi_max_seqlen = spec_query_len
+                        assert replayssm_state_indices_d is not None
+                        decode_batch = replayssm_state_indices_d.size(0)
+                        if num_decode_tokens == decode_batch * spec_query_len:
+                            hidden_states_d = _view_mtp_decode_tensor(
+                                hidden_states_d, decode_batch, spec_query_len
+                            )
+                            dt_d = _view_mtp_decode_tensor(
+                                dt_d, decode_batch, spec_query_len
+                            )
+                            B_d = _view_mtp_decode_tensor(
+                                B_d, decode_batch, spec_query_len
+                            )
+                            C_d = _view_mtp_decode_tensor(
+                                C_d, decode_batch, spec_query_len
+                            )
+                            preallocated_ssm_out_d = _view_mtp_decode_tensor(
+                                preallocated_ssm_out_d,
+                                decode_batch,
+                                spec_query_len,
+                            )
+                            fi_cu_seqlens = None
+                            fi_max_seqlen = None
+                    if self._replayssm_rand_seeds is not None:
+                        self._replayssm_rand_seeds.random_(0, 2**32)
+                    selective_state_update_replayssm_flashinfer(
+                        ssm_state,
+                        hidden_states_d,
+                        dt_d,
+                        A_d,
+                        B_d,
+                        C_d,
+                        preallocated_ssm_out_d,
+                        x_cache,
+                        B_cache,
+                        dt_cache,
+                        ring_start,
+                        prev_num_accepted,
+                        D=D_d,
+                        dt_bias=dt_bias,
+                        dt_softplus=True,
+                        state_batch_indices=replayssm_state_indices_d,
+                        scratch=attn_metadata.replayssm_scratch,
+                        enable_stochastic_rounding=(
+                            self.mamba_config.enable_stochastic_rounding
+                        ),
+                        stochastic_rounding_philox_rounds=(
+                            self.mamba_config.stochastic_rounding_philox_rounds
+                        ),
+                        rand_seed=self._replayssm_rand_seed,
+                        cu_seqlens=fi_cu_seqlens,
+                        max_seqlen=fi_max_seqlen,
+                        enable_pdl=False,
+                        state_scale=self.ssm_state_scale
+                        if ssm_state_quantized
+                        else None,
+                    )
+                elif self.use_replayssm_trackers:
+                    assert ring_start is not None
+                    assert prev_num_accepted is not None
+                    assert replayssm_state_indices_d is not None
+                    assert query_start_loc_d is not None
+                    selective_state_update_replayssm_spec(
+                        ssm_state,
+                        x_cache,
+                        B_cache,
+                        dt_cache,
+                        ring_start,
+                        prev_num_accepted,
+                        hidden_states_d,
+                        dt_d,
+                        A_d,
+                        B_d,
+                        C_d,
+                        preallocated_ssm_out_d,
+                        cu_seqlens=query_start_loc_d,
+                        max_seqlen=1 + self.num_spec,
+                        state_batch_indices=replayssm_state_indices_d,
+                        D=D_d,
+                        dt_bias=dt_bias,
+                        dt_softplus=True,
+                    )
+                else:
+                    assert ring_start is not None
+                    assert attn_metadata.write_pos_d is not None
+                    assert attn_metadata.is_flush_d is not None
+                    if self._plans_replayssm_decode:
+                        # Plan this step once per cache group: every layer of
+                        # the group reads the same write_pos/is_flush rows.
+                        plan_replayssm_decode(
+                            ring_start,
+                            state_indices_tensor_d,
+                            attn_metadata.write_pos_d,
+                            attn_metadata.is_flush_d,
+                            buffer_len=self.replayssm_buffer_len,
+                            seq_lens=attn_metadata.replayssm_seq_lens_d,
+                            align_block_size=attn_metadata.replayssm_align_block_size,
+                        )
+                    selective_state_update_replayssm_output_only(
+                        ssm_state,
+                        hidden_states_d,
+                        dt_d,
+                        A_d,
+                        B_d,
+                        C_d,
+                        D_d,
+                        dt_bias,
+                        dt_softplus=True,
+                        x_cache=x_cache,
+                        dt_cache=dt_cache,
+                        B_cache=B_cache,
+                        bc_pre=attn_metadata.bc_pre_scratch,
+                        write_pos=attn_metadata.write_pos_d,
+                        is_flush=attn_metadata.is_flush_d,
+                        max_cache_len=self.replayssm_buffer_len,
+                        state_batch_indices=state_indices_tensor_d,
+                        out=preallocated_ssm_out_d,
+                        enable_stochastic_rounding=(
+                            self.mamba_config.enable_stochastic_rounding
+                        ),
+                        cache_philox_rounds=(
+                            self.mamba_config.stochastic_rounding_philox_rounds
+                        ),
+                    )
             else:
                 selective_state_update(
                     ssm_state,
@@ -1099,13 +1380,20 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     D_d,
                     dt_bias,
                     dt_softplus=True,
-                    state_batch_indices=state_indices_tensor_d_input,
-                    dst_state_batch_indices=state_indices_tensor_d_output,
+                    state_batch_indices=state_indices_tensor_d,
+                    dst_state_batch_indices=state_indices_tensor_d,
                     out=preallocated_ssm_out_d,
                     num_accepted_tokens=num_accepted_tokens,
                     cu_seqlens=query_start_loc_d,
                     is_blackwell=self.is_blackwell,
                 )
+
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        # The block-boundary state can be exported from inside one forward
+        # pass, so the scheduler need not split the prefill; every reader
+        # acts on this only with prefix caching. The metadata builder puts a chunk
+        # end exactly on the checkpoint, so any token position works.
+        return 1
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         assert self.model_config is not None
@@ -1122,6 +1410,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
         return base_dtype
 
     def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
+        assert self.cache_config is not None
         tp_world_size = get_tensor_model_parallel_world_size()
         base_shape = MambaStateShapeCalculator.mamba2_state_shape(
             intermediate_size=self.intermediate_size,
@@ -1132,22 +1421,177 @@ class MambaMixer2(MambaBase, PluggableLayer):
             state_size=self.ssm_state_size,
             conv_kernel=self.conv_kernel_size,
             num_spec=self.num_spec,
+            mamba_ssm_cache_dtype=self.cache_config.mamba_ssm_cache_dtype,
         )
         if self.use_replayssm:
             assert self.replayssm_buffer_len is not None
             return MambaStateShapeCalculator.append_replayssm_ring(
-                base_shape,
-                self.n_groups,
-                tp_world_size,
-                self.replayssm_buffer_len,
+                base_shapes=base_shape,
+                n_groups=self.n_groups,
+                tp_world_size=tp_world_size,
+                logical_window=self.replayssm_buffer_len,
+                backend=self.mamba_config.backend,
+                num_speculative_tokens=self.num_spec,
             )
         return base_shape
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        spec = super().get_kv_cache_spec(vllm_config)
+        if len(spec.shapes) != 2:
+            return spec
+        # The conv state is `x | B | C`, with `x` as long as the
+        # `[heads, head_dim, state]` temporal state's heads.
+        conv, temporal = spec.shapes
+        x = temporal[0] * temporal[1]
+        groups = (conv[0 if is_conv_state_dim_first() else 1] - x) // 2
+        return create_conv_temporal_state_spec(
+            spec,
+            {"x": x, "B": groups, "C": groups},
+            conv_part_max_tp_shards=dict.fromkeys("BC", self.model_n_groups),
+        )
+
+    @property
+    def ssm_state_scale(self) -> torch.Tensor:
+        """FP32 decode scale per SSM state row (8-bit SSM state only)."""
+        assert self.ssm_state_quantized
+        return self.kv_cache[2]
+
+    def store_quantized_ssm_state(
+        self,
+        states: torch.Tensor,
+        state_indices: torch.Tensor,
+        source_indices: torch.Tensor | None = None,
+    ) -> None:
+        """Encode FP32 prefill states into the 8-bit SSM state and its scales."""
+        quantize_ssm_state(
+            states,
+            self.kv_cache[1],
+            self.ssm_state_scale,
+            state_indices,
+            source_indices,
+        )
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
         return MambaAttentionBackendEnum.MAMBA2
 
+    def make_replayssm_materializer(
+        self, layers: Sequence[Self], plan: ReplaySSMPlan
+    ) -> Callable[[int], None]:
+        assert all(layer.A.dtype == self.A.dtype for layer in layers), (
+            "ReplaySSM trackers require equal materialization geometry"
+        )
+        if self.use_flashinfer_replayssm:
+            # FlashInfer reads the SSM state and the x and B rings with 16-byte
+            # copies. The page layout makes them aligned for supported models;
+            # fail clearly instead of faulting inside the kernel otherwise.
+            for layer in layers:
+                for name, state in zip(
+                    ("ssm state", "x ring", "B ring"),
+                    (layer.kv_cache[1], *layer.kv_cache[-4:-2]),
+                ):
+                    slot_stride = state.stride(0) * state.element_size()
+                    if state.data_ptr() % 16 or slot_stride % 16:
+                        raise ValueError(
+                            f"FlashInfer ReplaySSM needs a 16-byte-aligned {name}, "
+                            f"but layer {layer.prefix} has base address "
+                            f"{state.data_ptr():#x} and slot stride {slot_stride} "
+                            "bytes: this model's Mamba page layout is not aligned."
+                        )
+        # Per layer: the SSM state's and the x, B and dt rings' base pointers and
+        # slot strides, then A. The rings precede the ring trackers, the last state.
+        tables: list[torch.Tensor] = []
+        for idx in (1, -4, -3, -2):
+            states = [layer.kv_cache[idx] for layer in layers]
+            tables += [_cuda_i64_ptrs(states), _cuda_i64_slot_strides(states)]
+        tables.append(_cuda_i64_ptrs([layer.A for layer in layers]))
+        state, x_ring, B_ring = self.kv_cache[1], self.kv_cache[-4], self.kv_cache[-3]
+        state_dtype, input_dtype, A_dtype = state.dtype, x_ring.dtype, self.A.dtype
+        num_heads, dim, dstate = state.shape[1:]
+        heads_per_group = num_heads // B_ring.size(1)
+        ring_buffer_len = x_ring.size(2)
 
+        if not self.use_flashinfer_replayssm:
+
+            def materialize(num_reqs: int) -> None:
+                replayssm_materialize(
+                    *tables,
+                    *plan,
+                    num_reqs=num_reqs,
+                    state_dtype=state_dtype,
+                    input_dtype=input_dtype,
+                    matrixA_dtype=A_dtype,
+                    num_heads=num_heads,
+                    dim=dim,
+                    dstate=dstate,
+                    heads_per_group=heads_per_group,
+                    ring_buffer_len=ring_buffer_len,
+                )
+
+            return materialize
+
+        device = state.device
+        if self.ssm_state_quantized:
+            # 8-bit SSM state: each layer's FP32 scale page.
+            scales = [layer.ssm_state_scale for layer in layers]
+            tables += [_cuda_i64_ptrs(scales), _cuda_i64_slot_strides(scales)]
+        else:
+            zero_table = torch.zeros(len(layers), dtype=torch.int64, device=device)
+            tables += [zero_table, zero_table]
+        mamba_config = self.mamba_config
+        max_window = self.replayssm_buffer_len
+        assert max_window is not None
+
+        def materialize_flashinfer(num_reqs: int) -> None:
+            rand_seed = None
+            philox_rounds = 0
+            if mamba_config.enable_stochastic_rounding:
+                rand_seed = torch.randint(
+                    0, 2**32, (1,), device=device, dtype=torch.int64
+                )
+                philox_rounds = mamba_config.stochastic_rounding_philox_rounds or 10
+            _load_flashinfer_replayssm_materialize()(
+                *tables,
+                *plan,
+                state_dtype=state_dtype,
+                input_dtype=input_dtype,
+                matrixA_dtype=A_dtype,
+                dim=dim,
+                dstate=dstate,
+                num_heads=num_heads,
+                heads_per_group=heads_per_group,
+                max_window=max_window,
+                ring_buffer_len=ring_buffer_len,
+                pad_slot_id=NULL_BLOCK_ID,
+                rand_seed=rand_seed,
+                philox_rounds=philox_rounds,
+            )
+
+        return materialize_flashinfer
+
+    def replayssm_prefilling_rows(
+        self, attn_metadata: object, num_reqs: int
+    ) -> torch.Tensor:
+        assert isinstance(attn_metadata, Mamba2AttentionMetadata)
+        # Decodes run first; every later row rewrote its canonical state.
+        return torch.arange(num_reqs, device="cpu") >= attn_metadata.num_decodes
+
+
+@cache
+def _load_flashinfer_replayssm_materialize() -> Callable[..., None]:
+    try:
+        from flashinfer.mamba.replayssm_materialize import (
+            replayssm_materialize as flashinfer_replayssm_materialize,
+        )
+    except ImportError as e:
+        raise ImportError(
+            "FlashInfer ReplaySSM prefix caching requires "
+            "flashinfer.mamba.replayssm_materialize"
+        ) from e
+    return flashinfer_replayssm_materialize
+
+
+@eager_break_during_capture
 def mamba_mixer2(
     projected_states: torch.Tensor,
     output: torch.Tensor,
@@ -1159,17 +1603,8 @@ def mamba_mixer2(
     self.conv_ssm_forward(projected_states=projected_states, output=output)
 
 
-def mamba_mixer2_fake(
-    projected_states: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: LayerNameType,
-) -> None:
-    return
-
-
 direct_register_custom_op(
     op_name="mamba_mixer2",
     op_func=mamba_mixer2,
     mutates_args=["output"],
-    fake_impl=mamba_mixer2_fake,
 )

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-Benchmark comparing old vs new default fused MoE configs.
+"""Benchmark comparing old vs new default fused MoE configs.
 
 Runs the triton fused_moe kernel with three configurations for each scenario:
   1. Tuned config (from JSON file, if available) — the target to match
@@ -109,7 +108,7 @@ def benchmark_config(
         w2 = w2.to(FP8_DTYPE)
 
     quant_config = FusedMoEQuantConfig.make(
-        quant_dtype=torch.float8_e4m3fn if use_fp8 else None,
+        quant_dtype=FP8_DTYPE if use_fp8 else None,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         a1_scale=a1_scale,

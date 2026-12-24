@@ -18,9 +18,7 @@ logger.setLevel(logging.DEBUG)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """
-    Lifespan context manager to handle startup and shutdown events.
-    """
+    """Lifespan context manager to handle startup and shutdown events."""
     # Startup: Initialize client pools for prefiller and decoder services
     app.state.prefill_clients = []
     app.state.decode_clients = []
@@ -132,8 +130,7 @@ def parse_args():
 
 
 def get_next_client(app, service_type: str):
-    """
-    Get the next client in round-robin fashion.
+    """Get the next client in round-robin fashion.
 
     Args:
         app: The FastAPI app instance
@@ -141,6 +138,7 @@ def get_next_client(app, service_type: str):
 
     Returns:
         The next client to use
+
     """
     if service_type == "prefill":
         client_idx = next(app.state.prefill_iterator)
@@ -153,11 +151,13 @@ def get_next_client(app, service_type: str):
 
 
 async def send_request_to_service(
-    client_info: dict, endpoint: str, req_data: dict, request_id: str
+    client_info: dict,
+    endpoint: str,
+    req_data: dict,
+    request_id: str,
+    transfer_id: str,
 ):
-    """
-    Send a request to a service using a client from the pool.
-    """
+    """Send a request to a service using a client from the pool."""
     req_data = req_data.copy()
     req_data["kv_transfer_params"] = {
         "do_remote_decode": True,
@@ -166,6 +166,7 @@ async def send_request_to_service(
         "remote_block_ids": None,
         "remote_host": None,
         "remote_port": None,
+        "transfer_id": transfer_id,
     }
     req_data["stream"] = False
     req_data["max_tokens"] = 1
@@ -200,9 +201,7 @@ async def send_request_to_service(
 async def stream_service_response(
     client_info: dict, endpoint: str, req_data: dict, request_id: str
 ):
-    """
-    Asynchronously stream response from a service using a client from the pool.
-    """
+    """Asynchronously stream response from a service using a client from the pool."""
     headers = {
         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
         "X-Request-Id": request_id,
@@ -220,13 +219,15 @@ async def _handle_completions(api: str, request: Request):
     try:
         req_data = await request.json()
         request_id = str(uuid.uuid4())
+        # Pairs P and D in NIXL push mode; pull mode ignores it.
+        transfer_id = f"xfer-{uuid.uuid4()}"
 
         # Get the next prefill client in round-robin fashion
         prefill_client_info = get_next_client(request.app, "prefill")
 
         # Send request to prefill service
         response = await send_request_to_service(
-            prefill_client_info, api, req_data, request_id
+            prefill_client_info, api, req_data, request_id, transfer_id
         )
 
         # Extract the needed fields
@@ -234,6 +235,7 @@ async def _handle_completions(api: str, request: Request):
         await response.aclose()  # CRITICAL: Release connection back to pool
         kv_transfer_params = response_json.get("kv_transfer_params", {})
         if kv_transfer_params:
+            kv_transfer_params["transfer_id"] = transfer_id
             req_data["kv_transfer_params"] = kv_transfer_params
 
         # Get the next decode client in round-robin fashion
@@ -248,7 +250,12 @@ async def _handle_completions(api: str, request: Request):
             ):
                 yield chunk
 
-        return StreamingResponse(generate_stream(), media_type="application/json")
+        return StreamingResponse(
+            generate_stream(),
+            media_type="text/event-stream"
+            if req_data.get("stream")
+            else "application/json",
+        )
 
     except Exception as e:
         import sys

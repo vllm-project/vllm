@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use vllm_tokenizer::DecodedText;
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, peek, seq};
 use winnow::error::{ContextError, ErrMode, ModalResult, StrContext};
@@ -15,7 +16,9 @@ use crate::tool::utils::{
     JsonObjectScanState, JsonStringScanState, decode_json_str, parse_buffered_event, safe_text_len,
     take_json_object, take_json_string,
 };
-use crate::tool::{Result, Tool, ToolCallDelta, ToolParser, ToolParserOutput};
+use crate::tool::{
+    Result, Tool, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError, ToolParserOutput,
+};
 
 const TOOL_CALL_START: &str = "<tool_call>";
 const TOOL_CALL_END: &str = "</tool_call>";
@@ -76,7 +79,7 @@ enum Granite4Event {
 /// value may be a JSON object (kept verbatim) **or** a JSON string whose decoded
 /// contents are the arguments (the `# test granite behavior` case in Python).
 pub struct Granite4ToolParser {
-    buffer: String,
+    buffer: DecodedText,
     mode: Granite4Mode,
     active_tool_index: Option<usize>,
     emitted_tool_count: usize,
@@ -86,7 +89,7 @@ impl Granite4ToolParser {
     /// Create a Granite 4 tool parser.
     fn new(_tools: &[Tool]) -> Self {
         Self {
-            buffer: String::new(),
+            buffer: DecodedText::default(),
             mode: Granite4Mode::Text,
             active_tool_index: None,
             emitted_tool_count: 0,
@@ -96,7 +99,7 @@ impl Granite4ToolParser {
     /// Apply one parsed Granite 4 event to parser state and output.
     fn apply_event(&mut self, event: Granite4Event, output: &mut ToolParserOutput) -> Result<()> {
         match event {
-            Granite4Event::Text { len } => output.push_text(&self.buffer[..len]),
+            Granite4Event::Text { len } => output.push_text_prefix(&self.buffer, len),
             Granite4Event::ToolCallStart => self.mode = Granite4Mode::Header,
             Granite4Event::ToolCallHeader { function_name } => {
                 let tool_index = self.emitted_tool_count;
@@ -110,7 +113,7 @@ impl Granite4ToolParser {
                 });
             }
             Granite4Event::ObjectArgsDelta { len, complete } => {
-                let arguments = self.buffer[..len].to_string();
+                let arguments = self.buffer.text[..len].to_string();
                 self.push_arguments(arguments, output)?;
                 if complete {
                     self.mode = Granite4Mode::Close;
@@ -143,30 +146,27 @@ impl Granite4ToolParser {
         Ok(())
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = Granite4Mode::Text;
         self.active_tool_index = None;
         self.emitted_tool_count = 0;
         std::mem::take(&mut self.buffer)
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools)))
+    }
 }
 
 impl ToolParser for Granite4ToolParser {
-    fn create(tools: &[Tool]) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools)))
-    }
+    fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
+        self.buffer.append(chunk);
 
-    fn parse_into(&mut self, chunk: &str, output: &mut ToolParserOutput) -> Result<()> {
-        self.buffer.push_str(chunk);
-
-        while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer, |input| {
+        while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer.text, |input| {
             parse_next_granite4_event(input, &mut self.mode)
         })? {
             self.apply_event(event, output)?;
-            self.buffer.drain(..consumed_len);
+            self.buffer.discard_prefix(consumed_len);
         }
 
         Ok(())
@@ -175,16 +175,16 @@ impl ToolParser for Granite4ToolParser {
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
         match &self.mode {
-            Granite4Mode::Text => output.push_text(&self.buffer),
+            Granite4Mode::Text => output.push_text(self.buffer.take()),
             Granite4Mode::Header | Granite4Mode::Args { .. } | Granite4Mode::Close => {
-                return Err(parsing_failed!("incomplete Granite4 tool call"));
+                return Err(ToolParserError::IncompleteToolCall { parser: "Granite4" });
             }
         }
         let _ = self.reset();
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         Granite4ToolParser::reset(self)
     }
 }
@@ -222,6 +222,7 @@ fn header_event(input: &mut JsonToolInput<'_>) -> ModalResult<Granite4Event> {
     const CONFIG: JsonToolCallConfig = JsonToolCallConfig {
         parser_name: "Granite4",
         start_marker: "",
+        framed_start_marker: None,
         end_marker: "",
         marker_whitespace: JsonToolCallWhitespace::Optional,
         delimiter: None,
@@ -365,7 +366,10 @@ mod tests {
             ToolParserOutput {
                 events: [
                     Text(
-                        "before  middle  after",
+                        DecodedText {
+                            text: "before  middle  after",
+                            attributions: [],
+                        },
                     ),
                     ToolCall(
                         ToolCallDelta {
@@ -489,7 +493,10 @@ mod tests {
             ToolParserOutput {
                 events: [
                     Text(
-                        "Here goes the bbox call: \n Now the stock price call: \n  Now another bbox call: \n  See? I'm a helpful assistant.",
+                        DecodedText {
+                            text: "Here goes the bbox call: \n Now the stock price call: \n  Now another bbox call: \n  See? I'm a helpful assistant.",
+                            attributions: [],
+                        },
                     ),
                     ToolCall(
                         ToolCallDelta {
@@ -532,8 +539,7 @@ mod tests {
 
         let error = parser.finish().unwrap_err();
 
-        expect!["tool parser parsing failed: incomplete Granite4 tool call"]
-            .assert_eq(&error.to_report_string());
+        expect!["incomplete Granite4 tool call"].assert_eq(&error.to_report_string());
     }
 
     #[test]

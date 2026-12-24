@@ -3,8 +3,8 @@
 # ruff: noqa: E501
 """Dots-path speech encoder for inference only (single GPU).
 
-Ported from cybertron_alm ``dots_audio_encoder/modeling_whisper.py``.
-Upstream ``WhisperEncoder`` is exposed as :class:`DotsSpeechEncoder`.
+Ported from cybertron_alm `dots_audio_encoder/modeling_whisper.py`.
+Upstream `WhisperEncoder` is exposed as `DotsSpeechEncoder`.
 """
 
 import math
@@ -181,20 +181,8 @@ def apply_rotary_pos_emb(
     return q, k
 
 
-class WhisperPositionalEmbedding(nn.Embedding):
-    def __init__(
-        self, num_positions: int, embedding_dim: int, padding_idx: int | None = None
-    ):
-        super().__init__(num_positions, embedding_dim)
-
-    def forward(self, input_ids, past_key_values_length=0):
-        return self.weight[
-            past_key_values_length : past_key_values_length + input_ids.shape[1]
-        ]
-
-
 class WhisperAttention(nn.Module):
-    """Multi-headed attention from 'Attention Is All You Need' paper"""
+    """Multi-headed attention from 'Attention Is All You Need' paper."""
 
     def __init__(
         self,
@@ -346,8 +334,7 @@ class WhisperEncoderLayer(nn.Module):
         rotary_cos: torch.Tensor | None = None,
         rotary_sin: torch.Tensor | None = None,
     ) -> tuple[Any, ...]:
-        """
-        Args:
+        """Args:
             hidden_states: Input to the layer of shape `(batch, seq_len,
                 embed_dim)`, or `(total_tokens, embed_dim)` when `cu_seqlens_q`
                 is given.
@@ -365,6 +352,7 @@ class WhisperEncoderLayer(nn.Module):
         Returns:
             A tuple of the output hidden states, followed by the attention
             weights if `output_attentions` is `True`.
+
         """
         residual = hidden_states
         hidden_states = self.self_attn_layer_norm(hidden_states)
@@ -435,12 +423,12 @@ class DotsSpeechPreTrainedModel(PreTrainedModel):
 
 
 class DotsSpeechEncoder(DotsSpeechPreTrainedModel):
-    """
-    Transformer encoder consisting of *config.encoder_layers* self attention layers. Each layer is a
+    """Transformer encoder consisting of *config.encoder_layers* self attention layers. Each layer is a
     [`WhisperEncoderLayer`].
 
     Args:
         config: WhisperConfig
+
     """
 
     def __init__(self, config: WhisperConfig):

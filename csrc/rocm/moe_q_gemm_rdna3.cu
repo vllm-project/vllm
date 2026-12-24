@@ -16,16 +16,19 @@
 // the pre-zeroed output tensor (no FP32 scratch buffer).
 
 #include <cstdint>
+#include <type_traits>
 
-#include <torch/all.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 
 #include "qdq_4_rdna3.cuh"
+#include "torch_utils.h"
 
 #if defined(__HIPCC__) && defined(__gfx1100__)
   #define __HIP__RDNA3__
@@ -55,31 +58,6 @@ __forceinline__ __device__ half tzero<half>() {
 template <>
 __forceinline__ __device__ bf16_t tzero<bf16_t>() {
   return __float2bfloat16(0.0f);
-}
-
-__forceinline__ __device__ float dot22_8_f(half2 (&dq)[4], const half* a_ptr) {
-  float result = 0.0f;
-  const half2* a2_ptr = (const half2*)a_ptr;
-  #pragma unroll
-  for (int i = 0; i < 4; i++) {
-    result = __builtin_amdgcn_fdot2(dq[i], *a2_ptr++, result, /*clamp=*/false);
-  }
-  return result;
-}
-
-__forceinline__ __device__ float dot22_8_f(float (&dq)[8],
-                                           const bf16_t* a_ptr) {
-  float result = 0.0f;
-  #pragma unroll
-  for (int i = 0; i < 4; i++) {
-    uint32_t aw;
-    __builtin_memcpy(&aw, a_ptr + 2 * i, sizeof(uint32_t));
-    float a_x = __uint_as_float((aw & 0xFFFFu) << 16);
-    float a_y = __uint_as_float(aw & 0xFFFF0000u);
-    result = __fmaf_rn(dq[2 * i + 0], a_x, result);
-    result = __fmaf_rn(dq[2 * i + 1], a_y, result);
-  }
-  return result;
 }
 
 __forceinline__ __device__ void atomic_add_pk4_f16(half* addr, half2 v01,
@@ -192,7 +170,8 @@ __global__ void moe_gemm_q4_kernel_rdna3(
                 "BLOCK_KN_SIZE must equal THREADS_X");
 
   // For bf16 M=1, we can skip LDS and read A from global (same as dense).
-  // fp16 always needs LDS due to the dot22_8_f indexing pattern.
+  // fp16 always needs LDS: the exact-factored inner loop indexes
+  // block_a[m][a_off] directly.
   constexpr bool USE_LDS_A = (BLOCK_SIZE_M > 1) || std::is_same<T, half>::value;
 
   const int offset_m_base = token_block * BLOCK_SIZE_M;
@@ -226,8 +205,10 @@ __global__ void moe_gemm_q4_kernel_rdna3(
   int qk = offset_k / 8;
   const uint32_t* b_ptr = expert_weights + qk * size_n + n;
 
-  // Per-column dequant constants (4 columns per thread)
-  half2 z1z16_h[4][2], y1y16_h[4][2];
+  // Per-column dequant constants (4 columns per thread). fp16 uses the
+  // exact factored form (fp32 y/z pairs, no baked bias — see
+  // qdq_4_rdna3.cuh); bf16 keeps fp32 scalars as before.
+  float yf_h[4][2], zf_h[4][2];
   float z_b_f[4], y_b_f[4];
 
   // GPTQv1: zero_offset = 1
@@ -243,8 +224,8 @@ __global__ void moe_gemm_q4_kernel_rdna3(
     if constexpr (std::is_same<T, half>::value) {
   #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        gptq_rdna3::prep_zero_scale_fp16((uint32_t)(zeros[i] + zero_offset),
-                                         scales[i], z1z16_h[i], y1y16_h[i]);
+        gptq_rdna3::prep_zero_scale_fp16_f32((uint32_t)(zeros[i] + zero_offset),
+                                             scales[i], yf_h[i], zf_h[i]);
       }
     } else {
   #pragma unroll
@@ -281,29 +262,42 @@ __global__ void moe_gemm_q4_kernel_rdna3(
     }
     b_ptr += 4 * size_n;
 
+    // fp16 exact factored form: activation sums per row, split by nibble
+    // slot, accumulated across the 32-K round; the z correction is applied
+    // once after the j loop (see qdq_4_rdna3.cuh).
+    float sum_lo[BLOCK_SIZE_M] = {}, sum_hi[BLOCK_SIZE_M] = {};
+
   #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int a_off = (k - offset_k) + 8 * j;
 
       if constexpr (std::is_same<T, half>::value) {
-        // fp16 path: dequant via bit-trick, dot via v_dot2_f32_f16
-        half2 dq[4][4];
-        gptq_rdna3::dequant_4bit_8_fp16((uint32_t)b_w[j].x, dq[0], z1z16_h[0],
-                                        y1y16_h[0]);
-        gptq_rdna3::dequant_4bit_8_fp16((uint32_t)b_w[j].y, dq[1], z1z16_h[1],
-                                        y1y16_h[1]);
-        gptq_rdna3::dequant_4bit_8_fp16((uint32_t)b_w[j].z, dq[2], z1z16_h[2],
-                                        y1y16_h[2]);
-        gptq_rdna3::dequant_4bit_8_fp16((uint32_t)b_w[j].w, dq[3], z1z16_h[3],
-                                        y1y16_h[3]);
+        // fp16 path: magic values without bias, dots via v_dot2_f32_f16,
+        // the (y, z) correction applied in fp32 (qdq_4_rdna3.cuh).
+        half2 qm[4][4];
+        gptq_rdna3::magic_4bit_8_fp16((uint32_t)b_w[j].x, qm[0]);
+        gptq_rdna3::magic_4bit_8_fp16((uint32_t)b_w[j].y, qm[1]);
+        gptq_rdna3::magic_4bit_8_fp16((uint32_t)b_w[j].z, qm[2]);
+        gptq_rdna3::magic_4bit_8_fp16((uint32_t)b_w[j].w, qm[3]);
+
+        const half2 ones = gptq_rdna3::ones_half2_fp16();
 
   #pragma unroll
         for (int m = 0; m < BLOCK_SIZE_M; ++m) {
-          const half* a_ptr = reinterpret_cast<const half*>(&block_a[m][a_off]);
-          block_c[m][0] += dot22_8_f(dq[0], a_ptr);
-          block_c[m][1] += dot22_8_f(dq[1], a_ptr);
-          block_c[m][2] += dot22_8_f(dq[2], a_ptr);
-          block_c[m][3] += dot22_8_f(dq[3], a_ptr);
+          const half2* a2 = reinterpret_cast<const half2*>(&block_a[m][a_off]);
+          sum_lo[m] = __builtin_amdgcn_fdot2(a2[0], ones, sum_lo[m], false);
+          sum_hi[m] = __builtin_amdgcn_fdot2(a2[1], ones, sum_hi[m], false);
+          sum_lo[m] = __builtin_amdgcn_fdot2(a2[2], ones, sum_lo[m], false);
+          sum_hi[m] = __builtin_amdgcn_fdot2(a2[3], ones, sum_hi[m], false);
+  #pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            float pl = 0.0f, ph = 0.0f;
+            pl = __builtin_amdgcn_fdot2(qm[c][0], a2[0], pl, /*clamp=*/false);
+            ph = __builtin_amdgcn_fdot2(qm[c][1], a2[1], ph, /*clamp=*/false);
+            pl = __builtin_amdgcn_fdot2(qm[c][2], a2[2], pl, /*clamp=*/false);
+            ph = __builtin_amdgcn_fdot2(qm[c][3], a2[3], ph, /*clamp=*/false);
+            block_c[m][c] += yf_h[c][0] * pl + yf_h[c][1] * ph;
+          }
         }
       } else if constexpr (BLOCK_SIZE_M == 1) {
         // bf16 M=1: v_dot2_f32_bf16 with InstCombine-defeating opacity
@@ -430,6 +424,18 @@ __global__ void moe_gemm_q4_kernel_rdna3(
         }
       }
     }
+
+    if constexpr (std::is_same<T, half>::value) {
+      // z is a group constant and sum_a is complete for this round: apply
+      // the fp16 z correction once per round (see qdq_4_rdna3.cuh).
+  #pragma unroll
+      for (int m = 0; m < BLOCK_SIZE_M; ++m) {
+  #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          block_c[m][c] += zf_h[c][0] * sum_lo[m] + zf_h[c][1] * sum_hi[m];
+        }
+      }
+    }
     k += 32;
   }
 
@@ -545,10 +551,10 @@ void dispatch_moe_gemm_q4(
           expert_zeros_stride, mul_topk_weight, output_topk, stream);
       break;
     default:
-      TORCH_CHECK(false,
-                  "moe_gptq_gemm_rdna3: block_size_m must be 1, 2, 4, or 8, "
-                  "got ",
-                  block_size_m);
+      STD_TORCH_CHECK(false,
+                      "moe_gptq_gemm_rdna3: block_size_m must be 1, 2, 4, or "
+                      "8, got ",
+                      block_size_m);
   }
 }
 
@@ -573,35 +579,40 @@ void dispatch_moe_gemm_q4(
 //   block_size_m           int (1, 2, 4, or 8)
 //   mul_topk_weight        bool
 
-void moe_gptq_gemm_rdna3(torch::Tensor a, torch::Tensor c,
-                         torch::Tensor b_q_weight, torch::Tensor b_scales,
-                         torch::Tensor b_qzeros, torch::Tensor topk_weights,
-                         torch::Tensor sorted_token_ids,
-                         torch::Tensor expert_ids,
-                         torch::Tensor num_tokens_post_padded, int64_t top_k,
-                         int64_t block_size_m, bool mul_topk_weight,
-                         int64_t output_topk) {
-  TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
-  TORCH_CHECK(c.is_cuda(), "c must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
-  TORCH_CHECK(a.dim() == 2, "a must be 2D");
-  TORCH_CHECK(c.dim() == 2, "c must be 2D");
-  TORCH_CHECK(b_q_weight.dim() == 3, "b_q_weight must be 3D [E, K/8, N]");
-  TORCH_CHECK(b_scales.dim() == 3, "b_scales must be 3D [E, groups, N]");
-  TORCH_CHECK(b_qzeros.dim() == 3, "b_qzeros must be 3D [E, groups, N/8]");
-  TORCH_CHECK(
-      a.scalar_type() == torch::kHalf || a.scalar_type() == torch::kBFloat16,
+void moe_gptq_gemm_rdna3(
+    torch::stable::Tensor a, torch::stable::Tensor c,
+    torch::stable::Tensor b_q_weight, torch::stable::Tensor b_scales,
+    torch::stable::Tensor b_qzeros, torch::stable::Tensor topk_weights,
+    torch::stable::Tensor sorted_token_ids, torch::stable::Tensor expert_ids,
+    torch::stable::Tensor num_tokens_post_padded, int64_t top_k,
+    int64_t block_size_m, bool mul_topk_weight, int64_t output_topk) {
+  STD_TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(c.is_cuda(), "c must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(a.dim() == 2, "a must be 2D");
+  STD_TORCH_CHECK(c.dim() == 2, "c must be 2D");
+  STD_TORCH_CHECK(b_q_weight.dim() == 3, "b_q_weight must be 3D [E, K/8, N]");
+  STD_TORCH_CHECK(b_scales.dim() == 3, "b_scales must be 3D [E, groups, N]");
+  STD_TORCH_CHECK(b_qzeros.dim() == 3, "b_qzeros must be 3D [E, groups, N/8]");
+  STD_TORCH_CHECK(
+      a.scalar_type() == torch::headeronly::ScalarType::Half ||
+          a.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "a must be half or bfloat16");
-  TORCH_CHECK(a.scalar_type() == b_scales.scalar_type(),
-              "b_scales dtype must match a");
+  STD_TORCH_CHECK(a.scalar_type() == b_scales.scalar_type(),
+                  "b_scales dtype must match a");
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
-  auto stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      a.get_device_index());
+  auto stream = get_current_cuda_stream(a.get_device_index());
 
   int size_m = (int)a.size(0);
   int size_k = (int)a.size(1);
   int size_n = (int)b_q_weight.size(2);
   int groups = (int)b_scales.size(1);
+  STD_TORCH_CHECK(size_k % (groups * 32) == 0,
+                  "group size (K/groups = ", size_k / groups,
+                  ") must be a multiple of 32: the kernel checks group "
+                  "transitions at 32-K granularity");
 
   // Per-expert strides
   int expert_weight_stride = (int)(b_q_weight.size(1) * b_q_weight.size(2));
@@ -610,8 +621,9 @@ void moe_gptq_gemm_rdna3(torch::Tensor a, torch::Tensor c,
 
   int num_token_blocks = (int)(sorted_token_ids.size(0) / block_size_m);
 
-  const float* topk_w_ptr =
-      (topk_weights.numel() > 0) ? topk_weights.data_ptr<float>() : nullptr;
+  const float* topk_w_ptr = (topk_weights.numel() > 0)
+                                ? topk_weights.const_data_ptr<float>()
+                                : nullptr;
 
   // Manual dtype dispatch using HIP native types (c10::Half/BFloat16 don't
   // implicitly convert to half/__hip_bfloat16 in device code).
@@ -620,20 +632,21 @@ void moe_gptq_gemm_rdna3(torch::Tensor a, torch::Tensor c,
   auto dispatch = [&](auto* a_ptr, auto* c_ptr, const auto* s_ptr) {
     using T = std::remove_const_t<std::remove_pointer_t<decltype(a_ptr)>>;
     vllm::moe_gptq_rdna3::dispatch_moe_gemm_q4<T>(
-        a_ptr, c_ptr, (const uint32_t*)b_q_weight.data_ptr<int32_t>(), s_ptr,
-        (const uint32_t*)b_qzeros.data_ptr<int32_t>(), topk_w_ptr,
-        sorted_token_ids.data_ptr<int32_t>(), expert_ids.data_ptr<int32_t>(),
-        num_tokens_post_padded.data_ptr<int32_t>(), num_token_blocks, size_m,
-        size_n, size_k, groups, (int)top_k, (int)block_size_m,
+        a_ptr, c_ptr, (const uint32_t*)b_q_weight.const_data_ptr<int32_t>(),
+        s_ptr, (const uint32_t*)b_qzeros.const_data_ptr<int32_t>(), topk_w_ptr,
+        sorted_token_ids.const_data_ptr<int32_t>(),
+        expert_ids.const_data_ptr<int32_t>(),
+        num_tokens_post_padded.const_data_ptr<int32_t>(), num_token_blocks,
+        size_m, size_n, size_k, groups, (int)top_k, (int)block_size_m,
         expert_weight_stride, expert_scales_stride, expert_zeros_stride,
         mul_topk_weight, (int)output_topk, stream);
   };
 
-  if (a.scalar_type() == torch::kHalf) {
-    dispatch((const half*)a.data_ptr(), (half*)c.data_ptr(),
-             (const half*)b_scales.data_ptr());
+  if (a.scalar_type() == torch::headeronly::ScalarType::Half) {
+    dispatch((const half*)a.const_data_ptr(), (half*)c.mutable_data_ptr(),
+             (const half*)b_scales.const_data_ptr());
   } else {
-    dispatch((const bf16_t*)a.data_ptr(), (bf16_t*)c.data_ptr(),
-             (const bf16_t*)b_scales.data_ptr());
+    dispatch((const bf16_t*)a.const_data_ptr(), (bf16_t*)c.mutable_data_ptr(),
+             (const bf16_t*)b_scales.const_data_ptr());
   }
 }

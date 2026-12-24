@@ -379,8 +379,10 @@ class TileGemm122<c10::BFloat16, kv_cache_t> {
 
 }  // namespace
 
-template <typename scalar_t, int64_t head_dim, typename kv_cache_scalar_t>
-class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t> {
+template <typename scalar_t, int64_t head_dim, typename kv_cache_scalar_t,
+          int64_t head_dim_v>
+class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t,
+                    head_dim_v> {
   static constexpr bool fp8_kv =
       std::is_same_v<kv_cache_scalar_t, c10::Float8_e4m3fn> ||
       std::is_same_v<kv_cache_scalar_t, c10::Float8_e5m2>;
@@ -399,6 +401,7 @@ class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t> {
       2 * (AMX_TILE_ROW_BYTES / 4);  // headdim num unit of PV phase
   constexpr static int64_t MaxQHeadNumPerIteration = 32;
   constexpr static int64_t HeadDim = head_dim;
+  constexpr static int64_t HeadDimV = head_dim_v;
   constexpr static ISA ISAType = ISA::AMX;
   constexpr static bool scale_on_logits = true;
 
@@ -415,19 +418,18 @@ class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t> {
 
   void init_from_input(const AttentionInput* input) {
     if constexpr (fp8_kv) {
-      k_scale = input->k_scale_fp8;
-      v_scale = input->v_scale_fp8;
+      // Compensate for the E4M3/E5M2 decoder's 2^8/2^16 exponent lift.
+      constexpr float dequant_scale =
+          std::is_same_v<kv_cache_t, c10::Float8_e4m3fn> ? 0x1.0p-8f
+                                                         : 0x1.0p-16f;
+      k_scale = input->k_scale_fp8 * dequant_scale;
+      v_scale = input->v_scale_fp8 * dequant_scale;
     }
   }
 
   float get_output_v_scale() const noexcept {
     if constexpr (fp8_kv) {
-      // AMX dequant places FP8 payload into a BF16 field (exponent bias 127).
-      // Correction = 2^(127 - FP8_bias): E4M3 bias=7 → 2^120, E5M2 bias=15 →
-      // 2^112.
-      constexpr float bias =
-          std::is_same_v<kv_cache_t, c10::Float8_e5m2> ? 0x1p112f : 0x1p120f;
-      return v_scale * bias;
+      return v_scale;
     }
     return 1.0f;
   }
@@ -435,12 +437,7 @@ class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t> {
   template <template <typename tile_gemm_t> typename attention>
   FORCE_INLINE void execute_attention(DEFINE_CPU_ATTENTION_PARAMS) {
     if constexpr (fp8_kv) {
-      // Same bias correction as get_output_v_scale: AMX FP8→BF16 dequant
-      // shifts the exponent bias from FP8 to BF16 (127), so we multiply by
-      // 2^(127-FP8_bias) to recover the true value. E4M3: 2^120, E5M2: 2^112.
-      const float bias =
-          std::is_same_v<kv_cache_t, c10::Float8_e5m2> ? 0x1p112f : 0x1p120f;
-      scale *= k_scale * bias;
+      scale *= k_scale;
     }
     if (q_head_num > AMX_TILE_ROW_NUM) {
       if (q_head_num != current_q_head_num_) {
@@ -534,7 +531,7 @@ class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t> {
       reshape_and_cache_fp8_amx_impl<scalar_t, qfn>(
           key, value, reinterpret_cast<uint8_t*>(key_cache),
           reinterpret_cast<uint8_t*>(value_cache), slot_mapping, token_num,
-          head_num, head_dim, block_size, key_token_num_stride,
+          head_num, head_dim, head_dim_v, block_size, key_token_num_stride,
           key_head_num_stride, value_token_num_stride, value_head_num_stride,
           num_blocks_stride, cache_head_num_stride, num_blocks_stride,
           cache_head_num_stride, k_inv, v_inv);
@@ -597,9 +594,9 @@ class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t> {
           const int64_t token_num_per_group = block_size;
           constexpr int64_t head_elems_per_group = amx_b_tile_n_size;
           const int64_t group_size = token_num_per_group * head_elems_per_group;
-          // For now suppose head_dim is divisible by amx_b_tile_n_size
-          static_assert(head_dim % head_elems_per_group == 0);
-          constexpr int64_t group_num = head_dim / head_elems_per_group;
+          // For now suppose head_dim_v is divisible by amx_b_tile_n_size
+          static_assert(head_dim_v % head_elems_per_group == 0);
+          constexpr int64_t group_num = head_dim_v / head_elems_per_group;
           const int64_t sub_group_idx = block_offset / token_num_per_sub_group;
           const int64_t sub_group_offset =
               block_offset % token_num_per_sub_group;

@@ -8,12 +8,12 @@ from collections.abc import Sequence
 import regex as re
 
 import vllm.envs as envs
-from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionRequest,
-)
-from vllm.entrypoints.openai.engine.protocol import (
+from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
     ExtractedToolCallInformation,
+)
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.logger import init_logger
@@ -42,8 +42,7 @@ TOOL_CALL_END = "<|tool_call_end|>"
 
 
 class Lfm2ToolParser(ToolParser):
-    """
-    Tool call parser for LiquidAI LFM2/LFM2.5 models that produce pythonic
+    """Tool call parser for LiquidAI LFM2/LFM2.5 models that produce pythonic
     tool calls wrapped in <|tool_call_start|> and <|tool_call_end|> tokens.
 
     Example model output:
@@ -103,7 +102,7 @@ class Lfm2ToolParser(ToolParser):
 
     @staticmethod
     def _restore_reserved(tool_call):
-        """Restore parameter names renamed by ``rename_reserved_kwargs``."""
+        """Restore parameter names renamed by `rename_reserved_kwargs`."""
         arguments = json.loads(tool_call.function.arguments)
         restored = restore_reserved_kwarg_names(arguments)
         if restored != arguments:
@@ -225,10 +224,7 @@ class Lfm2ToolParser(ToolParser):
                 and parsed.elts
                 and all(isinstance(e, ast.Call) for e in parsed.elts)
             ):
-                tool_calls = [
-                    handle_single_tool(e)  # type: ignore
-                    for e in parsed.elts
-                ]
+                tool_calls = [handle_single_tool(e) for e in parsed.elts]
                 if kw_renamed:
                     tool_calls = [self._restore_reserved(tc) for tc in tool_calls]
                 return ExtractedToolCallInformation(
@@ -372,10 +368,7 @@ class Lfm2ToolParser(ToolParser):
                 isinstance(e, ast.Call) for e in parsed.elts
             ):
                 raise UnexpectedAstError("Tool output must be a list of function calls")
-            tool_calls = [
-                handle_single_tool(e)  # type: ignore
-                for e in parsed.elts
-            ]
+            tool_calls = [handle_single_tool(e) for e in parsed.elts]
             if kw_renamed:
                 tool_calls = [self._restore_reserved(tc) for tc in tool_calls]
 

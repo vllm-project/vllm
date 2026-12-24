@@ -13,12 +13,8 @@ from functools import partial
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import PretrainedConfig
+from transformers import PreTrainedConfig
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
 from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
@@ -29,7 +25,7 @@ from vllm.distributed import (
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
-from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -41,13 +37,13 @@ from .utils import AutoWeightsLoader
 from .vision import is_vit_use_data_parallel, run_dp_sharded_vision_model
 
 NORM2FN = {
-    "rms_norm": RMSNorm,
-    "layer_norm": nn.LayerNorm,
+    "rms_norm": partial(RMSNorm, enforce_enable=True),
+    "layer_norm": partial(LayerNorm, enforce_enable=True),
 }
 
 
 class InternVisionEmbeddings(nn.Module):
-    def __init__(self, config: PretrainedConfig):
+    def __init__(self, config: PreTrainedConfig):
         super().__init__()
         self.config = config
         self.embed_dim = config.hidden_size
@@ -114,40 +110,12 @@ class InternVisionEmbeddings(nn.Module):
         return embeddings
 
 
-class InternVisionPatchModel(nn.Module):
-    def __init__(self, config: PretrainedConfig):
-        super().__init__()
-        self.config = config
-        self.embeddings = InternVisionEmbeddings(config)
-
-    def get_input_embeddings(self):
-        return self.embeddings
-
-    def forward(
-        self,
-        pixel_values: torch.Tensor | None = None,
-        pixel_embeds: torch.Tensor | None = None,
-    ) -> torch.FloatTensor:
-        if pixel_values is None and pixel_embeds is None:
-            raise ValueError("You have to specify pixel_values or pixel_embeds")
-
-        if pixel_embeds is not None:
-            hidden_states = pixel_embeds
-        elif pixel_values is not None:
-            if pixel_values.ndim == 4:
-                hidden_states = self.embeddings(pixel_values)
-            else:
-                raise ValueError(f"wrong pixel_values size: {pixel_values.shape}")
-
-        return hidden_states
-
-
 class InternParallelAttention(nn.Module):
-    """Multi-headed attention from 'Attention Is All You Need' paper"""
+    """Multi-headed attention from 'Attention Is All You Need' paper."""
 
     def __init__(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
         *,
         num_dummy_heads: int = 0,
@@ -200,11 +168,13 @@ class InternParallelAttention(nn.Module):
                 self.dummy_dim,
                 eps=config.layer_norm_eps,
                 var_hidden_size=self.embed_dim,
+                enforce_enable=True,
             )
             self.k_norm = RMSNorm(
                 self.dummy_dim,
                 eps=config.layer_norm_eps,
                 var_hidden_size=self.embed_dim,
+                enforce_enable=True,
             )
 
         self.proj = RowParallelLinear(
@@ -250,7 +220,7 @@ class InternParallelAttention(nn.Module):
 class InternMLP(nn.Module):
     def __init__(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
@@ -284,15 +254,10 @@ class InternMLP(nn.Module):
         return hidden_states
 
 
-@support_torch_compile(
-    dynamic_arg_dims={"hidden_states": 0},
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class InternVisionEncoderLayer(nn.Module):
     def __init__(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
         *,
         num_dummy_heads: int = 0,
@@ -325,7 +290,7 @@ class InternVisionEncoderLayer(nn.Module):
 
     def _init_attn(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         quant_config: QuantizationConfig | None,
         *,
         num_dummy_heads: int,
@@ -341,18 +306,35 @@ class InternVisionEncoderLayer(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        residual_scale: torch.Tensor | None = None,
     ):
-        hidden_states = hidden_states + self.attn(self.norm1(hidden_states)) * self.ls1
+        if residual is None:
+            residual = hidden_states
+            normed = self.norm1(hidden_states)
+        elif isinstance(self.norm1, LayerNorm):
+            normed, residual = self.norm1(
+                hidden_states, residual=residual, scale=residual_scale
+            )
+        else:
+            if residual_scale is not None:
+                hidden_states = hidden_states * residual_scale
+            normed, residual = self.norm1(hidden_states, residual=residual)
 
-        hidden_states = hidden_states + self.mlp(self.norm2(hidden_states)) * self.ls2
+        attn_out = self.attn(normed)
+        if isinstance(self.norm2, LayerNorm):
+            normed, residual = self.norm2(attn_out, residual=residual, scale=self.ls1)
+        else:
+            normed, residual = self.norm2(attn_out * self.ls1, residual=residual)
 
-        return hidden_states
+        mlp_out = self.mlp(normed)
+        return mlp_out, residual, self.ls2
 
 
 class InternVisionEncoder(nn.Module):
     def __init__(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
         *,
         num_hidden_layers_override: int | None = None,
@@ -384,9 +366,14 @@ class InternVisionEncoder(nn.Module):
 
     def forward(self, inputs_embeds: torch.Tensor):
         hidden_states = inputs_embeds
+        residual: torch.Tensor | None = None
+        residual_scale: torch.Tensor | None = None
         for encoder_layer in self.layers:
-            hidden_states = encoder_layer(hidden_states)
-
+            hidden_states, residual, residual_scale = encoder_layer(
+                hidden_states, residual=residual, residual_scale=residual_scale
+            )
+        if residual is not None:
+            hidden_states = residual + hidden_states * residual_scale
         return hidden_states
 
 
@@ -397,7 +384,7 @@ class InternVisionModel(nn.Module):
 
     def __init__(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
         *,
         num_hidden_layers_override: int | None = None,

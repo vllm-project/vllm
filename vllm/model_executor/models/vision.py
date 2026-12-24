@@ -4,32 +4,35 @@
 import itertools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable
-from typing import Final, Generic, Literal, Protocol, TypeAlias, TypeVar
+from collections.abc import Callable, Sequence
+from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
 
 import torch
-import torch.nn as nn
-from transformers import PretrainedConfig
+import torch.nn.functional as F
+from transformers import PreTrainedConfig
 
-from vllm.config import ModelConfig, MultiModalConfig, get_current_vllm_config_or_none
+from vllm.config import MultiModalConfig, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.transformers_utils.processor import get_processor, get_processor_config
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 logger = init_logger(__name__)
 
-_C = TypeVar("_C", bound=PretrainedConfig)
+_C = TypeVar("_C", bound=PreTrainedConfig)
+_C_co = TypeVar("_C_co", bound=PreTrainedConfig, covariant=True)
 
 
-class _RootConfig(Protocol[_C]):
-    vision_config: _C
+class _RootConfig(Protocol[_C_co]):
+    @property
+    def vision_config(self) -> _C_co: ...
 
 
 class VisionEncoderInfo(ABC, Generic[_C]):
@@ -62,7 +65,8 @@ class VisionEncoderInfo(ABC, Generic[_C]):
 
 
 class VisionLanguageConfig(Protocol):
-    vision_config: Final[PretrainedConfig]
+    @property
+    def vision_config(self) -> PreTrainedConfig: ...
 
 
 def get_vision_encoder_info(hf_config: VisionLanguageConfig) -> VisionEncoderInfo:
@@ -88,9 +92,7 @@ def _get_vit_attn_backend(
     *,
     attn_backend_override: AttentionBackendEnum | None = None,
 ) -> AttentionBackendEnum:
-    """
-    Get the available attention backend for Vision Transformer.
-    """
+    """Get the available attention backend for Vision Transformer."""
     return current_platform.get_vit_attn_backend(
         head_size,
         dtype,
@@ -102,9 +104,7 @@ def get_vit_attn_backend(
     head_size: int,
     dtype: torch.dtype,
 ) -> AttentionBackendEnum:
-    """
-    Get the attention backend for Vision Transformer.
-    """
+    """Get the attention backend for Vision Transformer."""
     mm_cfg = get_multimodal_config()
     attn_backend_override = (
         mm_cfg.mm_encoder_attn_backend if mm_cfg is not None else None
@@ -117,9 +117,9 @@ def get_vit_attn_backend(
 
 
 def get_multimodal_config() -> MultiModalConfig | None:
-    """Return the current ``MultiModalConfig``, or ``None`` when no engine
+    """Return the current `MultiModalConfig`, or `None` when no engine
     config context is active (e.g., during unit tests) or when the current
-    ``model_config`` does not carry a ``multimodal_config`` (e.g., minimal
+    `model_config` does not carry a `multimodal_config` (e.g., minimal
     stubs used in tests)."""
     vllm_config = get_current_vllm_config_or_none()
     if vllm_config is None or vllm_config.model_config is None:
@@ -129,10 +129,10 @@ def get_multimodal_config() -> MultiModalConfig | None:
 
 def get_fp8_padded_hidden_size(num_heads: int, head_dim: int) -> int | None:
     """Return the padded hidden size for FP8 ViT encoder attention, or
-    ``None`` when FP8 is not enabled.
+    `None` when FP8 is not enabled.
 
-    cuDNN FP8 prefill attention requires ``head_dim`` to be a multiple of
-    16. For non-aligned ``head_dim`` (e.g. 72), Q/K/V are padded to the
+    cuDNN FP8 prefill attention requires `head_dim` to be a multiple of
+    16. For non-aligned `head_dim` (e.g. 72), Q/K/V are padded to the
     nearest multiple of 16.
     """
     mm_cfg = get_multimodal_config()
@@ -142,9 +142,7 @@ def get_fp8_padded_hidden_size(num_heads: int, head_dim: int) -> int | None:
 
 
 def is_vit_use_data_parallel(num_heads: int | None = None) -> bool:
-    """
-    Get the tensor parallel type for Vision Transformer.
-    """
+    """Get the tensor parallel type for Vision Transformer."""
     mm_cfg = get_multimodal_config()
     can_split = (
         num_heads % get_tensor_model_parallel_world_size() == 0
@@ -235,6 +233,7 @@ def resolve_visual_encoder_outputs(
             concatenated with the other select_layers along the last dimension.
         feature_select_strategy: Defines how to select the hidden states
             from each layer.
+
     """
     if select_layers is None:
         if not isinstance(encoder_outputs, torch.Tensor):
@@ -302,10 +301,11 @@ def run_dp_sharded_vision_model(
     Args:
         image_input (torch.Tensor): Image input tensor.
         vision_model (torch.nn.Module): Vision model.
+
     Returns:
         torch.Tensor: Output image embeddings
-    """
 
+    """
     num_chunks = image_input.shape[0]
     mp_world_size = get_tensor_model_parallel_world_size()
     num_chunks_per_rank = (num_chunks + mp_world_size - 1) // mp_world_size
@@ -325,12 +325,63 @@ def run_dp_sharded_vision_model(
     return vision_embeddings
 
 
+def run_dp_sharded_vision_items(
+    encode: Callable[[list[torch.Tensor]], Sequence[torch.Tensor]],
+    items: list[torch.Tensor],
+    item_num_tokens: list[int],
+    hidden_size: int,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, ...]:
+    """Run `encode` on variable-size items, split across TP ranks.
+
+    Items are assigned to ranks by `item_num_tokens` with
+    `get_load_balance_assignment`. Each rank encodes its share and pads it to
+    the largest share, the outputs are gathered once, and they are returned in
+    input order.
+
+    Args:
+        encode: Encodes a list of items into one output tensor per item.
+        items: The items to encode, identical on every rank.
+        item_num_tokens: Number of output rows of each item.
+        hidden_size: Width of the output rows.
+        dtype: Dtype of the outputs.
+
+    Returns:
+        One output tensor per item, in input order.
+
+    """
+    tp_size = get_tensor_model_parallel_world_size()
+    if tp_size == 1:
+        return tuple(encode(items))
+    item_order, items_per_rank, tokens_per_rank = get_load_balance_assignment(
+        item_num_tokens, tp_size
+    )
+    rank_starts = [0, *itertools.accumulate(items_per_rank)]
+    rank = get_tensor_model_parallel_rank()
+    local_idxs = item_order[rank_starts[rank] : rank_starts[rank + 1]]
+
+    max_tokens = max(tokens_per_rank)
+    encoded = encode([items[i] for i in local_idxs]) if local_idxs else ()
+    padding = torch.empty(
+        (max_tokens - tokens_per_rank[rank], hidden_size),
+        dtype=dtype,
+        device=get_tp_group().device,
+    )
+    gathered = tensor_model_parallel_all_gather(torch.cat([*encoded, padding]), dim=0)
+    compact = torch.cat(
+        [gathered[r * max_tokens :][: tokens_per_rank[r]] for r in range(tp_size)]
+    )
+    outputs = dict(
+        zip(item_order, compact.split([item_num_tokens[i] for i in item_order]))
+    )
+    return tuple(outputs[i] for i in range(len(items)))
+
+
 def get_load_balance_assignment(
     sizes: list[int],
     num_gpus: int = 2,
 ) -> tuple[list[int], list[int], list[int]]:
-    """
-    Generate load balancing assignment and metadata
+    """Generate load balancing assignment and metadata
     for distributing data across GPUs.
     The load is determined by the total image sizes,
     not the number of images.
@@ -354,7 +405,6 @@ def get_load_balance_assignment(
         ```
 
     """
-
     n_samples = len(sizes)
 
     # Handle edge cases
@@ -414,6 +464,7 @@ def run_dp_sharded_mrope_vision_model(
                    Different rope types have different dimension to do ViT.
                    "rope_3d" for 3D rope (e.g., Qwen2.5-VL)
                    "rope_2d" for 2D rope (e.g., Kimi-VL)
+
     Returns:
         torch.Tensor: Output image embeddings
 
@@ -480,12 +531,38 @@ def run_dp_sharded_mrope_vision_model(
             vision_model.spatial_merge_size * vision_model.spatial_merge_size
         )
 
+    # rope_2d towers pool frames in the patch merger, so t adds no output rows.
+    if rope_type == "rope_2d":
+        patches_per_output_image = [
+            math.prod(grid_thw[-2:]) // embed_dim_reduction_factor
+            for grid_thw in grid_thw_list
+        ]
+    else:
+        patches_per_output_image = [
+            patch_size // embed_dim_reduction_factor for patch_size in patches_per_image
+        ]
+    output_len_per_rank = [
+        sum(
+            patches_per_output_image[i]
+            for i in image_to_tp_rank[
+                cum_gpu_sample_counts[rank] : cum_gpu_sample_counts[rank + 1]
+            ]
+        )
+        for rank in range(tp_size)
+    ]
+
     # Find the max length across all ranks
     # The output embedding of every DP rank has to be
     # padded to this length for tensor_model_parallel_all_gather
     # to work
-    max_len_per_rank = max(grouped_pixel_values_len) // embed_dim_reduction_factor
+    max_len_per_rank = max(output_len_per_rank)
     local_grid_thw_list = [grid_thw_list[i] for i in image_idxs_local]
+    # Ranks without images all-gather placeholders of this dtype, so it must
+    # match the output dtype of ranks with images; the first parameter's dtype
+    # can differ (e.g. an fp32 patch embedding in a bf16 tower).
+    embed_dtype = (
+        getattr(vision_model, "dtype", None) or next(vision_model.parameters()).dtype
+    )
 
     # Run the vision model on the local pixel_values_local
     if rope_type == "rope_2d":
@@ -500,7 +577,7 @@ def run_dp_sharded_mrope_vision_model(
             image_embeds_local = torch.empty(
                 (0, embed_dim_reduction_factor, out_dim),
                 device=pixel_values.device,
-                dtype=pixel_values.dtype,
+                dtype=embed_dtype,
             )
     else:
         if pixel_values_local.shape[0] > 0:
@@ -510,7 +587,7 @@ def run_dp_sharded_mrope_vision_model(
             image_embeds_local = torch.empty(
                 (0, vision_model.out_hidden_size),
                 device=pixel_values.device,
-                dtype=pixel_values.dtype,
+                dtype=embed_dtype,
             )
 
     # Pad the output based on max_len_per_rank
@@ -545,14 +622,8 @@ def run_dp_sharded_mrope_vision_model(
     rank_embeddings = list[torch.Tensor]()
     for rank in range(tp_size):
         start_idx = rank * max_len_per_rank
-        end_idx = start_idx + (
-            grouped_pixel_values_len[rank] // embed_dim_reduction_factor
-        )
+        end_idx = start_idx + output_len_per_rank[rank]
         rank_embeddings.append(gathered_embeds[start_idx:end_idx])
-
-    patches_per_output_image = [
-        (patch_size // embed_dim_reduction_factor) for patch_size in patches_per_image
-    ]
 
     # Reconstruct embeddings in the original order
     original_order_embeddings = [None] * len(grid_thw_list)
@@ -584,150 +655,225 @@ def run_dp_sharded_mrope_vision_model(
     return out_embeddings
 
 
-class FusedInputNorm(nn.Module):
-    """
-    Module that applies rescaling and normalization to input images.
-    Equivalent to: output = (input * rescale_factor - mean) / std
-    """
+# ---------------------------------------------------------------------------
+# Triton kernel: fused bilinear position-embedding interpolation
+# ---------------------------------------------------------------------------
+# Replaces many small eager-mode CUDA kernels with a single launch.
+# The spatial-merge reorder is baked into the index math so the output
+# is ready to be added to the patch embeddings directly.
+# ---------------------------------------------------------------------------
 
-    def __init__(
-        self,
-        image_mean: list[float],
-        image_std: list[float],
-        rescale_factor: float,
-        channel: int = 3,
-        dtype: torch.dtype = torch.float32,
+if HAS_TRITON:
+
+    @triton.jit
+    def _bilinear_pos_embed_kernel(
+        embed_ptr,
+        output_ptr,
+        H,
+        W,
+        h_scale,
+        w_scale,
+        NUM_GRID: tl.constexpr,
+        M_SIZE: tl.constexpr,
+        HIDDEN_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
     ):
-        super().__init__()
+        """Fused bilinear pos-embed interpolation with spatial-merge reorder."""
+        pid = tl.program_id(0)
+        total_spatial = H * W
+        spatial_idx = pid % total_spatial
 
-        self.channel = channel
+        num_blocks_w = W // M_SIZE
+        block_idx = spatial_idx // (M_SIZE * M_SIZE)
+        local_idx = spatial_idx % (M_SIZE * M_SIZE)
+        br = block_idx // num_blocks_w
+        bc = block_idx % num_blocks_w
+        lr = local_idx // M_SIZE
+        lc = local_idx % M_SIZE
+        row = br * M_SIZE + lr
+        col = bc * M_SIZE + lc
 
-        # Model construction can set the accelerator as PyTorch's default
-        # device. Determine whether the normalization is an identity on CPU
-        # so torch.allclose does not introduce a device synchronization while
-        # the model is being initialized. The actual buffers below still use
-        # the caller's default device.
-        image_mean_cpu = torch.tensor(image_mean, dtype=dtype, device="cpu") * (
-            1.0 / rescale_factor
+        h_frac = row.to(tl.float32) * h_scale
+        w_frac = col.to(tl.float32) * w_scale
+
+        hf = tl.math.floor(h_frac).to(tl.int32)
+        wf = tl.math.floor(w_frac).to(tl.int32)
+        hc = tl.minimum(hf + 1, NUM_GRID - 1)
+        wc = tl.minimum(wf + 1, NUM_GRID - 1)
+
+        dh = h_frac - hf.to(tl.float32)
+        dw = w_frac - wf.to(tl.float32)
+        w11 = dh * dw
+        w10 = dh - w11
+        w01 = dw - w11
+        w00 = 1.0 - dh - w01
+
+        off00 = (hf * NUM_GRID + wf) * HIDDEN_DIM
+        off01 = (hf * NUM_GRID + wc) * HIDDEN_DIM
+        off10 = (hc * NUM_GRID + wf) * HIDDEN_DIM
+        off11 = (hc * NUM_GRID + wc) * HIDDEN_DIM
+        out_off = pid * HIDDEN_DIM
+
+        # Cast weights to output dtype so the multiply-accumulate stays
+        # in the same precision as the native PyTorch implementation.
+        out_dtype = output_ptr.dtype.element_ty
+        w00_c = w00.to(out_dtype)
+        w01_c = w01.to(out_dtype)
+        w10_c = w10.to(out_dtype)
+        w11_c = w11.to(out_dtype)
+
+        for d in tl.range(0, HIDDEN_DIM, BLOCK_D):
+            cols = d + tl.arange(0, BLOCK_D)
+            mask = cols < HIDDEN_DIM
+
+            e00 = tl.load(embed_ptr + off00 + cols, mask=mask)
+            e01 = tl.load(embed_ptr + off01 + cols, mask=mask)
+            e10 = tl.load(embed_ptr + off10 + cols, mask=mask)
+            e11 = tl.load(embed_ptr + off11 + cols, mask=mask)
+
+            val = w00_c * e00 + w01_c * e01 + w10_c * e10 + w11_c * e11
+
+            tl.store(output_ptr + out_off + cols, val, mask=mask)
+
+    def triton_pos_embed_interpolate(
+        embed_weight: torch.Tensor,
+        t: int,
+        h: int,
+        w: int,
+        num_grid_per_side: int,
+        m_size: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Launch the fused Triton kernel for one (t,h,w) grid.
+
+        Returns a tensor of shape `(t * h * w, hidden_dim)` with the
+        bilinearly-interpolated position embeddings in spatial-merge order.
+        """
+        assert h % m_size == 0 and w % m_size == 0, (
+            f"h={h} and w={w} must be divisible by m_size={m_size}"
         )
-        image_std_cpu = torch.tensor(image_std, dtype=dtype, device="cpu") * (
-            1.0 / rescale_factor
-        )
-        weight_cpu = 1.0 / image_std_cpu
-        bias_cpu = -image_mean_cpu / image_std_cpu
-        self.is_identity = bool(
-            torch.allclose(weight_cpu, torch.ones_like(weight_cpu))
-            and torch.allclose(bias_cpu, torch.zeros_like(bias_cpu))
-        )
-
-        if not self.is_identity:
-            image_mean_tensor = torch.tensor(image_mean, dtype=dtype) * (
-                1.0 / rescale_factor
-            )
-            image_std_tensor = torch.tensor(image_std, dtype=dtype) * (
-                1.0 / rescale_factor
-            )
-            weight = 1.0 / image_std_tensor
-            bias = -image_mean_tensor / image_std_tensor
-            self.register_buffer("weight", weight)
-            self.register_buffer("bias", bias)
-        else:
-            self.register_buffer("weight", None)
-            self.register_buffer("bias", None)
-
-    @property
-    def dtype(self) -> torch.dtype:
-        return self.weight.dtype
-
-    @classmethod
-    def identity(
-        cls, channel: int = 3, dtype: torch.dtype = torch.float32
-    ) -> "FusedInputNorm":
-        return cls(
-            image_mean=[0.0, 0.0, 0.0],
-            image_std=[1.0, 1.0, 1.0],
-            rescale_factor=1.0,
-            channel=channel,
+        hidden_dim = embed_weight.shape[1]
+        total_out = t * h * w
+        output = torch.empty(
+            total_out,
+            hidden_dim,
+            device=embed_weight.device,
             dtype=dtype,
         )
 
-    @classmethod
-    def from_model_config(cls, model_config: "ModelConfig") -> nn.Module:
-        if not model_config.multimodal_config.mm_device_do_normalize:
-            return cls.identity()
+        h_scale = float(num_grid_per_side - 1) / float(h - 1) if h > 1 else 0.0
+        w_scale = float(num_grid_per_side - 1) / float(w - 1) if w > 1 else 0.0
 
-        model = model_config.model
-        revision = model_config.revision
+        BLOCK_D = triton.next_power_of_2(hidden_dim)
 
-        # Try to read parameters from the processor config
-        config = get_processor_config(model, revision=revision)
-        do_rescale = config.get("do_rescale", None)
-        do_normalize = config.get("do_normalize", None)
-        image_mean = config.get("image_mean", None)
-        image_std = config.get("image_std", None)
-        rescale_factor = config.get("rescale_factor", None)
-
-        # Fallback to the image_processor object if any parameter is missing
-        if None in [do_rescale, do_normalize, image_mean, image_std, rescale_factor]:
-            image_processor = get_processor(model, revision=revision).image_processor
-
-            if do_rescale is None:
-                do_rescale = getattr(image_processor, "do_rescale", None)
-            if do_normalize is None:
-                do_normalize = getattr(image_processor, "do_normalize", None)
-            if image_mean is None:
-                image_mean = getattr(image_processor, "image_mean", None)
-            if image_std is None:
-                image_std = getattr(image_processor, "image_std", None)
-            if rescale_factor is None:
-                rescale_factor = getattr(image_processor, "rescale_factor", None)
-
-        # Apply defaults based on flags
-        if not do_rescale:
-            rescale_factor = 1.0
-        if not do_normalize:
-            image_mean = [0.0, 0.0, 0.0]
-            image_std = [1.0, 1.0, 1.0]
-
-        # Ensure all required parameters are resolved
-        assert None not in [
-            do_rescale,
-            do_normalize,
-            image_mean,
-            image_std,
-            rescale_factor,
-        ], "Some normalization parameters are still None after resolution."
-
-        # If no processing is needed, return an identity module
-        if not do_rescale and not do_normalize:
-            return cls.identity()
-
-        return cls(
-            image_mean=image_mean, image_std=image_std, rescale_factor=rescale_factor
+        _bilinear_pos_embed_kernel[(total_out,)](
+            embed_weight,
+            output,
+            h,
+            w,
+            h_scale,
+            w_scale,
+            num_grid_per_side,
+            m_size,
+            hidden_dim,
+            BLOCK_D,
         )
+        return output
 
-    def forward(
-        self,
-        grid_thw: torch.Tensor,
-        visual_dtype: torch.dtype,
-    ) -> torch.Tensor:
-        if self.is_identity:
-            return grid_thw.to(visual_dtype)
 
-        assert grid_thw.ndim == 2
-        patches, size = grid_thw.shape
-        patch_size = size // self.channel
+def pos_embed_interpolate_native(
+    embed_weight: torch.Tensor,
+    t: int,
+    h: int,
+    w: int,
+    num_grid_per_side: int,
+    m_size: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Eager PyTorch bilinear position-embedding interpolation.
 
-        # Apply the per-channel affine transform directly instead of via
-        # F.batch_norm. batch_norm dispatches to cuDNN, whose batch-norm
-        # kernels cap the batch dimension near the CUDA grid limit (~65535);
-        # here that dimension is the number of patches, which grows unbounded
-        # with image resolution and batch size and overflows the cap on large
-        # image-heavy requests (CUDNN_STATUS_INTERNAL_ERROR). The plain
-        # broadcasted multiply-add is numerically identical and has no such
-        # limit.
-        x = grid_thw.to(self.dtype).view(patches, self.channel, patch_size)
-        x = x * self.weight.view(1, self.channel, 1) + self.bias.view(
-            1, self.channel, 1
+    Returns a tensor of shape `(t * h * w, hidden_dim)` with the
+    bilinearly-interpolated position embeddings in spatial-merge order.
+    """
+    assert h % m_size == 0 and w % m_size == 0, (
+        f"h={h} and w={w} must be divisible by m_size={m_size}"
+    )
+    hidden_dim = embed_weight.shape[1]
+    device = embed_weight.device
+
+    h_idxs = torch.linspace(
+        0,
+        num_grid_per_side - 1,
+        h,
+        dtype=torch.float32,
+        device=device,
+    )
+    w_idxs = torch.linspace(
+        0,
+        num_grid_per_side - 1,
+        w,
+        dtype=torch.float32,
+        device=device,
+    )
+
+    h_floor = h_idxs.to(torch.long)
+    w_floor = w_idxs.to(torch.long)
+    h_ceil = torch.clamp(h_floor + 1, max=num_grid_per_side - 1)
+    w_ceil = torch.clamp(w_floor + 1, max=num_grid_per_side - 1)
+
+    dh = h_idxs - h_floor
+    dw = w_idxs - w_floor
+
+    dh_grid, dw_grid = torch.meshgrid(dh, dw, indexing="ij")
+    h_floor_grid, w_floor_grid = torch.meshgrid(h_floor, w_floor, indexing="ij")
+    h_ceil_grid, w_ceil_grid = torch.meshgrid(h_ceil, w_ceil, indexing="ij")
+
+    w11 = dh_grid * dw_grid
+    w10 = dh_grid - w11
+    w01 = dw_grid - w11
+    w00 = 1 - dh_grid - w01
+
+    h_grid = torch.stack([h_floor_grid, h_floor_grid, h_ceil_grid, h_ceil_grid])
+    w_grid = torch.stack([w_floor_grid, w_ceil_grid, w_floor_grid, w_ceil_grid])
+    h_grid_idx = h_grid * num_grid_per_side
+
+    indices = (h_grid_idx + w_grid).reshape(4, -1)
+    weights = torch.stack([w00, w01, w10, w11], dim=0).reshape(4, -1, 1)
+    weights = weights.to(dtype=dtype)
+
+    embeds = embed_weight[indices]
+    embeds *= weights
+    combined = embeds.sum(dim=0)
+
+    combined = combined.reshape(h // m_size, m_size, w // m_size, m_size, hidden_dim)
+    combined = combined.permute(0, 2, 1, 3, 4).reshape(1, -1, hidden_dim)
+    repeated = combined.expand(t, -1, -1).reshape(-1, hidden_dim)
+    return repeated.to(dtype=dtype)
+
+
+def interpolate_cls_abs_pos(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tensor:
+    """Bicubic-interpolate 2-D patch embeddings while keeping a leading CLS token."""
+    dim = abs_pos.size(-1)
+    abs_pos_new = abs_pos.squeeze(0)
+    cls_token, old_pos_embed = abs_pos_new[:1], abs_pos_new[1:]
+    src_size = int(math.sqrt(abs_pos_new.shape[0] - 1))
+    old_pos_embed = (
+        old_pos_embed.view(1, src_size, src_size, dim)
+        .permute(0, 3, 1, 2)
+        .contiguous()
+        .to(torch.float32)
+    )
+    new_pos_embed = (
+        F.interpolate(
+            old_pos_embed,
+            size=(tgt_grid, tgt_grid),
+            mode="bicubic",
+            antialias=True,
+            align_corners=False,
         )
-        return x.view(patches, size).to(visual_dtype)
+        .to(abs_pos.dtype)
+        .permute(0, 2, 3, 1)
+        .reshape(tgt_grid * tgt_grid, dim)
+    )
+    vision_pos_embed = torch.cat([cls_token, new_pos_embed], dim=0)
+    return vision_pos_embed.view(1, tgt_grid * tgt_grid + 1, dim)

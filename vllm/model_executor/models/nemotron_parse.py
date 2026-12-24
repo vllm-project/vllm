@@ -8,24 +8,27 @@
 # https://github.com/vllm-project/vllm/blob/v0.10.2/vllm/model_executor/models/bart.py
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import Annotated, Any, Literal, cast
 
+import numpy as np
 import torch
 import torch.nn as nn
 from einops import rearrange
+from PIL import Image
 from transformers import (
     BartConfig,
     BatchFeature,
-    PretrainedConfig,
+    PreTrainedConfig,
 )
 
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.lora import LoRAConfig
-from vllm.config.multimodal import BaseDummyOptions
+from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_fn
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -36,9 +39,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
 )
-from vllm.model_executor.models.radio import RadioModel
+from vllm.model_executor.models.radio import RadioModel, radio_config_from_args
+from vllm.model_executor.models.utils import StageMissingLayer
 from vllm.model_executor.models.whisper import WhisperAttention, WhisperCrossAttention
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
@@ -54,16 +59,22 @@ from vllm.multimodal.processing import (
     PromptUpdate,
 )
 from vllm.renderers import TokenizeParams
-from vllm.transformers_utils.configs.radio import RadioConfig
+from vllm.utils.math_utils import cdiv
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 logger = init_logger(__name__)
 
 
 class BartScaledWordEmbedding(VocabParallelEmbedding):
-    """
-    This module overrides VocabParallelEmbedding's
+    """This module overrides VocabParallelEmbedding's
     forward by multiplying with embeddings scale.
     """
 
@@ -138,12 +149,13 @@ class BartDecoderLayer(nn.Module):
         decoder_hidden_states: torch.Tensor,
         encoder_hidden_states: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        r"""
-        Args:
+        r"""Args:
             decoder_hidden_states: torch.Tensor of *decoder* input embeddings.
             encoder_hidden_states: torch.Tensor of *encoder* input embeddings.
+
         Returns:
             Decoder layer output torch.Tensor
+
         """
         residual = decoder_hidden_states
 
@@ -218,12 +230,13 @@ class MBartDecoderLayer(BartDecoderLayer):
 
 
 class MBartDecoderNoPos(nn.Module):
-    """
-    Transformer decoder consisting of *config.decoder_layers* layers.
+    """Transformer decoder consisting of *config.decoder_layers* layers.
     Each layer is a [`BartDecoderLayer`]
+
     Args:
         config: BartConfig
         embed_tokens (nn.Embedding): output embedding
+
     """
 
     def __init__(
@@ -274,13 +287,13 @@ class MBartDecoderNoPos(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        r"""
-        Args:
+        r"""Args:
             decoder_input_ids: Indices of *decoder* input sequence tokens in the
                 vocabulary. Padding will be ignored by default should you provide it.
             encoder_hidden_states: Tensor of encoder output embeddings
         Returns:
             Decoder output torch.Tensor
+
         """
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(decoder_input_ids)
@@ -339,16 +352,21 @@ class MBartDecoderNoPos(nn.Module):
 
 
 class NemotronParsePixelInputs(TensorSchema):
-    """
-    Dimensions:
-        - b: Batch size
-        - c: Number of channels (3)
-        - h: Height
-        - w: Width
+    """Dimensions:
+    - b: Batch size
+    - c: Number of channels (3)
+    - h: Height
+    - w: Width
     """
 
     type: Literal["pixel_values"]
     data: Annotated[torch.Tensor, TensorShape("b", 3, "h", "w")]
+
+
+def _get_num_image_tokens(config: PreTrainedConfig) -> int:
+    h, w = config.image_size
+    patch_size = config.encoder.patch_size
+    return (h // patch_size) * ((w // patch_size) // 4) + 1
 
 
 class NemotronParseProcessingInfo(BaseProcessingInfo):
@@ -363,11 +381,7 @@ class NemotronParseProcessingInfo(BaseProcessingInfo):
         return {"image": 1}
 
     def get_num_image_tokens(self) -> int:
-        config = self.get_hf_config()
-        final_size = config.image_size
-        patch_size = config.encoder.patch_size
-
-        return (final_size[0] // patch_size) * ((final_size[1] // patch_size) // 4) + 1
+        return _get_num_image_tokens(self.get_hf_config())
 
     def get_mm_max_tokens_per_item(
         self,
@@ -388,7 +402,7 @@ class NemotronParseDummyInputsBuilder(
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions],
+        mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
         num_images = mm_counts.get("image", 0)
 
@@ -401,6 +415,56 @@ class NemotronParseDummyInputsBuilder(
         }
 
 
+def _to_pil_image(image: object) -> Image.Image:
+    """Convert a `uint8` array/tensor image item to PIL, since the checkpoint's
+    image processor calls `.convert("RGB")` on every input."""
+    if isinstance(image, Image.Image):
+        return image
+
+    array = image.numpy() if isinstance(image, torch.Tensor) else np.asarray(image)
+    if array.dtype != np.uint8 or array.ndim != 3:
+        raise ValueError(
+            "Nemotron-Parse expects image arrays/tensors to be 3-D uint8, "
+            f"got {array.dtype} {array.shape}"
+        )
+    # Same layout heuristic as `ImageProcessorItems.get_image_size`.
+    if array.shape[-1] not in (1, 3, 4):
+        array = array.transpose(1, 2, 0)
+    if array.shape[-1] == 1:
+        array = array[..., 0]
+
+    return Image.fromarray(np.ascontiguousarray(array))
+
+
+def _build_uint8_canvas(
+    image_processor: Any, images: Sequence[Image.Image]
+) -> torch.Tensor:
+    """Reproduce the image processor's pipeline up to, but excluding, its
+    `ToTensor` rescale, yielding the padded `uint8` canvas as `(N, 3, H, W)`.
+
+    Raises `AttributeError`/`TypeError` if the checkpoint's remote code does
+    not expose that pipeline.
+    """
+    resize = image_processor._resize_with_aspect_ratio
+    pad = image_processor._pad_to_size
+    # v1.x pads with albumentations, 2.0 sets `transform` to None and pads
+    # with `_pad_to_size`; mirror `preprocess` and pick the same branch.
+    transform = image_processor.transform
+
+    canvases = []
+    for image in images:
+        array = np.asarray(image.convert("RGB"))
+        array = resize(array)
+        array = transform(image=array)["image"] if transform is not None else pad(array)
+        if array.dtype != np.uint8 or array.ndim != 3 or array.shape[2] != 3:
+            raise TypeError(
+                f"expected a uint8 HWC canvas, got {array.dtype} {array.shape}"
+            )
+        canvases.append(torch.from_numpy(np.ascontiguousarray(array)).permute(2, 0, 1))
+
+    return torch.stack(canvases)
+
+
 class NemotronParseMultiModalProcessor(
     EncDecMultiModalProcessor[NemotronParseProcessingInfo]
 ):
@@ -410,6 +474,35 @@ class NemotronParseMultiModalProcessor(
         mm_items: MultiModalDataItems,
     ) -> list[int]:
         return [0]
+
+    def _call_hf_processor(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        images = [_to_pil_image(i) for i in cast(list, hf_data.get("images") or [])]
+        if images:
+            hf_data = {**hf_data, "images": images}
+
+        # The checkpoint ships its image processor as remote code, and its
+        # `preprocess` ignores `do_rescale`/`do_normalize`: it always runs
+        # `ToTensor` and normalises from `self.do_normalize`. Build the uint8
+        # canvas here so the device-side norm is not applied on top.
+        mm_config = self.info.ctx.model_config.get_multimodal_config()
+        if images and set(hf_data) == {"images"} and mm_config.mm_device_do_normalize:
+            image_processor = self.info.get_hf_processor().image_processor
+            try:
+                pixel_values = _build_uint8_canvas(image_processor, images)
+            except (AttributeError, TypeError) as exc:
+                raise RuntimeError(
+                    f"{type(image_processor).__name__} does not expose the "
+                    f"expected pre-rescale pipeline ({exc}), so the uint8 canvas "
+                    "that mm_device_do_normalize requires cannot be built. Pass "
+                    "--no-mm-device-do-normalize to normalise on the host instead."
+                ) from exc
+            return BatchFeature({"pixel_values": pixel_values})
+
+        return super()._call_hf_processor(hf_data, hf_kwargs)
 
     def _get_mm_fields_config(
         self,
@@ -440,7 +533,7 @@ class RadioWithNeck(nn.Module):
 
     def __init__(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
@@ -480,21 +573,16 @@ class RadioWithNeck(nn.Module):
 
     def get_vit_model_from_radio_config(
         self,
-        hf_config: PretrainedConfig,
+        hf_config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
     ) -> RadioModel:
-        hf_config_vision = hf_config.encoder
-        model_name = hf_config_vision.args.get("model")
-        if model_name is None:
-            raise ValueError(f"Unsupported vit model type: {model_name}")
+        radio_config = radio_config_from_args(hf_config.encoder.args)
 
-        radio_config = RadioConfig(
-            model_name=model_name,
-            image_size=hf_config.image_size,
-            **hf_config_vision.args,
+        return RadioModel(
+            config=radio_config,
+            quant_config=quant_config,
+            image_size=tuple(hf_config.image_size),
         )
-
-        return RadioModel(config=radio_config, quant_config=quant_config)
 
     def forward(self, pixel_values: torch.Tensor, **kwargs) -> torch.Tensor:
         summary, feature = self.model_encoder(pixel_values)
@@ -541,7 +629,13 @@ class RadioWithNeck(nn.Module):
     info=NemotronParseProcessingInfo,
     dummy_inputs=NemotronParseDummyInputsBuilder,
 )
-class NemotronParseForConditionalGeneration(nn.Module, SupportsMultiModal):
+class NemotronParseForConditionalGeneration(
+    nn.Module,
+    SupportsMultiModal,
+    SupportsEncoderCudaGraph,
+):
+    supports_mm_device_do_normalize = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -550,6 +644,7 @@ class NemotronParseForConditionalGeneration(nn.Module, SupportsMultiModal):
         self.vision_config = config.encoder
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
+        self.input_norm = build_mm_input_norm(vllm_config.model_config)
 
         with self._mark_tower_model(vllm_config, "image"):
             self.encoder = RadioWithNeck(
@@ -568,6 +663,15 @@ class NemotronParseForConditionalGeneration(nn.Module, SupportsMultiModal):
         self.lm_head = ParallelLMHead(
             config.decoder.vocab_size, config.decoder.d_model, quant_config=quant_config
         )
+        # Some checkpoints (e.g. compact exports) tie the output head to the
+        # decoder's input embeddings instead of materializing a separate
+        # lm_head.weight tensor.
+        tie_word_embeddings = bool(
+            getattr(config, "tie_word_embeddings", False)
+            or getattr(config.decoder, "tie_word_embeddings", False)
+        )
+        if tie_word_embeddings:
+            self.lm_head = self.lm_head.tie_weights(self.decoder.embed_tokens)
         self.logits_processor = LogitsProcessor(
             self.vocab_size, config.decoder.vocab_size
         )
@@ -611,10 +715,12 @@ class NemotronParseForConditionalGeneration(nn.Module, SupportsMultiModal):
         self, image_input: NemotronParsePixelInputs
     ) -> torch.Tensor:
         assert image_input["type"] == "pixel_values"
-        pixel_values = image_input["data"]
+        return self._encode_pixel_values(image_input["data"])
+
+    def _encode_pixel_values(self, pixel_values: torch.Tensor) -> torch.Tensor:
         dtype = next(self.encoder.parameters()).dtype
-        pixel_values = pixel_values.to(dtype)
-        return self.encoder(pixel_values)
+        flat = self.input_norm(pixel_values.flatten(1), dtype)
+        return self.encoder(flat.view(pixel_values.shape))
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings | None:
         image_input = self._parse_and_validate_image_input(**kwargs)
@@ -630,14 +736,15 @@ class NemotronParseForConditionalGeneration(nn.Module, SupportsMultiModal):
         encoder_outputs: list[torch.Tensor] | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        r"""
-        Args:
+        r"""Args:
             input_ids: torch.Tensor of *decoder* input token ids.
             positions: torch.Tensor of *decoder* position indices.
             encoder_outputs: List of encoder output tensors (vision embeddings).
                 During profiling, this may be None or empty.
+
         Returns:
             Output torch.Tensor
+
         """
         inputs_embeds = None
         if encoder_outputs:
@@ -686,3 +793,115 @@ class NemotronParseForConditionalGeneration(nn.Module, SupportsMultiModal):
         self.encoder.load_weights(encoder_weights)
         # Load decoder weights
         self.decoder.load_weights(decoder_weights)
+
+    # === Encoder CUDA Graph Support === #
+
+    @property
+    def _num_image_tokens(self) -> int:
+        return _get_num_image_tokens(self.config)
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        supported = not isinstance(self.encoder, StageMissingLayer)
+        out_hidden_size = (
+            self.encoder.layer_norm2.normalized_shape[0]
+            if supported
+            else self.config.decoder.d_model
+        )
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if supported else [],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=out_hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self._num_image_tokens
+                )
+            },
+            eager_fallback_fast_path=True,
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        min_budget = self._num_image_tokens
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return min_budget, max(min_budget, max_budget)
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        pixel_values = mm_kwargs["pixel_values"]
+        num_images = (
+            pixel_values.shape[0]
+            if isinstance(pixel_values, torch.Tensor)
+            else len(pixel_values)
+        )
+        num_tokens = self._num_image_tokens
+        return [
+            EncoderItemSpec(input_size=num_tokens, output_tokens=num_tokens)
+            for _ in range(num_images)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        if isinstance(pixel_values, torch.Tensor):
+            return {"pixel_values": pixel_values[indices]}
+        return {"pixel_values": [pixel_values[i] for i in indices]}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        num_images = max(1, cdiv(token_budget, self._num_image_tokens))
+        h, w = self.config.image_size
+        pixel_values = torch.zeros(
+            (num_images, 3, h, w),
+            device=device,
+            dtype=self.input_norm.input_dtype or dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixel_values})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        image_input = self._parse_and_validate_image_input(**mm_kwargs)
+        assert image_input is not None
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": image_input["data"]}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        out = self._encode_pixel_values(values["pixel_values"])
+        return out.reshape(-1, out.shape[-1])
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        image_input = self._parse_and_validate_image_input(**mm_kwargs)
+        assert image_input is not None
+        out = self._process_image_input(image_input)
+        return out.reshape(-1, out.shape[-1])

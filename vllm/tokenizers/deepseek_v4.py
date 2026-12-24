@@ -5,7 +5,7 @@ from typing import Any
 
 from transformers import TokenizersBackend
 
-from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
 from .deepseek_v4_encoding import encode_messages
 from .hf import HfTokenizer, get_cached_tokenizer
@@ -13,14 +13,12 @@ from .protocol import TokenizerLike
 
 
 def get_deepseek_v4_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
-    """
-    Wraps a tokenizer to use the custom DeepSeek V4 chat template encoding.
-    """
+    """Wraps a tokenizer to use the custom DeepSeek V4 chat template encoding."""
     dsv4_tokenizer = copy.copy(tokenizer)
 
     added_vocab = tokenizer.get_added_vocab()
 
-    class _DeepseekV4Tokenizer(tokenizer.__class__):  # type: ignore
+    class _DeepseekV4Tokenizer(tokenizer.__class__):
         def apply_chat_template(
             self,
             messages: list["ChatCompletionMessageParam"],
@@ -37,8 +35,18 @@ def get_deepseek_v4_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
             conversation = kwargs.get("conversation", messages)
             messages = conversation.copy()
             if tools is not None and len(tools) > 0:
-                messages.insert(0, {"role": "system"})
-                messages[0]["tools"] = tools  # type: ignore[typeddict-unknown-key]
+                # Match the Rust renderer: request tools attach to the first
+                # system message; synthesize one only when none exists.
+                system_idx = next(
+                    (i for i, m in enumerate(messages) if m.get("role") == "system"),
+                    None,
+                )
+                if system_idx is None:
+                    messages.insert(0, {"role": "system"})
+                    system_idx = 0
+                else:
+                    messages[system_idx] = copy.copy(messages[system_idx])
+                messages[system_idx]["tools"] = tools  # type: ignore[typeddict-unknown-key]
 
             reasoning_effort = kwargs.get("reasoning_effort")
             if not isinstance(reasoning_effort, str):
@@ -59,7 +67,7 @@ def get_deepseek_v4_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 reasoning_effort=reasoning_effort,
             )
 
-            prompt_str = encode_messages(messages, **encode_config)  # type: ignore
+            prompt_str = encode_messages(messages, **encode_config)
 
             if kwargs.get("tokenize", True):
                 tokenizer_kwargs = {

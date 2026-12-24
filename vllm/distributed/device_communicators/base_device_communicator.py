@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
+from collections.abc import Generator
+from contextlib import contextmanager
+from typing import Any
 from weakref import WeakValueDictionary
 
 import torch
@@ -112,6 +115,7 @@ class All2AllManagerBase:
         Returns:
             An int32 device tensor where 0 marks a live rank and 1 marks a
             masked (dead/unreachable) rank.
+
         """
         raise NotImplementedError
 
@@ -131,6 +135,10 @@ class All2AllManagerBase:
         buffer, so it is zeroed to stop the next forward from reading that
         contaminated data.
         """
+        raise NotImplementedError
+
+    def update_mask(self, rank: int, masked: bool = True) -> None:
+        """Set the mask for a specific EP rank. Used during scale-down."""
         raise NotImplementedError
 
     def set_num_sms(self, num_sms: int):
@@ -154,13 +162,40 @@ class All2AllManagerBase:
     def combine(self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False):
         raise NotImplementedError
 
+    def allocate_combine_input(
+        self,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        device: torch.device,
+        is_sequence_parallel: bool = False,
+    ) -> torch.Tensor | None:
+        return None
+
+    def combine_into_output(
+        self,
+        hidden_states: torch.Tensor,
+        output: torch.Tensor,
+        is_sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        output.copy_(self.combine(hidden_states, is_sequence_parallel))
+        return output
+
     def destroy(self):
         pass
 
+    def stage_ep_size(self) -> None:
+        pass
+
+    def commit_ep_size(self) -> None:
+        pass
+
+    @contextmanager
+    def mask_remote_ranks(self) -> Generator[None]:
+        yield
+
 
 class DeviceCommunicatorBase:
-    """
-    Base class for device-specific communicator.
+    """Base class for device-specific communicator.
     It can use the `cpu_group` to initialize the communicator.
     If the device has PyTorch integration (PyTorch can recognize its
     communication backend), the `device_group` will also be given.
@@ -216,6 +251,15 @@ class DeviceCommunicatorBase:
         self.all2all_backend = all2all_backend
         self.all2all_manager: All2AllManagerBase | None = None
 
+    @property
+    def supports_sharded_sequential_sampling(self) -> bool:
+        """Whether TP can exchange vocab shards and gather sequential drafts."""
+        return False
+
+    def retire_device_collectives(self) -> "DeviceCommunicatorBase":
+        """Retire stale device collectives after fault-tolerant scale-down."""
+        return FTOnlyCommunicator(self)
+
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         dist.all_reduce(input_, group=self.device_group)
         return input_
@@ -225,6 +269,12 @@ class DeviceCommunicatorBase:
 
     def checkpoint_restore(self) -> None:
         """Restore communicator state after checkpoint (default: no-op)."""
+
+    def suspend(self) -> None:
+        """Release reclaimable communicator memory (default: no-op)."""
+
+    def resume(self) -> None:
+        """Restore memory released by `suspend` (default: no-op)."""
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if dim < 0:
@@ -297,11 +347,56 @@ class DeviceCommunicatorBase:
     ) -> torch.Tensor:
         raise NotImplementedError
 
+    def reduce_scatterv_into_output(
+        self,
+        input_: torch.Tensor,
+        output: torch.Tensor,
+        dim: int = -1,
+        sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        output.copy_(self.reduce_scatterv(input_, dim, sizes))
+        return output
+
+    def get_symmetric_memory_buffer(
+        self,
+        role: str,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        return None
+
+    def all_to_all_single(
+        self,
+        input_: torch.Tensor,
+        output_split_sizes: list[int] | None = None,
+        input_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        """All-to-all over dim 0, split evenly across ranks if sizes are None."""
+        if self.world_size == 1:
+            return input_
+        input_ = input_.contiguous()
+        if output_split_sizes is None:
+            output = torch.empty_like(input_)
+        else:
+            output = torch.empty(
+                (sum(output_split_sizes), *tuple(input_.shape[1:])),
+                dtype=input_.dtype,
+                device=input_.device,
+            )
+        torch.distributed.all_to_all_single(
+            output,
+            input_,
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+            group=self.device_group,
+        )
+        return output
+
     def gather(
         self, input_: torch.Tensor, dst: int = 0, dim: int = -1
     ) -> torch.Tensor | None:
-        """
-        NOTE: We assume that the input tensor is on the same device across
+        """NOTE: We assume that the input tensor is on the same device across
         all the ranks.
         NOTE: `dst` is the local rank of the destination rank.
         """
@@ -329,7 +424,7 @@ class DeviceCommunicatorBase:
         return output_tensor
 
     def send(self, tensor: torch.Tensor, dst: int | None = None) -> None:
-        """Sends a tensor to the destination rank in a blocking way"""
+        """Sends a tensor to the destination rank in a blocking way."""
         """NOTE: `dst` is the local rank of the destination rank."""
         if dst is None:
             dst = (self.rank_in_group + 1) % self.world_size
@@ -367,8 +462,7 @@ class DeviceCommunicatorBase:
         tuple[torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]
     ):
-        """
-        Dispatch the hidden states and router logits to the appropriate device.
+        """Dispatch the hidden states and router logits to the appropriate device.
         This is a no-op in the base class.
         """
         if extra_tensors is not None:
@@ -386,8 +480,7 @@ class DeviceCommunicatorBase:
         tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]
     ):
-        """
-        Dispatch the hidden states and topk weights/ids to the appropriate device.
+        """Dispatch the hidden states and topk weights/ids to the appropriate device.
         This is a no-op in the base class.
         """
         if extra_tensors is not None:
@@ -397,11 +490,88 @@ class DeviceCommunicatorBase:
     def combine(
         self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False
     ) -> torch.Tensor:
-        """
-        Combine the hidden states and router logits from the appropriate device.
+        """Combine the hidden states and router logits from the appropriate device.
         This is a no-op in the base class.
         """
         return hidden_states
 
+    def allocate_combine_input(
+        self,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        device: torch.device,
+        is_sequence_parallel: bool = False,
+    ) -> torch.Tensor | None:
+        return None
+
+    def combine_into_output(
+        self,
+        hidden_states: torch.Tensor,
+        output: torch.Tensor,
+        is_sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        output.copy_(self.combine(hidden_states, is_sequence_parallel))
+        return output
+
     def batch_isend_irecv(self, p2p_ops: list):
         raise NotImplementedError
+
+
+class FTOnlyCommunicator(DeviceCommunicatorBase):
+    """Retired device communicator retaining only fault-tolerant all2all."""
+
+    _ALL2ALL_METHODS = frozenset(
+        {
+            "dispatch_router_logits",
+            "dispatch",
+            "combine",
+            "allocate_combine_input",
+            "combine_into_output",
+        }
+    )
+
+    # Preserve checkpoint and sleep hooks after fault scale-down. The lifecycle
+    # walker still visits these groups, which no longer own NCCL resources.
+    _ALLOWED_METHODS = frozenset(
+        {
+            "checkpoint_prepare",
+            "checkpoint_restore",
+            "suspend",
+            "resume",
+            "retire_device_collectives",
+            "destroy",
+        }
+    )
+
+    def __init__(self, original: DeviceCommunicatorBase):
+        self.unique_name = original.unique_name
+        self.all2all_manager = original.all2all_manager
+        if self.all2all_manager is not None and not (
+            self.all2all_manager.support_fault_tolerance
+        ):
+            raise ValueError("Retirement requires fault-tolerant all2all")
+        original.all2all_manager = None
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in FTOnlyCommunicator._ALL2ALL_METHODS:
+            assert self.all2all_manager is not None
+            return getattr(self.all2all_manager, name)
+        value = super().__getattribute__(name)
+        if (
+            callable(value)
+            and name not in FTOnlyCommunicator._ALLOWED_METHODS
+            and not (name.startswith("__") and name.endswith("__"))
+        ):
+            raise RuntimeError(
+                f"Device collectives for {self.unique_name!r} are retired; "
+                f"{name!r} is unavailable"
+            )
+        return value
+
+    def retire_device_collectives(self) -> "FTOnlyCommunicator":
+        return self
+
+    def destroy(self):
+        if self.all2all_manager is not None:
+            self.all2all_manager.destroy()
+            self.all2all_manager = None

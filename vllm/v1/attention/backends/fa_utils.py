@@ -6,8 +6,13 @@ from typing import Any
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.kv_cache_interface import KVQuantMode, get_kv_quant_mode
 
 logger = init_logger(__name__)
+
+# Equal Q/K/V head sizes that FA4 runs natively in FP8 on SM90. SM90 FA4 also
+# reads an FP8 KV cache with head size 512, with a BF16/FP16 query.
+FA4_SM90_FP8_HEAD_SIZES = (64, 96, 128, 192, 256)
 
 # Track whether upstream flash-attn is available on ROCm.
 # Set during module initialization and never modified afterwards.
@@ -72,6 +77,8 @@ def get_flash_attn_version(
     head_size: int | None = None,
     head_size_v: int | None = None,
     has_sinks: bool = False,
+    requires_softcap: bool = False,
+    fp8_kv_cache: bool = False,
 ) -> int | None:
     if current_platform.is_xpu():
         return 2
@@ -151,6 +158,18 @@ def get_flash_attn_version(
                 and vllm_config.model_config.is_diffusion
             ):
                 upgrade_reason = "Per-sequence causal (dynamic_causal) requires FA4"
+            elif (
+                fp8_kv_cache
+                and (
+                    vllm_config is None
+                    or vllm_config.attention_config.flash_attn_version is None
+                )
+                and head_size in FA4_SM90_FP8_HEAD_SIZES
+                and head_size_v in (None, head_size)
+                and not requires_softcap
+                and not envs.VLLM_BATCH_INVARIANT
+            ):
+                upgrade_reason = "FA4 runs FP8 KV cache natively on SM90"
             if upgrade_reason:
                 logger.info_once(
                     "%s: upgrading FlashAttention 3 -> 4",
@@ -168,26 +187,16 @@ def get_flash_attn_version(
             )
             fa_version = 2
 
-        # TODO: Restore the `requires_local_attention` restriction when FA4
-        # head-dim 256 is re-enabled.
-        if fa_version == 4 and device_capability.major >= 10 and head_size == 256:
-            logger.warning_once(
-                "FA4 on Blackwell is temporarily disabled for head_size=256, "
-                "defaulting to FA version 2."
-            )
-            fa_version = 2
-
-        # FA4 on SM100 (Blackwell) has TMEM capacity limits that restrict
-        # supported head dimensions to ≤128. The 192/128 MLA prefill case is
-        # supported; 256 is temporarily disabled until upstream supports the
-        # required features. Development of symmetric 192, 384, and 512 support
-        # is tracked in https://github.com/Dao-AILab/flash-attention/issues/2456
+        # FA4 head dimensions on Blackwell are limited by TMEM capacity.
         if (
             fa_version == 4
             and device_capability.major >= 10
             and head_size is not None
             and head_size > 128
-            and not (head_size == 192 and head_size_v == 128)
+            and not (
+                (head_size == 256 and head_size_v in (None, 256))
+                or (head_size == 192 and head_size_v == 128)
+            )
         ):
             logger.warning_once(
                 "FA4 on Blackwell does not support head_size=%d due to TMEM "
@@ -197,8 +206,8 @@ def get_flash_attn_version(
             fa_version = 2
 
         if not is_fa_version_supported(fa_version):
-            logger.error(
-                "Cannot use FA version %d is not supported due to %s",
+            logger.warning_once(
+                "FlashAttention %d is not supported (%s); it will not be used.",
                 fa_version,
                 fa_version_unsupported_reason(fa_version),
             )
@@ -237,14 +246,25 @@ def flash_attn_supports_kv_cache_dtype(
         head_size=head_size,
         head_size_v=head_size_v,
         has_sinks=has_sinks,
+        fp8_kv_cache=get_kv_quant_mode(kv_cache_dtype) == KVQuantMode.FP8_PER_TENSOR,
     )
-    return (fa_version == 3 and current_platform.is_device_capability_family(90)) or (
+    is_sm90 = current_platform.is_device_capability_family(90)
+    sm90_fp8_kv_supported = fa_version == 3 or (
+        fa_version == 4
+        and head_size in (None, *FA4_SM90_FP8_HEAD_SIZES, 512)
+        and head_size_v in (None, head_size)
+    )
+    return (sm90_fp8_kv_supported and is_sm90) or (
         fa_version == 4 and current_platform.is_device_capability_family(100)
     )
 
 
 def flash_attn_supports_quant_query_input() -> bool:
-    return not current_platform.is_xpu()
+    if current_platform.is_xpu():
+        from vllm.platforms.xpu import XPUPlatform
+
+        return XPUPlatform.support_fp8_query()
+    return True
 
 
 def flash_attn_supports_sinks() -> bool:
@@ -271,6 +291,8 @@ def flash_attn_supports_mla():
 
         except (ImportError, AssertionError):
             pass
+    elif current_platform.is_xpu():
+        return True
     return False
 
 
@@ -292,6 +314,7 @@ def is_flash_attn_varlen_func_available() -> bool:
 
     Returns:
         bool: True if a working flash_attn_varlen_func implementation is available.
+
     """
     if current_platform.is_cuda() or current_platform.is_xpu():
         # CUDA and XPU always have flash_attn_varlen_func available

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
@@ -26,7 +26,7 @@ class PauseState(enum.IntEnum):
 
     - UNPAUSED: Normal operation
     - PAUSE_NEW: No new requests are scheduled, requests already in
-                 running state are scheduled.
+                 running state or holding KV blocks are scheduled.
     - PAUSE_ALL: No requests are scheduled
     """
 
@@ -46,7 +46,7 @@ class SchedulerInterface(ABC):
         hash_block_size: int,
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
         include_finished_set: bool = False,
-        log_stats: bool = False,
+        collect_stats: bool = False,
     ) -> None:
         raise NotImplementedError
 
@@ -71,14 +71,15 @@ class SchedulerInterface(ABC):
         preparing inputs to the model.
 
         Args:
-            throttle_prefills: DP prefill balancing. When True (set by the DP
-                engine core on non-cadence-aligned steps), new prefill compute is
-                deferred to a later step so prefills stay aligned across DP ranks;
-                automatically overridden when the rank is saturated.
+            throttle_prefills: When True (set by the engine core on steps between
+                `prefill_schedule_interval` multiples), new prefill compute is
+                deferred to a later step; automatically overridden when the
+                engine is saturated.
 
         Returns:
             A SchedulerOutput object containing information about the scheduled
             requests.
+
         """
         raise NotImplementedError
 
@@ -105,6 +106,7 @@ class SchedulerInterface(ABC):
         Returns:
             A dict of client index to EngineCoreOutputs object containing the
             outputs for each request originating from that client.
+
         """
         raise NotImplementedError
 
@@ -115,6 +117,7 @@ class SchedulerInterface(ABC):
 
         Args:
             draft_token_ids: The input draft token ids for each request.
+
         """
         raise NotImplementedError
 
@@ -129,6 +132,7 @@ class SchedulerInterface(ABC):
             draft_token_ids: The input draft token ids for each request.
             scheduler_output: Update the given scheduler_output
                 with the corresponding draft token ids.
+
         """
         raise NotImplementedError
 
@@ -138,7 +142,14 @@ class SchedulerInterface(ABC):
 
         Args:
             request: The new request being added.
+
         """
+        raise NotImplementedError
+
+    @abstractmethod
+    def has_request(self, request_id: str) -> bool:
+        """Returns True if the scheduler holds the request, including an open
+        streaming-input session waiting for its next input."""
         raise NotImplementedError
 
     @abstractmethod
@@ -162,6 +173,7 @@ class SchedulerInterface(ABC):
         Returns:
             List of requests that were aborted. Will not include any that were
             already finished.
+
         """
         raise NotImplementedError
 
@@ -195,6 +207,11 @@ class SchedulerInterface(ABC):
         not yet returned in SchedulerOutputs."""
         return self.has_unfinished_requests() or self.has_finished_requests()
 
+    def should_schedule(self) -> bool:
+        """Whether the engine should schedule another step now, rather than wait
+        for an in-flight one."""
+        return self.has_requests()
+
     @property
     @abstractmethod
     def pause_state(self) -> PauseState:
@@ -218,6 +235,8 @@ class SchedulerInterface(ABC):
                 preempted and moved to the waiting queue. Otherwise, this method
                 will only reset the KV prefix cache when there is no running request
                 taking KV cache.
+            reset_connector: If True, also reset any KV connector state.
+
         """
         raise NotImplementedError
 
@@ -251,6 +270,20 @@ class SchedulerInterface(ABC):
     def shutdown(self) -> None:
         """Shutdown the scheduler."""
         raise NotImplementedError
+
+    def collect_dp_state(self) -> Sequence[float] | None:
+        """Collect optional per-rank scheduler state to all-gather across DP
+        ranks this step. Called once per step before the DP state sync and may
+        consume per-step state. Returning a non-None sequence forces a DP state
+        sync on every step, so a scheduler must return a fixed-length sequence
+        on every rank and step, or always None (the default)."""
+        return None
+
+    def update_dp_state(  # noqa: B027
+        self, scheduler_states: list[list[float]], all_idle: bool
+    ) -> None:
+        """Apply every rank's `collect_dp_state` result, in rank order, from a
+        DP state sync. `all_idle` is True when no rank has unfinished work."""
 
     def get_kv_connector(self) -> "KVConnectorBase_V1 | None":
         return None

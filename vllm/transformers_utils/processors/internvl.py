@@ -18,10 +18,11 @@ from transformers import (
     ImageProcessingMixin,
     TensorType,
 )
+from transformers.image_transforms import to_pil_image
 from transformers.processing_utils import ProcessorMixin
 
 from vllm.multimodal.image import convert_image_mode
-from vllm.multimodal.processing import PromptUpdateDetails
+from vllm.multimodal.processing import PromptUpdateDetails, cached_encode
 from vllm.tokenizers.hf import HfTokenizer
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -29,7 +30,7 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 # adapted from https://huggingface.co/OpenGVLab/InternVL2-1B
-def build_transform(input_size: int):
+def build_transform(input_size: int, do_normalize: bool = True):
     MEAN, STD = IMAGENET_MEAN, IMAGENET_STD
     return T.Compose(
         [
@@ -37,8 +38,11 @@ def build_transform(input_size: int):
             T.Resize(
                 (input_size, input_size), interpolation=T.InterpolationMode.BICUBIC
             ),
-            T.ToTensor(),
-            T.Normalize(mean=MEAN, std=STD),
+            *(
+                [T.ToTensor(), T.Normalize(mean=MEAN, std=STD)]
+                if do_normalize
+                else [T.PILToTensor()]
+            ),
         ]
     )
 
@@ -178,10 +182,11 @@ def image_to_pixel_values_internvl(
     min_num: int,
     max_num: int,
     use_thumbnail: bool,
+    do_normalize: bool = True,
 ) -> torch.Tensor:
     target_ratios = get_internvl_target_ratios(min_num, max_num)
 
-    transform = build_transform(input_size=input_size)
+    transform = build_transform(input_size=input_size, do_normalize=do_normalize)
     images = dynamic_preprocess_internvl(
         image,
         target_ratios=target_ratios,
@@ -201,10 +206,13 @@ def video_to_pixel_values_internvl(
     min_num: int,
     max_num: int,
     use_thumbnail: bool,
+    do_normalize: bool = True,
 ) -> torch.Tensor:
+    if isinstance(video, torch.Tensor):
+        video = video.cpu().numpy()
     target_ratios = get_internvl_target_ratios(min_num, max_num)
 
-    transform = build_transform(input_size=input_size)
+    transform = build_transform(input_size=input_size, do_normalize=do_normalize)
     frames_list = list[Image.Image]()
     for frame in video:
         pil_frame = dynamic_preprocess_internvl(
@@ -220,7 +228,7 @@ def video_to_pixel_values_internvl(
     return pixel_values
 
 
-class InternVLImageProcessor(ImageProcessingMixin):
+class InternVLChatImageProcessor(ImageProcessingMixin):
     def __init__(
         self,
         image_size: int,
@@ -228,12 +236,19 @@ class InternVLImageProcessor(ImageProcessingMixin):
         max_dynamic_patch: int,
         dynamic_image_size: bool,
         use_thumbnail: bool,
+        do_rescale: bool = True,
+        do_normalize: bool = True,
     ) -> None:
+        if do_rescale != do_normalize:
+            raise ValueError(
+                "InternVL requires do_rescale and do_normalize to have the same value"
+            )
         self.image_size = image_size
         self.min_dynamic_patch = min_dynamic_patch
         self.max_dynamic_patch = max_dynamic_patch
         self.dynamic_image_size = dynamic_image_size
         self.use_thumbnail = use_thumbnail
+        self.do_normalize = do_normalize
 
     def resolve_min_max_num(
         self,
@@ -287,6 +302,7 @@ class InternVLImageProcessor(ImageProcessingMixin):
                 min_num=min_num,
                 max_num=max_num,
                 use_thumbnail=self.use_thumbnail,
+                do_normalize=self.do_normalize,
             )
             for image in images
         ]
@@ -302,6 +318,7 @@ class InternVLImageProcessor(ImageProcessingMixin):
         **kwargs,
     ) -> BatchFeature:
         images_lst = [images] if not isinstance(images, list) else images
+        images_lst = [to_pil_image(image) for image in images_lst]
 
         pixel_values_lst = self._images_to_pixel_values_lst(
             images_lst,
@@ -317,12 +334,14 @@ class InternVLImageProcessor(ImageProcessingMixin):
         return BatchFeature(image_inputs, tensor_type=return_tensors)
 
 
-class InternVLVideoProcessor(BaseVideoProcessor):
+class InternVLChatVideoProcessor(BaseVideoProcessor):
     def __init__(
         self,
         image_size: int,
+        do_normalize: bool = True,
     ) -> None:
         self.image_size = image_size
+        self.do_normalize = do_normalize
 
     def _videos_to_pixel_values_lst(
         self,
@@ -335,6 +354,7 @@ class InternVLVideoProcessor(BaseVideoProcessor):
                 min_num=1,
                 max_num=1,
                 use_thumbnail=False,
+                do_normalize=self.do_normalize,
             )
             for video in videos
         ]
@@ -357,9 +377,8 @@ class InternVLVideoProcessor(BaseVideoProcessor):
         return BatchFeature(image_inputs, tensor_type=return_tensors)
 
 
-class InternVLProcessor(ProcessorMixin):
-    """
-    This model doesn't define its own HF processor,
+class InternVLChatProcessor(ProcessorMixin):
+    """This model doesn't define its own HF processor,
     so we implement our own one here.
 
     The code to insert image tokens is based on:
@@ -373,9 +392,9 @@ class InternVLProcessor(ProcessorMixin):
 
     def __init__(
         self,
-        image_processor: InternVLImageProcessor,
+        image_processor: InternVLChatImageProcessor,
         tokenizer: HfTokenizer,
-        video_processor: InternVLVideoProcessor | None = None,
+        video_processor: InternVLChatVideoProcessor | None = None,
         *,
         image_seq_length: int,
         start_image_token: str = "<img>",
@@ -444,7 +463,7 @@ class InternVLProcessor(ProcessorMixin):
         self,
         num_patches: int | None,
         num_features: int | None = None,
-    ) -> PromptUpdateDetails[str]:
+    ) -> PromptUpdateDetails:
         if num_patches is None:
             assert num_features is not None
         else:
@@ -453,9 +472,11 @@ class InternVLProcessor(ProcessorMixin):
         repl_features = self.ctx_image_token * num_features
         repl_full = self.start_image_token + repl_features + self.end_image_token
 
-        return PromptUpdateDetails.select_text(repl_full, self.ctx_image_token)
+        full_ids = cached_encode(self.tokenizer, repl_full, add_special_tokens=False)
 
-    def get_video_repl(self, num_patches: int) -> PromptUpdateDetails[str]:
+        return PromptUpdateDetails.select_token_id(full_ids, self.ctx_image_token_id)
+
+    def get_video_repl(self, num_patches: int) -> PromptUpdateDetails:
         assert self.ctx_video_token is not None
 
         repl_features = self.ctx_video_token * self.image_seq_length
@@ -467,7 +488,10 @@ class InternVLProcessor(ProcessorMixin):
             [f"Frame{i + 1}: {repl_features_with_sep}" for i in range(num_patches)]
         )
 
-        return PromptUpdateDetails.select_text(repl_full, self.ctx_video_token)
+        full_ids = cached_encode(self.tokenizer, repl_full, add_special_tokens=False)
+        assert self.ctx_video_token_id is not None
+
+        return PromptUpdateDetails.select_token_id(full_ids, self.ctx_video_token_id)
 
     def __call__(
         self,
@@ -523,7 +547,13 @@ class InternVLProcessor(ProcessorMixin):
                     while image_token in new_prompt:
                         new_prompt = new_prompt.replace(image_token, "<placeholder>", 1)
                         image_repl = self.get_image_repl(image_num_patches[image_index])
-                        replace_strings.append(image_repl.full)
+                        # Convert the token IDs back to text for the
+                        # string-based replacement below
+                        replace_strings.append(
+                            self.tokenizer.decode(
+                                image_repl.full, skip_special_tokens=False
+                            )
+                        )
                         image_index += 1
 
                     while "<placeholder>" in new_prompt:
@@ -548,7 +578,13 @@ class InternVLProcessor(ProcessorMixin):
                     while video_token in new_prompt:
                         new_prompt = new_prompt.replace(video_token, "<placeholder>", 1)
                         video_repl = self.get_video_repl(video_num_patches[video_index])
-                        replace_strings.append(video_repl.full)
+                        # Convert the token IDs back to text for the
+                        # string-based replacement below
+                        replace_strings.append(
+                            self.tokenizer.decode(
+                                video_repl.full, skip_special_tokens=False
+                            )
+                        )
                         video_index += 1
 
                     while "<placeholder>" in new_prompt:

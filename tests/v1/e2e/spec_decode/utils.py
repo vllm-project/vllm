@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -14,11 +14,11 @@ from vllm.assets.base import VLLM_S3_BUCKET_URL
 from vllm.assets.image import VLM_IMAGES_DIR
 from vllm.outputs import RequestOutput
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.metrics.reader import Metric
+from vllm.v1.metrics.reader import Counter, Gauge, Metric
 
 
 def _skip_if_insufficient_gpus_for_tp(tp_size: int):
-    """Skip if fewer than ``tp_size`` accelerators are available."""
+    """Skip if fewer than `tp_size` accelerators are available."""
     available_gpus = torch.accelerator.device_count()
     if available_gpus < tp_size:
         pytest.skip(
@@ -85,16 +85,6 @@ def get_test_prompts(mm_enabled: bool, num_prompts: int = 100) -> list[Messages]
     return prompts
 
 
-def get_instruct_coder_messages(n: int) -> list[Messages]:
-    from vllm.benchmarks.datasets import InstructCoderDataset
-
-    dataset = InstructCoderDataset(
-        dataset_path="likaixin/InstructCoder", dataset_split="train"
-    )
-    prompts: Iterable[str] = dataset.sample_prompts(n=n)
-    return [[{"role": "user", "content": prompt}] for prompt in prompts]
-
-
 def greedy_sampling() -> SamplingParams:
     return SamplingParams(temperature=0, max_tokens=10, ignore_eos=False)
 
@@ -103,23 +93,52 @@ def stochastic_sampling() -> SamplingParams:
     return SamplingParams(temperature=1.0, max_tokens=10, ignore_eos=False)
 
 
-def evaluate_llm_for_gsm8k(llm: LLM, expected_accuracy_threshold: float = 0.70) -> None:
+def evaluate_llm_for_gsm8k(
+    llm: LLM, expected_accuracy_threshold: float = 0.70, **gsm8k_kwargs: Any
+) -> None:
     """Evaluate the LLM on GSM8K and check that accuracy is above a sanity threshold.
 
     The default threshold assumes the LLM uses the same target model as the "model_name"
     fixture, with max model len == 4096. Precomputed reference value is 75% to 80%
     on GSM8K with greedy decoding, so we check that it's above a sanity threshold of 70%
     to verify that the model is correct.
+
+    Extra keyword arguments are forwarded to `evaluate_gsm8k_offline` for
+    suites that need non-default sampling or prompting.
     """
     if expected_accuracy_threshold <= 0.0:
         print("Skipping GSM8K evaluation")
         return
-    results = evaluate_gsm8k_offline(llm)
+    results = evaluate_gsm8k_offline(llm, **gsm8k_kwargs)
     accuracy = results["accuracy"]
     print(f"GSM8K accuracy: {accuracy:.3f}")
     assert accuracy >= expected_accuracy_threshold, (
         f"Expected GSM8K accuracy >= {expected_accuracy_threshold}, got {accuracy:.3f}"
     )
+
+
+def assert_spec_decode_metrics(
+    metrics: list[Metric],
+    expected_acceptance_rate: float | None,
+    expected_acceptance_len: float | None,
+    context: str,
+) -> None:
+    """Assert acceptance rate/length from spec-decode counters.
+
+    Thresholds stay at the call site; pass None to skip a check.
+    """
+    if expected_acceptance_rate is not None:
+        acceptance_rate = compute_acceptance_rate(metrics)
+        assert acceptance_rate >= expected_acceptance_rate, (
+            f"{context}; expected acceptance_rate >= "
+            f"{expected_acceptance_rate:.3f}, got {acceptance_rate:.3f}"
+        )
+    if expected_acceptance_len is not None:
+        acceptance_len = compute_acceptance_len(metrics)
+        assert acceptance_len >= expected_acceptance_len, (
+            f"{context}; expected acceptance_len >= "
+            f"{expected_acceptance_len:.3f}, got {acceptance_len:.3f}"
+        )
 
 
 def assert_request_outputs_match(
@@ -183,6 +202,7 @@ def get_spec_decode_metric_value(metrics: Sequence[Metric], metric_name: str) ->
         "Available spec-decode metrics: "
         f"{sorted(name for name in name2metric if 'spec_decode' in name) or ['<none>']}"
     )
+    assert isinstance(metric, Counter | Gauge), f"{metric_name!r} has no scalar value"
     return float(metric.value)
 
 
@@ -228,3 +248,63 @@ def compute_acceptance_len(
         if n_drafts <= 0:
             return 1
     return 1 + (n_accepted_toks / n_drafts)
+
+
+def check_spec_decode_matches_reference(
+    vllm_runner,
+    sampling_config: SamplingParams,
+    prompts: list[Messages],
+    *,
+    target_model: str | None,
+    target_engine_kwargs: dict[str, Any],
+    spec_model: str,
+    spec_engine_kwargs: dict[str, Any],
+    prompts_required_matches: int,
+    gsm8k_spec_accuracy_threshold: float,
+    # A threshold <= 0 skips the target engine's GSM8K check.
+    gsm8k_target_accuracy_threshold: float = 0.0,
+    expected_target_model: str | None = None,
+) -> None:
+    """Check that a speculative engine reproduces a target engine's outputs.
+
+    The speculative engine runs first. If `target_model` is None (speculators
+    checkpoints), the target model it resolves from `spec_model` must equal
+    `expected_target_model`.
+    """
+    with vllm_runner(spec_model, **spec_engine_kwargs) as spec_runner:
+        vllm_config = spec_runner.llm.llm_engine.vllm_config
+        spec_config = vllm_config.speculative_config
+        assert spec_config is not None
+        assert vllm_config.scheduler_config.async_scheduling
+        assert spec_config.num_speculative_tokens > 0, (
+            spec_config.num_speculative_tokens
+        )
+        if target_model is None:
+            assert spec_config.model == spec_model, (spec_config.model, spec_model)
+            target_model = vllm_config.model_config.model
+            assert target_model == expected_target_model, (
+                target_model,
+                expected_target_model,
+            )
+        evaluate_llm_for_gsm8k(
+            spec_runner.llm, expected_accuracy_threshold=gsm8k_spec_accuracy_threshold
+        )
+        spec_outputs = spec_runner.llm.chat(prompts, sampling_config)
+
+    with vllm_runner(target_model, **target_engine_kwargs) as target_runner:
+        evaluate_llm_for_gsm8k(
+            target_runner.llm,
+            expected_accuracy_threshold=gsm8k_target_accuracy_threshold,
+        )
+        target_outputs = target_runner.llm.chat(prompts, sampling_config)
+
+    context = f"{spec_config.method} target={target_model}, draft={spec_config.model}"
+    attention_config = target_engine_kwargs.get("attention_config")
+    if attention_config is not None:
+        context += f", backend={attention_config['backend']}"
+    assert_request_outputs_match(
+        target_outputs,
+        spec_outputs,
+        required_matches=prompts_required_matches,
+        context=context,
+    )

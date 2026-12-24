@@ -29,6 +29,7 @@ def _make_tmem_llvm_ptr(addr, *, loc=None, ip=None):
 @dsl_user_op
 def alloc(
     taddr: cute.Pointer,
+    num_cols: int = 512,
     cta_group: int = 1,
     *,
     loc=None,
@@ -36,7 +37,7 @@ def alloc(
 ) -> None:
     nvvm.tcgen05_alloc(
         taddr.to_llvm_ptr(loc=loc, ip=ip),
-        Uint32(512).ir_value(loc=loc, ip=ip),
+        Uint32(num_cols).ir_value(loc=loc, ip=ip),
         group=NVVM_CTA_GROUP_MAP[cta_group],
         loc=loc,
         ip=ip,
@@ -44,10 +45,17 @@ def alloc(
 
 
 @dsl_user_op
-def dealloc(cta_group: int = 1, *, loc=None, ip=None) -> None:
+def dealloc(
+    tmem_base,
+    num_cols: int = 512,
+    cta_group: int = 1,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
     nvvm.tcgen05_dealloc(
-        _make_tmem_llvm_ptr(0, loc=loc, ip=ip),
-        Int32(512).ir_value(loc=loc, ip=ip),
+        _make_tmem_llvm_ptr(tmem_base, loc=loc, ip=ip),
+        Int32(num_cols).ir_value(loc=loc, ip=ip),
         group=NVVM_CTA_GROUP_MAP[cta_group],
         loc=loc,
         ip=ip,
@@ -76,6 +84,10 @@ def make_bf16_idesc(
 def make_sdesc_128B_swizzle(LBO: int):
     SBO = 8 * 128
     return Uint64((LBO >> 4 << 16) | (SBO >> 4 << 32) | (1 << 46) | (2 << 61))
+
+
+def make_mxfp8_idesc(MMA_M: int, MMA_N: int):
+    return Uint32((MMA_N >> 3 << 17) | (1 << 23) | (MMA_M >> 7 << 27))
 
 
 @dsl_user_op
@@ -131,6 +143,78 @@ def mma_ts_f16(
 
 
 @dsl_user_op
+def mma_mxfp8(
+    d_tmem,
+    a_desc,
+    b_desc,
+    idesc,
+    sfa_tmem,
+    sfb_tmem,
+    enable_input_d,
+    cta_group: int = 1,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    # CuTe DSL 4.8 renamed the block-scale enum and keyword.
+    if hasattr(nvvm, "Tcgen05MMABlockScale"):
+        scale_kwargs = {"block_scale": nvvm.Tcgen05MMABlockScale.DEFAULT}
+    else:
+        scale_kwargs = {"scale_vec_size": nvvm.Tcgen05MMAScaleVecSize.X1}
+    with cute.arch.elect_one():
+        nvvm.tcgen05_mma_block_scale(
+            nvvm.Tcgen05MMAKind.MXF8F6F4,
+            NVVM_CTA_GROUP_MAP[cta_group],
+            _make_tmem_llvm_ptr(d_tmem, loc=loc, ip=ip),
+            Uint64(a_desc).ir_value(loc=loc, ip=ip),
+            Uint64(b_desc).ir_value(loc=loc, ip=ip),
+            Int32(idesc).ir_value(loc=loc, ip=ip),
+            Boolean(enable_input_d).ir_value(loc=loc, ip=ip),
+            _make_tmem_llvm_ptr(sfa_tmem, loc=loc, ip=ip),
+            _make_tmem_llvm_ptr(sfb_tmem, loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+            **scale_kwargs,
+        )
+
+
+@dsl_user_op
+def cp(
+    tmem,
+    sdesc,
+    shape: str,
+    mcast: str,
+    cta_group: int = 1,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    SHAPE_MAP = {
+        "128x256b": nvvm.Tcgen05CpShape.SHAPE_128x256b,
+        "4x256b": nvvm.Tcgen05CpShape.SHAPE_4x256b,
+        "128x128b": nvvm.Tcgen05CpShape.SHAPE_128x128b,
+        "64x128b": nvvm.Tcgen05CpShape.SHAPE_64x128b,
+        "32x128b": nvvm.Tcgen05CpShape.SHAPE_32x128b,
+    }
+    MCAST_MAP = {
+        "none": nvvm.Tcgen05CpMulticast.NONE,
+        "warpx2::02_13": nvvm.Tcgen05CpMulticast.WARPX2_02_13,
+        "warpx2::01_23": nvvm.Tcgen05CpMulticast.WARPX2_01_23,
+        "warpx4": nvvm.Tcgen05CpMulticast.WARPX4,
+    }
+    with cute.arch.elect_one():
+        nvvm.tcgen05_cp(
+            SHAPE_MAP[shape],
+            _make_tmem_llvm_ptr(tmem, loc=loc, ip=ip),
+            Uint64(sdesc).ir_value(loc=loc, ip=ip),
+            group=NVVM_CTA_GROUP_MAP[cta_group],
+            multicast=MCAST_MAP[mcast],
+            loc=loc,
+            ip=ip,
+        )
+
+
+@dsl_user_op
 def commit(mbar, cta_mask=None, cta_group: int = 1, *, loc=None, ip=None):
     mbar_llvm = mbar.to_llvm_ptr(loc=loc, ip=ip)
     group = NVVM_CTA_GROUP_MAP[cta_group]
@@ -152,7 +236,9 @@ def commit(mbar, cta_mask=None, cta_group: int = 1, *, loc=None, ip=None):
 def ld(row, col, shape: str, num: int, *, loc=None, ip=None):
     nvvm_shape, regs_per_num = LDST_MAP[shape]
     num_regs = regs_per_num * num
-    tmem = (Int32(row) << Int32(16)) | Int32(col)
+    # Use + (not |) so ptxas can reassociate (row << 16) + (tmem_base + imm)
+    # and fold the constant offset into tmem[UR+imm].
+    tmem = (Int32(row) << Int32(16)) + Int32(col)
     tmem_ptr = _make_tmem_llvm_ptr(tmem, loc=loc, ip=ip)
 
     if num_regs == 1:
@@ -169,6 +255,30 @@ def ld(row, col, shape: str, num: int, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def ld_red_max(row, col, num: int, *, loc=None, ip=None):
+    """32x32b load of `num` f32 columns plus their max in one op (tcgen05.ld.red,
+    SM103 only; no NVVM op for it). Returns (list of Float32, Float32)."""
+    tmem = (Int32(row) << Int32(16)) + Int32(col)
+    f32 = Float32.mlir_type
+    regs = ", ".join(f"${i}" for i in range(num))
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([f32] * (num + 1)),
+        [tmem.ir_value(loc=loc, ip=ip)],
+        f"tcgen05.ld.red.sync.aligned.32x32b.x{num}.max.f32 "
+        f"{{{regs}}}, ${num}, [${num + 1}];",
+        ",".join(["=f"] * (num + 1)) + ",r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+    vals = [
+        Float32(llvm.extractvalue(f32, out, [i], loc=loc, ip=ip))
+        for i in range(num + 1)
+    ]
+    return vals[:num], vals[num]
+
+
+@dsl_user_op
 def st(row, col, shape: str, num: int, vals, *, loc=None, ip=None) -> None:
     # if input is TensorSSA, convert to Tensor so we can bitcast
     if isinstance(vals, cute.TensorSSA):
@@ -181,7 +291,7 @@ def st(row, col, shape: str, num: int, vals, *, loc=None, ip=None) -> None:
 
     nvvm_shape, regs_per_num = LDST_MAP[shape]
     num_regs = regs_per_num * num
-    tmem = (Int32(row) << Int32(16)) | Int32(col)
+    tmem = (Int32(row) << Int32(16)) + Int32(col)
     tmem_ptr = _make_tmem_llvm_ptr(tmem, loc=loc, ip=ip)
 
     if num_regs == 1:

@@ -13,6 +13,7 @@ from transformers import (
     ProcessorMixin,
     TensorType,
 )
+from transformers.image_transforms import to_pil_image
 from transformers.processing_utils import ProcessingKwargs
 from typing_extensions import Unpack
 
@@ -91,6 +92,7 @@ def get_image_size_for_max_num_patches(
         `tuple[int, int]`: Height and width (in pixels) that are multiples of
         `patch_size * pixel_shuffle_scale` and respect both the maximum and
         optional minimum patch-count constraints.
+
     """
 
     def get_scaled_image_size(scale, original_size, patch_size, pixel_shuffle_scale):
@@ -177,9 +179,11 @@ def prepare_image_tensor(
             The tensor is converted to floating point if needed.
         scale (`float`, *optional*, defaults to `VISION_SCALE`):
             Scalar multiplier applied before normalization.
+
     Returns:
         `torch.Tensor`: Normalized tensor with the same shape as the input and
         dtype `torch.float32`.
+
     """
     if not torch.is_floating_point(image):
         image = image.float()
@@ -194,7 +198,7 @@ def prepare_image_tensor(
 
 
 def patchify_vision(image: torch.Tensor, patch_size: int) -> torch.Tensor:
-    r"""Convert normalized images into flattened ViT-style patches.
+    r"""Convert images into flattened ViT-style patches.
 
     Args:
         image (`torch.Tensor`):
@@ -209,6 +213,7 @@ def patchify_vision(image: torch.Tensor, patch_size: int) -> torch.Tensor:
 
     Raises:
         ValueError: If `height` or `width` is not divisible by `patch_size`.
+
     """
     num_images, height, width, channels = image.shape
     if height % patch_size or width % patch_size:
@@ -240,8 +245,9 @@ def process_vision_for_patches(
     max_num_patches: int,
     min_num_patches: int | None = None,
     pixel_shuffle_scale: int = 1,
+    do_normalize: bool = True,
 ) -> tuple[torch.Tensor, list[int]]:
-    r"""Resize, normalize, and patchify RGB images for the vision encoder.
+    r"""Resize, optionally normalize, and patchify RGB images for the vision encoder.
 
     Args:
         images (`torch.Tensor`):
@@ -258,6 +264,8 @@ def process_vision_for_patches(
         pixel_shuffle_scale (`int`, *optional*, defaults to 1):
             Pixel shuffle scale factor; influences the target grid that the
             function produces.
+        do_normalize (`bool`, *optional*, defaults to True):
+            Rescale and normalize before patching, or keep raw pixels for the device.
 
     Returns:
         `tuple[torch.Tensor, list[int]]`: A pair `(patches, dims_virtual)`
@@ -265,6 +273,7 @@ def process_vision_for_patches(
         / patch_size, channels * patch_size**2)` and `dims_virtual` encodes
         effective `(images, height, width)` dimensions after optional pixel
         shuffling.
+
     """
     # Add batch dim if single image
     if images.dim() == 3:
@@ -295,8 +304,8 @@ def process_vision_for_patches(
     # Back to channel last
     images = images.permute(0, 2, 3, 1)
 
-    # Normalize
-    images = prepare_image_tensor(images)
+    if do_normalize:
+        images = prepare_image_tensor(images)
 
     # Patchify
     patches = patchify_vision(images, patch_size=patch_size)
@@ -336,7 +345,9 @@ class IsaacImageProcessor(ImageProcessingMixin):
         vision_max_num_patches: int = 6144,
         vision_min_num_patches: int = 256,
         pixel_shuffle_scale: int = 2,
+        do_normalize: bool = True,
     ) -> None:
+        self.do_normalize = do_normalize
         self.patch_size = patch_size
         self.vision_max_num_patches = vision_max_num_patches
         self.vision_min_num_patches = vision_min_num_patches
@@ -356,7 +367,7 @@ class IsaacImageProcessor(ImageProcessingMixin):
         all_image_grids: list[torch.Tensor] = []
 
         for image in images:
-            image_tensor = extract_image_pil(image)
+            image_tensor = extract_image_pil(to_pil_image(image))
 
             patches, dims_virtual = process_vision_for_patches(
                 image_tensor,
@@ -370,6 +381,7 @@ class IsaacImageProcessor(ImageProcessingMixin):
                 pixel_shuffle_scale=kwargs.get(
                     "pixel_shuffle_scale", self.pixel_shuffle_scale
                 ),
+                do_normalize=self.do_normalize,
             )
 
             # Isaac packs a dummy temporal dim for images

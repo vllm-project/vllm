@@ -17,8 +17,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from collections.abc import Iterable, Mapping
-from itertools import tee
+from collections.abc import Hashable, Iterable, Mapping
 from typing import Annotated, Any, Literal
 
 import torch
@@ -26,27 +25,24 @@ from torch import nn
 from transformers import BatchFeature, Llama4Config, Llama4VisionConfig
 from transformers.image_utils import SizeDict
 from transformers.models.llama4 import Llama4Processor
-from transformers.models.llama4.image_processing_llama4_fast import (
+from transformers.models.llama4.image_processing_llama4 import (
     find_supported_resolutions,
     get_best_fit,
 )
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
 from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.config.multimodal import BaseDummyOptions
+from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
-    ReplicatedLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -60,9 +56,16 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
-from vllm.multimodal.parse import ImageProcessorItems, ImageSize, MultiModalDataItems
+from vllm.multimodal.parse import (
+    DictEmbeddingItems,
+    ImageProcessorItems,
+    ImageSize,
+    MultiModalDataItems,
+    MultiModalDataParser,
+)
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
@@ -70,6 +73,7 @@ from vllm.multimodal.processing import (
     PromptReplacement,
     PromptUpdate,
     PromptUpdateDetails,
+    cached_encode,
 )
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
@@ -89,12 +93,11 @@ from .vision import is_vit_use_data_parallel, run_dp_sharded_vision_model
 
 
 class Llama4ImagePatchInputs(TensorSchema):
-    """
-    Dimensions:
-        - batch_size: Batch size
-        - total_num_chunks: Batch size * number of chunks
-        - num_channels: Number of channels
-        - image_size: Size of each image
+    """Dimensions:
+    - batch_size: Batch size
+    - total_num_chunks: Batch size * number of chunks
+    - num_channels: Number of channels
+    - image_size: Size of each image
     """
 
     type: Literal["pixel_values"] = "pixel_values"
@@ -217,9 +220,6 @@ class Llama4VisionPixelShuffleMLP(nn.Module):
     ):
         super().__init__()
         self.pixel_shuffle_ratio = config.pixel_shuffle_ratio
-        self.inner_dim = int(
-            config.projector_input_dim // (self.pixel_shuffle_ratio**2)
-        )
         self.output_dim = config.projector_output_dim
         self.mlp = Llama4VisionMLP(
             input_size=config.intermediate_size,
@@ -266,38 +266,24 @@ class Llama4VisionAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
-        if use_data_parallel:
-            self.qkv_proj = ReplicatedLinear(
-                self.embed_dim,
-                self.q_size + 2 * self.kv_size,
-                bias=True,
-                quant_config=quant_config,
-                prefix=f"{prefix}.qkv_proj",
-            )
-            self.o_proj = ReplicatedLinear(
-                self.num_heads * self.head_dim,
-                self.embed_dim,
-                bias=True,
-                quant_config=quant_config,
-                prefix=f"{prefix}.o_proj",
-            )
-        else:
-            self.qkv_proj = QKVParallelLinear(
-                self.embed_dim,
-                self.head_dim,
-                self.num_heads,
-                bias=True,
-                quant_config=quant_config,
-                prefix=f"{prefix}.qkv_proj",
-            )
-            self.o_proj = RowParallelLinear(
-                self.num_heads * self.head_dim,
-                self.embed_dim,
-                bias=True,
-                input_is_parallel=True,
-                quant_config=quant_config,
-                prefix=f"{prefix}.o_proj",
-            )
+        self.qkv_proj = QKVParallelLinear(
+            self.embed_dim,
+            self.head_dim,
+            self.num_heads,
+            bias=True,
+            quant_config=quant_config,
+            prefix=f"{prefix}.qkv_proj",
+            disable_tp=use_data_parallel,
+        )
+        self.o_proj = RowParallelLinear(
+            self.num_heads * self.head_dim,
+            self.embed_dim,
+            bias=True,
+            input_is_parallel=True,
+            quant_config=quant_config,
+            prefix=f"{prefix}.o_proj",
+            disable_tp=use_data_parallel,
+        )
 
         rope_parameters = {
             "rope_type": "mllama4",
@@ -364,8 +350,10 @@ class Llama4VisionEncoderLayer(nn.Module):
             prefix=f"{prefix}.mlp",
         )
 
-        self.input_layernorm = nn.LayerNorm(config.hidden_size)
-        self.post_attention_layernorm = nn.LayerNorm(config.hidden_size)
+        self.input_layernorm = LayerNorm(config.hidden_size, enforce_enable=True)
+        self.post_attention_layernorm = LayerNorm(
+            config.hidden_size, enforce_enable=True
+        )
 
     def forward(
         self,
@@ -375,11 +363,11 @@ class Llama4VisionEncoderLayer(nn.Module):
         residual = hidden_state
         hidden_state = self.input_layernorm(hidden_state)
         hidden_state = self.self_attn(hidden_state)
-        hidden_state = residual + hidden_state
 
         # Feed forward
-        residual = hidden_state
-        hidden_state = self.post_attention_layernorm(hidden_state)
+        hidden_state, residual = self.post_attention_layernorm(
+            hidden_state, residual=residual
+        )
         hidden_state = self.mlp(hidden_state)
         hidden_state = residual + hidden_state
 
@@ -411,16 +399,15 @@ class Llama4VisionEncoder(nn.Module):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        r"""
-        Args:
-            hidden_states: Input tensor of shape
-                (batch_size, sequence_length, hidden_size).
-                Hidden states from the model embeddings, representing
-                the input tokens.
-                associated vectors than the model's internal embedding
-                lookup matrix.
-        """
+        r"""Args:
+        hidden_states: Input tensor of shape
+            (batch_size, sequence_length, hidden_size).
+            Hidden states from the model embeddings, representing
+            the input tokens.
+            associated vectors than the model's internal embedding
+            lookup matrix.
 
+        """
         for encoder_layer in self.layers:
             layer_outputs = encoder_layer(hidden_states)
             hidden_states = layer_outputs[0]
@@ -458,11 +445,6 @@ class Llama4UnfoldConvolution(nn.Module):
         return hidden_states
 
 
-@support_torch_compile(
-    dynamic_arg_dims={"images_flattened": 0},
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Llama4VisionModel(nn.Module):
     def __init__(
         self,
@@ -550,14 +532,79 @@ class Llama4VisionModel(nn.Module):
         return hidden_state
 
 
+def _get_patches_per_image(aspect_ratios: torch.Tensor) -> torch.Tensor:
+    # Multi-tile images also get a global tile.
+    num_tiles = aspect_ratios.prod(-1)
+    return torch.where(num_tiles == 1, num_tiles, num_tiles + 1)
+
+
+def _get_image_fields(hf_inputs: Mapping[str, torch.Tensor], patches_per_chunk: int):
+    empty = torch.empty((0, 2), dtype=torch.long)
+    patches_per_image = _get_patches_per_image(hf_inputs.get("aspect_ratios", empty))
+    return dict(
+        pixel_values=MultiModalFieldConfig.flat_from_sizes("image", patches_per_image),
+        patches_per_image=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
+        aspect_ratios=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
+        image_embeds=MultiModalFieldConfig.flat_from_sizes(
+            "image", patches_per_image * patches_per_chunk
+        ),
+    )
+
+
+class Mllama4MultiModalDataParser(MultiModalDataParser):
+    # The tile grid is what sizes the placeholder range.
+    embedding_fields = {
+        "image": {"image_embeds": "values", "aspect_ratios": "metadata"},
+    }
+
+    def __init__(self, patches_per_chunk: int, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.patches_per_chunk = patches_per_chunk
+
+    def _parse_image_data(self, data):
+        if isinstance(data, dict):
+            if (ratios := data.get("aspect_ratios")) is not None:
+                if (
+                    not isinstance(ratios, torch.Tensor)
+                    or ratios.dtype not in (torch.int32, torch.int64)
+                    or ratios.ndim != 2
+                    or ratios.shape[1] != 2
+                    or not torch.all(ratios > 0)
+                ):
+                    raise ValueError(
+                        "aspect_ratios must contain positive integer [rows, cols] pairs"
+                    )
+                # Exact sizes, so the int64 tensor arithmetic below cannot overflow.
+                tiles = [r * c for r, c in ratios.tolist()]
+                rows = sum(n + (n > 1) for n in tiles) * self.patches_per_chunk
+                if rows > torch.iinfo(torch.int64).max:
+                    raise ValueError("aspect_ratios tile grid is too large")
+                embeds = data.get("image_embeds")
+                if embeds is not None and embeds.shape != (
+                    rows,
+                    self.expected_hidden_size or embeds.shape[-1],
+                ):
+                    raise ValueError(f"image_embeds must have shape ({rows}, hidden)")
+            required, optional = self.embedding_field_sets("image")
+            # Any other field would make the item look locally encodable.
+            if extra := data.keys() - required - optional:
+                raise ValueError(f"Unexpected image embedding fields: {sorted(extra)}")
+            return DictEmbeddingItems(
+                data,
+                modality="image",
+                required_fields=required,
+                optional_fields=optional,
+                fields_factory=lambda d: _get_image_fields(d, self.patches_per_chunk),
+            )
+        return super()._parse_image_data(data)
+
+
 class Mllama4ProcessingInfo(BaseProcessingInfo):
     def get_hf_config(self) -> Llama4Config:
         return self.ctx.get_hf_config(Llama4Config)
 
     def get_hf_processor(self, **kwargs: object) -> Llama4Processor:
-        return self.ctx.get_hf_processor(
-            Llama4Processor, use_fast=kwargs.pop("use_fast", True), **kwargs
-        )
+        return self.ctx.get_hf_processor(Llama4Processor, **kwargs)
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         # Although vLLM can support more images from an infra capability
@@ -577,9 +624,31 @@ class Mllama4ProcessingInfo(BaseProcessingInfo):
         ds_ratio = int(round(1.0 / (vision_config.pixel_shuffle_ratio**2)))
         return (image_size // patch_size) ** 2 // ds_ratio
 
-    def get_max_num_tiles(self) -> int:
+    def get_images_kwargs(
+        self,
+        mm_processor_kwargs: Mapping[str, object] | None = None,
+    ) -> dict[str, Any]:
         image_processor = self.get_hf_processor().image_processor
-        return image_processor.max_patches
+        merged_mm_kwargs = self._merge_and_resolve_mm_processor_kwargs(
+            mm_processor_kwargs or {}
+        )
+        return {
+            "max_patches": image_processor.max_patches,
+            "resize_to_max_canvas": image_processor.resize_to_max_canvas,
+            **merged_mm_kwargs.get("images_kwargs", {}),
+        }
+
+    def get_max_num_tiles(self) -> int:
+        return self.get_images_kwargs()["max_patches"]
+
+    def get_data_parser(self) -> MultiModalDataParser:
+        return Mllama4MultiModalDataParser(
+            patches_per_chunk=self.get_patch_per_chunk(
+                self.get_hf_config().vision_config
+            ),
+            expected_hidden_size=self._get_expected_hidden_size(),
+            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
+        )
 
     def get_image_size_with_most_features(self) -> ImageSize:
         vision_config = self.get_hf_config().vision_config
@@ -589,7 +658,7 @@ class Mllama4ProcessingInfo(BaseProcessingInfo):
 
 
 class Mllama4MultiModalProcessor(BaseMultiModalProcessor[Mllama4ProcessingInfo]):
-    def _get_hf_processor_text(self, mm_counts: Mapping[str, int]) -> str:
+    def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 
     def _postprocess_hf_mm_data(
@@ -598,11 +667,16 @@ class Mllama4MultiModalProcessor(BaseMultiModalProcessor[Mllama4ProcessingInfo])
         hf_processor_mm_kwargs: Mapping[str, object],
         processed_data: BatchFeature,
     ) -> BatchFeature:
+        images_kwargs = self.info.get_images_kwargs(hf_processor_mm_kwargs)
+        # Metadata-only inputs must stay within this request's tile limit.
+        if (ratios := processed_data.get("aspect_ratios")) is not None:
+            max_num_tiles = images_kwargs["max_patches"]
+            if not torch.all(ratios.prod(-1) <= max_num_tiles):
+                raise ValueError(f"aspect_ratios exceed {max_num_tiles} tiles")
+
         if not mm_data:
             return processed_data
 
-        processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
-        image_processor = processor.image_processor
         vision_config = self.info.get_hf_config().vision_config
 
         if processed_data.get("pixel_values") is not None:
@@ -616,28 +690,28 @@ class Mllama4MultiModalProcessor(BaseMultiModalProcessor[Mllama4ProcessingInfo])
 
             tile_size = vision_config.image_size
             possible_resolutions = find_supported_resolutions(
-                max_num_chunks=self.info.get_max_num_tiles(),
+                max_num_chunks=images_kwargs["max_patches"],
                 patch_size=SizeDict(height=tile_size, width=tile_size),
             )
-            best_fit_sizes = [
-                get_best_fit(
-                    (image.size[1], image.size[0]),
-                    torch.tensor(possible_resolutions),
-                    resize_to_max_canvas=image_processor.resize_to_max_canvas,
+            best_fit_sizes = []
+            for image in parsed_images:
+                assert image is not None
+                best_fit_sizes.append(
+                    get_best_fit(
+                        (image.size[1], image.size[0]),
+                        torch.tensor(possible_resolutions),
+                        resize_to_max_canvas=images_kwargs["resize_to_max_canvas"],
+                    )
                 )
-                for image in parsed_images
-            ]
             # TODO tile height/width do not necessarily need to match
-            aspect_ratios = [
-                (image_size[0] // tile_size, image_size[1] // tile_size)
-                for image_size in best_fit_sizes
-            ]
-            patches_per_image = [
-                1 if r_h * r_w == 1 else 1 + r_h * r_w for (r_h, r_w) in aspect_ratios
-            ]
-
-            processed_data["aspect_ratios"] = torch.tensor(aspect_ratios)
-            processed_data["patches_per_image"] = torch.tensor(patches_per_image)
+            aspect_ratios = torch.tensor(
+                [
+                    (image_size[0] // tile_size, image_size[1] // tile_size)
+                    for image_size in best_fit_sizes
+                ]
+            )
+            processed_data["aspect_ratios"] = aspect_ratios
+            processed_data["patches_per_image"] = _get_patches_per_image(aspect_ratios)
 
         return processed_data
 
@@ -646,14 +720,9 @@ class Mllama4MultiModalProcessor(BaseMultiModalProcessor[Mllama4ProcessingInfo])
         hf_inputs: BatchFeature,
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
-        patches_per_image = hf_inputs.get("patches_per_image", torch.empty(0))
-        return dict(
-            pixel_values=MultiModalFieldConfig.flat_from_sizes(
-                "image", patches_per_image
-            ),
-            patches_per_image=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
-            aspect_ratios=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
-        )
+        vision_config = self.info.get_hf_config().vision_config
+        patches_per_chunk = self.info.get_patch_per_chunk(vision_config)
+        return _get_image_fields(hf_inputs, patches_per_chunk)
 
     def _get_prompt_updates(
         self,
@@ -666,8 +735,12 @@ class Mllama4MultiModalProcessor(BaseMultiModalProcessor[Mllama4ProcessingInfo])
 
         num_patches_per_chunk = self.info.get_patch_per_chunk(vision_config)
         hf_processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
-        image_token = hf_processor.image_token
         img_patch_token = hf_processor.img_patch_token
+
+        tokenizer = self.info.get_tokenizer()
+        img_patch_token_ids = cached_encode(
+            tokenizer, img_patch_token, add_special_tokens=False
+        )
 
         def get_replacement(item_idx: int):
             out_item = out_mm_kwargs["image"][item_idx]
@@ -678,12 +751,13 @@ class Mllama4MultiModalProcessor(BaseMultiModalProcessor[Mllama4ProcessingInfo])
                 num_patches_per_chunk=num_patches_per_chunk,
             )
 
-            return PromptUpdateDetails.select_text(repl, img_patch_token)
+            repl_ids = cached_encode(tokenizer, repl, add_special_tokens=False)
+            return PromptUpdateDetails.select_token_ids(repl_ids, img_patch_token_ids)
 
         return [
             PromptReplacement(
                 modality="image",
-                target=image_token,
+                target=[hf_processor.image_token_id],
                 replacement=get_replacement,
             )
         ]
@@ -702,20 +776,16 @@ class Mllama4DummyInputsBuilder(BaseDummyInputsBuilder[Mllama4ProcessingInfo]):
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions],
+        mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
-        num_images = mm_counts.get("image", 0)
-
         (target_width, target_height) = self.info.get_image_size_with_most_features()
-
-        image_overrides = mm_options.get("image")
 
         return {
             "image": self._get_dummy_images(
                 width=target_width,
                 height=target_height,
-                num_images=num_images,
-                overrides=image_overrides,
+                num_images=mm_counts.get("image", 0),
+                overrides=mm_options.get("image"),
             )
         }
 
@@ -741,6 +811,7 @@ class Llama4ForConditionalGeneration(
 
     supports_encoder_tp_data = True
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -754,6 +825,7 @@ class Llama4ForConditionalGeneration(
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         multimodal_config = vllm_config.model_config.multimodal_config
+        assert multimodal_config is not None
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
 
         self.vllm_config = vllm_config
@@ -762,6 +834,9 @@ class Llama4ForConditionalGeneration(
         self.multimodal_config = multimodal_config
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             with set_current_vllm_config(vllm_config):
                 self.vision_model = Llama4VisionModel(
                     config=config.vision_config,
@@ -827,6 +902,9 @@ class Llama4ForConditionalGeneration(
         *,
         use_data_parallel: bool,
     ) -> torch.Tensor:
+        pixel_values = self.input_norm(
+            pixel_values, self.vllm_config.model_config.dtype
+        )
         if use_data_parallel:
             vision_embeddings = run_dp_sharded_vision_model(
                 pixel_values, self.vision_model
@@ -915,6 +993,7 @@ class Llama4ForConditionalGeneration(
         device: torch.device,
         dtype: torch.dtype,
         path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
     ):
         from vllm.v1.worker.encoder_cudagraph_defs import (
             EncoderCudaGraphCaptureInputs,
@@ -925,13 +1004,13 @@ class Llama4ForConditionalGeneration(
         chunks_per_capture = max(
             1, (token_budget + patches_per_chunk - 1) // patches_per_chunk
         )
-        dummy_pixel_values = torch.randn(
+        dummy_pixel_values = torch.zeros(
             chunks_per_capture,
             vision_config.num_channels,
             vision_config.image_size,
             vision_config.image_size,
             device=device,
-            dtype=dtype,
+            dtype=self.input_norm.input_dtype or dtype,
         )
 
         return EncoderCudaGraphCaptureInputs(
@@ -955,11 +1034,11 @@ class Llama4ForConditionalGeneration(
 
     def encoder_cudagraph_forward(
         self,
-        inputs: dict[str, torch.Tensor],
+        values: dict[str, torch.Tensor],
         path: str = "default",
     ) -> torch.Tensor:
         return self.encode_image_chunks(
-            inputs["pixel_values"],
+            values["pixel_values"],
             use_data_parallel=False,
         ).flatten(0, 1)
 
@@ -1009,6 +1088,15 @@ class Llama4ForConditionalGeneration(
         ]
 
     def embed_multimodal(self, **kwargs) -> MultiModalEmbeddings:
+        if (image_embeds := kwargs.get("image_embeds")) is not None:
+            assert isinstance(image_embeds, torch.Tensor)
+            aspect_ratios = kwargs["aspect_ratios"]
+            assert isinstance(aspect_ratios, torch.Tensor)
+            num_tokens = (
+                _get_patches_per_image(aspect_ratios)
+                * self.get_image_patches_per_chunk()
+            )
+            return image_embeds.split(num_tokens.flatten().tolist())
         image_input = self._parse_and_validate_image_input(**kwargs)
         if image_input is None:
             return []
@@ -1035,49 +1123,6 @@ class Llama4ForConditionalGeneration(
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
-
-    def separate_weights(
-        self,
-        weights: Iterable[tuple[str, torch.Tensor]],
-        prefix: str,
-    ) -> tuple[Iterable[tuple[str, torch.Tensor]], Iterable[tuple[str, torch.Tensor]]]:
-        weights1, weights2 = tee(weights, 2)
-
-        def get_prefix_weights() -> Iterable[tuple[str, torch.Tensor]]:
-            for name, data in weights1:
-                if name.startswith(prefix):
-                    yield (name, data)
-
-        def get_other_weights() -> Iterable[tuple[str, torch.Tensor]]:
-            for name, data in weights2:
-                if not name.startswith(prefix):
-                    yield (name, data)
-
-        return get_prefix_weights(), get_other_weights()
-
-    def _consolidate_qkv_weights(
-        self, weights: Iterable[tuple[str, torch.Tensor]]
-    ) -> Iterable[tuple[str, torch.Tensor]]:
-        qkv_idx_mappings = {
-            ".self_attn.q_proj": 0,
-            ".self_attn.k_proj": 1,
-            ".self_attn.v_proj": 2,
-        }
-        qkv_weights = {}
-        for name, loaded_weight in weights:
-            for weight_name, idx in qkv_idx_mappings.items():
-                if weight_name not in name:
-                    continue
-                new_name = name.replace(weight_name, ".self_attn.qkv_proj")
-                if new_name not in qkv_weights:
-                    qkv_weights[new_name] = [None] * 3
-                qkv_weights[new_name][idx] = loaded_weight
-                break
-            else:
-                yield name, loaded_weight
-        for key, weight in qkv_weights.items():
-            qkv_weight = torch.cat(weight, dim=0)
-            yield key, qkv_weight
 
     def _rename_weight_for_modelopt_checkpoint(self, name: str) -> str:
         """Rename weights from ModelOpt llama4 fp8 checkpoints to vLLM
@@ -1132,13 +1177,10 @@ class Llama4ForConditionalGeneration(
         """Load non-language-model weights with stacking support."""
         updated_params = set()
 
-        if self.use_data_parallel:
-            other_weights = self._consolidate_qkv_weights(other_weights)
-
         for name, loaded_weight in other_weights:
             # Try stacked parameter mapping first
             for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name or self.use_data_parallel:
+                if weight_name not in name:
                     continue
                 name = name.replace(weight_name, param_name)
                 param = params_dict[name]
@@ -1259,9 +1301,7 @@ class Llama4ForConditionalGeneration(
         return updated_params
 
     def get_mm_mapping(self) -> MultiModelKeys:
-        """
-        Get the module prefix in multimodal models
-        """
+        """Get the module prefix in multimodal models."""
         return MultiModelKeys.from_string_field(
             language_model="language_model",
             connector=[
@@ -1271,21 +1311,18 @@ class Llama4ForConditionalGeneration(
             tower_model="vision_model.",
         )
 
-    def get_num_mm_encoder_tokens(self, num_image_tokens: int) -> int:
+    def get_mm_lora_token_counts(
+        self,
+        *,
+        modality: str,
+        mm_kwargs: MultiModalKwargsItem | None,
+        num_mm_embeds: int,
+    ) -> tuple[int, int | None]:
+        del modality, mm_kwargs
         vision_config = self.config.vision_config
         patches_per_chunk = Mllama4ProcessingInfo.get_patch_per_chunk(vision_config)
-        if num_image_tokens <= 0 or patches_per_chunk <= 0:
-            return 0
+        if num_mm_embeds <= 0 or patches_per_chunk <= 0:
+            return 0, 0
         raw_patches = (vision_config.image_size // vision_config.patch_size) ** 2
-        num_chunks = num_image_tokens // patches_per_chunk
-        # Encoder processes raw_patches + 1 (CLS) per chunk
-        return num_chunks * (raw_patches + 1)
-
-    def get_num_mm_connector_tokens(self, num_vision_tokens: int) -> int:
-        vision_config = self.config.vision_config
-        raw_patches = (vision_config.image_size // vision_config.patch_size) ** 2
-        if num_vision_tokens <= 0:
-            return 0
-        num_chunks = num_vision_tokens // (raw_patches + 1)
-        patches_per_chunk = Mllama4ProcessingInfo.get_patch_per_chunk(vision_config)
-        return num_chunks * patches_per_chunk
+        num_chunks = num_mm_embeds // patches_per_chunk
+        return num_chunks * (raw_patches + 1), num_chunks * patches_per_chunk

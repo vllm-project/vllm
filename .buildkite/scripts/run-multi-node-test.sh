@@ -6,7 +6,7 @@ set -euox pipefail
 # Check multiple indicators:
 if [ -e /dev/kfd ] || \
     [ -d /opt/rocm ] || \
-    command -v rocm-smi &> /dev/null || \
+    command -v amd-smi &> /dev/null || \
     [ -n "${ROCM_HOME:-}" ]; then
     IS_ROCM=1
 else
@@ -38,8 +38,70 @@ for command in "${COMMANDS[@]}"; do
 done
 
 
+STARTED_CONTAINERS=()
+NETWORK_CREATED=0
+OWNER_PID_NS=$(readlink /proc/self/ns/pid)
+RUN_DIR=$(mktemp -d)
+NETWORK_NAME="docker-net-${RUN_DIR##*/}"
+OWNER_PID="$$"
+OWNER_LABEL="vllm.multi_node.owner_pid"
+OWNER_NS_LABEL="vllm.multi_node.owner_pid_ns"
+NETWORK_LABEL="vllm.multi_node.network"
+
+cleanup_stale_network() {
+    local net=$1
+    local owner_pid
+    owner_pid=$(docker network inspect --format "{{with .Labels}}{{index . \"$OWNER_LABEL\"}}{{end}}" "$net") || return 1
+    if [[ ! "$owner_pid" =~ ^[1-9][0-9]*$ ]]; then
+        echo "$net has no valid owner PID; refusing to remove it." >&2
+        return 1
+    fi
+    local owner_ns
+    owner_ns=$(docker network inspect --format "{{with .Labels}}{{index . \"$OWNER_NS_LABEL\"}}{{end}}" "$net") || return 1
+    if [[ -z "$owner_ns" || "$owner_ns" != "$OWNER_PID_NS" || -d "/proc/$owner_pid" ]]; then
+        echo "$net belongs to another PID namespace or a live process; refusing to remove it." >&2
+        return 1
+    fi
+
+    # Check every attachment before deleting any of them.
+    local container_ids
+    container_ids=$(docker network inspect --format '{{range $id, $_ := .Containers}}{{println $id}}{{end}}' "$net") || return 1
+    local verified_cids=()
+    local cid
+    while IFS= read -r cid; do
+        [ -n "$cid" ] || continue
+        local container_owner
+        container_owner=$(docker inspect --format "{{with .Config.Labels}}{{index . \"$OWNER_LABEL\"}}:{{index . \"$NETWORK_LABEL\"}}{{end}}" "$cid") || return 1
+        if [ "$container_owner" != "${owner_pid}:${net}" ]; then
+            echo "Container $cid on $net does not match dead owner ${owner_pid}:${net} (got '$container_owner'); refusing to remove it." >&2
+            return 1
+        fi
+        verified_cids+=("$cid")
+    done <<< "$container_ids"
+
+    if [ "${#verified_cids[@]}" -gt 0 ]; then
+        docker rm -f "${verified_cids[@]}" || return 1
+    fi
+
+    docker network rm "$net"
+}
+
 start_network() {
-    docker network create --subnet=192.168.10.0/24 docker-net
+    local existing_networks
+    existing_networks=$(docker network ls --filter "label=$OWNER_LABEL" --format '{{.Name}}') || return 1
+    local net
+    while IFS= read -r net; do
+        if [[ "$net" =~ ^docker-net-tmp\.[A-Za-z0-9]{10}$ ]]; then
+            cleanup_stale_network "$net" || return 1
+        fi
+    done <<< "$existing_networks"
+
+    # Let Docker pick a free subnet even when an older job left its network behind.
+    docker network create \
+        --label "${OWNER_LABEL}=${OWNER_PID}" \
+        --label "${OWNER_NS_LABEL}=${OWNER_PID_NS}" \
+        "$NETWORK_NAME"
+    NETWORK_CREATED=1
 }
 
 start_nodes() {
@@ -65,22 +127,22 @@ start_nodes() {
         # 1. --shm-size=10.24gb is required. don't use --ipc=host
         # 2. pass HF_TOKEN to the container
         # 3. map the huggingface cache directory to the container
-        # 3. assign ip addresses to the containers (head node: 192.168.10.10, worker nodes:
-        #    starting from 192.168.10.11)
-        docker run -d "${GPU_DEVICES[@]}" --shm-size=10.24gb -e HF_TOKEN \
-            -v ~/.cache/huggingface:/root/.cache/huggingface --name "node$node" \
-            --network docker-net --ip 192.168.10.$((10 + $node)) --rm "$DOCKER_IMAGE" \
-            /bin/bash -c "tail -f /dev/null"
+        CONTAINER_ID=$(docker run -d "${GPU_DEVICES[@]}" --shm-size=10.24gb -e HF_TOKEN \
+            -v ~/.cache/huggingface:/root/.cache/huggingface --name "$NETWORK_NAME-node$node" \
+            --label "${OWNER_LABEL}=${OWNER_PID}" --label "${NETWORK_LABEL}=${NETWORK_NAME}" \
+            --network "$NETWORK_NAME" --network-alias "node$node" --rm "$DOCKER_IMAGE" \
+            /bin/bash -c "tail -f /dev/null")
+        STARTED_CONTAINERS+=("$CONTAINER_ID")
 
         # organize containers into a ray cluster
         if [ "$node" -eq 0 ]; then
             # start the ray head node
-            docker exec -d "node$node" /bin/bash -c "ray start --head --port=6379 --block"
+            docker exec -d "$CONTAINER_ID" /bin/bash -c "ray start --head --port=6379 --block"
             # wait for the head node to be ready
             sleep 10
         else
             # start the ray worker nodes, and connect them to the head node
-            docker exec -d "node$node" /bin/bash -c "ray start --address=192.168.10.10:6379 --block"
+            docker exec -d "$CONTAINER_ID" /bin/bash -c "ray start --address=node0:6379 --block"
         fi
     done
 
@@ -88,7 +150,7 @@ start_nodes() {
     sleep 10
 
     # print the cluster status
-    docker exec node0 /bin/bash -c "ray status"
+    docker exec "${STARTED_CONTAINERS[0]}" /bin/bash -c "ray status"
 }
 
 run_nodes() {
@@ -106,22 +168,30 @@ run_nodes() {
         done
         echo "Running node$node with GPU devices: $DEVICE_LIST"
         if [ "$node" -ne 0 ]; then
-            docker exec -d "node$node" /bin/bash -c "cd $WORKING_DIR ; ${COMMANDS[$node]}"
+            docker exec -d "${STARTED_CONTAINERS[$node]}" /bin/bash -c "cd $WORKING_DIR ; ${COMMANDS[$node]}"
         else
             # Allocate a TTY (-t -i) for the foreground head node so its output
             # keeps ANSI color in the Buildkite log (see run-amd-test.sh).
-            docker exec -t -i "node$node" /bin/bash -c "cd $WORKING_DIR ; ${COMMANDS[$node]}"
+            docker exec -t -i "${STARTED_CONTAINERS[$node]}" /bin/bash -c "cd $WORKING_DIR ; ${COMMANDS[$node]}"
         fi
     done
 }
 cleanup() {
-    for node in $(seq 0 $(($NUM_NODES-1))); do
-        docker stop "node$node"
-    done
-    docker network rm docker-net
+    local status=$?
+    local cleanup_status=0
+    if [ "${#STARTED_CONTAINERS[@]}" -gt 0 ]; then
+        docker rm -f "${STARTED_CONTAINERS[@]}" || cleanup_status=$?
+    fi
+    if [ "$NETWORK_CREATED" -eq 1 ]; then
+        docker network rm "$NETWORK_NAME" || cleanup_status=$?
+    fi
+    rmdir "$RUN_DIR" || cleanup_status=$?
+    if [ "$status" -ne 0 ]; then
+        return "$status"
+    fi
+    return "$cleanup_status"
 }
 trap cleanup EXIT
 start_network
 start_nodes
 run_nodes
-

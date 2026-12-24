@@ -12,22 +12,36 @@ def _gather_prefill_cache_inputs(
     tensors: tuple[torch.Tensor, ...],
     slot_mapping: torch.Tensor,
     num_decode_tokens: int,
+    shard_decode_requests: bool = False,
 ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-    """Keep replicated decode writes local and gather partitioned prefills."""
+    """Gather PCP cache inputs while preserving replicated KV-cache state.
+
+    PCP-only execution shards decode requests across ranks. In that mode each
+    rank must gather the other owners' decode KV as well as partitioned prefill
+    KV so every PCP rank retains a complete cache replica. DCP execution keeps
+    decode requests replicated and uses the legacy prefill-only gather.
+    """
     local_num_tokens = tensors[0].shape[0]
     assert all(tensor.shape[0] == local_num_tokens for tensor in tensors)
     assert 0 <= num_decode_tokens <= local_num_tokens
 
+    pcp_group = get_pcp_group()
+    pcp_size = pcp_group.world_size
+    assert slot_mapping.shape[0] >= pcp_size * local_num_tokens
+    gathered_slot_mapping = slot_mapping[: pcp_size * local_num_tokens]
+    if shard_decode_requests:
+        gathered_inputs = tuple(
+            pcp_group.all_gather(tensor.contiguous(), dim=0) for tensor in tensors
+        )
+        return gathered_inputs, gathered_slot_mapping
+
     if num_decode_tokens == local_num_tokens:
         return tensors, slot_mapping[:num_decode_tokens]
 
-    pcp_group = get_pcp_group()
     gathered_prefills = tuple(
         pcp_group.all_gather(tensor[num_decode_tokens:].contiguous(), dim=0)
         for tensor in tensors
     )
-    pcp_size = pcp_group.world_size
-    gathered_slot_mapping = slot_mapping[: pcp_size * local_num_tokens]
     if num_decode_tokens == 0:
         return gathered_prefills, gathered_slot_mapping
 
@@ -50,9 +64,18 @@ def maybe_gather_mla_latent_cache_inputs(
     k_pe: torch.Tensor,
     slot_mapping: torch.Tensor | None,
     num_decode_tokens: int | None,
-    use_pcp: bool,
+    pcp_partitioned: bool,
+    pcp_shard_decode_requests: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    if not use_pcp or num_decode_tokens is None:
+    """Return the MLA KV-cache inputs of one forward.
+
+    `pcp_partitioned` indicates whether this forward's tokens and slot mapping
+    are partitioned across PCP ranks.
+    """
+    if not pcp_partitioned or num_decode_tokens is None:
+        if slot_mapping is not None and kv_c_normed.shape[0] > slot_mapping.shape[0]:
+            num_slots = slot_mapping.shape[0]
+            return kv_c_normed[:num_slots], k_pe[:num_slots], slot_mapping
         return kv_c_normed, k_pe, slot_mapping
     assert slot_mapping is not None
     num_tokens = kv_c_normed.shape[0]
@@ -61,6 +84,7 @@ def maybe_gather_mla_latent_cache_inputs(
         (kv_c_normed, k_pe_flat),
         slot_mapping,
         num_decode_tokens,
+        pcp_shard_decode_requests,
     )
     cache_k_pe = cache_k_pe_flat.view(-1, *k_pe.shape[1:])
     return cache_kv_c, cache_k_pe, cache_slot_mapping
@@ -70,14 +94,38 @@ def maybe_gather_indexer_k(
     k: torch.Tensor,
     slot_mapping: torch.Tensor,
     num_decode_tokens: int,
-    use_pcp: bool,
+    pcp_partitioned: bool,
+    pcp_shard_decode_requests: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if not use_pcp:
+    """Return the indexer K-cache inputs of one forward."""
+    if not pcp_partitioned:
+        if k.shape[0] > slot_mapping.shape[0]:
+            k = k[: slot_mapping.shape[0]]
         return k, slot_mapping
     (cache_k,), cache_slot_mapping = _gather_prefill_cache_inputs(
-        (k,), slot_mapping, num_decode_tokens
+        (k,),
+        slot_mapping,
+        num_decode_tokens,
+        pcp_shard_decode_requests,
     )
     return cache_k, cache_slot_mapping
+
+
+def sync_replicated_decode_rows(
+    tensors: tuple[torch.Tensor | None, ...], num_decode_tokens: int
+) -> None:
+    """Overwrite every PCP rank's decode rows with PCP rank 0's.
+
+    Under PCP+DCP each decode runs on every PCP rank. The copies are not
+    bitwise reproducible across ranks and drift apart layer by layer, while DCP
+    attends with each rank's own query and writes each decode token's KV from
+    its owner's copy. Rank 0's copy is the one that is sampled.
+    """
+    present = [t for t in tensors if t is not None]
+    rows = torch.cat([t[:num_decode_tokens] for t in present], dim=-1)
+    get_pcp_group().broadcast(rows, src=0)
+    for t, r in zip(present, rows.split([t.shape[-1] for t in present], dim=-1)):
+        t[:num_decode_tokens].copy_(r)
 
 
 def finalize_mla_pcp_decode(

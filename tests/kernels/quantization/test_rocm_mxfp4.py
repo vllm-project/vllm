@@ -10,7 +10,7 @@ This file keeps the ROCm-specific FP4 coverage:
   paths
 
 Generic MXFP4 wrapper/reference checks already live in
-``tests/kernels/quantization/test_quark.py``.
+`tests/kernels/quantization/test_quark.py`.
 """
 
 import importlib
@@ -22,7 +22,7 @@ import torch
 from tests.kernels.utils import _assert_accurate, _assert_deterministic
 from tests.quantization.reference_mxfp4 import dq_mxfp4_torch, qdq_mxfp4_torch
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import on_gfx950
+from vllm.platforms.rocm import on_gfx950, on_rdna4
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="ROCm-specific tests"
@@ -50,7 +50,7 @@ SKINNY_GEMM_PASS_RATES = {
 }
 PRESHUFFLED_SHAPES = [
     (64, 4096, 8192),
-    (32, 8192, 8192),
+    (32, 16384, 16384),
 ]
 
 
@@ -147,26 +147,15 @@ def test_fp4_env_defaults():
     """ROCm FP4 env defaults should stay stable for the AITER gates."""
     import vllm.envs as envs
 
-    assert envs.VLLM_ROCM_USE_AITER_FP4_ASM_GEMM is False
-    assert envs.VLLM_ROCM_USE_AITER_FP4BMM is True
+    assert envs.VLLM_ROCM_USE_AITER_FP4BMM is False
 
 
 @pytest.mark.parametrize(
-    (
-        "use_aiter",
-        "use_fp4_asm_gemm",
-        "use_fp4bmm",
-    ),
-    [
-        (True, True, True),
-        (True, True, False),
-        (True, False, True),
-        (False, True, True),
-    ],
+    ("use_aiter", "use_fp4bmm"),
+    [(True, True), (True, False), (False, True)],
 )
 def test_rocm_aiter_fp4_enablement_follows_env_and_arch(
     use_aiter,
-    use_fp4_asm_gemm,
     use_fp4bmm,
     monkeypatch,
 ):
@@ -182,22 +171,16 @@ def test_rocm_aiter_fp4_enablement_follows_env_and_arch(
     _assert_aiter_supported()
 
     on_gfx950_value = on_gfx950()
-    expected_asm_gemm = use_aiter and use_fp4_asm_gemm and on_gfx950_value
+    expected_asm_gemm = use_aiter and on_gfx950_value
     expected_fp4bmm = use_aiter and use_fp4bmm and on_gfx950_value
 
     with monkeypatch.context() as mp:
         mp.setenv("VLLM_ROCM_USE_AITER", "1" if use_aiter else "0")
-        mp.setenv(
-            "VLLM_ROCM_USE_AITER_FP4_ASM_GEMM",
-            "1" if use_fp4_asm_gemm else "0",
-        )
         mp.setenv("VLLM_ROCM_USE_AITER_FP4BMM", "1" if use_fp4bmm else "0")
         _reload_envs()
         rocm_aiter_ops.refresh_env_variables()
 
-        assert (
-            rocm_aiter_ops.is_asm_fp4_gemm_dynamic_quant_enabled() is expected_asm_gemm
-        )
+        assert rocm_aiter_ops.is_asm_fp4_gemm_supported() is expected_asm_gemm
         assert rocm_aiter_ops.is_fp4bmm_enabled() is expected_fp4bmm
 
 
@@ -410,7 +393,7 @@ def test_aiter_fp4_gemm_preshuffled_tuned_shapes(shape):
     from aiter import per_1x32_f4_quant_hip
     from aiter.ops.shuffle import shuffle_weight
     from aiter.ops.triton.gemm_afp4wfp4 import (
-        gemm_afp4wfp4_preshuffled_weight_scales,
+        gemm_afp4wfp4_preshuffle,
     )
     from aiter.ops.triton.quant import dynamic_mxfp4_quant
 
@@ -421,7 +404,12 @@ def test_aiter_fp4_gemm_preshuffled_tuned_shapes(shape):
     M, K, N = shape
 
     assert M <= 64
-    assert rocm_aiter_ops.is_triton_gemm_afp4wfp4_presh_ws_tuned(N, K)
+    # The predicate takes K as packed bytes, matching `weight.shape[1]`, and
+    # must agree with the config the kernel itself resolves.
+    assert rocm_aiter_ops.is_triton_gemm_afp4wfp4_presh_ws_tuned(N, K // 2)
+    from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
+
+    assert get_gemm_config("GEMM-AFP4WFP4_PRESHUFFLED", M, N, K)[1]
 
     A = torch.randn(M, K, dtype=torch.bfloat16)
     B = torch.randn(N, K, dtype=torch.bfloat16)
@@ -446,7 +434,7 @@ def test_aiter_fp4_gemm_preshuffled_tuned_shapes(shape):
 
     def run_preshuffled() -> torch.Tensor:
         y = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
-        return gemm_afp4wfp4_preshuffled_weight_scales(
+        return gemm_afp4wfp4_preshuffle(
             A_q.contiguous().view(torch.uint8),
             B_fp4.contiguous().view(torch.uint8).reshape(B_fp4.shape[0] // 16, -1),
             A_s,
@@ -461,6 +449,18 @@ def test_aiter_fp4_gemm_preshuffled_tuned_shapes(shape):
     assert torch.isfinite(out).all()
 
     _assert_deterministic(run_preshuffled, n_runs=3)
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
+def test_aiter_fp4_preshuffled_tuned_gate_uses_logical_k():
+    """AITER ships N=16384-K=16384 but not N=16384-K=8192, so a K=8192 layer
+    has no tuned preshuffled config even though twice its K does."""
+    _assert_aiter_supported()
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    rocm_aiter_ops.is_triton_gemm_afp4wfp4_presh_ws_tuned.cache_clear()
+    assert rocm_aiter_ops.is_triton_gemm_afp4wfp4_presh_ws_tuned(16384, 16384 // 2)
+    assert not rocm_aiter_ops.is_triton_gemm_afp4wfp4_presh_ws_tuned(16384, 8192 // 2)
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
@@ -503,7 +503,7 @@ def test_aiter_fp4_gemm_a4w4_determinism():
     ],
 )
 def test_aiter_hardware_fp4_dynamic_quant_format(shape):
-    """aiter hardware FP4 dynamic quant produces correct output format.
+    """Aiter hardware FP4 dynamic quant produces correct output format.
 
     Tests gfx950 hardware-accelerated FP4 quantization (OCP MXFP4 E2M1).
     Parity with B200 scaled_fp4_quant: block_size=32, packed uint8 output.
@@ -537,7 +537,7 @@ def test_aiter_hardware_fp4_quant_vs_triton():
     the Triton path.
 
     The packed bytes are not identical on gfx950, but with
-    ``shuffle_scale=False`` the dequantized results match tightly.
+    `shuffle_scale=False` the dequantized results match tightly.
     """
     _assert_aiter_supported()
 
@@ -613,11 +613,13 @@ def test_aiter_fp4_gemm_skinny_shapes(M, N, K):
     out = gemm_afp4wfp4(A_fp4, B_fp4, A_scale, B_scale)
 
     assert out.shape == (M, N)
+    assert out.dtype == torch.bfloat16
     assert not torch.any(torch.isnan(out))
 
+    # Accumulate in FP32, then match the GEMM's BF16 output rounding.
     A_dq = quant_dequant_mxfp4(A)
     B_dq = quant_dequant_mxfp4(B)
-    ref = torch.matmul(A_dq.float(), B_dq.t().float())
+    ref = torch.matmul(A_dq.float(), B_dq.t().float()).to(torch.bfloat16).float()
 
     _print_close_stats(
         f"skinny_gemm M={M} N={N} K={K}",
@@ -636,3 +638,268 @@ def test_aiter_fp4_gemm_skinny_shapes(M, N, K):
         pass_rate=pass_rate,
         max_violation_factor=GEMM_MAX_VIOLATION_FACTOR,
     )
+
+
+@pytest.mark.parametrize(
+    ("shape", "supported"),
+    [
+        ((2560, 80), True),  # shared_expert gate/up_proj (in=2560 -> sn=80)
+        ((1280, 80), True),  # gate/up_proj under TP=2 (out sharded)
+        ((2560, 8), True),  # minimal aligned columns
+        ((32, 8), True),  # minimal aligned rows and columns
+        ((2560, 20), False),  # shared_expert down_proj (in=640 -> sn=20)
+        ((2560, 10), False),  # down_proj under TP=2 (in 640->320 -> sn=10)
+        ((30, 8), False),  # rows not a multiple of 32
+    ],
+)
+def test_asm_fp4_scale_swizzle_supported_shape_rules(shape, supported):
+    """The ASM swizzle needs rows % 32 == 0 and columns % 8 == 0."""
+    from vllm.model_executor.kernels.linear.mxfp4.aiter import (
+        _asm_fp4_scale_swizzle_supported,
+    )
+
+    weight_scale = torch.empty(shape, dtype=torch.uint8, device="cpu")
+    assert _asm_fp4_scale_swizzle_supported(weight_scale) is supported
+
+
+def test_asm_fp4_scale_swizzle_rejects_non_2d():
+    from vllm.model_executor.kernels.linear.mxfp4.aiter import (
+        _asm_fp4_scale_swizzle_supported,
+    )
+
+    assert not _asm_fp4_scale_swizzle_supported(
+        torch.empty(2560, dtype=torch.uint8, device="cpu")
+    )
+    assert not _asm_fp4_scale_swizzle_supported(
+        torch.empty(80, 2, 16, dtype=torch.uint8, device="cpu")
+    )
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
+@pytest.mark.parametrize(
+    ("asm_tuned", "preshuffle_tuned", "weight_shape", "scale_shape", "expected"),
+    [
+        (True, True, (1280, 4096), (1280, 256), True),
+        (True, False, (1280, 4096), (1280, 256), False),
+        (False, True, (1280, 4096), (1280, 256), False),
+        # Tuned, but the scale can't be swizzled for ASM (columns % 8 != 0).
+        (True, True, (2560, 160), (2560, 10), False),
+    ],
+    ids=["tuned", "preshuffle_untuned", "asm_untuned", "misaligned_scale"],
+)
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_aiter_mxfp4_asm_layout_follows_aiter_tuned_configs(
+    asm_tuned,
+    preshuffle_tuned,
+    weight_shape,
+    scale_shape,
+    expected,
+    batch_invariant,
+    monkeypatch,
+):
+    """A layer takes the ASM layout only when aiter has tuned configs for both
+    the ASM GEMM and the preshuffled Triton GEMM, the scale can be swizzled and
+    batch invariance is off. Otherwise it stays on the Triton layout."""
+    from torch.nn.parameter import Parameter
+
+    import vllm.envs as envs
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.kernels.linear.mxfp4.aiter import AiterMxfp4LinearKernel
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    expected = expected and not batch_invariant
+    monkeypatch.setattr(rocm_aiter_ops, "is_asm_fp4_gemm_tuned", lambda n, k: asm_tuned)
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "is_triton_gemm_afp4wfp4_presh_ws_tuned",
+        lambda n, k: preshuffle_tuned,
+    )
+    kernel = object.__new__(AiterMxfp4LinearKernel)
+    kernel.asm_gemm_supported = True
+    kernel.use_asm_gemm = False
+    kernel.out_dtype = torch.bfloat16
+
+    layer = torch.nn.Module()
+    layer.weight = Parameter(
+        torch.zeros(weight_shape, dtype=torch.uint8, device="cuda"),
+        requires_grad=False,
+    )
+    layer.weight_scale = Parameter(
+        torch.zeros(scale_shape, dtype=torch.uint8, device="cuda"),
+        requires_grad=False,
+    )
+    kernel.process_weights_after_loading(layer)
+
+    assert kernel.use_asm_gemm is expected
+    if not expected:
+        # Triton path stores the transposed, contiguous scale.
+        assert tuple(layer.weight_scale.shape) == scale_shape[::-1]
+        assert layer.weight_scale.is_contiguous()
+
+
+# RDNA4 FP8 activations / MXFP4 weights -----------------------------
+
+
+@pytest.mark.skipif(not on_rdna4(), reason="requires ROCm RDNA4")
+def test_rdna4_flydsl_auto_stores_fp8_activation_key(monkeypatch):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.kernels.linear import (
+        Rdna4Mxfp4LinearKernel,
+        init_mxfp4_linear_kernel,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8DynamicTokenSym,
+        kMxfp4Dynamic,
+    )
+
+    supported, reason = Rdna4Mxfp4LinearKernel.is_supported()
+    if not supported:
+        pytest.skip(reason or "requires FlyDSL MXFP4 support")
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0")
+    with set_current_vllm_config(VllmConfig()):
+        kernel = init_mxfp4_linear_kernel(kMxfp4Dynamic)
+
+    assert isinstance(kernel, Rdna4Mxfp4LinearKernel)
+    assert kernel.config.activation_quant_key == kFp8DynamicTokenSym
+
+
+def _make_static_fp8_mxfp4_layer(packed, scales, backend):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.quantization.quark.schemes.quark_w4a8_mxfp4_fp8 import (  # noqa: E501
+        QuarkW4A8_MXFP4_FP8,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8StaticTensorSym,
+    )
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+    n, half_k = packed.shape
+    config = VllmConfig(kernel_config={"linear_backend_per_quant": {"mxfp4": backend}})
+    with set_current_vllm_config(config), torch.device(packed.device):
+        scheme = QuarkW4A8_MXFP4_FP8(kFp8StaticTensorSym)
+        layer = torch.nn.Module()
+        scheme.create_weights(
+            layer, [n], half_k * 2, torch.bfloat16, default_weight_loader
+        )
+        default_weight_loader(layer.weight, packed)
+        default_weight_loader(layer.weight_scale, scales)
+        default_weight_loader(
+            layer.input_scale, torch.tensor([0.125], device=packed.device)
+        )
+        scheme.process_weights_after_loading(layer)
+    return scheme, layer
+
+
+def _make_dynamic_fp8_mxfp4_layer(packed, scales, backend):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.kernels.linear import init_mxfp4_linear_kernel
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8DynamicTokenSym,
+    )
+
+    config = VllmConfig(kernel_config={"linear_backend_per_quant": {"mxfp4": backend}})
+    with set_current_vllm_config(config):
+        kernel = init_mxfp4_linear_kernel(kFp8DynamicTokenSym)
+        layer = torch.nn.Module()
+        layer.register_parameter("weight", torch.nn.Parameter(packed.clone(), False))
+        layer.register_parameter(
+            "weight_scale", torch.nn.Parameter(scales.clone(), False)
+        )
+        kernel.process_weights_after_loading(layer)
+    return kernel, layer
+
+
+@pytest.mark.skipif(not on_rdna4(), reason="requires ROCm RDNA4")
+@pytest.mark.parametrize("shape", [(7, 70, 160), (73, 128, 1120)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_rdna4_flydsl_fp8_matches_quark_emulation(shape, dtype, dynamic, dist_init):
+    """Static and per-token FP8 match Quark emulation exactly.
+
+    Dyadic inputs and bounded exponents make FP32 accumulation exact, so this
+    comparison also catches nibble order, scale placement and cached pointers.
+    """
+    m, n, k = shape
+    generator = torch.Generator(device="cuda").manual_seed(37)
+    x = torch.randint(-8, 8, (1, m, k), generator=generator, device="cuda")
+    x = (x * 0.125).to(dtype)
+    if dynamic:
+        # Peak 56 gives an exactly representable per-token scale of 1/8.
+        x[..., 0] = 56
+    if m == 7:
+        x = torch.stack((x, x), dim=-1)[..., 0]
+        assert not x.is_contiguous()
+    make_layer = (
+        _make_dynamic_fp8_mxfp4_layer if dynamic else _make_static_fp8_mxfp4_layer
+    )
+    results = []
+    for _ in range(2):
+        packed = torch.randint(
+            0,
+            256,
+            (n, k // 2),
+            generator=generator,
+            device="cuda",
+            dtype=torch.uint8,
+        )
+        scales = torch.randint(
+            124,
+            130,
+            (n, k // 32),
+            generator=generator,
+            device="cuda",
+            dtype=torch.uint8,
+        )
+        scheme, layer = make_layer(packed, scales, "flydsl")
+        # Quark's reference decoder requires N*K divisible by 512. Pad its
+        # output rows while retaining the unpadded FlyDSL tail being tested.
+        reference_n = (n + 15) // 16 * 16
+        reference_scheme, reference_layer = make_layer(
+            torch.nn.functional.pad(packed, (0, 0, 0, reference_n - n)),
+            torch.nn.functional.pad(scales, (0, 0, 0, reference_n - n), value=127),
+            "emulation",
+        )
+        expected = reference_scheme.apply_weights(reference_layer, x)[..., :n]
+        actual = scheme.apply_weights(layer, x)
+        assert actual.shape == (1, m, n) and actual.dtype == dtype
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        results.append(actual)
+        bias = torch.linspace(-1, 1, n, device="cuda", dtype=dtype)
+        torch.testing.assert_close(
+            scheme.apply_weights(layer, x, bias), expected + bias, atol=0, rtol=0
+        )
+    assert not torch.equal(*results)
+
+
+@pytest.mark.skipif(not on_rdna4(), reason="requires ROCm RDNA4")
+@pytest.mark.parametrize(
+    ("engine", "exponent_gap"),
+    [("register", 28), ("hybrid", 28), ("register", 29)],
+    ids=["register-folded-subnormal", "hybrid-folded-subnormal", "grouped-fallback"],
+)
+def test_rdna4_flydsl_mxfp4_decoded_weights(engine, exponent_gap):
+    """Identity activations expose each weight, including tiny K32 groups."""
+    from vllm.model_executor.kernels.linear.mxfp4.rdna4.runtime import (
+        gemm,
+        prepare_weights,
+    )
+
+    n, k = 19, 64
+    codes = torch.arange(n * k, device="cuda", dtype=torch.int32).reshape(n, k) % 16
+    packed = (codes[:, ::2] | (codes[:, 1::2] << 4)).byte()
+    scales = torch.full((n, 2), 100, device="cuda", dtype=torch.uint8)
+    scales[:, 1] += exponent_gap
+    a = torch.eye(k, device="cuda").to(torch.float8_e4m3fn)
+    cfg = {"engine": engine}
+    if engine == "hybrid":
+        cfg.update(tile_k=32, operand_prefetch=1)
+    out = gemm(
+        a,
+        prepare_weights(packed, scales),
+        torch.ones(k, device="cuda"),
+        config=cfg,
+        dtype=torch.bfloat16,
+    )
+    expected = dq_mxfp4_torch(packed, scales, torch.bfloat16).T
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)

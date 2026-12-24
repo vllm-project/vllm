@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from transformers import BatchFeature
 
 from vllm.config import VllmConfig
-from vllm.config.multimodal import BaseDummyOptions
+from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -28,12 +28,19 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.mm_encoder_attention import (
     MMEncoderAttention,
 )
-from vllm.model_executor.layers.fused_moe import MoEActivation, fused_experts
+from vllm.model_executor.layers.fused_moe import (
+    GateLinear,
+    MoEActivation,
+    fused_experts,
+)
 from vllm.model_executor.layers.fused_moe.config import biased_moe_quant_config
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
-    ReplicatedLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -47,6 +54,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import ImageSize, MultiModalDataItems
@@ -57,6 +65,7 @@ from vllm.multimodal.processing import (
     PromptReplacement,
     PromptUpdate,
     PromptUpdateDetails,
+    cached_encode,
 )
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.moondream3 import (
@@ -253,10 +262,12 @@ class Moondream3VisionEncoder(nn.Module):
         self,
         config: Moondream3VisionConfig,
         quant_config: QuantizationConfig | None = None,
+        input_norm: nn.Module | None = None,
         prefix: str = "",
     ):
         super().__init__()
         self.config = config
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
 
         # Patch embedding
         self.patch_emb = nn.Linear(
@@ -293,6 +304,7 @@ class Moondream3VisionEncoder(nn.Module):
 
         Returns:
             patches: (batch, num_patches, patch_dim)
+
         """
         patch_size = self.config.enc_patch_size
         batch, channels, height, width = images.shape
@@ -319,7 +331,11 @@ class Moondream3VisionEncoder(nn.Module):
 
         Returns:
             features: (batch, num_patches, hidden_size)
+
         """
+        # Apply device-side normalization (or cast uint8/float to vision dtype)
+        pixel_values = self.input_norm(pixel_values, self.patch_emb.weight.dtype)
+
         # Create patches and embed
         patches = self.create_patches(pixel_values)
         x = self.patch_emb(patches)
@@ -439,7 +455,6 @@ class Moondream3TextMoE(nn.Module):
     ):
         super().__init__()
         self.hidden_size = hidden_size
-        self.expert_inner_dim = expert_inner_dim
         self.num_experts = num_experts
         self.experts_per_token = experts_per_token
 
@@ -449,11 +464,10 @@ class Moondream3TextMoE(nn.Module):
         self.num_local_experts = self.experts_per_rank
 
         # Router (gate) - use ReplicatedLinear for compatibility
-        self.gate = ReplicatedLinear(
+        self.gate = GateLinear(
             hidden_size,
             num_experts,
             bias=True,
-            quant_config=None,
             prefix=f"{prefix}.gate",
         )
 
@@ -487,7 +501,6 @@ class Moondream3TextMoE(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass with expert parallelism and custom GeGLU activation."""
-
         # Get router logits and compute top-k
         router_logits, _ = self.gate(x)  # [num_tokens, num_experts]
         topk_logits, topk_ids = torch.topk(
@@ -496,7 +509,13 @@ class Moondream3TextMoE(nn.Module):
         # Softmax over selected experts
         topk_weights = F.softmax(topk_logits, dim=-1, dtype=torch.float32).to(x.dtype)
 
+        out = None
         if self._use_fused_moe and x.is_cuda:
+            # Only the expert computation may fall back. The all-reduce below
+            # is deliberately outside this `try`: if it were inside and raised
+            # on a single rank, that rank would run the fallback loop and issue
+            # a *second* all-reduce while its peers issued one, desyncing the
+            # TP group and hanging it for good.
             try:
                 out = fused_experts(
                     hidden_states=x.contiguous(),
@@ -509,8 +528,6 @@ class Moondream3TextMoE(nn.Module):
                     expert_map=self._expert_map,
                     quant_config=biased_moe_quant_config(self._fused_w1_bias, None),
                 )
-                out = tensor_model_parallel_all_reduce(out)
-                return out
             except (NotImplementedError, RuntimeError) as exc:
                 self._use_fused_moe = False
                 logger.warning_once(
@@ -519,11 +536,27 @@ class Moondream3TextMoE(nn.Module):
                     str(exc),
                 )
 
+        if out is None:
+            out = self._expert_loop(x, topk_weights, topk_ids)
+
+        # Combine each rank's partial expert outputs. Reached exactly once per
+        # forward, on every rank, whichever expert path ran above.
+        return tensor_model_parallel_all_reduce(out)
+
+    def _expert_loop(
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fallback for environments where fused kernels are unavailable.
+
+        Returns this rank's partial output; the caller performs the all-reduce.
+        """
         tp_rank = get_tensor_model_parallel_rank()
         # Compute local expert range
         local_expert_start = tp_rank * self.experts_per_rank
 
-        # Fallback path for environments where fused kernels are unavailable.
         out = x.new_zeros(x.shape)
 
         for local_expert_idx in range(self.num_local_experts):
@@ -556,9 +589,6 @@ class Moondream3TextMoE(nn.Module):
 
             # Accumulate output
             out.index_add_(0, token_pos, y)
-
-        # All-reduce to combine results from all experts across GPUs
-        out = tensor_model_parallel_all_reduce(out)
 
         return out
 
@@ -849,9 +879,7 @@ class Moondream3TextModel(nn.Module):
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
 
-        for i, layer in enumerate(
-            islice(self.blocks, self.start_layer, self.end_layer)
-        ):
+        for layer in islice(self.blocks, self.start_layer, self.end_layer):
             hidden_states = layer(positions, hidden_states)
 
         if not pp_group.is_last_rank:
@@ -861,7 +889,7 @@ class Moondream3TextModel(nn.Module):
         return hidden_states
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Moondream3ImageInput:
     """Container holding per-image inputs for embedding."""
 
@@ -923,15 +951,14 @@ class Moondream3DummyInputsBuilder(BaseDummyInputsBuilder[Moondream3ProcessingIn
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions] | None = None,
+        mm_options: MultiModalDummyOptions | None = None,
         mm_processor_kwargs: Mapping[str, object] | None = None,
     ) -> MultiModalDataDict:
-        num_images = mm_counts.get("image", 0)
         return {
             "image": self._get_dummy_images(
                 width=378,
                 height=378,
-                num_images=num_images,
+                num_images=mm_counts.get("image", 0),
             )
         }
 
@@ -945,7 +972,8 @@ class Moondream3MultiModalProcessor(BaseMultiModalProcessor[Moondream3Processing
     @cached_property
     def bos_image_placeholder_tokens(self) -> list[int]:
         tokenizer = self.info.get_tokenizer()
-        token_ids = tokenizer.encode(
+        token_ids = cached_encode(
+            tokenizer,
             self.bos_image_placeholder,
             add_special_tokens=False,
         )
@@ -1010,6 +1038,7 @@ class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
     """
 
     supports_multimodal = True
+    supports_mm_device_do_normalize = True
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
     }
@@ -1034,10 +1063,23 @@ class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
             self.config = Moondream3Config(config=config_dict)
 
         with self._mark_tower_model(vllm_config, "image"):
+            multimodal_config = vllm_config.model_config.multimodal_config
+            input_norm = (
+                FusedMMInputNorm(
+                    image_mean=[0.5] * 3,
+                    image_std=[0.5] * 3,
+                    rescale_factor=1 / 255,
+                    layout="bchw",
+                )
+                if multimodal_config is not None
+                and multimodal_config.mm_device_do_normalize
+                else IdentityInputNorm()
+            )
             # Vision encoder
             self.vision = Moondream3VisionEncoder(
                 config=self.config.vision_config,
                 quant_config=quant_config,
+                input_norm=input_norm,
                 prefix=maybe_prefix(prefix, "vision"),
             )
 
@@ -1069,6 +1111,11 @@ class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
             )
 
         self.logits_processor = LogitsProcessor(self.config.text_config.vocab_size)
+        self.register_buffer(
+            "_bos_ids",
+            torch.tensor([self.config.bos_token_id], dtype=torch.long),
+            persistent=False,
+        )
         self.make_empty_intermediate_tensors = self.text.make_empty_intermediate_tensors
         self._answer_id = getattr(
             self.config,
@@ -1085,11 +1132,15 @@ class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
     def get_language_model(self) -> nn.Module:
         return self.text
 
-    def get_num_mm_encoder_tokens(self, num_image_tokens: int) -> int:
-        return num_image_tokens
-
-    def get_num_mm_connector_tokens(self, num_vision_tokens: int) -> int:
-        return num_vision_tokens
+    def get_mm_lora_token_counts(
+        self,
+        *,
+        modality: str,
+        mm_kwargs: MultiModalKwargsItem | None,
+        num_mm_embeds: int,
+    ) -> tuple[int, int | None]:
+        del modality, mm_kwargs
+        return num_mm_embeds, num_mm_embeds
 
     def _split_pixel_values(
         self,
@@ -1198,8 +1249,7 @@ class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
             )
 
         device = self.vision.patch_emb.weight.device
-        dtype = self.vision.patch_emb.weight.dtype
-        pixel_values = pixel_values.to(device=device, dtype=dtype)
+        pixel_values = pixel_values.to(device=device)
 
         features = self.vision(pixel_values)
 
@@ -1255,9 +1305,7 @@ class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
         if not image_inputs:
             return []
 
-        device = self.vision.patch_emb.weight.device
-        bos_ids = torch.tensor([self.config.bos_token_id], device=device)
-        bos_embedding = self.text.embed_input_ids(bos_ids)
+        bos_embedding = self.text.embed_input_ids(self._bos_ids)
 
         embeddings: list[torch.Tensor] = []
         for image_input in image_inputs:
@@ -1294,7 +1342,6 @@ class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights with remapping from HuggingFace format."""
-
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 

@@ -43,6 +43,27 @@ class _RecordingMoE(nn.Module):
         return hidden_states
 
 
+class _RecordingDecoderLayer(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hidden_shape: tuple[int, ...] | None = None
+        self.residual_shape: tuple[int, ...] | None = None
+
+    def forward(
+        self,
+        *,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        prefix_sum: torch.Tensor | None,
+        residual: torch.Tensor,
+    ):
+        assert positions.shape[0] == 3
+        assert prefix_sum is None
+        self.hidden_shape = tuple(hidden_states.shape)
+        self.residual_shape = tuple(residual.shape)
+        return hidden_states, None, residual
+
+
 class _Projection(nn.Module):
     def __init__(self, hidden_size: int = 2) -> None:
         super().__init__()
@@ -134,6 +155,89 @@ def test_moe_sequence_parallel_requires_data_parallel(
     assert parallel_config.use_sequence_parallel_moe is expected
 
 
+def test_kimi_pipeline_stage_keeps_received_sequence_shard(monkeypatch):
+    """A later stage allocates its TP rank's rows of the hidden states and
+    residual and takes them as received instead of sharding them again."""
+    model = object.__new__(kimi_model.KimiLinearModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(hidden_size=2)
+    model.use_sequence_parallel = True
+    model.use_attn_res = False
+    model.start_layer = 0
+    model.end_layer = 1
+    model.aux_hidden_state_layers = ()
+    layer = _RecordingDecoderLayer()
+    model.layers = nn.ModuleList([layer])
+
+    monkeypatch.setattr(
+        kimi_model,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False),
+    )
+    monkeypatch.setattr(kimi_model, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(
+        kimi_model,
+        "sp_shard",
+        Mock(side_effect=AssertionError("downstream PP stage must not shard twice")),
+    )
+    monkeypatch.setattr(kimi_model.envs, "VLLM_MOE_SKIP_PADDING", False)
+
+    # This TP rank's 2 rows of a 3-token batch.
+    intermediate_tensors = model.make_empty_intermediate_tensors(
+        3, torch.float32, torch.device("cpu")
+    )
+    output = model(
+        input_ids=None,
+        positions=torch.arange(3),
+        intermediate_tensors=intermediate_tensors,
+    )
+
+    assert isinstance(output, kimi_model.IntermediateTensors)
+    assert layer.hidden_shape == layer.residual_shape == (2, 2)
+    assert output["hidden_states"].shape == output["residual"].shape == (2, 2)
+
+
+def test_kimi_pipeline_stage_sends_aux_hidden_states_unsharded(monkeypatch):
+    """The runner hands earlier stages' aux hidden states to the speculator as
+    received, so a stage gathers its own before sending them on, while hidden
+    states and residuals stay sequence-sharded."""
+    model = object.__new__(kimi_model.KimiLinearModel)
+    nn.Module.__init__(model)
+    model.use_sequence_parallel = True
+    model.use_attn_res = False
+    model.start_layer = 0
+    model.end_layer = 1
+    model.aux_hidden_state_layers = (1,)
+    model.layers = nn.ModuleList([_RecordingDecoderLayer()])
+    monkeypatch.setattr(
+        kimi_model,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False),
+    )
+    monkeypatch.setattr(kimi_model, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(kimi_model.envs, "VLLM_MOE_SKIP_PADDING", False)
+    gather = Mock(side_effect=lambda x: torch.cat([x, x + 100], dim=0))
+    monkeypatch.setattr(kimi_model, "sp_all_gather", gather)
+    # This TP rank's 2 rows of a 3-token batch.
+    hidden = torch.arange(4, dtype=torch.float32).view(2, 2)
+
+    output = model(
+        input_ids=None,
+        positions=torch.arange(3),
+        intermediate_tensors=kimi_model.IntermediateTensors(
+            {"hidden_states": hidden, "residual": torch.ones(2, 2)}
+        ),
+    )
+
+    local_aux = hidden + 1
+    gather.assert_called_once()
+    torch.testing.assert_close(output["hidden_states"], hidden)
+    torch.testing.assert_close(output["residual"], torch.ones(2, 2))
+    torch.testing.assert_close(
+        output["aux_hidden_states_0"], torch.cat([local_aux, local_aux + 100])[:3]
+    )
+
+
 def test_kimi_decoder_layer_keeps_moe_states_sequence_sharded(monkeypatch):
     layer = object.__new__(kimi_model.KimiDecoderLayer)
     nn.Module.__init__(layer)
@@ -142,9 +246,10 @@ def test_kimi_decoder_layer_keeps_moe_states_sequence_sharded(monkeypatch):
     layer.input_layernorm = _IdentityNorm()
     layer.post_attention_layernorm = _IdentityNorm()
     layer.mlp = _RecordingMoE()
-    layer._run_self_attn = MethodType(
-        lambda self, positions, hidden_states: hidden_states,
+    monkeypatch.setattr(
         layer,
+        "_run_self_attn",
+        MethodType(lambda self, positions, hidden_states: hidden_states, layer),
     )
 
     _mock_sequence_parallel_collectives(monkeypatch)
@@ -188,9 +293,10 @@ def test_kimi_attn_residual_states_stay_sequence_sharded(monkeypatch):
     layer.self_attention_res_proj = _Projection()
     layer.mlp_res_proj = _Projection()
     layer.mlp = _RecordingMoE()
-    layer._run_self_attn = MethodType(
-        lambda self, positions, hidden_states: hidden_states,
+    monkeypatch.setattr(
         layer,
+        "_run_self_attn",
+        MethodType(lambda self, positions, hidden_states: hidden_states, layer),
     )
 
     _mock_sequence_parallel_collectives(monkeypatch)
@@ -299,6 +405,27 @@ def test_shard_sequence_parallel_mlp_gating(
         )
         is expected
     )
+
+
+@pytest.mark.parametrize(
+    ("moe_backend", "all2all_backend", "expected"),
+    [
+        ("deep_gemm_mega_moe", "naive", True),
+        ("auto", "deepep_v2", True),
+        ("auto", "deepep_low_latency", False),
+    ],
+)
+def test_shared_expert_sharding_backend_gate(
+    moe_backend: str,
+    all2all_backend: str,
+    expected: bool,
+):
+    vllm_config = SimpleNamespace(
+        kernel_config=SimpleNamespace(moe_backend=moe_backend),
+        parallel_config=SimpleNamespace(all2all_backend=all2all_backend),
+    )
+
+    assert kimi_model.can_shard_sequence_parallel_shared_expert(vllm_config) is expected
 
 
 def test_sharded_sequence_parallel_mlp_matches_replicated(default_vllm_config):

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Sequence
 from concurrent.futures import Executor
 from http import HTTPStatus
 from typing import ClassVar
@@ -10,27 +10,27 @@ from typing import ClassVar
 import torch
 from fastapi import Request
 from fastapi.responses import Response
-from starlette.datastructures import Headers
 
 from vllm import PoolingRequestOutput, envs
 from vllm.config import VllmConfig
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.chat_utils import ChatTemplateConfig
-from vllm.entrypoints.openai.engine.protocol import ErrorResponse
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.serving import BaseServing
-from vllm.entrypoints.serve.engine.typing import AnyRequest
+from vllm.entrypoints.serve.engine.types import AnyRequest
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
+from vllm.exceptions import GenerationError
 from vllm.lora.request import LoRARequest
 from vllm.renderers.base import BaseRenderer
-from vllm.tracing import (
-    contains_trace_headers,
-    extract_trace_headers,
-    log_tracing_disabled_warning,
+from vllm.renderers.chat_utils import ChatTemplateConfig
+from vllm.renderers.chat_utils.item_tracker import (
+    MediaRequestBudgets,
+    use_media_request_budgets,
 )
 from vllm.utils.async_utils import make_async, merge_async_iterators
 
-from ..typing import AnyPoolingRequest, PoolingServeContext
+from ...serve.engine.protocol import ErrorResponse
+from ..pooling.protocol import IOProcessorRequest
+from ..types import AnyPoolingRequest, AnyRenderParam, PoolingServeContext
 from .io_processor import PoolingIOProcessor
 
 
@@ -43,7 +43,7 @@ class PoolingBaseServing(ABC, BaseServing):
         models: OpenAIServingModels,
         *,
         request_logger: RequestLogger | None,
-        chat_template_config: ChatTemplateConfig,
+        chat_template_config: ChatTemplateConfig | None = None,
         return_tokens_as_token_ids: bool = False,
         log_error_stack: bool = False,
     ):
@@ -56,15 +56,18 @@ class PoolingBaseServing(ABC, BaseServing):
         self.engine_client = engine_client
         self.renderer = engine_client.renderer
         self.vllm_config = engine_client.vllm_config
-        self.max_model_len = self.model_config.max_model_len
         self.return_tokens_as_token_ids = return_tokens_as_token_ids
         self.log_error_stack = log_error_stack
         self.chat_template_config = chat_template_config
 
-        # Shared thread pool executor for preprocessing and postprocessing.
         self._executor: Executor = self.renderer._executor
+        postprocessing_executor = (
+            self.renderer.pooling_postprocessing_executor
+            if envs.VLLM_POOLING_PREPROCESSING_TIMEOUT_S > 0
+            else self._executor
+        )
         self._postprocessing_async = make_async(
-            self._postprocessing, executor=self._executor
+            self._postprocessing, executor=postprocessing_executor
         )
 
     async def __call__(
@@ -74,8 +77,9 @@ class PoolingBaseServing(ABC, BaseServing):
     ) -> Response:
         io_processor = self.get_io_processor(request)
         ctx = await self._init_ctx(io_processor, request, raw_request)
-        await self._preprocessing(io_processor, ctx)
-        await self._prepare_generators(ctx)
+        await self._preprocess_request(io_processor, ctx)
+        generators = await self._prepare_generators(ctx)
+        ctx.result_generator = merge_async_iterators(*generators)
         await self._collect_batch(ctx)
         return await self._postprocessing_async(io_processor, ctx)
 
@@ -83,16 +87,59 @@ class PoolingBaseServing(ABC, BaseServing):
     def get_io_processor(self, request: AnyPoolingRequest) -> PoolingIOProcessor:
         raise NotImplementedError
 
+    async def _preprocess_request(
+        self, io_processor: PoolingIOProcessor, ctx: PoolingServeContext
+    ) -> None:
+        timeout = envs.VLLM_POOLING_PREPROCESSING_TIMEOUT_S
+        if timeout <= 0:
+            await self._preprocessing(io_processor, ctx)
+            return
+
+        loop = asyncio.get_running_loop()
+        expires_at = loop.time() + timeout
+        deadline = asyncio.timeout_at(expires_at)
+        try:
+            async with deadline:
+                await self._preprocessing(io_processor, ctx)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+        else:
+            if loop.time() < expires_at:
+                return
+
+        raise GenerationError(
+            f"Pooling preprocessing timed out after {timeout:g} seconds."
+        )
+
+    @staticmethod
+    def _get_render_requests(
+        io_processor: PoolingIOProcessor,
+        ctx: PoolingServeContext,
+        budgets: MediaRequestBudgets,
+    ) -> Sequence[AnyRenderParam]:
+        with use_media_request_budgets(budgets):
+            return io_processor.get_request_factory_online(ctx)
+
     async def _preprocessing(
         self, io_processor: PoolingIOProcessor, ctx: PoolingServeContext
     ):
-        requests = io_processor.get_request_factory_online(ctx)
+        budgets = MediaRequestBudgets()
+        # Plugin preprocessing runs serially on the serving thread.
+        if envs.VLLM_POOLING_PREPROCESSING_TIMEOUT_S > 0 and not isinstance(
+            ctx.request, IOProcessorRequest
+        ):
+            requests = await asyncio.get_running_loop().run_in_executor(
+                self._executor, self._get_render_requests, io_processor, ctx, budgets
+            )
+        else:
+            requests = self._get_render_requests(io_processor, ctx, budgets)
 
         if len(requests) == 0:
             raise ValueError("You must pass at least one prompt")
 
         ctx.engine_inputs = await asyncio.gather(
-            *[io_processor.render_async(request) for request in requests]
+            *(io_processor.render_async(request, budgets) for request in requests)
         )
 
     @torch.inference_mode()
@@ -108,18 +155,21 @@ class PoolingBaseServing(ABC, BaseServing):
         request: AnyPoolingRequest,
         raw_request: Request | None = None,
     ):
-        model_name = self.models.model_name()
-        request_id = f"{self.request_id_prefix}-{self._base_request_id(raw_request)}"
+        self.renderer.validate_request_mm_kwargs(
+            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
+            media_io_kwargs=getattr(request, "media_io_kwargs", None),
+        )
+        base_request_id = self._base_request_id(
+            raw_request, getattr(request, "request_id", None)
+        )
+        request_id = f"{self.request_id_prefix}-{base_request_id}"
         await self._check_model(request)
 
         pooling_params = io_processor.create_pooling_params(request)
         lora_request = self._maybe_get_adapters(request)
+        model_name = self.models.model_name(lora_request)
         priorities = getattr(request, "priority", 0)
-        prompt_extras = {
-            k: v
-            for k in ("mm_processor_kwargs", "cache_salt", "chat_template_kwargs")
-            if (v := getattr(request, k, None)) is not None
-        }
+        prompt_extras = request.build_prompt_extras()
 
         ctx = PoolingServeContext(
             request=request,
@@ -132,13 +182,12 @@ class PoolingBaseServing(ABC, BaseServing):
             prompt_extras=prompt_extras,
         )
 
-        self._validate_request(ctx)
         return ctx
 
     async def _prepare_generators(
         self,
         ctx: PoolingServeContext,
-    ):
+    ) -> list[AsyncGenerator[PoolingRequestOutput, None]]:
         if ctx.engine_inputs is None:
             raise ValueError("Engine inputs not available")
 
@@ -179,7 +228,7 @@ class PoolingBaseServing(ABC, BaseServing):
 
             generators.append(generator)
 
-        ctx.result_generator = merge_async_iterators(*generators)
+        return generators
 
     async def _collect_batch(
         self,
@@ -196,6 +245,8 @@ class PoolingBaseServing(ABC, BaseServing):
         final_res_batch = [None] * num_inputs
 
         async for i, res in ctx.result_generator:
+            if res.error is not None:
+                raise res.error.to_exception()
             final_res_batch[i] = res
 
         if None in final_res_batch:
@@ -232,35 +283,6 @@ class PoolingBaseServing(ABC, BaseServing):
                 raise ValueError(load_result.error.message)
         return None
 
-    def _validate_request(self, ctx: PoolingServeContext) -> None:
-        truncate_prompt_tokens = getattr(ctx.request, "truncate_prompt_tokens", None)
-
-        if (
-            truncate_prompt_tokens is not None
-            and truncate_prompt_tokens > self.max_model_len
-        ):
-            raise ValueError(
-                "truncate_prompt_tokens value is "
-                "greater than max_model_len."
-                " Please request a smaller truncation size."
-            )
-
-        return None
-
-    async def _get_trace_headers(
-        self,
-        headers: Headers,
-    ) -> Mapping[str, str] | None:
-        is_tracing_enabled = await self.engine_client.is_tracing_enabled()
-
-        if is_tracing_enabled:
-            return extract_trace_headers(headers)
-
-        if contains_trace_headers(headers):
-            log_tracing_disabled_warning()
-
-        return None
-
 
 class PoolingServing(PoolingBaseServing, ABC):
     def __init__(self, *args, **kwargs):
@@ -277,7 +299,7 @@ class PoolingServing(PoolingBaseServing, ABC):
         self,
         vllm_config: VllmConfig,
         renderer: BaseRenderer,
-        chat_template_config: ChatTemplateConfig,
+        chat_template_config: ChatTemplateConfig | None,
     ) -> PoolingIOProcessor:
         raise NotImplementedError
 

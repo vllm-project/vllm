@@ -8,14 +8,39 @@ import pytest
 import torch
 
 from vllm.model_executor.kernels.linear import (
-    B12xFp8BlockScaledMMKernel,
+    B12xFp8BlockLinearKernel,
     B12xMxFp4LinearKernel,
     B12xMxfp8LinearKernel,
     B12xNvFp4LinearKernel,
-    B12xTensorFP8ScaledMMLinearKernel,
+    B12xTensorFp8LinearKernel,
 )
 from vllm.model_executor.warmup.b12x_warmup import b12x_warmup
-from vllm.utils.b12x import B12xWarmupUnit, b12x_warmup_token_counts
+from vllm.utils.b12x import (
+    B12xWarmupUnit,
+    b12x_plan_capacity,
+    b12x_warmup_token_counts,
+)
+
+
+@pytest.mark.parametrize(
+    ("batched", "scheduled", "capture_sizes", "expected"),
+    [
+        (2048, None, [1, 2, 8, 128], (2048, (1, 2, 8, 128))),
+        (2048, 4096, [1, 2, 8], (4096, (1, 2, 8))),
+        (64, None, [0, 1, 64, 128], (128, (1, 64))),
+        (256, None, None, (256, ())),
+    ],
+)
+def test_b12x_plan_capacity_covers_scheduler_and_capture_sizes(
+    batched, scheduled, capture_sizes, expected
+) -> None:
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=batched, max_num_scheduled_tokens=scheduled
+        ),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=capture_sizes),
+    )
+    assert b12x_plan_capacity(config) == expected
 
 
 def test_b12x_warmup_token_counts_cover_serving_regimes() -> None:
@@ -23,6 +48,60 @@ def test_b12x_warmup_token_counts_cover_serving_regimes() -> None:
         max_tokens=2048,
         cudagraph_capture_sizes=[1, 2, 8, 128],
     ) == (1, 2, 8, 128, 2048)
+
+
+@pytest.mark.parametrize("is_embedding", [False, True])
+def test_b12x_block_quant_warmup_covers_each_layers_plans(monkeypatch, is_embedding):
+    from vllm.model_executor.layers.quantization.modelopt_block_quant import (
+        ModelOptBlockQuantLinearMethod,
+    )
+    from vllm.model_executor.warmup.b12x_warmup import _collect_warmup_units
+
+    method = object.__new__(ModelOptBlockQuantLinearMethod)
+    method.codec = "q8_0"
+    method.is_embedding = is_embedding
+    model = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+    calls = []
+    monkeypatch.setattr(
+        method, "apply", lambda layer, x: calls.append((layer, x.shape, x.dtype))
+    )
+    monkeypatch.setattr(
+        method,
+        "embedding",
+        lambda layer, ids: calls.append((layer, ids.shape, ids.dtype)),
+    )
+    for index, layer in enumerate(model):
+        layer.b12x_warmup_provider = method
+        if is_embedding:
+            layer.weight = torch.nn.Parameter(
+                torch.empty((8, 8, 34), dtype=torch.uint8), requires_grad=False
+            )
+            layer.b12x_embedding_plans = {
+                dtype: SimpleNamespace(
+                    handle=2 * index + offset, query=SimpleNamespace(max_rows=32)
+                )
+                for offset, dtype in enumerate((torch.int32, torch.int64))
+            }
+        else:
+            layer.b12x_block_weight = SimpleNamespace(
+                in_features=256, values=torch.empty(1)
+            )
+            layer.b12x_block_plan = SimpleNamespace(
+                handle=index, token_counts=(1, 4, 32)
+            )
+
+    units = list(_collect_warmup_units(model, (1, 17, 32), torch.bfloat16))
+    assert len(units) == 2
+    for unit in units:
+        unit.compile()
+    expected = (
+        [((32,), torch.int32), ((32,), torch.int64)]
+        if is_embedding
+        else [((rows, 256), torch.bfloat16) for rows in (1, 4, 17, 32)]
+    )
+    assert calls == [
+        (layer, shape, dtype) for layer in model for shape, dtype in expected
+    ]
 
 
 @pytest.mark.parametrize(
@@ -51,8 +130,8 @@ def test_b12x_warmup_token_counts_cover_serving_regimes() -> None:
             "NVFP4",
         ),
         (
-            B12xFp8BlockScaledMMKernel,
-            "vllm.model_executor.kernels.linear.scaled_mm.b12x",
+            B12xFp8BlockLinearKernel,
+            "vllm.model_executor.kernels.linear.fp8.b12x",
             "_run_b12x_fp8_block_scaled_mm",
             SimpleNamespace(
                 weight=torch.empty((256, 128), dtype=torch.float8_e4m3fn),
@@ -119,7 +198,7 @@ def test_b12x_mxfp8_warmup_unit(monkeypatch) -> None:
 
 
 def test_b12x_tensor_fp8_warmup_unit(monkeypatch) -> None:
-    import vllm.model_executor.kernels.linear.scaled_mm.b12x as b12x_mod
+    import vllm.model_executor.kernels.linear.fp8.b12x as b12x_mod
 
     calls = []
     monkeypatch.setattr(
@@ -141,7 +220,7 @@ def test_b12x_tensor_fp8_warmup_unit(monkeypatch) -> None:
         values=torch.empty(1),
     )
     layer = SimpleNamespace(b12x_tensor_fp8_packed_weight=packed_weight)
-    kernel = object.__new__(B12xTensorFP8ScaledMMLinearKernel)
+    kernel = object.__new__(B12xTensorFp8LinearKernel)
 
     unit = kernel.get_b12x_warmup_unit(layer, (1, 8), torch.bfloat16)
     unit.compile()

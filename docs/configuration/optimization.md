@@ -21,8 +21,54 @@ For more information, see the [optimization level documentation](../design/optim
 Beyond the optimization levels, three mechanisms reduce time-to-first-token on repeated boots of the same (model, config, hardware) combination:
 
 - **Reuse the compile cache.** vLLM persists `torch.compile` artifacts under `VLLM_CACHE_ROOT` (default `~/.cache/vllm`), and the cache directory can be copied between machines or baked into a container image; see the [torch.compile design doc](../design/torch_compile.md). Set `VLLM_FORCE_AOT_LOAD=1` to fail loudly instead of silently recompiling when the cache misses (any change to the model, config, relevant `VLLM_*` environment variables, torch build, or GPU model invalidates it).
-- **Skip memory profiling with `--kv-cache-memory`.** On startup, vLLM logs the exact `--kv-cache-memory` value that reproduces the current allocation. Passing it back on the next boot skips the memory-profiling measurement and the CUDA-graph memory estimation pass. Note that this has performance implications: the KV cache is sized to exactly the given value instead of being measured, so a conservative value caps batch concurrency (and therefore throughput), while an optimistic one fails at allocation time. The value is only valid on the same GPU with the same initial free memory; if a boot OOMs after hardware or co-tenant changes, remove the flag to re-profile.
+- **Skip memory profiling with `--kv-cache-memory`.** On startup, vLLM logs the exact `--kv-cache-memory` value that reproduces the current allocation. Passing it back on the next boot skips the memory-profiling measurement and the CUDA-graph memory estimation pass. Note that this has performance implications: the KV cache is sized to exactly the given value instead of being measured, so a conservative value caps batch concurrency (and therefore throughput), while an optimistic one fails at allocation time. The value is only valid on the same GPU with the same initial free memory; if a boot OOMs after hardware or co-tenant changes, remove the flag to re-profile. On CUDA and ROCm, the flag also turns off the extensible KV cache (see [GPU Memory Utilization](#gpu-memory-utilization)), whose measured sizing already skips the CUDA-graph memory estimation pass.
 - **Serve without CUDA graphs using `--enforce-eager`.** Skips both compilation and CUDA-graph capture for the fastest possible startup, at the cost of steady-state decode performance. Useful for development loops and for measuring how much of a boot is compile/capture.
+
+## GPU Memory Utilization
+
+On CUDA and ROCm, vLLM sizes the KV cache from the memory actually free after
+CUDA graph capture and warmup (the extensible KV cache, `--enable-extensible-kv-cache`).
+It keeps the transient memory it measured free, plus a safety margin, so
+`gpu_memory_utilization` defaults to 1.0 there and doesn't need tuning to avoid
+out-of-memory errors. Leave it unset unless you need to leave headroom: an explicit
+value is a hard cap on everything the instance uses, and anything below 1.0 takes
+memory away from the KV cache. vLLM warns at startup when a value above 0.7 keeps
+free memory out of the KV cache.
+
+Set it below 1.0 only to leave memory for something vLLM doesn't measure:
+
+- **Other processes on the same GPU**, such as another vLLM instance, a colocated
+  training process, or an encoder instance, especially ones that allocate memory after
+  vLLM has started. vLLM measures free memory once, after warmup, so it can't see
+  later allocations.
+- **Unified-memory devices**, such as DGX Spark (GB10) or Jetson, where the CPU and
+  the operating system share the same memory.
+- **Weight updates**, for example in reinforcement learning. Weight transfer engines
+  create their communicators and receive buffers (such as the NCCL backend's packed
+  buffers or the [sharded engine](../training/weight_updates/engines/sharded.md)'s receive
+  buffers) after the KV cache is sized, and vLLM doesn't reserve memory for them.
+  During a pause that cleared the KV cache, a layer-by-layer update that is short of
+  memory for the weights borrows the cache's memory, but that check doesn't count
+  these buffers.
+- **KV connectors that allocate their own device buffers**, which they do after the
+  KV cache is sized (for example the HF3FS connector's copy buffers).
+
+Once the KV cache is sized, vLLM limits how much memory PyTorch's caching allocator
+may reserve, so that it releases cached blocks rather than taking the memory kept for
+other allocations. On ROCm, PyTorch also allocates from
+[expandable segments](https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)
+from then on, so that at that limit it can release free memory even from a block that
+is partly in use, instead of failing with fragmented memory. Set
+`PYTORCH_ALLOC_CONF=expandable_segments:False` to keep its default segments.
+
+On other platforms (TPU, XPU, CPU and others), and where vLLM falls back to
+estimate-based sizing, `gpu_memory_utilization` still sets the fraction of device memory
+vLLM uses for weights, activations and the KV cache: it defaults to 0.92, and a higher
+value gives a larger KV cache. vLLM falls back, for example, with
+`--no-enable-extensible-kv-cache`, `--kv-cache-memory` or `--num-gpu-blocks-override`,
+with KV connectors that share or register the KV cache in ways it doesn't support
+(LMCache's multi-process connector; NIXL, Mooncake or MoRIIO on ROCm), and with NIXL
+within a host that has no IMEX channel.
 
 ## Preemption
 
@@ -37,7 +83,7 @@ WARNING 05-09 00:49:33 scheduler.py:1057 Sequence group 0 is preempted by Preemp
 While this mechanism ensures system robustness, preemption and recomputation can adversely affect end-to-end latency.
 If you frequently encounter preemptions, consider the following actions:
 
-- Increase `gpu_memory_utilization`. vLLM pre-allocates GPU cache using this percentage of memory. By increasing utilization, you can provide more KV cache space.
+- Leave `gpu_memory_utilization` unset, or increase it. With the extensible KV cache (the default on CUDA and ROCm) it defaults to 1.0, and a lower value takes memory away from the KV cache; elsewhere it defaults to 0.92 and sets the fraction of device memory vLLM uses. See [GPU Memory Utilization](#gpu-memory-utilization).
 - Decrease `max_num_seqs` or `max_num_batched_tokens`. This reduces the number of concurrent requests in a batch, thereby requiring less KV cache space.
 - Increase `tensor_parallel_size`. This shards model weights across GPUs, allowing each GPU to have more memory available for KV cache. However, increasing this value may cause excessive synchronization overhead.
 - Increase `pipeline_parallel_size`. This distributes model layers across GPUs, reducing the memory needed for model weights on each GPU, indirectly leaving more memory available for KV cache. However, increasing this value may cause latency penalties.
@@ -67,8 +113,12 @@ You can tune the performance by adjusting `max_num_batched_tokens`:
 - If `max_num_batched_tokens` is the same as `max_model_len`, that's almost the equivalent to the V0 default scheduling policy (except that it still prioritizes decodes).
 
 !!! warning
-    When chunked prefill is disabled, `max_num_batched_tokens` must be greater than `max_model_len`.  
-    In that case, if `max_num_batched_tokens < max_model_len`, vLLM may crash at server start‑up.
+    When you disable chunked prefill, set `max_num_batched_tokens` to at least `max_model_len`.
+    The longest allowed prompt must fit in one scheduling step, including any limit set by
+    `max_num_scheduled_tokens` and the space reserved for speculative decoding.
+    Generation leaves room for one output token. If the engine discovers at startup that a
+    model has no KV cache, it disables chunked prefill and prefix caching and lowers the
+    effective context length when necessary to fit this budget.
 
 ```python
 from vllm import LLM
@@ -78,6 +128,10 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 ```
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
+
+## Prefill Progress
+
+`--enable-prefill-progress` makes the engine report, per request, how much prefill work it has left, so a router can price a running request by what remains instead of by what it estimated at admission. It is off by default and requires the Rust frontend: the value travels on the request's gRPC stream, which the Python OpenAI server does not serve.
 
 ## Parallelism Strategies
 
@@ -98,8 +152,6 @@ from vllm import LLM
 # Split model across 4 GPUs
 llm = LLM(model="meta-llama/Llama-3.3-70B-Instruct", tensor_parallel_size=4)
 ```
-
-For models that are too large to fit on a single GPU (like 70B parameter models), tensor parallelism is essential.
 
 ### Pipeline Parallelism (PP)
 
@@ -122,6 +174,46 @@ llm = LLM(
     pipeline_parallel_size=2,
 )
 ```
+
+#### Balancing pipeline stages
+
+By default, vLLM divides the layers evenly. It assigns any remaining layers
+one per stage, starting at the second-to-last stage and working backward.
+For example, the default split for 22 layers across four stages is `5,6,6,5`.
+
+To override the split, set `VLLM_PP_LAYER_PARTITION` to a comma-separated list
+of nonnegative layer counts in pipeline order. Specify one count per stage.
+The counts must sum to the model's layer count. Use the same setting on all nodes.
+For example, if the last stage needs more memory for the LM head,
+`VLLM_PP_LAYER_PARTITION=5,6,7,4` moves one layer to the preceding stage.
+
+When [speculative decoding](../features/speculative_decoding/README.md#speculative-decoding-with-pipeline-parallelism)
+uses a draft model, the entire draft model runs on the last stage.
+`VLLM_PP_LAYER_PARTITION` applies only to the target model.
+
+#### Sizing prefill chunks
+
+With [chunked prefill](#chunked-prefill), different stages can process successive
+chunks of a long prompt concurrently. To limit prefill work at each step, vLLM
+divides the remaining uncached prefill tokens across all requests by the number
+of stages and rounds up.
+`--pp-microbatch-min-tokens` (default `4096`) sets a lower bound on this limit.
+The available token budget or the remaining prompt can still yield a smaller chunk.
+
+The PP limit does not apply when chunked prefill is disabled or when
+`--disable-chunked-mm-input` is set. It also does not apply when prefill chunks
+must meet alignment requirements, such as when prefix caching is enabled for
+models with Mamba layers.
+
+For example, consider a single uncached prompt of 18,000 tokens, four stages,
+and `--max-num-batched-tokens 16384`. With no other limits on the prefill budget,
+the first chunk has 4,500 tokens (`18000 / 4`). At the next step,
+`13500 / 4 = 3375`, so the 4,096-token floor applies. The five chunks contain
+`4500, 4096, 4096, 4096, 1212` tokens.
+
+Lower the floor to allow smaller chunks and more overlap on light workloads.
+Set `--pp-microbatch-min-tokens 0` to disable the PP limit while keeping chunked
+prefill enabled. The same prompt then splits into `16384, 1616` tokens.
 
 ### Expert Parallelism (EP)
 
@@ -156,10 +248,47 @@ GPU. vLLM can pin each worker with `numactl` before the Python subprocess starts
 so the interpreter, imports, and early allocator state are created with the
 desired NUMA policy from the beginning.
 
-Use `--numa-bind` to enable the feature. By default, vLLM auto-detects the
-GPU-to-NUMA mapping and uses `--cpunodebind=<node> --membind=<node>` for each
-worker. When you need a custom CPU policy, add `--numa-bind-cpus` and vLLM will
-switch to `--physcpubind=<cpu-list> --membind=<node>`.
+By default, vLLM binds automatically when the environment supports it:
+CUDA-alike platform, multiple NUMA nodes, `numactl` installed, permission to
+set NUMA memory policy, unrestricted CPU affinity, a default NUMA memory policy,
+the `spawn` multiprocessing start method (the CLI default), and a local `mp` or
+`uni` executor with multiprocessing DP, including supported prefill context
+parallelism (PCP) launches. Ray, external launchers and `--device-ids` remapping
+are excluded from automatic binding.
+Otherwise vLLM starts unbound. Use
+`--numa-bind` to make a missing `numactl` or undetectable GPU-to-NUMA topology a
+startup error, or `--no-numa-bind` to disable binding. Passing
+`--numa-bind-nodes` or `--numa-bind-cpus` explicitly enables binding even without
+`--numa-bind`: either list requests strict `--membind`, not automatic soft memory
+preference or CPU-only binding. Neither can be combined with `--no-numa-bind`.
+Automatic binding preserves an existing non-default memory policy, such as
+interleave, preferred-node, or bind. Explicit enablement may override it.
+
+Automatic binding uses `--cpunodebind=<node> --preferred=<node>` for each worker:
+memory allocations prefer the GPU-local node but can fall back to other nodes.
+EngineCore prefers its shard's nodes with `--preferred-many=<nodes>` when the
+shard spans multiple NUMA nodes, or `--preferred=<node>` for a single-node shard.
+Explicit `--numa-bind` or binding lists retain strict `--membind=<nodes>`.
+When you need a custom CPU policy, add `--numa-bind-cpus` and vLLM will switch
+to `--physcpubind=<cpu-list>`.
+
+Automatic eligibility and topology validation happen in each local launcher
+before starting its first bound subprocess, using freshly discovered topology.
+The mapping must cover all visible GPUs and local workers, and each mapped NUMA
+node must have CPUs. The resolved decision and mapping are passed to spawned
+children, so an already-bound EngineCore does not repeat detection under its
+restricted CPU affinity.
+PCP workers use the full TP × PCP × PP shard size for local DP GPU offsets;
+EngineCore's CPU affinity covers all workers in its shard.
+Multi-node multiprocessing launchers resolve their own host-local mapping;
+NUMA node IDs are never interpreted as cluster-wide IDs.
+
+Before each bound launch, vLLM probes the selected policy with
+`numactl <args> true`. If CPU-and-memory binding is rejected, it retries with
+CPU-only binding; if that is also rejected, the subprocess starts unbound.
+Logs report the selected policy or fallback. If `--preferred-many` is unsupported,
+automatic mode falls back to CPU-only binding, never strict memory binding.
+These probes test policy acceptance, not future allocation capacity.
 
 These `--numa-bind*` options only apply to GPU execution processes. They do not
 configure the CPU backend's separate thread-affinity controls. Automatic
@@ -174,7 +303,7 @@ order as the GPU indices. Each CPU list must use
 `numactl --physcpubind` syntax such as `0-3`, `0,2,4-7`, or `16-31,48-63`.
 
 ```bash
-# Auto-detect NUMA nodes for visible GPUs
+# Require binding, auto-detecting NUMA nodes for visible GPUs
 vllm serve meta-llama/Llama-3.1-8B-Instruct \
   --tensor-parallel-size 4 \
   --numa-bind
@@ -195,10 +324,12 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 
 Notes:
 
-- CLI usage forces multiprocessing to use the `spawn` method automatically. If you enable NUMA binding through the Python API, also set `VLLM_WORKER_MULTIPROC_METHOD=spawn`.
-- Automatic detection relies on NVML and NUMA support from the host. If it cannot determine the mapping reliably, pass `--numa-bind-nodes` explicitly.
+- The CLI defaults to `spawn` when `VLLM_WORKER_MULTIPROC_METHOD` is unset. Automatic NUMA binding never changes the start method: if it is `fork`, default binding stays off. Python API usage normally defaults to `fork`; set `VLLM_WORKER_MULTIPROC_METHOD=spawn` to allow binding and follow Python's `if __name__ == "__main__":` requirements.
+- Automatic memory preference permits allocations on other NUMA nodes when local memory is unavailable. Explicit `--numa-bind` still uses `--membind`, which restricts host allocations to the selected nodes; for host-memory-heavy setups (e.g. large CPU KV offload), avoid explicit strict binding if workers need memory from other nodes. The policy probes do not check allocation capacity or container memory limits.
+- Automatic detection relies on NVML (CUDA) or amdsmi (ROCm) and NUMA support from the host. If it cannot determine the mapping reliably, default mode starts unbound; pass `--numa-bind-nodes` to provide a mapping explicitly.
 - Explicit `--numa-bind-nodes` and `--numa-bind-cpus` values must be valid `numactl` inputs. vLLM does a small amount of validation, but the effective binding semantics are still determined by `numactl`.
 - The current implementation binds GPU execution processes such as `EngineCore` and multiprocessing workers. It does not apply NUMA binding to frontend API server processes or the DP coordinator.
+- Ray actors are not bound by the multiprocessing executable wrapper. Enabling automatic NUMA binding for Ray requires a separate actor-launch implementation.
 - In containerized environments, NUMA policy syscalls may require extra permissions, such as `--cap-add SYS_NICE` when running via `docker run`.
 
 ### CPU Backend Thread Affinity
@@ -265,14 +396,19 @@ Batch-level DP needs to be implemented on a per-model basis,
 and enabled by setting `supports_encoder_tp_data = True` in the model class.
 Regardless, you need to set `mm_encoder_tp_mode="data"` in engine arguments to use this feature.
 
-Known supported models (with corresponding benchmarks):
+Known supported models (with implementation references and benchmarks where available):
 
 - dots_ocr (<https://github.com/vllm-project/vllm/pull/25466>)
+- Gemma 4 (<https://github.com/vllm-project/vllm/pull/60314>)
 - GLM-4.1V or above (<https://github.com/vllm-project/vllm/pull/23168>)
+- HY4 VL and HY4-Flash VL (<https://github.com/vllm-project/vllm/pull/69676>)
 - InternVL (<https://github.com/vllm-project/vllm/pull/23909>)
+- Kimi-K2.5/K2.6 (<https://github.com/vllm-project/vllm/pull/68739>)
 - Kimi-VL (<https://github.com/vllm-project/vllm/pull/23817>)
 - Llama4 (<https://github.com/vllm-project/vllm/pull/18368>)
 - MiniCPM-V-2.5 or above (<https://github.com/vllm-project/vllm/pull/23327>, <https://github.com/vllm-project/vllm/pull/23948>)
+- MiMo-V2.6 (<https://github.com/vllm-project/vllm/pull/64179>)
+- Mistral 3 or above, Pixtral and LightOnOCR (<https://github.com/vllm-project/vllm/pull/71968>)
 - Qwen2-VL or above (<https://github.com/vllm-project/vllm/pull/22742>, <https://github.com/vllm-project/vllm/pull/24955>, <https://github.com/vllm-project/vllm/pull/25445>)
 - Step3 (<https://github.com/vllm-project/vllm/pull/22697>)
 
@@ -302,8 +438,8 @@ from vllm import LLM
 llm = LLM(model="Qwen/Qwen3-8B")
 ```
 
-The `fastokens` Python package (>= 0.2.0) must be installed; if it isn't,
-vLLM raises a clear `ImportError` at tokenizer load. The override applies to
+The `fastokens` Python package (>= 0.3.6) must be installed; if it isn't, or
+is older, vLLM raises a clear `ImportError` at tokenizer load. The override applies to
 any `--tokenizer-mode` that ends up loading an HF fast tokenizer (`hf`,
 `deepseek_v32`, `deepseek_v4`, …). Models that don't use the HF
 fast tokenizer (`mistral`, `kimi_audio`) ignore the flag.
@@ -379,6 +515,11 @@ You can adjust the size of the cache by setting the value of `mm_processor_cache
 A processed item larger than this budget is served uncached (with a warning)
 instead of failing engine startup; raise `mm_processor_cache_gb` if you want
 those items cached.
+
+With processor-only caching, a request can contain more processed multi-modal
+data than the cache budget. Cached tensors and prompt updates needed by the
+request remain referenced while its inputs are merged, even if they are evicted
+from the LRU. The budget limits cache storage, not transient per-request memory.
 
 If you do not benefit much from the cache, you can disable both IPC
 and processor caching completely via `mm_processor_cache_gb=0`.

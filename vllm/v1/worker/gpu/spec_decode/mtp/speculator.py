@@ -3,13 +3,13 @@
 
 import torch.nn as nn
 
-from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
-    AutoRegressiveSpeculator,
-)
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
+    TargetDependentARSpeculator,
+)
 
 
-class MTPSpeculator(AutoRegressiveSpeculator):
+class MTPSpeculator(TargetDependentARSpeculator):
     share_mtp_topk_indices: bool = False
 
     def load_draft_model(
@@ -18,7 +18,20 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         target_attn_layer_names: set[str],
     ) -> nn.Module:
         draft_model = load_eagle_model(target_model, self.vllm_config)
+        if hasattr(draft_model.model, "set_prefill_rows"):
+            # bind before capture; replay reads the indices updated in place
+            # by prepare_prefill_inputs, including rejected and padded rows.
+            draft_model.model.set_prefill_rows(self.last_token_indices)
         spec_config = self.vllm_config.speculative_config
+        if (
+            spec_config is not None
+            and spec_config.use_local_argmax_reduction is None
+            and not self.use_draft_logits
+            and not self.use_acceptance_estimator
+        ):
+            self.use_local_argmax_reduction = getattr(
+                draft_model, "prefer_local_argmax_reduction", False
+            )
         draft_hf_config = (
             spec_config.draft_model_config.hf_config
             if spec_config is not None
@@ -28,7 +41,8 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         # toggles skip_topk so step 0 computes MTP's own indices and
         # steps 1+ reuse them.
         self.share_mtp_topk_indices = (
-            getattr(draft_hf_config, "index_share_for_mtp_iteration", False)
+            self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and getattr(draft_hf_config, "index_share_for_mtp_iteration", False)
             and hasattr(draft_model.model, "set_skip_topk")
             and hasattr(draft_model.model, "compact_topk_indices")
         )

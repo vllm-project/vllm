@@ -1,15 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""
-test that invalid blocks are evicted from prefix cache to prevent pollution.
+"""test that invalid blocks are evicted from prefix cache to prevent pollution.
 
 verifies that when sync-loading fails, invalid blocks are removed from the
 prefix cache hash table so future requests cannot match and reuse corrupted data.
 """
 
 from collections.abc import Callable
-from unittest.mock import Mock
 
 import pytest
 
@@ -17,6 +15,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
 from .utils import (
+    create_mock_connector,
     create_model_runner_output,
     create_request,
     create_scheduler,
@@ -39,8 +38,9 @@ def _make_get_num_new_matched_tokens(
 
 @pytest.fixture
 def fail_scheduler():
-    """scheduler with kv_load_failure_policy='fail'"""
+    """Scheduler with kv_load_failure_policy='fail'."""
     vllm_config = create_vllm_config()
+    assert vllm_config.kv_transfer_config is not None
     vllm_config.kv_transfer_config.kv_load_failure_policy = "fail"
     return create_scheduler(vllm_config)
 
@@ -48,8 +48,7 @@ def fail_scheduler():
 def test_invalid_blocks_evicted_prevents_cache_pollution(
     fail_scheduler: Scheduler,
 ):
-    """
-    verify invalid blocks are evicted to prevent future cache hits.
+    """Verify invalid blocks are evicted to prevent future cache hits.
 
     scenario:
     1. request 1 loads externally-computed blocks (sync mode)
@@ -75,7 +74,7 @@ def test_invalid_blocks_evicted_prevents_cache_pollution(
     }
 
     # mock connector indicating sync load
-    fail_scheduler.connector = Mock()
+    fail_scheduler.connector = create_mock_connector()
     fail_scheduler.connector.get_num_new_matched_tokens.side_effect = (
         _make_get_num_new_matched_tokens(req_num_new_matched_tokens, False)
     )
@@ -148,16 +147,59 @@ def test_invalid_blocks_evicted_prevents_cache_pollution(
     cached_blocks = (
         fail_scheduler.kv_cache_manager.block_pool.cached_block_hash_to_block
     )
-    cached_block_ids = {
-        b.block_id
-        for blocks_val in cached_blocks._cache.values()
-        for b in (
-            [blocks_val] if not isinstance(blocks_val, dict) else blocks_val.values()
-        )
-    }
+    cached_block_ids = set(cached_blocks._cache.values()).union(
+        *cached_blocks._dup_ids.values()
+    )
 
     for idx in range(invalid_block_idx, len(req_block_ids)):
         block_id = req_block_ids[idx]
         assert block_id not in cached_block_ids, (
             f"invalid block {block_id} at index {idx} should not be in cache hash table"
         )
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_blocks_computed_over_shared_invalid_block_evicted(policy: str):
+    """A request that only shares an invalid block computed its own blocks over
+    it. They must leave the prefix cache too, or a later request hits them once
+    the shared prefix has been recomputed.
+    """
+    scheduler = create_scheduler(create_vllm_config(kv_load_failure_policy=policy))
+    block_size = scheduler.block_size
+    num_shared_tokens = 2 * block_size
+    # request1 loads the shared prefix; request2 hits it in the same step and
+    # computes two blocks of its own.
+    request1 = create_request(
+        num_tokens=3 * block_size, common_prefix_len=num_shared_tokens
+    )
+    request2 = create_request(
+        num_tokens=4 * block_size, common_prefix_len=num_shared_tokens
+    )
+    scheduler.add_request(request1)
+    scheduler.add_request(request2)
+
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(
+            {request1.request_id: num_shared_tokens}, False
+        )
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    scheduler_output = scheduler.schedule()
+    (block_ids1,), (block_ids2,) = (
+        new_req.block_ids for new_req in scheduler_output.scheduled_new_reqs
+    )
+    assert block_ids2[:2] == block_ids1[:2]
+    blocks = scheduler.kv_cache_manager.block_pool.blocks
+    assert all(blocks[block_id].block_hash is not None for block_id in block_ids2)
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(
+            [request1, request2], invalid_block_ids={block_ids1[0]}
+        ),
+    )
+
+    assert all(blocks[block_id].block_hash is None for block_id in block_ids2)

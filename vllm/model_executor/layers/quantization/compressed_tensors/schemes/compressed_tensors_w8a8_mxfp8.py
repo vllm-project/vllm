@@ -17,13 +17,13 @@ from vllm.model_executor.parameter import (
     GroupQuantScaleParameter,
     ModelWeightParameter,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 
 __all__ = ["CompressedTensorsW8A8Mxfp8"]
 
 
 class CompressedTensorsW8A8Mxfp8(CompressedTensorsScheme):
-    """
-    Compressed tensors scheme for MXFP8 quantization (W8A8).
+    """Compressed tensors scheme for MXFP8 quantization (W8A8).
 
     Loads pre-quantized MXFP8 weights from compressed-tensors checkpoints.
     Activations are dynamically quantized to MXFP8 at runtime.
@@ -34,8 +34,13 @@ class CompressedTensorsW8A8Mxfp8(CompressedTensorsScheme):
     - Activations dynamically quantized to MXFP8 during inference
     """
 
-    def __init__(self):
-        self.kernel = init_mxfp8_linear_kernel()
+    @property
+    # ty: ignore[incompatible-property-override]
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        kernel = getattr(self, "kernel", None)
+        return kernel is not None and getattr(
+            kernel, "supports_pre_processed_weights", False
+        )
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -80,7 +85,15 @@ class CompressedTensorsW8A8Mxfp8(CompressedTensorsScheme):
         )
         layer.register_parameter("weight_scale", weight_scale)
 
+        self.kernel = init_mxfp8_linear_kernel(weight_shape=layer.weight.shape)
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if is_weights_pre_processed():
+            if not self.supports_pre_processed_weights:
+                raise RuntimeError(
+                    "Compressed-tensors MXFP8 backend cannot use pre-processed weights"
+                )
+            return
         self.kernel.process_weights_after_loading(layer)
 
     def apply_weights(
