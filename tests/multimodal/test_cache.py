@@ -13,7 +13,7 @@ import pytest
 import torch
 from PIL import Image
 
-from vllm import PoolingParams
+from vllm import PoolingParams, SamplingParams
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -57,6 +57,7 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.llm_engine import LLMEngine
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
@@ -1433,6 +1434,67 @@ async def test_cache_miss_notifications_ignore_absent_and_coalesce_live_hashes(
     renderer.queue_mm_cache_invalidations([mm_hash])
     resent = (await renderer.render_cmpl_async([prompt]))[0]
     assert resent["mm_kwargs"]["image"][0] is not None
+
+
+@pytest.mark.parametrize("raw_prompt", [False, True])
+@pytest.mark.parametrize("finished", [False, True])
+@pytest.mark.asyncio
+async def test_cancelled_render_resends_mm_items(
+    monkeypatch, mm_cache_renderer, raw_prompt, finished
+):
+    """A request cancelled during or right after preprocessing never reaches the
+    engine, so its new items must be sent again, even by an already queued render.
+    Items sent by an earlier request stay recorded."""
+    renderer, sent_before = mm_cache_renderer
+    await renderer.render_cmpl_async([sent_before])
+    images = [Image.new("RGB", (56, 56), c) for c in ("red", "blue")]
+    prompt = {
+        "prompt": "<|vision_start|><|image_pad|><|vision_end|>" * 3 + "Describe.",
+        "multi_modal_data": {
+            "image": [*images, sent_before["multi_modal_data"]["image"]]
+        },
+    }
+    processor = renderer.get_mm_processor()
+    apply = processor.apply
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def hold_apply(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=10)
+        return apply(*args, **kwargs)
+
+    monkeypatch.setattr(processor, "apply", hold_apply)
+    if raw_prompt:
+        input_processor = InputProcessor(renderer.config, renderer)
+        render = input_processor.process_inputs_async(
+            "cancelled", prompt, SamplingParams(), supported_tasks=("generate",)
+        )
+    else:
+        render = renderer.render_cmpl_async([prompt])
+    cancelled = asyncio.create_task(render)
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        if finished:
+            # Block the event loop so that it cannot deliver the result.
+            release.set()
+            renderer._mm_executor.submit(lambda: None).result(timeout=10)
+        cancelled.cancel()
+        # Queued before the worker finishes the cancelled request, unless `finished`.
+        resend = renderer._process_multimodal_async(
+            renderer.get_tokenizer().encode(prompt["prompt"]),
+            prompt["multi_modal_data"],
+            mm_uuids=None,
+            mm_processor_kwargs=None,
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+    finally:
+        release.set()
+    resent = await resend
+    with_data = [item is not None for item in resent["mm_kwargs"]["image"]]
+    assert with_data == [True, True, False]
 
 
 @pytest.mark.asyncio

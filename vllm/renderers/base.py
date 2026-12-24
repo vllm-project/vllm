@@ -51,7 +51,7 @@ from vllm.multimodal.processing import ProcessorInputs as MMProcessorInputs
 from vllm.multimodal.registry import MultiModalTimingRegistry
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import HfTokenizer, get_encoding_offsets, maybe_make_thread_pool
-from vllm.utils.async_utils import make_async
+from vllm.utils.async_utils import make_async, make_async_with_cleanup
 from vllm.utils.counter import AtomicCounter
 from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.utils.torch_utils import set_default_torch_num_threads
@@ -197,8 +197,10 @@ class BaseRenderer(ABC, Generic[_T]):
         self._clear_mm_cache_async = make_async(
             self.clear_mm_cache, executor=self._mm_executor
         )
-        self._process_multimodal_async = make_async(
-            self._process_multimodal, executor=self._mm_executor
+        self._process_multimodal_async = make_async_with_cleanup(
+            self._process_multimodal,
+            executor=self._mm_executor,
+            on_abandoned=self._invalidate_unsent_mm_items,
         )
         self._safe_load_prompt_embeds_async = make_async(
             safe_load_prompt_embeds, executor=self._executor
@@ -489,6 +491,19 @@ class BaseRenderer(ABC, Generic[_T]):
             return
         with self._mm_cache_invalidation_lock:
             self._pending_mm_cache_invalidations.update(pending)
+
+    def _invalidate_unsent_mm_items(self, mm_inputs: "MultiModalInput") -> None:
+        """Resend the items next time that `mm_inputs` would have sent with data."""
+        if mm_inputs.get("skip_mm_cache"):
+            return
+        self.queue_mm_cache_invalidations(
+            [
+                mm_hash
+                for modality, items in mm_inputs["mm_kwargs"].items()
+                for mm_hash, item in zip(mm_inputs["mm_hashes"][modality], items)
+                if item is not None
+            ]
+        )
 
     def _drain_mm_cache_invalidations(self) -> None:
         cache = self.mm_processor_cache

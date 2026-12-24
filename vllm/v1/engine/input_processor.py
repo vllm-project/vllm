@@ -30,7 +30,7 @@ from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tasks import GENERATION_TASKS, POOLING_TASKS, SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
-from vllm.utils.async_utils import make_async
+from vllm.utils.async_utils import make_async, make_async_with_cleanup
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
@@ -93,8 +93,19 @@ class InputProcessor:
         self._process_text_inputs_async = make_async(
             self.process_inputs, executor=self.renderer._executor
         )
-        self._process_mm_inputs_async = make_async(
-            self.process_inputs, executor=self.renderer._mm_executor
+        self._process_mm_inputs_async = make_async_with_cleanup(
+            self.process_inputs,
+            executor=self.renderer._mm_executor,
+            on_abandoned=self._invalidate_unsent_mm_items,
+        )
+
+    def _invalidate_unsent_mm_items(self, request: EngineCoreRequest) -> None:
+        self.renderer.queue_mm_cache_invalidations(
+            [
+                feature.mm_hash or feature.identifier
+                for feature in request.mm_features or ()
+                if feature.data is not None and not feature.skip_mm_cache
+            ]
         )
 
     async def process_inputs_async(
