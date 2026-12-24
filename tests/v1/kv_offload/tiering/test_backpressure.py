@@ -17,6 +17,7 @@ import torch
 
 from tests.v1.kv_offload.conftest import positions_for
 from vllm.v1.kv_offload.base import (
+    Locality,
     LookupResult,
     OffloadKey,
     OffloadPolicy,
@@ -172,12 +173,12 @@ class TestDefaultConfig:
         assert cfg["low_water_s"] == EMABackpressureDetector.LOCAL_LOW_WATER_S
 
     def test_fs_with_remote_locality_gets_network_watermarks(self):
-        cfg = EMABackpressureDetector.default_config("fs", locality="REMOTE")
+        cfg = EMABackpressureDetector.default_config("fs", locality=Locality.REMOTE)
         assert cfg["high_water_s"] == EMABackpressureDetector.NETWORK_HIGH_WATER_S
         assert cfg["low_water_s"] == EMABackpressureDetector.NETWORK_LOW_WATER_S
 
     def test_fs_with_local_locality_gets_local_watermarks(self):
-        cfg = EMABackpressureDetector.default_config("fs", locality="LOCAL")
+        cfg = EMABackpressureDetector.default_config("fs", locality=Locality.LOCAL)
         assert cfg["high_water_s"] == EMABackpressureDetector.LOCAL_HIGH_WATER_S
         assert cfg["low_water_s"] == EMABackpressureDetector.LOCAL_LOW_WATER_S
 
