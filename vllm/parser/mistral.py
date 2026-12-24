@@ -18,6 +18,7 @@ from mistral_common.protocol.instruct.request import (
     ChatCompletionRequest as MistralChatCompletionRequest,
 )
 from mistral_common.tokens.tokenizers.base import SpecialTokens
+from openai.types.responses import ToolChoiceFunction
 from pydantic import Field, ValidationError
 
 from vllm.entrypoints.generate.base.protocol import (
@@ -370,6 +371,18 @@ class MistralParser(ParserEngine):
     ) -> ChatCompletionRequest | ResponsesRequest:
         if not isinstance(request, ResponsesRequest) and request._grammar_from_parser:
             return request
+        if (
+            isinstance(request, ResponsesRequest)
+            and request.tools
+            and request.structured_outputs is None
+            and (
+                request.tool_choice == "required"
+                or isinstance(request.tool_choice, ToolChoiceFunction)
+            )
+            and is_mistral_tokenizer(self.model_tokenizer)
+            and self.model_tokenizer.supports_grammar
+        ):
+            return self._constrain_responses_tool_call(request)
         so_non_supported_attributes = [
             "regex",
             "choice",
@@ -463,6 +476,44 @@ class MistralParser(ParserEngine):
         if lark_grammar is not None:
             request.structured_outputs = StructuredOutputsParams(grammar=lark_grammar)
             request._grammar_from_parser = True
+        return request
+
+    def _constrain_responses_tool_call(
+        self, request: ResponsesRequest
+    ) -> ResponsesRequest:
+        """Apply mistral-common's grammar for a required or named tool call.
+
+        It covers the reasoning too, and takes the place of `text.format`, which
+        describes a message that a forced call does not produce.
+        """
+        # The Responses package imports the parsers.
+        from vllm.entrypoints.openai.responses.utils import construct_tool_dicts
+
+        tools = construct_tool_dicts(request.tools, request.tool_choice)
+        if not tools:
+            # Only built-in tools: there is no function call to force.
+            return request
+        tool_choice: Any = request.tool_choice
+        if isinstance(tool_choice, ToolChoiceFunction):
+            tool_choice = {"type": "function", "function": {"name": tool_choice.name}}
+        assert is_mistral_tokenizer(self.model_tokenizer)
+        grammar_factory = self.model_tokenizer.grammar_factory
+        try:
+            grammar = grammar_factory.get_grammar_for_chat_request(
+                request=MistralChatCompletionRequest.from_openai(
+                    # The grammar does not depend on the conversation.
+                    messages=[{"role": "user", "content": ""}],
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=request.parallel_tool_calls is not False,
+                ),
+                template=grammar_factory.select_jinja_template(),
+            )
+        except (ValidationError, InvalidRequestException) as e:
+            raise VLLMValidationError(str(e)) from e
+        assert grammar is not None, "a forced tool call always has a grammar"
+        request._parser_structured_outputs = StructuredOutputsParams(grammar=grammar)
+        request._grammar_from_parser = True
         return request
 
     def _build_guided_schema_pre_v11(
