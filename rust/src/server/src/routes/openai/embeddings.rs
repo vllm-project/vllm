@@ -10,7 +10,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use futures::future;
-use tracing::Instrument as _;
+use tracing::{Instrument as _, info};
 use vllm_text::{EmbeddingParams, PromptTruncation, TruncationSide};
 
 use self::types::{
@@ -90,7 +90,7 @@ pub async fn embeddings(
     let created = unix_timestamp();
     let outputs =
         future::try_join_all((prepared.into_iter()).map(|prepared| text.embed_prepared(prepared)))
-            .instrument(request_span)
+            .instrument(request_span.clone())
             .await
             .map_err(|error| match error {
                 // Like Python, the engine's message without the request context that
@@ -101,7 +101,17 @@ pub async fn embeddings(
                 error => text_request_error("failed to submit embedding request", error),
             })?;
 
+    let model = lora_resolution.response_model();
     let prompt_tokens = outputs.iter().map(|output| output.prompt_token_ids.len()).sum();
+    if state.api_server_options.enable_log_requests {
+        info!(
+            parent: &request_span,
+            %model,
+            inputs = outputs.len(),
+            prompt_tokens,
+            "embeddings finished"
+        );
+    }
     let data = outputs
         .into_iter()
         .enumerate()
@@ -120,7 +130,7 @@ pub async fn embeddings(
         id: response_id,
         object: "list",
         created,
-        model: lora_resolution.response_model(),
+        model,
         data,
         // Like Python, without prompt-token details.
         usage: Usage {
