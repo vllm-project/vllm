@@ -486,5 +486,3 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
     def process_weights_after_loading(self) -> None:
         if self.modelopt_dequantizer is not None:
             self.modelopt_dequantizer.finish()
-        for mlp in self.moe_mlp_layers:
-            mlp.finalize_mega_moe_weights()
