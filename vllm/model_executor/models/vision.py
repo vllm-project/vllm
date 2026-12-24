@@ -4,7 +4,7 @@
 import itertools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
 
 import torch
@@ -15,6 +15,7 @@ from vllm.config import MultiModalConfig, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
@@ -322,6 +323,58 @@ def run_dp_sharded_vision_model(
     vision_embeddings = tensor_model_parallel_all_gather(vision_embeddings, dim=0)
     vision_embeddings = vision_embeddings[:num_chunks, ...]
     return vision_embeddings
+
+
+def run_dp_sharded_vision_items(
+    encode: Callable[[list[torch.Tensor]], Sequence[torch.Tensor]],
+    items: list[torch.Tensor],
+    item_num_tokens: list[int],
+    hidden_size: int,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, ...]:
+    """Run `encode` on variable-size items, split across TP ranks.
+
+    Items are assigned to ranks by `item_num_tokens` with
+    `get_load_balance_assignment`. Each rank encodes its share and pads it to
+    the largest share, the outputs are gathered once, and they are returned in
+    input order.
+
+    Args:
+        encode: Encodes a list of items into one output tensor per item.
+        items: The items to encode, identical on every rank.
+        item_num_tokens: Number of output rows of each item.
+        hidden_size: Width of the output rows.
+        dtype: Dtype of the outputs.
+
+    Returns:
+        One output tensor per item, in input order.
+
+    """
+    tp_size = get_tensor_model_parallel_world_size()
+    if tp_size == 1:
+        return tuple(encode(items))
+    item_order, items_per_rank, tokens_per_rank = get_load_balance_assignment(
+        item_num_tokens, tp_size
+    )
+    rank_starts = [0, *itertools.accumulate(items_per_rank)]
+    rank = get_tensor_model_parallel_rank()
+    local_idxs = item_order[rank_starts[rank] : rank_starts[rank + 1]]
+
+    max_tokens = max(tokens_per_rank)
+    encoded = encode([items[i] for i in local_idxs]) if local_idxs else ()
+    padding = torch.empty(
+        (max_tokens - tokens_per_rank[rank], hidden_size),
+        dtype=dtype,
+        device=get_tp_group().device,
+    )
+    gathered = tensor_model_parallel_all_gather(torch.cat([*encoded, padding]), dim=0)
+    compact = torch.cat(
+        [gathered[r * max_tokens :][: tokens_per_rank[r]] for r in range(tp_size)]
+    )
+    outputs = dict(
+        zip(item_order, compact.split([item_num_tokens[i] for i in item_order]))
+    )
+    return tuple(outputs[i] for i in range(len(items)))
 
 
 def get_load_balance_assignment(

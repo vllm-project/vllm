@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from itertools import chain
+from operator import itemgetter
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -9,7 +11,9 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
+    null_head_len,
     partial_hash_hits_enabled,
+    trim_null_head,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -421,29 +425,23 @@ class KVCacheCoordinator(ABC):
             request: The request.
 
         """
-        for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
-            manager.free(request.request_id)
+        self.block_pool.free_blocks(self.pop_blocks_for_free(request))
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        """Pop the request's bookkeeping from all single-type managers and
-        return its blocks without returning them to the block pool. The
-        caller must eventually pass the returned blocks to
-        `block_pool.free_blocks`, freeing them in reverse order (so that
-        tail blocks are evicted first).
+        """Detach the request's blocks without releasing their references.
 
-        Args:
-            request: The request.
-
-        Returns:
-            The request's blocks in allocation order.
-
+        Pass the result to `block_pool.free_blocks` in the returned order.
         """
-        blocks: list[KVCacheBlock] = []
+        tables = []
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
-            blocks.extend(manager.pop_blocks_for_free(request.request_id))
-        return blocks
+            tables.append(manager.pop_blocks_for_free(request.request_id))
+        return self._order_blocks_for_free(tables)
+
+    def _order_blocks_for_free(
+        self, tables: list[list[KVCacheBlock]]
+    ) -> list[KVCacheBlock]:
+        return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))
 
     def remove_skipped_blocks(
         self,
@@ -492,6 +490,15 @@ class KVCacheCoordinator(ABC):
         while an overestimate could skip blocks a draft reads.
         """
         pass
+
+    def num_recyclable_hit_blocks(
+        self, new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> int:
+        """Hit blocks other requests will recycle, summed over groups."""
+        return sum(
+            manager.num_recyclable_hit_blocks(blocks)
+            for manager, blocks in zip(self.single_type_managers, new_computed_blocks)
+        )
 
     def has_unmaterialized_hit(
         self,
@@ -762,6 +769,41 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         if self.enable_partial_hash_hits:
             return num_computed_tokens
         return round_down(num_computed_tokens, self.scheduler_block_size)
+
+    def _order_blocks_for_free(
+        self, tables: list[list[KVCacheBlock]]
+    ) -> list[KVCacheBlock]:
+        """Evict later token positions first across all groups.
+
+        A hybrid hit needs every group. Evicting one entire group first can
+        lose the whole prefix while other groups still cache its tail.
+        """
+        # Merge into the longest table in slices so we only sort the others.
+        # Keep original indices: a sliding window can have a long null prefix.
+        starts = [null_head_len(table) for table in tables]
+        base = max(range(len(tables)), key=lambda i: len(tables[i]) - starts[i])
+        base_table, base_start = tables[base], starts[base]
+        base_size = self.group_block_sizes[base]
+        inserts = [
+            ((i + 1) * self.group_block_sizes[group], table[i])
+            for group, table in enumerate(tables)
+            if group != base
+            for i in range(starts[group], len(table))
+            if not table[i].is_null
+        ]
+        inserts.sort(key=itemgetter(0), reverse=True)
+
+        ordered: list[KVCacheBlock] = []
+        hi = len(base_table)
+        for end, block in inserts:
+            # Emit base blocks ending strictly after this block.
+            lo = max(base_start, end // base_size)
+            if lo < hi:
+                ordered.extend(reversed(base_table[lo:hi]))
+                hi = lo
+            ordered.append(block)
+        ordered.extend(reversed(base_table[base_start:hi]))
+        return ordered
 
     def find_longest_cache_hit(
         self,

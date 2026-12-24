@@ -269,20 +269,6 @@ class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
         ):
             attention_config.backend = AttentionBackendEnum.ROCM_AITER_FA
 
-        if rocm_aiter_ops.is_enabled() and (
-            attention_config.backend == AttentionBackendEnum.ROCM_AITER_FA
-            or AttentionBackendEnum.ROCM_AITER_FA
-            in attention_config.backend_per_kind.values()
-        ):
-            # Keep QK norm, RoPE and the KV write in one Inductor graph.
-            compilation_config = vllm_config.compilation_config
-            compilation_config.use_inductor_graph_partition = True
-            if (
-                "-rotary_embedding" not in compilation_config.custom_ops
-                and "+rotary_embedding" not in compilation_config.custom_ops
-            ):
-                compilation_config.custom_ops.append("+rotary_embedding")
-
 
 class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -1095,6 +1081,25 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             from vllm.models.kimi_k3.nvidia.dense_draft import configure_dense_draft
 
             configure_dense_draft(vllm_config.speculative_config, hf_text_config)
+
+
+class EkaV1ForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        attention_config = vllm_config.attention_config
+        if (
+            (current_platform.is_cuda() or current_platform.is_rocm())
+            and attention_config.backend is None
+            and not attention_config.backend_per_kind
+        ):
+            # MLACommonBackend.get_supported_head_sizes() includes 320, which
+            # FlashMLA, FlashInferMLA, CutlassMLA (D_latent=512), and
+            # ROCM_AITER_MLA inherit even though their decode kernels assume
+            # kv_lora_rank=512 (head_size=576). Eka uses 256 + 64 = 320, which
+            # TRITON_MLA supports directly.
+            attention_config.backend = AttentionBackendEnum.TRITON_MLA
 
 
 class Inkling2Config(VerifyAndUpdateConfig):
@@ -2090,8 +2095,8 @@ class VoyageQwen3BidirectionalEmbedModelConfig(VerifyAndUpdateConfig):
         model_config.hf_config.embedding_size = model_config.hf_config.num_labels
 
 
-class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
-    """Model config verification for vLLM-native Mistral Large 5."""
+class Mistral5ForCausalLMConfig(VerifyAndUpdateConfig):
+    """Model config verification for vLLM-native Mistral 5."""
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2102,7 +2107,7 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
         if config_utils.is_runtime_default(kernel_config.enable_flashinfer_autotune):
             kernel_config.enable_flashinfer_autotune = False
             logger.info_once(
-                "MistralLarge5: FlashInfer autotuning disabled (pinned MoE tactics)."
+                "Mistral5: FlashInfer autotuning disabled (pinned MoE tactics)."
             )
 
         model_config = vllm_config.model_config
@@ -2112,12 +2117,12 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
         cache_config = vllm_config.cache_config
         if getattr(text_config, "index_topk", None):
             _set_deepseek_indexer_logits_dtype(vllm_config)
-            # Default to fp8_ds_mla KV cache for MistralLarge5 DSA layers to
+            # Default to fp8_ds_mla KV cache for Mistral5 DSA layers to
             # halve KV-cache footprint with matching accuracy; pass
             # --kv-cache-dtype to override.
             if cache_config.cache_dtype == "auto":
                 cache_config.cache_dtype = "fp8_ds_mla"
-                logger.info_once("Using fp8_ds_mla kv-cache for MistralLarge5 DSA")
+                logger.info_once("Using fp8_ds_mla kv-cache for Mistral5 DSA")
             if not cache_config.user_specified_block_size:
                 cache_config.block_size = 64
 
@@ -2130,7 +2135,23 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
             from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
             mm_config.mm_encoder_attn_backend = AttentionBackendEnum.TORCH_SDPA
-            logger.info_once("MistralLarge5: using TORCH_SDPA for ViT on Blackwell.")
+            logger.info_once("Mistral5: using TORCH_SDPA for ViT on Blackwell.")
+
+
+class Qwen3VLNemotronEmbedModelConfig(VerifyAndUpdateConfig):
+    """Force bidirectional attention for NVIDIA Nemotron Colembed VL models.
+
+    Official HF `Qwen3VLNemotronEmbedTextModel` sets `is_causal=False` on every
+    text layer. The checkpoint `config.json` omits `is_causal`, so without this
+    hook vLLM would run the retrieval model as a causal decoder.
+    """
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # `hf_text_config` is the text sub-config for VL models and the config
+        # itself otherwise; set both so the check in `Qwen3DecoderLayer` sees it.
+        model_config.hf_config.is_causal = False
+        model_config.hf_text_config.is_causal = False
 
 
 class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
@@ -2267,6 +2288,7 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
 
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "AliceAIForCausalLM": AliceAIForCausalLMConfig,
+    "ClefFlashForJointSchema": Qwen3_5ForConditionalGenerationConfig,
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
     "ColQwen3_5": ColQwen3_5Config,
     "D3ForSequenceClassification": D3ForSequenceClassificationConfig,
@@ -2275,6 +2297,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "DeepseekV41ForCausalLM": DeepseekV4ForCausalLMConfig,
     "DeepseekV32ForCausalLM": DeepseekV32ForCausalLM,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaModelForBlockDiffusionConfig,  # noqa: E501
+    "EkaV1ForCausalLM": EkaV1ForCausalLMConfig,
     "EmbeddingGemma2Model": EmbeddingGemma2ModelConfig,
     "ErgoForCausalLM": ErgoForCausalLMConfig,
     "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
@@ -2311,8 +2334,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
         MiniMaxM3SparseForConditionalGenerationConfig
     ),
     "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
-    "MistralLarge5ForCausalLM": MistralLarge5ForCausalLMConfig,
-    "MistralLarge5ForConditionalGeneration": MistralLarge5ForCausalLMConfig,
+    "Mistral5ForCausalLM": Mistral5ForCausalLMConfig,
+    "Mistral5ForConditionalGeneration": Mistral5ForCausalLMConfig,
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
     "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,
@@ -2335,6 +2358,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen2ForRewardModel": Qwen2ForRewardModelConfig,
     "Qwen3ForSequenceClassification": Qwen3ForSequenceClassificationConfig,
     "Qwen3VLForSequenceClassification": Qwen3VLForSequenceClassificationConfig,
+    "Qwen3VLNemotronEmbedModel": Qwen3VLNemotronEmbedModelConfig,
     "Qwen3_5ForCausalLM": Qwen3_5ForCausalLMConfig,
     "Qwen3_5ForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "Qwen3_5ForSlotDecision": Qwen3_5ForSlotDecisionConfig,
@@ -2342,6 +2366,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen3_5MoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "Qwen4ExpForCausalLM": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+    "Clef2ForJointSchema": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),

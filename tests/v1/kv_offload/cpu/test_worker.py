@@ -26,7 +26,12 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
-from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
+from vllm.v1.kv_offload.cpu.engines.base import (
+    CopyBatch,
+    CopyEngine,
+    CopyShutdownError,
+    CopyStream,
+)
 from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
@@ -311,7 +316,7 @@ def test_worker_logs_handler_error_and_cleans_region(
     assert calls[-2:] == ["sync", "region"]
 
 
-def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
+def test_handler_shutdown_keeps_transfers_when_it_cannot_quiesce() -> None:
     handler = SingleDirectionOffloadingHandler.__new__(SingleDirectionOffloadingHandler)
     failed_stream = MagicMock()
     failed_stream.synchronize.side_effect = RuntimeError("device lost")
@@ -327,14 +332,15 @@ def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
     handler._buffer_pool = [MagicMock()]
     handler._fatal = None
 
-    with pytest.raises(RuntimeError, match="device lost"):
+    with pytest.raises(CopyShutdownError, match="could not be quiesced"):
         handler.shutdown()
     failed_stream.synchronize.assert_called_once_with()
     skipped_stream.synchronize.assert_not_called()
-    assert not handler._transfers
-    assert not handler._job_transfers
-    assert not handler._stream_pool
-    assert not handler._buffer_pool
+    # The second transfer may still touch the rows; keep everything alive.
+    assert len(handler._transfers) == 2
+    assert handler._job_transfers
+    assert handler._stream_pool
+    assert handler._buffer_pool
 
 
 def _bare_handler(device_to_cpu: bool = True):

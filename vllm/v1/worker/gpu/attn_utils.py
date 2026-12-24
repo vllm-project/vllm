@@ -46,9 +46,6 @@ from vllm.v1.worker.utils import (
     map_kv_caches_to_kernel_blocks,
     prepare_kernel_block_sizes,
 )
-from vllm.v1.worker.utils import (
-    build_slot_mappings_by_layer as build_slot_mappings_by_layer,
-)
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.block_table import BlockTables
@@ -480,6 +477,17 @@ def bind_kv_caches(
     )
     bind_kv_cache_to_layers(bindable_caches, forward_context)
     return kv_caches
+
+
+def build_slot_mappings_by_layer(
+    slot_mappings: torch.Tensor, kv_cache_config: KVCacheConfig
+) -> dict[str, torch.Tensor]:
+    slot_mappings_by_layer: dict[str, torch.Tensor] = {}
+    kv_cache_groups = kv_cache_config.kv_cache_groups
+    for slot_mapping, kv_cache_group in zip(slot_mappings, kv_cache_groups):
+        for layer_name in kv_cache_group.layer_names:
+            slot_mappings_by_layer[layer_name] = slot_mapping
+    return slot_mappings_by_layer
 
 
 def build_attn_metadata(
