@@ -148,6 +148,17 @@ vLLM's general DCP merge path provides two collective families—configured acro
 
 **Prefill and two-stage decode with cached history.** During prefill—and during decode on two-stage backends such as FlashAttention GQA—each new token is written only on its owning `dcp_rank`. Because newly scheduled tokens are already present locally, backends that support history-skipping can run purely locally with zero DCP context communication whenever the entire batch has no cached history. When sharded historical KV is present, vLLM follows two representative strategies: dense MLA prefill gathers bounded chunks of compact compressed latents across DCP and merges prefix attention with local causal attention via LSE, whereas FlashAttention GQA runs DCP-merged non-causal attention over historical KV—through `ag_rs` or `a2a`—and fuses that result with local current-token attention.
 
+### Gather-Based DCP (`--dcp-gather`)
+
+Sharded attention needs DCP support in every attention backend the model uses. `--dcp-gather` runs DCP for MLA models without it: the KV cache keeps the sharded layout above with a block-sized interleave ($I = B$, so rank $r$ stores page $r$ of every Virtual Block) and capacity still scales with `DCP`, but attention runs as if `DCP = 1` on a scratch cache that holds every rank's pages.
+
+- **Symmetric-memory KV cache.** Each rank allocates its KV cache from symmetric memory, so its peers can read it directly over NVLink.
+- **Layer-ahead pull.** Before each layer's attention, a side stream copies the batch's pages from every rank into that layer's scratch cache, overlapped with the previous layer's output projection and MoE. Only blocks holding already-computed tokens are pulled; the step's new tokens are written by the layer before it reads them.
+- **Write-back.** After the layer's last KV access, the side stream copies the pages this rank owns among the step's new blocks back to its own cache. A layer marks those accesses with `acquire` and `release` calls on the gather runtime; attention backends are unchanged.
+- **Kernel blocks.** Block tables keep the scheduler's Virtual Blocks but hold kernel blocks `blk_id × DCP + r`, so attention addresses the scratch cache directly with the physical block size $B$.
+
+The scratch caches take one scratch page per rank, block and distinct cache shape out of the KV budget; caches that stay replicated, such as sliding windows, need none. Because acquire and release run eagerly between graph pieces, full CUDA graphs fall back to `PIECEWISE`. DeepSeek-V4, which has no native DCP, always runs DCP this way.
+
 ## Combining PCP and DCP
 
 Stacking PCP and DCP accelerates long-prompt prefill while keeping the KV cache sequence-sharded across `PCP` (`DCP = PCP`) or across the full `PCP x TP` plane (`DCP = PCP * TP`). Combined `PCP + DCP` is currently supported on compatible sparse MLA models and backends using the `ag_rs` merge path.

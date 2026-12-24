@@ -167,6 +167,21 @@ Support for group overrides depends on the model and attention backend. Startup 
 | `-tp 8 -tp.attention 2 -pcp.attention 4` | Run attention as TP 2 × PCP 4 on the model's eight TP ranks. |
 | `-tp 4 -pcp.q_proj 4` | Split prefill tokens across four ranks starting at the query projection. |
 
+### Gather-based DCP
+
+`--dcp-gather` keeps DCP's sharded KV cache but runs attention as if `DCP = 1`: before each layer, every rank pulls the batch's KV pages from its peers into a scratch cache over symmetric memory, overlapped with the previous layer's compute, and writes its own new pages back afterward. Use it on MLA models whose attention backend does not support DCP, or to combine PCP and DCP where native combined mode is not available. DeepSeek-V4 enables it automatically when `DCP > 1`.
+
+```bash
+vllm serve zai-org/GLM-5.2-FP8 \
+    --tensor-parallel-size 1 \
+    --prefill-context-parallel-size 4 \
+    --decode-context-parallel-size 4 \
+    --dcp-gather \
+    --enable-expert-parallel
+```
+
+Each GPU stores `1 / DCP` of the KV cache, minus one scratch page per DCP rank for each distinct KV cache shape. Gather-based DCP requires an MLA model on NVLink-connected GPUs and does not support microbatching, elastic EP, sleep mode, single-process executors, or a KV connector's memory pool. Speculative decoding is limited to single-module MTP on disaggregated prefill (KV producer) instances. Full CUDA graphs fall back to `PIECEWISE`.
+
 ## CLI options
 
 The flags below control context-parallel sizing, KV interleaving, and DCP communication:
@@ -178,6 +193,7 @@ The flags below control context-parallel sizing, KV interleaving, and DCP commun
 | `--cp-kv-cache-interleave-size` | — | `1` (auto for NIXL pull / MoRIIO when omitted) | Number of consecutive tokens assigned to one DCP GPU before moving to the next. Must evenly divide the KV block size. Use `1` for even load on short sequences; larger values up to the block size can simplify KV transfers. |
 | `--dcp-comm-backend` | — | Model default (`ag_rs` for most models) | Backend used to merge partial DCP attention outputs: `ag_rs` (general default; **required** for combined PCP + DCP), `a2a` (DCP-only alternative worth benchmarking), or `flashinfer_a2a_fused` (fused option for DCP-only MLA on CUDA with FlashInfer >= 0.7.6 within one NVLink domain). |
 | `-tp.<group>`, `-pcp.<group>`, `-dcp.<group>` | — | Inherited | Override a group's parallelism size. See [Parallelism groups](#parallelism-groups) for examples. |
+| `--dcp-gather` | — | `false` | Run DCP for MLA models whose attention backends lack DCP support: each layer gathers the KV shards into a scratch cache over symmetric memory and attends as if `DCP = 1`. KV capacity still scales with `DCP`. See [Gather-based DCP](#gather-based-dcp). |
 
 !!! warning "Deprecated `--dcp-kv-cache-interleave-size` flag"
     Use `--cp-kv-cache-interleave-size` instead. The legacy `--dcp-kv-cache-interleave-size` option is deprecated and has **no effect** in standard serving without a KV connector. Remove it from launch scripts before setting `--cp-kv-cache-interleave-size`.
