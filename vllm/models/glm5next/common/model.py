@@ -99,6 +99,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
@@ -1560,6 +1561,14 @@ class Glm5NextForConditionalGeneration(
     def process_weights_after_loading(self) -> None:
         # The loader calls only the outermost model's hook.
         self.language_model.process_weights_after_loading()
+
+    def get_mm_item_num_patches(
+        self, modality: str, mm_item: MultiModalKwargsItem
+    ) -> int | None:
+        elem = mm_item.get(f"{modality}_grid_thw")
+        if elem is None or not isinstance(elem.data, torch.Tensor):
+            return None
+        return int(elem.data.prod(-1).sum().item())
 
     def get_encoder_cudagraph_config(self):
         # This vision tower does not produce the absolute position embedding

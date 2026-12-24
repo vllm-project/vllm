@@ -34,7 +34,7 @@ adapter/projection stack.
 import bisect
 import itertools
 import math
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from functools import cached_property
 from itertools import islice
 from typing import Annotated, Any, Literal
@@ -79,11 +79,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.inputs import (
-    MultiModalFieldConfig,
-    MultiModalKwargsItem,
-    MultiModalKwargsItems,
-)
+from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.parse import ImageSize, MultiModalDataItems, VideoProcessorItems
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
@@ -343,36 +339,6 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
                 min(whole_groups * max_group_tokens, budget - text_tokens[1]),
             ),
         }
-
-    def get_extra_profiled_modalities(
-        self, modalities: Collection[str]
-    ) -> Collection[str]:
-        extra = super().get_extra_profiled_modalities(modalities)
-        mm_config = self.ctx.get_mm_config()
-        if (
-            mm_config.mm_encoder_max_patches_per_chunk is not None
-            and not mm_config.is_multimodal_pruning_enabled()
-            and "video" in modalities
-            and "video" not in extra
-        ):
-            return (*extra, "video")
-        return extra
-
-    def get_mm_max_tokens_per_chunk(
-        self, modality: str, max_patches_per_chunk: int
-    ) -> int | None:
-        if (
-            modality != "video"
-            or self.ctx.get_mm_config().is_multimodal_pruning_enabled()
-        ):
-            return None
-        video_kwargs = self._get_effective_mm_processor_kwargs({})["videos_kwargs"]
-        _, pool_factor = self.get_video_compression_ratio()
-        merge_len = (self.get_hf_config().vision_config.merge_size * pool_factor) ** 2
-        return max(
-            int(video_kwargs["max_video_frame_tokens"]),
-            max_patches_per_chunk // merge_len,
-        )
 
     def get_image_size_with_most_features(self) -> ImageSize:
         image_kwargs = self._get_effective_mm_processor_kwargs({})["images_kwargs"]
@@ -1951,14 +1917,6 @@ class MuseGlimmerForCausalLM(
         )
         merge_length = (self.vision_encoder.merge_size * pool_factor) ** 2
         return features.split((grid_thw.prod(-1) // merge_length).tolist())
-
-    def get_mm_item_num_patches(
-        self, modality: str, mm_item: MultiModalKwargsItem
-    ) -> int | None:
-        elem = mm_item.get(f"{modality}_grid_thw")
-        if elem is None or not isinstance(elem.data, torch.Tensor):
-            return None
-        return int(elem.data.prod(-1).sum().item())
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         image_input = self._parse_and_validate_image_input(**kwargs)

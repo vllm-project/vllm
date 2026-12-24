@@ -26,15 +26,7 @@
 # limitations under the License.
 """Inference-only Qwen2.5-VL model compatible with HuggingFace weights."""
 
-from collections.abc import (
-    Callable,
-    Collection,
-    Hashable,
-    Iterable,
-    Iterator,
-    Mapping,
-    Sequence,
-)
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Annotated, Any, Literal, TypeAlias
 
@@ -1133,36 +1125,6 @@ class Qwen2_5_VLProcessingInfo(Qwen2VLProcessingInfo):
             return None
         return mm_config.video_pruning_rate
 
-    def get_extra_profiled_modalities(
-        self, modalities: Collection[str]
-    ) -> Collection[str]:
-        extra = super().get_extra_profiled_modalities(modalities)
-        mm_config = self.ctx.get_mm_config()
-        if (
-            mm_config.mm_encoder_max_patches_per_chunk is not None
-            and not mm_config.is_multimodal_pruning_enabled()
-            and "video" in modalities
-            and "video" not in extra
-        ):
-            return (*extra, "video")
-        return extra
-
-    def get_mm_max_tokens_per_chunk(
-        self, modality: str, max_patches_per_chunk: int
-    ) -> int | None:
-        if modality != "video" or self.get_video_pruning_rate() is not None:
-            return None
-        merge_unit = self.get_hf_config().vision_config.spatial_merge_size ** 2
-        width, height = self._get_video_size_with_most_features()
-        _, max_frame_tokens = self._get_vision_info(
-            image_width=width,
-            image_height=height,
-            image_processor=self.get_image_processor(),
-            mm_kwargs={},
-            modality="video",
-        )
-        return max(max_frame_tokens, max_patches_per_chunk // merge_unit)
-
 
 class Qwen2_5_VLMultiModalProcessor(Qwen2VLFeatureProcessor):
     def _get_mm_fields_config(
@@ -1339,38 +1301,24 @@ class Qwen2_5_VLForConditionalGeneration(
     ) -> tuple[torch.Tensor, int]:
         llm_pos_ids_list: list = []
         st = 0
-        video_base_st_idx = 0
-        sorted_features = sorted(mm_features, key=lambda f: f.mm_position.offset)
 
-        for feat, (offset, llm_grid_t, llm_grid_h, llm_grid_w, t_factor) in zip(
-            sorted_features, self.iter_mm_grid_thw(sorted_features)
-        ):
-            offset_elem = (
-                feat.data.get("video_frame_offset")
-                if feat.data and feat.modality == "video"
-                else None
-            )
-            frame_offset = (
-                int(offset_elem.data.item())
-                if offset_elem is not None
-                and isinstance(offset_elem.data, torch.Tensor)
-                else 0
-            )
+        for (
+            offset,
+            llm_grid_t,
+            llm_grid_h,
+            llm_grid_w,
+            t_factor,
+        ) in self.iter_mm_grid_thw(mm_features):
             text_len = offset - st
-            st_idx = llm_pos_ids_list[-1].max() + 1 if llm_pos_ids_list else 0
-            if text_len > 0 or frame_offset == 0:
-                llm_pos_ids_list.append(
-                    np.broadcast_to(np.arange(text_len), (3, text_len)) + st_idx
-                )
+            st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
+            llm_pos_ids_list.append(
+                np.broadcast_to(np.arange(text_len), (3, text_len)) + st_idx
+            )
+
             grid_indices = np.indices((llm_grid_t, llm_grid_h, llm_grid_w))
-            if frame_offset:
-                grid_indices[0] += frame_offset
-                base_st_idx = video_base_st_idx
-            else:
-                base_st_idx = video_base_st_idx = text_len + st_idx
             if t_factor != 1.0:
                 grid_indices[0] = (grid_indices[0] * t_factor).astype(np.int64)
-            llm_pos_ids_list.append(grid_indices.reshape(3, -1) + base_st_idx)
+            llm_pos_ids_list.append(grid_indices.reshape(3, -1) + text_len + st_idx)
             st = offset + llm_grid_t * llm_grid_h * llm_grid_w
 
         if st < len(input_tokens):
@@ -1712,14 +1660,6 @@ class Qwen2_5_VLForConditionalGeneration(
                     **kwargs
                 )
         return mm_input_by_modality
-
-    def get_mm_item_num_patches(
-        self, modality: str, mm_item: MultiModalKwargsItem
-    ) -> int | None:
-        elem = mm_item.get(f"{modality}_grid_thw")
-        if elem is None or not isinstance(elem.data, torch.Tensor):
-            return None
-        return int(elem.data.prod(-1).sum().item())
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         mm_input_by_modality = self._parse_and_validate_multimodal_inputs(**kwargs)

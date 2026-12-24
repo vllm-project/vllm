@@ -54,24 +54,15 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         registry.set_default_item_limit(model_type, MmModality::Video, 32);
     }
 
-    for model_type in ["qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"] {
+    for model_type in ["glm53_flash", "glm5_next", "qwen4_exp", "qwen4_moe"] {
         registry.set_video_chunk_spec(
             model_type,
             VideoChunkSpec {
                 grid_key: "video_grid_thw",
-                sliced_keys: &["pixel_values_videos", "timestamps"],
-                emit_frame_offset: false,
+                sliced_keys: &["pixel_values_videos"],
             },
         );
     }
-    registry.set_video_chunk_spec(
-        "qwen2_5_vl",
-        VideoChunkSpec {
-            grid_key: "video_grid_thw",
-            sliced_keys: &["pixel_values_videos"],
-            emit_frame_offset: true,
-        },
-    );
 }
 
 /// OpenAI CLIP normalization stats, the default of HF image processors.
