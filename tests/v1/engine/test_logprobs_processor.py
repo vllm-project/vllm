@@ -22,9 +22,26 @@ from vllm.logprobs import (
     create_sample_logprobs,
 )
 from vllm.sampling_params import SamplingParams
-from vllm.v1.engine import EngineCoreOutput
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
+
+
+def _engine_request(
+    sampling_params: SamplingParams, prompt_token_ids: list[int]
+) -> EngineCoreRequest:
+    return EngineCoreRequest(
+        request_id="req-0",
+        external_req_id="req-0",
+        prompt_token_ids=prompt_token_ids,
+        mm_features=None,
+        sampling_params=sampling_params,
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
 
 
 def _make_processor(
@@ -292,7 +309,7 @@ def test_prompt_logprobs_byte_fallback_across_position_0_and_1(flat_logprobs):
     uses the unscored position-0 prompt token ID as context."""
     # Prompt tokens: [11, 12, 0] -> "é" (bytes 11, 12) + "a" (0).
     params = SamplingParams(prompt_logprobs=1, flat_logprobs=flat_logprobs)
-    request = SimpleNamespace(sampling_params=params, prompt_token_ids=[11, 12, 0])
+    request = _engine_request(params, [11, 12, 0])
     processor = LogprobsProcessor.from_new_request(_ByteFallbackTokenizer(), request)
 
     # Engine scores prompt positions 1 (token 12) and 2 (token 0).
@@ -317,14 +334,13 @@ def test_prompt_logprobs_byte_fallback_across_position_0_and_1(flat_logprobs):
 def test_prompt_logprobs_byte_fallback_across_prompt_logprob_start(flat_logprobs):
     """A multi-byte UTF-8 character split across the unscored
     prompt_logprob_start boundary still reconstructs cleanly."""
-    # prompt_logprob_start=2 -> positions 0, 1, 2 are unscored; position 3 is first scored.
+    # prompt_logprob_start=2 -> positions 0, 1, 2 are unscored;
+    # position 3 is the first scored position.
     # Prompt tokens: [0, 1, 11, 12, 2] -> "abéc"
     params = SamplingParams(
         prompt_logprobs=1, prompt_logprob_start=2, flat_logprobs=flat_logprobs
     )
-    request = SimpleNamespace(
-        sampling_params=params, prompt_token_ids=[0, 1, 11, 12, 2]
-    )
+    request = _engine_request(params, [0, 1, 11, 12, 2])
     processor = LogprobsProcessor.from_new_request(_ByteFallbackTokenizer(), request)
 
     processor._update_prompt_logprobs(
