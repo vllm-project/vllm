@@ -13,7 +13,6 @@ use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
 
 #[cfg(test)]
 use super::MmProcessorCache;
-use super::chunk::{SplitVideo, split_video_item};
 use super::{
     MmCacheItem, MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, ResolvedPlaceholder,
 };
@@ -50,60 +49,46 @@ impl MultimodalModelInfo {
             Vec<(Source, String)>,
         ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>,
     ) -> Result<PreparedMedia> {
-        let chunker = (modality == Modality::Video)
-            .then(|| self.video_chunk_spec.zip(self.mm_encoder_max_patches_per_chunk))
-            .flatten();
+        self.prepare_media_chunks(modality, placeholder, sources, mm_cache, async |misses| {
+            let (replacements, items) = compute(misses).await?;
+            Ok(replacements.into_iter().zip(items).map(|pair| vec![pair]).collect())
+        })
+        .await
+    }
+
+    /// Prepare one modality where each source may compute into 1..=K `(replacement, item)` chunks.
+    pub(super) async fn prepare_media_chunks<Source>(
+        &self,
+        modality: Modality,
+        placeholder: &ResolvedPlaceholder,
+        sources: Vec<(Source, String)>,
+        mm_cache: Option<&MmCachePins>,
+        compute: impl AsyncFnOnce(
+            Vec<(Source, String)>,
+        ) -> Result<Vec<Vec<(PromptReplacement, PreparedItem)>>>,
+    ) -> Result<PreparedMedia> {
         let Some(cache) = self.mm_cache_for(modality, mm_cache) else {
-            let (replacements, raw_items) = compute(sources).await?;
-            let Some((spec, max_patches)) = chunker else {
-                return Ok(PreparedMedia::from_preprocessed(
-                    modality,
-                    placeholder.clone(),
-                    replacements,
-                    raw_items,
-                ));
-            };
-            let mut items = Vec::with_capacity(raw_items.len());
-            let mut chunk_embeds = Vec::with_capacity(raw_items.len());
-            for (replacement, item) in replacements.iter().zip(raw_items) {
-                let (chunks, embeds) = split_video_item(
-                    spec,
-                    item,
-                    replacement,
-                    placeholder.embed_token_id,
-                    max_patches,
-                )?;
-                items.extend(chunks);
-                chunk_embeds.push(embeds);
-            }
-            return Ok(PreparedMedia {
-                modality,
-                placeholder: placeholder.clone(),
-                replacements: replacements.into_iter().map(Arc::new).collect(),
-                items,
-                chunk_embeds,
-            });
+            let slots = compute(sources)
+                .await?
+                .into_iter()
+                .map(|chunks| {
+                    chunks
+                        .into_iter()
+                        .map(|(replacement, item)| (Arc::new(replacement), item))
+                        .collect()
+                })
+                .collect();
+            return Ok(into_prepared_media(modality, placeholder.clone(), slots));
         };
         let count = sources.len();
-        let mut slots: Vec<Option<(Arc<PromptReplacement>, SplitVideo)>> =
-            (0..count).map(|_| None).collect();
+        let mut slots: Vec<Option<Vec<(Arc<PromptReplacement>, PreparedItem)>>> = vec![None; count];
         let mut pending = Vec::new();
         let mut positions: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut content_misses = HashMap::<String, usize>::new();
         let mut hits = 0;
         for (index, (media, key)) in sources.into_iter().enumerate() {
-            if let Some(MmCacheItem { data, replacement }) = cache.get_cached(&key) {
-                slots[index] = Some((
-                    replacement,
-                    (vec![PreparedItem { data, mm_hash: key }], Vec::new()),
-                ));
-                hits += 1;
-                continue;
-            }
-            if chunker.is_some()
-                && let Some(hit) = self.video_chunk_manifests.get_cached(cache, &key)
-            {
-                slots[index] = Some(hit);
+            if let Some(chunks) = get_cached_chunks(cache, &key) {
+                slots[index] = Some(chunks);
                 hits += 1;
                 continue;
             }
@@ -125,75 +110,96 @@ impl MultimodalModelInfo {
         }
 
         if !pending.is_empty() {
-            let (replacements, items) = compute(pending).await?;
-            for ((first, duplicates), replacement, item) in izip!(positions, replacements, items) {
-                let parent_hash = item.mm_hash.clone();
-                let (mut chunks, embeds) = match chunker {
-                    Some((spec, max_patches)) => split_video_item(
-                        spec,
-                        item,
-                        &replacement,
-                        placeholder.embed_token_id,
-                        max_patches,
-                    )?,
-                    None => (vec![item], Vec::new()),
-                };
-                let mut replacement = Arc::new(replacement);
-                for chunk in &mut chunks {
-                    let MmCacheItem {
-                        data,
-                        replacement: stored,
-                    } = cache.put_or_inline(
-                        &chunk.mm_hash,
+            let computed = compute(pending).await?;
+            for ((first, duplicates), raw_chunks) in izip!(positions, computed) {
+                let num_chunks = raw_chunks.len();
+                let mut chunks = Vec::with_capacity(num_chunks);
+                for (chunk_index, (replacement, mut item)) in raw_chunks.into_iter().enumerate() {
+                    let stored = cache.put_or_inline(
+                        &item.mm_hash,
                         MmCacheItem {
-                            data: std::mem::take(&mut chunk.data),
-                            replacement: Arc::clone(&replacement),
+                            data: item.data,
+                            replacement: Arc::new(replacement),
+                            num_chunks: if chunk_index == 0 { num_chunks } else { 1 },
                         },
                     );
-                    chunk.data = data;
-                    replacement = stored;
-                }
-                if !embeds.is_empty() {
-                    self.video_chunk_manifests.insert(
-                        cache,
-                        parent_hash,
-                        Arc::clone(&replacement),
-                        &chunks,
-                        &embeds,
-                    );
+                    item.data = stored.data;
+                    chunks.push((stored.replacement, item));
                 }
                 // As in Python, a repeated item hits the first one's entry,
                 // unless that one could not be cached.
-                if !duplicates.is_empty() && chunks.iter().all(|c| cache.is_cached(&c.mm_hash)) {
+                if !duplicates.is_empty()
+                    && chunks.iter().all(|(_, item)| cache.is_cached(&item.mm_hash))
+                {
                     hits += duplicates.len();
                 }
                 for index in duplicates {
-                    slots[index] =
-                        Some((Arc::clone(&replacement), (chunks.clone(), embeds.clone())));
+                    slots[index] = Some(chunks.clone());
                 }
-                slots[first] = Some((replacement, (chunks, embeds)));
+                slots[first] = Some(chunks);
             }
         }
         // Like Python, count only media that was prepared successfully.
         cache.record_lookups(count, hits);
-        let mut replacements = Vec::with_capacity(count);
-        let mut items = Vec::with_capacity(count);
-        let mut chunk_embeds = Vec::with_capacity(if chunker.is_some() { count } else { 0 });
-        for slot in slots {
-            let (replacement, (chunks, embeds)) = slot.expect("one result per media item");
+        let slots =
+            slots.into_iter().map(|slot| slot.expect("one result per media item")).collect();
+        Ok(into_prepared_media(modality, placeholder.clone(), slots))
+    }
+}
+
+fn get_cached_chunks(
+    cache: &MmCachePins,
+    key: &str,
+) -> Option<Vec<(Arc<PromptReplacement>, PreparedItem)>> {
+    let first = cache.get_cached(key)?;
+    let num_chunks = first.num_chunks.max(1);
+    let mut chunks = Vec::with_capacity(num_chunks);
+    chunks.push((
+        first.replacement,
+        PreparedItem {
+            data: first.data,
+            mm_hash: key.to_owned(),
+        },
+    ));
+    for index in 1..num_chunks {
+        let chunk_hash = format!("{key}@chunk={index}");
+        let chunk = cache.get_cached(&chunk_hash)?;
+        chunks.push((
+            chunk.replacement,
+            PreparedItem {
+                data: chunk.data,
+                mm_hash: chunk_hash,
+            },
+        ));
+    }
+    Some(chunks)
+}
+
+fn into_prepared_media(
+    modality: Modality,
+    placeholder: ResolvedPlaceholder,
+    slots: Vec<Vec<(Arc<PromptReplacement>, PreparedItem)>>,
+) -> PreparedMedia {
+    let chunks_per_source: Vec<usize> = slots.iter().map(Vec::len).collect();
+    let total: usize = chunks_per_source.iter().sum();
+    let mut replacements = Vec::with_capacity(total);
+    let mut items = Vec::with_capacity(total);
+    for slot in slots {
+        for (replacement, item) in slot {
             replacements.push(replacement);
-            items.extend(chunks);
-            if chunker.is_some() {
-                chunk_embeds.push(embeds);
-            }
+            items.push(item);
         }
-        Ok(PreparedMedia {
-            modality,
-            placeholder: placeholder.clone(),
-            replacements,
-            items,
-            chunk_embeds,
-        })
+    }
+    PreparedMedia {
+        modality,
+        placeholder,
+        replacements,
+        items,
+        chunks_per_source: if chunks_per_source.iter().any(|&count| count > 1) {
+            chunks_per_source
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -241,7 +247,11 @@ pub(super) mod tests {
     }
 
     fn entry(data: MmKwargsItem, replacement: Arc<PromptReplacement>) -> MmCacheItem {
-        MmCacheItem { data, replacement }
+        MmCacheItem {
+            data,
+            replacement,
+            num_chunks: 1,
+        }
     }
 
     fn test_replacement() -> PromptReplacement {
@@ -283,6 +293,7 @@ pub(super) mod tests {
         let MmCacheItem {
             data: sent,
             replacement,
+            ..
         } = pins.put_or_inline(
             "uuid:uuid-1",
             entry(test_item(11), Arc::new(test_replacement())),
@@ -295,6 +306,7 @@ pub(super) mod tests {
         let MmCacheItem {
             data: inline,
             replacement: inline_replacement,
+            ..
         } = pins.put_or_inline(
             "uuid:uuid-1",
             entry(test_item(22), Arc::clone(&other_replacement)),
@@ -305,6 +317,7 @@ pub(super) mod tests {
         let Some(MmCacheItem {
             data: hit,
             replacement: cached_replacement,
+            ..
         }) = pins.get_cached("uuid:uuid-1")
         else {
             panic!("uuid-1 should be cached");

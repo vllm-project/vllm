@@ -196,7 +196,7 @@ mod tests {
             },
             replacements: vec![replacement.into()],
             items: Vec::new(),
-            chunk_embeds: Vec::new(),
+            chunks_per_source: Vec::new(),
         }];
         let mut prompt_token_ids = vec![1, 40, 41, 42, 2];
 

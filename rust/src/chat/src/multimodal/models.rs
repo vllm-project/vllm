@@ -59,7 +59,7 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
             model_type,
             VideoChunkSpec {
                 grid_key: "video_grid_thw",
-                sliced_keys: &["pixel_values_videos"],
+                sliced_keys: &[],
             },
         );
     }
