@@ -422,6 +422,19 @@ def test_tiering_spec_replicated_sizing_removes_world_factor(world_size: int):
     assert spec.num_chunks == 8
 
 
+def test_tiering_spec_replicated_minimum_covers_every_host():
+    chunk_bytes = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    with pytest.raises(ValueError, match=rf"\({2 * chunk_bytes} bytes\)"):
+        _create_spec(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=2 * chunk_bytes - 1,
+            worker_kv_bytes_per_block=chunk_bytes,
+            world_size=4,
+            local_world_size=2,
+            replicated_layout=True,
+        )
+
+
 def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monkeypatch):
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 

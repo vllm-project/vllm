@@ -320,7 +320,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
 
         Raises:
             ValueError: If `unbound_store_timeout_s` is not a positive
-                number, or anything convertible to one.
+                finite number, or anything convertible to one, or if `port`
+                is not an integer in 1-65535, before or after the
+                `data_parallel_index` offset.
 
         """
         backpressure_detector = kwargs.pop("backpressure_detector", None)
@@ -345,11 +347,11 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         )
         try:
             timeout_s = float(unbound_store_timeout_s)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             timeout_s = float("nan")
-        if not timeout_s > 0:
+        if not 0 < timeout_s < float("inf"):
             raise ValueError(
-                f"unbound_store_timeout_s must be a positive number, got "
+                f"unbound_store_timeout_s must be a positive finite number, got "
                 f"{unbound_store_timeout_s!r}"
             )
         self._unbound_store_timeout_s = timeout_s
@@ -371,7 +373,17 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # data-parallel index so replicas on a host don't collide (mirrors
         # NIXL). For DP=1 the index is 0, leaving the base port unchanged.
         dp_index = offloading_spec.config.parallel.data_parallel_index
-        port = int(port) + dp_index
+        try:
+            # Through str, so bools and fractions are rejected, not truncated.
+            base_port = int(str(port))
+        except ValueError:
+            base_port = 0
+        if not 1 <= base_port <= 65535 - dp_index:
+            raise ValueError(
+                "port must be an integer in 1-65535, including the "
+                f"data_parallel_index offset ({dp_index}), got {port!r}"
+            )
+        port = base_port + dp_index
         # Two decoupled identities:
         #   _local_id (``host:port``): the ZMQ control identity that peers
         #     dial back, used verbatim (the socket binds this host/port and

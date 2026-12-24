@@ -55,17 +55,18 @@ class FSOffloadingSpec(OffloadingSpec):
         self.kv_events_config = replace(
             self.kv_events_config, primary_removal_expected=False
         )
-        # Fail at startup, on the scheduler too, if the backend is unknown.
-        FSWorkerFactory.get_worker_cls(self.extra_config)
+        # Fail at startup, on the scheduler too, if the backend is unknown or
+        # misconfigured.
+        worker_cls = FSWorkerFactory.get_worker_cls(self.extra_config)
+        worker_cls.validate_extra_config(self.extra_config)
         root_dir = self.extra_config.get("root_dir")
         if not root_dir:
             raise ValueError("root_dir must be specified in kv_connector_extra_config")
         self.root_dir: str = root_dir
-        self.index_size = int(
-            self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
-        )
+        index_size = self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
+        self.index_size = int(index_size)
         if self.index_size <= 0:
-            raise ValueError(f"fs_index_size must be > 0, got {self.index_size}")
+            raise ValueError(f"fs_index_size must be > 0, got {index_size!r}")
         locality = self.extra_config.get("locality")
         self.locality = Locality(locality) if locality is not None else None
         self.enable_kv_events = get_bool_option(

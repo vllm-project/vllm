@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for translating vLLM cache metadata to native offloading config."""
 
+import threading
 from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -1475,7 +1476,7 @@ def test_fs_spec_boolean_option_rejects_a_string(tmp_path):
         )
 
 
-@pytest.mark.parametrize("fs_index_size", [0, -1])
+@pytest.mark.parametrize("fs_index_size", [0, -1, 0.5])
 def test_fs_index_size_must_be_positive(tmp_path, fs_index_size):
     with pytest.raises(
         ValueError, match=f"fs_index_size must be > 0, got {fs_index_size}"
@@ -1487,9 +1488,11 @@ def test_fs_index_size_must_be_positive(tmp_path, fs_index_size):
         )
 
 
-@pytest.mark.parametrize("tier_poll_interval_s", ["nan", "inf"])
-def test_tier_poll_interval_rejects_nan_and_inf(tier_poll_interval_s):
-    with pytest.raises(ValueError, match="tier_poll_interval_s must be < inf"):
+@pytest.mark.parametrize(
+    "tier_poll_interval_s", ["nan", "inf", threading.TIMEOUT_MAX * 2]
+)
+def test_tier_poll_interval_rejects_unwaitable_values(tier_poll_interval_s):
+    with pytest.raises(ValueError, match="tier_poll_interval_s must be <= threading"):
         _create_connector_spec(
             spec_name="TieringOffloadingSpec",
             cpu_bytes_to_use=1 << 20,
@@ -1500,6 +1503,17 @@ def test_tier_poll_interval_rejects_nan_and_inf(tier_poll_interval_s):
 def test_cpu_bytes_to_use_must_not_be_negative():
     with pytest.raises(ValueError, match="cpu_bytes_to_use must be >= 0, got -1"):
         _create_connector_spec(cpu_bytes_to_use=-1)
+
+
+def test_cpu_bytes_to_use_must_fit_one_chunk():
+    chunk_bytes = CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT
+    with pytest.raises(
+        ValueError, match=rf"at least one chunk \({chunk_bytes} bytes\), got"
+    ):
+        _create_connector_spec(cpu_bytes_to_use=chunk_bytes - 1)
+    spec = _create_connector_spec(cpu_bytes_to_use=chunk_bytes)
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == 1
 
 
 def test_store_threshold_needs_a_tracker():

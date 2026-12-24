@@ -84,6 +84,14 @@ def test_invalid_locality_raises_at_construction(tmp_path):
         _make_spec(tmp_path, locality="NEARBY")
 
 
+@pytest.mark.parametrize("fs_backend", ["gds", "hipfile"])
+@pytest.mark.parametrize("max_io_threads", [0, -1, 0.5])
+def test_max_io_threads_must_be_positive(tmp_path, fs_backend, max_io_threads):
+    key = f"{fs_backend}_max_io_threads"
+    with pytest.raises(ValueError, match=f"{key} must be > 0, got {max_io_threads}"):
+        _make_spec(tmp_path, fs_backend=fs_backend, **{key: max_io_threads})
+
+
 def test_read_mode_does_not_gate_the_manager(tmp_path):
     """Direction is enforced by the connector scheduler, which issues no store
     job for a manager that cannot write. The manager keeps no direction state

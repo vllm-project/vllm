@@ -132,15 +132,17 @@ class FileSystemTierManager(SecondaryTierManager):
             enable_kv_events=enable_kv_events,
             locality=locality,
         )
-        if (
-            n_read_threads < 0
-            or n_write_threads < 0
-            or n_read_threads + n_write_threads == 0
+        if not root_dir:
+            raise ValueError("root_dir must be specified for the fs secondary tier")
+        thread_counts = (n_read_threads, n_write_threads)
+        # bool is an int subclass, so compare the exact type.
+        if any(type(n) is not int or n < 0 for n in thread_counts) or not any(
+            thread_counts
         ):
             raise ValueError(
-                "n_read_threads and n_write_threads must be >= 0 with at least "
-                f"one thread, got n_read_threads={n_read_threads}, "
-                f"n_write_threads={n_write_threads}"
+                "n_read_threads and n_write_threads must be integers >= 0 with at "
+                f"least one thread, got n_read_threads={n_read_threads!r}, "
+                f"n_write_threads={n_write_threads!r}"
             )
         # Record job execution information.
         self._job_records: dict[JobId, _JobRecord] = {}

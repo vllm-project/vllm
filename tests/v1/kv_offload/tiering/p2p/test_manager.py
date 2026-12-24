@@ -3000,6 +3000,24 @@ class TestBindHostPortDefaults:
         assert mgr._local_id == "192.0.2.5:6001"
 
     @pytest.mark.parametrize(
+        ("port", "dp_index"),
+        [(0, 0), (0, 1), (-1, 0), (65536, 0), (65535, 1), (True, 0), (1.5, 0)],
+    )
+    def test_invalid_port_rejected(self, monkeypatch, port, dp_index):
+        with pytest.raises(ValueError, match="port must be an integer in 1-65535"):
+            self._construct(monkeypatch, dp_index=dp_index, port=port)
+
+    @pytest.mark.parametrize(("port", "dp_index"), [("65535", 0), (65534, 1)])
+    def test_highest_port_accepted(self, monkeypatch, port, dp_index):
+        mgr = self._construct(monkeypatch, dp_index=dp_index, port=port)
+        assert mgr._local_id.endswith(":65535")
+
+    @pytest.mark.parametrize("timeout_s", [0, float("nan"), float("inf")])
+    def test_invalid_unbound_store_timeout_rejected(self, monkeypatch, timeout_s):
+        with pytest.raises(ValueError, match="must be a positive finite number"):
+            self._construct(monkeypatch, unbound_store_timeout_s=timeout_s)
+
+    @pytest.mark.parametrize(
         "bind_host", ["localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "192.0.2.5"]
     )
     def test_host_used_verbatim(self, monkeypatch, bind_host):

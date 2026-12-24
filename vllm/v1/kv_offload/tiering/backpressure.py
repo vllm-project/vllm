@@ -288,6 +288,13 @@ class EMABackpressureDetector(BackpressureDetector):
         super().__init__(policy=policy)
         if not (0 < alpha <= 1):
             raise ValueError(f"alpha must be in (0, 1], got {alpha}")
+        for name, value in (
+            ("high_water_s", high_water_s),
+            ("low_water_s", low_water_s),
+            ("decay_half_life_s", decay_half_life_s),
+        ):
+            if not value > 0:  # also rejects NaN
+                raise ValueError(f"{name} must be > 0, got {value}")
         if low_water_s > high_water_s:
             raise ValueError(
                 f"low_water_s ({low_water_s}) must be <= high_water_s ({high_water_s})"
@@ -335,7 +342,7 @@ class EMABackpressureDetector(BackpressureDetector):
         """
         now = time.monotonic()
         dt = now - self._last_update
-        if dt <= 0 or self._decay_half_life_s <= 0:
+        if dt <= 0:
             return
         self._ema *= 0.5 ** (dt / self._decay_half_life_s)
         self._last_update = now

@@ -844,7 +844,7 @@ def test_finished_at_is_each_jobs_last_task():
 
 @pytest.mark.parametrize(
     ("n_read_threads", "n_write_threads"),
-    [(0, 0), (-1, 2), (2, -1)],
+    [(0, 0), (-1, 2), (2, -1), (1.5, 2), (2, True)],
 )
 def test_fs_tier_rejects_invalid_thread_counts(
     tmp_path, n_read_threads, n_write_threads
@@ -864,6 +864,18 @@ def test_fs_tier_rejects_invalid_thread_counts(
             n_write_threads=n_write_threads,
         )
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("root_dir", [None, ""])
+def test_fs_tier_rejects_missing_root_dir(root_dir):
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    with pytest.raises(ValueError, match="root_dir must be specified"):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+            tier_type="fs",
+            root_dir=root_dir,
+        )
 
 
 def test_batch_lookup_c_extension(tmp_path):

@@ -195,6 +195,14 @@ class TestDefaultConfig:
         assert cfg.get("failure_threshold") == expected
 
 
+@pytest.mark.parametrize("option", ["high_water_s", "low_water_s", "decay_half_life_s"])
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan")])
+def test_ema_detector_options_must_be_positive(option, value):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: value}
+    with pytest.raises(ValueError, match=f"{option} must be > 0, got {value}"):
+        EMABackpressureDetector(**options)
+
+
 class TestIdleDecay:
     """Tests for EMA idle decay — recovery from pressure without completions."""
 
@@ -336,7 +344,7 @@ class TestBackpressure:
         """Eight stores at a 75% drop rate yield two submissions and six drops."""
         bp = self.tier.bp_detector
         assert isinstance(bp, EMABackpressureDetector)
-        bp._decay_half_life_s = 0.0
+        bp._decay_half_life_s = float("inf")
         bp._cooldown_s = 0.0
         bp._under_pressure = True
         bp.store_latency_ema = _BP_HIGH_WATER_S * 2.5
@@ -684,7 +692,7 @@ class TestBackpressure:
         stores are dropped instead of being submitted to it."""
         bp = self.tier.bp_detector
         assert isinstance(bp, EMABackpressureDetector)
-        bp._decay_half_life_s = 0.0
+        bp._decay_half_life_s = float("inf")
         # A healthy tier that starts failing must not keep bypassing the policy.
         bp._completions = _BP_WARMUP
         bp._healthy_streak = EMABackpressureDetector._HEALTHY_THRESHOLD
@@ -744,7 +752,7 @@ class TestStoreFailures:
         assert bp.is_under_pressure() is False
 
     def test_failure_pressure_drops_all_stores(self):
-        bp = self._make_detector(failure_threshold=1, decay_half_life_s=0.0)
+        bp = self._make_detector(failure_threshold=1, decay_half_life_s=float("inf"))
         bp._completions = _BP_WARMUP
         bp.on_store_failed()
         assert isinstance(bp.policy, ThrottledDropPolicy)
@@ -787,7 +795,7 @@ class TestThrottledDropPolicy:
             high_water_s=_BP_HIGH_WATER_S,
             low_water_s=_BP_LOW_WATER_S,
             cooldown_s=0.0,
-            decay_half_life_s=0.0,
+            decay_half_life_s=float("inf"),
         )
         defaults.update(kwargs)
         return EMABackpressureDetector(**defaults)
@@ -929,7 +937,7 @@ class TestSharedDropAccounting:
             high_water_s=_BP_HIGH_WATER_S,
             low_water_s=_BP_LOW_WATER_S,
             cooldown_s=0.0,
-            decay_half_life_s=0.0,
+            decay_half_life_s=float("inf"),
         )
         bp._under_pressure = True
         bp.store_latency_ema = _BP_HIGH_WATER_S * 2.5

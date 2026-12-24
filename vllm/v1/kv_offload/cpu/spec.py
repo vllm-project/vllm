@@ -263,6 +263,12 @@ class CPUOffloadingSpec(OffloadingSpec):
             if not cpu_bytes_to_use:
                 assert config.default_num_blocks is not None
                 self.num_chunks = cdiv(config.default_num_blocks, self.blocks_per_chunk)
+            elif self.num_chunks == 0:
+                raise ValueError(
+                    "cpu_bytes_to_use must fit at least one chunk "
+                    f"({aligned_kv_bytes_per_chunk * region_copies} bytes), "
+                    f"got {cpu_bytes_to_use}"
+                )
             if self.num_chunks < shared_row_chunks and config.parallel.rank == 0:
                 logger.info(
                     "Per-rank CPU offload regions page-align each rank's slot: "
