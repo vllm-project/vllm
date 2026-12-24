@@ -173,6 +173,7 @@ impl EngineCoreArgs {
             coordinator_mode,
             lora_modules: self.lora_modules.clone(),
             default_mm_loras: self.default_mm_loras.clone(),
+            allow_runtime_lora_updating: self.allow_runtime_lora_updating,
             stream_interval: self.stream_interval,
             admission_limits: self.admission_limits(),
             disable_log_stats: self.disable_log_stats,
