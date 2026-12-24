@@ -834,17 +834,20 @@ def make_ndarray_with_pad(
     return padded_x
 
 
-prev_set_stream = torch.cuda.set_stream
-
 _current_stream_tls = threading.local()
 
 
-def _patched_set_stream(stream: torch.cuda.Stream) -> None:
-    _current_stream_tls.value = stream
-    prev_set_stream(stream)
+def _patch_set_stream(original_set_stream: Callable[[T], None]) -> Callable[[T], None]:
+    def _patched_set_stream(stream: T) -> None:
+        _current_stream_tls.value = stream
+        original_set_stream(stream)
+
+    return _patched_set_stream
 
 
-torch.cuda.set_stream = _patched_set_stream
+torch.cuda.set_stream = _patch_set_stream(torch.cuda.set_stream)
+if hasattr(torch, "xpu"):
+    torch.xpu.set_stream = _patch_set_stream(torch.xpu.set_stream)
 
 
 class _StreamPlaceholder:
@@ -953,6 +956,8 @@ def aux_stream() -> torch.cuda.Stream | None:
         _aux_stream = (
             new_unpooled_stream() if current_platform.is_cuda() else torch.cuda.Stream()
         )
+    elif _aux_stream is None and current_platform.is_xpu():
+        _aux_stream = torch.xpu.Stream()
 
     return _aux_stream
 

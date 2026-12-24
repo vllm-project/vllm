@@ -547,6 +547,10 @@ class XPUPlatformBase(Platform):
         if "VLLM_WORKER_MULTIPROC_METHOD" not in os.environ:
             os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
+        # Shared-experts aux stream is opt-in on XPU (needs NEO >= 26.41.40354
+        # under XPU graph); set VLLM_DISABLE_SHARED_EXPERTS_STREAM=0 to enable.
+        os.environ.setdefault("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "1")
+
         # XPU requires graceful shutdown to allow oneCCL/Level Zero resources
         # to be properly released. Without this, subsequent server startups on
         # the same devices may hang during CCL initialization.
