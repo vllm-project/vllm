@@ -106,9 +106,9 @@ impl DecodedText {
     /// the prefix when its first byte lies inside the prefix, so a token
     /// straddling the split belongs to the span holding its first byte. A
     /// `ZeroWidth` token moves to the prefix when its offset is `<= len`,
-    /// matching the `take_ready` cutoff rule and letting
-    /// `drain_prefix(text.len())` take trailing zero-width tokens. Relative
-    /// order across anchor kinds is preserved.
+    /// letting `drain_prefix(text.len())` take trailing zero-width tokens,
+    /// unless a token before it stays: records are split in order, so a skipped
+    /// token among the bytes of one character stays with that character.
     ///
     /// Panics if `len` is not a char boundary.
     #[must_use]
@@ -121,21 +121,10 @@ impl DecodedText {
         self.text.drain(..len);
         let len = offset_as_u32(len);
 
-        let mut prefix = DecodedText {
-            text,
-            attributions: SmallVec::new(),
-        };
-        for attribution in take(&mut self.attributions) {
-            if attribution.anchor.is_before(len) {
-                prefix.attributions.push(attribution);
-            } else {
-                self.attributions.push(TokenAttribution {
-                    anchor: attribution.anchor.offset_by(-i64::from(len)),
-                    ..attribution
-                });
-            }
-        }
-        prefix
+        let count = self.attributions_before(len);
+        let attributions = self.attributions.drain(..count).collect();
+        self.rebase(len);
+        DecodedText { text, attributions }
     }
 
     /// Drop the prefix `[0, len)`, leaving the suffix as
@@ -147,13 +136,24 @@ impl DecodedText {
         }
         self.text.drain(..len);
         let len = offset_as_u32(len);
-        self.attributions.retain(|attribution| {
-            if attribution.anchor.is_before(len) {
-                return false;
-            }
+        let count = self.attributions_before(len);
+        self.attributions.drain(..count);
+        self.rebase(len);
+    }
+
+    /// Number of leading records that belong to the prefix `[0, len)`.
+    fn attributions_before(&self, len: u32) -> usize {
+        self.attributions
+            .iter()
+            .take_while(|attribution| attribution.anchor.is_before(len))
+            .count()
+    }
+
+    /// Move the anchors back by the `len` bytes removed before them.
+    fn rebase(&mut self, len: u32) {
+        for attribution in &mut self.attributions {
             attribution.anchor = attribution.anchor.offset_by(-i64::from(len));
-            true
-        });
+        }
     }
 
     /// Return a copy of the prefix `[0, len)` with the attributions
@@ -178,7 +178,7 @@ impl DecodedText {
             source
                 .attributions
                 .iter()
-                .filter(|attribution| attribution.anchor.is_before(len))
+                .take_while(|attribution| attribution.anchor.is_before(len))
                 .map(|attribution| TokenAttribution {
                     anchor: attribution.anchor.offset_by(i64::from(byte_offset)),
                     ..*attribution

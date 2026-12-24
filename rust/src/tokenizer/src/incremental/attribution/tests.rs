@@ -231,11 +231,18 @@ fn decoded_text_drain_prefix_zero_width_at_boundary_goes_to_prefix() {
 #[test]
 fn decoded_text_drain_prefix_shared_anchor_group_moves_together() {
     // A byte-fallback group jointly decoding one character shares one anchor;
-    // the whole group stays on whichever side holds that first byte.
+    // the whole group, with a skipped token inside it, stays on whichever side
+    // holds that first byte.
     let mut dt = decoded(
         "a你",
-        &[1, 2, 3, 4],
-        &[visible(0), visible(1), visible(1), visible(1)],
+        &[1, 2, 3, 4, 5],
+        &[
+            visible(0),
+            visible(1),
+            zero_width(1),
+            visible(1),
+            visible(1),
+        ],
     );
 
     let prefix = dt.drain_prefix(1);
@@ -243,14 +250,22 @@ fn decoded_text_drain_prefix_shared_anchor_group_moves_together() {
     assert_eq!(prefix, decoded("a", &[1], &[visible(0)]));
     assert_eq!(
         dt,
-        decoded("你", &[2, 3, 4], &[visible(0), visible(0), visible(0)])
+        decoded(
+            "你",
+            &[2, 3, 4, 5],
+            &[visible(0), zero_width(0), visible(0), visible(0)]
+        )
     );
 
     let prefix = dt.drain_prefix(3);
 
     assert_eq!(
         prefix,
-        decoded("你", &[2, 3, 4], &[visible(0), visible(0), visible(0)])
+        decoded(
+            "你",
+            &[2, 3, 4, 5],
+            &[visible(0), zero_width(0), visible(0), visible(0)]
+        )
     );
     assert_eq!(dt, decoded("", &[], &[]));
 }
