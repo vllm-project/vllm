@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import zipfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -315,6 +316,30 @@ def _select_replica(
     return int(physical[hashed % physical.size])
 
 
+def _sample_destinations(
+    trace: SourceExpertTrace, placement: np.ndarray, mode: ReplicaSelection
+) -> Iterator[tuple[int, set[int]]]:
+    slots_per_rank = placement.shape[1] // trace.rank_to_node.size
+    for layer, source, token_index, experts in zip(
+        trace.sample_layer_ids,
+        trace.sample_source_ranks,
+        trace.sample_token_indices,
+        trace.sample_topk_ids,
+    ):
+        destinations = set()
+        for expert in experts:
+            if expert < 0:
+                continue
+            physical = np.flatnonzero(placement[layer] == expert)
+            replicas = _ordered_replicas(
+                physical, int(source), trace.rank_to_node, slots_per_rank, mode
+            )
+            destinations.add(
+                _select_replica(replicas, int(token_index)) // slots_per_rank
+            )
+        yield int(source), destinations
+
+
 def replay(
     trace: SourceExpertTrace,
     *,
@@ -370,23 +395,9 @@ def replay(
 
     remote_rank_fanout = 0
     remote_node_fanout = 0
-    for sample in range(trace.sample_topk_ids.shape[0]):
-        layer = int(trace.sample_layer_ids[sample])
-        source = int(trace.sample_source_ranks[sample])
-        token_index = int(trace.sample_token_indices[sample])
-        destinations: set[int] = set()
-        for expert in trace.sample_topk_ids[sample]:
-            if expert < 0:
-                continue
-            physical = np.flatnonzero(placement[layer] == expert)
-            physical = _ordered_replicas(
-                physical,
-                source,
-                trace.rank_to_node,
-                slots_per_rank,
-                replica_selection,
-            )
-            destinations.add(_select_replica(physical, token_index) // slots_per_rank)
+    for source, destinations in _sample_destinations(
+        trace, placement, replica_selection
+    ):
         remote_ranks = {rank for rank in destinations if rank != source}
         source_node = trace.rank_to_node[source]
         remote_nodes = {
@@ -411,6 +422,51 @@ def replay(
         sampled_remote_node_fanout=node_fanout,
         sampled_cross_node_bytes_per_token=node_fanout * trace.payload_bytes,
         sample_count=sample_count,
+    )
+
+
+@dataclass(frozen=True)
+class DispatchLayoutComparison:
+    sample_count: int
+    rank_mismatch_rows: int
+    node_mismatch_rows: int
+    predicted_remote_node_sends: int
+    observed_remote_node_sends: int
+
+
+def compare_dispatch_layout(
+    trace: SourceExpertTrace, observed_rank_mask: np.ndarray
+) -> DispatchLayoutComparison:
+    """Compare captured-placement replay against sample-aligned rank membership.
+
+    Each boolean row describes the ranks selected for the corresponding trace
+    sample, including the source rank if it is a destination. Compare remote
+    node membership after deduplication, separately from rank membership.
+    """
+    sample_count = len(trace.sample_topk_ids)
+    if not sample_count:
+        raise ValueError("dispatch comparison requires at least one sampled row")
+    if (
+        observed_rank_mask.shape != (sample_count, trace.rank_to_node.size)
+        or observed_rank_mask.dtype != np.bool_
+    ):
+        raise ValueError(
+            "observed_rank_mask must be boolean with shape [samples, ranks]"
+        )
+
+    rank_mismatches = node_mismatches = predicted_sends = observed_sends = 0
+    predicted = _sample_destinations(trace, trace.physical_to_logical, "all")
+    for (source, ranks), observed in zip(predicted, observed_rank_mask):
+        observed_ranks = set(np.flatnonzero(observed))
+        rank_mismatches += ranks != observed_ranks
+        source_node = trace.rank_to_node[source]
+        predicted_nodes = {trace.rank_to_node[r] for r in ranks} - {source_node}
+        observed_nodes = {trace.rank_to_node[r] for r in observed_ranks} - {source_node}
+        node_mismatches += predicted_nodes != observed_nodes
+        predicted_sends += len(predicted_nodes)
+        observed_sends += len(observed_nodes)
+    return DispatchLayoutComparison(
+        sample_count, rank_mismatches, node_mismatches, predicted_sends, observed_sends
     )
 
 
