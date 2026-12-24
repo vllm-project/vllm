@@ -116,13 +116,12 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                     self._config.kv_group_configs, req_status.group_states
                 )
             }
-            max_boundary = min(
-                req.num_prompt_tokens,
-                req_status.max_offload_tokens or req.num_prompt_tokens,
-            )
+            # Core picks the boundary from the prompt length alone, so it can
+            # be past the request's offload limit.
+            if boundary > req_status.num_offloadable_tokens(req.num_tokens):
+                continue
             assert boundary > 0
             assert boundary % self._config.tokens_per_hash == 0
-            assert boundary <= max_boundary
 
             cow_blocks = {group_idx: block_id for group_idx, block_id, _ in entries}
             assert self._cow_source_groups.issubset(cow_blocks)
