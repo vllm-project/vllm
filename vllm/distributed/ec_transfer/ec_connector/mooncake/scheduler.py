@@ -119,6 +119,7 @@ class ECMooncakeScheduler:
         self._needs: dict[str, set[str]] = {}
         self._dropped: list[str] = []
         self._released: dict[str, None] = {}
+        self._push_users: dict[tuple[str, str], dict[str, tuple[Any, int]]] = {}
 
     def _cancel_remote(self, consumer_zmq: str, transfer_id: str) -> bool:
         pending = None
@@ -376,6 +377,25 @@ class ECMooncakeScheduler:
             return f"{prefix}:{index}"
         return None
 
+    def on_new_request(self, request: Any) -> None:
+        if self._is_producer:
+            return
+        for index, feature in enumerate(request.mm_features):
+            transfer_id = self._request_transfer_id(request, index)
+            if transfer_id is not None:
+                position = feature.mm_position
+                self._push_users.setdefault((transfer_id, feature.identifier), {})[
+                    request.request_id
+                ] = (request, position.offset + position.length)
+
+    def _is_push_awaited(self, transfer_id: str, mm_hash: str) -> bool:
+        return any(
+            request.num_computed_tokens < end
+            for request, end in self._push_users.get(
+                (transfer_id, mm_hash), {}
+            ).values()
+        )
+
     def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
         if self._is_producer:
             for index, feature in enumerate(request.mm_features):
@@ -405,8 +425,8 @@ class ECMooncakeScheduler:
             self._needs.setdefault(request.request_id, set()).add(mm_hash)
             transfer_id = self._request_transfer_id(request, index)
             if transfer_id is not None:
-                self._transfers.mark_needed(
-                    transfer_id, mm_hash, now + _RESERVATION_TTL_SECONDS
+                self._transfers.touch_available(
+                    transfer_id, now + _RESERVATION_TTL_SECONDS
                 )
             if mm_hash in self._local_cache:
                 continue
@@ -504,7 +524,15 @@ class ECMooncakeScheduler:
         now = time.monotonic()
         evictable = []
         for mm_hash in list(self._released):
-            if self._transfers.is_needed(mm_hash, now):
+            loaded = self._transfers.records_for_hash(
+                mm_hash, (SchedulerTransferState.READY, SchedulerTransferState.RESIDENT)
+            )
+            if any(
+                self._is_push_awaited(record.transfer_id, mm_hash)
+                if (record.transfer_id, mm_hash) in self._push_users
+                else record.needed_until > now
+                for record in loaded
+            ):
                 continue
             del self._released[mm_hash]
             if self._transfers.has_state(mm_hash, (SchedulerTransferState.READY,)):
@@ -521,13 +549,10 @@ class ECMooncakeScheduler:
         if transfer_id is None:
             self._warn_unresolved_transfer_id(request, index, "encoder-cache free")
             return
-        if any(
-            request.mm_features[later].identifier == mm_hash
-            and self._request_transfer_id(request, later) == transfer_id
-            for later in range(index + 1, len(request.mm_features))
-        ):
-            return
-        self._queue_cancel(transfer_id, mm_hash=mm_hash, request_id=request.request_id)
+        if not self._is_push_awaited(transfer_id, mm_hash):
+            self._queue_cancel(
+                transfer_id, mm_hash=mm_hash, request_id=request.request_id
+            )
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -609,11 +634,15 @@ class ECMooncakeScheduler:
                 if transfer_id is None:
                     self._warn_unresolved_transfer_id(request, index, "request finish")
                     continue
-                self._queue_cancel(
-                    transfer_id,
-                    mm_hash=request.mm_features[index].identifier,
-                    request_id=request.request_id,
-                )
+                mm_hash = request.mm_features[index].identifier
+                users = self._push_users.get((transfer_id, mm_hash), {})
+                users.pop(request.request_id, None)
+                if not users:
+                    self._push_users.pop((transfer_id, mm_hash), None)
+                if not self._is_push_awaited(transfer_id, mm_hash):
+                    self._queue_cancel(
+                        transfer_id, mm_hash=mm_hash, request_id=request.request_id
+                    )
         now = time.monotonic()
         for mm_hash in unneeded:
             self._transfers.expire_loaded(mm_hash, now)

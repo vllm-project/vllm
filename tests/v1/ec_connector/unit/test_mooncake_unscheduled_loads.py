@@ -216,6 +216,7 @@ def _request(request_id, *items):
             )
             for i, (mm_hash, _) in enumerate(items)
         ],
+        num_computed_tokens=0,
         ec_transfer_params={
             "ec_items": [
                 {"mm_hash": mm_hash, "transfer_id": transfer_id}
@@ -353,6 +354,7 @@ def engine(ec, monkeypatch, request):
         max_num_seqs=CHUNK,
         max_num_batched_tokens=CHUNK,
         max_model_len=2048,
+        enable_prefix_caching=True,
         async_scheduling=request.param == 2,
         use_ec_connector=ECTransferConfig(
             ec_connector="ECMooncakeConnector", ec_role="ec_consumer"
@@ -501,9 +503,41 @@ def test_slot_is_kept_for_the_request_its_push_was_for(engine, arrives):
     engine.run(waiting)
 
 
-@pytest.mark.parametrize("checked", [True, False])
+@pytest.mark.parametrize("gap", [0, 2 * CHUNK], ids=["needs_image", "prefix_hit"])
+def test_slot_is_kept_for_every_request_sharing_a_push(engine, gap):
+    engine.scheduler.max_num_active_reqs = 1
+    engine.push("t1", "h1")
+    first, second = (
+        engine.add(request_id, ("h1", "t1"), max_tokens=1000, gap=gap)
+        for request_id in ("0_r", "1_r")
+    )
+    engine.run(first)
+    assert second.status == RequestStatus.WAITING
+    assert engine.ec.reuse_free_slots() == 1
+
+    engine.scheduler.max_num_active_reqs = 2
+    engine.run(second)
+    assert engine.ec.reuse_free_slots() == 2
+
+
+def test_finished_request_does_not_cancel_a_push_it_shares(engine):
+    engine.scheduler.max_num_active_reqs = 2
+    engine.push("t0", "h1")
+    engine.push("t1", "h1")
+    engine.add("other", ("h1", "t0"), max_tokens=1000)
+    first, second = (engine.add(r, ("h1", "t1")) for r in ("0_r", "1_r"))
+    while not first.is_finished():
+        engine.step()
+    engine.scheduler.max_num_active_reqs = 1
+    engine.step(2)
+    assert engine.ec.reuse_free_slots() == 1
+    engine.scheduler.max_num_active_reqs = 2
+    engine.run(second)
+
+
+@pytest.mark.parametrize("arrived", [True, False])
 def test_slot_is_kept_until_the_push_expires_or_its_request_is_done(
-    ec, monkeypatch, checked
+    ec, monkeypatch, arrived
 ):
     waiting = _request("r1", ("h1", "t11"), ("h2", "t12"))
     other = _request("r2", ("h1", "t21"))
@@ -512,30 +546,30 @@ def test_slot_is_kept_until_the_push_expires_or_its_request_is_done(
     ec.step()
     ec.sched.update_state_after_alloc(other, 0)
     ec.sched.request_finished(other)
-    if checked:
-        assert not ec.sched.ensure_cache_available(waiting, 0)
+    if arrived:
+        ec.sched.on_new_request(waiting)
     assert ec.sched.take_evictable_items() == []
 
     real = scheduler_mod.time.monotonic
     monkeypatch.setattr(
         scheduler_mod, "time", types.SimpleNamespace(monotonic=lambda: real() + 301)
     )
-    if checked:
+    if arrived:
         assert ec.sched.take_evictable_items() == []
         ec.sched.request_finished(waiting)
     assert ec.sched.take_evictable_items() == ["h1"]
 
 
-@pytest.mark.parametrize("slot_reused", [False, True])
+@pytest.mark.parametrize("slot_reused", ["never", "after_use"])
 def test_request_preempted_after_using_its_image(engine, slot_reused):
     req = engine.serve("r1", ("h1", "t1"), max_tokens=1000)
-    if slot_reused:
+    if slot_reused == "after_use":
         engine.serve("r2", ("h2", "t2"), ("h3", "t3"))
     assert engine.scheduler.reset_prefix_cache(reset_running_requests=True)
     num_output_tokens = req.num_output_tokens
     engine.step(8)
 
-    if slot_reused:
+    if slot_reused == "after_use":
         assert req.status == RequestStatus.FINISHED_ERROR
     else:
         assert req.num_output_tokens > num_output_tokens

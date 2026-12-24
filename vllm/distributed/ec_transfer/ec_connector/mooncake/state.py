@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import math
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
@@ -176,27 +175,14 @@ class SchedulerTransferTable:
             return record, False
         record.spec = spec
         record.deadline = deadline
-        record.needed_until = max(record.needed_until, deadline)
+        record.needed_until = deadline
         self._transition(record, SchedulerTransferState.AVAILABLE)
         return record, True
 
-    def mark_needed(self, transfer_id: str, mm_hash: str, deadline: float) -> None:
+    def touch_available(self, transfer_id: str, deadline: float) -> None:
         record = self._records.get(transfer_id)
-        if record is None or not self._identity_matches(record, mm_hash):
-            return
-        record.needed_until = math.inf
-        if record.state is SchedulerTransferState.AVAILABLE:
+        if record is not None and record.state is SchedulerTransferState.AVAILABLE:
             record.deadline = deadline
-
-    def is_needed(self, mm_hash: str, now: float) -> bool:
-        """Whether a loaded push of this hash is for a request yet to use it."""
-        return any(
-            record.needed_until > now
-            for record in self.records_for_hash(
-                mm_hash,
-                (SchedulerTransferState.READY, SchedulerTransferState.RESIDENT),
-            )
-        )
 
     def is_retired_before_push(self, mm_hash: str, transfer_id: str) -> bool:
         """Whether a load would reuse a retired copy with this push still to come."""
