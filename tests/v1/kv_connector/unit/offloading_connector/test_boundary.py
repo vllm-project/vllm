@@ -188,6 +188,10 @@ def test_collect_finished_decode_states_equal_block_sizes():
         (16, 16, 1, 48, 96, 0, 1),
     ],
 )
+@pytest.mark.parametrize(
+    "num_preemptions,cached_state_available",
+    [(0, True), (1, True), (2, True), (1, False)],
+)
 def test_decode_state_sources_match_core_decode_resume_idx(
     attn_block_size: int,
     mamba_block_size: int,
@@ -196,6 +200,8 @@ def test_decode_state_sources_match_core_decode_resume_idx(
     computed_tokens: int,
     in_flight_tokens: int,
     num_speculative_tokens: int,
+    num_preemptions: int,
+    cached_state_available: bool,
 ):
     """The finish-time and preemption stores pick the block Core keeps as its
     resume state."""
@@ -216,6 +222,7 @@ def test_decode_state_sources_match_core_decode_resume_idx(
     )
     request.status = RequestStatus.FINISHED_STOPPED
     request.num_in_flight_tokens = in_flight_tokens
+    request.num_preemptions = num_preemptions
 
     # The Mamba group of a real Core manager, on the same common grid.
     num_mamba_blocks = cdiv(computed_tokens, mamba_block_size)
@@ -259,21 +266,25 @@ def test_decode_state_sources_match_core_decode_resume_idx(
     )
     block_ids = ([], [block.block_id for block in blocks])
     req_status = _req_status(config, request)
-    states = collect_finished_decode_states(config, req_status, block_ids)
     limit = req_status.num_offloadable_tokens(confirmed_tokens)
 
     def cached_block_ids(block_hash, group_ids):
+        if not cached_state_available:
+            return None
         cached = block_pool.get_cached_block(block_hash, group_ids)
         if not cached or any(map(block_pool.is_block_unmaterialized, cached)):
             return None
         return [block.block_id for block in cached]
 
+    states = collect_finished_decode_states(
+        config, req_status, block_ids, cached_block_ids
+    )
     cached_states = resolve_cached_decode_states(
         config, req_status, cached_block_ids, limit
     )
     assert cached_states == states
 
-    if not cached_by_core:
+    if not cached_by_core or not cached_state_available:
         assert states == []
         return
     assert core_idx is not None

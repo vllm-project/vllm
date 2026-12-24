@@ -327,6 +327,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._sliding_window_groups: tuple[int, ...] = tuple(sliding_window_groups)
         # Bound by the connector once the scheduler's KV cache manager exists.
         self._core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None = None
+        self._cached_block_ids: CachedBlockIds | None = None
         self._lookup_groups = self._full_attention_groups + self._sliding_window_groups
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
@@ -2414,7 +2415,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 # Save the exact sources before Core drops the request block
                 # table.
                 req_status.finished_boundary_state_offloads = (
-                    collect_finished_decode_states(self.config, req_status, block_ids)
+                    collect_finished_decode_states(
+                        self.config, req_status, block_ids, self._cached_block_ids
+                    )
                 )
 
             # Keep req_status alive: the store handlers process finished_req_ids
@@ -2469,6 +2472,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             cached_block_ids: returns the ids of the blocks cached under a hash.
 
         """
+        self._cached_block_ids = cached_block_ids
         for handler in self._store_handlers.values():
             handler.bind_cached_block_ids(cached_block_ids)
 
