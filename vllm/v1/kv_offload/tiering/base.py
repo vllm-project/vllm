@@ -203,8 +203,8 @@ class ParentManager(ABC):
 
     Required call sequence for each remote request:
         1. on_new_request(req_context)  — set up per-request state
-        2. lookup(key, req_context)     — check chunk availability
-           (repeat per chunk)
+        2. lookup(keys, req_context) — check chunk availability, one result
+           per key
         3. claim_hits(keys, req_context) — claim chunks and get a job
         4. on_request_finished(req_context) — clean up per-request state
 
@@ -219,7 +219,22 @@ class ParentManager(ABC):
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext: ...
 
     @abstractmethod
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult: ...
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
+        """Check which of `keys` this manager holds, one result per key.
+
+        Args:
+            keys: the keys to look up.
+            req_context: per-request context.
+
+        Returns:
+            One result per key, in order.
+
+        """
+        ...
 
     @abstractmethod
     def claim_hits(
@@ -390,21 +405,24 @@ class SecondaryTierManager(ABC):
         return self._bp_detector
 
     @abstractmethod
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        """Check whether a chunk exists in this secondary tier.
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
+        """Check which of `keys` exist in this secondary tier.
 
         Args:
-            key: Offload key to look up.
+            keys: Offload keys to look up.
             req_context: per-request context (e.g. kv_transfer_params).
 
         May run on the tier-poll thread under the manager's lock; it must not
         block.
 
         Returns:
-            HIT if the chunk is present and ready,
-            HIT_PENDING if it is present but not yet readable,
-            MISS if not found,
-            or RETRY if the lookup has not converged (retry later).
+            One result per key, in order: HIT if the chunk is present and
+            ready, HIT_PENDING if it is present but not yet readable, MISS if
+            not found, or RETRY if the lookup has not converged (retry later).
 
         """
         pass
