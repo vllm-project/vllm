@@ -221,6 +221,7 @@ def warmup_fused_allreduce_wide_residual(
     *,
     hidden_size: int,
     num_streams: int,
+    stream_dtype: torch.dtype,
     has_mxfp8: bool = True,
 ) -> bool:
     """Eagerly allocate the symmetric-memory workspace and compile CuTe DSL
@@ -233,7 +234,7 @@ def warmup_fused_allreduce_wide_residual(
         if has_mxfp8 and hidden_size % 128 == 0
         else _MISTRAL5_BF16_VARIANTS
     )
-    op.warmup_variants(combos)
+    op.warmup_variants(combos, bf16_streams=stream_dtype == torch.bfloat16)
     logger.info(
         "Initialized fused CuTe DSL all-reduce + wide-residual workspace "
         "(tp=%d, hidden=%d, streams=%d, max_tokens=%d, variants=%d).",
@@ -267,8 +268,8 @@ def _fused_allreduce_wide_write_read_rms_norm(
     """Fuse `tp_all_reduce(update)` into wide-residual write+read+RMSNorm.
 
     Falls back to an explicit TP all-reduce + Triton wide-residual kernel when
-    ineligible (e.g., `M > max_fused_tokens`, non-FP32 streams, non-BF16 update,
-    or unavailable MNNVL symmetric memory).
+    ineligible (e.g., `M > max_fused_tokens`, non-BF16 update, or unavailable MNNVL
+    symmetric memory).
     """
     assert update is not None, "fused all-reduce wide-residual requires an update"
     assert write_logit is not None and retention_logit is not None, (
@@ -301,7 +302,7 @@ def _fused_allreduce_wide_write_read_rms_norm(
     op = (
         _get_or_create_workspace(hidden_size, num_streams)
         if (
-            streams.dtype == torch.float32
+            streams.dtype in (torch.float32, torch.bfloat16)
             and update.dtype == torch.bfloat16
             and weight.dtype == torch.bfloat16
             and (weight2 is None or weight2.dtype == torch.bfloat16)
@@ -324,6 +325,7 @@ def _fused_allreduce_wide_write_read_rms_norm(
         read2 = read_logit2 is not None
         reduced_input, cs, th = pick_geometry(hidden_size, num_tokens)
         variant = WideResidualVariant(
+            bf16_streams=streams.dtype == torch.bfloat16,
             has_extra_update=extra_update is not None,
             store_normed1=store_normed,
             quantize1=quantize,
