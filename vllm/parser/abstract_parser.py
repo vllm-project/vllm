@@ -1018,10 +1018,17 @@ class DelegatingParser(Parser):
     def _flush_engine_parsers(
         self, delta_message: DeltaMessage | None
     ) -> DeltaMessage | None:
-        """Flush buffered state from engine-based parsers at stream end."""
+        """Flush buffered state from engine-based and holding parsers at stream end."""
         reasoning_ended = self._stream_state.reasoning_ended
         for parser in (self._reasoning_parser, self._tool_parser):
-            if not getattr(parser, "engine_based_streaming", False):
+            # A legacy tool parser may hold back text that could still turn out
+            # to be its marker, and has to release it here.
+            flushes_held_text = parser is self._tool_parser and hasattr(
+                parser, "finish_streaming"
+            )
+            if not (
+                getattr(parser, "engine_based_streaming", False) or flushes_held_text
+            ):
                 continue
             # When reasoning has ended and we transitioned to the tool
             # phase, the reasoning parser's engine may still have buffered
