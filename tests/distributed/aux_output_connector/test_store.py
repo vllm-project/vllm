@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import threading
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,6 +15,7 @@ from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.config import KVTransferConfig
 from vllm.distributed.aux_output_connector import connector as connector_module
 from vllm.distributed.aux_output_connector import store as store_module
+from vllm.distributed.aux_output_connector import worker as worker_module
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
     AuxRequestOutput,
@@ -293,6 +294,43 @@ def test_aux_output_copy_reuses_slot_across_devices():
                 assert out.base.is_pinned()
     finally:
         worker.close()
+
+
+@pytest.mark.parametrize(
+    ("device_type", "pin_available", "expect_async"),
+    [("cuda", True, True), ("xpu", True, True), ("xpu", False, False)],
+)
+def test_aux_output_copy_stream(device_type, pin_available, expect_async):
+    """Check the copy and stream arguments that a synchronized value check misses."""
+    src = Mock(
+        device=torch.device(device_type, 1),
+        is_cuda=device_type == "cuda",
+        shape=(1, *_SHAPE),
+        dtype=torch.int32,
+    )
+    with (
+        closing(_make_worker(1)) as worker,
+        patch.object(worker_module, "current_platform", device_type=device_type),
+        patch.object(
+            worker_module, "is_pin_memory_available", return_value=pin_available
+        ),
+        patch.object(worker_module, "torch") as backend,
+    ):
+        out = worker._copy_to_pinned_cpu(src, "routed_experts", 0)
+
+    backend.empty.assert_called_once_with(
+        src.shape, dtype=src.dtype, device="cpu", pin_memory=expect_async
+    )
+    dst = backend.empty.return_value[:1]
+    dst.copy_.assert_called_once_with(src, non_blocking=expect_async)
+    assert out is dst.numpy.return_value
+    current_stream = backend.accelerator.current_stream
+    if expect_async:
+        current_stream.assert_called_once_with(src.device)
+        src.record_stream.assert_called_once_with(current_stream.return_value)
+    else:
+        current_stream.assert_not_called()
+        src.record_stream.assert_not_called()
 
 
 def test_next_step_does_not_consume_pending_output(monkeypatch):
