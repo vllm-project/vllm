@@ -83,7 +83,15 @@ class _StopAfterDummyBatch(Exception):
 
 
 def _build_dummy_batch(
-    monkeypatch, batch_desc, tokens_per_req, max_model_len, max_num_reqs, **kwargs
+    monkeypatch,
+    batch_desc,
+    tokens_per_req,
+    max_model_len,
+    max_num_reqs,
+    *,
+    av_calibration_depth: int = 0,
+    input_buffers: InputBuffers | None = None,
+    **kwargs,
 ):
     runner = Mock(
         lora_config=None,
@@ -91,7 +99,11 @@ def _build_dummy_batch(
         pcp_manager=None,
         max_model_len=max_model_len,
         max_num_reqs=max_num_reqs,
-        input_buffers=InputBuffers(
+        vocab_size=32,
+        _av_calibration_depth=av_calibration_depth,
+        input_buffers=input_buffers
+        if input_buffers is not None
+        else InputBuffers(
             max_num_reqs=max_num_reqs,
             max_num_tokens=batch_desc.num_tokens,
             device=torch.device("cpu"),
@@ -179,6 +191,212 @@ def test_dummy_batch_covers_full_graph_rows(monkeypatch, tokens_per_req):
     padding = [0] * (num_tokens - len(tokens_per_req))
     assert batch.num_reqs == len(tokens_per_req)
     assert batch.seq_lens.tolist() == tokens_per_req + padding
+
+
+def test_av_calibration_padding_mask_contract(monkeypatch):
+    """AV calibration activates logical target tokens while preserving genuine
+    graph padding, without affecting runtime idle DP runs (even when
+    randomize_inputs=True) or memory profiling."""
+    # Uniform decode graph whose capacity (10) leaves 2 genuine padding tokens
+    # beyond 2 uniform requests x 4 tokens = 8 logical tokens.
+    uniform_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=10,
+        num_reqs=10,
+        uniform_token_count=4,
+        max_query_len=4,
+    )
+    shared_buffers = InputBuffers(
+        max_num_reqs=12, max_num_tokens=12, device=torch.device("cpu")
+    )
+
+    # 1. AV calibration activates only logical prefix [:8] on the static buffer,
+    #    keeping the 2 genuine graph padding rows masked as True.
+    cal_batch = _build_dummy_batch(
+        monkeypatch,
+        uniform_desc,
+        [4, 4],
+        max_model_len=1024,
+        max_num_reqs=12,
+        av_calibration_depth=1,
+        input_buffers=shared_buffers,
+        num_dummy_reqs=2,
+    )
+    assert cal_batch.num_tokens == 8
+    assert cal_batch.num_tokens_after_padding == 10
+    assert cal_batch.is_padding.data_ptr() == shared_buffers.is_padding.data_ptr()
+    assert cal_batch.is_padding.tolist() == [False] * 8 + [True] * 2
+
+    # 1b. Varlen FULL graph (num_tokens=8, num_dummy_reqs=2, num_reqs=8):
+    #     all 8 logical tokens active while preserving padded request count.
+    varlen_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=8,
+        num_reqs=8,
+        max_query_len=4,
+    )
+    varlen_batch = _build_dummy_batch(
+        monkeypatch,
+        varlen_desc,
+        [4, 4],
+        max_model_len=1024,
+        max_num_reqs=12,
+        av_calibration_depth=1,
+        input_buffers=shared_buffers,
+        num_dummy_reqs=2,
+    )
+    assert varlen_batch.num_reqs == 2
+    assert varlen_batch.num_reqs_after_padding == 8
+    assert varlen_batch.is_padding.data_ptr() == shared_buffers.is_padding.data_ptr()
+    assert varlen_batch.is_padding.tolist() == [False] * 8
+
+    # 2. Runtime idle DP run on the same static buffer keeps every row masked
+    #    both with and without randomize_inputs=True.
+    for randomize in (False, True):
+        idle_batch = _build_dummy_batch(
+            monkeypatch,
+            uniform_desc,
+            [4],
+            max_model_len=1024,
+            max_num_reqs=12,
+            av_calibration_depth=0,
+            input_buffers=shared_buffers,
+            randomize_inputs=randomize,
+        )
+        assert idle_batch.is_padding.data_ptr() == shared_buffers.is_padding.data_ptr()
+        assert idle_batch.is_padding.tolist() == [True] * 10
+
+    # 3. Second AV calibration (e.g. extensible-KV recalibration) flips the
+    #    same buffer back to logical-active without recapturing.
+    recal_batch = _build_dummy_batch(
+        monkeypatch,
+        uniform_desc,
+        [4, 4],
+        max_model_len=1024,
+        max_num_reqs=12,
+        av_calibration_depth=1,
+        input_buffers=shared_buffers,
+        num_dummy_reqs=2,
+    )
+    assert recal_batch.is_padding.data_ptr() == shared_buffers.is_padding.data_ptr()
+    assert recal_batch.is_padding.tolist() == [False] * 8 + [True] * 2
+
+    # 4. Memory profiling (is_profile=True) preserves all-False behavior.
+    prof_batch = _build_dummy_batch(
+        monkeypatch,
+        uniform_desc,
+        [4, 4],
+        max_model_len=1024,
+        max_num_reqs=12,
+        av_calibration_depth=0,
+        input_buffers=shared_buffers,
+        is_profile=True,
+    )
+    assert prof_batch.is_padding.tolist() == [False] * 10
+
+    # 5. Bare Mock runner without integer _av_calibration_depth must NOT
+    #    evaluate truthy and leak AV routing into unrelated dummy runs.
+    bare_runner = Mock(
+        lora_config=None,
+        is_encoder_decoder=False,
+        pcp_manager=None,
+        max_model_len=1024,
+        max_num_reqs=12,
+        input_buffers=shared_buffers,
+    )
+    bare_runner.gather_batch_req_state = partial(
+        GPUModelRunner.gather_batch_req_state, bare_runner
+    )
+    bare_seen = []
+
+    def stop_bare(input_batch, *args):
+        bare_seen.append(input_batch)
+        raise _StopAfterDummyBatch
+
+    bare_runner.prepare_dummy_attn.side_effect = stop_bare
+    monkeypatch.setattr(
+        model_runner_module,
+        "dispatch_cg_and_sync_dp",
+        Mock(return_value=(uniform_desc, None)),
+    )
+    sched = SchedulerOutput.make_empty()
+    sched.num_scheduled_tokens = {"_dummy_req_0": 4}
+    sched.total_num_scheduled_tokens = 4
+    with pytest.raises(_StopAfterDummyBatch):
+        GPUModelRunner.execute_model(bare_runner, sched, dummy_run=True)
+    assert bare_seen[0].is_padding.tolist() == [True] * 10
+
+
+def test_profile_adaptive_verification_context_scoping_and_unwind():
+    """profile_adaptive_verification scopes _in_av_calibration across all
+    profiled batches, restores depth on nested calls/exceptions, and preserves
+    batch kwargs without setting randomize_inputs."""
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    assert runner._in_av_calibration is False
+
+    # Nested context & exception unwinding.
+    with runner._adaptive_verification_profile_context():
+        assert runner._in_av_calibration is True
+        with runner._adaptive_verification_profile_context():
+            assert runner._in_av_calibration is True
+        assert runner._in_av_calibration is True
+    assert runner._in_av_calibration is False
+
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        runner._adaptive_verification_profile_context(),
+    ):
+        assert runner._in_av_calibration is True
+        raise RuntimeError("boom")
+    assert runner._in_av_calibration is False
+
+    # End-to-end profile_adaptive_verification scoping across initial and
+    # second (recalibration) invocations.
+    batches = [
+        {"num_tokens": 8, "num_reqs": 2, "context_len": 1024},
+        {"num_tokens": 8, "num_reqs": 2, "context_len": 8192},
+    ]
+    recorded: list[tuple[bool, dict]] = []
+    timings_obj = [object()]
+    runner.cudagraph_manager = Mock(captured_token_counts=Mock(return_value=[8]))
+    runner.adaptive_verification = Mock(
+        batches_to_profile=Mock(return_value=batches),
+        set_initial_cost_curves=Mock(),
+    )
+    runner.step_timing = Mock()
+    runner.step_timing.collect.side_effect = [
+        contextlib.nullcontext(timings_obj),
+        contextlib.nullcontext(timings_obj),
+    ]
+
+    def fake_dummy_run(**kwargs):
+        recorded.append((runner._in_av_calibration, kwargs))
+
+    runner._dummy_run = fake_dummy_run  # type: ignore[method-assign]
+
+    for _ in range(2):
+        runner.profile_adaptive_verification()
+        assert runner._in_av_calibration is False
+
+    assert recorded == [
+        (
+            True,
+            {"num_tokens": 8, "num_reqs": 2, "context_len": 1024, "skip_eplb": True},
+        ),
+        (
+            True,
+            {"num_tokens": 8, "num_reqs": 2, "context_len": 8192, "skip_eplb": True},
+        ),
+        (
+            True,
+            {"num_tokens": 8, "num_reqs": 2, "context_len": 1024, "skip_eplb": True},
+        ),
+        (
+            True,
+            {"num_tokens": 8, "num_reqs": 2, "context_len": 8192, "skip_eplb": True},
+        ),
+    ]
+    assert runner.adaptive_verification.set_initial_cost_curves.call_count == 2
 
 
 def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):

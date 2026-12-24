@@ -369,6 +369,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.step_timing = StepTimingCollector()
         self.adaptive_verification: AdaptiveVerificationManager | None = None
+        self._av_calibration_depth: int = 0
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
@@ -1337,13 +1338,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return cuda_graph_size
 
+    @property
+    def _in_av_calibration(self) -> bool:
+        depth = getattr(self, "_av_calibration_depth", 0)
+        return type(depth) is int and depth > 0
+
+    @contextmanager
+    def _adaptive_verification_profile_context(self) -> Generator[None]:
+        raw = getattr(self, "_av_calibration_depth", 0)
+        previous = raw if type(raw) is int else 0
+        self._av_calibration_depth = previous + 1
+        try:
+            yield
+        finally:
+            self._av_calibration_depth = previous
+
     @torch.inference_mode()
     def profile_adaptive_verification(self) -> None:
         """Seed adaptive verification's cost curves from timed dummy runs, which
         read KV context from the committed blocks."""
         assert self.adaptive_verification is not None
         assert self.cudagraph_manager is not None
-        with self.step_timing.collect() as timings:
+        with (
+            self._adaptive_verification_profile_context(),
+            self.step_timing.collect() as timings,
+        ):
             for batch in self.adaptive_verification.batches_to_profile(
                 self.cudagraph_manager.captured_token_counts()
             ):
@@ -2139,6 +2158,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 is_prefill=partition_profile,
                 num_reqs_after_padding=batch_desc.num_reqs,
             )
+            av_calibration_depth = getattr(self, "_av_calibration_depth", 0)
+            if (
+                type(av_calibration_depth) is int
+                and av_calibration_depth > 0
+                and not is_profile
+            ):
+                # Adaptive-verification calibration replays graphs with
+                # is_profile=False; clear padding only on logical tokens so MoE
+                # layers route them without activating genuine graph padding.
+                input_batch.is_padding[: input_batch.num_tokens].fill_(False)
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
                 input_batch.input_ids.random_(0, self.vocab_size)
