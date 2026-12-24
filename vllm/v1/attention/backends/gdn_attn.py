@@ -1030,6 +1030,21 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             f"cudagraph capture sizes ({self.decode_cudagraph_max_bs})."
         )
 
+        # Standalone draft decode stages ordinary decode buffers at replay.
+        # Only the target uses verification columns for these batches.
+        if (
+            m.max_query_len == 1
+            and self.speculative_config is not None
+            and self.speculative_config.method == "draft_model"
+            and self.layer_names
+            and getattr(
+                self.compilation_config.static_forward_context.get(self.layer_names[0]),
+                "is_draft_layer",
+                False,
+            )
+        ):
+            return self.build(0, m)
+
         num_accepted_tokens = torch.diff(m.query_start_loc)
         num_decode_draft_tokens_cpu = torch.diff(m.query_start_loc_cpu).sub_(1)
         assert num_decode_draft_tokens_cpu.shape == num_accepted_tokens.shape
