@@ -19,6 +19,7 @@ import pytest
 
 import vllm.v1.kv_offload.tiering.manager as tiering_manager
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     LookupResult,
     Medium,
     OffloadingManager,
@@ -860,8 +861,8 @@ def test_commit_hits_pins_readable_keys():
         manager.primary_tier.complete_write(write.keys_to_store, {}, ctx, True)
         assert manager.primary_tier.lookup(key, ctx) is LookupResult.HIT
 
-        sources = manager.commit_hits([key], [16], ctx)
-        assert sources == {key: CacheHitSource.HOST}
+        committed = manager.commit_hits([key], [16], ctx)
+        assert committed == CommittedHits({key: CacheHitSource.HOST}, readable=True)
         assert key in manager._req_state["req-1"].commit_pins
 
         manager.commit_hits((), (), ctx)

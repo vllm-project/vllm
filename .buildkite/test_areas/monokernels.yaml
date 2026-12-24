@@ -172,7 +172,9 @@ steps:
   - tests/kernels/models/amd/test_dsv41_largestep_moe.py
   - tests/kernels/models/amd/dsv41_largestep_reference.py
   - tests/models/common/specialized_decode/bounds.py
+  - tests/models/common/specialized_decode/numerics.py
   - tests/models/common/test_specialized_decode_layers.py
+  - tests/models/common/test_specialized_decode_numerics.py
   commands:
   - >-
     pytest -v -s
@@ -189,6 +191,8 @@ steps:
   # CPU-only and plain torch, so it rides the cheapest step that already
   # watches `specialized_decode/` rather than asking for a GPU of its own.
   - pytest -v -s tests/models/common/test_specialized_decode_layers.py
+  # The shared T2 harness that reads those definitions, same deal: no GPU, ~30s.
+  - pytest -v -s tests/models/common/test_specialized_decode_numerics.py
 
 # The Triton ops of the step above that also run on gfx950: swa_decode_meta
 # builds every DSv41 decode's SWA metadata there, and fused_markov has its own

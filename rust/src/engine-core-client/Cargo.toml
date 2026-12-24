@@ -14,12 +14,14 @@ byteorder.workspace = true
 bytes.workspace = true
 easy-ext.workspace = true
 enum-as-inner.workspace = true
+foreign-types.workspace = true
 futures.workspace = true
 half.workspace = true
 hex.workspace = true
 itertools.workspace = true
 libc.workspace = true
 openssl.workspace = true
+openssl-sys.workspace = true
 parking_lot.workspace = true
 rmp-serde.workspace = true
 rmpv.workspace = true
@@ -46,6 +48,7 @@ clap.workspace = true
 expect-test.workspace = true
 hex.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 
 [lints]

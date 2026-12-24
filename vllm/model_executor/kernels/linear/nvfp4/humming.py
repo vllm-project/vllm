@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import dataclasses
-
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.humming import (
     humming_executed_input_quant_key,
     prepare_humming_linear,
@@ -31,6 +30,7 @@ class HummingNvFp4LinearKernel(NvFp4LinearKernel):
     backend = "humming"
 
     allow_input_schema_fallback = True
+    hadamard_block_size: int | None = None
     # Reuse the CT loader for packed FP4 weights and tensor scales.
     weight_quant_config = {
         "quant_method": "compressed-tensors",
@@ -96,12 +96,13 @@ class HummingNvFp4LinearKernel(NvFp4LinearKernel):
             quant_config,
             input_schema=input_schema,
             allow_input_schema_fallback=self.allow_input_schema_fallback,
+            hadamard_block_size=self.hadamard_block_size,
         )
 
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.humming(x, skip_bias_add=bias is None)
@@ -128,12 +129,3 @@ class HummingHadamardNvFp4LinearKernel(HummingNvFp4LinearKernel):
         if not current_platform.has_device_capability(100):
             return False, "Humming FP4 activations require SM100+"
         return super().is_supported(compute_capability)
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        super().process_weights_after_loading(layer)
-        layer.weight_schema = dataclasses.replace(
-            layer.weight_schema, hadamard_block_size=self.hadamard_block_size
-        )
-        self.humming = dataclasses.replace(
-            self.humming, hadamard_block_size=self.hadamard_block_size
-        )

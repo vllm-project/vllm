@@ -8,7 +8,11 @@ from typing import Any, ClassVar, Generic, Self, TypeVar
 import torch
 
 from vllm.config.kernel import LinearBackend
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    ScaleLayout,
+    check_activation_quant_fallback,
+)
 
 
 # TODO: extend similarly to oracle/base.py on MOE side, to remove code duplication in
@@ -154,8 +158,9 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
     def _supports_quant_scheme(
         cls, weight_key: QuantKey | None, activation_key: QuantKey | None
     ) -> bool:
-        """Whether the kernel implements `weight_key` x `activation_key`."""
-        raise NotImplementedError
+        """Whether the kernel implements `weight_key` x `activation_key`. Override
+        unless `can_implement` covers the scheme."""
+        return True
 
     @classmethod
     def executed_activation_key(
@@ -167,9 +172,43 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
         the fallback."""
         return activation_quant_key
 
+    @classmethod
+    def is_supported_config(
+        cls,
+        config: _LinearConfigT,
+        weight_key: QuantKey | None = None,
+        activation_key: QuantKey | None = None,
+        compute_capability: int | None = None,
+    ) -> tuple[bool, str | None]:
+        """Whether kernel selection may use the kernel for a layer, and if not, why.
+
+        The keys are the scheme the layer requests, None if unquantized or only
+        described by `config`.
+        """
+        supported, reason = cls.is_supported(compute_capability)
+        if not supported:
+            return False, reason
+        if not cls._supports_quant_scheme(weight_key, activation_key):
+            return False, (
+                f"quantization scheme {weight_key}x{activation_key} not supported"
+            )
+        supported, reason = cls.can_implement(config)
+        if not supported:
+            return False, reason
+        # Last, as it warns about an allowed fallback.
+        reason = check_activation_quant_fallback(
+            cls.__name__, activation_key, cls.executed_activation_key(activation_key)
+        )
+        return reason is None, reason
+
     def input_quant_key(self) -> QuantKey | None:
         """The activation quant key the kernel accepts pre-quantized (via
         `as_quantized_activation`), or None if it quantizes its own input."""
+        return None
+
+    def input_scale_layout(self) -> ScaleLayout | None:
+        """The block-scale layout of the pre-quantized input it accepts, or
+        None for the platform convention."""
         return None
 
     @abstractmethod

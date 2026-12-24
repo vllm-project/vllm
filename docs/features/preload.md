@@ -370,7 +370,7 @@ Mooncake RDMA and requires `--seed-token`.
 `--load-format model_share` copies a running `vllm serve` engine's weights
 over Mooncake RDMA without a daemon. Setting `--model-share-config.peers`
 auto-selects `model_share` when `--load-format` is `auto`; engines export
-after loading (`export=true`) on `port + device_index` by default (or
+after warmup (`export=true`) on `port + device_index` by default (or
 `port + (rank % ranks_per_node)` when `ranks_per_node` is set).
 
 ```bash
@@ -381,7 +381,12 @@ vllm serve <model> --tensor-parallel-size 8 --model-share-config.peers <source-h
 ```
 
 Options: `peers`, `ranks_per_node`, `export` (`true`), `port` (`29700`),
-required `token_file` (`0600`) or `token` (mutually exclusive), `fallback` (`true`).
+`token_file` (`0600`) or `token` (mutually exclusive; required when
+`export=true` or `peers` is set), `fallback` (`true`), `warmup_cache_stores`
+(shared stores such as `mooncake` via `MOONCAKE_CONFIG_PATH`; see
+[Sharing warmup caches through Mooncake](#sharing-warmup-caches-through-mooncake-optional)
+for store requirements and trust boundaries — caches pull before load/warmup
+and push after warmup).
 EPLB / elastic EP / sleep mode (export) unsupported; drafts load from disk.
 Control-plane TCP is unencrypted JSON with a shared token; use on trusted networks only.
 
