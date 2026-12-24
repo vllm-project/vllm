@@ -90,7 +90,7 @@ features:
               - '{"method":"mtp","num_speculative_tokens":2,"index_share_for_mtp_iteration":true}'
       dflash:
         label: "DFlash2"
-        variants: [default]
+        variants: [default, nvfp4]
         description: "External DFlash2 drafter (Inferact/GLM-5.4-DFlash2) with 5 draft tokens, replicated on every TP rank. Drafts are sampled and verified with lossless block verification."
         args:
           - "--speculative-config"
@@ -536,7 +536,8 @@ guide: |
 
   - The `vllm/vllm-openai:glm54` image (NVIDIA) or `vllm/vllm-openai-rocm:glm54` (AMD):
     no vLLM release supports GLM-5.4 yet. The FP8 and NVFP4 checkpoints need the NVIDIA
-    image published on 2026-12-24 or later; run `docker pull` again if yours is older.
+    image built from vLLM `0.17.2rc1.dev11545+gd523fb57c` (2026-12-24) or later; run
+    `docker pull` again if yours is older.
   - **GPU:** Blackwell, AMD Instinct MI350X / MI355X, or 8× H200 (141 GB each). One
     4-GPU GB300 tray (288 GB each), two GB200 trays (4 × 192 GB each), one 8-GPU B300
     node, one 8-GPU MI350X / MI355X node, or one 8-GPU H200 node for the 780 GB of MXFP8
@@ -545,7 +546,8 @@ guide: |
   ## NVIDIA GB200
 
   One GB200 tray (768 GB) cannot hold the 780 GB of MXFP8 weights, so the recipe runs TP8
-  over two trays, on the specialized decode kernels.
+  over two trays, on the specialized decode kernels. The NVFP4 checkpoint fits one tray
+  (TP4; see below).
 
   - The KV cache holds about 1.68M NVFP4 tokens, about 1.6 concurrent 1M-token contexts.
   - Loading and compiling take about 24 minutes, so the recipe raises
@@ -585,7 +587,13 @@ guide: |
   values, GPTQ-calibrated against the MXFP8 checkpoint) and keeps every other weight
   exactly as in `zai-org/GLM-5.4`: 441 GB instead of 780 GB, which leaves more HBM for
   KV cache. It needs Blackwell (SM100) and a current `glm54` image, and serves with the
-  same flags as the MXFP8 checkpoint: select the NVFP4 variant above.
+  same flags as the MXFP8 checkpoint, MTP and DFlash2 included: select the NVFP4 variant
+  above.
+
+  Verified on one GB300 tray (TP4, with DFlash2) and on one GB200 tray (TP4), where the
+  KV cache holds about 1.6M NVFP4 tokens. On GSM8K (1,319 questions, 512 output tokens)
+  it scores 93.3% (93.6% with MTP, mean acceptance length 3.4), against 94.5% for the
+  MXFP8 checkpoint on two GB200 trays.
 
   ## NVIDIA H200
 
