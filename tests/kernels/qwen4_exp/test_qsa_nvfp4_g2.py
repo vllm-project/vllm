@@ -11,8 +11,10 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import (
     maybe_qsa_nvfp4_g2,
     qsa_nvfp4_g2,
     qsa_nvfp4_triton,
+    reserve_qsa_nvfp4_g2_workspace,
 )
 from vllm.platforms import current_platform
+from vllm.v1.worker.workspace import current_workspace_manager
 
 _E2M1_LUT = (
     0.0,
@@ -298,3 +300,59 @@ def test_qsa_nvfp4_g2_cudagraph():
     qsa_nvfp4_g2(q, k, v, block_ids, table, token_to_req, positions, eager_out, gate)
     torch.accelerator.synchronize()
     torch.testing.assert_close(graph_out, eager_out, atol=0.0, rtol=0.0)
+
+
+@_SKIP
+def test_qsa_nvfp4_g2_reserved_workspace(monkeypatch, workspace_init):
+    """Once reserved for `max_rows` and locked, the workspace fits every batch
+    of up to `max_rows` rows, eager and under CUDA graph capture."""
+    monkeypatch.setenv("VLLM_QWEN4_EXP_QSA_NVFP4_G2", "1")
+    device = torch.device("cuda")
+    max_rows = 640
+    q, k, v, block_ids, table, token_to_req, positions, gate = _make_overlapping_inputs(
+        max_rows, device
+    )
+    reserve_qsa_nvfp4_g2_workspace(
+        max_rows, num_qo_heads=q.shape[1], num_kv_heads=k.shape[2], head_dim=256
+    )
+    # A locked workspace raises instead of growing. Small batches take the
+    # most split-K partials, large ones the most union slots.
+    current_workspace_manager().lock()
+    out = torch.empty_like(q)
+    for rows in range(1, max_rows + 1):
+        qsa_nvfp4_g2(
+            q[:rows],
+            k,
+            v,
+            block_ids[:rows],
+            table,
+            token_to_req[:rows],
+            positions[:rows],
+            out[:rows],
+            gate[:rows],
+        )
+    ref_pt = _ref_qsa_nvfp4_attention(
+        q[-2:],
+        k,
+        v,
+        block_ids[-2:],
+        table,
+        token_to_req[-2:],
+        positions[-2:],
+        gate[-2:],
+    )
+    torch.testing.assert_close(out[-2:], ref_pt, atol=5e-2, rtol=5e-2)
+
+    # Split-K at 72 rows: workspace views keep their addresses under capture.
+    rows = 72
+    args = (q[:rows], k, v, block_ids[:rows], table, token_to_req[:rows])
+    eager_out = torch.empty_like(q[:rows])
+    qsa_nvfp4_g2(*args, positions[:rows], eager_out, gate[:rows])
+    graph_out = torch.zeros_like(eager_out)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        qsa_nvfp4_g2(*args, positions[:rows], graph_out, gate[:rows])
+    graph_out.zero_()
+    g.replay()
+    torch.accelerator.synchronize()
+    assert torch.equal(graph_out.view(torch.int16), eager_out.view(torch.int16))

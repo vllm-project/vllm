@@ -23,6 +23,10 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 
 @triton.jit
@@ -540,6 +544,7 @@ def warmup_qsa_nvfp4_triton(
 _G2_MAX_UNION = 1040  # must match kMaxUnionG2 in csrc/qwen4_exp/qsa_nvfp4_g2.cu
 _G2_MAX_BLOCK_ID = (1 << 22) - 2
 _G2_MIN_ROWS = 64  # Below 64 rows, Triton split-K has lower launch overhead.
+_G2_MAX_ROWS = 65535
 _G2_WARMED_MERGE: set[tuple[int, int, torch.dtype]] = set()
 
 
@@ -614,7 +619,7 @@ def maybe_qsa_nvfp4_g2(
         not q.is_cuda
         or q.ndim != 3
         or rows < _G2_MIN_ROWS
-        or rows > 65535
+        or rows > _G2_MAX_ROWS
         or q.shape[2] != 256
         or q.dtype != torch.bfloat16
         or q.stride(2) != 1
@@ -678,6 +683,41 @@ def maybe_qsa_nvfp4_g2(
     return True
 
 
+def _g2_num_splits(rows: int, num_kv_heads: int) -> int:
+    """Split-K factor qsa_nvfp4_g2 launches `rows` rows with."""
+    target_ctas = _CTAS_PER_SM * current_platform.num_compute_units()
+    base_ctas = max(1, (rows + 1) // 2 * num_kv_heads)
+    if base_ctas >= target_ctas:
+        return 1
+    return 1 << (min(16, target_ctas // base_ctas).bit_length() - 1)
+
+
+def reserve_qsa_nvfp4_g2_workspace(
+    max_rows: int, *, num_qo_heads: int, num_kv_heads: int, head_dim: int
+) -> None:
+    """Grow the workspace so qsa_nvfp4_g2 fits any batch of up to `max_rows`
+    rows. A no-op unless G2 is enabled and compiled."""
+    if not envs.VLLM_QWEN4_EXP_QSA_NVFP4_G2 or not _has_qsa_nvfp4_g2_op():
+        return
+    max_rows = min(max_rows, _G2_MAX_ROWS)
+    if max_rows <= 0:
+        return
+    max_slots = 2 * ((max_rows + 1) // 2)
+    max_partial_rows = 0
+    for rows in range(1, max_rows + 1):
+        splits = _g2_num_splits(rows, num_kv_heads)
+        # A single split writes the output directly, without partials.
+        if splits > 1:
+            max_partial_rows = max(max_partial_rows, rows * splits)
+    # Each buffer is at its own maximum, so any call's request fits.
+    current_workspace_manager().get_simultaneous(
+        ((max_slots, _G2_MAX_UNION), torch.int32),
+        ((max_slots * 4,), torch.int32),
+        ((max_partial_rows, num_qo_heads, head_dim), torch.float32),
+        ((max_partial_rows, num_qo_heads), torch.float32),
+    )
+
+
 def qsa_nvfp4_g2(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -697,24 +737,25 @@ def qsa_nvfp4_g2(
     gate_view = gate.view(q.shape)
     _ensure_g2_merge_warmed(num_qo_heads, head_dim, out_view.dtype)
 
-    num_kv_heads = k.shape[2]
-    num_pairs = (rows + 1) // 2
-    num_slots = 2 * num_pairs
-    target_ctas = _CTAS_PER_SM * current_platform.num_compute_units()
-    base_ctas = max(1, num_pairs * num_kv_heads)
-    raw_splits = 1 if base_ctas >= target_ctas else min(16, target_ctas // base_ctas)
-    splits = 1 << (max(1, raw_splits).bit_length() - 1)
-
-    device = q.device
-    ws_u32 = torch.empty((num_slots, _G2_MAX_UNION), dtype=torch.int32, device=device)
-    ws_meta = torch.empty((num_slots * 4,), dtype=torch.int32, device=device)
+    num_slots = 2 * ((rows + 1) // 2)
+    splits = _g2_num_splits(rows, k.shape[2])
+    shapes = [
+        ((num_slots, _G2_MAX_UNION), torch.int32),
+        ((num_slots * 4,), torch.int32),
+    ]
     if splits > 1:
-        partial_out = torch.empty(
-            (splits, rows, num_qo_heads, head_dim), dtype=torch.float32, device=device
-        )
-        partial_lse = torch.empty(
-            (splits, rows, num_qo_heads), dtype=torch.float32, device=device
-        )
+        shapes += [
+            ((splits, *q.shape), torch.float32),
+            ((splits, rows, num_qo_heads), torch.float32),
+        ]
+    # One request for all of them: separate workspace requests would alias.
+    if is_workspace_manager_initialized():
+        bufs = current_workspace_manager().get_simultaneous(*shapes)
+    else:
+        bufs = [torch.empty(s, dtype=d, device=q.device) for s, d in shapes]
+    ws_u32, ws_meta = bufs[0], bufs[1]
+    if splits > 1:
+        partial_out, partial_lse = bufs[2], bufs[3]
     else:
         partial_out = partial_lse = ws_meta.view(torch.float32)
 
@@ -760,5 +801,6 @@ __all__ = [
     "maybe_qsa_nvfp4_g2",
     "qsa_nvfp4_g2",
     "qsa_nvfp4_triton",
+    "reserve_qsa_nvfp4_g2_workspace",
     "warmup_qsa_nvfp4_triton",
 ]
