@@ -523,3 +523,26 @@ def test_completions_render_rejects_out_of_vocab_token_ids_over_http(
     error = response.json()["error"]
     assert error["type"] == "BadRequestError"
     assert "out of vocabulary" in error["message"]
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("header_value", ["", "   ", "\t\n"])
+def test_completions_render_ignores_empty_or_whitespace_x_request_id(
+    monkeypatch: pytest.MonkeyPatch, header_value: str
+):
+    """POST /v1/completions/render must ignore empty or whitespace X-Request-Id
+    and fall back to the body request_id."""
+    serving = _build_serving_render(monkeypatch)
+    monkeypatch.setattr(
+        serving.online_renderer,
+        "render_completion",
+        AsyncMock(return_value=[{"prompt_token_ids": [7, 8, 9]}]),
+    )
+    response = _render_http_client(serving).post(
+        "/v1/completions/render",
+        json={"model": MODEL_NAME, "prompt": "Hello", "request_id": "body-id"},
+        headers={"X-Request-Id": header_value},
+    )
+
+    assert response.status_code == 200
+    assert [item["request_id"] for item in response.json()] == ["cmpl-body-id"]
