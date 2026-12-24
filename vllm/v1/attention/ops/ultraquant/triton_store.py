@@ -345,7 +345,6 @@ def ultraquant_store(
         FP4_C=c,
         UE8M0_BIAS_C=UE8M0_BIAS,
         CONST_TABLES=1,
-        # A single CUDA warp keeps the 256-element butterfly within one warp.
-        num_warps=1 if torch.version.cuda is not None and D == 256 else 4,
+        num_warps=4,
         num_stages=1,
     )
