@@ -10,6 +10,7 @@ import torch
 
 from tests.v1.kv_offload.cpu.helpers import _nhd_mapping, _ref
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
@@ -82,6 +83,14 @@ def _tp2_split_kv_mapping(rank: int, half: int) -> CanonicalPageMapping:
     return CanonicalPageMapping(4 * half, 2 * half, runs, 1, 0, True)
 
 
+def _tp2_packed_nhd_mapping(rank: int) -> CanonicalPageMapping:
+    # packed 16-token NHD page, tp=2: one run scatters the 32 KiB local page
+    # as 16 per-token 2 KiB fragments
+    frag = 2 * 1024
+    run = CopyRun(0, rank * frag, frag, 16, frag, 2 * frag)
+    return CanonicalPageMapping(32 * frag, 16 * frag, (run,), 1, 0, True)
+
+
 def _whole_page_mapping(page: int) -> CanonicalPageMapping:
     identity = CopyRun(0, 0, page, 1, page, page)
     return CanonicalPageMapping(page, page, (identity,), 1, 0, True)
@@ -136,12 +145,20 @@ def _canonical_handler(cpu_tensor, mapping, device_to_cpu):
     "rank_mapping,load_uses_triton",
     [
         (_tp2_rank_mapping, True),
+        # page and run are both 32 KiB, above the Triton threshold; only the
+        # fragments are below it
+        (_tp2_packed_nhd_mapping, True),
         # 32 KiB page, above the Triton threshold, loaded as 2 x 16 KiB
         (functools.partial(_tp2_split_kv_mapping, half=16 * 1024), True),
         # the kernel copies whole 8-byte words, so unaligned fragments use DMA
         (functools.partial(_tp2_split_kv_mapping, half=508), False),
     ],
-    ids=["per_token_128B", "split_kv_16KiB", "split_kv_unaligned"],
+    ids=[
+        "per_token_128B",
+        "packed_nhd_16x2KiB",
+        "split_kv_16KiB",
+        "split_kv_unaligned",
+    ],
 )
 def test_gpu_roundtrip_assembles_canonical_page_across_ranks(
     rank_mapping, load_uses_triton: bool
@@ -189,10 +206,12 @@ def test_gpu_roundtrip_assembles_canonical_page_across_ranks(
     mapping = rank_mapping(0)
     kv_caches = _make_kv_caches(gpu_back, mapping)
     load = _canonical_handler(cpu_canonical, mapping, device_to_cpu=False)
-    # ROCm keeps every load on DMA
+    # ROCm, and CUDA without Triton, keep every load on DMA
     copy_fn = load._engine.config.copy_fn
     uses_triton = getattr(copy_fn, "func", None) is swap_blocks_batch
-    assert uses_triton == (load_uses_triton and current_platform.is_cuda())
+    assert uses_triton == (
+        load_uses_triton and HAS_TRITON and current_platform.is_cuda()
+    )
     # enough descriptors that the Triton wrapper runs its kernel
     num_frags = sum(run.num_fragments for run in mapping.runs)
     assert num_blocks * num_frags >= MIN_N
