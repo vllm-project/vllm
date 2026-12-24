@@ -5,7 +5,6 @@
 import copy
 import gc
 import importlib.util
-import os
 import random
 import sysconfig
 import weakref
@@ -17,6 +16,7 @@ from typing import Any
 import pytest
 import torch
 
+import vllm._rust_kv_cache  # noqa: F401
 from tests.v1.core.test_prefix_caching import (
     _make_hybrid_kv_cache_config,
     _replace_group,
@@ -70,15 +70,7 @@ def _init_hash():
     init_none_hash(sha256)
 
 
-def _require_rust_kv_cache() -> None:
-    if os.environ.get("VLLM_REQUIRE_RUST_KV_CACHE") == "1":
-        import vllm._rust_kv_cache  # noqa: F401
-    else:
-        pytest.importorskip("vllm._rust_kv_cache")
-
-
 def test_rust_full_attention_manager_matches_public_prefix_cache_contract():
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import KVCacheBlockIds, RustKVCacheManager
 
     block_size = 16
@@ -124,7 +116,6 @@ def test_rust_full_attention_manager_matches_public_prefix_cache_contract():
 
 def test_rust_full_attention_lookup_stops_at_an_evicted_parent():
     """A cached descendant must not hide an evicted block in its prefix."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     block_size = 16
@@ -226,7 +217,6 @@ def _make_target_model_layout(
 )
 def test_rust_manager_matches_important_model_layouts(model: str):
     """Protect sparse hits, recycling, and mixed block sizes used by target models."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import create_rust_kv_cache_manager
 
     config, scheduler_block_size, hash_block_size = _make_target_model_layout(model)
@@ -316,7 +306,6 @@ def test_rust_manager_matches_important_model_layouts(model: str):
 
 def test_rust_deepseek_v4_dspark_matches_speculative_block_lifecycle():
     """Guard DSpark's lookahead hashes and seven lookahead slots."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import create_rust_kv_cache_manager
 
     config, scheduler_block_size, hash_block_size = _make_target_model_layout(
@@ -384,7 +373,6 @@ def test_rust_hybrid_mamba_manager_matches_public_state_lifecycle(
     mamba_group_count: int,
 ):
     """Guard Qwen-style group routing, rollover, zeroing, and state release."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import KVCacheBlockIds, RustKVCacheManager
 
     block_size = 16
@@ -490,7 +478,6 @@ def test_rust_hybrid_mamba_manager_matches_public_state_lifecycle(
 @pytest.mark.parametrize("spec_types", [["full", "sliding_window"], ["full", "mamba"]])
 def test_rust_sparse_retention_matches_python(spec_types: list[str]):
     """Guard sparse retention (`prefix_cache_retention_interval=0`) parity."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import create_rust_kv_cache_manager
 
     block_size = 16
@@ -536,7 +523,6 @@ def test_rust_sparse_retention_matches_python(spec_types: list[str]):
 
 
 def test_rust_manager_factory_routes_qwen_style_hybrid_groups():
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import (
         RustKVCacheManager,
         create_rust_kv_cache_manager,
@@ -562,8 +548,6 @@ def test_rust_manager_factory_routes_qwen_style_hybrid_groups():
 def test_rust_deepseek_v41_bounded_replay_and_batch_scheduler_parity(monkeypatch):
     """Verify DeepSeek-V4.1-Flash bounded replay, CircularBuffer, batch decode,
     mid-batch OOM preemption fallback, and packed array('i') worker handoff."""
-    _require_rust_kv_cache()
-
     block_size = 64
     swa_block_size = 16
     window = 64
@@ -767,8 +751,6 @@ def test_rust_deepseek_v41_bounded_replay_and_batch_scheduler_parity(monkeypatch
 def test_rust_deepseek_v41_cache_aware_queue_and_async_decode_parity(monkeypatch):
     """Guard parity on AsyncScheduler decode + cache-aware waiting queue +
     WaitingPrefillEstimator."""
-    _require_rust_kv_cache()
-
     kvc, sbs, hbs = _make_target_model_layout("deepseek-v4.1-flash", num_blocks=4096)
     prompt_tokens = 1024
     num_running = 8
@@ -925,7 +907,6 @@ def test_rust_deepseek_v41_cache_aware_queue_and_async_decode_parity(monkeypatch
 def test_rust_universal_model_policies_match_python(model_family: str):
     """Verify RustKVCacheManager matches Python KVCacheManager across all
     standard vLLM attention/state policies and hybrid combinations."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import (
         RustKVCacheManager,
         create_rust_kv_cache_manager,
@@ -1111,7 +1092,6 @@ def test_rust_mamba_partial_hits_cow_checkpoints_and_tips_match_python():
     """Verify Mamba fine-grained partial hash hits, consumer/producer CoW,
     detached prefill checkpoints, shared prefix checkpoints, boundary offloads,
     and tip-chain LRU deprioritization match Python KVCacheManager."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     hash_bs = 16
@@ -1263,7 +1243,6 @@ def test_rust_mamba_sync_external_hit_fits_its_prediction(
     evictable_hit: bool,
 ):
     """Same-step Mamba external hits must take the exact blocks predicted."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     block_size = 16
@@ -1331,7 +1310,6 @@ def test_rust_mamba_sync_external_hit_fits_its_prediction(
 @pytest.mark.parametrize("dcp_world_size", [2, 4])
 def test_rust_dcp_parity_with_python(dcp_world_size: int):
     """Verify DCP > 1 per-group scaling for hybrid FullAttention + Mamba."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     phys_bs = 16
@@ -1406,7 +1384,6 @@ def test_rust_dcp_parity_with_python(dcp_world_size: int):
 def test_rust_kv_connector_and_metrics_match_python():
     """Verify KV connector operations, unpin watchers, and KV cache residency
     metrics match Python KVCacheManager."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     bs = 16
@@ -1508,7 +1485,6 @@ def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
     """Host-resident/HiSparse configs must fall back to Python KVCacheManager
     rather than raising, while enable_kv_cache_events=True and
     same_step_hits=False run natively on RustKVCacheManager."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import (
         RustKVCacheManager,
         create_rust_kv_cache_manager,
@@ -1617,7 +1593,6 @@ def test_rust_kv_cache_build_wiring():
 def test_rust_connector_unhashed_and_hashed_block_queries_parity():
     """Verify native KVCacheBlocks unhashed/hashed queries match Python on both
     single-group and hybrid full+mamba PD external-KV allocation paths."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     bs = 16
@@ -1711,7 +1686,6 @@ def test_rust_connector_unhashed_and_hashed_block_queries_parity():
 def test_rust_native_block_proxy_is_read_only():
     """Verify _NativeKVCacheBlock rejects metadata mutations instead of silently
     swallowing writes."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     bs = 16
@@ -1745,7 +1719,6 @@ def test_rust_native_block_proxy_is_read_only():
 def test_rust_kv_cache_block_ids_add_preserves_metadata_lookup():
     """Verify KVCacheBlockIds.__add__ and new_empty preserve live metadata
     lookup for .blocks and unhashed/hashed queries."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     bs = 16
@@ -1803,7 +1776,6 @@ def test_rust_kv_cache_block_ids_add_preserves_metadata_lookup():
 
 
 def test_rust_manager_rejects_reclaim_callbacks():
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     bs = 16
@@ -1820,7 +1792,6 @@ def test_rust_manager_rejects_reclaim_callbacks():
 
 
 def test_rust_manager_releases_its_native_core():
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     bs = 16
@@ -1841,7 +1812,6 @@ def test_rust_manager_releases_its_native_core():
 def test_rust_failed_free_does_not_recycle_req_id():
     """Verify an error during free() does not prematurely recycle ReqId into
     the freelist and corrupt subsequent requests."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     bs = 16
@@ -1878,7 +1848,6 @@ def test_rust_failed_free_does_not_recycle_req_id():
 
 
 def test_rust_block_hash_errors_reach_the_caller_unchanged():
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     class HashReadError(Exception):
@@ -1909,7 +1878,6 @@ def test_rust_allocate_slots_exercises_all_request_contract_fields():
     (request_id, num_computed_tokens, num_prompt_tokens, num_in_flight_tokens,
     num_tokens, block_hashes, shared_prefix_boundary) plus Python-side
     watermark status handling against real Request objects."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     bs = 16
@@ -2002,7 +1970,6 @@ def test_rust_core_allocate_slots_typed_computed_blocks_contract():
     """Verify KVCacheManagerCore.allocate_slots rejects untyped new_computed_blocks
     with TypeError (no silent _view fallback), while RustKVCacheManager unwraps
     both NativeBlockView and plain KVCacheBlocks with full Python parity."""
-    _require_rust_kv_cache()
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.rust_kv_cache_manager import (
         RustKVCacheManager,
@@ -2102,7 +2069,6 @@ def test_rust_sliding_window_same_step_hits_parity(same_step_hits: bool):
     """Parity for #70473: SlidingWindowManager(same_step_hits=False) defers
     same-step hits via defers_hit() and allocate_slots() until new_step_starts(),
     tracking physical block IDs so warm blocks remain immediately hittable."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     block_size = 16
@@ -2187,7 +2153,6 @@ def test_rust_unmaterialized_partial_hit_and_mamba_parity():
     copies by falling back to materialized partial blocks when present, defers
     partial hits when only an unmaterialized full-attention block exists, and
     keeps materialized decode/duplicate hits immediately usable."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     def make_mgr(
@@ -2423,7 +2388,6 @@ def test_rust_connector_encapsulation_helpers_parity():
     """Parity for #75614: get_cached_block_id, is_block_unmaterialized,
     get_block_hash_info (including secondary aliases), iter_free_block_hashes,
     and deprioritize_block_ids."""
-    _require_rust_kv_cache()
     from vllm.v1.core.kv_cache_manager import BlockHashInfo
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
@@ -2567,7 +2531,6 @@ def test_rust_connector_encapsulation_helpers_parity():
 def test_rust_lookup_partition_matches_python_prefix_lookup_groups():
     """A1 regression: two SWA groups differing only in `same_step_hits` must stay
     in distinct lookup partitions, matching Python `prefix_lookup_groups()`."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     def run(mgr_cls):
@@ -2622,7 +2585,6 @@ def test_rust_lookup_partition_matches_python_prefix_lookup_groups():
 def test_rust_failed_cache_does_not_misattribute_events_to_next_request():
     """A2 regression: an error mid-caching must not leave uncommitted Stored
     events in Rust to be emitted under a subsequent request."""
-    _require_rust_kv_cache()
     from vllm.distributed.kv_events import BlockStored
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
@@ -2677,7 +2639,6 @@ def test_rust_failed_cache_does_not_misattribute_events_to_next_request():
 
 def test_rust_free_block_ids_is_atomic_on_invalid_id():
     """A3 regression: an invalid block ID mid-batch must not leak earlier blocks."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     mgr = RustKVCacheManager(
@@ -2705,7 +2666,6 @@ def test_rust_live_view_generation_and_duplicate_group_ids_and_queries():
     - Live view binds to admission generation and never rebinds after free/re-admit.
     - Duplicate `group_ids=[0, 0]` returns independent containers.
     - Direct pure-Rust unhashed/hashed queries on live views match Python."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     cfg = _make_hybrid_kv_cache_config(16, num_blocks=32, spec_types=["full", "full"])
@@ -2773,7 +2733,6 @@ def test_rust_public_api_contract_and_non_subclass_descriptors():
     - Group descriptors do not dynamically subclass `SingleTypeKVCacheManager`.
     - Every public method on `KVCacheManager` exists on `RustKVCacheManager`.
     - Unknown manager classes are rejected by `unsupported_reason` / constructor."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
     from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 
@@ -2826,7 +2785,6 @@ def test_rust_sparse_sliding_window_parity(chunks: tuple[int, ...]):
     """Parity for #74292: SparseSlidingWindowManager chunked prefill,
     shared-prefix junction, resume from backed tail, external load, and
     capped-admission same-step deferral."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import (
         RustKVCacheManager,
         create_rust_kv_cache_manager,
@@ -2977,7 +2935,6 @@ def test_rust_kv_cache_events_full_lifecycle_parity():
     """Side-by-side parity for KV cache events across BlockStored, eviction
     BlockRemoved, explicit evict_blocks, AllBlocksCleared, LoRA, session_id,
     multimodal extra_keys, and lookahead_token_ids."""
-    _require_rust_kv_cache()
     from vllm.distributed.kv_events import AllBlocksCleared, BlockRemoved, BlockStored
     from vllm.lora.request import LoRARequest
     from vllm.multimodal.inputs import PlaceholderRange
@@ -3080,7 +3037,6 @@ def test_rust_kv_cache_events_hybrid_partial_and_full_report_parity():
     kv_cache_spec_kind, sliding_window, partial-block store & promotion
     remove-then-store, Mamba free decode-resume / null-slot skip) and
     `kv_cache_report_mode='full'` with DCP effective block size."""
-    _require_rust_kv_cache()
     from vllm.distributed.kv_events import BlockRemoved, BlockStored
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
@@ -3192,7 +3148,6 @@ def test_rust_kv_cache_events_hybrid_partial_and_full_report_parity():
 
 def test_rust_kv_cache_manager_env_modes(monkeypatch):
     """VLLM_USE_RUST_KV_CACHE_MANAGER follows 0 (Python), 1 (force Rust), auto."""
-    _require_rust_kv_cache()
     from vllm import envs
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
@@ -3252,8 +3207,6 @@ def test_rust_kv_cache_manager_env_modes(monkeypatch):
 def test_rust_scheduler_output_packed_array_contract_with_connectors(monkeypatch):
     """Scheduler emits packed array('i') block IDs on NewRequestData and lazy
     list[int] views via .block_ids, consumed cleanly by KV connectors."""
-    _require_rust_kv_cache()
-
     from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
     from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector import (
         HF3FSKVConnector,
@@ -3402,7 +3355,6 @@ def test_rust_scheduler_output_packed_array_contract_with_connectors(monkeypatch
 )
 def test_prefix_caching_suite_on_rust_manager(monkeypatch, test_name: str):
     """Run existing prefix-caching tests directly against RustKVCacheManager."""
-    _require_rust_kv_cache()
     from tests.v1.core import test_prefix_caching as tpc
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
@@ -3416,7 +3368,6 @@ def test_rust_partial_tail_rehash_and_zeroing_parity():
        preempted request re-admits on another request's full blocks;
     2) record_blocks_for_zeroing matching Python on SWA groups with null blocks.
     """
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     def run_partial_tail(mgr_cls):
@@ -3929,7 +3880,6 @@ def _assert_kv_blocks_equal(py_b: Any, rs_b: Any) -> None:
 def test_rust_differential_fuzz_real_models(model_arch: str):
     """Lockstep differential fuzzing of RustKVCacheManager vs KVCacheManager
     across real vLLM model architectures."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     profile = _build_real_fuzz_profile(model_arch)
@@ -4494,7 +4444,6 @@ def test_rust_differential_fuzz_scheduler_real_models(
 ):
     """Lockstep Scheduler / AsyncScheduler differential fuzzing across real
     vLLM model architectures, asserting identical SchedulerOutput and free queue."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     profile = _build_real_fuzz_profile(model_arch)
@@ -4676,7 +4625,6 @@ def test_rust_differential_fuzz_scheduler_real_models(
 def test_rust_mamba_same_step_preemption_free_queue_parity(deferred_free: bool):
     """Same-step preemption of a FA + Mamba request with an undrained prefill
     checkpoint must preserve exact per-group teardown and free-queue order."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     hash_bs = 16
@@ -4771,7 +4719,6 @@ def test_rust_mamba_same_step_preemption_free_queue_parity(deferred_free: bool):
 def test_rust_block_ids_mutation_isolation_and_live_get_blocks():
     """get_block_ids() must return fresh independent containers (both list and
     packed array), and get_blocks() must stay live across request mutations."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import KVCacheBlockIds, RustKVCacheManager
 
     cfg_py = make_kv_cache_config(16, 128)
@@ -4864,7 +4811,6 @@ def test_rust_block_ids_mutation_isolation_and_live_get_blocks():
 def test_rust_evict_uncomputed_event_order_and_watcher_reset_order():
     """Verify per-group KV event order in evict_uncomputed_blocks() and
     insertion-order reuse watcher callbacks on reset_prefix_cache()."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     def make_hybrid_cfg() -> KVCacheConfig:
@@ -4954,7 +4900,6 @@ def test_rust_evict_uncomputed_event_order_and_watcher_reset_order():
 def test_rust_swa_lookup_distinguishes_extra_retained_tokens():
     """SWA groups with identical block_size/sliding_window but different
     extra_retained_tokens must not share a lookup group."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     bs = 16
@@ -5017,7 +4962,6 @@ def test_rust_swa_lookup_distinguishes_extra_retained_tokens():
 def test_rust_mamba_tips_recomputed_prefix_eviction_parity():
     """Recomputing an evicted root prefix with skip_reading_prefix_cache=True
     must not trigger premature deprioritization on a later continuation."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     bs = 16
@@ -5099,7 +5043,6 @@ def test_rust_mamba_tips_recomputed_prefix_eviction_parity():
 def test_rust_block_pool_offload_compat_and_live_per_group_blocks():
     """Verify iter_blocks_after(), cached_block_hashes_by_block, and O(G*B)
     per-group caching on _LiveRequestKVCacheBlocks.blocks."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     hash_bs = 16
@@ -5304,7 +5247,6 @@ else:
 def test_rust_hybrid_interleaved_free_and_pop_parity(enable_caching):
     """Verify Rust matches Python's #63851 tail-first hybrid free ordering
     (interleaved by descending token end when caching, group-wise otherwise)."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     def run(mgr_cls):
@@ -5369,7 +5311,6 @@ def test_rust_hybrid_interleaved_free_and_pop_parity(enable_caching):
 def test_rust_cache_retained_blocks_parity():
     """Verify cache_retained_blocks publishes decode-resume Mamba checkpoints
     before free() and remains idempotent when free() subsequently runs."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     def run(mgr_cls):
@@ -5441,7 +5382,6 @@ def test_rust_cache_retained_blocks_parity():
 def test_rust_block_ids_from_token_first_of_and_evict_by_group_parity():
     """Verify #65923 helpers: get_block_ids_from_token,
     get_block_ids_from_first_of, and evict_blocks_by_group."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     def run(mgr_cls):
@@ -5524,7 +5464,6 @@ def test_rust_connector_lookup_reconciles_lagging_attention_group_parity(evicted
     """Verify #66132: get_computed_blocks_for_connector falls back to reconciled
     lookup whenever any non-Mamba prefix-cacheable group lags full attention,
     while still allowing a lagging Mamba group with hit_diverged=True."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     def run(mgr_cls):
@@ -5606,7 +5545,6 @@ def test_rust_admission_cap_recyclable_and_decode_step_parity():
     """Verify #75724 parity: recyclable-block admission cap accounting,
     num_recyclable_hit_blocks, max_model_len clamping, reserved_blocks on
     full_sequence_must_fit, and num_decode_step_tokens."""
-    _require_rust_kv_cache()
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     def run_swa_recyclable(mgr_cls):
