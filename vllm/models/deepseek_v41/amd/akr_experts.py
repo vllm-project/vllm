@@ -23,6 +23,15 @@ context takes no bf16 rows, so the route fails at load unless every target
 layer's MoE input is MXFP8 codes on every call. The kernel's weights hold the
 routed experts followed by the shared one, and the MegaMoE tensors become views
 of them, so the routed bytes stay single.
+
+`kernel_config.amd_kernels.fused_ep8_fp8_return` (experimental, target
+layers): the calls in the kernel's 128-row tier return the routed rows as
+MXFP8 (`ExpertParallel(fp8_return=True)`); a context that cannot is built
+without it. `kernel_config.amd_kernels.fused_ep8_fp4_dispatch` (experimental,
+target layers): the calls above the kernel package's bound (DP-group maximum
+rows per rank, the kernel's rows hint) send the routed rows as MXFP4
+(`ExpertParallel(fp4_dispatch=True)`); a context that cannot is built without
+it.
 """
 
 from typing import Any
@@ -141,11 +150,21 @@ def post_load(model, draft: bool) -> None:
         ROUTES.fail("fused_ep8_shared", why)
         shared = False
     first = layers[0]
-    ctx = _context(first, shared)
+    fp8_return = not draft and _option("fused_ep8_fp8_return")
+    fp4_dispatch = not draft and _option("fused_ep8_fp4_dispatch")
+    ctx = _context(first, shared, fp8_return, fp4_dispatch)
+    if fp4_dispatch and isinstance(ctx, str):
+        logger.warning("amd_kernels fused_ep8: no MXFP4 dispatch (%s)", ctx)
+        fp4_dispatch = False
+        ctx = _context(first, shared, fp8_return)
+    if fp8_return and isinstance(ctx, str):
+        logger.warning("amd_kernels fused_ep8: no MXFP8 return (%s)", ctx)
+        fp8_return = False
+        ctx = _context(first, shared, False)
     if shared and isinstance(ctx, str):
         ROUTES.fail("fused_ep8_shared", ctx)
         shared = False
-        ctx = _context(first, False)
+        ctx = _context(first, False, False)
     if isinstance(ctx, str):
         logger.info("amd_kernels fused_ep8: stock path (%s)", ctx)
         if not draft:
@@ -183,16 +202,32 @@ def post_load(model, draft: bool) -> None:
     w = first.akr.routed_and_shared
     ctx.warm_up(first.akr.routed if w is None else w)
     logger.info(
-        "amd_kernels fused_ep8 on %d layers, fused shared expert on %d",
+        "amd_kernels fused_ep8 on %d layers, fused shared expert on %d%s%s",
         len(layers),
         len(routed_and_shared),
+        ", MXFP8 return in the 128-row tier" if fp8_return else "",
+        ", MXFP4 dispatch" if fp4_dispatch else "",
     )
 
 
-def _context(first, shared: bool) -> Any:
+def _option(name: str) -> bool:
+    """The boolean `kernel_config.amd_kernels.<name>` of the current vLLM
+    config (off without one)."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    cfg = get_current_vllm_config_or_none()
+    akr = None if cfg is None else cfg.kernel_config.amd_kernels
+    return akr is not None and getattr(akr, name)
+
+
+def _context(
+    first, shared: bool, fp8_return: bool = False, fp4_dispatch: bool = False
+) -> Any:
     """`moe.prepare_expert_parallel` for the layers' geometry (a collective:
     every rank gets the same answer from the same static arguments); with
-    `shared`, the context whose calls may also run the shared expert."""
+    `shared`, the context whose calls may also run the shared expert; with
+    `fp8_return`, the one whose 128-row-tier calls return MXFP8 rows; with
+    `fp4_dispatch`, the one whose calls above its bound send MXFP4 rows."""
     from amd_kernels.moe import prepare_expert_parallel
 
     from vllm.distributed import get_ep_group
@@ -203,6 +238,8 @@ def _context(first, shared: bool) -> Any:
         first.top_k,
         first.num_local_experts,
         shared,
+        fp8_return,
+        fp4_dispatch,
     )
     if key not in _contexts:
         ep = get_ep_group()
@@ -217,6 +254,8 @@ def _context(first, shared: bool) -> Any:
             experts_per_rank=first.num_local_experts,
             max_tokens=MAX_ROWS,
             shared_expert=shared,
+            **({"fp8_return": True} if fp8_return else {}),
+            **({"fp4_dispatch": True} if fp4_dispatch else {}),
         )
     return _contexts[key]
 

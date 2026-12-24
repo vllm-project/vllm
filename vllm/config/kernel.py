@@ -352,6 +352,24 @@ class AmdKernelsConfig:
     compress ratio; a layer whose bound exceeds the kernel's limit stays on the
     stock indexer."""
 
+    fused_ep8_fp8_return: bool = False
+    """DeepSeek-V4.1 `fused_ep8` route (experimental): the target model's calls
+    in the kernel's 128-row tier (above 512 rows per rank, every rank in it)
+    return the routed experts' rows to their token's rank as MXFP8 (E4M3 with
+    an E8M0 scale per 32 values) instead of BF16: about half the bytes over
+    xGMI, at ~2-2.5% relative RMS error of the MoE output on DeepSeek-V4.1-Flash
+    weights. Off: BF16 returns."""
+
+    fused_ep8_fp4_dispatch: bool = False
+    """DeepSeek-V4.1 `fused_ep8` route (experimental): the target model's calls
+    whose DP-group maximum is above the kernel's bound (amd-kernels
+    `FP4_DISPATCH_HINT`, 160 rows per rank) send the routed experts' input rows
+    to the experts' ranks as MXFP4 (E2M1 with an E8M0 scale per 32 values,
+    quantized from the MXFP8 rows) instead of MXFP8, and the experts' first
+    GEMM runs FP4 x FP4: half the dispatch bytes and GEMM1 MFMA cycles. The
+    fused shared expert keeps the MXFP8 rows; the second GEMM's input stays
+    MXFP8. Off: MXFP8 rows."""
+
     ergo_replicated_vocab_table: bool = False
     """Ergo `ergo_vocab_embed` route: keep the whole fp32 vocabulary table on
     every rank (+7.5 GiB per GPU at TP8) so that the embedding lookup and the

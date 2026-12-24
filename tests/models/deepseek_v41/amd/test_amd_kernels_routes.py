@@ -358,6 +358,144 @@ def test_fused_ep8_shared_attach_and_rerun_keep_addresses(monkeypatch):
         assert torch.all(getattr(first, f) == 2)
 
 
+class _EpContext:
+    def __init__(self, kw):
+        self.kw = kw
+        self.warmed = None
+
+    def warm_up(self, w):
+        self.warmed = w
+
+
+@pytest.fixture
+def ep_entry(monkeypatch):
+    """`moe.prepare_expert_parallel` as a stub that records its options and
+    declines the ones in `decline`; one EP rank of 8 and no shared expert (its
+    attach needs real MoE blocks)."""
+    import vllm.distributed
+
+    calls: list[dict] = []
+    decline: set[str] = set()
+
+    def prepare(rank, world, group, device, **kw):
+        calls.append(kw)
+        if any(kw.get(option) for option in decline):
+            return "expert_parallel: declined"
+        return _EpContext(kw)
+
+    moe = types.ModuleType("amd_kernels.moe")
+    moe.prepare_expert_parallel = prepare
+    monkeypatch.setitem(sys.modules, "amd_kernels", types.ModuleType("amd_kernels"))
+    monkeypatch.setitem(sys.modules, "amd_kernels.moe", moe)
+    monkeypatch.setattr(
+        vllm.distributed,
+        "get_ep_group",
+        lambda: types.SimpleNamespace(rank_in_group=0, world_size=8, cpu_group=None),
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        akr_experts, "_weights", lambda experts, shared=None: experts.prefix
+    )
+    monkeypatch.setattr(amd_kernels_routes, "available", lambda: True)
+    akr_experts._contexts.clear()
+    yield calls, decline
+    akr_experts._contexts.clear()
+    ROUTES.reset()
+
+
+def _fused_ep8_load(draft=False, **options):
+    """`akr_experts.post_load` on two MegaMoE layers under these
+    `amd_kernels` options; returns the layers."""
+    from vllm.models.deepseek_v4.amd.mega_moe import DeepseekV4AiterMegaMoEExperts
+
+    layers = []
+    for i in range(2):
+        e = DeepseekV4AiterMegaMoEExperts.__new__(DeepseekV4AiterMegaMoEExperts)
+        torch.nn.Module.__init__(e)
+        for k, v in dict(
+            _capacities=[1024],
+            fuse_shared_expert=False,
+            swiglu_limit=akr_routes.SWIGLU_LIMIT,
+            prefix=f"model.layers.{i}.ffn.experts",
+            hidden_size=H,
+            intermediate_size=2304,
+            top_k=6,
+            num_local_experts=49,
+            ep_size=8,
+        ).items():
+            object.__setattr__(e, k, v)
+        layers.append(e)
+    akr = AmdKernelsConfig(disabled_routes=["fused_ep8_shared"], **options)
+    ROUTES.reset()
+    with set_current_vllm_config(
+        VllmConfig(kernel_config=KernelConfig(amd_kernels=akr))
+    ):
+        ROUTES.routes()
+        akr_experts.post_load(torch.nn.ModuleList(layers), draft=draft)
+    return layers
+
+
+_OPTIONS = ("fp8_return", "fp4_dispatch")
+
+
+def _asked(call):
+    return tuple(o for o in _OPTIONS if call.get(o))
+
+
+def test_fused_ep8_options_reach_the_target_context(ep_entry, caplog_vllm):
+    calls, _ = ep_entry
+    layers = _fused_ep8_load()
+    assert [_asked(c) for c in calls] == [()]
+    assert layers[0].akr.ep.warmed == "model.layers.0.ffn.experts"
+    calls.clear()
+    akr_experts._contexts.clear()
+    layers = _fused_ep8_load(fused_ep8_fp8_return=True, fused_ep8_fp4_dispatch=True)
+    assert [_asked(c) for c in calls] == [("fp8_return", "fp4_dispatch")]
+    assert all(e.akr.ep is layers[0].akr.ep for e in layers)
+    assert "MXFP8 return in the 128-row tier, MXFP4 dispatch" in caplog_vllm.text
+
+
+def test_fused_ep8_options_skip_the_draft(ep_entry):
+    calls, _ = ep_entry
+    _fused_ep8_load(
+        draft=True, fused_ep8_fp8_return=True, fused_ep8_fp4_dispatch=True
+    )
+    assert [_asked(c) for c in calls] == [()]
+
+
+def test_fused_ep8_declined_options_fall_back(ep_entry):
+    """A context the package declines is rebuilt without the option, and the
+    route stays on."""
+    calls, decline = ep_entry
+    decline.add("fp4_dispatch")
+    layers = _fused_ep8_load(fused_ep8_fp8_return=True, fused_ep8_fp4_dispatch=True)
+    assert [_asked(c) for c in calls] == [
+        ("fp8_return", "fp4_dispatch"),
+        ("fp8_return",),
+    ]
+    assert _asked(layers[0].akr.ep.kw) == ("fp8_return",)
+    assert ROUTES.on("fused_ep8")
+
+
+def test_fused_ep8_options_in_the_cli_and_compile_factors():
+    import json
+
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    options = {o: True for o in ("fused_ep8_fp8_return", "fused_ep8_fp4_dispatch")}
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        ["--kernel-config", json.dumps({"amd_kernels": options})]
+    )
+    kc = args.kernel_config
+    kc = KernelConfig(**kc) if isinstance(kc, dict) else kc
+    assert all(getattr(kc.amd_kernels, o) for o in options)
+    off = AmdKernelsConfig().compile_factors()
+    for o in options:
+        assert AmdKernelsConfig(**{o: True}).compile_factors() != off
+
+
 # ---------------------------------------------------------------- GPU
 
 
