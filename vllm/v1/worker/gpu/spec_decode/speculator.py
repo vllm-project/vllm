@@ -525,7 +525,11 @@ class DraftModelSpeculator(BaseSpeculator):
             query_start_loc_np[: num_reqs + 1]
         )
         query_start_loc_cpu[num_reqs:] = query_start_loc_cpu[num_reqs]
-        max_query_len = int((query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]).max())
+        # Adaptive verification distributes drafts unevenly on the GPU.
+        # A varlen graph's bound covers rows longer than the CPU estimate.
+        max_query_len = batch_desc.max_query_len or int(
+            (query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]).max()
+        )
         block_tables = [
             x[:num_reqs_padded] for x in self.block_tables.input_block_tables
         ]

@@ -9,8 +9,9 @@ import torch
 
 from tests.utils import multi_gpu_only, single_gpu_only
 from vllm import SamplingParams
-from vllm.config import CompilationConfig, VllmConfig, replace
+from vllm.config import CompilationConfig, CUDAGraphMode, VllmConfig, replace
 from vllm.engine.arg_utils import EngineArgs
+from vllm.forward_context import get_forward_context
 
 from ..utils import (
     compute_acceptance_len,
@@ -156,6 +157,62 @@ def _acceptance_estimator_state(worker) -> dict[str, list]:
     }
     state["confidence"] = speculator.draft_token_confidence_probs.cpu().tolist()
     return state
+
+
+@single_gpu_only
+def test_standalone_draft_replays_adaptive_prefill(vllm_runner, monkeypatch):
+    """Only fresh prompts should reach the piecewise draft forward."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
+    model = "Qwen/Qwen2.5-0.5B-Instruct"
+    with vllm_runner(
+        model,
+        max_model_len=256,
+        max_num_seqs=2,
+        max_num_batched_tokens=256,
+        disable_log_stats=False,
+        gpu_memory_utilization=0.5,
+        attention_backend="TRITON_ATTN",
+        compilation_config=dict(
+            cudagraph_mode="FULL_AND_PIECEWISE",
+            prefill_cudagraph_capture_token_sizes=[8],
+            max_decode_cudagraph_capture_requests=2,
+        ),
+        speculative_config=dict(
+            method="draft_model",
+            model=model,
+            attention_backend="TRITON_ATTN",
+            num_speculative_tokens=2,
+            draft_sample_method="greedy",
+            enable_adaptive_verification=True,
+        ),
+    ) as runner:
+
+        def limit_verification(worker):
+            # Two requests share one draft slot, so decode lengths differ.
+            worker.model_runner.adaptive_verification.set_cost_curves(
+                [(1, 1.0)], [(3, 1.0), (4, 100.0)]
+            )
+
+        runner.collective_rpc(limit_verification)
+        modes = []
+
+        def record_mode(module, args):
+            modes.append(get_forward_context().cudagraph_runtime_mode)
+
+        # Expanded lengths 3 and 4 fit the decode graph, but these are prompts.
+        prompts = [{"prompt_token_ids": ids} for ids in ([10, 11], [12, 13, 14])]
+        draft = runner.collective_rpc("get_draft_model")[0]
+        with draft.register_forward_pre_hook(record_mode):
+            outputs = runner.get_llm().generate(
+                prompts, SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+            )
+        del draft
+        assert compute_acceptance_rate(runner.get_llm().get_metrics()) > 0
+
+    assert [len(out.outputs[0].token_ids) for out in outputs] == [8, 8]
+    # FULL graph replays bypass Python hooks.
+    assert modes == [CUDAGraphMode.PIECEWISE]
 
 
 @single_gpu_only

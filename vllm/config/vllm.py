@@ -891,7 +891,7 @@ class VllmConfig:
         )
 
     def get_varlen_decode_cudagraph_token_sizes(
-        self, decode_query_len: int
+        self, decode_query_len: int, *, max_capture_tokens: int | None = None
     ) -> list[int]:
         """Token counts of the FULL decode graphs for adaptive verification,
         whose decode batches mix query lengths up to `decode_query_len`: the
@@ -905,6 +905,8 @@ class VllmConfig:
             self.compilation_config.max_decode_cudagraph_capture_tokens
             or max_requests * decode_query_len,
         )
+        if max_capture_tokens is not None:
+            max_tokens = min(max_tokens, max_capture_tokens)
         return validate_cudagraph_capture_grid(
             current_platform.get_varlen_decode_cudagraph_capture_grid(
                 max_tokens, self.performance_mode == "interactivity"
