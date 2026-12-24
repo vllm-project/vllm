@@ -923,6 +923,12 @@ def _force_b12x_w4a16(monkeypatch, humming: bool = True) -> None:
             name,
             classmethod(lambda cls, *args, **kwargs: humming_result),
         )
+    # The real one imports humming, which e.g. ROCm images do not have.
+    monkeypatch.setattr(
+        HummingNvFp4LinearKernel,
+        "executed_activation_key",
+        classmethod(lambda cls, activation_quant_key: activation_quant_key),
+    )
 
 
 def test_forced_b12x_w4a16_falls_back_for_unaligned_layer(monkeypatch) -> None:
@@ -939,6 +945,19 @@ def test_forced_b12x_w4a16_falls_back_for_unaligned_layer(monkeypatch) -> None:
 
     assert isinstance(aligned, B12xNvFp4W4A16LinearKernel)
     assert isinstance(unaligned, HummingNvFp4LinearKernel)
+
+
+def test_forced_b12x_w4a16_falls_back_for_unaligned_out_features(
+    monkeypatch,
+) -> None:
+    """b12x's A16 GEMM also needs out_features % 8 == 0."""
+    _force_b12x_w4a16(monkeypatch)
+
+    kernel = init_nvfp4_linear_kernel(
+        activation_quant_key=None, partition_weight_shape=(4096, 1156)
+    )
+
+    assert isinstance(kernel, HummingNvFp4LinearKernel)
 
 
 @pytest.mark.parametrize(
@@ -1017,15 +1036,45 @@ def test_modelopt_nvfp4_passes_shape_and_activation_dtype(monkeypatch) -> None:
     }
 
 
-def test_forced_b12x_w4a16_still_rejects_fp16_with_shape(monkeypatch) -> None:
-    """The shape fallback must not hide a dtype mismatch on the forced backend."""
+def test_online_nvfp4_passes_shape(monkeypatch) -> None:
+    """Online NVFP4 passes the shard shape, merged outputs summed."""
+    from vllm.model_executor.layers.quantization.online import nvfp4
+
+    seen: dict = {}
+    monkeypatch.setattr(
+        nvfp4, "init_nvfp4_linear_kernel", lambda **kwargs: seen.update(kwargs)
+    )
+    monkeypatch.setattr(
+        nvfp4.OnlineLinearBase, "create_weights", lambda *args, **kwargs: None
+    )
+    method = object.__new__(nvfp4.Nvfp4WeightOnlyOnlineLinearMethod)
+
+    method.create_weights(
+        torch.nn.Module(), 4304, [576, 576], 4304, 1152, torch.bfloat16
+    )
+
+    assert seen == {
+        "activation_quant_key": None,
+        "act_dtype": torch.bfloat16,
+        "partition_weight_shape": (4304, 1152),
+    }
+
+
+@pytest.mark.parametrize(
+    "partition_weight_shape", [(4096, 1152), (4304, 1152)], ids=["aligned", "unaligned"]
+)
+def test_forced_b12x_w4a16_still_rejects_fp16_with_shape(
+    monkeypatch, partition_weight_shape
+) -> None:
+    """The shape fallback must not hide a dtype mismatch on the forced backend,
+    also for a shape that would otherwise fall back."""
     _force_b12x_w4a16(monkeypatch)
 
     with pytest.raises(ValueError, match="requires BF16 activations"):
         init_nvfp4_linear_kernel(
             activation_quant_key=None,
             act_dtype=torch.float16,
-            partition_weight_shape=(4096, 1152),
+            partition_weight_shape=partition_weight_shape,
         )
 
 

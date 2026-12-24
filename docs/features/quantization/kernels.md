@@ -78,4 +78,6 @@ kernels:
 - If the backend has no kernel for the type on the platform, the type keeps
   automatic selection and a warning is logged.
 - If the backend has a kernel but it cannot run on the device or implement the
-  layer, startup fails.
+  layer, startup fails. One exception: a ModelOpt or online NVFP4 layer whose
+  shape the backend cannot run (e.g. b12x W4A16 with `in_features % 32 != 0`)
+  falls back to automatic selection for that layer alone, with a warning.

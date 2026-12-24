@@ -1322,6 +1322,7 @@ def init_nvfp4_linear_kernel(
             linear_backend,
             partition_weight_shape,
             "; ".join(failure_reasons),
+            scope="global",
         )
         return init_nvfp4_linear_kernel(
             activation_quant_key=checkpoint_activation_key,
