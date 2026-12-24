@@ -6,6 +6,7 @@ from typing import Any, ClassVar
 
 import numpy.typing as npt
 
+from vllm import envs
 from vllm.logger import init_logger
 
 from .base import (
@@ -85,12 +86,10 @@ class DeepStreamVideoBackendMixin:
         with cls._pool_lock:
             if cls._pool is not None:
                 return cls._pool
-            import os
-
             from nvidia.deepstream_videodecode import DecodePool
 
             if pool_size is None:
-                pool_size = int(os.environ.get("VLLM_MEDIA_LOADING_THREAD_COUNT", 8))
+                pool_size = envs.VLLM_MEDIA_LOADING_THREAD_COUNT
             pool_size = max(1, min(int(pool_size), 16))
             logger.info(
                 "[DeepStream] initializing decode pool with %d workers",
