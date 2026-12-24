@@ -5,8 +5,6 @@
 #include <torch/csrc/stable/library.h>
 #include <torch/headeronly/core/ScalarType.h>
 
-#include <cstdio>
-
 #include "dcp_direct_common.cuh"
 
 namespace {
@@ -15,7 +13,7 @@ using vllm::direct_dcp::check_cuda_launch;
 using vllm::direct_dcp::increment_epoch_kernel;
 using vllm::direct_dcp::multimem_store_16;
 using vllm::direct_dcp::multimem_store_release_system;
-using vllm::direct_dcp::wait_for_epoch;
+using vllm::direct_dcp::PeerWait;
 
 constexpr int kThreads = 256;
 // KV chunks need many blocks in flight to saturate the fabric.
@@ -27,7 +25,7 @@ __global__ void direct_dcp_kv_gather_multimem_kernel(
     const uint4* local_kv, uint4* mc_kv, uint32_t* mc_signal,
     const uint32_t* received_signal, const int64_t* epoch_ptr,
     uint32_t* completion, int64_t world_size, int64_t rank, int64_t slice_bytes,
-    int64_t slot_stride_bytes) {
+    int64_t slot_stride_bytes, PeerWait wait) {
   uint32_t epoch = static_cast<uint32_t>(epoch_ptr[0]);
   int64_t buffer_slot = static_cast<int64_t>(epoch & 1u);
   int64_t item_count = slice_bytes / sizeof(uint4);
@@ -57,14 +55,7 @@ __global__ void direct_dcp_kv_gather_multimem_kernel(
   multimem_store_release_system(mc_signal + buffer_slot * world_size + rank,
                                 epoch);
 
-  for (int64_t source_rank = 0; source_rank < world_size; ++source_rank) {
-    int64_t signal_item = buffer_slot * world_size + source_rank;
-    if (!wait_for_epoch(received_signal + signal_item, epoch)) {
-      printf("direct DCP kv-gather multimem timeout source=%lld epoch=%u\n",
-             static_cast<long long>(source_rank), epoch);
-      asm volatile("trap;");
-    }
-  }
+  wait.wait_all(received_signal, epoch, world_size);
 }
 
 // Materialize the acquired slot into the caller's workspace.
@@ -89,7 +80,8 @@ void direct_dcp_kv_gather(
     torch::stable::Tensor& received_signal, torch::stable::Tensor& completion,
     torch::stable::Tensor& epoch, torch::stable::Tensor& gathered_kv,
     int64_t world_size, int64_t rank, int64_t max_gathered_tokens,
-    int64_t kv_mc_ptr, int64_t signal_mc_ptr) {
+    int64_t kv_mc_ptr, int64_t signal_mc_ptr, int64_t timeout_ns,
+    torch::stable::Tensor& error) {
   using torch::headeronly::ScalarType;
 
   STD_TORCH_CHECK(local_kv.is_cuda(), "local kv must be a CUDA tensor");
@@ -161,6 +153,7 @@ void direct_dcp_kv_gather(
                   "direct DCP kv-gather requires multicast pointers");
 
   const torch::stable::accelerator::DeviceGuard device_guard(device_index);
+  const PeerWait wait(timeout_ns, error, device_index);
   cudaStream_t stream = get_current_cuda_stream();
   increment_epoch_kernel<<<1, 1, 0, stream>>>(
       epoch.mutable_data_ptr<int64_t>());
@@ -177,7 +170,7 @@ void direct_dcp_kv_gather(
           received_signal.const_data_ptr<int32_t>()),
       epoch.const_data_ptr<int64_t>(),
       reinterpret_cast<uint32_t*>(completion.mutable_data_ptr<int32_t>()),
-      world_size, rank, slice_bytes, slot_stride_bytes);
+      world_size, rank, slice_bytes, slot_stride_bytes, wait);
   check_cuda_launch("direct DCP kv-gather");
 
   int64_t gathered_item_count = world_size * item_count;
@@ -200,7 +193,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, direct_dcp_kv_gather_ops) {
       "Tensor! completion, "
       "Tensor! epoch, Tensor! gathered_kv, "
       "int world_size, int rank, int max_gathered_tokens, "
-      "int kv_mc_ptr, int signal_mc_ptr) -> ()");
+      "int kv_mc_ptr, int signal_mc_ptr, "
+      "int timeout_ns, Tensor! error) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, direct_dcp_kv_gather_ops) {

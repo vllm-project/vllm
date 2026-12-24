@@ -20,7 +20,6 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Float16, Float32, Int32, Int64, Uint16, Uint32
-from cutlass._mlir.dialects import llvm
 
 from vllm.cute_utils import recast_val
 from vllm.cute_utils.cvt import bf16x2_to_fp32x2, fp32x2_to_bf16x2
@@ -31,8 +30,6 @@ from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
     VllmCuTeDSLJitKernel,
 )
 
-# Matches kSpinLimit of the CUDA implementation.
-_SPIN_LIMIT = 100_000_000
 # LSE element type, a runtime argument of the push (one compile serves all).
 _LSE_KINDS = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
 _HEAD_DIM = 512
@@ -333,6 +330,8 @@ class DirectDCPA2ACombineKernel(VllmCuTeDSLJitKernel[_CompileKey]):
             num_tokens: Int32,
             max_num_tokens: Int32,
             lse_scale: Float32,
+            timeout_ns: Int64,
+            timeout_error: Int64,
         ):
             cta, _, _ = cute.arch.block_idx()
             num_ctas, _, _ = cute.arch.grid_dim()
@@ -346,16 +345,22 @@ class DirectDCPA2ACombineKernel(VllmCuTeDSLJitKernel[_CompileKey]):
             if warp == Int32(0) and lane < Int32(world_size):
                 signal_addr = received_signal + (slot + Int64(lane)) * Int64(4)
                 expected = Int32(next_epoch)
-                spins = Int32(0)
+                start = cute.arch.globaltimer()
+                reported = False
                 while _ld(Int32, signal_addr, sem="acquire", scope="sys") != expected:
-                    spins += Int32(1)
-                    if spins > Int32(_SPIN_LIMIT):
-                        cute.printf(
-                            "direct DCP A2A timeout source=%d epoch=%d\n",
-                            lane,
-                            expected,
+                    if not reported and cute.arch.globaltimer() - start >= timeout_ns:
+                        # Same sticky (source + 1, epoch) word as CUDA PeerWait.
+                        failure = (Int64(lane + 1) << 32) | (
+                            next_epoch & Int64(0xFFFFFFFF)
                         )
-                        llvm.intr_trap()
+                        cute.arch.atomic_cas(
+                            _ptr(Int64, timeout_error),
+                            cmp=Int64(0),
+                            val=failure,
+                            sem="release",
+                            scope="sys",
+                        )
+                        reported = True
             cute.arch.sync_threads()
 
             token_head = cta * Int32(warps) + warp
@@ -455,6 +460,8 @@ class DirectDCPA2ACombineKernel(VllmCuTeDSLJitKernel[_CompileKey]):
             num_tokens: Int32,
             max_num_tokens: Int32,
             lse_scale: Float32,
+            timeout_ns: Int64,
+            timeout_error: Int64,
             stream,
         ):
             num_token_heads = num_tokens * Int32(heads_per_rank)
@@ -468,6 +475,8 @@ class DirectDCPA2ACombineKernel(VllmCuTeDSLJitKernel[_CompileKey]):
                 num_tokens,
                 max_num_tokens,
                 lse_scale,
+                timeout_ns,
+                timeout_error,
             ).launch(
                 grid=((num_token_heads + Int32(warps - 1)) // Int32(warps), 1, 1),
                 block=(warps * 32, 1, 1),
@@ -492,6 +501,8 @@ class DirectDCPA2ACombineKernel(VllmCuTeDSLJitKernel[_CompileKey]):
             Int32(1),
             Int32(1),
             Float32(1.0),
+            Int64(1),
+            Int64(0),
         )
 
     @kernel_launcher
@@ -507,6 +518,8 @@ class DirectDCPA2ACombineKernel(VllmCuTeDSLJitKernel[_CompileKey]):
         world_size: int,
         max_num_tokens: int,
         lse_scale: float,
+        timeout_ns: int,
+        timeout_error: torch.Tensor,
     ) -> CuTeDSLLaunchSpec[_CompileKey]:
         compile_key = _CompileKey(world_size, combined_output.shape[1])
         return compile_key, (
@@ -519,6 +532,8 @@ class DirectDCPA2ACombineKernel(VllmCuTeDSLJitKernel[_CompileKey]):
             combined_output.shape[0],
             max_num_tokens,
             lse_scale,
+            timeout_ns,
+            timeout_error.data_ptr(),
         )
 
 
@@ -562,6 +577,8 @@ def direct_dcp_a2a_lse_reduce_cutedsl(
     rank: int,
     max_num_tokens: int,
     is_lse_base_on_e: bool,
+    timeout_ns: int,
+    timeout_error: torch.Tensor,
     *,
     counters: torch.Tensor,
 ) -> None:
@@ -626,4 +643,6 @@ def direct_dcp_a2a_lse_reduce_cutedsl(
         world_size=world_size,
         max_num_tokens=max_num_tokens,
         lse_scale=_LOG2_E if is_lse_base_on_e else 1.0,
+        timeout_ns=timeout_ns,
+        timeout_error=timeout_error,
     )

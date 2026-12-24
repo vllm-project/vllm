@@ -161,6 +161,17 @@ The flags below control context-parallel sizing, KV interleaving, and DCP commun
 !!! tip
     Check the `GPU KV cache size` and `Maximum concurrency` lines in the `vllm serve` startup logs (see [Parallelism and Scaling](parallelism_scaling.md)) against a `DCP = 1` baseline to confirm that KV cache capacity increased as expected.
 
+### Direct DCP timeouts
+
+Direct A2A, query gather and KV gather use `--distributed-timeout-seconds`
+(NCCL default 600 s). To allow more time for cold starts, set
+`VLLM_DIRECT_DCP_TIMEOUT_SECONDS` to a positive integer on every rank.
+A timeout logs the operation, waiting rank, missing peer and epoch, then
+terminates the worker. Restart the engine after resolving the stall.
+
+To fall back to collectives, set `VLLM_USE_DIRECT_DCP_A2A=0`,
+`VLLM_USE_DIRECT_DCP_Q_GATHER=0` and `VLLM_USE_DIRECT_DCP_KV_GATHER=0`.
+
 ## Compatibility and limitations
 
 Support depends on the combination of model architecture, attention backend, hardware platform, and KV cache dtype. Verify all four before deploying.

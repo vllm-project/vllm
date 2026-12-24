@@ -120,7 +120,8 @@ steps:
     - pytest -v -s tests/v1/attention
     - >-
       pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py
-      -k 'test_cutedsl_a2a_bit_exact_vs_cuda_op or test_cutedsl_a2a_empty_shards_get_zero_weight'
+      -k 'test_cutedsl_a2a_bit_exact_vs_cuda_op or test_cutedsl_a2a_empty_shards_get_zero_weight
+      or test_direct_dcp_timeout'
   mirror:
     amd:
       label: ":amd: (MI355 DPX) V1 Attention"
