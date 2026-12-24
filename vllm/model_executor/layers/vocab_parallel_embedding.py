@@ -540,7 +540,9 @@ class VocabParallelEmbedding(PluggableLayer):
         # Copy the data. Select chunk corresponding to current shard.
         loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
         copy_weight_(param[: loaded_weight.shape[0]].data, loaded_weight)
-        param[loaded_weight.shape[0] :].data.fill_(0)
+        padding = param[loaded_weight.shape[0] :].data
+        if padding.numel() > 0:
+            padding.fill_(0)
 
     def forward(self, input_):
         """Look up IDs, optionally reducing contributions from vocabulary shards."""
