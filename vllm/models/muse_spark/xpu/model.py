@@ -2,10 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Muse Spark text decoder on XPU: the NVIDIA stack with the XPU MoE experts."""
 
-from collections.abc import Iterable
-
-import torch
-
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
@@ -82,18 +78,6 @@ class MuseSparkForCausalLM(NvidiaMuseSparkForCausalLM):
         CompressedTensorsConfig,
     )
     supported_quantization_description = "auto-round (inc) or compressed-tensors"
-
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        def pinned() -> Iterable[tuple[str, torch.Tensor]]:
-            # The XPU driver binds every pageable source buffer of a
-            # host-to-device copy; staging through the caching host
-            # allocator's pinned blocks loads the checkpoint far faster.
-            for name, weight in weights:
-                if weight.device.type == "cpu":
-                    weight = weight.pin_memory()
-                yield name, weight
-
-        return super().load_weights(pinned())
 
 
 __all__ = ["MuseSparkForCausalLM"]
