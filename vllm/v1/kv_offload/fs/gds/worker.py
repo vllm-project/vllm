@@ -43,6 +43,7 @@ class GDSOffloadingWorker(DirectIOFSWorker):
         self,
         file_mapper: FileMapper,
         blocks_per_file: int,
+        min_file_size: int,
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,
@@ -53,6 +54,7 @@ class GDSOffloadingWorker(DirectIOFSWorker):
         super().__init__(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
+            min_file_size=min_file_size,
             device=device,
             kv_caches=kv_caches,
             root_dir=root_dir,
