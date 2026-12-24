@@ -30,6 +30,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache imp
     EmbeddingCache,
 )
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
+    bypasses_encoder,
     get_encoder_output_width,
 )
 from vllm.distributed.ec_transfer.ec_connector.utils import (
@@ -1139,8 +1140,7 @@ class ECCPUScheduler:
         return (size_bytes + block_size - 1) // block_size
 
     def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
-        # Prompt embeddings bypass the encoder and have no encoder output width.
-        if feature.modality == "prompt_embeds":
+        if bypasses_encoder(self._vllm_config, feature.modality):
             return
 
         mm_hash = feature.identifier
