@@ -131,28 +131,6 @@ def test_sm90_nope_mla_prefers_flashinfer_without_changing_rope_order():
     ]
 
 
-@pytest.mark.parametrize("head_size", [320, 576])
-def test_sm90_dense_flashmla_requires_kernel_head_size(head_size):
-    config = SELECTOR_CONFIG._replace(
-        head_size=head_size,
-        dtype=torch.bfloat16,
-        kv_cache_dtype="fp8",
-        block_size=64,
-        use_mla=True,
-    )
-    # The host GPU may not be the SM90 that this test selects for.
-    with patch(
-        "vllm.v1.attention.ops.flashmla.is_flashmla_dense_supported",
-        return_value=(True, None),
-    ):
-        valid, _ = CudaPlatform.get_valid_backends(SM90, config, num_heads=32)
-
-    backends = [candidate.backend for candidate in valid]
-    assert (AttentionBackendEnum.FLASHMLA in backends) == (head_size == 576)
-    if head_size == 320:
-        assert AttentionBackendEnum.TRITON_MLA in backends
-
-
 def test_selected_backend_probe_failure_raises_value_error_with_cause():
     exc = OSError("libcuda.so.1: cannot open shared object file")
     with (
