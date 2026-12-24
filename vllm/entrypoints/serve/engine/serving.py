@@ -136,7 +136,7 @@ class BaseServing:
     ) -> str | None:
         """Pulls the request id to use from a header, if provided."""
         if raw_request is not None and (
-            (req_id := raw_request.headers.get("X-Request-Id")) is not None
+            (req_id := raw_request.headers.get("X-Request-Id")) and req_id.strip()
         ):
             return req_id
 
