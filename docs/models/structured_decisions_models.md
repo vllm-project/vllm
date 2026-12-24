@@ -172,7 +172,7 @@ the request lists them, a `noul` labels its options `yes` and `no`, and a
 | model | maximum choices on `/v1/systemone` |
 | --- | --- |
 | [Liquid d1-3B](#liquid-d1) | 100 |
-| [Decision 3.0](#decision-30), [Mammoth-1 and Elephant-1](#mammoth-1-and-elephant-1), [Bison-1 and Groundhog-1](#bison-1-and-groundhog-1) | 255 |
+| [Bespoke-Nimble](#bespoke-nimble), [Decision 3.0](#decision-30), [Mammoth-1 and Elephant-1](#mammoth-1-and-elephant-1), [Bison-1 and Groundhog-1](#bison-1-and-groundhog-1) | 255 |
 | [NemotronForDecision](#nemotronfordecision) | 256 |
 | [Kanana-2-v-decide](#kanana-2-v-decide) | 1024 by default, configurable via `decision_max_options` |
 
@@ -523,6 +523,34 @@ Lower precision can tie closely scored options.
   normalized entropy as confidence. A score echoes the criteria in its legend.
 - `/v1/decisions` keeps the OpenAI-style response shapes and confidence,
   with up to 26 choices, 10 score levels, and a probability for predicates.
+
+### Bespoke-Nimble
+
+Bespoke-Nimble checkpoints (`schema_config.json` with
+`"task": "schema_candidate_classification_v2"`) share the Qwen3.5 architecture
+and opt in to their trained JSON-schema decision prompt automatically when
+`schema_config.json` is present in the served model directory.
+
+```bash
+vllm serve <merged-bespoke-nimble-checkpoint> --max-model-len 8193
+```
+
+- All questions in a request are embedded in one shared JSON schema prefix,
+  followed by the requested field name, so prefix caching prefills the state
+  once per request. Prompts up to 26 options use single-letter codes (`A`–`Z`);
+  questions with 27–255 options use the checkpoint's single-token uppercase
+  codebook (`candidate_codes` / `candidate_token_ids`), validated against the
+  tokenizer at startup.
+- Candidate logprobs are scaled by `temperature` from `temperature_config.json`
+  (default `1.0`) before softmax.
+- `/v1/systemone` supports up to 255 choices or score levels, accepts blank
+  states (serialized as JSON), serializes structured instructions and criteria
+  as JSON, defaults undescribed `noul` sides to `"Yes"` / `"No"`, and reports
+  one minus the normalized entropy of the probabilities as `confidence`.
+- `instructions`, non-text media, and `chat_template_kwargs` other than
+  `{"enable_thinking": false}` return 400. Prompts exceeding the checkpoint's
+  `max_length` (8,192 tokens) or `max_model_len - 1` return 400 without
+  truncation.
 
 ### Mammoth-1 and Elephant-1
 

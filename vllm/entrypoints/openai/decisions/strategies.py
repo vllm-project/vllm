@@ -67,7 +67,7 @@ from vllm.utils.async_utils import make_async
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
-from . import knowline, slot_prompt
+from . import knowline, nimble, slot_prompt
 from .kanana_images import kanana_fit_image
 from .question_types import (
     LABELS,
@@ -3119,6 +3119,186 @@ class KnowLineStrategy(ReadStrategy):
         return read
 
 
+class NimbleStrategy(ReadStrategy):
+    """Bespoke-Nimble checkpoints (`schema_candidate_classification_v2`): each
+    question is one read scored at the reply's first token via `logprob_token_ids`
+    using the checkpoint's trained JSON-schema prompt and codebook."""
+
+    question_types: Mapping[str, QuestionType]
+
+    def __init__(self, context: ReadContext):
+        super().__init__(context)
+        renderer = context.online_renderer.renderer
+        self.tokenizer = renderer.get_tokenizer()
+        self._render_prompts = make_async(
+            nimble.render_prompts, executor=renderer._executor
+        )
+        model_config = context.engine_client.model_config
+        contract = nimble.find_contract(model_config)
+        if contract is None:
+            raise ValueError(
+                f"{model_config.model}: missing {nimble.CONTRACT_FILE} for "
+                f"task {nimble.TASK!r}"
+            )
+        self.codes, self.token_ids = nimble.load_codebook(model_config, contract)
+        self.system_prompt = str(
+            contract.get("system_prompt") or nimble.DEFAULT_SYSTEM_PROMPT
+        )
+        self.wide_system_prompt = str(
+            contract.get("wide_system_prompt") or nimble.DEFAULT_WIDE_SYSTEM_PROMPT
+        )
+        nimble.verify_codebook(
+            self.tokenizer,
+            self.codes,
+            self.token_ids,
+            self.system_prompt,
+            self.wide_system_prompt,
+        )
+        self.temperature = nimble.load_temperature(model_config)
+        max_choices = contract.get("max_choices", len(self.codes))
+        if isinstance(max_choices, bool) or not isinstance(max_choices, int):
+            raise ValueError(
+                f"{nimble.CONTRACT_FILE}: max_choices must be an int, "
+                f"got {max_choices!r}"
+            )
+        self.max_options = min(max_choices, len(self.codes))
+        trained_limit = contract.get("max_length")
+        if (
+            trained_limit is not None
+            and not isinstance(trained_limit, bool)
+            and isinstance(trained_limit, int)
+            and trained_limit > 0
+        ):
+            self.max_prompt_tokens = min(trained_limit, model_config.max_model_len - 1)
+            if model_config.max_model_len > trained_limit + 1:
+                logger.warning(
+                    "Nimble checkpoint max_model_len %d exceeds trained context %d; "
+                    "/v1/systemone refuses prompts over %d tokens",
+                    model_config.max_model_len,
+                    trained_limit + 1,
+                    self.max_prompt_tokens,
+                )
+        else:
+            self.max_prompt_tokens = model_config.max_model_len - 1
+        self.question_types = nimble.nimble_question_types()
+        logger.info(
+            "Nimble strategy: max_options=%d, max_prompt_tokens=%d, temperature=%s",
+            self.max_options,
+            self.max_prompt_tokens,
+            self.temperature,
+        )
+
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(
+            max_questions=nimble.MAX_QUESTIONS,
+            max_options=self.max_options,
+            labeled=False,
+        )
+
+    def render_state(self, state: Any) -> str:
+        return nimble.render_state(state)
+
+    @staticmethod
+    def _chunks(candidates: Sequence[int]) -> list[list[int]]:
+        step = MAX_LOGPROB_TOKEN_IDS
+        return [list(candidates[i : i + step]) for i in range(0, len(candidates), step)]
+
+    def num_requests(self, questions: list[Question], joint: bool = False) -> int:
+        return sum(math.ceil(len(q.options) / MAX_LOGPROB_TOKEN_IDS) for q in questions)
+
+    async def read(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: str,
+        *,
+        request_id: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
+    ) -> list[QuestionRead]:
+        kwargs = filter_unset_kwargs(chat_template_kwargs)
+        fixed = kwargs in ({}, {"enable_thinking": False})
+        if instructions or not fixed:
+            raise StructuredDecisionError(
+                "this model reads a fixed prompt, so it takes no instructions "
+                "or chat_template_kwargs"
+            )
+        fields = nimble.build_schema_fields(questions)
+        full_ids, candidate_ids = await self._render_prompts(
+            self.tokenizer,
+            state,
+            fields,
+            codes=self.codes,
+            token_ids=self.token_ids,
+            system_prompt=self.system_prompt,
+            wide_system_prompt=self.wide_system_prompt,
+            max_prompt_tokens=self.max_prompt_tokens,
+        )
+        jobs = [
+            (i, chunk)
+            for i, candidates in enumerate(candidate_ids)
+            for chunk in self._chunks(candidates)
+        ]
+        await self._warm_shared_prefix(
+            full_ids,
+            request_id,
+            lora_request=lora_request,
+            priority=priority,
+            cache_salt=cache_salt,
+            trace_headers=trace_headers,
+            data_parallel_rank=data_parallel_rank,
+        )
+        label_reads = await next_token_label_reads(
+            self.context.engine_client,
+            [tokens_input(list(full_ids[i]), cache_salt=cache_salt) for i, _ in jobs],
+            [
+                SamplingParams(
+                    max_tokens=1,
+                    temperature=0.0,
+                    logprob_token_ids=chunk,
+                    detokenize=False,
+                )
+                for _, chunk in jobs
+            ],
+            request_id,
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            priority=priority,
+            data_parallel_rank=data_parallel_rank,
+        )
+
+        reads: list[QuestionRead] = []
+        for i, question in enumerate(questions):
+            parts = [r for (j, _), r in zip(jobs, label_reads) if j == i]
+            logprobs = [lp for r in parts for lp in r.logprobs]
+            if not any(math.isfinite(lp) for lp in logprobs):
+                raise GenerationError("no finite label logprob")
+            candidates = candidate_ids[i]
+            probs = label_softmax([lp / self.temperature for lp in logprobs])
+            if question.type.name == "noul":
+                # Nimble codes false as A and true as B; vLLM noul is [yes, no].
+                probs.reverse()
+            result = parts[0].result
+            token_ids = result.outputs[0].token_ids
+            reads.append(
+                QuestionRead(
+                    probs=probs,
+                    label_mass=sum(math.exp(lp) for lp in logprobs),
+                    argmax_is_label=bool(token_ids) and token_ids[0] in candidates,
+                    input_tokens=len(result.prompt_token_ids or ()),
+                    output_tokens=len(token_ids),
+                    cached_tokens=result.num_cached_tokens or 0,
+                    cache_write_tokens=result.num_cache_creation_tokens or 0,
+                )
+            )
+        return reads
+
+
 READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Clef2ForJointSchema": ClefFlashStrategy,
     "ClefFlashForJointSchema": ClefFlashStrategy,
@@ -3152,6 +3332,10 @@ def has_knowline_marker(model_config: ModelConfig) -> bool:
     return getattr(hf_config, "knowline_config", None) is not None
 
 
+def has_nimble_marker(model_config: ModelConfig) -> bool:
+    return nimble.has_nimble_marker(model_config)
+
+
 def select_read_strategy(
     model_config: ModelConfig, supported_tasks: Sequence[SupportedTask]
 ) -> type[ReadStrategy]:
@@ -3165,6 +3349,14 @@ def select_read_strategy(
                 f"{sorted(KNOWLINE_ARCHITECTURES)}, not {model_config.architecture}"
             )
         strategy = KnowLineStrategy
+    elif has_nimble_marker(model_config):
+        base = READ_STRATEGIES.get(model_config.architecture)
+        if base is not NextTokenStrategy:
+            raise ValueError(
+                "schema_config.json opts into the Nimble format, which requires "
+                f"a NextTokenStrategy architecture, not {model_config.architecture}"
+            )
+        strategy = NimbleStrategy
     else:
         strategy = READ_STRATEGIES.get(model_config.architecture)
     if strategy is None:
