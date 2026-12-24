@@ -27,7 +27,9 @@ the GEMV reductions differ from the Triton GEMMs' only in their order.
 Adapted from ATOM's V4.1 `attn_pre` (K1), less its mHC seam.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import cast
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -1001,7 +1003,16 @@ def front_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
 
 
 @traced
-def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
+def run_front(
+    c,
+    key,
+    bid,
+    x8_given=False,
+    before_wqkv=None,
+    after_wqkv=None,
+    before_wqb=None,
+    after_wqkv_stage=None,
+):
     """The front's stages on this CTA. `x8_given`: a stage before this one
     (the mono layer's seam norm) publishes X8 / XRDY for every token (no input
     quantization here). `before_wqkv()` runs ahead of the wqkv weights' loads
@@ -1233,6 +1244,8 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
                     regs = rows_loads(c, *xr_k, t1, n1, pred=has_k)
                 stage_wqkv(c, task_k, part_k, kops_k, t0, n, has_k)
     stamp(c, 2)
+    if const_expr(after_wqkv_stage is not None):
+        cast("Callable[[], None]", after_wqkv_stage)()
     late = c.get("after_wqkv_part")  # the caller's work held back from the part
     if const_expr(late is not None):
         late()
@@ -1248,6 +1261,8 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
         for t in range(first_task(bid, QKV0), s, BLOCKS):
             stage_qkv(c, t)
     stamp(c, 3)
+    if const_expr(before_wqb is not None):
+        cast("Callable[[], None]", before_wqb)()
 
     # ---- wq_b: every task's rows of a token tile at a time, the next
     # tile's rows in flight

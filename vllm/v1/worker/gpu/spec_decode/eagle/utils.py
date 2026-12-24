@@ -6,6 +6,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig, replace
 from vllm.config.quantization import QuantSpec
 from vllm.lora.layers.base import BaseLayerWithLoRA
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
 )
@@ -26,11 +27,14 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
     if draft is None or target is None:
         return False
     # A quantized layer registers packed weights (`weight_packed`, `qweight`,
-    # ...) instead of `weight`, so the two copies cannot be compared. Keep the
-    # draft's own copy rather than assuming it matches the target.
+    # ...) instead of `weight`, or stores it in 8 bits or fewer, so the two
+    # copies cannot be compared. Keep the draft's own copy rather than assuming
+    # it matches the target.
     w = getattr(draft, "weight", None)
     target_w = getattr(target, "weight", None)
     if not isinstance(w, torch.Tensor) or not isinstance(target_w, torch.Tensor):
+        return False
+    if w.element_size() < 2 or target_w.element_size() < 2:
         return False
     # torch.equal on GPU allocates a bool mask the size of the input.
     # Use the faster GPU path when there is plenty of headroom;
@@ -49,6 +53,10 @@ def share_target_lm_head(
     """Install the target lm_head, or its quantized copy, on a drafter that
     shares it. Returns the installed head, or None if the drafter keeps its own.
     """
+    if quantization is not None:
+        for module in draft_model.modules():
+            if isinstance(module, LogitsProcessor):
+                module.allow_quantized_head = True
     if quantization is not None and getattr(
         draft_model, "quantizes_own_lm_head", False
     ):

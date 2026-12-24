@@ -55,12 +55,12 @@ educe = "0.6.0"
 enum-as-inner = "0.7.0"
 expect-test = "1.5.1"
 fastokens = { version = "0.3.6", default-features = false }
+foreign-types = "0.3"
 fs-err = "3.3.1"
 futures = "0.3.31"
 half = { version = "2.7.1", features = ["bytemuck"] }
 hex = "0.4.3"
 hf-hub = { version = "0.5.0", default-features = false, features = ["tokio"] }
-hmac = "0.12"
 http-body = "1.0.1"
 http-body-util = "0.1.3"
 hyper = { version = "1.10.1", features = ["http1", "server"] }
@@ -80,12 +80,13 @@ memchr = "2.8"
 memmap2 = "0.9"
 mimalloc = "0.1.52"
 mime = "0.3.17"
-minijinja = { version = "2.24", features = ["unstable_machinery", "json", "builtins", "loader", "loop_controls", "preserve_order", "fuel"] }
-minijinja-contrib = { version = "2.24", features = ["pycompat"] }
+minijinja = { version = "3.1", features = ["serde", "unstable_machinery", "json", "builtins", "loop_controls", "preserve_order", "fuel"] }
+minijinja-contrib = { version = "3.1", features = ["pycompat"] }
 native-tls-vendored = { package = "native-tls", version = "0.2.18", features = ["vendored"] }
 ndarray = { version = "0.17", features = ["serde"] }
 notify = "9"
 openssl = "0.10"
+openssl-sys = "0.9"
 parking_lot = "0.12.5"
 parquet = { version = "59.2.0", default-features = false, features = ["json", "snap", "zstd", "flate2", "flate2-rust_backend", "lz4", "brotli"] }
 paste = "1.0.15"
@@ -112,13 +113,12 @@ rustix = "1.1.4"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde-json-fmt = "0.1.0"
 serde_default = "0.2.0"
-serde_json = { version = "1.0.145", features = ["preserve_order"] }
+serde_json = { version = "1.0.145", features = ["float_roundtrip", "preserve_order"] }
 serde_path_to_error = "0.1.20"
 serde_repr = "0.1.20"
 serde_tuple = "1.1.3"
 serde_with = "3.21.0"
 serial_test = "3.2.0"
-sha2 = "0.10.9"
 smallvec = "1.15.1"
 socket2 = "0.6.3"
 strum = { version = "0.27.2", features = ["derive"] }
@@ -133,7 +133,7 @@ tiktoken-rs = "0.9.1"
 time = { version = "0.3.47", features = ["formatting", "local-offset", "macros"] }
 tls-listener = { version = "0.11.2", default-features = false, features = ["openssl", "tokio-net", "axum"] }
 tokenizers = "0.22.0"
-tokio = { version = "1.47.1", features = [
+tokio = { version = "1.55.0", features = [
     "macros",
     "net",
     "rt-multi-thread",
@@ -148,6 +148,7 @@ tonic-build = "0.14.6"
 tonic-health = "0.14.6"
 tonic-prost = "0.14.6"
 tonic-prost-build = "0.14.6"
+tonic-types = "0.14.6"
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.6.8", features = [
     "cors",
