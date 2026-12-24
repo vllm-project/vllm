@@ -97,10 +97,8 @@ class MiMoMultiTokenPredictor(nn.Module):
         self.mtp_start_layer_idx = config.num_hidden_layers
         self.num_mtp_layers = config.num_nextn_predict_layers
 
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-        )
+        # load_eagle_model installs the target embedding after loading the draft.
+        self.embed_tokens: VocabParallelEmbedding | None = None
 
         self.mtp_layers = torch.nn.ModuleDict(
             {
@@ -121,6 +119,7 @@ class MiMoMultiTokenPredictor(nn.Module):
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        assert self.embed_tokens is not None, "target embedding must be bound"
         return self.embed_tokens(input_ids)
 
     def forward(
@@ -132,7 +131,7 @@ class MiMoMultiTokenPredictor(nn.Module):
         spec_step_idx: int = 0,
     ) -> torch.Tensor:
         if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
+            inputs_embeds = self.embed_input_ids(input_ids)
         return self.mtp_layers[str(self.mtp_start_layer_idx + spec_step_idx)](
             inputs_embeds,
             positions,
@@ -158,11 +157,7 @@ class MiMoMTP(nn.Module):
         self.model = MiMoMultiTokenPredictor(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        self.lm_head = ParallelLMHead(
-            self.config.vocab_size,
-            self.config.hidden_size,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        self.lm_head: ParallelLMHead | None = None
         # Checkpoint stores MTP layers 0-indexed and without the `mtp_block`
         # wrapper around the transformer block; remap onto the offset index.
         start = self.config.num_hidden_layers
@@ -209,15 +204,16 @@ class MiMoMTP(nn.Module):
         hidden_states: torch.Tensor,
         spec_step_idx: int = 0,
     ) -> torch.Tensor | None:
+        assert self.lm_head is not None, "target output head must be bound"
         return self.model.compute_logits(hidden_states, self.lm_head, spec_step_idx)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # The checkpoint carries the full model; keep only the MTP layers and
-        # the shared embedding/head.
-        def mtp_weights():
-            for name, weight in weights:
-                if "mtp_layers" in name or "embed_tokens" in name or "lm_head" in name:
-                    yield name, weight
-
-        loader = AutoWeightsLoader(self)
-        return loader.load_weights(mtp_weights(), mapper=self.hf_to_vllm_mapper)
+        # Shared vocabulary parameters belong to the target, including on reload.
+        mtp_weights = (
+            (name, weight)
+            for name, weight in weights
+            if name.startswith("model.mtp_layers.")
+        )
+        return AutoWeightsLoader(self).load_weights(
+            mtp_weights, mapper=self.hf_to_vllm_mapper
+        )
