@@ -2331,7 +2331,7 @@ mod tests {
             AssistantContentBlock::ToolCall(crate::AssistantToolCall {
                 id: "call_1".to_string(),
                 name: "simulate".to_string(),
-                arguments: r#"{"dt": 1e-05, "count": 6.02e+23, "scale": 300000000.0, "steps": 3, "tie": 1.0000076293945312, "grid": [1.0, {"eps": 1e-08, "name": "it's"}]}"#.to_string(),
+                arguments: r#"{"dt": 1e-05, "count": 6.02e+23, "scale": 300000000.0, "steps": 3, "tie": 1.0000076293945312, "mass": 9.109e-31, "grid": [1.0, {"eps": 1e-08, "name": "it's"}]}"#.to_string(),
             }),
         ])]);
 
@@ -2349,6 +2349,7 @@ mod tests {
             scale: 300000000.0 / 300000000.0 / 300000000.0
             steps: 3 / 3 / 3
             tie: 1.0000076293945312 / 1.0000076293945312 / 1.0000076293945312
+            mass: 9.109e-31 / 9.109e-31 / 9.109e-31
             grid: [1.0, {'eps': 1e-08, 'name': "it's"}] / [1.0, {'eps': 1e-08, 'name': "it's"}] / [1.0, {"eps": 1e-08, "name": "it's"}]
         "#]].assert_eq(&rendered);
     }
