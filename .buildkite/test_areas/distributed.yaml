@@ -711,6 +711,7 @@ steps:
   - vllm/config/speculative.py
   - vllm/config/attention.py
   - vllm/models/qwen3_5/nvidia/
+  - vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
   - tests/models/qwen3_5/test_cuda_sequence_parallel.py
   - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
   - tests/models/hy_v4/test_shardq_sinks.py
@@ -718,7 +719,7 @@ steps:
   commands:
   - >-
     pytest -v -s
-    tests/models/qwen3_5/test_cuda_sequence_parallel.py::test_fp8_sp_projections
+    tests/models/qwen3_5/test_cuda_sequence_parallel.py
     tests/models/deepseek_v32/test_shardq_sequence_parallel.py
     tests/models/hy_v4/test_shardq_sinks.py
     tests/models/hy_v4/test_sequence_parallel.py

@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for dense Qwen3.5 sequence parallelism (`VLLM_RESIDUAL_SP_MIN_TOKENS`)."""
 
-from operator import attrgetter
+from datetime import timedelta
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from tests.models.registry import _HfExamplesInfo
 from tests.models.utils import check_logprobs_close
@@ -14,6 +15,59 @@ from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 from vllm.platforms import current_platform
 
 MODEL_ID = "vllm/Qwen3.5-0.8B-text-only"
+
+
+def _observe_prefill(worker):
+    model = worker.get_model().model
+    worker.prefill_rows = None
+
+    def record_rows(layer, args, kwargs):
+        worker.prefill_rows = (
+            kwargs["hidden_states"].shape[0],
+            kwargs["positions"].shape[-1],
+            kwargs["sp_num_tokens"],
+        )
+        handle.remove()
+
+    handle = model.layers[0].register_forward_pre_hook(record_rows, with_kwargs=True)
+    return model.use_residual_sequence_parallel
+
+
+def _check_sp_agreement(rank: int, rendezvous: str) -> None:
+    from vllm.models.qwen3_5.nvidia.sequence_parallel import (
+        CudaSPFusion,
+        _agree_sp_fusion,
+    )
+
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        both = CudaSPFusion(True, True)
+        for peer in (
+            None,
+            CudaSPFusion(),
+            CudaSPFusion(True),
+            CudaSPFusion(False, True),
+            both,
+        ):
+            local = both if rank == 0 else peer
+            assert _agree_sp_fusion(dist.group.WORLD, local) == peer
+        local = CudaSPFusion(rank == 0, rank == 1)
+        assert _agree_sp_fusion(dist.group.WORLD, local) == CudaSPFusion()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sp_agreement(tmp_path):
+    """An unsupported rank must veto SP or just the unavailable collective."""
+    torch.multiprocessing.spawn(
+        _check_sp_agreement, args=((tmp_path / "store").as_uri(),), nprocs=2
+    )
 
 
 @pytest.mark.skipif(
@@ -42,6 +96,7 @@ def test_cuda_tp_sp_generation(
         "Hello, my name is Alice",
         "Summarize: " + "The quick brown fox jumps over the lazy dog. " * repeats,
     ]
+    capture_sizes = [1, 2, 4, 8]
     outputs = []
     for min_tokens in ("0", "1"):
         monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", min_tokens)
@@ -58,22 +113,26 @@ def test_cuda_tp_sp_generation(
             compilation_config=CompilationConfig(
                 mode=CompilationMode.NONE,
                 cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
-                cudagraph_capture_sizes=[1, 2, 4, 8],
+                cudagraph_capture_sizes=capture_sizes,
             ),
             tensor_parallel_size=2,
             distributed_executor_backend="mp",
         ) as llm:
-            enabled = llm.apply_model(
-                attrgetter("model.use_residual_sequence_parallel")
-            )
             expect_sp = min_tokens == "1" and (
                 not fp8 or current_platform.is_device_capability(90)
             )
-            assert enabled == [expect_sp] * 2
-            # With one output token, this request ends on its prefill forward.
-            llm.generate_greedy_logprobs([prompts[1]], max_tokens=1, num_logprobs=1)
-            prefill_tokens = llm.apply_model(attrgetter("model.residual_sp_num_tokens"))
-            assert [n is not None for n in prefill_tokens] == [expect_sp] * 2
+            for long_prefill in (True, False, True):
+                enabled = llm.collective_rpc(_observe_prefill)
+                assert enabled == [expect_sp] * 2
+                prompt = prompts[1] if long_prefill else prompts[0]
+                llm.generate_greedy_logprobs([prompt], max_tokens=1, num_logprobs=1)
+                rows = llm.collective_rpc(lambda worker: worker.prefill_rows)
+                assert len(rows) == 2
+                active = expect_sp and long_prefill
+                for local, total, sp_tokens in rows:
+                    assert (total > max(capture_sizes)) == long_prefill
+                    assert local == ((total + 1) // 2 if active else total)
+                    assert sp_tokens == (total if active else None)
             outputs.append(
                 llm.generate_greedy_logprobs(prompts, max_tokens=8, num_logprobs=5)
             )
@@ -139,6 +198,13 @@ def _check_fp8_projections(rank: int, rendezvous: str) -> None:
                         layer.quant_method.process_weights_after_loading(layer)
                         x = torch.randn(4096 if column else rows, 2048)
                     if column:
+                        # Make a swapped or reused peer scale visible in the output.
+                        if rank == 0:
+                            x.mul_(0.25)
+                        assert fp8_ag_gemm(layer, x[:32], 63) is None
+                        short = ag_gemm(layer, x[:32], 63, True)
+                        plain = ag_gemm(layer, x[:32], 63, False)
+                        outputs.append((short, plain, column))
                         want = ag_gemm(layer, x, rows, False)
                         got = fp8_ag_gemm(layer, x, rows)
                     else:

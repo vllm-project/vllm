@@ -169,11 +169,11 @@ def _fused_gdn_gated_rms_norm_quant(
     *,
     x: torch.Tensor,
     out: torch.Tensor,
-    out_proj: LinearBase,
+    out_proj: LinearBase | None,
     **kwargs,
 ) -> torch.Tensor | QuantizedActivation:
     """GDN gated norm, quantized for out_proj when it takes static FP8."""
-    if get_input_quant_key(out_proj) != kFp8StaticTensorSym:
+    if out_proj is None or get_input_quant_key(out_proj) != kFp8StaticTensorSym:
         fused_gdn_gated_rms_norm(x=x, out=out, **kwargs)
         return out
     scale = out_proj.input_scale
@@ -646,6 +646,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin, ResidualSPModelMixin):
         layer_idx: int,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        *,
+        residual_sp_active: bool = False,
     ) -> list[torch.Tensor]:
         if residual is None and layer_idx in self.aux_hidden_state_layers:
             # The layer-0 capture aliases the embeddings, which become the
@@ -655,7 +657,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin, ResidualSPModelMixin):
         if (
             residual is not None
             and self.mlp_output_is_partial
-            and self.residual_sp_num_tokens is None
+            and not residual_sp_active
             and layer_idx in self.aux_hidden_state_layers
         ):
             # hidden_states is an un-reduced TP partial; the aux capture needs
@@ -684,8 +686,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin, ResidualSPModelMixin):
             residual = intermediate_tensors["residual"]
 
         full_num_tokens = positions.shape[-1]
-        self._update_residual_sp(full_num_tokens)
-        residual_sp_active = self.residual_sp_num_tokens is not None
+        residual_sp_active = self._is_residual_sp_active(full_num_tokens)
         use_sequence_parallel = self.use_sequence_parallel or residual_sp_active
         if use_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sequence_parallel_chunk(hidden_states)
@@ -699,10 +700,14 @@ class Qwen3_5Model(nn.Module, EagleModelMixin, ResidualSPModelMixin):
                 positions=positions,
                 hidden_states=hidden_states,
                 residual=residual,
-                sp_num_tokens=self.residual_sp_num_tokens,
+                sp_num_tokens=full_num_tokens if residual_sp_active else None,
             )
             self._maybe_add_hidden_state(
-                aux_hidden_states, layer_idx + 1, hidden_states, residual
+                aux_hidden_states,
+                layer_idx + 1,
+                hidden_states,
+                residual,
+                residual_sp_active=residual_sp_active,
             )
 
         if not get_pp_group().is_last_rank:
