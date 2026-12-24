@@ -326,7 +326,8 @@ class TokenIDScanner:
         anchor binds to the *rightmost* available occurrence of its
         text.  This prevents earlier literal lookalikes (e.g. a user
         mentioning `<tool_call>` in prose) from stealing the position
-        of a real special-token anchor that appears later.
+        of a real special-token anchor that appears later.  Lookalikes
+        that the ordinary tokens spell after the anchor are skipped.
 
         If the same anchor text appears multiple times as real special
         tokens (not prose), the rightmost-first binding could misalign.
@@ -349,14 +350,25 @@ class TokenIDScanner:
                 count_groups[group_idx] += item.token_count
 
         # Resolve positions right-to-left: each anchor gets the
-        # rightmost occurrence that is still before the next anchor.
+        # rightmost occurrence that is still before the next anchor and
+        # is not spelled by the ordinary tokens in between.
         positions: list[int] = [-1] * len(anchors)
         search_end = len(delta_text)
+        text_after = ""
         for i in range(len(anchors) - 1, -1, -1):
-            pos = delta_text.rfind(anchors[i].text, 0, search_end)
+            text = anchors[i].text
+            text_after = "".join(token_groups[i + 1]) + text_after
+            pos = delta_text.rfind(text, 0, search_end)
+            for _ in range(text_after.count(text) if text else 0):
+                # A lookalike may be held back, so keep the last match.
+                prev = delta_text.rfind(text, 0, pos) if pos > 0 else -1
+                if prev < 0:
+                    break
+                pos = prev
             if pos >= 0:
                 positions[i] = pos
                 search_end = pos
+                text_after = ""
 
         # Build results left-to-right using the resolved positions.
         new_results: list[LexerInput] = []
