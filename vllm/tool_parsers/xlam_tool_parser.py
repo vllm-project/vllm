@@ -397,6 +397,7 @@ class xLAMToolParser(ToolParser):
         }
 
     def _locate_block_end(self, current_text: str) -> None:
+        assert self._block is not None
         close = self._block["close"]
         if close is None:
             return
@@ -408,6 +409,7 @@ class xLAMToolParser(ToolParser):
         self._block["end"] = idx if close == "\n" else idx + len(close)
 
     def _block_region(self, current_text: str) -> str:
+        assert self._block is not None
         end = self._block["json_end"]
         if end is None:
             end = len(current_text)
