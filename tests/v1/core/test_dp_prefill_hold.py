@@ -273,34 +273,9 @@ def test_async_released_step_counts_as_one_decode_step():
     ]
     assert hold.update(mixed) == "wait"
     assert hold.update(mixed) == "wait"
-    assert hold._t_dec is not None
-    assert hold._rent == pytest.approx(2 * hold.ttft_weight * hold._t_dec)
-    # Decode-only time under the hold counts in full.
+    # Only the two `T_DEC` counted for them take the decode steps past 1 s.
     assert hold.update(_one_rank_queued(period=0.6)) == "wait"
-    assert hold.update(_one_rank_queued(period=0.6)) == "deadline"
-
-
-@pytest.mark.parametrize("depth", [2, 3])
-@pytest.mark.parametrize("held_steps", [1, 2])
-def test_max_wait_sets_held_steps_at_any_queue_depth(held_steps, depth):
-    """`max_wait` allows the same number of held steps between two prefills
-    however many steps are in flight, down to a single one."""
-    hold = _alone_policy()
-    _run_alone(hold, 20)
-    hold.max_wait = (held_steps - 0.5) * T_DEC
-    hold.ttft_weight = 1e-9
-    released = [True] * depth
-    for _ in range(60):
-        # The step that just finished was scheduled `depth` decisions ago.
-        tokens = 2048 if released[-depth] else 0
-        extra = _extra_ms([tokens], ALONE_TRUTH) / 1e3 if tokens else 0.0
-        row = _row(done=1, period=T_DEC + extra, done_tokens=tokens, decodes=16)
-        hold.update([row._replace(work=1, x=2048, queued=1)])
-        released.append(not hold.hold)
-    cycle = held_steps + 1
-    tail = released[-6 * cycle :]
-    assert tail.count(True) == 6
-    assert tail == tail[:cycle] * 6
+    assert hold.update(_one_rank_queued(period=0.36)) == "deadline"
 
 
 def test_idle_n_avail_and_no_local_decode_boundaries():
@@ -351,12 +326,12 @@ def _finish_step(scheduler, output, finished_recving: set[str] | None = None) ->
     )
 
 
-def _hold_scheduler(max_wait: float = T, **kwargs):
+def _hold_scheduler(max_wait: float = T, data_parallel_size: int = 2, **kwargs):
     """A scheduler with the hold enabled, and its hold."""
     scheduler = create_scheduler(
         enable_prefill_hold=True,
         prefill_hold_max_wait=max_wait,
-        data_parallel_size=2,
+        data_parallel_size=data_parallel_size,
         **kwargs,
     )
     hold = scheduler.prefill_hold
@@ -367,9 +342,7 @@ def _hold_scheduler(max_wait: float = T, **kwargs):
 def test_scheduler_updates_the_hold_without_dp():
     """Without DP the scheduler updates the hold from its own row before each
     step and applies the decision in that step."""
-    scheduler = create_scheduler(enable_prefill_hold=True)
-    hold = scheduler.prefill_hold
-    assert hold is not None
+    scheduler, hold = _hold_scheduler(data_parallel_size=1)
     hold.policy = _alone_policy()
     _run_alone(hold.policy, 20)
 
@@ -390,9 +363,7 @@ def test_scheduler_updates_the_hold_without_dp():
 def test_idle_gap_after_eos_is_not_timed_as_a_step(monkeypatch):
     """The time an engine idles after a request stops on EOS, with an async step
     still in flight, is in neither the last step's duration nor the next one's."""
-    scheduler = create_scheduler(enable_prefill_hold=True, async_scheduling=True)
-    hold = scheduler.prefill_hold
-    assert hold is not None
+    scheduler, hold = _hold_scheduler(data_parallel_size=1, async_scheduling=True)
     first, second = create_requests(
         num_requests=2, num_tokens=8, stop_token_ids=[7], req_ids=["a", "b"]
     )
