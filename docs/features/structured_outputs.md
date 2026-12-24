@@ -48,6 +48,8 @@ for decode or change backend-internal compilation threads or the fill-bitmask
 pool. CPU detection is best-effort, so tune the override for your workload;
 the automatic setting does not guarantee that CFS throttling is eliminated.
 Lower limits can increase queueing and schema-burst completion latency.
+With the xgrammar backend, schemas already in the grammar cache are not
+recompiled, so this setting mainly affects bursts of new schemas.
 
 ## Online Serving (OpenAI API)
 
