@@ -6,6 +6,7 @@ import itertools
 import math
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -3138,4 +3139,629 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     )
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
+
+
+@requires_qsa_kernels
+def test_qsa_hisparse_stridekv_slots_kernel_matches_reference() -> None:
+    """StrideKV QSA reuse attends frozen historical blocks plus live local tail."""
+    torch.manual_seed(11)
+    page_size, compress_ratio, block_topk, extra_units = 16, 4, 4, 1
+    virtual_topk = block_topk + extra_units
+    num_kv_heads, head_dim, num_pages = 2, 64, 12
+    units_per_page = page_size // compress_ratio
+    device = torch.device("cuda")
+
+    # Device block table indexed by state_row (rows 0..3).
+    device_bt = torch.tensor(
+        [
+            [7, 2, 9, 4],
+            [1, 11, 5, 3],
+            [6, 8, 10, 0],
+            [0, 0, 0, 0],
+        ],
+        device=device,
+        dtype=torch.int32,
+    )
+    # Batch rows: req 0 -> state_row 1 (warm reuse), req 1 -> state_row 0 (cold).
+    state_indices = torch.tensor([1, 0, -1, -1], device=device, dtype=torch.int32)
+    kv_cache = torch.randn(
+        num_pages,
+        page_size,
+        num_kv_heads,
+        2 * head_dim,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    kv_units = kv_cache.view(-1, compress_ratio, num_kv_heads, 2 * head_dim)
+
+    def resolve_units(req_state_rows, logical):
+        pages = device_bt[
+            req_state_rows[:, None], logical.clamp(min=0) // units_per_page
+        ]
+        return torch.where(
+            logical >= 0,
+            pages * units_per_page + logical.clamp(min=0) % units_per_page,
+            -1,
+        ).to(torch.int32)
+
+    def attend(cache, indices, table, requests, query_positions, q, gate):
+        key_cache, value_cache = cache.split(head_dim, dim=-1)
+        return qsa_ops.qsa_sparse_paged_attention(
+            q,
+            key_cache,
+            value_cache,
+            indices,
+            table,
+            requests,
+            use_prefill_config=False,
+            output_gate=gate,
+            positions=query_positions,
+            compress_ratio=compress_ratio,
+        )
+
+    cached_slots = torch.full((4, block_topk + 1), -1, device=device, dtype=torch.int32)
+    cached_visible = torch.zeros(4, device=device, dtype=torch.int32)
+    decode_rows = qsa_hisparse.QSADecodeRows.empty(
+        4, virtual_topk, device, allocate_attended_units=True
+    )
+    assert decode_rows.attended_units is not None
+
+    # Step 0 (Retrieve for req 0 at pos=38 -> seq_len=39, visible_0=9, tail=3).
+    pos_t0 = torch.tensor([38], device=device, dtype=torch.int64)
+    t2r_t0 = torch.tensor([0], device=device, dtype=torch.int32)
+    seq_t0 = torch.tensor([39], device=device, dtype=torch.int32)
+    logical_t0 = torch.tensor([[1, 3, 6, 8, 9]], device=device, dtype=torch.int32)
+    resolved_t0 = resolve_units(torch.tensor([1], device=device), logical_t0)
+    reuse_mask_t0 = torch.tensor([0, 0, 0, 0], device=device, dtype=torch.int32)
+    qsa_hisparse.apply_stridekv_qsa_decode_rows(
+        resolved_units=resolved_t0,
+        positions=pos_t0,
+        token_to_req=t2r_t0,
+        seq_lens=seq_t0,
+        request_state_indices=state_indices,
+        req_reuse_mask=reuse_mask_t0,
+        cached_physical_slots=cached_slots,
+        cached_visible_units=cached_visible,
+        device_block_table=device_bt,
+        attended_units=decode_rows.attended_units[:1],
+        out=decode_rows,
+        block_topk=block_topk,
+        extra_units=extra_units,
+        compress_ratio=compress_ratio,
+        dev_units_per_block=units_per_page,
+        attention_block_stride=units_per_page,
+        num_reqs=1,
+        all_reuse=False,
+    )
+    assert cached_visible[1].item() == 9
+
+    # Step 1 (Mixed Reuse for req 0 at pos=41 -> seq_len=42, visible_cur=10, tail=2;
+    # Cold Retrieve for req 1 at pos=26 -> seq_len=27, visible_cur=6, tail=3;
+    # Row 2 is padding -1).
+    # For req 0, newly sealed unit 9 (tokens 36..39) + open tail unit 10 (tokens 40..41)
+    # must be appended alongside frozen historical blocks [1, 3, 6, 8].
+    pos_t1 = torch.tensor([41, 26, -1], device=device, dtype=torch.int64)
+    t2r_t1 = torch.tensor([0, 1, -1], device=device, dtype=torch.int32)
+    seq_t1 = torch.tensor([42, 27], device=device, dtype=torch.int32)
+    logical_t1 = torch.tensor(
+        [[-1, -1, -1, -1, -1], [0, 2, 4, 5, 6], [-1, -1, -1, -1, -1]],
+        device=device,
+        dtype=torch.int32,
+    )
+    resolved_t1 = resolve_units(torch.tensor([1, 0, 0], device=device), logical_t1)
+    reuse_mask_t1 = torch.tensor([1, 0, 0, 0], device=device, dtype=torch.int32)
+    qsa_hisparse.apply_stridekv_qsa_decode_rows(
+        resolved_units=resolved_t1,
+        positions=pos_t1,
+        token_to_req=t2r_t1,
+        seq_lens=seq_t1,
+        request_state_indices=state_indices,
+        req_reuse_mask=reuse_mask_t1,
+        cached_physical_slots=cached_slots,
+        cached_visible_units=cached_visible,
+        device_block_table=device_bt,
+        attended_units=decode_rows.attended_units[:3],
+        out=decode_rows,
+        block_topk=block_topk,
+        extra_units=extra_units,
+        compress_ratio=compress_ratio,
+        dev_units_per_block=units_per_page,
+        attention_block_stride=units_per_page,
+        num_reqs=2,
+        all_reuse=False,
+    )
+
+    q = torch.randn(3, 8, head_dim, device=device, dtype=torch.bfloat16)
+    gate = torch.randn_like(q)
+    actual = attend(
+        kv_units,
+        decode_rows.block_indices[:3],
+        decode_rows.attended_units[:3],
+        decode_rows.token_to_req[:3],
+        decode_rows.positions[:3],
+        q,
+        gate,
+    )
+    # Exact reference: req 0 attends [1, 3, 6, 8, 9] + open tail of unit 10 (pos=41);
+    # req 1 attends [0, 2, 4, 5, -1] + open tail of unit 6 (pos=26).
+    ref_blocks = torch.tensor(
+        [[1, 3, 6, 8, 9], [0, 2, 4, 5, -1], [-1, -1, -1, -1, -1]],
+        device=device,
+        dtype=torch.int32,
+    )
+    ref_bt = device_bt[state_indices[:2]]
+    expected = attend(kv_cache, ref_blocks, ref_bt, t2r_t1, pos_t1, q, gate)
+    torch.testing.assert_close(actual[:2], expected[:2], rtol=0, atol=0)
+    assert not actual[2].any()
+    # Cold req 1 (state_row=0) must now be snapshotted at visible_cur=6.
+    assert cached_visible[0].item() == 6
+
+
+@requires_qsa_kernels
+def test_qsa_hisparse_stridekv_e2e_eager_halving(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2E A100 BF16 eager test: stride=1 zero-alloc vs stride=2 50% halving."""
+    from transformers import Qwen4ExpConfig
+
+    from vllm import LLM, SamplingParams
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+        HiSparseConnector,
+    )
+    from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
+    from vllm.outputs import RequestOutput
+    from vllm.v1.engine.core_client import InprocClient
+    from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+
+    Qwen4ExpConfig(
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        text_config={
+            **_TINY_QSA_TEXT_CONFIG,
+            "vocab_size": 128,
+            "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "indexed_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "output_gate_type": "sigmoid",
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "hc_lowrank": 28,
+            "mtp_num_hidden_layers": 0,
+        },
+    ).save_pretrained(tmp_path)
+
+    def _run(stride: int, *, staggered: bool = False):
+        llm = LLM(
+            model=str(tmp_path),
+            language_model_only=True,
+            skip_tokenizer_init=True,
+            load_format="dummy",
+            dtype="bfloat16",
+            kv_cache_dtype="bfloat16",
+            attention_config={
+                "hisparse_config": {"retrieve_stride": stride},
+                "indexer_kv_dtype": "bf16",
+            },
+            kv_transfer_config=_HISPARSE_KV_TRANSFER_CONFIG,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            async_scheduling=False,
+            enforce_eager=True,
+            max_model_len=256,
+            max_num_seqs=4,
+            gpu_memory_utilization=0.3,
+            kv_cache_memory_bytes=128 * 1024**2,
+        )
+        try:
+            assert isinstance(llm.llm_engine.engine_core, InprocClient)
+            engine_core: Any = llm.llm_engine.engine_core.engine_core
+            scheduler = engine_core.scheduler
+            coordinator = get_hisparse_coordinator(scheduler.kv_cache_manager)
+            runner = engine_core.model_executor.driver_worker.worker.model_runner
+            qsa_layer = runner.model.language_model.model.layers[1].self_attn
+            indexer = qsa_layer.indexer
+            hisparse_group = qsa_layer.hisparse_cache.runtime.index_group
+            connector = runner.kv_connector.kv_connector
+            assert isinstance(connector, HiSparseConnector)
+            if stride == 1:
+                assert hisparse_group.cached_physical_slots is None
+                assert hisparse_group.cached_visible_units is None
+                assert connector.connector_worker.req_reuse_mask is None
+            else:
+                assert hisparse_group.cached_physical_slots is not None
+
+            before_topk = indexer.decode_topk_calls
+            before_topk_skip = indexer.decode_topk_skipped_calls
+            before_resolve = hisparse_group.decode_resolve_calls
+            before_reuse = hisparse_group.decode_reuse_calls
+
+            sp = SamplingParams(
+                temperature=0, max_tokens=16, ignore_eos=True, detokenize=False
+            )
+            tokens: list[int] | list[list[int]]
+            if not staggered:
+                (out,) = llm.generate({"prompt_token_ids": list(range(1, 33))}, sp)
+                tokens = list(out.outputs[0].token_ids)
+            else:
+                # Request A starts first; Request B enters decode on a Reuse Step.
+                engine = llm.llm_engine
+                engine.add_request(
+                    "req_a", {"prompt_token_ids": list(range(1, 33))}, sp
+                )
+                # Prefill A + 1st decode step of A (global_decode_step becomes 1).
+                engine.step()
+                engine.step()
+                engine.add_request(
+                    "req_b", {"prompt_token_ids": list(range(10, 42))}, sp
+                )
+                finished: dict[str, list[int]] = {}
+                while engine.has_unfinished_requests():
+                    for ro in engine.step():
+                        if ro.finished:
+                            assert isinstance(ro, RequestOutput)
+                            finished[ro.request_id] = list(ro.outputs[0].token_ids)
+                tokens = [finished["req_a"], finished["req_b"]]
+
+            return {
+                "tokens": tokens,
+                "coord_retrieve": coordinator.decode_retrieve_steps,
+                "coord_reuse": coordinator.decode_reuse_steps,
+                "topk_calls": indexer.decode_topk_calls - before_topk,
+                "topk_skipped": indexer.decode_topk_skipped_calls - before_topk_skip,
+                "resolve_calls": hisparse_group.decode_resolve_calls - before_resolve,
+                "reuse_calls": hisparse_group.decode_reuse_calls - before_reuse,
+            }
+        finally:
+            from vllm.distributed.kv_transfer.kv_transfer_state import (
+                ensure_kv_transfer_shutdown,
+            )
+
+            llm.llm_engine.engine_core.shutdown()
+            ensure_kv_transfer_shutdown()
+            del llm
+            cleanup_dist_env_and_memory()
+
+    res_s1 = _run(stride=1)
+    assert len(res_s1["tokens"]) == 16
+    assert res_s1["topk_skipped"] == 0
+    assert res_s1["reuse_calls"] == 0
+    # 16 generated tokens = 1 prefill + 15 decode steps.
+    assert res_s1["topk_calls"] == 15
+    assert res_s1["resolve_calls"] == 15
+
+    res_s2 = _run(stride=2)
+    assert len(res_s2["tokens"]) == 16
+    # Over 15 decode steps at stride=2: steps 0,2,4,6,8,10,12,14 retrieve (8),
+    # steps 1,3,5,7,9,11,13 reuse (7) -> Top-K and swap-in cut in half!
+    assert res_s2["coord_retrieve"] == 8
+    assert res_s2["coord_reuse"] == 7
+    assert res_s2["topk_calls"] == 8
+    assert res_s2["topk_skipped"] == 7
+    assert res_s2["resolve_calls"] == 8
+    assert res_s2["reuse_calls"] == 7
+
+    res_staggered = _run(stride=2, staggered=True)
+    assert len(res_staggered["tokens"][0]) == 16
+    assert len(res_staggered["tokens"][1]) == 16
+    assert res_staggered["topk_skipped"] > 0
+    assert res_staggered["reuse_calls"] > 0
+
+
+@requires_qsa_kernels
+def test_qsa_hisparse_stridekv_cudagraph_parity(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PIECEWISE and FULL_AND_PIECEWISE CUDA Graphs match eager for stride=2."""
+    from transformers import Qwen4ExpConfig
+
+    from vllm import LLM, SamplingParams
+    from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
+    from vllm.utils.torch_utils import set_random_seed
+    from vllm.v1.engine.core_client import InprocClient
+    from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+
+    Qwen4ExpConfig(
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        text_config={
+            **_TINY_QSA_TEXT_CONFIG,
+            "vocab_size": 128,
+            "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "indexed_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "output_gate_type": "sigmoid",
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "hc_lowrank": 28,
+            "mtp_num_hidden_layers": 0,
+        },
+    ).save_pretrained(tmp_path)
+
+    saved_state: dict[str, torch.Tensor] | None = None
+    # Batch of 3 requests forces FULL graph size 4 replay with 1 padded slot.
+    prompts = [
+        {"prompt_token_ids": [(i * 7 + j) % 120 + 1 for j in range(256)]}
+        for i in range(3)
+    ]
+
+    def _run(stride: int, cg_mode: str):
+        nonlocal saved_state
+        set_random_seed(0)
+        enforce_eager = cg_mode == "NONE"
+        cc = (
+            None
+            if enforce_eager
+            else {"cudagraph_mode": cg_mode, "cudagraph_capture_sizes": [1, 2, 4]}
+        )
+        llm = LLM(
+            model=str(tmp_path),
+            language_model_only=True,
+            skip_tokenizer_init=True,
+            load_format="dummy",
+            seed=0,
+            dtype="bfloat16",
+            kv_cache_dtype="bfloat16",
+            attention_config={
+                "hisparse_config": {
+                    "retrieve_stride": stride,
+                    "device_buffer_size": 2052,
+                },
+                "indexer_kv_dtype": "bf16",
+            },
+            kv_transfer_config=_HISPARSE_KV_TRANSFER_CONFIG,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            async_scheduling=False,
+            enforce_eager=enforce_eager,
+            compilation_config=cc,
+            max_model_len=512,
+            max_num_seqs=4,
+            gpu_memory_utilization=0.3,
+            kv_cache_memory_bytes=64 * 1024**2,
+        )
+        try:
+            assert isinstance(llm.llm_engine.engine_core, InprocClient)
+            engine_core: Any = llm.llm_engine.engine_core.engine_core
+            coordinator = get_hisparse_coordinator(
+                engine_core.scheduler.kv_cache_manager
+            )
+            runner = engine_core.model_executor.driver_worker.worker.model_runner
+            if saved_state is None:
+                saved_state = {
+                    k: v.detach().cpu().clone()
+                    for k, v in runner.model.state_dict().items()
+                }
+            else:
+                runner.model.load_state_dict(saved_state)
+            qsa_layer = runner.model.language_model.model.layers[1].self_attn
+            indexer = qsa_layer.indexer
+            hisparse_group = qsa_layer.hisparse_cache.runtime.index_group
+
+            before_topk = indexer.decode_topk_calls
+            before_topk_skip = indexer.decode_topk_skipped_calls
+            before_resolve = hisparse_group.decode_resolve_calls
+            before_reuse = hisparse_group.decode_reuse_calls
+            hisparse_group.swap_stats.zero_()
+
+            sp = SamplingParams(
+                temperature=0, max_tokens=16, ignore_eos=True, detokenize=False
+            )
+            outputs = llm.generate(prompts, sp)
+            tokens = [list(out.outputs[0].token_ids) for out in outputs]
+            torch.accelerator.synchronize()
+            hits, misses = hisparse_group.swap_stats.tolist()
+            return {
+                "resolved_mode": runner.compilation_config.cudagraph_mode.name,
+                "tokens": tokens,
+                "coord_retrieve": coordinator.decode_retrieve_steps,
+                "coord_reuse": coordinator.decode_reuse_steps,
+                "topk_calls": indexer.decode_topk_calls - before_topk,
+                "topk_skipped": indexer.decode_topk_skipped_calls - before_topk_skip,
+                "resolve_calls": hisparse_group.decode_resolve_calls - before_resolve,
+                "reuse_calls": hisparse_group.decode_reuse_calls - before_reuse,
+                "swap_hits": hits,
+                "swap_misses": misses,
+            }
+        finally:
+            from vllm.distributed.kv_transfer.kv_transfer_state import (
+                ensure_kv_transfer_shutdown,
+            )
+
+            llm.llm_engine.engine_core.shutdown()
+            ensure_kv_transfer_shutdown()
+            del llm
+            cleanup_dist_env_and_memory()
+
+    eager_s2 = _run(stride=2, cg_mode="NONE")
+    pw_s2 = _run(stride=2, cg_mode="PIECEWISE")
+    full_s2 = _run(stride=2, cg_mode="FULL_AND_PIECEWISE")
+
+    assert pw_s2["resolved_mode"] == "PIECEWISE"
+    assert full_s2["resolved_mode"] == "FULL_AND_PIECEWISE"
+
+    # Exact greedy token parity across Eager, PIECEWISE, and FULL_AND_PIECEWISE.
+    assert pw_s2["tokens"] == eager_s2["tokens"]
+    assert full_s2["tokens"] == eager_s2["tokens"]
+
+    # PIECEWISE skips Top-K and residency launches on all 7 reuse steps.
+    assert pw_s2["coord_retrieve"] == 8
+    assert pw_s2["coord_reuse"] == 7
+    assert pw_s2["topk_calls"] == 8
+    assert pw_s2["topk_skipped"] == 7
+    assert pw_s2["resolve_calls"] == 8
+    assert pw_s2["reuse_calls"] == 7
+
+    # FULL_AND_PIECEWISE replays FULL decode graphs with 8 retrieve + 7 reuse.
+    assert full_s2["coord_retrieve"] == 8
+    assert full_s2["coord_reuse"] == 7
+
+
+@requires_qsa_kernels
+def test_qsa_hisparse_stridekv_high_pressure_eviction_concurrency(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stress tight hot-buffer and device evictions under FULL_AND_PIECEWISE."""
+    from transformers import Qwen4ExpConfig
+
+    from vllm import LLM, SamplingParams
+    from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
+    from vllm.outputs import RequestOutput
+    from vllm.utils.torch_utils import set_random_seed
+    from vllm.v1.engine.core_client import InprocClient
+    from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+
+    Qwen4ExpConfig(
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        text_config={
+            **_TINY_QSA_TEXT_CONFIG,
+            "vocab_size": 128,
+            "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "indexed_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "output_gate_type": "sigmoid",
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "hc_lowrank": 28,
+            "mtp_num_hidden_layers": 0,
+        },
+    ).save_pretrained(tmp_path)
+
+    # 8 long prompts (> indexer_budget=2048) streamed in staggered waves to force
+    # chunked prefill + active device page eviction + LIFO state_row recycling.
+    prompt_specs = [
+        (f"req_{i}", [(i * 13 + j * 3) % 120 + 1 for j in range(2880 + i * 64)])
+        for i in range(8)
+    ]
+
+    def _run(stride: int):
+        set_random_seed(0)
+        llm = LLM(
+            model=str(tmp_path),
+            language_model_only=True,
+            skip_tokenizer_init=True,
+            load_format="dummy",
+            seed=0,
+            dtype="bfloat16",
+            kv_cache_dtype="bfloat16",
+            attention_config={
+                "hisparse_config": {
+                    "retrieve_stride": stride,
+                    "device_buffer_size": 2052,
+                },
+                "indexer_kv_dtype": "bf16",
+            },
+            kv_transfer_config={
+                "kv_connector": "HiSparseConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {"host_pool_gib": 1 / 8},
+            },
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            async_scheduling=False,
+            enforce_eager=False,
+            compilation_config={
+                "cudagraph_mode": "FULL_AND_PIECEWISE",
+                "cudagraph_capture_sizes": [1, 2, 4, 6],
+            },
+            max_model_len=4096,
+            max_num_seqs=6,
+            max_num_batched_tokens=1024,
+            gpu_memory_utilization=0.3,
+            # Tight GPU KV pool (~64 blocks): forces active device page evictions.
+            kv_cache_memory_bytes=10 * 1024**2,
+        )
+        try:
+            engine = llm.llm_engine
+            assert isinstance(engine.engine_core, InprocClient)
+            engine_core: Any = engine.engine_core.engine_core
+            coordinator = get_hisparse_coordinator(
+                engine_core.scheduler.kv_cache_manager
+            )
+            runner = engine_core.model_executor.driver_worker.worker.model_runner
+            qsa_layer = runner.model.language_model.model.layers[1].self_attn
+            hisparse_group = qsa_layer.hisparse_cache.runtime.index_group
+            hisparse_group.swap_stats.zero_()
+
+            eviction_count = 0
+            orig_unmap = coordinator._unmap_evicted_page
+
+            def _tracked_unmap(request_id: str, page_idx: int) -> None:
+                nonlocal eviction_count
+                eviction_count += 1
+                orig_unmap(request_id, page_idx)
+
+            coordinator._unmap_evicted_page = _tracked_unmap  # type: ignore[method-assign]
+
+            sp = SamplingParams(
+                temperature=0, max_tokens=24, ignore_eos=True, detokenize=False
+            )
+            # Wave 1: admit 4 requests immediately; stream remaining 4 mid-decode.
+            next_idx = 0
+            for _ in range(4):
+                req_id, tok_ids = prompt_specs[next_idx]
+                engine.add_request(req_id, {"prompt_token_ids": tok_ids}, sp)
+                next_idx += 1
+
+            finished: dict[str, list[int]] = {}
+            step = 0
+            while engine.has_unfinished_requests() or next_idx < len(prompt_specs):
+                if next_idx < len(prompt_specs) and step in (12, 17, 22, 27):
+                    req_id, tok_ids = prompt_specs[next_idx]
+                    engine.add_request(req_id, {"prompt_token_ids": tok_ids}, sp)
+                    next_idx += 1
+                for ro in engine.step():
+                    if ro.finished:
+                        assert isinstance(ro, RequestOutput)
+                        finished[ro.request_id] = list(ro.outputs[0].token_ids)
+                step += 1
+
+            torch.accelerator.synchronize()
+            hits, misses = hisparse_group.swap_stats.tolist()
+            return {
+                "finished": finished,
+                "evictions": eviction_count,
+                "writebacks": coordinator.next_transfer_id,
+                "coord_retrieve": coordinator.decode_retrieve_steps,
+                "coord_reuse": coordinator.decode_reuse_steps,
+                "swap_hits": hits,
+                "swap_misses": misses,
+            }
+        finally:
+            from vllm.distributed.kv_transfer.kv_transfer_state import (
+                ensure_kv_transfer_shutdown,
+            )
+
+            llm.llm_engine.engine_core.shutdown()
+            ensure_kv_transfer_shutdown()
+            del llm
+            cleanup_dist_env_and_memory()
+
+    r1 = _run(stride=1)
+    r2 = _run(stride=2)
+
+    assert len(r1["finished"]) == 8 and len(r2["finished"]) == 8
+    assert all(len(toks) == 24 for toks in r1["finished"].values())
+    assert all(len(toks) == 24 for toks in r2["finished"].values())
+    # Verify real device-page evictions and CPU->GPU hot-buffer swap-ins occurred.
+    assert r1["writebacks"] > 0 and r2["writebacks"] > 0
+    assert r1["evictions"] > 0 and r2["evictions"] > 0
+    assert r1["swap_misses"] > 0 and r2["swap_misses"] > 0
+    # stride=2 must execute reuse steps and materially cut GPU residency lookups.
+    assert r2["coord_reuse"] > 0
+    total_r1 = r1["swap_hits"] + r1["swap_misses"]
+    total_r2 = r2["swap_hits"] + r2["swap_misses"]
+    assert total_r2 < total_r1 * 0.75, (
+        f"Expected stride=2 to reduce GPU residency lookups vs stride=1: "
+        f"r1={r1}, r2={r2}"
     )
