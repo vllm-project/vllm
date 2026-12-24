@@ -31,6 +31,9 @@ Then query the endpoint to get the latest metrics from the server:
     ...
     ```
 
+Prometheus requests gzip compression by default, and `/metrics` honors
+`Accept-Encoding: gzip`.
+
 The following metrics are exposed:
 
 ## General Metrics
