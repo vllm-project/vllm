@@ -824,7 +824,7 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
     select what the replicated run selects for them, and the exchange puts
     every row back in token order. Rows compare as sets: the top-k order
     within a row depends on the batch shape."""
-    from vllm.v1.attention.ops.pcp import zigzag_partition
+    from vllm.v1.attention.ops.pcp import segment_token_ids, zigzag_partition
 
     set_random_seed(0)
     # The first request is too short to reach every rank.
@@ -840,9 +840,11 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
     query_start_loc = [0, *itertools.accumulate(new_tokens)]
     q, q_scale, weights, _ = _queries(num_rows)
     hidden = torch.empty(num_rows, 1, device=DEVICE)
-    partition = zigzag_partition(np.array(new_tokens), world)
-    token_ids = partition.token_ids(np.asarray(query_start_loc))
-    counts = partition.token_counts
+    rank_token_ids = [
+        segment_token_ids(segments, np.asarray(query_start_loc))
+        for segments in zigzag_partition(np.array(new_tokens), world)
+    ]
+    token_ids = np.concatenate(rank_token_ids)
 
     def layers(tokens, pool):
         """The three layers over `tokens` (all rows when None)."""
@@ -859,7 +861,7 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
             # What the layers read of this rank's attention PCP batch.
             split = types.SimpleNamespace(
                 num_decode_tokens=0,
-                num_tokens_per_rank=counts.tolist(),
+                num_tokens_per_rank=list(map(len, rank_token_ids)),
                 token_ids=torch.from_numpy(token_ids).to(DEVICE),
             )
             shardq = (split, torch.from_numpy(tokens).to(DEVICE))
@@ -899,9 +901,7 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
 
     ref_pool = torch.empty(num_rows, POOL_BLOCKS, dtype=torch.int32, device=DEVICE)
     ref = layers(None, ref_pool)
-    for rank in range(world):
-        start = counts[:rank].sum()
-        tokens = token_ids[start : start + counts[rank]]
+    for rank, tokens in enumerate(rank_token_ids):
         mine = torch.from_numpy(tokens).to(DEVICE)
         gathered: list[torch.Tensor] = []
 

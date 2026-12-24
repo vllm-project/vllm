@@ -172,7 +172,7 @@ def _run(monkeypatch, cache, batch=None, tokens=None, cand=None, write=False):
 @pytest.mark.parametrize("world", [2, 4])
 def test_shardq_split_matches_replicated(monkeypatch, world):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
-    from vllm.v1.attention.ops.pcp import zigzag_partition
+    from vllm.v1.attention.ops.pcp import segment_token_ids, zigzag_partition
 
     def sets(t):
         return t.sort(dim=-1).values
@@ -185,16 +185,17 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
         _run(monkeypatch, one, cand=ref_cand, write=True),
         _run(monkeypatch, one, cand=ref_cand),
     )
-    partition = zigzag_partition(QUERY_LENS, world)
-    token_ids, counts = partition.token_ids(STARTS), partition.token_counts
-    for rank in range(world):
-        start = counts[:rank].sum()
-        tokens = token_ids[start : start + counts[rank]]
+    rank_token_ids = [
+        segment_token_ids(segments, STARTS)
+        for segments in zigzag_partition(QUERY_LENS, world)
+    ]
+    token_ids = np.concatenate(rank_token_ids)
+    for rank, tokens in enumerate(rank_token_ids):
         mine = torch.from_numpy(tokens).cuda()
         # What the layer reads of this rank's attention PCP batch.
         batch = SimpleNamespace(
             num_decode_tokens=0,
-            num_tokens_per_rank=counts.tolist(),
+            num_tokens_per_rank=list(map(len, rank_token_ids)),
             token_ids=torch.from_numpy(token_ids).cuda(),
         )
         gathered: list[torch.Tensor] = []

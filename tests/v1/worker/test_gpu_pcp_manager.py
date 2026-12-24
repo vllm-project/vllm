@@ -119,7 +119,7 @@ def test_sharded_decode_piecewise_graph_padding(monkeypatch):
     )
     monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
 
-    partition, per_rank_num_tokens = manager._build_batch_layout(
+    segments_by_rank, per_rank_num_tokens = manager._build_batch_layout(
         num_scheduled_tokens=np.ones(3, dtype=np.int32),
         num_computed_tokens=np.full(3, 16, dtype=np.int32),
         is_prefilling=np.zeros(3, dtype=np.bool_),
@@ -129,7 +129,7 @@ def test_sharded_decode_piecewise_graph_padding(monkeypatch):
 
     assert per_rank_num_tokens == [2, 1]
     request_indices = [
-        partition.rank_segments(rank).request_indices.tolist() for rank in range(2)
+        [segment.request_index for segment in segments] for segments in segments_by_rank
     ]
     assert request_indices == [[0, 2], [1]]
     assert torch.equal(manager._hidden_restore_idx, torch.tensor([0, 4, 1]))
@@ -592,11 +592,11 @@ def _rank_request_ids(
     num_reqs = len(req_ids)
     if is_prefilling is None:
         is_prefilling = np.zeros(num_reqs, dtype=np.bool_)
-    partition = manager._partition_queries(
+    segments_by_rank = manager._partition_queries(
         num_scheduled_tokens=np.ones(num_reqs, dtype=np.int32),
         is_prefilling=is_prefilling,
     )
-    return [req_ids[idx] for idx in partition.rank_segments(rank).request_indices]
+    return [req_ids[segment.request_index] for segment in segments_by_rank[rank]]
 
 
 def test_pcp_only_decode_requests_are_round_robin_balanced_each_step():
@@ -672,14 +672,10 @@ def test_prefill_partitioning_is_preserved_with_sharded_decode():
         shard_decode_requests=True,
         dcp_world_size=1,
     )
-    partition = manager._partition_queries(
+    segments_by_rank = manager._partition_queries(
         num_scheduled_tokens=np.array([8, 1, 0, 1], dtype=np.int32),
         is_prefilling=np.array([True, False, False, False]),
     )
-    segments_by_rank = [
-        list(zip(*partition.rank_segments(rank)))
-        for rank in range(manager.pcp_world_size)
-    ]
 
     prefill_tokens = sorted(
         token_idx
@@ -779,8 +775,8 @@ def _rank_rows(
         shard_decode_requests=False,
         dcp_world_size=2,
     )
-    partition = manager._partition_queries(num_scheduled_tokens, is_prefilling)
-    rows = partition.rank_segments(pcp_rank).request_indices
+    segments_by_rank = manager._partition_queries(num_scheduled_tokens, is_prefilling)
+    rows = np.array([segment.request_index for segment in segments_by_rank[pcp_rank]])
     extents = (num_computed_tokens + num_scheduled_tokens)[rows]
     return rows, extents
 
@@ -869,8 +865,10 @@ def test_dcp_replicates_prefills_too_short_to_split(query_len):
             dcp_world_size=2,
         )
         assert manager.replicated_requests(num_scheduled_tokens, is_prefilling)[0]
-        partition = manager._partition_queries(num_scheduled_tokens, is_prefilling)
-        rows = list(zip(*partition.rank_segments(rank)))
+        segments_by_rank = manager._partition_queries(
+            num_scheduled_tokens, is_prefilling
+        )
+        rows = segments_by_rank[rank]
         assert rows == [(0, 0, query_len)]
         rows_per_rank.append(rows)
     assert rows_per_rank[0] == rows_per_rank[1]
@@ -893,8 +891,10 @@ def test_pcp_first_chunk_row_is_never_short(pcp_world_size, query_len):
             shard_decode_requests=False,
             dcp_world_size=pcp_world_size,
         )
-        partition = manager._partition_queries(num_scheduled_tokens, is_prefilling)
-        chunk_lens = partition.rank_segments(rank).lengths.tolist()
+        segments_by_rank = manager._partition_queries(
+            num_scheduled_tokens, is_prefilling
+        )
+        chunk_lens = [segment.length for segment in segments_by_rank[rank]]
         assert chunk_lens, f"rank {rank} got no rows for {query_len=}"
         assert chunk_lens[0] == max(chunk_lens), (
             f"rank {rank} emitted a short first chunk for {query_len=}: {chunk_lens}"
