@@ -5,7 +5,7 @@ meta:
   provider: "Qwen"
   description: "Qwen4 multimodal MoE (35B with 3B active, plus 20B N-gram embeddings and 2B MTP) with a native NVFP4 KV cache, built-in MTP and a 1M-token context window"
   date_added: 2026-12-04
-  date_updated: 2026-12-15
+  date_updated: 2026-12-22
   tasks:
     - multimodal
     - text
@@ -412,10 +412,10 @@ guide: |
   - **RedHatAI NVFP4:** the `redhat_nvfp4` variant quantizes routed experts to
     NVFP4 and other eligible linear layers to FP8. It also enables the native
     NVFP4 QSA K/V cache; DGX Spark uses the nightly image for SM121 support.
-  - **RTX PRO 6000:** add `"draft_lm_head_quantization":"nvfp4"` to
-    `--speculative-config` to speed up decode: MTP drafts with an NVFP4
-    `lm_head` while the target still verifies with its BF16 head, so the
-    output distribution is unchanged.
+  - **RTX PRO 6000 and DGX Spark:** add
+    `"draft_lm_head_quantization":"nvfp4"` to `--speculative-config` to speed
+    up decode: MTP drafts with an NVFP4 `lm_head` while the target still
+    verifies with its BF16 head, so the output distribution is unchanged.
   - **MI350X / MI355X:** both checkpoints serve the routed experts as MXFP4. The
     default command serves the BF16 checkpoint with `--quantization mxfp4`,
     which quantizes them at load; its `--quantization-config` keeps attention
