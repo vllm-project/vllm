@@ -1651,6 +1651,7 @@ class Scheduler(SchedulerInterface):
                     self.kv_cache_manager.num_recyclable_hit_blocks(new_computed_blocks)
                 )
                 reserved_blocks = 0
+                num_decode_step_tokens = self._decode_step_tokens
                 if load_kv_async:
                     # An async load can't be preempted, so its full sequence
                     # must fit beside the other in-flight prefills' reservations.
@@ -1658,6 +1659,9 @@ class Scheduler(SchedulerInterface):
                         self._inflight_prefill_reserved_blocks()
                         + num_recyclable_hit_blocks
                     )
+                elif request.num_output_tokens + 1 >= request.max_tokens:
+                    # The prefill samples the last token: no decode step follows.
+                    num_decode_step_tokens = self.num_lookahead_tokens
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
@@ -1682,7 +1686,7 @@ class Scheduler(SchedulerInterface):
                     or load_kv_async,
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
-                    num_decode_step_tokens=self._decode_step_tokens,
+                    num_decode_step_tokens=num_decode_step_tokens,
                 )
 
                 if new_blocks is None:
