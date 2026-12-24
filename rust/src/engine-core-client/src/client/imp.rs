@@ -751,6 +751,8 @@ mod tests {
     use crate::client::output_channel::output_channel;
     use crate::mock_engine::default_ready_response;
     use crate::protocol::sampling::EngineCoreSamplingParams;
+    use crate::test_utils::{IpcNamespace, decode_add_request, setup_mock_engine};
+    use crate::{EngineCoreClient, EngineCoreClientConfig};
 
     async fn test_inner() -> ClientInner {
         let mut socket = RouterSocket::new();
@@ -838,90 +840,73 @@ mod tests {
         });
     }
 
-    #[test]
-    fn cancelled_explicit_abort_still_follows_add() {
-        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-        let send_runtime = Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
-            let mut router = RouterSocket::new();
-            let endpoint = router.bind("tcp://127.0.0.1:0").await.unwrap();
-            let mut dealer = DealerSocket::new();
-            dealer.connect(&endpoint.to_string()).await.unwrap();
-            dealer.send("ready".into()).await.unwrap();
-            let ready = router.recv().await.unwrap().into_vec();
-            let engine_id = EngineId::from(ready[0].to_vec());
-            let (input_send, _) = router.split();
-            let inner = Arc::new(ClientInner::new(
-                input_send,
-                send_runtime.handle().clone(),
-                "test-model".to_string(),
-                0,
-                false,
-                &[ConnectedEngine {
-                    engine_id: engine_id.clone(),
-                    ready_response: default_ready_response(),
-                }],
-            ));
-            let request_id = "req-explicit-abort".to_string();
-            let (_, output_rx, add_send_guard) = inner
-                .register_request(request_id.clone(), None, None, NonZeroU32::MIN, None)
-                .unwrap();
-            let (abort_tx, _abort_rx) = mpsc::unbounded_channel();
-            let stream =
-                EngineCoreOutputStream::new(request_id.clone(), 0, None, abort_tx, output_rx);
-            let request = EngineCoreRequest {
-                request_id: request_id.clone(),
-                prompt_token_ids: Some(vec![1].into()),
-                sampling_params: Some(EngineCoreSamplingParams::for_test()),
-                ..Default::default()
-            };
+    #[tokio::test]
+    async fn cancelled_explicit_abort_still_follows_add() {
+        let ipc = IpcNamespace::new().unwrap();
+        let config = EngineCoreClientConfig::new_single(ipc.handshake_endpoint())
+            .with_local_input_output_addresses(
+                Some(ipc.input_endpoint()),
+                Some(ipc.output_endpoint()),
+            );
+        let (client, (mut dealer, _push)) = tokio::join!(
+            EngineCoreClient::connect(config),
+            setup_mock_engine(ipc.handshake_endpoint(), EngineId::from_engine_index(0)),
+        );
+        let client = client.unwrap();
 
-            let abortable = inner.abortable_requests(std::slice::from_ref(&request_id)).unwrap();
-            inner.abort_requests_locally([&request_id]);
-            let mut abort = Box::pin(inner.abort_requests_after_add(abortable));
-            assert!(futures::poll!(abort.as_mut()).is_pending());
-            drop(abort);
+        // Pause between registration and the Add send so abort sees a pending request.
+        let request_id = "req-explicit-abort".to_string();
+        let (engine_id, output_rx, add_send_guard) = client
+            .inner
+            .register_request(request_id.clone(), None, None, NonZeroU32::MIN, None)
+            .unwrap();
+        let stream = EngineCoreOutputStream::new(
+            request_id.clone(),
+            0,
+            None,
+            client.abort_tx.clone(),
+            output_rx,
+        );
 
-            let add_inner = Arc::clone(&inner);
-            let add_engine = engine_id.clone();
-            let add = tokio::spawn(async move {
-                add_inner
-                    .send_request_to_engine(&add_engine, request, stream, add_send_guard)
-                    .await
-            });
-            tokio::task::yield_now().await;
-            assert!(!add.is_finished());
-            assert!(timeout(Duration::from_millis(20), dealer.recv()).await.is_err());
+        let mut abort = Box::pin(client.abort(std::slice::from_ref(&request_id)));
+        assert!(futures::poll!(abort.as_mut()).is_pending());
+        drop(abort);
+        assert!(
+            timeout(Duration::from_millis(20), dealer.recv()).await.is_err(),
+            "Abort reached the engine before Add"
+        );
 
-            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-            let send_thread = std::thread::spawn(move || {
-                send_runtime.block_on(async {
-                    let _ = timeout(Duration::from_secs(5), shutdown_rx).await;
-                });
-            });
+        let request = EngineCoreRequest {
+            request_id: request_id.clone(),
+            prompt_token_ids: Some(vec![1].into()),
+            sampling_params: Some(EngineCoreSamplingParams::for_test()),
+            ..Default::default()
+        };
+        let stream = client
+            .inner
+            .send_request_to_engine(&engine_id, request, stream, add_send_guard)
+            .await
+            .unwrap();
 
-            let add_message = timeout(Duration::from_secs(5), dealer.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .into_vec();
-            assert_eq!(add_message[0], EngineCoreRequestType::Add.to_frame());
-            let add_request: EngineCoreRequest = rmp_serde::from_slice(&add_message[1]).unwrap();
-            assert_eq!(add_request.request_id, request_id);
+        let add_message = timeout(Duration::from_secs(5), dealer.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .into_vec();
+        assert_eq!(add_message[0], EngineCoreRequestType::Add.to_frame());
+        assert_eq!(decode_add_request(&add_message).request_id, request_id);
 
-            let abort_message = timeout(Duration::from_secs(5), dealer.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .into_vec();
-            assert_eq!(abort_message[0], EngineCoreRequestType::Abort.to_frame());
-            let aborted_ids: Vec<String> = rmp_serde::from_slice(&abort_message[1]).unwrap();
-            assert_eq!(aborted_ids, vec![request_id]);
+        let abort_message = timeout(Duration::from_secs(5), dealer.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .into_vec();
+        assert_eq!(abort_message[0], EngineCoreRequestType::Abort.to_frame());
+        let aborted_ids: Vec<String> = rmp_serde::from_slice(&abort_message[1]).unwrap();
+        assert_eq!(aborted_ids, vec![request_id]);
 
-            drop(add.await.unwrap().unwrap());
-            shutdown_tx.send(()).unwrap();
-            send_thread.join().unwrap();
-        });
+        drop(stream);
+        client.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
