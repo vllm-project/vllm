@@ -504,7 +504,7 @@ KVConnectorFactory.register_connector(
 )
 
 
-def _range_config(options, policy="range_aware"):
+def _range_config(options, policy="range_aware", speeds=None):
     extra = {
         "connectors": [
             {
@@ -517,6 +517,8 @@ def _range_config(options, policy="range_aware"):
     }
     if policy is not None:
         extra["load_policy"] = policy
+    if speeds is not None:
+        extra["load_speeds"] = speeds
     return create_vllm_config(
         kv_connector="MultiConnector",
         kv_role="kv_both",
@@ -547,8 +549,10 @@ def _range_loads(connector: MultiConnector):
     return loads
 
 
-def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDULER):
-    return MultiConnector(_range_config(options, policy), role, _range_cache())
+def _range_connector(
+    options, policy="range_aware", role=KVConnectorRole.SCHEDULER, speeds=None
+):
+    return MultiConnector(_range_config(options, policy, speeds), role, _range_cache())
 
 
 @pytest.mark.parametrize(
@@ -672,6 +676,80 @@ def test_range_assignments(options, local, adopted, expected):
         assert connector.get_external_cache_hit_sources(request, adopted) == {
             CacheHitSource.DISK: adopted
         }
+
+
+@pytest.mark.parametrize(
+    "options,speeds,local,expected",
+    [
+        # 32 tokens at speed 1 take as long as 96 at speed 3.
+        (
+            [{"endpoint": 96}, {"endpoint": 128}],
+            [1, 3],
+            0,
+            [KVLoadRange(0, 32), KVLoadRange(32, 128)],
+        ),
+        # Only the slow connector has the last 64 tokens.
+        (
+            [{"endpoint": 64}, {"endpoint": 128}],
+            [3, 1],
+            0,
+            [KVLoadRange(0, 64), KVLoadRange(64, 128)],
+        ),
+        # The connector with the shorter hit loads the start, in any order.
+        (
+            [{"endpoint": 128}, {"endpoint": 96}],
+            [1, 1],
+            0,
+            [KVLoadRange(64, 128), KVLoadRange(0, 64)],
+        ),
+        (
+            [{"endpoint": 64}, {"endpoint": 112}, {"endpoint": 128}],
+            [1, 2, 1],
+            0,
+            [KVLoadRange(0, 32), KVLoadRange(32, 96), KVLoadRange(96, 128)],
+        ),
+        (
+            [{"endpoint": 96}, {"endpoint": 160}],
+            [1, 3],
+            32,
+            [KVLoadRange(32, 64), KVLoadRange(64, 160)],
+        ),
+        # The boundary is aligned for both connectors: 64, not 48.
+        (
+            [{"endpoint": 128}, {"endpoint": 128, "alignment": 64}],
+            [2, 3],
+            0,
+            [KVLoadRange(0, 64), KVLoadRange(64, 128)],
+        ),
+        # Less than a block for the slow connector: the fast one loads it all.
+        ([{"endpoint": 128}, {"endpoint": 128}], [1, 20], 0, [0, 128]),
+        ([{"endpoint": 128}, {"endpoint": 128}], [20, 1], 0, [128, 0]),
+        # Sync loads run one after the other, so they keep the configured order.
+        (
+            [{"endpoint": 96, "async": False}, {"endpoint": 128, "async": False}],
+            [1, 3],
+            0,
+            [KVLoadRange(0, 96), KVLoadRange(96, 128)],
+        ),
+    ],
+)
+@pytest.mark.cpu_test
+def test_load_speeds_split_overlapping_hits(options, speeds, local, expected):
+    connector = _range_connector(options, speeds=speeds)
+    request = create_request(num_tokens=176)
+    matched, _ = connector.get_num_new_matched_tokens(request, local)
+    assert matched == max(o["endpoint"] for o in options) - local
+    connector.update_state_after_alloc(request, KVCacheBlocks(([],)), matched)
+    assert _range_loads(connector) == [[e] for e in expected]
+
+
+@pytest.mark.parametrize(
+    "policy,speeds", [(None, [1, 2]), ("range_aware", [1]), ("range_aware", [1, 0])]
+)
+@pytest.mark.cpu_test
+def test_invalid_load_speeds(policy, speeds):
+    with pytest.raises(ValueError, match="load_speeds"):
+        _range_connector([{"endpoint": 64}] * 2, policy, speeds=speeds)
 
 
 @pytest.mark.cpu_test
