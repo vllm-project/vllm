@@ -14,7 +14,7 @@ its subtree.
 import itertools
 from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 
-from vllm.utils.math_utils import round_down
+from vllm.utils.math_utils import round_down, round_up
 from vllm.v1.core.block_pool import BlockPool, Released
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -159,17 +159,18 @@ class SnapshotCache:
         bisect_at = position - _NUM_NEARBY_POSITIONS * step
         while position > 0:
             node = self.nodes.get(layout.key(hashes, position))
-            if (
-                node is not None
-                and (not self.hybrid or node.state is not None)
-                and (
-                    not layout.tail_groups
-                    or self.load_draft(hashes, position, num_request_tokens, blocks)
-                )
-            ):
-                return node
+            if node is not None and (not self.hybrid or node.state is not None):
+                missing = 0
+                if layout.tail_groups:
+                    missing = self.load_draft(
+                        hashes, position, num_request_tokens, blocks
+                    )
+                if not missing:
+                    return node
+                position = round_up(missing, step)
             position -= step
-            if position > 0 and position == bisect_at:
+            if 0 < position <= bisect_at:
+                bisect_at = 0
                 # A partial block can extend the last full one.
                 end = self.cached_end(hashes, gid, size, position) + size - 1
                 position = round_down(min(position, end), step)
@@ -268,8 +269,9 @@ class SnapshotCache:
         position: int,
         num_request_tokens: int,
         blocks: list[list[KVCacheBlock]],
-    ) -> bool:
-        """A failed candidate must leave the previous hit's draft windows intact."""
+    ) -> int:
+        """Load the draft windows of a hit at `position`, or load nothing and
+        return where a missing block ends: no hit from there on is possible."""
         layout = self.layout
         draft = {}
         for gid, group in layout.tail_groups.items():
@@ -280,15 +282,16 @@ class SnapshotCache:
             )
             window = [pool.null_block] * start
             for i in range(start, end):
-                key = layout.key(block_hashes, min((i + 1) * bs, position))
+                boundary = min((i + 1) * bs, position)
+                key = layout.key(block_hashes, boundary)
                 cached = pool.get_cached_block_for_group(key, gid)
                 if not cached:
-                    return False
+                    return boundary
                 window.append(cached)
             draft[gid] = window
         for gid, window in draft.items():
             blocks[gid] = window
-        return True
+        return 0
 
     def acquire(
         self,

@@ -4,6 +4,7 @@
 
 import gc
 import random
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from functools import partial
 from types import FunctionType, ModuleType
@@ -1410,6 +1411,40 @@ def test_match_equals_block_mode_finder(
             )
             _, hit, junction = coordinator.find_longest_cache_hit(hashes, max_len)
             assert (hit, junction) == (expected, expected_junction)
+
+
+# With attention blocks of 32 tokens, the second lost block ends inside one.
+@pytest.mark.parametrize(("block_size", "lost_index"), [(BS, 47), (2 * BS, 46)])
+def test_lookup_skips_positions_that_need_a_missing_draft_block(
+    block_size: int, lost_index: int, monkeypatch: pytest.MonkeyPatch
+):
+    drafter = _manager_group(
+        DFlashSlidingWindowManager, sliding_window=512, num_speculative_tokens=3
+    )
+    scheduler = _scheduler([_fa_group(block_size), drafter], num_blocks=256)
+    first = _request(list(range(1025)))
+    _run(scheduler, first)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    lost = pool.get_cached_block_for_group(first.block_hashes[lost_index], 1)
+    assert lost is not None
+    manager.evict_blocks_by_group([set(), {lost.block_id}])
+
+    probes: Counter[int] = Counter()
+    lookup = pool.get_cached_block_for_group
+
+    def count(key, gid):
+        probes[gid] += 1
+        return lookup(key, gid)
+
+    request = _request(list(range(1025)))
+    args = request.block_hashes, request.get_max_cache_hit_length(), request.num_tokens
+    expected = _oracle(scheduler).find_longest_cache_hit(*args)[1]
+    monkeypatch.setattr(pool, "get_cached_block_for_group", count)
+    _, hit, _ = manager.coordinator.find_longest_cache_hit(*args)
+    assert hit == expected == lost_index * BS
+    # Once to find the gap, once for the prefix below it.
+    assert probes[1] <= 2 * 512 // BS
 
 
 def _sessions(
