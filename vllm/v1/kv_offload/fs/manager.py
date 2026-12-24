@@ -169,13 +169,12 @@ class FSOffloadingManager(OffloadingManager):
                 )
                 if self._enable_events and transfer.success:
                     events.append(
-                        OffloadingEvent(
-                            keys=list(transfer.keys),
-                            medium=self.medium,
-                            removed=False,
+                        OffloadingEvent.stored(
+                            transfer.keys,
+                            transfer.positions,
+                            transfer.req_context,
+                            self.medium,
                             locality=self.locality,
-                            req_id=transfer.req_context.req_id,
-                            positions=list(transfer.positions),
                         )
                     )
             elif not transfer.success:
