@@ -15,6 +15,9 @@ the record and is not checked itself), except tensors owned by another model
 and those preserved by level 2 sleep (`--sleep-preserve-parameter-names`).
 `finish` checks it before rerunning PWAL, which would otherwise reprocess the
 kept runtime bytes of a parameter the update left out.
+`allow_partial_updates` (weight transfer config) checks only `fill_on_reload` ones,
+and a linear or MoE layer the update left out whole keeps its runtime bytes
+and skips PWAL; one left out in part raises.
 A parameter flagged `fill_on_reload` must also be delivered whole: `begin`
 zero-fills each such tensor this model owns whole, as its checkpoint-layout
 view (padding the loaders skip or fill, and a load plan skips loader fills);
@@ -177,18 +180,21 @@ def mark_loaded(model: torch.nn.Module, name: str) -> None:
         names.add(name)
 
 
-def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) -> None:
+def _check_update_complete(
+    model: torch.nn.Module, model_config: ModelConfig, allow_partial: bool
+) -> tuple[set[int], set[int]]:
     """Raise unless the update loaded every parameter cold start loaded, except
     tensors owned by another model and those level 2 sleep preserves.
     `load_weights` reports parameter names, whatever checkpoint names fed
-    them (fused or per-expert); a tied parameter counts under either name."""
+    them (fused or per-expert); a tied parameter counts under either name.
+    Returns the ids of the parameters a partial update sent and left out."""
     loaded = model.__dict__.pop("_loaded_params", None)
     required = model.__dict__.get("_required_params")
     if loaded is None or required is None:  # the model does not report loads
-        return
+        return set(), set()
     if not required:  # dummy start: the first update sets what is required
         model._required_params = loaded
-        return
+        return set(), set()
     preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
     params = dict(model.named_parameters(remove_duplicate=False))
     covered = {params.get(n, n) for n in loaded}
@@ -206,12 +212,49 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
         if params.get(n, n) not in covered
         and not any(fnmatchcase(n, p) for p in preserved)
     )
+    left_out: set[int] = set()
+    if allow_partial:
+        # `begin` zero-filled these, so even a partial update must resend them
+        left_out = {id(params[n]) for n in missing if n in params}
+        missing = [n for n in missing if getattr(params.get(n), "fill_on_reload", 0)]
     if missing:
         raise RuntimeError(
             f"direct reload: the update did not load {len(missing)} parameters "
             f"cold start loaded (e.g. {missing[:8]}); every update must resend "
             "them, start a new full update"
         )
+    return {id(p) for p in covered if isinstance(p, torch.Tensor)}, left_out
+
+
+def _keep_left_out(
+    model: torch.nn.Module, sent: set[int], left_out: set[int]
+) -> set[int]:
+    """Return the linear and MoE layers a partial update left out whole, with
+    their tensors back in runtime layout, so that PWAL skips them."""
+    from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
+        FusedMoEMethodBase,
+    )
+    from vllm.model_executor.layers.linear import LinearMethodBase
+
+    skip: set[int] = set()
+    for name, module in model.named_modules():
+        method = getattr(module, "quant_method", None)
+        if not isinstance(method, (LinearMethodBase, FusedMoEMethodBase)):
+            continue
+        own = [p for p in module.parameters(recurse=False) if hasattr(p, "_ckpt")]
+        if not any(id(p) in left_out for p in own):
+            continue
+        if any(id(p) in sent for p in own):
+            raise NotImplementedError(
+                f"direct reload: {name} got only some of its parameters; a "
+                "partial update must send all of a layer's parameters or none"
+            )
+        for p in own:
+            if (layout := p.__dict__.pop("_runtime_layout", None)) is not None:
+                shape, stride, dtype, offset = layout
+                p.data = storage_view(p.untyped_storage(), offset, shape, stride, dtype)
+        skip.add(id(module))
+    return skip
 
 
 def _module_refusal(model: torch.nn.Module) -> str | None:
@@ -376,7 +419,10 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
     # nothing above modified the model
     model._direct_reload_begun = True  # one finish per begin
     track_loaded_params(model)
+    for _, t in loadable_tensors(model):
+        t.__dict__.pop("_runtime_layout", None)
     for t, view in views:
+        t._runtime_layout = _layout(t)  # kept if the update leaves t out
         t.data = view  # no zeroing: the full sync rewrites the checkpoint region
     for _, t in loadable_tensors(model):
         if not _owned(model, t):
@@ -395,7 +441,10 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
 
 @torch.no_grad()
 def finish_direct_reload(
-    model: torch.nn.Module, model_config: ModelConfig, device: torch.device
+    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device,
+    allow_partial: bool = False,
 ) -> None:
     """Rerun cold-start post-load processing."""
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
@@ -406,9 +455,10 @@ def finish_direct_reload(
         raise RuntimeError(
             "direct reload: finish without a begin; start a new full update"
         )
-    _check_update_complete(model, model_config)
+    sent, left_out = _check_update_complete(model, model_config, allow_partial)
     if device.type != "cpu":
         torch.accelerator.synchronize()  # engines may write on other streams
+    skip = _keep_left_out(model, sent, left_out)
 
     # One-shot "already processed" guards would make the rerun below a no-op
     # and leave the freshly written checkpoint layout in place. Only quant
@@ -417,4 +467,4 @@ def finish_direct_reload(
         if isinstance(getattr(module, "quant_method", None), QuantizeMethodBase):
             module.__dict__.pop("_already_called_process_weights_after_loading", None)
 
-    process_weights_after_loading(model, model_config, device)
+    process_weights_after_loading(model, model_config, device, skip=skip)

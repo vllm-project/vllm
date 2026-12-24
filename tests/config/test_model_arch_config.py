@@ -11,8 +11,10 @@ from unittest.mock import Mock
 
 import pytest
 from transformers import DiffusionGemmaConfig, PreTrainedConfig
+from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
+from tests.config_utils import create_test_model_config
 from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.config.model_arch import ModelArchitectureConfig
 from vllm.transformers_utils.model_arch_config_convertor import (
@@ -645,3 +647,22 @@ def test_diffusion_gemma_head_dims_vary_by_layer_type():
     arch = convertor_cls(hf_config, hf_config.text_config).convert()
 
     assert [arch[i].head_size for i in range(6)] == [16] * 5 + [32]
+
+
+@pytest.mark.parametrize(
+    "model_type,architecture",
+    [
+        ("param2moe", "Param2MoEForCausalLM"),
+        ("sarvam_mla", "SarvamMLAForCausalLM"),
+        ("sarvam_moe", "SarvamMoEForCausalLM"),
+    ],
+)
+def test_shared_class_architecture(model_type, architecture):
+    """Transformers saves these model types under another model's class name."""
+    saved = MODEL_FOR_CAUSAL_LM_MAPPING_NAMES[model_type]
+    model_config = create_test_model_config(
+        {"model_type": model_type, "architectures": [saved]}
+    )
+
+    assert model_config.architectures == [architecture]
+    assert model_config.using_transformers_backend()

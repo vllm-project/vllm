@@ -41,6 +41,8 @@ class ECCPUConnectorMetadata(ECConnectorMetadata):
     loads: dict[str, tuple[int, list[int], tuple[int, int]]] = field(
         default_factory=dict
     )
+    # Strictly increasing within each load, so endpoints suffice to detect runs.
+    load_blocks_sorted: bool = False
 
 
 @dataclass
