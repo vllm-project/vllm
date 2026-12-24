@@ -86,7 +86,13 @@ class InputProcessor:
         if self.supports_mm_inputs:
             mm_budget = MultiModalBudget(vllm_config, mm_registry)
             self.mm_encoder_cache_size = mm_budget.encoder_cache_size
-            self.mm_encoder_budget = mm_budget.get_encoder_budget()
+            # EC consumers load connector hits without running the encoder.
+            ec_config = vllm_config.ec_transfer_config
+            self.mm_encoder_budget = (
+                mm_budget.encoder_cache_size
+                if ec_config is not None and ec_config.is_ec_consumer
+                else mm_budget.get_encoder_budget()
+            )
             self.skip_prompt_length_check = (
                 mm_budget.processor.info.skip_prompt_length_check
             )

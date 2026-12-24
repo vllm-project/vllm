@@ -14,7 +14,10 @@ import pytest
 from PIL import Image
 
 from tests.conftest import VllmRunner
+from tests.models.utils import check_logprobs_close
 from tests.utils import create_new_process_for_each_test
+from vllm import SamplingParams
+from vllm.config import ECTransferConfig
 from vllm.exceptions import VLLMValidationError
 
 
@@ -107,6 +110,25 @@ def test_auto_fit_max_model_len_rejects_oversized_input(
             vllm_model.generate_greedy(oversized_prompt, max_tokens=4)
 
 
+# The model-level max_pixels keeps the profiled image, and so the encoder
+# compute budget, at 2048 tokens (7168 on an EC consumer). The per-request
+# max_pixels keeps the 2492x2492 image at 7921 tokens: over both budgets but
+# within a 32768-token encoder cache.
+_MM_RUNNER_KWARGS = dict(
+    max_model_len=8192,
+    enable_chunked_prefill=True,
+    limit_mm_per_prompt={"image": 1, "video": 0},
+    mm_processor_kwargs={"max_pixels": 1024 * 28 * 28},
+    enforce_eager=True,
+)
+_MM_PROMPT = {
+    "prompt": "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+    "Describe.<|im_end|>\n<|im_start|>assistant\n",
+    "multi_modal_data": {"image": Image.new("RGB", (2492, 2492))},
+    "mm_processor_kwargs": {"max_pixels": 8192 * 28 * 28},
+}
+
+
 @create_new_process_for_each_test()
 def test_mm_item_over_encoder_compute_budget_is_rejected(
     vllm_runner: type[VllmRunner],
@@ -114,21 +136,45 @@ def test_mm_item_over_encoder_compute_budget_is_rejected(
     """An encoder cache larger than the per-step encoder compute budget must
     not admit an item the encoder can never run; that request would wait
     forever instead of failing."""
-    with vllm_runner(
-        "Qwen/Qwen2-VL-2B-Instruct",
-        max_model_len=8192,
-        max_num_batched_tokens=2048,
-        encoder_cache_size=32768,
-        enable_chunked_prefill=True,
-        limit_mm_per_prompt={"image": 1, "video": 0},
-        mm_processor_kwargs={"max_pixels": 1024 * 28 * 28},
-        enforce_eager=True,
-    ) as vllm_model:
-        prompt = {
-            "prompt": "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
-            "Describe.<|im_end|>\n<|im_start|>assistant\n",
-            "multi_modal_data": {"image": Image.new("RGB", (2240, 2240))},
-            "mm_processor_kwargs": {"max_pixels": 4096 * 28 * 28},
-        }
-        with pytest.raises(VLLMValidationError, match="encoder budget 2048"):
-            vllm_model.llm.generate(prompt)
+    with (
+        vllm_runner(
+            "Qwen/Qwen2-VL-2B-Instruct",
+            max_num_batched_tokens=2048,
+            encoder_cache_size=32768,
+            **_MM_RUNNER_KWARGS,
+        ) as vllm_model,
+        pytest.raises(VLLMValidationError, match="encoder budget 2048"),
+    ):
+        vllm_model.llm.generate(_MM_PROMPT)
+
+
+@create_new_process_for_each_test()
+def test_ec_consumer_admits_mm_item_over_encoder_compute_budget(
+    vllm_runner: type[VllmRunner], tmp_path
+) -> None:
+    """An EC consumer serves connector hits without running the encoder, so
+    only the encoder cache bounds an item there."""
+    sampling_params = SamplingParams(temperature=0, max_tokens=8, logprobs=5)
+    outputs = []
+    # `ec_both` encodes and stores the item, and unlike `ec_producer` also
+    # generates, giving the consumer a reference output.
+    for role, max_num_batched_tokens in [("ec_both", 8192), ("ec_consumer", 2048)]:
+        with vllm_runner(
+            "Qwen/Qwen2-VL-2B-Instruct",
+            max_num_batched_tokens=max_num_batched_tokens,
+            encoder_cache_size=32768,
+            ec_transfer_config=ECTransferConfig(
+                ec_connector="ECExampleConnector",
+                ec_role=role,
+                ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+            ),
+            **_MM_RUNNER_KWARGS,
+        ) as vllm_model:
+            out = vllm_model.llm.generate(_MM_PROMPT, sampling_params)[0].outputs[0]
+            outputs.append([(list(out.token_ids), out.text, out.logprobs)])
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="ec_both",
+        name_1="ec_consumer",
+    )
