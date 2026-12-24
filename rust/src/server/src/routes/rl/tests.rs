@@ -166,6 +166,36 @@ async fn finish_weight_update_compares_weights_against_baseline() {
     engine_task.abort_and_join().await;
 }
 
+/// Like FastAPI, every body field being optional makes the body optional too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn finish_weight_update_accepts_a_missing_empty_or_null_body() {
+    let finish = (json!(["finish_weight_update", null, [], {}]), json!([null]));
+    let (mut app, engine_task) = admin_app_with_utility_replies(vec![finish; 4]).await;
+
+    for (content_type, body) in [
+        (None, ""),
+        (Some("application/json"), ""),
+        (Some("application/json"), "null"),
+        (Some("application/json"), "{}"),
+    ] {
+        let mut request = Request::builder().method("POST").uri("/finish_weight_update");
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        let response = app
+            .call(request.body(Body::from(body)).expect("build request"))
+            .await
+            .expect("call app");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{content_type:?} {body:?}"
+        );
+    }
+    engine_task.await.expect("mock engine task");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn weight_checker_route_rejects_invalid_requests_before_engine_calls() {
