@@ -27,6 +27,7 @@ until the slow rank's record.
 """
 
 import logging
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -159,8 +160,13 @@ def early_report(scheduler: Scheduler, request: Request) -> None:
 
 def pass_the_bound(scheduler: Scheduler, *requests: Request) -> None:
     """BOUND + 1 updates without rank 1's record: every request is failed
-    closed to the local recompute and none is scheduled meanwhile."""
+    closed to the local recompute and none is scheduled meanwhile. The
+    wall-clock floor is moved past its deadline so these fast synthetic
+    steps exercise the documented expiry."""
     quiet = aggregated(rank_output(), rank_output()).kv_connector_output
+    stale = time.monotonic() - scheduler.ASYNC_REPORT_MAX_DEFERRAL_SECONDS - 1.0
+    for request in requests:
+        scheduler._req_async_report_deferred_since[request.request_id] = stale
     for _ in range(BOUND + 1):
         step_output(scheduler, quiet)
     for request in requests:
@@ -863,3 +869,25 @@ def test_a_bound_parked_claim_becomes_permanent_on_a_non_terminal_statement():
     assert scheduler._parked_async_claims[r1.request_id].permanent
     assert r1.status == RequestStatus.RUNNING
     assert r1.num_computed_tokens == PROMPT + 1
+
+
+def test_quarantine_clears_the_deferral_epoch_timestamp():
+    """A non-terminal receive statement quarantines the claim and drops
+    the deferred-report epoch state, including the wall-clock timestamp."""
+    scheduler = make_scheduler(kv_load_failure_policy="repair")
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    admit_loads(scheduler, [r1])
+    early_report(scheduler, r1)
+    assert r1.request_id in scheduler._req_async_report_deferred_since
+    generation = scheduler._req_transfer_generation[r1.request_id]
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        aggregated(
+            rank_output(load_attestations=[non_terminal(r1, generation, 0, failed=1)]),
+            rank_output(),
+        ),
+    )
+    assert r1.request_id in scheduler._parked_async_claims
+    assert r1.request_id not in scheduler._req_pending_async_reports
+    assert r1.request_id not in scheduler._req_async_report_deferrals
+    assert r1.request_id not in scheduler._req_async_report_deferred_since

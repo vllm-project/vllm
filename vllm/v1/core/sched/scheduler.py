@@ -5266,6 +5266,7 @@ class Scheduler(SchedulerInterface):
             self._req_transfer_attestations.pop(req_id, None)
             self._req_pending_async_reports.pop(req_id, None)
             self._req_async_report_deferrals.pop(req_id, None)
+            self._req_async_report_deferred_since.pop(req_id, None)
             # Never consult the connector again for this request.
             self._untrusted_external_reqs.add(req_id)
             if aborted_in_flight:
