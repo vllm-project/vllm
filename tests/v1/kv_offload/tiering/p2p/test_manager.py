@@ -2111,50 +2111,78 @@ class TestBidirectionalManager:
             for mgr in managers:
                 mgr.shutdown()
 
-    def test_lookup_expiry_allows_zmq_reconnect(self, lookup_clock):
-        """The peer must retire the timed-out session before a new handshake."""
+    @staticmethod
+    def _zmq_manager_pair():
+        """Two managers on real ZMQ transports, and a monitor on B's ROUTER."""
         import zmq
-        from zmq.utils.monitor import recv_monitor_message
 
         from .test_zmq_transport import _make_transport
 
-        managers = []
-        monitors = []
+        managers, transports = [], []
+        for _ in range(2):
+            mgr = _make_manager()
+            transport, port = _make_transport()
+            mgr._control = transport
+            mgr._local_id = f"127.0.0.1:{port}"
+            mgr._data = _FakeData(mgr._local_id)
+            managers.append(mgr)
+            transports.append(transport)
+        monitor = transports[1]._router.get_monitor_socket(
+            zmq.EVENT_HANDSHAKE_SUCCEEDED | zmq.EVENT_DISCONNECTED
+        )
+        return managers, monitor
+
+    @staticmethod
+    def _close_zmq_managers(managers, monitor) -> None:
+        monitor.close(linger=0)
+        # Avoid queuing shutdown messages to an already closed peer.
+        for mgr in managers:
+            mgr._control.close()
+            mgr.shutdown()
+
+    @staticmethod
+    def _poll_until(managers, condition) -> None:
+        deadline = time.perf_counter() + 5.0
+        while time.perf_counter() < deadline:
+            for mgr in managers:
+                list(mgr.get_finished_jobs())
+            if condition():
+                return
+            time.sleep(0.005)
+        pytest.fail("P2P session did not reach the expected state")
+
+    @staticmethod
+    def _both_ready(mgr_a, mgr_b) -> bool:
+        peer_a, peer_b = mgr_a._local_id, mgr_b._local_id
+        return (
+            peer_b in mgr_a._sessions
+            and peer_a in mgr_b._sessions
+            and mgr_a._sessions[peer_b].ready
+            and mgr_b._sessions[peer_a].ready
+        )
+
+    def test_lookup_expiry_allows_zmq_reconnect(self, lookup_clock):
+        """The peer must retire the timed-out session before a new handshake.
+
+        B is not polled between A's teardown and the reconnect's handshake, so
+        B's ROUTER still holds the old pipe, and A's goodbye and new ConnectMsg
+        reach B in the same poll.
+        """
+        import zmq
+
+        from .test_zmq_transport import _wait_for_router_event
+
+        (mgr_a, mgr_b), monitor = self._zmq_manager_pair()
         try:
-            for _ in range(2):
-                mgr = _make_manager()
-                mgr._control, port = _make_transport()
-                mgr._local_id = f"127.0.0.1:{port}"
-                mgr._data = _FakeData(mgr._local_id)
-                managers.append(mgr)
-                monitors.append(
-                    mgr._control._router.get_monitor_socket(zmq.EVENT_DISCONNECTED)  # type: ignore[attr-defined]
-                )
-            mgr_a, mgr_b = managers
             peer_a, peer_b = mgr_a._local_id, mgr_b._local_id
             port_b = int(peer_b.rsplit(":", 1)[1])
 
             def poll_until(condition):
-                deadline = time.perf_counter() + 5.0
-                while time.perf_counter() < deadline:
-                    list(mgr_a.get_finished_jobs())
-                    list(mgr_b.get_finished_jobs())
-                    if condition():
-                        return
-                    time.sleep(0.005)
-                pytest.fail("P2P session did not reach the expected state")
-
-            def both_ready():
-                return (
-                    peer_b in mgr_a._sessions
-                    and peer_a in mgr_b._sessions
-                    and mgr_a._sessions[peer_b].ready
-                    and mgr_b._sessions[peer_a].ready
-                )
+                self._poll_until((mgr_a, mgr_b), condition)
 
             ctx = _req_context(_remote_kv_source_kv_params("127.0.0.1", port_b))
             mgr_a.on_new_request(ctx)
-            poll_until(both_ready)
+            poll_until(lambda: self._both_ready(mgr_a, mgr_b))
             old_peer_session = mgr_b._sessions[peer_a]
             assert mgr_a.lookup(b"key", ctx) == LookupResult.RETRY
             mgr_a.on_schedule_end(
@@ -2167,26 +2195,76 @@ class TestBidirectionalManager:
             list(mgr_a.get_finished_jobs())
             assert mgr_a.lookup(b"key", ctx) == LookupResult.MISS
             assert peer_b not in mgr_a._sessions
-            poll_until(lambda: peer_a not in mgr_b._sessions)
-            # Wait for old TCP identities to retire before reconnecting.
-            for monitor in monitors:
-                assert monitor.poll(5000), "old TCP connection did not disconnect"
-                assert recv_monitor_message(monitor)["event"] == zmq.EVENT_DISCONNECTED
+            _wait_for_router_event(monitor, zmq.EVENT_DISCONNECTED)
 
             new_ctx = _req_context(
                 _remote_kv_source_kv_params("127.0.0.1", port_b, "req-2"), "test-2"
             )
             mgr_a.on_new_request(new_ctx)
-            poll_until(both_ready)
+            _wait_for_router_event(monitor, zmq.EVENT_HANDSHAKE_SUCCEEDED)
+            poll_until(lambda: self._both_ready(mgr_a, mgr_b))
             assert mgr_b._sessions[peer_a] is not old_peer_session
             assert mgr_a.lookup(b"key", ctx) == LookupResult.MISS
         finally:
-            for monitor in monitors:
-                monitor.close(linger=0)
-            # Avoid queuing shutdown messages to an already closed peer.
-            for mgr in managers:
-                mgr._control.close()
-                mgr.shutdown()
+            self._close_zmq_managers((mgr_a, mgr_b), monitor)
+
+    def test_reconnect_replaces_session_the_peer_left(self):
+        """A reconnect replaces the session its peer dropped without a word.
+
+        A's connection to B dies without a disconnect reaching B, so B's
+        session for A is still open when A's new ConnectMsg arrives.
+        """
+        (mgr_a, mgr_b), monitor = self._zmq_manager_pair()
+        try:
+            peer_a, peer_b = mgr_a._local_id, mgr_b._local_id
+            port_b = int(peer_b.rsplit(":", 1)[1])
+
+            def poll_until(condition):
+                self._poll_until((mgr_a, mgr_b), condition)
+
+            mgr_a.on_new_request(
+                _req_context(_remote_kv_source_kv_params("127.0.0.1", port_b))
+            )
+            poll_until(lambda: self._both_ready(mgr_a, mgr_b))
+            old_peer_session = mgr_b._sessions[peer_a]
+
+            mgr_a._sessions[peer_b]._conn.mark_dead()
+            list(mgr_a.get_finished_jobs())
+            assert peer_b not in mgr_a._sessions
+            assert old_peer_session.alive
+
+            mgr_a.on_new_request(
+                _req_context(
+                    _remote_kv_source_kv_params("127.0.0.1", port_b, "req-2"), "test-2"
+                )
+            )
+            poll_until(lambda: self._both_ready(mgr_a, mgr_b))
+            assert mgr_b._sessions[peer_a] is not old_peer_session
+        finally:
+            self._close_zmq_managers((mgr_a, mgr_b), monitor)
+
+    def test_rejected_connect_tells_the_peer(self):
+        """A peer whose ConnectMsg is rejected learns it before its own timeout.
+
+        A ROUTER keeps answering the peer's heartbeats after this side gives up
+        on the connection, so only a DisconnectMsg tells the peer.
+        """
+        (mgr_a, mgr_b), monitor = self._zmq_manager_pair()
+        try:
+            peer_b = mgr_b._local_id
+            port_b = int(peer_b.rsplit(":", 1)[1])
+
+            def reject(*args, **kwargs):
+                raise ValueError("unusable agent metadata")
+
+            mgr_b._data.add_remote_peer_async = reject
+            mgr_a.on_new_request(
+                _req_context(_remote_kv_source_kv_params("127.0.0.1", port_b))
+            )
+            assert peer_b in mgr_a._sessions
+            self._poll_until((mgr_a, mgr_b), lambda: peer_b not in mgr_a._sessions)
+        finally:
+            self._close_zmq_managers((mgr_a, mgr_b), monitor)
 
     def test_both_loads_succeed(self):
         mgr_a, mgr_b = _build_paired_managers()
@@ -2436,10 +2514,10 @@ class TestAcceptNewPeers:
 
 
 class TestPollOnce:
-    """_poll_once must drain control, accept new peers, poll every session,
-    surface results, and reap dead sessions — in that order."""
+    """_poll_once must drain control, poll every session, surface results,
+    and reap dead sessions."""
 
-    def test_orchestrates_accept_poll_and_reap(self):
+    def test_orchestrates_poll_and_reap(self):
         mgr = _make_manager()
 
         # Alive session whose poll() returns one load + one store.
