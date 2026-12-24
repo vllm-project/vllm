@@ -897,6 +897,27 @@ def test_cpu_manager_reports_chunk_eviction_metrics(monkeypatch):
     }
 
 
+def test_eviction_batch_counts_used_and_unused_chunks(monkeypatch):
+    clock = 10.0
+    monkeypatch.setattr(manager_module, "monotonic", lambda: clock)
+    manager = make_cpu_manager(num_chunks=5)
+    _store_ready(manager, to_keys([1, 2, 3, 4, 5]))
+    clock = 20.0
+    reuse_keys(manager, to_keys([2, 4]))
+    clock = 50.0
+    _store_ready(manager, to_keys([6, 7, 8, 9, 10]))
+
+    stats = manager.get_stats()
+    assert stats is not None
+    values = stats.data["data"]
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_LIFETIME][("eviction",)] == [40] * 5
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT][()] == [30] * 2
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS] == {
+        ("false",): 3,
+        ("true",): 2,
+    }
+
+
 def test_cpu_manager_reports_allocation_size_on_allocation_failure(monkeypatch):
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
 

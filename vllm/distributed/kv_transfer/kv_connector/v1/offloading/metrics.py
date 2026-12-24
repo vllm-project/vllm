@@ -382,9 +382,15 @@ class OffloadingConnectorStats(KVConnectorStats):
         labelvalues: tuple[str, ...] = (),
     ) -> None:
         """Record a histogram observation on the stats payload."""
+        self.histogram_samples(histogram_name, labelvalues).append(histogram_value)
+
+    def histogram_samples(
+        self, histogram_name: str, labelvalues: tuple[str, ...] = ()
+    ) -> list[int | float]:
+        """Return the sample list for appending observations to this payload."""
         self._types.setdefault(histogram_name, _MetricType.HISTOGRAM)
         histogram_values = self._values.setdefault(histogram_name, {})
-        histogram_values.setdefault(labelvalues, []).append(histogram_value)
+        return histogram_values.setdefault(labelvalues, [])
 
 
 class OffloadPromMetrics(KVConnectorPromMetrics):
