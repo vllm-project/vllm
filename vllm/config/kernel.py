@@ -368,7 +368,15 @@ class AmdKernelsConfig:
     quantized from the MXFP8 rows) instead of MXFP8, and the experts' first
     GEMM runs FP4 x FP4: half the dispatch bytes and GEMM1 MFMA cycles. The
     fused shared expert keeps the MXFP8 rows; the second GEMM's input stays
-    MXFP8. Off: MXFP8 rows."""
+    MXFP8 (`fused_ep8_fp4_gemm2`). Off: MXFP8 rows."""
+
+    fused_ep8_fp4_gemm2: bool = False
+    """DeepSeek-V4.1 `fused_ep8` route (experimental, with
+    `fused_ep8_fp4_dispatch`): the calls that send MXFP4 rows also quantize the
+    routed experts' activations (the first GEMM's clamped-SwiGLU output) to
+    MXFP4 on their rank (E2M1 with an E8M0 scale per 32 values) and run the
+    second GEMM as FP4 x FP4: half its MFMA cycles and activation LDS bytes.
+    The fused shared expert keeps MXFP8. Off: MXFP8 activations."""
 
     ergo_replicated_vocab_table: bool = False
     """Ergo `ergo_vocab_embed` route: keep the whole fp32 vocabulary table on

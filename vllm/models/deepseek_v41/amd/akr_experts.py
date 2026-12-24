@@ -31,7 +31,10 @@ without it. `kernel_config.amd_kernels.fused_ep8_fp4_dispatch` (experimental,
 target layers): the calls above the kernel package's bound (DP-group maximum
 rows per rank, the kernel's rows hint) send the routed rows as MXFP4
 (`ExpertParallel(fp4_dispatch=True)`); a context that cannot is built without
-it.
+it. `kernel_config.amd_kernels.fused_ep8_fp4_gemm2` (experimental, with
+`fused_ep8_fp4_dispatch`): those calls also run the routed experts' second
+GEMM as FP4 x FP4 on MXFP4 activations (`ExpertParallel(fp4_gemm2=True)`); a
+context that cannot is built without it.
 """
 
 from typing import Any
@@ -152,7 +155,17 @@ def post_load(model, draft: bool) -> None:
     first = layers[0]
     fp8_return = not draft and _option("fused_ep8_fp8_return")
     fp4_dispatch = not draft and _option("fused_ep8_fp4_dispatch")
-    ctx = _context(first, shared, fp8_return, fp4_dispatch)
+    fp4_gemm2 = not draft and _option("fused_ep8_fp4_gemm2")
+    if fp4_gemm2 and not fp4_dispatch:
+        logger.warning(
+            "amd_kernels fused_ep8: fused_ep8_fp4_gemm2 needs fused_ep8_fp4_dispatch"
+        )
+        fp4_gemm2 = False
+    ctx = _context(first, shared, fp8_return, fp4_dispatch, fp4_gemm2)
+    if fp4_gemm2 and isinstance(ctx, str):
+        logger.warning("amd_kernels fused_ep8: no FP4 x FP4 GEMM2 (%s)", ctx)
+        fp4_gemm2 = False
+        ctx = _context(first, shared, fp8_return, fp4_dispatch)
     if fp4_dispatch and isinstance(ctx, str):
         logger.warning("amd_kernels fused_ep8: no MXFP4 dispatch (%s)", ctx)
         fp4_dispatch = False
@@ -202,11 +215,12 @@ def post_load(model, draft: bool) -> None:
     w = first.akr.routed_and_shared
     ctx.warm_up(first.akr.routed if w is None else w)
     logger.info(
-        "amd_kernels fused_ep8 on %d layers, fused shared expert on %d%s%s",
+        "amd_kernels fused_ep8 on %d layers, fused shared expert on %d%s%s%s",
         len(layers),
         len(routed_and_shared),
         ", MXFP8 return in the 128-row tier" if fp8_return else "",
         ", MXFP4 dispatch" if fp4_dispatch else "",
+        ", FP4 x FP4 GEMM2" if fp4_gemm2 else "",
     )
 
 
@@ -221,13 +235,18 @@ def _option(name: str) -> bool:
 
 
 def _context(
-    first, shared: bool, fp8_return: bool = False, fp4_dispatch: bool = False
+    first,
+    shared: bool,
+    fp8_return: bool = False,
+    fp4_dispatch: bool = False,
+    fp4_gemm2: bool = False,
 ) -> Any:
     """`moe.prepare_expert_parallel` for the layers' geometry (a collective:
     every rank gets the same answer from the same static arguments); with
     `shared`, the context whose calls may also run the shared expert; with
     `fp8_return`, the one whose 128-row-tier calls return MXFP8 rows; with
-    `fp4_dispatch`, the one whose calls above its bound send MXFP4 rows."""
+    `fp4_dispatch`, the one whose calls above its bound send MXFP4 rows; with
+    `fp4_gemm2`, whose those calls also run GEMM2 as FP4 x FP4."""
     from amd_kernels.moe import prepare_expert_parallel
 
     from vllm.distributed import get_ep_group
@@ -240,6 +259,7 @@ def _context(
         shared,
         fp8_return,
         fp4_dispatch,
+        fp4_gemm2,
     )
     if key not in _contexts:
         ep = get_ep_group()
@@ -256,6 +276,7 @@ def _context(
             shared_expert=shared,
             **({"fp8_return": True} if fp8_return else {}),
             **({"fp4_dispatch": True} if fp4_dispatch else {}),
+            **({"fp4_gemm2": True} if fp4_gemm2 else {}),
         )
     return _contexts[key]
 

@@ -435,7 +435,10 @@ def _fused_ep8_load(draft=False, **options):
     return layers
 
 
-_OPTIONS = ("fp8_return", "fp4_dispatch")
+_OPTIONS = ("fp8_return", "fp4_dispatch", "fp4_gemm2")
+_ALL = dict(
+    fused_ep8_fp8_return=True, fused_ep8_fp4_dispatch=True, fused_ep8_fp4_gemm2=True
+)
 
 
 def _asked(call):
@@ -449,27 +452,42 @@ def test_fused_ep8_options_reach_the_target_context(ep_entry, caplog_vllm):
     assert layers[0].akr.ep.warmed == "model.layers.0.ffn.experts"
     calls.clear()
     akr_experts._contexts.clear()
-    layers = _fused_ep8_load(fused_ep8_fp8_return=True, fused_ep8_fp4_dispatch=True)
-    assert [_asked(c) for c in calls] == [("fp8_return", "fp4_dispatch")]
+    layers = _fused_ep8_load(**_ALL)
+    assert [_asked(c) for c in calls] == [_OPTIONS]
     assert all(e.akr.ep is layers[0].akr.ep for e in layers)
-    assert "MXFP8 return in the 128-row tier, MXFP4 dispatch" in caplog_vllm.text
+    assert (
+        "MXFP8 return in the 128-row tier, MXFP4 dispatch, FP4 x FP4 GEMM2"
+        in caplog_vllm.text
+    )
 
 
 def test_fused_ep8_options_skip_the_draft(ep_entry):
     calls, _ = ep_entry
-    _fused_ep8_load(
-        draft=True, fused_ep8_fp8_return=True, fused_ep8_fp4_dispatch=True
-    )
+    _fused_ep8_load(draft=True, **_ALL)
     assert [_asked(c) for c in calls] == [()]
+
+
+def test_fused_ep8_fp4_gemm2_needs_fp4_dispatch(ep_entry, caplog_vllm):
+    calls, _ = ep_entry
+    _fused_ep8_load(fused_ep8_fp4_gemm2=True)
+    assert [_asked(c) for c in calls] == [()]
+    assert "needs fused_ep8_fp4_dispatch" in caplog_vllm.text
 
 
 def test_fused_ep8_declined_options_fall_back(ep_entry):
     """A context the package declines is rebuilt without the option, and the
     route stays on."""
     calls, decline = ep_entry
+    decline.add("fp4_gemm2")
+    layers = _fused_ep8_load(**_ALL)
+    assert [_asked(c) for c in calls] == [_OPTIONS, ("fp8_return", "fp4_dispatch")]
+    assert _asked(layers[0].akr.ep.kw) == ("fp8_return", "fp4_dispatch")
+    calls.clear()
+    akr_experts._contexts.clear()
     decline.add("fp4_dispatch")
-    layers = _fused_ep8_load(fused_ep8_fp8_return=True, fused_ep8_fp4_dispatch=True)
+    layers = _fused_ep8_load(**_ALL)
     assert [_asked(c) for c in calls] == [
+        _OPTIONS,
         ("fp8_return", "fp4_dispatch"),
         ("fp8_return",),
     ]
@@ -483,7 +501,7 @@ def test_fused_ep8_options_in_the_cli_and_compile_factors():
     from vllm.engine.arg_utils import EngineArgs
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-    options = {o: True for o in ("fused_ep8_fp8_return", "fused_ep8_fp4_dispatch")}
+    options = _ALL
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args(
         ["--kernel-config", json.dumps({"amd_kernels": options})]
