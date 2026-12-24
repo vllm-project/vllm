@@ -7,7 +7,7 @@ from typing import Any, NamedTuple, overload
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
     OffloadingEventGroupSpec,
     get_offloading_event_group_spec,
 )

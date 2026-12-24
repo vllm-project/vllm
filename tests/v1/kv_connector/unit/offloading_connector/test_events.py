@@ -24,15 +24,15 @@ from vllm.distributed.kv_events import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
     OffloadingEventGroupSpec,
     OffloadingEventsTracker,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.scheduler import (  # noqa: E501
     OffloadingConnectorScheduler,
     _LookupProbe,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (  # noqa: E501
     GroupOffloadConfig,
 )
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
