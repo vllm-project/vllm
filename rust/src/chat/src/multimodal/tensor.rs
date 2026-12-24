@@ -61,8 +61,9 @@ impl KwargValue {
                 };
                 let shape = input.shape().to_vec();
                 let bytes = input
-                    .into_bytes_as(dtype)
-                    .map_err(|error| multimodal!("failed to convert encoder input: {error}"))?;
+                    .into_wire_bytes_as(dtype)
+                    .map_err(|error| multimodal!("failed to convert encoder input: {error}"))?
+                    .into_payload();
                 let tensor_dtype = match dtype {
                     EncoderDtype::Float16 => TensorDtype::F16,
                     EncoderDtype::BFloat16 => TensorDtype::Bf16,
@@ -70,7 +71,7 @@ impl KwargValue {
                     EncoderDtype::Uint8 => TensorDtype::U8,
                 };
                 Ok(Self::Tensor {
-                    wire: WireTensor::from_raw(tensor_dtype, shape, bytes),
+                    wire: WireTensor::from_raw_bytes(tensor_dtype, shape, bytes),
                 })
             }
         }
@@ -362,30 +363,52 @@ mod tests {
 
     #[test]
     fn wire_encoder_input_keeps_target_dtype_bytes() {
-        let bytes = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
-        let input = EncoderInput::wire(
-            bytes.clone(),
-            EncoderDtype::BFloat16,
-            vec![2, 2],
-            llm_multimodal::PixelNorm {
-                scale: 1.0,
-                offset: [0.0; 3],
-                divisor: [1.0; 3],
-                channel_block: 1,
-            },
-        )
-        .unwrap();
-        let preprocessed = PreprocessedEncoderInputs::new(input, vec![2], vec![(1, 2)]);
-        let tensors = collect_tensors(preprocessed, "pixel_values", ModelDtype::BFloat16).unwrap();
+        let expected = [1u8, 2, 3, 4, 5, 6, 7, 8].repeat(32 * 1024);
+        let width = expected.len() / (2 * size_of::<bf16>());
+        for shared in [false, true] {
+            let bytes = expected.to_vec();
+            let original_ptr = bytes.as_ptr();
+            let mut input = EncoderInput::wire(
+                bytes,
+                EncoderDtype::BFloat16,
+                vec![2, width],
+                llm_multimodal::PixelNorm {
+                    scale: 1.0,
+                    offset: [0.0; 3],
+                    divisor: [1.0; 3],
+                    channel_block: 1,
+                },
+            )
+            .unwrap();
+            if shared {
+                assert!(input.share_wire(expected.len()));
+            }
+            let preprocessed = PreprocessedEncoderInputs::new(input, vec![2], vec![(1, 2)]);
+            let tensors =
+                collect_tensors(preprocessed, "pixel_values", ModelDtype::BFloat16).unwrap();
 
-        let ProtocolKwargValue::Tensor(tensor) =
-            ProtocolKwargValue::try_from(&tensors["pixel_values"]).unwrap()
-        else {
-            panic!("expected tensor");
-        };
-        assert_eq!(tensor.dtype, TensorDtype::Bf16);
-        assert_eq!(tensor.shape, vec![2, 2]);
-        assert_eq!(tensor.data.into_raw_view().unwrap(), bytes);
+            let ProtocolKwargValue::Tensor(tensor) =
+                ProtocolKwargValue::try_from(&tensors["pixel_values"]).unwrap()
+            else {
+                panic!("expected tensor");
+            };
+            assert_eq!(tensor.dtype, TensorDtype::Bf16);
+            assert_eq!(tensor.shape, vec![2, width]);
+            let payload = tensor.data.into_raw_view().unwrap();
+            assert_eq!(payload.as_ref(), expected.as_slice());
+            assert_eq!(payload.as_ptr(), original_ptr);
+            let ProtocolKwargValue::Tensor(row) =
+                tensors["pixel_values"].batched_wire_value_at(1).unwrap()
+            else {
+                panic!("expected tensor row");
+            };
+            drop(tensors);
+            drop(payload);
+            let row_bytes = row.data.into_raw_view().unwrap();
+            let offset = expected.len() / 2;
+            assert_eq!(row_bytes.as_ptr(), original_ptr.wrapping_add(offset));
+            assert_eq!(row_bytes.as_ref(), &expected[offset..]);
+        }
     }
 
     #[test]
