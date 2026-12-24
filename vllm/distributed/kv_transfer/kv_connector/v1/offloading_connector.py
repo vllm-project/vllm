@@ -186,7 +186,15 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             request,
             num_computed_tokens,
             max_num_new_tokens=self._max_loadable_tokens(request, num_computed_tokens),
+            num_free_gpu_blocks=self._num_free_gpu_blocks(),
         )
+
+    def _num_free_gpu_blocks(self) -> int | None:
+        """Free GPU blocks, or None if an allocation may reclaim more."""
+        manager = self._kv_cache_manager
+        if manager is None or manager.reclaim_blocks is not None:
+            return None
+        return manager.get_num_free_blocks()
 
     def _max_loadable_tokens(
         self, request: "Request", num_computed_tokens: int
