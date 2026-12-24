@@ -29,6 +29,11 @@ from vllm.distributed.aux_output_connector.connector import (
     InlineAuxOutputSchedulerConnector,
     retained_objects,
 )
+from vllm.distributed.ec_transfer import (
+    ensure_ec_transfer_initialized,
+    ensure_ec_transfer_shutdown,
+    get_ec_transfer,
+)
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
@@ -108,6 +113,7 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar, StructuredOutputManager
+from vllm.v1.worker.gpu.ec_connector import ActiveECConnector
 
 from .utils import (
     EOS_TOKEN_ID,
@@ -10177,8 +10183,11 @@ def _make_eccpu_scheduler(ec_role, cpu_blocks, **scheduler_kwargs):
     return scheduler, connector
 
 
+@pytest.mark.usefixtures("dist_init")
 @pytest.mark.parametrize("reset", [False, True])
-def test_ec_cpu_pending_save_defers_encoder_input(reset: bool) -> None:
+def test_ec_cpu_pending_save_defers_encoder_input(
+    reset: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A GPU miss can reuse a pending CPU save unless the cache is reset."""
     scheduler, connector = _make_eccpu_scheduler("ec_both", cpu_blocks=1)
     (request,) = create_requests(
@@ -10190,7 +10199,9 @@ def test_ec_cpu_pending_save_defers_encoder_input(reset: bool) -> None:
     try:
         # A previous step dispatched a save. No GPU copy remains.
         connector.update_state_after_alloc(request, 0)
-        save = connector.build_connector_meta(SchedulerOutput.make_empty())
+        save_step = SchedulerOutput.make_empty()
+        save = connector.build_connector_meta(save_step)
+        save_step.ec_connector_metadata = save
         assert "image" in save.saves
 
         scheduler.add_request(request)
@@ -10199,12 +10210,42 @@ def test_ec_cpu_pending_save_defers_encoder_input(reset: bool) -> None:
         assert not prefix.scheduled_encoder_inputs
         assert isinstance(prefix.ec_connector_metadata, ECCPUConnectorMetadata)
         assert not prefix.ec_connector_metadata.loads
-        assert not scheduler.schedule().num_scheduled_tokens
+        idle = scheduler.schedule()
+        assert idle.total_num_scheduled_tokens == 0
 
         if reset:
             connector.reset()
         else:
-            _complete_ec_saves(connector, "image")
+            assert isinstance(idle.ec_connector_metadata, ECCPUConnectorMetadata)
+            config = scheduler.vllm_config
+            ensure_ec_transfer_initialized(config)
+            try:
+                worker_connector = get_ec_transfer()
+                assert isinstance(worker_connector, ECCPUConnector)
+                assert worker_connector.connector_worker is not None
+
+                event = Mock(spec=torch.Event)
+                event.query.return_value = False
+                event.elapsed_time.return_value = 0.0
+                monkeypatch.setattr(torch, "Event", Mock(return_value=event))
+                monkeypatch.setattr(torch.Tensor, "record_stream", Mock())
+                monkeypatch.setattr(
+                    "vllm.distributed.ec_transfer.ec_connector.cpu.worker.swap_blocks_batch",
+                    Mock(),
+                )
+                model = config.model_config
+                encoder_cache = {
+                    "image": torch.zeros(
+                        (1, model.get_inputs_embeds_size()), dtype=model.dtype
+                    )
+                }
+                worker = ActiveECConnector(config, encoder_cache)
+                assert worker.no_forward(save_step).ec_connector_output is None
+                encoder_cache.clear()
+                event.query.return_value = True
+                scheduler.update_from_output(idle, worker.no_forward(idle))
+            finally:
+                ensure_ec_transfer_shutdown()
 
         output = scheduler.schedule()
         assert output.num_scheduled_tokens == {request.request_id: 4}
