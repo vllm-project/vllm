@@ -192,8 +192,10 @@ def test_dcp_replicated_queries_match_gather(
             block_size=64,
             skip_tokenizer_init=True,
             enforce_eager=True,
-            max_model_len=1024,
+            max_model_len=780,
             max_num_seqs=2,
+            # The short prompt prefills densely beside the first one's decode.
+            max_num_batched_tokens=780,
             gpu_memory_utilization=0.1,
             kv_cache_memory_bytes=1 << 30,
             attention_config={"backend": "FLASHMLA_SPARSE"},
