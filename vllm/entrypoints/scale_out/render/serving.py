@@ -247,13 +247,8 @@ class ServingRender(BaseServing):
         conversion as the /v1/messages server path, then delegates to
         render_chat_request so the rendered tokens match the server exactly.
         """
-        disabled_thinking_effort = (
-            await self._disabled_thinking_effort_resolver.resolve_for(request)
-        )
-        chat_req = AnthropicServingMessages.to_chat_completion_request(
-            request,
-            merge_inline_system=self._merge_inline_system,
-            disabled_thinking_effort=disabled_thinking_effort,
+        chat_req = await self._disabled_thinking_effort_resolver.convert(
+            request, merge_inline_system=self._merge_inline_system
         )
         chat_req.mm_payload = request.mm_payload
         return await self.render_chat_request(chat_req, raw_request)

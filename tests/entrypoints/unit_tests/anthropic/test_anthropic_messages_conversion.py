@@ -2574,15 +2574,16 @@ class TestProbeDisabledThinkingEffort:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("effort", ["none", "low", "medium", "high", "max"])
-    async def test_explicit_effort_skips_probe(self, effort):
+    async def test_explicit_effort_is_kept_if_accepted(self, effort):
         renderer = MagicMock()
-        renderer.render_chat = AsyncMock()
+        renderer.model_config.is_encoder_decoder = False
+        renderer.render_chat = AsyncMock(return_value=([], [{"prompt_token_ids": [1]}]))
         resolver = DisabledThinkingEffortResolver(renderer, effort)
         request = _make_request(
             [{"role": "user", "content": "Hello"}], thinking={"type": "disabled"}
         )
         assert await resolver.resolve_for(request) == effort
-        renderer.render_chat.assert_not_awaited()
+        renderer.render_chat.assert_awaited_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2605,7 +2606,7 @@ class TestProbeDisabledThinkingEffort:
             [{"role": "user", "content": "Hello"}], thinking={"type": "disabled"}
         )
         assert await resolver.resolve_for(request) == "low"
-        renderer.render_chat.assert_awaited_once()
+        renderer.render_chat.assert_awaited()
 
     @staticmethod
     def _reject_none(effort):
@@ -2634,6 +2635,118 @@ class TestProbeDisabledThinkingEffort:
     @pytest.mark.asyncio
     async def test_renderer_rejects_none(self):
         assert await self._probe(self._reject_none) == "low"
+
+
+class TestSupportedEffort:
+    """Efforts the renderer rejects are replaced instead of failing the request."""
+
+    @staticmethod
+    def _make_resolver(accepted, configured="auto"):
+        renderer = MagicMock()
+        renderer.model_config.is_encoder_decoder = False
+
+        def render(req):
+            if req.reasoning_effort not in accepted:
+                raise ValueError(f"unsupported {req.reasoning_effort}")
+            # Each accepted effort renders a different prompt.
+            index = accepted.index(req.reasoning_effort)
+            return [], [{"prompt_token_ids": [index]}]
+
+        renderer.render_chat = AsyncMock(side_effect=render)
+        return DisabledThinkingEffortResolver(renderer, configured), renderer
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("accepted", "expected"),
+        [
+            pytest.param(
+                (None, "low", "high", "max"),
+                {"low": "low", "medium": "high", "high": "high", "xhigh": "max"},
+                id="Mistral 5",
+            ),
+            pytest.param(
+                (None, "none", "high"),
+                {"low": "high", "high": "high", "max": "high"},
+                id="Mistral Small 4",
+            ),
+            pytest.param(
+                (None,),
+                {"low": None, "high": None, "max": None},
+                id="Devstral 2",
+            ),
+            pytest.param(
+                (None, "low", "medium"),
+                {"high": "medium", "xhigh": "medium"},
+                id="next lower when nothing higher",
+            ),
+        ],
+    )
+    async def test_replaces_rejected_efforts(self, accepted, expected):
+        resolver, _ = self._make_resolver(accepted)
+        assert {
+            effort: await resolver.supported_effort(effort) for effort in expected
+        } == expected
+
+    @pytest.mark.asyncio
+    async def test_keeps_effort_if_the_probe_prompt_itself_fails(self):
+        resolver, _ = self._make_resolver(())
+        assert await resolver.supported_effort("high") == "high"
+
+    @pytest.mark.asyncio
+    async def test_probes_once_and_only_with_an_effort(self):
+        resolver, renderer = self._make_resolver((None, "high"))
+        assert await resolver.supported_effort(None) is None
+        renderer.render_chat.assert_not_awaited()
+        for _ in range(2):
+            assert await resolver.supported_effort("high") == "high"
+        renderer.render_chat.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("accepted", "configured", "expected", "rendered"),
+        [
+            ((None, "low", "high", "max"), "auto", "low", "low"),
+            ((None, "low", "high", "max"), "none", "low", "low"),
+            ((None, "low", "high", "max"), "medium", "low", "low"),
+            ((None, "none", "high"), "low", "none", "none"),
+            ((None,), "auto", None, "none"),
+        ],
+    )
+    async def test_disabled_thinking_falls_back_to_the_least_effort(
+        self, accepted, configured, expected, rendered
+    ):
+        resolver, _ = self._make_resolver(accepted, configured)
+        request = _make_request(
+            [{"role": "user", "content": "Hello"}],
+            thinking={"type": "disabled"},
+            output_config={"effort": "max"},
+        )
+        converted = await resolver.convert(request, merge_inline_system=False)
+        assert converted.reasoning_effort == expected
+        assert await resolver.rendered_effort() == rendered
+
+    @pytest.mark.asyncio
+    async def test_messages_and_count_tokens_use_the_supported_effort(self):
+        resolver, _ = self._make_resolver((None, "low", "high", "max"))
+        handler = MagicMock(spec=AnthropicServingMessages)
+        handler._merge_inline_system = False
+        handler.disabled_thinking_effort_resolver = resolver
+        error = create_error_response("stop here")
+        handler.create_chat_completion = AsyncMock(return_value=error)
+        handler.render_chat_request = AsyncMock(return_value=error)
+        fields = dict(
+            model="test",
+            messages=[{"role": "user", "content": "Hello"}],
+            output_config={"effort": "medium"},
+        )
+        await AnthropicServingMessages.create_messages(
+            handler, AnthropicMessagesRequest(**fields, max_tokens=8)
+        )
+        await AnthropicServingMessages.count_tokens(
+            handler, AnthropicCountTokensRequest(**fields)
+        )
+        for call in (handler.create_chat_completion, handler.render_chat_request):
+            assert call.await_args.args[0].reasoning_effort == "high"
 
 
 class TestMidConversationToolChanges:

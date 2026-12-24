@@ -141,7 +141,8 @@ async def test_render_messages_resolves_disabled_thinking(
     assert render_chat_mock.await_args is not None
     rendered_request = render_chat_mock.await_args.args[0]
     assert rendered_request.reasoning_effort == expected_effort
-    assert render_chat_mock.await_count == (2 if configured_effort == "auto" else 1)
+    # One probe checks that the renderer accepts the effort; `auto` adds another.
+    assert render_chat_mock.await_count == (3 if configured_effort == "auto" else 2)
 
 
 @pytest.mark.asyncio
@@ -194,7 +195,7 @@ async def test_scale_out_reuses_token_counting_effort_probe(
     assert rendered["prompt_token_ids"] == [7, 8, 9]
     assert [
         call.args[0].reasoning_effort for call in renderer.render_chat.await_args_list
-    ] == ["none", "low", "low"]
+    ] == ["none", "low", "low", "low"]
 
 
 @pytest.mark.asyncio
