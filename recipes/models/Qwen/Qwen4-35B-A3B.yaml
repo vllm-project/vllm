@@ -18,6 +18,8 @@ meta:
     810e: bf16
     bw1100: w8a8
     bw1100_144gb: fp8_hcu
+  supported_variants:
+    bw1100_144gb: [fp8_hcu]
   hardware:
     b300: verified
     b200: verified
