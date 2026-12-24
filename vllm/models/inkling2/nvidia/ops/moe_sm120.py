@@ -37,7 +37,11 @@ def _expert_gemm(
         return
     expert = tl.load(Tiles + tile).to(tl.int64)
     row_end = tl.load(Tiles + MAX_CTAS + tile)
-    rows = tile * TILE + tl.program_id(1) * BM + tl.arange(0, BM)
+    row_start = tile * TILE + tl.program_id(1) * BM
+    if TILE > BM:  # noqa: SIM102
+        if row_start >= row_end:
+            return
+    rows = row_start + tl.arange(0, BM)
     valid = rows < tl.minimum(row_end, (tile + 1) * TILE)
     cols = tl.program_id(2) * BN + tl.arange(0, BN)
     acc = tl.zeros((BM, BN), tl.float32)
@@ -99,7 +103,11 @@ def _mxfp8_gemm(
         return
     expert = tl.load(Tiles + tile).to(tl.int64)
     row_end = tl.load(Tiles + MAX_CTAS + tile)
-    rows = tile * TILE + (pid_t % T_BLOCKS) * BT + tl.arange(0, BT)
+    row_start = tile * TILE + (pid_t % T_BLOCKS) * BT
+    if TILE > BT:  # noqa: SIM102
+        if row_start >= row_end:
+            return
+    rows = row_start + tl.arange(0, BT)
     row_mask = rows < tl.minimum(row_end, (tile + 1) * TILE)
     cols = tl.program_id(0) * BN + tl.arange(0, BN)
     col_mask = cols < N
@@ -179,12 +187,12 @@ def bmm(
         return out
     assert weight.dtype == torch.uint8
     n, k = weight.shape[1], weight.shape[2] * 2
-    block_m, block_n, num_warps = 32, 64, 4
-    if plan.tile >= 128 and n == 2304 and k in (1152, 2304):
-        # Mini's prefill tiles reuse each weight load across more routed rows.
-        block_m = 128
-        block_n = 128 if plan.tile >= 256 else 64
-        num_warps = 8
+    if plan.tile <= 64:
+        block_m, block_n, num_warps = 32, 64, 4
+    elif plan.tile <= 128:
+        block_m, block_n, num_warps = 64, 128, 4
+    else:
+        block_m, block_n, num_warps = 128, 128, 8
     out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     _expert_gemm[
         (plan.max_ctas, triton.cdiv(plan.tile, block_m), triton.cdiv(n, block_n))
