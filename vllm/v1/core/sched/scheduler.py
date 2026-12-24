@@ -1192,10 +1192,10 @@ class Scheduler(SchedulerInterface):
             def skip_request(from_queue: RequestQueue) -> None:
                 request_to_skip = from_queue.pop_request()
                 self.deferred_waiting.add(request_to_skip)
-                holds_blocks = self._holds_kv_blocks(request_to_skip)
-                if holds_blocks and from_queue is not self.kv_holding_waiting:
+                should_drain = self._should_drain_in_pause(request_to_skip)
+                if should_drain and from_queue is not self.kv_holding_waiting:
                     step_started_kv_loads.append(request_to_skip)
-                elif holds_blocks:
+                elif should_drain:
                     step_skipped_kv_holding.appendleft(request_to_skip)
                 elif from_queue is self.async_kv_waiting:
                     step_skipped_async_kv.appendleft(request_to_skip)
@@ -1246,7 +1246,7 @@ class Scheduler(SchedulerInterface):
 
                 if (
                     request_queue is self.kv_holding_waiting
-                    and not self._holds_kv_blocks(request)
+                    and not self._should_drain_in_pause(request)
                 ):
                     # Its async KV load failed with no valid prefix, so
                     # _update_waiting_for_remote_kv freed its blocks.
@@ -2128,7 +2128,10 @@ class Scheduler(SchedulerInterface):
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
 
         # Put the request back to the waiting queue.
-        self.waiting.prepend_request(request)
+        if request.is_continuation:
+            self.kv_holding_waiting.prepend_request(request)
+        else:
+            self.waiting.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
@@ -3233,6 +3236,10 @@ class Scheduler(SchedulerInterface):
             or request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         )
 
+    @staticmethod
+    def _should_drain_in_pause(request: Request) -> bool:
+        return Scheduler._holds_kv_blocks(request) or request.is_continuation
+
     def _refresh_queued_workload(self, request: Request) -> None:
         """Recount a request whose status or token counts changed while it may
         be in a waiting queue. The queues count what enters and leaves them."""
@@ -3242,7 +3249,7 @@ class Scheduler(SchedulerInterface):
     def _enqueue_waiting_request(self, request: Request) -> None:
         if self._is_blocked_waiting_status(request.status):
             self.deferred_waiting.add(request)
-        if self._holds_kv_blocks(request):
+        if self._should_drain_in_pause(request):
             self.kv_holding_waiting.add_request(request)
         elif (
             self.connector is not None

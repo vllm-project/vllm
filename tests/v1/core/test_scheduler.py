@@ -4391,6 +4391,75 @@ def test_pause_new_ignores_streaming_session_waiting_for_input():
     assert scheduler.get_num_unfinished_requests() == 0
 
 
+def test_pause_new_drains_continuation_requests():
+    """Continuation steps of an in-flight multi-step request (e.g. beam search)
+    must drain under PAUSED_NEW (even if preempted), stay frozen under
+    PAUSED_ALL, and leave newly queued requests in `waiting` until resume."""
+    scheduler = create_scheduler(enable_prefix_caching=True, block_size=16)
+    cont, queued = create_requests(
+        num_requests=2,
+        num_tokens=16,
+        max_tokens=2,
+        block_size=16,
+        req_ids=["cont", "queued"],
+    )
+    cont.continuation_group_id = "beam-group"
+    cont.is_continuation = True
+
+    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+    scheduler.add_request(queued)
+    scheduler.add_request(cont)
+
+    assert scheduler.get_num_unfinished_requests() == 1
+    assert cont in scheduler.kv_holding_waiting
+    assert queued in scheduler.waiting
+
+    # PAUSED_ALL (mode="keep") must still freeze continuation requests.
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    assert scheduler.get_num_unfinished_requests() == 0
+    assert scheduler.schedule().total_num_scheduled_tokens == 0
+
+    # Back to PAUSED_NEW: continuation schedules while queued stays waiting.
+    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+    output = scheduler.schedule()
+    assert set(output.num_scheduled_tokens) == {"cont"}
+    assert list(scheduler.waiting) == [queued]
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(req_ids=["cont"], sampled_token_ids=[[1]]),
+    )
+
+    # Preempting a continuation under PAUSED_NEW must keep it drainable.
+    scheduler.running.remove(cont)
+    scheduler._preempt_request(cont, timestamp=0.0)
+    assert cont in scheduler.kv_holding_waiting
+    assert scheduler.get_num_unfinished_requests() == 1
+
+    # Drain continuation to completion.
+    steps = 0
+    while scheduler.has_requests():
+        steps += 1
+        assert steps <= 5, "continuation did not drain under PAUSED_NEW"
+        out = scheduler.schedule()
+        assert set(out.num_scheduled_tokens) <= {"cont"}
+        req_ids = list(out.num_scheduled_tokens)
+        scheduler.update_from_output(
+            out,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[[1] for _ in req_ids],
+            ),
+        )
+
+    assert cont.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert list(scheduler.waiting) == [queued]
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    # After resume, the queued request schedules normally.
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    assert set(scheduler.schedule().num_scheduled_tokens) == {"queued"}
+
+
 @pytest.mark.parametrize(
     ("load_modes", "expected_has_sync_loads"),
     [

@@ -155,6 +155,11 @@ class EngineCore:
         self._checkpoint_release_weights = False
         # Whether the workers' extensible KV cache holds nothing to keep.
         self._kv_cache_reclaimable = False
+        # Multi-step request groups (e.g. online beam search): initial step
+        # req_id -> group_id (promoted once step 0 finishes) and active groups
+        # whose continuation steps must drain under `mode="wait"`.
+        self._pending_continuation_reqs: dict[str, str] = {}
+        self._active_continuation_groups: set[str] = set()
 
         # plugins need to be loaded at the engine/scheduler level too
         from vllm.plugins import load_general_plugins
@@ -589,6 +594,13 @@ class EngineCore:
             )
 
         self.scheduler.add_request(request)
+        group_id = getattr(request, "continuation_group_id", None)
+        if (
+            isinstance(group_id, str)
+            and not request.abort_immediately
+            and getattr(request, "is_continuation", False) is not True
+        ):
+            self._pending_continuation_reqs[request.request_id] = group_id
         if request.abort_immediately:
             # Immediately abort so the connector's request_finished hook runs
             # to free any pre-admission KV-transfer resources.
@@ -599,7 +611,55 @@ class EngineCore:
         # TODO: The scheduler doesn't really need to know the
         # specific finish reason, TBD whether we propagate that
         # (i.e. client-aborted vs stop criteria met).
+        if pending := getattr(self, "_pending_continuation_reqs", None):
+            for req_id in request_ids:
+                pending.pop(req_id, None)
         self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
+
+    def _update_continuations_from_outputs(
+        self, outputs: dict[int, EngineCoreOutputs] | None
+    ) -> None:
+        pending = getattr(self, "_pending_continuation_reqs", None)
+        if not pending or not outputs:
+            return
+        for eco in outputs.values():
+            for out in eco.outputs:
+                if out.finish_reason is None:
+                    continue
+                group_id = pending.pop(out.request_id, None)
+                if group_id is not None and out.finish_reason not in (
+                    FinishReason.ABORT,
+                    FinishReason.ERROR,
+                ):
+                    self._active_continuation_groups.add(group_id)
+
+    def _clear_continuations(self) -> None:
+        if pending := getattr(self, "_pending_continuation_reqs", None):
+            pending.clear()
+        if active := getattr(self, "_active_continuation_groups", None):
+            active.clear()
+
+    def _has_draining_continuations(self) -> bool:
+        active = getattr(self, "_active_continuation_groups", None)
+        return bool(active) and self.scheduler.pause_state == PauseState.PAUSED_NEW
+
+    def _is_active_continuation(self, request: Request) -> bool:
+        if getattr(request, "is_continuation", False) is not True:
+            return False
+        group_id = getattr(request, "continuation_group_id", None)
+        active = getattr(self, "_active_continuation_groups", None)
+        return bool(active) and isinstance(group_id, str) and group_id in active
+
+    def end_continuation_group(self, group_id: str) -> None:
+        """Release tracking for a finished or cancelled multi-step request."""
+        if active := getattr(self, "_active_continuation_groups", None):
+            active.discard(group_id)
+        if pending := getattr(self, "_pending_continuation_reqs", None):
+            stale = [req_id for req_id, gid in pending.items() if gid == group_id]
+            for req_id in stale:
+                pending.pop(req_id, None)
+            if stale:
+                self.abort_requests(stale)
 
     @contextmanager
     def log_error_detail(self, scheduler_output: SchedulerOutput):
@@ -724,6 +784,7 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        self._update_continuations_from_outputs(engine_core_outputs)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
@@ -857,6 +918,7 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        self._update_continuations_from_outputs(engine_core_outputs)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
@@ -1073,6 +1135,7 @@ class EngineCore:
 
         if mode == "abort":
             self.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+            self._clear_continuations()
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
         self.scheduler.set_pause_state(pause_state)
@@ -1213,6 +1276,7 @@ class EngineCore:
             self.is_scheduler_paused()
             and not self.scheduler.has_requests()
             and not self.batch_queue
+            and not self._has_draining_continuations()
         ):
             raise RuntimeError(
                 "release_kv_cache_memory() requires a completed pause first"
@@ -1993,6 +2057,8 @@ class EngineCoreProc(EngineCore):
         return model_executed
 
     def _notify_idle_state_callbacks(self) -> None:
+        if self._has_draining_continuations():
+            return
         while self._idle_state_callbacks:
             callback = self._idle_state_callbacks.pop()
             callback(self)
@@ -2129,6 +2195,13 @@ class EngineCoreProc(EngineCore):
                 message="Server is shutting down. Please retry on another instance.",
                 retryable=True,
             )
+        elif getattr(request, "is_continuation", False) is True:
+            if self._is_active_continuation(request):
+                return False
+            self._send_abort_outputs_to_client(
+                [request.request_id], request.client_index
+            )
+            return True
         elif self.reject_new_requests:
             error = RequestError(
                 code="engine_paused",
@@ -2610,6 +2683,7 @@ class EngineCoreProc(EngineCore):
                 None, RequestStatus.FINISHED_ABORTED
             )
             self._send_abort_outputs(aborted_reqs)
+            self._clear_continuations()
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
         self.scheduler.set_pause_state(pause_state)
@@ -2716,7 +2790,7 @@ class EngineCoreProc(EngineCore):
         return `None` synchronously; False if the pause is still pending
         and the caller should register an idle-state callback to finish it.
         """
-        return not self.has_work()
+        return not self.has_work() and not self._has_draining_continuations()
 
     def _send_finish_outputs_to_client(
         self,
@@ -2990,7 +3064,10 @@ class DPEngineCoreProc(EngineCoreProc):
                 executed |= self._process_engine_step()
             self._maybe_publish_request_counts()
 
-            local_unfinished_reqs = self.scheduler.has_unfinished_requests()
+            local_unfinished_reqs = (
+                self.scheduler.has_unfinished_requests()
+                or self._has_draining_continuations()
+            )
             if not executed:
                 if not local_unfinished_reqs and not self.engines_running:
                     # All engines are idle.
