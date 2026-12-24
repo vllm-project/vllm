@@ -626,12 +626,15 @@ class ModelConfig:
                     and attr is None
                     and text_config is not config
                     and hasattr(text_config, key)
+                    # Setting both levels on purpose, e.g. `mrope_section` on
+                    # top for vLLM's M-RoPE check, is fine.
+                    and key not in (overrides.get("text_config") or {})
                 ):
                     logger.warning_once(
                         "hf_overrides sets %r on the top-level %s. This does "
                         "not update text_config.%s, which the language model "
                         "reads. To change the text config, use hf_overrides="
-                        "{'text_config': {%r: ...}}.",
+                        "{'text_config': {%r: ...}}, which merges into it.",
                         key,
                         type(config).__name__,
                         key,
