@@ -14,7 +14,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
-from vllm.multimodal.utils import get_mm_embedding_offsets
+from vllm.multimodal.utils import get_mm_embedding_ranges
 from vllm.multimodal.video_prune import evs, vidcom2
 
 
@@ -487,9 +487,39 @@ def test_pruned_video_chunked_prefill(split: int):
             VISION_START_TOKEN_ID,
             IMAGE_TOKEN_ID,
             VIDEO_TOKEN_ID,
-            multimodal_offsets=get_mm_embedding_offsets(features, lo, hi),
+            multimodal_ranges=get_mm_embedding_ranges(features, lo, hi),
         )
         torch.testing.assert_close(
             positions[:, lo:hi], expected[:, lo:hi], rtol=0, atol=0
         )
     assert len(tokens) + delta == next_pos
+
+
+@pytest.mark.parametrize("suffix", [0, 1])
+def test_pruned_video_bf16_end_position(suffix: int):
+    """A partial cache hit must preserve the grid end and the decode offset."""
+    tokens, features, _, _ = _build_prompt(["video"], (112, 4, 5), 1, 1120)
+    span = features[0].mm_position
+    end = span.offset + span.length
+    tokens = tokens[: end + suffix]
+    model = Qwen3VLForConditionalGeneration
+    positions, delta = model._get_mrope_input_positions(tokens, features, DummyConfig())
+
+    # The final frame retains its bottom-right patch. Its width coordinate
+    # (1117) and the end marker (1118) both round up to 1120 in BF16.
+    tail = torch.tensor(
+        [[0, 1113, 1116, 1117, 0, 1], [0, 1118, 1118, 1118, 0, 0]],
+        dtype=torch.bfloat16,
+    )
+    _, updated, new_delta = model._recompute_mrope_positions(
+        tokens,
+        [tail],
+        positions,
+        end - 2,
+        VISION_START_TOKEN_ID,
+        IMAGE_TOKEN_ID,
+        VIDEO_TOKEN_ID,
+        multimodal_ranges=get_mm_embedding_ranges(features, end - 2, len(tokens)),
+    )
+    assert new_delta == delta
+    torch.testing.assert_close(updated[:, end - 1 :], positions[:, end - 1 :])

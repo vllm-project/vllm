@@ -7,7 +7,7 @@ from vllm.config import ModelConfig
 from vllm.model_executor.models.interfaces import supports_multimodal_pruning
 from vllm.multimodal.utils import (
     copy_mm_embedding_modality,
-    get_mm_embedding_offsets,
+    get_mm_embedding_ranges,
 )
 from vllm.utils.func_utils import supports_kw
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -33,9 +33,9 @@ class MultiModalPruner:
         inputs_embeds_size: int,
     ) -> None:
         self.model = model
-        self._accepts_offsets = supports_kw(
+        self._accepts_ranges = supports_kw(
             model.recompute_mrope_positions,
-            "multimodal_offsets",
+            "multimodal_ranges",
             allow_var_kwargs=False,
         )
         self.rope_state = rope_state
@@ -76,13 +76,13 @@ class MultiModalPruner:
         for batch_idx, req_id in enumerate(input_batch.req_ids):
             num_computed = num_computed_list[batch_idx]
             query_end = num_computed + num_scheduled_list[batch_idx]
-            offsets = get_mm_embedding_offsets(
+            ranges = get_mm_embedding_ranges(
                 self.encoder_cache.mm_features[req_id], num_computed, query_end
             )
-            if not offsets:
+            if not ranges:
                 continue
-            req_embeds = mm_embeds[pos : pos + len(offsets)]
-            pos += len(offsets)
+            req_embeds = mm_embeds[pos : pos + len(ranges)]
+            pos += len(ranges)
 
             req_idx = req_idx_list[batch_idx]
             prefill_len = prefill_lens_list[batch_idx]
@@ -95,7 +95,7 @@ class MultiModalPruner:
                 multimodal_embeddings=req_embeds,
                 mrope_positions=mrope_positions,
                 num_computed_tokens=num_computed,
-                **({"multimodal_offsets": offsets} if self._accepts_offsets else {}),
+                **({"multimodal_ranges": ranges} if self._accepts_ranges else {}),
             )
             self.rope_state.update_prefill_positions(req_idx, new_positions, delta)
             cleaned.extend(

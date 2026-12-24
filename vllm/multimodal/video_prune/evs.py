@@ -12,6 +12,8 @@ import typing
 
 import torch
 
+from vllm.multimodal.inputs import PlaceholderRange
+
 
 def compute_retained_tokens_count(
     tokens_per_frame: int, num_frames: int, q: float
@@ -160,7 +162,7 @@ def recompute_mrope_positions(
     image_token_id: int,
     video_token_id: int,
     *,
-    multimodal_offsets: list[int] | None = None,
+    multimodal_ranges: list[PlaceholderRange] | None = None,
 ) -> tuple[torch.LongTensor, int]:
     """Update part of input mrope positions.
     Original mrope_positions are computed incorrectly, so once we prune media
@@ -177,7 +179,7 @@ def recompute_mrope_positions(
     do not reflect location of media position in sequence - they are computed
     like the media is in the 0-th position in the sequence.
 
-    With placeholder offsets, only the gathered slices need updating. Otherwise
+    With placeholder ranges, only the gathered slices need updating. Otherwise
     infer media boundaries from the prompt and shift the following text.
 
     Args:
@@ -198,7 +200,7 @@ def recompute_mrope_positions(
         vision_start_token_id: Token indicating start of vision media.
         image_token_id: Image token id
         video_token_id: Video token id
-        multimodal_offsets: Full placeholder starts in the request for Qwen3-VL
+        multimodal_ranges: Full placeholder ranges in the request for Qwen3-VL
             slices, including any timestamps before the first vision token.
 
     Returns:
@@ -211,20 +213,25 @@ def recompute_mrope_positions(
     )  # (3, N)
     N = input_ids.numel()
 
-    if multimodal_offsets is not None or not multimodal_positions:
+    if multimodal_ranges is not None:
         # Qwen3-VL packs all retained video IDs into the first frame, but the
         # embeddings keep their original frame order. The initial positions
         # already account for each full grid, including frames with no tokens.
-        # Only replace the gathered rows, leaving text and other items intact.
-        for offset, mm_pos in zip(
-            multimodal_offsets or (), multimodal_positions, strict=True
-        ):
-            if mm_pos.shape[1] == 0:
-                continue
-            start = max(offset, num_computed_tokens)
-            end = start + mm_pos.shape[1]
-            positions[:, start:end] = mm_pos[:3] + mrope_positions[0, offset]
+        for span, mm_pos in zip(multimodal_ranges, multimodal_positions, strict=True):
+            start = max(span.offset, num_computed_tokens)
+            # Keep the exact grid endpoint (vision_end or the last image
+            # patch). The embedding may have rounded its position in BF16.
+            end = min(start + mm_pos.shape[1], span.offset + span.length - 1)
+            if start < end:
+                positions[:, start:end] = (
+                    mm_pos[:3, : end - start] + mrope_positions[0, span.offset]
+                )
 
+        # Earlier rows can round past the final position.
+        delta = int(positions[:, -1].max().item()) + 1 - N if N else 0
+        return positions, delta
+
+    if not multimodal_positions:
         delta = int((positions.max().item() + 1) - N) if positions.numel() else -N
         return positions, delta
 
