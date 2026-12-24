@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 import time
 from collections import defaultdict
 from contextlib import contextmanager
@@ -386,3 +387,18 @@ def set_forward_context(
                         ),
                         forward_stats,
                     )
+
+
+if os.environ.get("QWEN4_RL_ALIGNMENT") == "1":
+    from contextvars import ContextVar
+
+    qwen4_long_capture = ContextVar("q4_long_capture", default=False)
+    qwen4_dense_capture = ContextVar("q4_dense_capture", default=False)
+    qwen4_dense_replay_metadata = ContextVar("q4_dense_replay_metadata", default=False)
+    qwen4_capture_key = ContextVar("q4_capture_key", default=None)
+    qwen4_replay_key = ContextVar("q4_replay_key", default=None)
+    qwen4_captured_geometry = set()
+    qwen4_eager_bound = ContextVar("q4_eager_length_bound", default=None)
+    qwen4_scheduler_spans = ContextVar("q4_scheduler_prompt_spans", default=None)
+    qwen4_prompt_spans = ContextVar("q4_attention_prompt_spans", default=None)
+    qwen4_scheduled_rows = ContextVar("q4_textgr_scheduled_rows", default=None)

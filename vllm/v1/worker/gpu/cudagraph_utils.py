@@ -59,6 +59,9 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
@@ -90,6 +93,9 @@ class BatchExecutionDescriptor:
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
 
+    if _QWEN4_RL_ALIGNMENT:
+        q4_dense_graph: bool = False
+        q4_long_graph: bool = False
     def dummy_num_reqs(self, max_num_reqs: int) -> int:
         return self.num_reqs or min(self.num_tokens, max_num_reqs)
 
@@ -412,9 +418,23 @@ class CudaGraphManager:
         )
         for desc in decode_descs + token_keyed_descs:
             descs_by_mode[desc.cg_mode].append(desc)
-        for mode, descs in descs_by_mode.items():
-            descs.sort(key=lambda d: d.num_tokens, reverse=True)
-            self._capture_descs[mode] = descs
+        if _QWEN4_RL_ALIGNMENT:
+            for mode, descs in descs_by_mode.items():
+                if (mode == CUDAGraphMode.FULL and self.vllm_config.speculative_config is None
+                        and self.vllm_config.parallel_config.data_parallel_size == 1
+                        and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
+                        and {d.num_tokens for d in descs} == {4, 8, 12, 16, 24, 32, 48, 56, 64}):
+                    choices = [d for d in descs if d.num_tokens == d.num_reqs
+                               and d.num_ubatches == 1 and d.num_active_loras == 0
+                               and (d.uniform_token_count == 1 or (d.uniform_token_count is None and d.max_query_len == 1))]
+                    descs.extend(replace(d, q4_long_graph=True) for d in choices)
+                    descs.extend(replace(d, q4_dense_graph=True) for d in choices)
+                descs.sort(key=lambda d: d.num_tokens, reverse=True)
+                self._capture_descs[mode] = descs
+        else:
+            for mode, descs in descs_by_mode.items():
+                descs.sort(key=lambda d: d.num_tokens, reverse=True)
+                self._capture_descs[mode] = descs
 
         # A uniform decode batch looks up its request count among the graphs of
         # its own query length, so one query length never shadows another.
@@ -499,78 +519,152 @@ class CudaGraphManager:
             stream: Capture on this stream instead of a new one.
 
         """
-        with graph_capture(self.device, stream) as context, ExitStack() as stack:
-            self.capture_stream = context.stream
-            if self.ubatch_runner is not None:
-                # Join parked threads on failure to avoid blocking later captures.
-                stack.callback(self.ubatch_runner.abort_pending_run)
-            # Capture in order: PIECEWISE first, then FULL. FULL graphs no wider
-            # than the widest PIECEWISE graph fit in its already allocated
-            # buffers in the graph pool.
-            for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
-                if mode not in self._capture_descs:
-                    continue
+        if _QWEN4_RL_ALIGNMENT:
+            with graph_capture(self.device, stream) as context, ExitStack() as stack:
+                self.capture_stream = context.stream
+                if self.ubatch_runner is not None:
+                    # Join parked threads on failure to avoid blocking later captures.
+                    stack.callback(self.ubatch_runner.abort_pending_run)
+                # Capture in order: PIECEWISE first, then FULL. FULL graphs no wider
+                # than the widest PIECEWISE graph fit in its already allocated
+                # buffers in the graph pool.
+                for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
+                    if mode not in self._capture_descs:
+                        continue
 
-                descs = self._capture_descs[mode]
-                if (
-                    mode == CUDAGraphMode.FULL
-                    and self._max_full_descs_to_capture is not None
-                ):
-                    # Profiling only: capture a sample of the largest FULL
-                    # graphs; the total cost is extrapolated from their
-                    # per-graph memory deltas.
-                    descs = descs[: self._max_full_descs_to_capture]
-                to_warm = descs_to_warm(
-                    descs, self.compilation_config, self.max_num_reqs
-                )
-                if is_global_first_rank():
-                    descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
-                for desc in descs:
-                    # Prepare inputs and get forward function
-                    forward_fn = create_forward_fn(desc)
-                    if desc in to_warm:
-                        self._warmup_for_capture(forward_fn)
-                        if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
-                            # The eager forward consumed the prepared state.
-                            forward_fn = create_forward_fn(desc)
-
-                    # Capture
-                    logger.debug(
-                        "CG Capture: mode=%s, batch_desc=%s",
-                        desc.cg_mode.name,
-                        desc,
+                    descs = self._capture_descs[mode]
+                    if (
+                        mode == CUDAGraphMode.FULL
+                        and self._max_full_descs_to_capture is not None
+                    ):
+                        # Profiling only: capture a sample of the largest FULL
+                        # graphs; the total cost is extrapolated from their
+                        # per-graph memory deltas.
+                        descs = descs[: self._max_full_descs_to_capture]
+                    to_warm = descs_to_warm(
+                        descs, self.compilation_config, self.max_num_reqs
                     )
-                    if desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                        forward_fn(CUDAGraphMode.PIECEWISE)
-                    else:
-                        assert desc not in self.graphs, (
-                            f"Graph already captured for {desc}"
+                    if is_global_first_rank():
+                        descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
+                    for desc in descs:
+                        # Prepare inputs and get forward function
+                        forward_fn = create_forward_fn(desc)
+                        if desc in to_warm or desc.q4_dense_graph or desc.q4_long_graph:
+                            self._warmup_for_capture(lambda mode: qwen4_capture_forward(self, desc, forward_fn, mode))
+                            if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
+                                # The eager forward consumed the prepared state.
+                                forward_fn = create_forward_fn(desc)
+
+                        # Capture
+                        logger.debug(
+                            "CG Capture: mode=%s, batch_desc=%s",
+                            desc.cg_mode.name,
+                            desc,
                         )
-                        graph = torch.cuda.CUDAGraph()
-                        # Sync offloader's copy stream before capture.
-                        # Ensure any pre-capture prefetches from offloader are complete.
-                        get_offloader().sync_prev_onload()
-                        if self._capture_mem_samples is not None:
-                            torch.accelerator.synchronize()
-                            free_before = torch.accelerator.get_memory_info()[0]
-                        with (
-                            capture_pool(self.pool, self.vllm_config) as pool,
-                            torch.cuda.graph(
-                                graph, pool, stream=self._capture_stream(desc)
-                            ),
-                        ):
-                            forward_fn(CUDAGraphMode.FULL)
-                            # Join offloader's copy stream after forward to avoid
-                            # unjoined stream error. The last layer's start_prefetch
-                            # forks copy_stream, but wait_prefetch only happens in
-                            # the next forward pass.
-                            get_offloader().join_after_forward()
-                        if self._capture_mem_samples is not None:
-                            torch.accelerator.synchronize()
-                            free_after = torch.accelerator.get_memory_info()[0]
-                            self._capture_mem_samples.append(free_before - free_after)
-                        self.graphs[desc] = graph
-                        compilation_counter.num_cudagraph_captured += 1
+                        if desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                            forward_fn(CUDAGraphMode.PIECEWISE)
+                        else:
+                            assert desc not in self.graphs, (
+                                f"Graph already captured for {desc}"
+                            )
+                            graph = torch.cuda.CUDAGraph()
+                            # Sync offloader's copy stream before capture.
+                            # Ensure any pre-capture prefetches from offloader are complete.
+                            get_offloader().sync_prev_onload()
+                            if self._capture_mem_samples is not None:
+                                torch.accelerator.synchronize()
+                                free_before = torch.accelerator.get_memory_info()[0]
+                            with (
+                                capture_pool(self.pool, self.vllm_config) as pool,
+                                torch.cuda.graph(
+                                    graph, pool, stream=self._capture_stream(desc)
+                                ),
+                            ):
+                                qwen4_capture_forward(self, desc, forward_fn, CUDAGraphMode.FULL)
+                                # Join offloader's copy stream after forward to avoid
+                                # unjoined stream error. The last layer's start_prefetch
+                                # forks copy_stream, but wait_prefetch only happens in
+                                # the next forward pass.
+                                get_offloader().join_after_forward()
+                            if self._capture_mem_samples is not None:
+                                torch.accelerator.synchronize()
+                                free_after = torch.accelerator.get_memory_info()[0]
+                                self._capture_mem_samples.append(free_before - free_after)
+                            self.graphs[desc] = graph
+                            compilation_counter.num_cudagraph_captured += 1
+        else:
+            with graph_capture(self.device, stream) as context, ExitStack() as stack:
+                self.capture_stream = context.stream
+                if self.ubatch_runner is not None:
+                    # Join parked threads on failure to avoid blocking later captures.
+                    stack.callback(self.ubatch_runner.abort_pending_run)
+                # Capture in order: PIECEWISE first, then FULL. FULL graphs no wider
+                # than the widest PIECEWISE graph fit in its already allocated
+                # buffers in the graph pool.
+                for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
+                    if mode not in self._capture_descs:
+                        continue
+
+                    descs = self._capture_descs[mode]
+                    if (
+                        mode == CUDAGraphMode.FULL
+                        and self._max_full_descs_to_capture is not None
+                    ):
+                        # Profiling only: capture a sample of the largest FULL
+                        # graphs; the total cost is extrapolated from their
+                        # per-graph memory deltas.
+                        descs = descs[: self._max_full_descs_to_capture]
+                    to_warm = descs_to_warm(
+                        descs, self.compilation_config, self.max_num_reqs
+                    )
+                    if is_global_first_rank():
+                        descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
+                    for desc in descs:
+                        # Prepare inputs and get forward function
+                        forward_fn = create_forward_fn(desc)
+                        if desc in to_warm:
+                            self._warmup_for_capture(forward_fn)
+                            if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
+                                # The eager forward consumed the prepared state.
+                                forward_fn = create_forward_fn(desc)
+
+                        # Capture
+                        logger.debug(
+                            "CG Capture: mode=%s, batch_desc=%s",
+                            desc.cg_mode.name,
+                            desc,
+                        )
+                        if desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                            forward_fn(CUDAGraphMode.PIECEWISE)
+                        else:
+                            assert desc not in self.graphs, (
+                                f"Graph already captured for {desc}"
+                            )
+                            graph = torch.cuda.CUDAGraph()
+                            # Sync offloader's copy stream before capture.
+                            # Ensure any pre-capture prefetches from offloader are complete.
+                            get_offloader().sync_prev_onload()
+                            if self._capture_mem_samples is not None:
+                                torch.accelerator.synchronize()
+                                free_before = torch.accelerator.get_memory_info()[0]
+                            with (
+                                capture_pool(self.pool, self.vllm_config) as pool,
+                                torch.cuda.graph(
+                                    graph, pool, stream=self._capture_stream(desc)
+                                ),
+                            ):
+                                forward_fn(CUDAGraphMode.FULL)
+                                # Join offloader's copy stream after forward to avoid
+                                # unjoined stream error. The last layer's start_prefetch
+                                # forks copy_stream, but wait_prefetch only happens in
+                                # the next forward pass.
+                                get_offloader().join_after_forward()
+                            if self._capture_mem_samples is not None:
+                                torch.accelerator.synchronize()
+                                free_after = torch.accelerator.get_memory_info()[0]
+                                self._capture_mem_samples.append(free_before - free_after)
+                            self.graphs[desc] = graph
+                            compilation_counter.num_cudagraph_captured += 1
 
         self._graphs_captured = True
 
@@ -1239,3 +1333,153 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     runner.maybe_remove_all_loras(runner.lora_config)
     gc.collect()
     torch.accelerator.empty_cache()
+
+
+if _QWEN4_RL_ALIGNMENT:
+    from vllm.forward_context import (
+        qwen4_capture_key,
+        qwen4_dense_capture,
+        qwen4_dense_replay_metadata,
+        qwen4_eager_bound,
+        qwen4_long_capture,
+        qwen4_replay_key,
+    )
+
+    QWEN4_VALIDATED_SIZES = frozenset((4, 8, 12, 16, 24, 32, 48, 56, 64))
+
+    def qwen4_is_dense(desc):
+        return not desc.q4_long_graph and desc.q4_dense_graph
+
+    def qwen4_supported(manager, desc):
+        config = manager.vllm_config
+        eligible = (
+            hasattr(manager, "model_runner")
+            and config.speculative_config is None
+            and config.parallel_config.data_parallel_size == 1
+            and config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
+            and desc.cg_mode == CUDAGraphMode.FULL
+            and (
+                desc.uniform_token_count == 1
+                or (desc.uniform_token_count is None and desc.max_query_len == 1)
+            )
+            and desc.num_tokens == desc.num_reqs
+            and desc.num_ubatches == 1
+            and desc.num_active_loras == 0
+        )
+        if not eligible:
+            return False
+        cache = getattr(manager, "_q4_graph_layouts", None)
+        if cache is None:
+            cache = manager._q4_graph_layouts = {}
+        key = (desc.uniform_token_count, desc.max_query_len)
+        if key not in cache:
+            sizes = {
+                d.num_tokens
+                for d in manager._capture_descs.get(CUDAGraphMode.FULL, ())
+                if (d.uniform_token_count, d.max_query_len) == key
+                and d.num_tokens == d.num_reqs
+                and d.num_ubatches == 1
+                and d.num_active_loras == 0
+            }
+            cache[key] = sizes == QWEN4_VALIDATED_SIZES
+        return cache[key]
+
+    def qwen4_capture_forward(manager, desc, forward, mode):
+        key = qwen4_capture_key.set((id(manager), desc) if qwen4_supported(manager, desc) else None)
+        long_token = qwen4_long_capture.set(desc.q4_long_graph and qwen4_supported(manager, desc))
+        token = qwen4_dense_capture.set(qwen4_supported(manager, desc) and qwen4_is_dense(desc))
+        try:
+            return forward(mode)
+        finally:
+            qwen4_capture_key.reset(key)
+            qwen4_dense_capture.reset(token)
+            qwen4_long_capture.reset(long_token)
+
+    def qwen4_prepare_for_graph(
+        runner, desc, *args, q4_eager_bound=None, q4_phase_spans=None, q4_prompt_spans=None, **kwargs
+    ):
+        manager = runner.cudagraph_manager
+        dense = (
+            desc.cg_mode == CUDAGraphMode.FULL
+            and qwen4_is_dense(desc)
+            and not kwargs.get("for_capture")
+            and desc in manager.graphs
+            and qwen4_supported(manager, desc)
+        )
+        from vllm.forward_context import qwen4_prompt_spans, qwen4_scheduler_spans
+
+        prompt_token = qwen4_prompt_spans.set(q4_prompt_spans)
+        span_token = qwen4_scheduler_spans.set(q4_phase_spans)
+        boundary = qwen4_eager_bound.set(q4_eager_bound)
+        ready = (
+            desc.cg_mode == CUDAGraphMode.FULL
+            and not kwargs.get("for_capture")
+            and desc in manager.graphs
+            and qwen4_supported(manager, desc)
+        )
+        key = qwen4_replay_key.set((id(manager), desc) if ready else None)
+        token = qwen4_dense_replay_metadata.set(dense)
+        try:
+            return runner.model_state.prepare_attn(*args, **kwargs)
+        finally:
+            qwen4_replay_key.reset(key)
+            qwen4_dense_replay_metadata.reset(token)
+            qwen4_eager_bound.reset(boundary)
+            qwen4_scheduler_spans.reset(span_token)
+            qwen4_prompt_spans.reset(prompt_token)
+
+    def route_qwen4_graph(runner, desc, batch, live_tokens, dummy):
+        manager = runner.cudagraph_manager
+        if not qwen4_supported(manager, desc) or desc not in manager.graphs:
+            return desc
+
+        def kind(d):
+            return "long" if d.q4_long_graph else ("dense" if qwen4_is_dense(d) else "general")
+
+        desired = "general"
+        if (
+            not dummy
+            and batch is not None
+            and batch.decode_graph_eligible
+            and len(batch.idx_mapping_np) == live_tokens
+            and live_tokens > 0
+        ):
+            ends = runner.req_states.num_computed_tokens_np[batch.idx_mapping_np] + batch.num_scheduled_tokens
+            desired = (
+                "dense"
+                if int(ends.max()) <= 2048
+                else ("long" if int(ends.min()) > 2048 and int(ends.max()) <= 4096 else "general")
+            )
+        if kind(desc) == desired:
+            selected = desc
+        else:
+            cache = getattr(manager, "_q4_decode_routes", None)
+            if cache is None:
+                cache = manager._q4_decode_routes = {}
+            key = (desc, live_tokens, desired)
+            if key not in cache:
+                choices = [
+                    d
+                    for d in manager.graphs
+                    if qwen4_supported(manager, d)
+                    and d.max_query_len == desc.max_query_len
+                    and d.uniform_token_count == desc.uniform_token_count
+                    and d.num_tokens >= live_tokens
+                ]
+                preferred = [d for d in choices if kind(d) == desired]
+                general = [d for d in choices if kind(d) == "general"]
+                valid = preferred or general
+                if not valid:
+                    raise RuntimeError("No safe general decode graph for this batch")
+                cache[key] = min(valid, key=lambda d: d.num_tokens)
+            selected = cache[key]
+        flags = getattr(manager, "_q4_reported_graph_classes", None)
+        if flags is None:
+            flags = manager._q4_reported_graph_classes = set()
+        key = (kind(selected), selected.num_tokens)
+        if not dummy and key not in flags:
+            print(
+                f"Q4_DECODE_CLASS phase={key[0]} graph={selected.num_tokens} live={live_tokens}", flush=True
+            )
+            flags.add(key)
+        return selected

@@ -63,6 +63,9 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 if TYPE_CHECKING:
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
@@ -778,7 +781,28 @@ class GroupCoordinator:
         # Launch before yielding: the comm stream then waits on a compute event
         # recorded after every read of whichever freed block the output reuses.
         dbo_switch_to_comm_sync("all-reduce-overlap")
-        out = self.device_communicator.all_reduce(input_)
+        if _QWEN4_RL_ALIGNMENT:
+            if (self.world_size == 4 and input_.dtype == torch.bfloat16 and input_.ndim == 2
+                    and input_.shape[1] == 2048 and 6144 <= input_.shape[0] <= 8192
+                    and getattr(self.device_communicator, "quantized_ar", None) is None):
+                out = qwen4_gather_pairwise(input_, self.device_group)
+            elif self.world_size == 4 and input_.dtype == torch.bfloat16 and input_.ndim == 2 and input_.shape[1] == 2048 and input_.shape[0] > 1024:
+                # Keep each BF16 TP4 collective within the measured pairwise reduction range.
+                if not getattr(self, "_logged_tp49", False):
+                    print("Q4_TP49", self.unique_name, input_.shape, input_.dtype, flush=True)
+                    self._logged_tp49 = True
+                chunks = []
+                for slab in input_.split(2048, dim=0):
+                    if slab.shape[0] == 2048 or slab.shape[0] <= 1024:
+                        chunks.append(self.device_communicator.all_reduce(slab.contiguous()))
+                    else:
+                        chunks.extend(self.device_communicator.all_reduce(chunk.contiguous())
+                                      for chunk in slab.split(1024, dim=0))
+                out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+            else:
+                out = self.device_communicator.all_reduce(input_)
+        else:
+            out = self.device_communicator.all_reduce(input_)
         dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
         return out
 
@@ -2912,3 +2936,28 @@ def _node_count(pg: ProcessGroup | StatelessProcessGroup) -> int:
                 node_assignment[other_rank] = next_node_id
 
     return next_node_id
+
+
+if _QWEN4_RL_ALIGNMENT:
+    import torch.distributed as dist
+    from vllm.triton_utils import tl, triton
+
+    @triton.jit
+    def _qwen4_sum_four(buf, out, size, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = i < size
+        a = tl.load(buf + i, mask, other=0).to(tl.float32)
+        b = tl.load(buf + size + i, mask, other=0).to(tl.float32)
+        c = tl.load(buf + 2 * size + i, mask, other=0).to(tl.float32)
+        d = tl.load(buf + 3 * size + i, mask, other=0).to(tl.float32)
+        ac = (a + c).to(tl.bfloat16).to(tl.float32)
+        bd = (b + d).to(tl.bfloat16).to(tl.float32)
+        tl.store(out + i, (ac + bd).to(tl.bfloat16), mask)
+
+    def qwen4_gather_pairwise(x, group):
+        rows, width = x.shape
+        gathered = torch.empty((4 * rows, width), dtype=x.dtype, device=x.device)
+        out = torch.empty((rows, width), dtype=x.dtype, device=x.device)
+        dist.all_gather_into_tensor(gathered, x.contiguous(), group=group)
+        _qwen4_sum_four[(triton.cdiv(x.numel(), 2048),)](gathered, out, x.numel(), 2048)
+        return out

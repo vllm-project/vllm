@@ -98,6 +98,9 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 logger = init_logger(__name__)
 
 
@@ -496,6 +499,10 @@ class Scheduler(SchedulerInterface):
             and self.hash_block_size < self.block_size
             and self.kv_cache_manager.enable_partial_hash_hits
         )
+        if _QWEN4_RL_ALIGNMENT:
+            if (vllm_config.speculative_config is None and not vllm_config.cache_config.enable_prefix_caching
+                    and vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")):
+                self.prefill_chunk_alignment = max(32, self.prefill_chunk_alignment)
         if self.prefill_chunk_alignment > 1:
             self._validate_prefill_chunk_alignment()
         # Only split at shared-prefix junctions the manager can publish.
