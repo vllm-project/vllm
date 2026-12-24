@@ -1887,7 +1887,11 @@ def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     shared_kwargs = (
-        {"shared_intermediate_size": shared_inter, "prequantized": True}
+        {
+            "shared_intermediate_size": shared_inter,
+            "shared_spec": MEGA_MOE_BF16.routed,
+            "prequantized": True,
+        }
         if fuse_shared
         else {}
     )

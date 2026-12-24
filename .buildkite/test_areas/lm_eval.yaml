@@ -59,14 +59,14 @@ steps:
   device: h200_35gb
   key: lm-eval-watermarking
   automatic_shard: true
-  # Recorded runs took 80–140 seconds
-  timeout_in_minutes: 10
+  timeout_in_minutes: 30
   source_file_dependencies:
   - .buildkite/test_areas/lm_eval.yaml
   - tests/evals/gsm8k/
   - tests/watermarking/test_watermarking_e2e.py
   - vllm/config/vllm.py
   - vllm/config/watermarking.py
+  - vllm/model_executor/models/qwen3_dflash2.py
   - vllm/sampling_params.py
   - vllm/v1/engine/core.py
   - vllm/v1/engine/input_processor.py
@@ -440,7 +440,7 @@ steps:
   - vllm/models/deepseek_v41/
   - vllm/models/kimi_k3/
   - vllm/model_executor/models/qwen3_dspark.py
-  - vllm/v1/spec_decode/metrics.py
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
   - vllm/v1/worker/gpu/spec_decode/dflash/
   - vllm/v1/worker/gpu/spec_decode/dspark/
@@ -490,7 +490,7 @@ steps:
       - vllm/v1/attention/
       - vllm/v1/core/kv_cache_utils.py
       - vllm/v1/core/kv_cache_planning.py
-      - vllm/v1/spec_decode/metrics.py
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
@@ -609,7 +609,7 @@ steps:
       - vllm/model_executor/kernels/linear/
       - vllm/third_party/flash_linear_attention/ops/
       - vllm/v1/attention/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
@@ -703,7 +703,7 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/layers/fused_moe/
       - vllm/v1/attention/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/core/kv_cache_utils.py
       - vllm/v1/core/kv_cache_planning.py
@@ -750,7 +750,7 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/layers/fused_moe/
       - vllm/v1/attention/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/core/kv_cache_utils.py
       - vllm/v1/core/kv_cache_planning.py
@@ -797,7 +797,7 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/layers/fused_moe/
       - vllm/v1/attention/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/core/kv_cache_utils.py
       - vllm/v1/core/kv_cache_planning.py
@@ -844,7 +844,7 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/layers/fused_moe/
       - vllm/v1/attention/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/core/kv_cache_utils.py
       - vllm/v1/core/kv_cache_planning.py
@@ -891,7 +891,7 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/layers/fused_moe/
       - vllm/v1/attention/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/core/kv_cache_utils.py
       - vllm/v1/core/kv_cache_planning.py
@@ -1611,6 +1611,106 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
 
+- label: ":amd: (Strix Halo) [Nightly] GPQA Eval (GPT-OSS)"
+  key: amd-gpqa-eval-gpt-oss-strix-halo
+  automatic_shard: true
+  dind: false
+  device: gfx1151
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 60
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+
+- label: ":amd: (Strix Halo) [Nightly] GPQA Eval (GPT-OSS) (AITER)"
+  key: amd-gpqa-eval-gpt-oss-aiter-strix-halo
+  automatic_shard: true
+  dind: false
+  device: gfx1151
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 60
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+
+- label: ":amd: (R9700) [Nightly] GPQA Eval (GPT-OSS)"
+  key: amd-gpqa-eval-gpt-oss-r9700
+  automatic_shard: true
+  dind: false
+  device: gfx1201
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 60
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
+
+- label: ":amd: (R9700) [Nightly] GPQA Eval (GPT-OSS) (AITER)"
+  key: amd-gpqa-eval-gpt-oss-aiter-r9700
+  automatic_shard: true
+  dind: false
+  device: gfx1201
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 60
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
+
 - label: ":nvidia: (DGX Spark) [Nightly] GSM8K Eval (NVFP4 Models)"
   key: gsm8k-eval-nvfp4-dgx-spark
   automatic_shard: true
@@ -1653,7 +1753,7 @@ steps:
   - vllm/utils/flashinfer.py
   - vllm/v1/attention/backends/flashinfer.py
   - vllm/v1/attention/backends/gdn_attn.py
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
   - tests/evals/gsm8k/
   working_dir: "/vllm-workspace/"
