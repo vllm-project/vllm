@@ -35,10 +35,9 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class StreamingInput:
-    """Input data for a streaming generation request.
+    """An input update for generate() or causal LAST classification in encode().
 
-    This is used with generate() to support multi-turn streaming sessions
-    where inputs are provided via an async generator.
+    Sampling overrides apply only to generation.
     """
 
     prompt: PromptType | EngineInput
@@ -122,7 +121,7 @@ class EngineClient(ABC):
     @abstractmethod
     def encode(
         self,
-        prompt: PromptType | EngineInput,
+        prompt: PromptType | EngineInput | AsyncGenerator[StreamingInput, None],
         pooling_params: PoolingParams,
         request_id: str,
         lora_request: LoRARequest | None = None,

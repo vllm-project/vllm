@@ -7,11 +7,15 @@ from unittest import mock
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
+import torch
 
 from vllm.engine.protocol import StreamingInput
 from vllm.exceptions import VLLMValidationError
+from vllm.inputs.engine import tokens_input
 from vllm.lora.dp_manager import DPLoRAManager
 from vllm.outputs import STREAM_FINISHED, RequestOutput
+from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.output_processor import RequestOutputCollector
@@ -283,3 +287,154 @@ async def test_handle_inputs_stops_after_session_finished(
     sent = [call.args[0] for call in llm._add_request.await_args_list]
     # Both chunks then the final request, or only the first chunk.
     assert sent == ([reqs[1], reqs[2], reqs[0]] if session_live else [reqs[1]])
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def classifier(tmp_path_factory):
+    """Run a small causal classifier with local weights and no tokenizer."""
+    from transformers import LlamaConfig, LlamaForSequenceClassification
+
+    from vllm.config import PoolerConfig
+    from vllm.engine.arg_utils import AsyncEngineArgs
+
+    tmp_path = tmp_path_factory.mktemp("classifier")
+    config = LlamaConfig(
+        vocab_size=512,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_labels=3,
+        max_position_embeddings=128,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(10)
+        LlamaForSequenceClassification(config).save_pretrained(tmp_path)
+
+    args = AsyncEngineArgs(
+        model=str(tmp_path),
+        runner="pooling",
+        pooler_config=PoolerConfig(seq_pooling_type="LAST"),
+        dtype="float32",
+        max_model_len=128,
+        max_num_seqs=2,
+        enable_prefix_caching=True,
+        enforce_eager=True,
+        skip_tokenizer_init=True,
+    )
+    engine = AsyncLLM.from_engine_args(args)
+    try:
+        yield engine
+    finally:
+        engine.shutdown()
+
+
+async def _updates(*parts: list[int]):
+    for part in parts:
+        yield StreamingInput(prompt=tokens_input(part))
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_streaming_classify_matches_prefixes(classifier):
+    """Each result must keep its own prefix, including its last input ID."""
+    params = PoolingParams(task="classify", use_activation=False)
+    parts = [[10, 11, 12], list(range(13, 81)), [81]]
+    results = [o async for o in classifier.encode(_updates(*parts), params, "live")]
+    assert parts[0] == [10, 11, 12]
+    prefix = []
+    for i, (part, output) in enumerate(zip(parts, results, strict=True)):
+        prefix.extend(part)
+        assert output.prompt_token_ids == prefix
+        (expected,) = [
+            o
+            async for o in classifier.encode(
+                tokens_input(prefix.copy()), params, f"replay-{i}"
+            )
+        ]
+        torch.testing.assert_close(
+            output.outputs.data, expected.outputs.data, atol=1e-4, rtol=1e-4
+        )
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_streaming_classify_limits(classifier):
+    params = PoolingParams(task="classify")
+
+    async def collect(*parts):
+        return [o async for o in classifier.encode(_updates(*parts), params, "limits")]
+
+    assert await collect() == []
+    assert len(await collect([1] * 126, [2, 3])) == 2
+    with pytest.raises(VLLMValidationError, match="max_model_len"):
+        await collect([1] * 126, [2, 3, 4])
+    with pytest.raises(VLLMValidationError, match="causal LAST"):
+        await anext(
+            classifier.encode(
+                _updates([1]), PoolingParams(task="token_classify"), "other"
+            )
+        )
+    assert not classifier.output_processor.has_unfinished_requests()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("before_input", [True, False])
+async def test_streaming_classify_abort(classifier, before_input):
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def blocked():
+        try:
+            if not before_input:
+                yield StreamingInput(prompt=tokens_input([10]))
+            waiting.set()
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    outputs = classifier.encode(blocked(), PoolingParams(task="classify"), "paused")
+    if not before_input:
+        assert (await anext(outputs)).prompt_token_ids == [10]
+    reader = asyncio.create_task(anext(outputs, None))
+    await asyncio.wait_for(waiting.wait(), timeout=5)
+    assert classifier.get_num_unfinished_requests() == (0 if before_input else 1)
+    await classifier.abort("paused")
+    await asyncio.wait_for(closed.wait(), timeout=5)
+    assert await asyncio.wait_for(reader, timeout=5) is None
+    assert not classifier.output_processor.has_unfinished_requests()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_streaming_classify_paused_reader(classifier):
+    """Release an errored request without waiting for the reader to resume."""
+    failed = asyncio.Event()
+
+    async def timed_out():
+        yield StreamingInput(prompt=tokens_input([10]))
+        failed.set()
+        raise TimeoutError("input deadline")
+
+    outputs = classifier.encode(timed_out(), PoolingParams(task="classify"), "slow")
+    assert (await anext(outputs)).prompt_token_ids == [10]
+    await asyncio.wait_for(failed.wait(), timeout=5)
+    assert not classifier.output_processor.has_unfinished_requests()
+    with pytest.raises(TimeoutError, match="input deadline"):
+        await anext(outputs)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_streaming_classify_rejected_input_closes_source(classifier):
+    closed = asyncio.Event()
+
+    async def invalid():
+        try:
+            yield StreamingInput(prompt="un-tokenized")
+        finally:
+            # Yield to the reader while asynchronous cleanup is in progress.
+            await asyncio.sleep(0)
+            closed.set()
+
+    params = PoolingParams(task="classify")
+    with pytest.raises(VLLMValidationError, match="prompt_token_ids"):
+        await anext(classifier.encode(invalid(), params, "invalid"))
+    assert closed.is_set()
