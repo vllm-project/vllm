@@ -44,7 +44,6 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.models.common.ops.sequence_parallel import (
-    is_sequence_parallel_active,
     sp_all_gather,
     sp_padding_mask,
     sp_shard,
@@ -58,8 +57,10 @@ from .model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
-    get_hc_sp_min_tokens,
     get_qsa_topk_buffer_width,
+)
+from .sequence_parallel import (
+    get_hc_sp_min_tokens,
     is_hc_sequence_parallel_enabled,
     update_hc_sp_state,
 )
@@ -377,10 +378,12 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         full_num_tokens = positions.shape[-1]
-        hc_sp_active = self.use_sequence_parallel or is_sequence_parallel_active(
-            self.use_hc_sequence_parallel, full_num_tokens, self.hc_sp_min_tokens
+        hc_sp_active = update_hc_sp_state(
+            self.use_sequence_parallel,
+            self.use_hc_sequence_parallel,
+            full_num_tokens,
+            self.hc_sp_min_tokens,
         )
-        update_hc_sp_state(hc_sp_active, full_num_tokens)
         if hc_sp_active:
             if (
                 self.use_sequence_parallel
