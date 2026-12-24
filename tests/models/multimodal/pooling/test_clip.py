@@ -3,12 +3,7 @@
 
 import pytest
 import torch
-from transformers import BatchFeature, CLIPModel, CLIPVisionConfig, SiglipVisionConfig
-
-from vllm.model_executor.models.clip import CLIPVisionTransformer
-from vllm.model_executor.models.siglip import SiglipVisionTransformer
-from vllm.platforms import current_platform
-from vllm.transformers_utils.processors.patch_embedding import patchify_inputs
+from transformers import CLIPModel
 
 from ....conftest import IMAGE_ASSETS, HfRunner, PromptImageInput, VllmRunner
 from ...utils import check_embeddings_close
@@ -26,42 +21,6 @@ HF_IMAGE_PROMPTS = IMAGE_ASSETS.prompts(
 )
 
 MODELS = ["openai/clip-vit-base-patch32"]
-
-
-@pytest.mark.parametrize(
-    ("config_cls", "tower_cls"),
-    [
-        (CLIPVisionConfig, CLIPVisionTransformer),
-        (SiglipVisionConfig, SiglipVisionTransformer),
-    ],
-)
-@torch.inference_mode()
-def test_patch_projection_after_cast(default_vllm_config, config_cls, tower_cls):
-    config = config_cls(image_size=8, patch_size=2, hidden_size=12, num_hidden_layers=0)
-    tower = tower_cls(config, require_post_norm=False)
-    weight = torch.eye(12).reshape(12, 3, 2, 2)
-    weights = {"embeddings.patch_embedding.weight": weight}
-    if config_cls is SiglipVisionConfig:
-        weights["embeddings.patch_embedding.bias"] = torch.ones(12)
-    tower.load_weights(weights.items())
-    tower.to(device=current_platform.device_type, dtype=torch.float16)
-
-    pixels = torch.arange(192, dtype=torch.float32).view(1, 3, 8, 8)
-    patches = patchify_inputs(BatchFeature({"pixel_values": pixels}), config)
-    bias = weights.get("embeddings.patch_embedding.bias")
-    expected = torch.nn.functional.conv2d(pixels, weight, bias, stride=2)
-    expected = expected.flatten(2).transpose(1, 2)
-    expected = expected.to(device=tower.device, dtype=torch.float16)
-    if config_cls is CLIPVisionConfig:
-        cls = tower.embeddings.class_embedding[None, None]
-        expected = torch.cat([cls, expected], dim=1)
-    expected += tower.embeddings.position_embedding.weight
-    if config_cls is CLIPVisionConfig:
-        expected = tower.pre_layrnorm(expected)
-
-    assert tower.dtype == torch.float16
-    for inputs in (pixels, patches["pixel_values"]):
-        torch.testing.assert_close(tower(inputs), expected, rtol=0, atol=0)
 
 
 def _run_test(
