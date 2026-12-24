@@ -127,7 +127,6 @@ hardware_overrides:
       - "humming"
       - "--moe-backend"
       - "humming"
-      - "--disable-flashinfer-autotune"
   blackwell:
     # NVFP4 KV cache on FlashInfer's sparse MLA kernels and the FlashInfer
     # gvr2 indexer top-k, as in the GB300 AgentX runs.
@@ -361,9 +360,7 @@ guide: |
   the 754B MXFP8 weights from HBM without requantizing them. The H200 override
   keeps the BF16 KV cache and caps `--max-model-len` at 196,608 tokens; the 8-GPU
   node holds the weights with about 38 GiB/GPU available for KV cache (about 300K
-  tokens, 1.53x a full 192K request). FlashInfer autotuning is disabled to keep
-  startup short; CUDA graphs still capture normally, so do not add `--enforce-eager`
-  unless debugging.
+  tokens, 1.53x a full 192K request).
 
   **FP8 KV cache on H200.** Add `--attention-backend FLASHMLA_SPARSE --kv-cache-dtype
   fp8_ds_mla` to store the KV cache in FP8. Name the backend: `--kv-cache-dtype fp8`
