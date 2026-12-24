@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::builder::TypedValueParser as _;
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use educe::Educe;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -105,26 +105,49 @@ impl Cli {
     {
         let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
         let repartitioned_args = repartition_managed_engine_args::<Self>(&args, Some("serve"))?;
-        <Self as Parser>::try_parse_from(&repartitioned_args).inspect(|cli| {
-            if let Command::Serve(serve) = &cli.command
-                && serve.debug_cli
-            {
-                println!(
-                    "Original CLI args: {}\n",
-                    args.join(OsStr::new(" ")).display()
-                );
-                println!(
-                    "Repartitioned CLI args: {}\n",
-                    repartitioned_args.join(OsStr::new(" ")).display()
-                );
-                println!(
-                    "Passthrough Python args: {}",
-                    serve.managed_engine.python_args.join(" ")
-                );
-                std::process::exit(0);
-            }
-        })
+        <Self as Parser>::try_parse_from(&repartitioned_args)
+            .map_err(|err| {
+                if is_bench_serve_invocation(&repartitioned_args) {
+                    let cmd = Self::command();
+                    if let Some(serve_cmd) = cmd
+                        .find_subcommand("bench")
+                        .and_then(|bench| bench.find_subcommand("serve"))
+                    {
+                        return vllm_bench::enrich_ambiguous_long_arg_error(serve_cmd, err);
+                    }
+                }
+                err
+            })
+            .inspect(|cli| {
+                if let Command::Serve(serve) = &cli.command
+                    && serve.debug_cli
+                {
+                    println!(
+                        "Original CLI args: {}\n",
+                        args.join(OsStr::new(" ")).display()
+                    );
+                    println!(
+                        "Repartitioned CLI args: {}\n",
+                        repartitioned_args.join(OsStr::new(" ")).display()
+                    );
+                    println!(
+                        "Passthrough Python args: {}",
+                        serve.managed_engine.python_args.join(" ")
+                    );
+                    std::process::exit(0);
+                }
+            })
     }
+}
+
+fn is_bench_serve_invocation(args: &[OsString]) -> bool {
+    matches!(
+        (
+            args.get(1).and_then(|arg| arg.to_str()),
+            args.get(2).and_then(|arg| arg.to_str()),
+        ),
+        (Some("bench"), Some("serve"))
+    )
 }
 
 /// Supported top-level CLI commands.

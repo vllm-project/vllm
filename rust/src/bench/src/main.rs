@@ -6,7 +6,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use vllm_tracing::{LogFormatter, LogLevel};
 
 #[derive(Parser)]
@@ -27,11 +27,24 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Offline multimodal preprocessing latency benchmark.
+    #[command(infer_long_args = false)]
     MmProcessor(vllm_bench::MmProcessorArgs),
 }
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let cli = Cli::try_parse_from(&args).unwrap_or_else(|err| {
+        let is_mm_processor = args
+            .get(1)
+            .and_then(|arg| arg.to_str())
+            .is_some_and(|arg| arg == "mm-processor");
+        let err = if is_mm_processor {
+            err
+        } else {
+            vllm_bench::enrich_ambiguous_long_arg_error(&Cli::command(), err)
+        };
+        err.exit()
+    });
     vllm_bench::prepare_process();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
