@@ -1117,7 +1117,7 @@ def test_invalid_kv_load_failure_policy_raises(
 
 
 def test_per_request_policy_lifecycle_cleanup():
-    """Explicit policy entries do not leak on abort, failed async retry with
+    """Explicit policy overrides do not leak on abort, failed async retry with
     zero valid prefix, or resumable turn transitions."""
     scheduler = create_scheduler(create_vllm_config(kv_load_failure_policy="fail"))
     scheduler.connector = create_mock_connector()
@@ -1125,50 +1125,105 @@ def test_per_request_policy_lifecycle_cleanup():
     scheduler.connector.request_finished.return_value = (False, None)
     scheduler.connector.get_kv_load_failure_policy.return_value = "recompute"
 
-    # 1. Aborted sync load cleans up policy state.
+    # 1. Aborted sync load cleans up all scheduler state.
     req_abort = create_request(num_tokens=32)
     scheduler.connector.get_num_new_matched_tokens.return_value = (16, False)
     scheduler.add_request(req_abort)
     step = scheduler.schedule()
-    assert req_abort in scheduler._kv_load_policies
     scheduler.finish_requests([req_abort.request_id], RequestStatus.FINISHED_ABORTED)
     scheduler.update_from_output(step, create_model_runner_output([req_abort]))
     scheduler.schedule()
     assert_scheduler_empty(scheduler)
 
-    # 2. Failed async load with 0 valid tokens clears policy on retry promotion.
-    req_async = create_request(num_tokens=32)
-    scheduler.connector.get_num_new_matched_tokens.return_value = (16, True)
+    # 2. Failed async load with 0 valid tokens drops its stale override so
+    # subsequent failures on retry (hitting local APC) follow engine policy ("fail").
+    seed = create_request(num_tokens=32, common_prefix_len=16)
+    scheduler.connector.get_num_new_matched_tokens.return_value = (0, False)
+    scheduler.add_request(seed)
+    seed_step = scheduler.schedule()
+    scheduler.update_from_output(
+        seed_step, create_model_runner_output([seed], use_eos=True)
+    )
+    req_async = create_request(num_tokens=48, common_prefix_len=16)
+    matches = {req_async.request_id: (16, True)}
+    scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
+        matches.pop(req.request_id, (0, False))
+    )
     scheduler.add_request(req_async)
     step = scheduler.schedule()
-    assert req_async in scheduler._kv_load_policies
     ids = {req_async.request_id}
     scheduler.update_from_output(
         step,
         create_model_runner_output([], finished_recving=ids, failed_recving=ids),
     )
-    # Promoting req_async frees its blocks and clears the stale policy entry.
-    scheduler.connector.get_num_new_matched_tokens.return_value = (0, False)
     retry = scheduler.schedule()
-    assert req_async not in scheduler._kv_load_policies
-    scheduler.finish_requests([req_async.request_id], RequestStatus.FINISHED_ABORTED)
-    scheduler.update_from_output(retry, create_model_runner_output([req_async]))
+    retry_block = retry.scheduled_new_reqs[0].block_ids[0][0]
+    scheduler.update_from_output(
+        retry,
+        create_model_runner_output([req_async], invalid_block_ids={retry_block}),
+    )
+    assert req_async.status == RequestStatus.FINISHED_ERROR
     scheduler.schedule()
     assert_scheduler_empty(scheduler)
+    scheduler.connector.get_num_new_matched_tokens.side_effect = None
 
-    # 3. Resumable turn transition clears Turn 1's external load policy.
+    # 3. Resumable turn transition drops Turn 1's external load override so
+    # Turn 2 follows the engine-wide policy ("fail").
     req_stream = create_request(num_tokens=32)
     req_stream.resumable = True
     scheduler.connector.get_num_new_matched_tokens.return_value = (16, False)
     scheduler.add_request(req_stream)
     step = scheduler.schedule()
-    assert req_stream in scheduler._kv_load_policies
     scheduler.update_from_output(
         step, create_model_runner_output([req_stream], token_id=EOS_TOKEN_ID)
     )
     assert req_stream.status == RequestStatus.WAITING_FOR_STREAMING_REQ
-    assert req_stream not in scheduler._kv_load_policies
-    scheduler.finish_requests([req_stream.request_id], RequestStatus.FINISHED_ABORTED)
+    turn2_req = create_request(num_tokens=16)
+    turn2_req.request_id = req_stream.request_id
+    turn2_req.resumable = True
+    scheduler.connector.get_num_new_matched_tokens.return_value = (0, False)
+    scheduler.add_request(turn2_req)
+    turn2_step = scheduler.schedule()
+    turn2_block = scheduler.kv_cache_manager.get_block_ids(req_stream.request_id)[0][0]
+    scheduler.update_from_output(
+        turn2_step,
+        create_model_runner_output([req_stream], invalid_block_ids={turn2_block}),
+    )
+    assert req_stream.status == RequestStatus.FINISHED_ERROR
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
+def test_out_of_order_sync_load_output_raises():
+    """Processing steps with synchronous KV loads out of FIFO order must fail
+    explicitly instead of stalling the sync-load queue."""
+    config = create_vllm_config(kv_load_failure_policy="fail")
+    config.scheduler_config.async_scheduling = True
+    config.scheduler_config.async_scheduling_depth = 2
+    scheduler = create_scheduler(config)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.take_events.return_value = ()
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.get_num_new_matched_tokens.return_value = (16, False)
+
+    req1 = create_request(num_tokens=32)
+    req2 = create_request(num_tokens=32)
+    scheduler.add_request(req1)
+    step1 = scheduler.schedule()
+    scheduler.add_request(req2)
+    step2 = scheduler.schedule()
+
+    with pytest.raises(RuntimeError, match="FIFO order"):
+        scheduler.update_from_output(step2, create_model_runner_output([req1, req2]))
+
+    # Processing in FIFO order still retires both sync loads cleanly.
+    scheduler.update_from_output(step1, create_model_runner_output([req1]))
+    scheduler.update_from_output(
+        step2,
+        create_model_runner_output([req1, req2], failed_sync_recving={req2.request_id}),
+    )
+    assert req2.status == RequestStatus.FINISHED_ERROR
+    scheduler.finish_requests([req1.request_id], RequestStatus.FINISHED_ABORTED)
     scheduler.schedule()
     assert_scheduler_empty(scheduler)
 

@@ -651,8 +651,9 @@ class KVConnectorBase_V1(ABC):
     ) -> KVLoadFailurePolicy | None:
         """Override the failure policy for an admitted sync or async load.
 
-        The scheduler queries once after allocation, before
+        The scheduler queries before block allocation and
         `update_state_after_alloc`, and skips loads with zero external tokens.
+        It may be called again if a step cannot allocate blocks.
         `MultiConnector` may short-circuit child queries. The policy covers all
         assigned groups, including any sliding windows. `end_token` is the
         highest exclusive token covered by this source, including any assigned

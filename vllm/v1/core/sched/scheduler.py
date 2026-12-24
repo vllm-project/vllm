@@ -1694,6 +1694,18 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
+                # Query before allocate_slots and update_state_after_alloc (which
+                # may consume transfer hints) so invalid policies fail before any
+                # KV blocks are allocated.
+                load_failure_policy = (
+                    resolve_kv_load_failure_policy(
+                        self.connector,
+                        request,
+                        num_new_local_computed_tokens + num_external_computed_tokens,
+                    )
+                    if self.connector is not None and num_external_computed_tokens
+                    else None
+                )
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
@@ -1731,34 +1743,12 @@ class Scheduler(SchedulerInterface):
                 # needed for this request.
                 if self.connector is not None:
                     if num_external_computed_tokens:
-                        # update_state_after_alloc may consume transfer hints.
-                        try:
-                            policy = resolve_kv_load_failure_policy(
-                                self.connector,
-                                request,
-                                num_new_local_computed_tokens
-                                + num_external_computed_tokens,
-                            )
-                        except Exception:
-                            if not load_kv_async:
-                                self.kv_cache_manager.evict_uncomputed_blocks(
-                                    request_id,
-                                    request.num_computed_tokens
-                                    + num_new_local_computed_tokens,
-                                )
-                            self.kv_cache_manager.free(request)
-                            if (
-                                request.has_encoder_inputs
-                                and not self.is_encoder_decoder
-                            ):
-                                self.encoder_cache_manager.free(request)
-                            raise
                         self._kv_load_policies[request] = _KVLoad(
                             request,
                             num_new_local_computed_tokens,
                             not self.recompute_kv_load_failures
-                            if policy is None
-                            else policy == "fail",
+                            if load_failure_policy is None
+                            else load_failure_policy == "fail",
                         )
                     if load_kv_async and self.kv_checksum is not None:
                         self.kv_checksum.add_recv(
@@ -2825,12 +2815,14 @@ class Scheduler(SchedulerInterface):
         spec_decoding_stats: SpecDecodingStats | None = None
 
         sync_loads = None
-        if (
-            self.connector is not None
-            and self._sync_kv_loads
-            and self._sync_kv_loads[0][0] is scheduler_output
-        ):
-            _, sync_loads = self._sync_kv_loads.popleft()
+        if self.connector is not None and self._sync_kv_loads:
+            if self._sync_kv_loads[0][0] is scheduler_output:
+                _, sync_loads = self._sync_kv_loads.popleft()
+            elif any(out is scheduler_output for out, _ in self._sync_kv_loads):
+                raise RuntimeError(
+                    "Scheduler outputs with synchronous KV loads must be "
+                    "processed in FIFO order."
+                )
         live_sync_blocks = (
             {rid: self._live_load_blocks(load) for rid, load in sync_loads.items()}
             if sync_loads
@@ -3839,8 +3831,8 @@ class Scheduler(SchedulerInterface):
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
             self._free_blocks(request)
-        if detached_load is not None and self._request_blocks_can_be_freed(request):
-            self._snapshot_detached_hashes(detached_load)
+            if detached_load is not None and self._request_blocks_can_be_freed(request):
+                self._snapshot_detached_hashes(detached_load)
 
         return kv_xfer_params, ec_xfer_params
 
@@ -4374,7 +4366,8 @@ class Scheduler(SchedulerInterface):
                 # (Freed blocks are re-recorded for zeroing when
                 # reallocated, so the skipped blocks need no handling.)
                 self.kv_cache_manager.free(request)
-                self._kv_load_policies.pop(request, None)
+                if kv_load_policies := getattr(self, "_kv_load_policies", None):
+                    kv_load_policies.pop(request, None)
 
             self.failed_recving_kv_req_ids.remove(request.request_id)
         else:

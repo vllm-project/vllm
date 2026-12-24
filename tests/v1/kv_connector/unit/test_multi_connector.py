@@ -706,14 +706,29 @@ def test_failure_policy_rejects_invalid_child_values(mode, invalid):
     ],
 )
 def test_nested_multi_connector_failure_policy(inner_policies, expected):
-    inner = _range_connector(
+    inner_cfg = _range_config(
         [
             {"endpoint": 64, "failure_policy": inner_policies[0]},
             {"endpoint": 96, "failure_policy": inner_policies[1]},
         ]
+    ).kv_transfer_config
+    assert inner_cfg is not None
+    outer_cfg = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "MultiConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": inner_cfg.kv_connector_extra_config,
+                }
+            ]
+        },
+        max_num_batched_tokens=256,
+        max_model_len=256,
     )
-    outer = _range_connector([{"endpoint": 0}], policy=None)
-    outer._connectors = [inner]
+    outer = MultiConnector(outer_cfg, KVConnectorRole.SCHEDULER, _range_cache())
     request = create_request(num_tokens=128)
     assert outer.get_num_new_matched_tokens(request, 0) == (96, True)
     assert outer.get_kv_load_failure_policy(request, 96) == expected
