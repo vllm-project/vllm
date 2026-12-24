@@ -2478,6 +2478,11 @@ class TestTrainerClients:
             client.finish_weight_update(baseline=baseline)
         assert captured["json"] == {"baseline": baseline}
 
+        draft_baseline = {"draft:dp0:pp0:pcp0:tp0:w": "0" * 64}
+        with pytest.raises(RuntimeError, match="dp0:pp0:pcp0:tp0:w"):
+            client.finish_weight_update(baseline=draft_baseline, model="draft")
+        assert captured["json"] == {"baseline": draft_baseline, "model": "draft"}
+
 
 class TestTrainerManagedPause:
     """`send_weights` pauses only around the apply (`_pause_for_update`)."""
