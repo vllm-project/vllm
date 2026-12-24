@@ -288,13 +288,20 @@ class EMABackpressureDetector(BackpressureDetector):
         super().__init__(policy=policy)
         if not (0 < alpha <= 1):
             raise ValueError(f"alpha must be in (0, 1], got {alpha}")
+        # The comparisons below also reject NaN.
         for name, value in (
             ("high_water_s", high_water_s),
             ("low_water_s", low_water_s),
-            ("decay_half_life_s", decay_half_life_s),
         ):
-            if not value > 0:  # also rejects NaN
-                raise ValueError(f"{name} must be > 0, got {value}")
+            if not 0 < value < float("inf"):
+                raise ValueError(f"{name} must be > 0 and finite, got {value}")
+        if not decay_half_life_s > 0:
+            raise ValueError(
+                "decay_half_life_s must be > 0 (use inf to disable decay), "
+                f"got {decay_half_life_s}"
+            )
+        if not 0 <= cooldown_s < float("inf"):
+            raise ValueError(f"cooldown_s must be >= 0 and finite, got {cooldown_s}")
         if low_water_s > high_water_s:
             raise ValueError(
                 f"low_water_s ({low_water_s}) must be <= high_water_s ({high_water_s})"

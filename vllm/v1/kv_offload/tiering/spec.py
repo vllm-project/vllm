@@ -411,13 +411,18 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # Pause between tier-poll rounds for tiers that need servicing
         # between engine steps. Zero or negative disables the thread, which
         # restores per-step servicing.
-        self.tier_poll_interval_s = float(
-            self.extra_config.get("tier_poll_interval_s", DEFAULT_TIER_POLL_INTERVAL_S)
+        tier_poll_interval_s = self.extra_config.get(
+            "tier_poll_interval_s", DEFAULT_TIER_POLL_INTERVAL_S
         )
+        try:
+            self.tier_poll_interval_s = float(tier_poll_interval_s)
+        except OverflowError:
+            self.tier_poll_interval_s = float("nan")  # rejected below
         if not self.tier_poll_interval_s <= threading.TIMEOUT_MAX:
             raise ValueError(
-                "tier_poll_interval_s must be <= threading.TIMEOUT_MAX "
-                f"({threading.TIMEOUT_MAX}), got {self.tier_poll_interval_s}"
+                "tier_poll_interval_s must be a finite number <= "
+                f"threading.TIMEOUT_MAX ({threading.TIMEOUT_MAX}), or <= 0 to "
+                f"disable the tier-poll thread, got {tier_poll_interval_s!r}"
             )
 
         # Backpressure config is merged field-by-field in priority order

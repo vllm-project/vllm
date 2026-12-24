@@ -47,11 +47,13 @@ DEFAULT_DIRECT_IO_THREADS = 32
 
 
 def get_max_io_threads(extra_config: Mapping[str, Any], key: str) -> int:
-    """Read a direct-I/O backend's thread pool size, which must be positive."""
-    value = extra_config.get(key, DEFAULT_DIRECT_IO_THREADS)
-    max_io_threads = int(value)
+    """Read a direct-I/O backend's thread pool size, a positive integer."""
+    max_io_threads = extra_config.get(key, DEFAULT_DIRECT_IO_THREADS)
+    # bool is an int subclass, so compare the exact type.
+    if type(max_io_threads) is not int:
+        raise ValueError(f"{key} must be an integer, got {max_io_threads!r}")
     if max_io_threads <= 0:
-        raise ValueError(f"{key} must be > 0, got {value!r}")
+        raise ValueError(f"{key} must be > 0, got {max_io_threads}")
     return max_io_threads
 
 

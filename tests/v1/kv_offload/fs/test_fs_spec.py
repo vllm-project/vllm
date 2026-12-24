@@ -85,10 +85,20 @@ def test_invalid_locality_raises_at_construction(tmp_path):
 
 
 @pytest.mark.parametrize("fs_backend", ["gds", "hipfile"])
-@pytest.mark.parametrize("max_io_threads", [0, -1, 0.5])
+@pytest.mark.parametrize("max_io_threads", [0, -1])
 def test_max_io_threads_must_be_positive(tmp_path, fs_backend, max_io_threads):
     key = f"{fs_backend}_max_io_threads"
     with pytest.raises(ValueError, match=f"{key} must be > 0, got {max_io_threads}"):
+        _make_spec(tmp_path, fs_backend=fs_backend, **{key: max_io_threads})
+
+
+@pytest.mark.parametrize("fs_backend", ["gds", "hipfile"])
+@pytest.mark.parametrize("max_io_threads", [True, 0.5, 2.5, float("inf"), "4", None])
+def test_max_io_threads_must_be_an_integer(tmp_path, fs_backend, max_io_threads):
+    key = f"{fs_backend}_max_io_threads"
+    with pytest.raises(
+        ValueError, match=f"{key} must be an integer, got {max_io_threads!r}"
+    ):
         _make_spec(tmp_path, fs_backend=fs_backend, **{key: max_io_threads})
 
 

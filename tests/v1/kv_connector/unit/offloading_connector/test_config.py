@@ -1476,7 +1476,7 @@ def test_fs_spec_boolean_option_rejects_a_string(tmp_path):
         )
 
 
-@pytest.mark.parametrize("fs_index_size", [0, -1, 0.5])
+@pytest.mark.parametrize("fs_index_size", [0, -1])
 def test_fs_index_size_must_be_positive(tmp_path, fs_index_size):
     with pytest.raises(
         ValueError, match=f"fs_index_size must be > 0, got {fs_index_size}"
@@ -1488,11 +1488,25 @@ def test_fs_index_size_must_be_positive(tmp_path, fs_index_size):
         )
 
 
+@pytest.mark.parametrize("fs_index_size", [True, 0.5, 2.5, float("inf"), "4", None])
+def test_fs_index_size_must_be_an_integer(tmp_path, fs_index_size):
+    with pytest.raises(
+        ValueError, match=f"fs_index_size must be an integer, got {fs_index_size!r}"
+    ):
+        _create_connector_spec(
+            spec_name="FSOffloadingSpec",
+            root_dir=str(tmp_path),
+            fs_index_size=fs_index_size,
+        )
+
+
 @pytest.mark.parametrize(
-    "tier_poll_interval_s", ["nan", "inf", threading.TIMEOUT_MAX * 2]
+    "tier_poll_interval_s", ["nan", "inf", threading.TIMEOUT_MAX * 2, 10**400]
 )
 def test_tier_poll_interval_rejects_unwaitable_values(tier_poll_interval_s):
-    with pytest.raises(ValueError, match="tier_poll_interval_s must be <= threading"):
+    with pytest.raises(
+        ValueError, match="tier_poll_interval_s must be a finite number"
+    ):
         _create_connector_spec(
             spec_name="TieringOffloadingSpec",
             cpu_bytes_to_use=1 << 20,

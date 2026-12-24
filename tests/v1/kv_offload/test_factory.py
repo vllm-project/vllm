@@ -422,7 +422,8 @@ def test_tiering_spec_replicated_sizing_removes_world_factor(world_size: int):
     assert spec.num_chunks == 8
 
 
-def test_tiering_spec_replicated_minimum_covers_every_host():
+def test_tiering_spec_replicated_minimum_covers_every_host(monkeypatch):
+    _install_runtime(monkeypatch, shared_region=True)
     chunk_bytes = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     with pytest.raises(ValueError, match=rf"\({2 * chunk_bytes} bytes\)"):
         _create_spec(

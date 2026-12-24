@@ -64,9 +64,12 @@ class FSOffloadingSpec(OffloadingSpec):
             raise ValueError("root_dir must be specified in kv_connector_extra_config")
         self.root_dir: str = root_dir
         index_size = self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
-        self.index_size = int(index_size)
-        if self.index_size <= 0:
-            raise ValueError(f"fs_index_size must be > 0, got {index_size!r}")
+        # bool is an int subclass, so compare the exact type.
+        if type(index_size) is not int:
+            raise ValueError(f"fs_index_size must be an integer, got {index_size!r}")
+        if index_size <= 0:
+            raise ValueError(f"fs_index_size must be > 0, got {index_size}")
+        self.index_size = index_size
         locality = self.extra_config.get("locality")
         self.locality = Locality(locality) if locality is not None else None
         self.enable_kv_events = get_bool_option(

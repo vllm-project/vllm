@@ -195,12 +195,36 @@ class TestDefaultConfig:
         assert cfg.get("failure_threshold") == expected
 
 
-@pytest.mark.parametrize("option", ["high_water_s", "low_water_s", "decay_half_life_s"])
-@pytest.mark.parametrize("value", [0.0, -1.0, float("nan")])
-def test_ema_detector_options_must_be_positive(option, value):
+@pytest.mark.parametrize("option", ["high_water_s", "low_water_s"])
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
+def test_ema_detector_water_marks_must_be_positive_and_finite(option, value):
     options = {"high_water_s": 0.010, "low_water_s": 0.002, option: value}
-    with pytest.raises(ValueError, match=f"{option} must be > 0, got {value}"):
+    with pytest.raises(
+        ValueError, match=f"{option} must be > 0 and finite, got {value}"
+    ):
         EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan")])
+def test_ema_detector_decay_half_life_must_be_positive(value):
+    with pytest.raises(
+        ValueError, match=rf"> 0 \(use inf to disable decay\), got {value}"
+    ):
+        EMABackpressureDetector(
+            high_water_s=0.010, low_water_s=0.002, decay_half_life_s=value
+        )
+
+
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+def test_ema_detector_cooldown_must_be_non_negative_and_finite(value):
+    with pytest.raises(
+        ValueError, match=f"cooldown_s must be >= 0 and finite, got {value}"
+    ):
+        EMABackpressureDetector(high_water_s=0.010, low_water_s=0.002, cooldown_s=value)
+
+
+def test_ema_detector_accepts_zero_cooldown():
+    EMABackpressureDetector(high_water_s=0.010, low_water_s=0.002, cooldown_s=0)
 
 
 class TestIdleDecay:
