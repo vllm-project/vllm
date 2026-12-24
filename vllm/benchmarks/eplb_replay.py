@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import math
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ import numpy as np
 
 SCHEMA_VERSION = 1
 DEFAULT_MAX_TRACE_BYTES = 1 << 30
+DEFAULT_MAX_IMBALANCE_REGRESSION = 0.02
 KNUTH_MULTIPLIER = 2654435769
 
 ReplicaSelection = Literal["all", "rank", "node"]
@@ -156,12 +158,12 @@ class SourceExpertTrace:
         *,
         max_uncompressed_bytes: int = DEFAULT_MAX_TRACE_BYTES,
     ) -> "SourceExpertTrace":
-        """Load a bounded, data-only NPZ trace.
+        """Load a data-only NPZ trace from a trusted producer.
 
         Args:
             path: Trace path.
-            max_uncompressed_bytes: Maximum sum of ZIP entry sizes accepted
-                before NumPy materializes any array.
+            max_uncompressed_bytes: Limit on ZIP entry sizes, not on peak
+                working memory or replay time.
 
         Raises:
             ValueError: If the archive or trace schema is invalid.
@@ -413,8 +415,65 @@ def replay(
 
 
 @dataclass(frozen=True)
+class ReplayComparison:
+    """Paired metrics with an explicit compute-balance tolerance."""
+
+    control: ReplayResult
+    candidate: ReplayResult
+    max_imbalance_regression: float
+    relative_imbalance_change: float
+    within_balance_tolerance: bool
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "control": self.control.as_dict(),
+            "candidate": self.candidate.as_dict(),
+            "max_imbalance_regression": self.max_imbalance_regression,
+            "relative_imbalance_change": self.relative_imbalance_change,
+            "within_balance_tolerance": self.within_balance_tolerance,
+        }
+
+
+def compare(
+    trace: SourceExpertTrace,
+    *,
+    replica_selection: ReplicaSelection = "all",
+    physical_to_logical: np.ndarray | None = None,
+    max_imbalance_regression: float = DEFAULT_MAX_IMBALANCE_REGRESSION,
+) -> ReplayComparison:
+    """Compare a candidate with the captured placement and all-replica hash."""
+    if not math.isfinite(max_imbalance_regression) or max_imbalance_regression < 0:
+        raise ValueError("max_imbalance_regression must be finite and nonnegative")
+    if (
+        physical_to_logical is not None
+        and physical_to_logical.shape != trace.physical_to_logical.shape
+    ):
+        raise ValueError("candidate and control placements must have the same shape")
+
+    control = replay(trace)
+    candidate = replay(
+        trace,
+        replica_selection=replica_selection,
+        physical_to_logical=physical_to_logical,
+    )
+    relative_change = (candidate.load_imbalance - control.load_imbalance) / (
+        control.load_imbalance
+    )
+    return ReplayComparison(
+        control=control,
+        candidate=candidate,
+        max_imbalance_regression=max_imbalance_regression,
+        relative_imbalance_change=relative_change,
+        within_balance_tolerance=(
+            candidate.load_imbalance
+            <= control.load_imbalance * (1 + max_imbalance_regression)
+        ),
+    )
+
+
+@dataclass(frozen=True)
 class MigrationCost:
-    """Minimum incoming replicas needed to transform one placement to another."""
+    """Required rank-to-rank receives and their expert-weight payload bytes."""
 
     incoming_replicas: int
     incoming_bytes: int
@@ -426,7 +485,7 @@ def migration_cost(
     rank_to_node: np.ndarray,
     expert_bytes_per_layer: np.ndarray,
 ) -> MigrationCost:
-    """Count replica copies that cannot be satisfied by rank-local old weights."""
+    """Count each newly acquired logical expert once per destination rank."""
     _require_integer("old_physical_to_logical", old_physical_to_logical)
     _require_integer("new_physical_to_logical", new_physical_to_logical)
     _require_integer("rank_to_node", rank_to_node)
@@ -439,7 +498,7 @@ def migration_cost(
         raise ValueError("placements must have shape [layers, physical_experts]")
     num_layers, num_physical = old_physical_to_logical.shape
     num_ranks = rank_to_node.size
-    if num_ranks == 0 or num_physical % num_ranks:
+    if not num_layers or not num_physical or not num_ranks or num_physical % num_ranks:
         raise ValueError("physical experts must divide evenly across ranks")
     if expert_bytes_per_layer.shape != (num_layers,):
         raise ValueError(f"expert_bytes_per_layer must have shape ({num_layers},)")
@@ -466,13 +525,9 @@ def migration_cost(
     for layer in range(num_layers):
         for rank in range(num_ranks):
             rank_slice = slice(rank * slots, (rank + 1) * slots)
-            old_counts = np.bincount(
-                old_physical_to_logical[layer, rank_slice], minlength=num_experts
-            )
-            new_counts = np.bincount(
-                new_physical_to_logical[layer, rank_slice], minlength=num_experts
-            )
-            copies = int(np.maximum(new_counts - old_counts, 0).sum())
+            old_experts = set(old_physical_to_logical[layer, rank_slice])
+            new_experts = set(new_physical_to_logical[layer, rank_slice])
+            copies = len(new_experts - old_experts)
             incoming += copies
             incoming_bytes += copies * int(expert_bytes_per_layer[layer])
     return MigrationCost(incoming, incoming_bytes)
@@ -487,16 +542,43 @@ def main() -> None:
         default="all",
     )
     parser.add_argument(
+        "--compare",
+        action="store_true",
+        help="Compare the selected routing mode with the captured layout and hash",
+    )
+    parser.add_argument(
+        "--max-imbalance-regression",
+        type=float,
+        help=f"Relative tolerance for --compare (default: "
+        f"{DEFAULT_MAX_IMBALANCE_REGRESSION})",
+    )
+    parser.add_argument(
         "--max-trace-bytes",
         type=int,
         default=DEFAULT_MAX_TRACE_BYTES,
         help="Maximum uncompressed NPZ bytes (default: 1 GiB)",
     )
     args = parser.parse_args()
+    tolerance = args.max_imbalance_regression
+    if tolerance is not None and not args.compare:
+        parser.error("--max-imbalance-regression requires --compare")
     trace = SourceExpertTrace.load(
         args.trace, max_uncompressed_bytes=args.max_trace_bytes
     )
-    print(json.dumps(replay(trace, replica_selection=args.replica_selection).as_dict()))
+    if args.compare:
+        try:
+            result = compare(
+                trace,
+                replica_selection=args.replica_selection,
+                max_imbalance_regression=(
+                    DEFAULT_MAX_IMBALANCE_REGRESSION if tolerance is None else tolerance
+                ),
+            ).as_dict()
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        result = replay(trace, replica_selection=args.replica_selection).as_dict()
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":
