@@ -3,13 +3,7 @@
 
 import pytest
 import torch
-from transformers import (
-    BatchFeature,
-    CLIPModel,
-    CLIPVisionConfig,
-    Siglip2VisionConfig,
-    SiglipVisionConfig,
-)
+from transformers import BatchFeature, CLIPModel, CLIPVisionConfig, SiglipVisionConfig
 
 from vllm.model_executor.models.clip import CLIPVisionEmbeddings
 from vllm.model_executor.models.siglip import (
@@ -49,14 +43,14 @@ MODELS = ["openai/clip-vit-base-patch32"]
     ],
 )
 def test_patch_projection_matches_conv2d(config_cls, embeddings_cls, size, flat_weight):
-    config = config_cls(image_size=size, patch_size=2, hidden_size=12)
+    config = config_cls(image_size=size, patch_size=2, hidden_size=8)
     embeddings = embeddings_cls(config)
-    # An identity kernel exposes every channel and spatial offset in each patch.
-    kernel = torch.eye(12).reshape(12, 3, 2, 2)
+    # A non-square projection exposes transposed weights.
+    kernel = torch.arange(96, dtype=torch.float32).reshape(8, 3, 2, 2)
     weights = {"patch_embedding.weight": kernel.flatten(1) if flat_weight else kernel}
     bias = None
     if config_cls is SiglipVisionConfig:
-        bias = torch.arange(12, dtype=torch.float32)
+        bias = torch.arange(8, dtype=torch.float32)
         weights["patch_embedding.bias"] = bias
     AutoWeightsLoader(embeddings).load_weights(weights.items())
 
@@ -99,14 +93,6 @@ def test_patchify_inputs_respects_image_size_override():
     packed = patchify_inputs(data, config, image_size=4)
     expected = torch.nn.functional.unfold(pixels, 2, stride=2).transpose(1, 2)
     torch.testing.assert_close(packed["pixel_values_flat"], expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("shape", [(5, 12), (2, 5, 12)])
-def test_patchify_inputs_preserves_naflex_patches(shape):
-    patches = torch.empty(shape)
-    data = BatchFeature({"pixel_values": patches})
-    result = patchify_inputs(data, Siglip2VisionConfig(patch_size=2))
-    assert result["pixel_values"] is patches
 
 
 def _run_test(

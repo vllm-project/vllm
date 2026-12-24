@@ -2,12 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import torch
-from transformers import (
-    BatchFeature,
-    CLIPVisionConfig,
-    Siglip2VisionConfig,
-    SiglipVisionConfig,
-)
+from transformers import BatchFeature, CLIPVisionConfig, SiglipVisionConfig
 
 PatchConfig = CLIPVisionConfig | SiglipVisionConfig
 
@@ -16,8 +11,7 @@ def patchify_pixels(
     pixels: torch.Tensor, patch_size: int, *, image_size: int | None = None
 ) -> torch.Tensor:
     """Pack images or tiles into channel-first patches, preserving batch axes."""
-    # Already packed, either per image (NaFlex) or batched.
-    if pixels.ndim in (2, 3):
+    if pixels.ndim == 3:
         return pixels
     if image_size is not None and pixels.shape[-2:] != (image_size, image_size):
         raise ValueError(f"Expected {image_size}x{image_size}, got {pixels.shape[-2:]}")
@@ -29,13 +23,9 @@ def patchify_pixels(
 
 
 def patchify_inputs(
-    data: BatchFeature,
-    config: PatchConfig | Siglip2VisionConfig,
-    *,
-    image_size: int | None = None,
+    data: BatchFeature, config: PatchConfig, *, image_size: int | None = None
 ) -> BatchFeature:
-    # SigLIP2 NaFlex has no fixed image size.
-    size = image_size or getattr(config, "image_size", None)
+    size = image_size or config.image_size
 
     for key in ("pixel_values", "pixel_values_flat", "pixel_values_videos"):
         pixels = data.get(key)

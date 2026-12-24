@@ -73,6 +73,10 @@ class Siglip2ProcessingInfo(SiglipProcessingInfo):
 
 
 class Siglip2MultiModalProcessor(SiglipMultiModalProcessor):
+    def _get_patch_config(self) -> None:
+        # NaFlex already supplies flattened patches.
+        return None
+
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,

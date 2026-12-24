@@ -139,7 +139,12 @@ def test_llava_onevision_capture_buffer_matches_replay_input(device_normalize):
     assert captured_pixels.shape == (3, 729, 3 * 14**2)
     assert captured_pixels.dtype == (torch.uint8 if device_normalize else torch.float32)
 
-    frames = torch.arange(3 * 3 * 384**2).view(3, 3, 384, 384).to(captured_pixels.dtype)
+    frames = torch.randint(
+        256,
+        (3, 3, 384, 384),
+        generator=torch.Generator().manual_seed(0),
+        dtype=captured_pixels.dtype,
+    )
     patches = torch.nn.functional.unfold(frames.float(), 14, stride=14)
     patches = patches.transpose(1, 2).contiguous().to(frames.dtype)
     inputs = patchify_inputs(
