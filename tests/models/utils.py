@@ -339,6 +339,8 @@ def _logprob_shift(
     probability `0.5 * (p_0 + p_1)`, with `p = 0` when absent from a side's
     top-k. A token in only one side's top-k is scored as its distance above
     the other side's lowest top-k logprob, a lower bound of its true shift.
+    Both `topk_0` and `topk_1` must be non-empty mappings of finite or `-inf`
+    logprobs (`num_logprobs >= 1`); `NaN` and `+inf` raise `ValueError`.
 
     Note:
         On high-confidence positions (e.g. `p_top1 ~ 0.999999` on deterministic
@@ -350,16 +352,22 @@ def _logprob_shift(
         while preventing `1e-7..1e-9` tail rounding noise from dominating.
 
     """
-    top_0, top_1 = (
-        dict(
-            sorted(
-                ((tok, _logprob_value(lp)) for tok, lp in topk.items()),
-                key=lambda tok_lp: tok_lp[1],
-                reverse=True,
-            )[:num_logprobs]
-        )
-        for topk in (topk_0, topk_1)
-    )
+    if num_logprobs <= 0:
+        raise ValueError(f"num_logprobs must be positive, got {num_logprobs}")
+    tops: list[dict[Any, float]] = []
+    for topk in (topk_0, topk_1):
+        if not topk:
+            raise ValueError("topk logprobs mapping must be non-empty")
+        raw = [(tok, float(_logprob_value(lp))) for tok, lp in topk.items()]
+        for tok, val in raw:
+            if math.isnan(val) or val == math.inf:
+                raise ValueError(
+                    f"Invalid logprob {val!r} for token {tok!r}; "
+                    "expected finite float or -inf"
+                )
+        raw.sort(key=lambda tok_lp: tok_lp[1], reverse=True)
+        tops.append(dict(raw[:num_logprobs]))
+    top_0, top_1 = tops
     floor_0, floor_1 = min(top_0.values()), min(top_1.values())
     pairs: list[tuple[float, float]] = []
     for tok in top_0.keys() | top_1.keys():
