@@ -140,6 +140,34 @@ def test_hash_collision_video_num_frames():
     )
 
 
+def test_hash_video_raw_frames_include_metadata():
+    """Raw-frame videos, which keep their metadata in a side list, hash that
+    metadata too, like videos wrapped with their original bytes already do."""
+    frames = np.zeros((4, 8, 8, 3), dtype=np.uint8)
+
+    def item_for_hash(fps: float):
+        metadata = {
+            "total_num_frames": 4,
+            "fps": fps,
+            "duration": 4.0 / fps,
+            "video_backend": "opencv",
+            "frames_indices": [0, 1, 2, 3],
+            "do_sample_frames": False,
+        }
+        items = MultiModalDataParser()._parse_video_data([(frames, metadata)])
+        assert items is not None
+        return items.get_all_items_for_hash()[0]
+
+    hasher = MultiModalHasher
+    assert hasher.hash_kwargs("blake3", video=item_for_hash(2.0)) != hasher.hash_kwargs(
+        "blake3", video=item_for_hash(1.0)
+    )
+    # The same metadata still gives a stable key.
+    assert hasher.hash_kwargs("blake3", video=item_for_hash(2.0)) == hasher.hash_kwargs(
+        "blake3", video=item_for_hash(2.0)
+    )
+
+
 def test_hash_video_tensor_frames():
     """Videos holding tensor frames (e.g. NVDEC-decoded) hash like
     array-framed ones, from the original bytes without a D2H copy."""

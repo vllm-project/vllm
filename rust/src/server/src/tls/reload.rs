@@ -197,10 +197,13 @@ mod tests {
     /// Serve a trivial HTTPS router whose certificate is read from `cell`, so a test
     /// can reload the cell and observe the change on a fresh connection.
     async fn spawn_reloadable_server(cell: ReloadableTls) -> (String, CancellationToken) {
-        let listener = Listener::bind(&HttpListenerMode::BindTcp {
-            host: "127.0.0.1".to_string(),
-            port: 0,
-        })
+        let listener = Listener::bind(
+            "test",
+            &HttpListenerMode::BindTcp {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+            },
+        )
         .await
         .expect("bind listener");
         let addr = listener.local_addr_display().expect("local addr");
