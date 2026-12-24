@@ -139,6 +139,8 @@ pub struct MediaAccess {
     pub allowed_local_media_path: Option<PathBuf>,
     /// Additional attempts after a transient HTTP fetch failure.
     pub fetch_max_retries: u32,
+    /// `User-Agent` header of media fetches; `None` is `vLLM/<version>`.
+    pub user_agent: Option<String>,
 }
 
 /// Resolved multimodal support for one loaded model.
@@ -768,19 +770,7 @@ impl MultimodalModelInfo {
                 path.display()
             );
         }
-        // Hosts the operator listed may be private or loopback, as in Python.
-        let allowed_domains =
-            llm_multimodal::effective_allowed_domains(media_access.allowed_domains.as_deref());
-        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig {
-            allow_private_hosts: allowed_domains.is_some(),
-            allowed_domains,
-            allowed_local_media_path: media_access.allowed_local_media_path.clone(),
-            fetch_retry: MediaFetchRetryConfig {
-                max_retries: media_access.fetch_max_retries,
-                ..Default::default()
-            },
-            ..MediaConnectorConfig::default()
-        })?);
+        let media_connector = Arc::new(new_media_connector(media_access)?);
 
         let placeholder_token_ids = [
             image.as_ref().map(|support| support.placeholder.marker_token_ids.as_slice()),
@@ -1174,13 +1164,27 @@ pub enum InputAudioFormat {
     Mp3,
 }
 
-fn new_media_connector(config: MediaConnectorConfig) -> Result<MediaConnector> {
+fn new_media_connector(media_access: &MediaAccess) -> Result<MediaConnector> {
+    // Hosts the operator listed may be private or loopback, as in Python.
+    let allowed_domains =
+        llm_multimodal::effective_allowed_domains(media_access.allowed_domains.as_deref());
+    let user_agent = (media_access.user_agent.clone())
+        .unwrap_or_else(|| format!("vLLM/{}", vllm_build_info::version()));
     Ok(MediaConnector::new(
         // The connector finishes the build (forcing its redirect policy
         // and DNS resolver). llm-multimodal enables no reqwest TLS
         // backend; this workspace's `native-tls` feature provides it.
-        reqwest_0_13::Client::builder().user_agent(format!("vLLM/{}", vllm_build_info::version())),
-        config,
+        reqwest_0_13::Client::builder().user_agent(user_agent),
+        MediaConnectorConfig {
+            allow_private_hosts: allowed_domains.is_some(),
+            allowed_domains,
+            allowed_local_media_path: media_access.allowed_local_media_path.clone(),
+            fetch_retry: MediaFetchRetryConfig {
+                max_retries: media_access.fetch_max_retries,
+                ..Default::default()
+            },
+            ..MediaConnectorConfig::default()
+        },
     )?)
 }
 
@@ -4026,43 +4030,51 @@ mod tests {
     }
 
     /// Some media hosts (e.g. Wikimedia Commons) reject requests without a
-    /// `User-Agent`; Python sends `vLLM/<version>`.
+    /// `User-Agent`; like Python, send `vLLM/<version>` unless configured.
     #[tokio::test]
-    async fn media_fetch_sends_vllm_user_agent() {
+    async fn media_fetch_sends_user_agent() {
         use std::io::{BufRead as _, BufReader, Write as _};
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/image.png", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut user_agent = None;
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap() > "\r\n".len() {
-                if let Some((name, value)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("user-agent")
-                {
-                    user_agent = Some(value.trim().to_owned());
+        let default = format!("vLLM/{}", vllm_build_info::version());
+        for (user_agent, expected) in [
+            (None, default.as_str()),
+            (Some("custom-agent/1.0"), "custom-agent/1.0"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut user_agent = None;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > "\r\n".len() {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("user-agent")
+                    {
+                        user_agent = Some(value.trim().to_owned());
+                    }
+                    line.clear();
                 }
-                line.clear();
-            }
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
-                .unwrap();
-            user_agent
-        });
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    )
+                    .unwrap();
+                user_agent
+            });
 
-        let connector = new_media_connector(MediaConnectorConfig {
-            allow_private_hosts: true,
-            ..MediaConnectorConfig::default()
-        })
-        .unwrap();
-        connector
-            .fetch_image_bytes(llm_multimodal::MediaSource::Url(Arc::new(url)))
-            .await
+            let connector = new_media_connector(&MediaAccess {
+                allowed_domains: Some(vec!["127.0.0.1".to_owned()]),
+                user_agent: user_agent.map(str::to_owned),
+                ..Default::default()
+            })
             .unwrap();
+            connector
+                .fetch_image_bytes(llm_multimodal::MediaSource::Url(Arc::new(url)))
+                .await
+                .unwrap();
 
-        let expected = format!("vLLM/{}", vllm_build_info::version());
-        assert_eq!(server.join().unwrap().as_deref(), Some(expected.as_str()));
+            assert_eq!(server.join().unwrap().as_deref(), Some(expected));
+        }
     }
 }
