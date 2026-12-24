@@ -274,6 +274,11 @@ if TYPE_CHECKING:
     VLLM_MOONCAKE_STORE_SELECTIVE_LEASE: bool = False
     VLLM_MOONCAKE_LOAD_RECV_THREADS: int = 1
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
+    VLLM_ROCM_MOONCAKE_STAGED: bool = False
+    VLLM_ROCM_MOONCAKE_PUT_STAGE_MB: int = 256
+    VLLM_ROCM_MOONCAKE_GET_STAGE_MB: int = 256
+    VLLM_ROCM_MOONCAKE_PREFER_CE: bool = True
+    VLLM_ROCM_MOONCAKE_MAX_BATCH_DESCRIPTORS: int = 4096
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
     MOONCAKE_REQUESTER_LOCAL_HOSTNAME: str | None = None
     VLLM_MAX_TOKENS_PER_EXPERT_FP4_MOE: int = 163840
@@ -2040,6 +2045,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fraction of the owner's DirectIO staging buffer to fill per GET batch.
     "VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO": lambda: float(
         os.getenv("VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO", "0.9")
+    ),
+    # Enable ROCm staged host-buffer transfers using hipMemcpyBatchAsync
+    # (SDMA copy engine) in MooncakeStoreConnector. Ignored on non-ROCm platforms.
+    "VLLM_ROCM_MOONCAKE_STAGED": lambda: (
+        os.getenv("VLLM_ROCM_MOONCAKE_STAGED", "False").lower() in ("true", "1")
+    ),
+    # Per-thread pinned host staging buffer size (MiB) for ROCm staged PUTs.
+    "VLLM_ROCM_MOONCAKE_PUT_STAGE_MB": lambda: int(
+        os.getenv("VLLM_ROCM_MOONCAKE_PUT_STAGE_MB", "256")
+    ),
+    # Per-thread pinned host staging buffer size (MiB) for ROCm staged GETs.
+    "VLLM_ROCM_MOONCAKE_GET_STAGE_MB": lambda: int(
+        os.getenv("VLLM_ROCM_MOONCAKE_GET_STAGE_MB", "256")
+    ),
+    # Prefer ROCm SDMA copy engines (HIP_MEMCPY_FLAG_EXT_PREFER_CE, ROCm >= 7.16)
+    # when running hipMemcpyBatchAsync in ROCm staged Mooncake transfers.
+    "VLLM_ROCM_MOONCAKE_PREFER_CE": lambda: (
+        os.getenv("VLLM_ROCM_MOONCAKE_PREFER_CE", "True").lower() in ("true", "1")
+    ),
+    # Maximum descriptors submitted per hipMemcpyBatchAsync call in ROCm staged
+    # Mooncake transfers.
+    "VLLM_ROCM_MOONCAKE_MAX_BATCH_DESCRIPTORS": lambda: int(
+        os.getenv("VLLM_ROCM_MOONCAKE_MAX_BATCH_DESCRIPTORS", "4096")
     ),
     # Pin this rank to a specific owner segment ("host:port").
     "MOONCAKE_PREFERRED_SEGMENT": lambda: os.getenv("MOONCAKE_PREFERRED_SEGMENT"),
