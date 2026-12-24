@@ -941,3 +941,27 @@ def test_default_connector_hooks_preserve_cpu_cache(indexed_scheduler):
         assert entry.ready and entry.evictable
     finally:
         connector.shutdown()
+
+
+def test_gpu_republish_writes_through_to_filesystem(indexed_scheduler, tmp_path):
+    from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.outputs import ECConnectorOutput
+
+    scheduler = indexed_scheduler
+    request = image_request("hot")
+    scheduler.bind_encoder_cache_query(lambda req, i: req.get_num_encoder_embeds(i))
+    scheduler.on_new_request(request)
+    assert scheduler.ensure_cache_available(request, 0, {"hot"})
+    step = SchedulerOutput.make_empty()
+    step.num_scheduled_tokens[request.request_id] = 2
+    meta = scheduler.build_connector_meta(step)
+    assert set(meta.saves) == {"hot"}
+    before = set(tmp_path.rglob("*.ec"))
+    worker = ECCPUWorkerMetadata(completed_saves=["hot"])
+    scheduler.update_connector_output(
+        ECConnectorOutput(ec_connector_worker_meta=worker)
+    )
+    scheduler._filesystem.drain()
+    assert scheduler.has_cache_item("hot")
+    assert len(set(tmp_path.rglob("*.ec")) - before) == 1
