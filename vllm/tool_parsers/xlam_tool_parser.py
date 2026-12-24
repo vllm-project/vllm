@@ -218,13 +218,13 @@ class xLAMToolParser(ToolParser):
         """
         Extract tool calls for streaming mode.
 
-        A single forward scan over ``current_text`` classifies each span as
+        A single forward scan over `current_text` classifies each span as
         chat content, tool-block markup, or tool-call JSON. Content that
         could still turn out to be a wrapper marker is withheld until
         disambiguated, so markers and tool JSON never leak into
-        ``delta.content``. Argument deltas are mirrored into
-        ``self.streamed_args_for_tool`` so the serving layer's end-of-stream
-        flush (``get_remaining_unstreamed_args``) sees what was actually
+        `delta.content`. Argument deltas are mirrored into
+        `self.streamed_args_for_tool` so the serving layer's end-of-stream
+        flush (`get_remaining_unstreamed_args`) sees what was actually
         sent and does not re-append the full argument string.
         """
         try:
@@ -268,7 +268,7 @@ class xLAMToolParser(ToolParser):
         """Advance over unclassified text, returning content safe to emit.
 
         Whitespace is withheld until more content follows, which mirrors the
-        ``.strip()`` non-streaming extraction applies around the tool block.
+        `.strip()` non-streaming extraction applies around the tool block.
         """
         out: list[str] = []
 
@@ -317,11 +317,11 @@ class xLAMToolParser(ToolParser):
         return "".join(out)
 
     def _match_block_start(self, current_text: str) -> tuple[str, int]:
-        """Decide whether a tool block opens at ``self._consumed``.
+        """Decide whether a tool block opens at `self._consumed`.
 
-        Returns ``("open", advance)`` once a block is confirmed,
-        ``("wait", 0)`` while the tail could still become one, and
-        ``("no", 0)`` when it is plain content.
+        Returns `("open", advance)` once a block is confirmed,
+        `("wait", 0)` while the tail could still become one, and
+        `("no", 0)` when it is plain content.
         """
         if self._block is not None:
             # Only the first block is treated as tool calls, matching the
