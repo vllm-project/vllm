@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DeepSeek-V4.1's wq_b, wo_b and wo_a on AITER's gfx942 kernels for few rows."""
+"""DeepSeek-V4.1's attention projections on AITER's gfx942 kernels for few rows."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -28,18 +29,23 @@ pytestmark = pytest.mark.skipif(not _on_gfx942(), reason="the kernels need gfx94
 
 WQ_B, WO_B = (32768, 1280), (5120, 8192)
 GROUPS, RANK, WO_A_K = 8, 1024, 4096
+WQA_WKV, BLOCK_SIZE, NUM_BLOCKS, EPS = (1792, 5120), 64, 2, 1e-6
 
 
 @pytest.fixture
 def aiter_gemm(monkeypatch):
     linear = pytest.importorskip("aiter.ops.asm.gemm_bf16_small_m")
     grouped = pytest.importorskip("aiter.ops.asm.batched_gemm_bf16_small_m")
+    query = pytest.importorskip("aiter.ops.asm.mla_query_bf16_small_m")
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.kernels.linear.mxfp8.emulation import _gemm_small_m_op
+    from vllm.models.deepseek_v41.amd.rocm import _mla_query_small_m_op
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _batched_gemm_small_m_op
 
+    ops = _gemm_small_m_op, _batched_gemm_small_m_op, _mla_query_small_m_op
+
     def clear() -> None:
-        for op in (_gemm_small_m_op, _batched_gemm_small_m_op):
+        for op in ops:
             op.cache_clear()
 
     def switch(on: bool) -> None:
@@ -53,6 +59,7 @@ def aiter_gemm(monkeypatch):
     for op, name in (
         (linear, "gemm_bf16_small_m"),
         (grouped, "batched_gemm_bf16_small_m"),
+        (query, "mla_query_bf16_small_m"),
     ):
         call = Mock(side_effect=getattr(op, name))
         monkeypatch.setattr(op, name, call)
@@ -210,3 +217,119 @@ def test_graph_replay_reads_reloaded_weights(aiter_gemm):
     graph.replay()
     _check_linear(out, x, layer)
     _check_grouped(z, o, wo_a)
+
+
+@pytest.fixture
+def query_layer(aiter_gemm, monkeypatch):
+    from vllm.models.common.ops import fused_q_kv_rmsnorm
+    from vllm.models.deepseek_v41.amd import rocm
+
+    wqa_wkv, project = _mxfp8_layer(*WQA_WKV)
+    wq_b, wq_b_linear = _mxfp8_layer(*WQ_B)
+    torch.manual_seed(1)
+    q_norm, kv_norm = (torch.rand(n, device="cuda").bfloat16() for n in (1280, 512))
+    cos_sin = torch.randn(4096, 64, device="cuda").clamp(-1, 1)
+    layers_per_block = 3
+    shape = NUM_BLOCKS, layers_per_block, BLOCK_SIZE, 584
+    pages = torch.zeros(shape, dtype=torch.uint8, device="cuda")
+    cache = pages[:, 1]
+    slots = torch.randperm(NUM_BLOCKS * BLOCK_SIZE, device="cuda")[:16]
+    metadata = SimpleNamespace(slot_mapping=slots, block_size=BLOCK_SIZE)
+    context = SimpleNamespace(attn_metadata={"swa": metadata})
+    monkeypatch.setattr(rocm, "get_forward_context", lambda: context)
+    layer = SimpleNamespace(
+        wo_a=_wo_a_layer()[0],
+        n_local_groups=GROUPS,
+        fused_wqa_wkv=wqa_wkv,
+        wq_b=wq_b,
+        q_norm=SimpleNamespace(weight=q_norm),
+        kv_norm=SimpleNamespace(weight=kv_norm),
+        rotary_emb=SimpleNamespace(cos_sin_cache=cos_sin),
+        swa_cache_layer=SimpleNamespace(kv_cache=cache, prefix="swa"),
+        eps=EPS,
+        n_local_heads=64,
+        **dict.fromkeys(("indexer", "compressor", "akr", "_small_m_scratch")),
+        **dict.fromkeys(("use_pcp", "kv_mxfp8"), False),
+    )
+
+    def launches(positions, x):
+        qr, kv = project(x).split([1280, 512], dim=-1)
+        qr, kv = fused_q_kv_rmsnorm(qr, kv, q_norm, kv_norm, EPS)
+        return torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+            wq_b_linear(qr).view(-1, 64, 512),
+            kv,
+            cache.view(NUM_BLOCKS, -1),
+            metadata.slot_mapping,
+            positions,
+            cos_sin,
+            64,
+            EPS,
+            BLOCK_SIZE,
+            False,
+            False,
+            True,
+            False,
+        )
+
+    cls = rocm.DeepseekV41ROCMAiterMLAAttention
+    layer.process_weights = lambda: cls.process_weights_after_loading(layer)
+    layer.process_weights()
+    layer.one_launch = lambda positions, x: cls._small_m_query(layer, positions, x)
+    layer.launches, layer.pages, layer.metadata = launches, pages, metadata
+    return layer
+
+
+def _query_inputs(rows: int):
+    x = torch.randn(rows, 5120, device="cuda", dtype=torch.bfloat16)
+    return torch.randint(0, 4096, (rows,), device="cuda"), x
+
+
+@torch.inference_mode()
+def test_one_launch_query_matches_the_four_launches(aiter_gemm, query_layer):
+    slots = query_layer.metadata.slot_mapping
+    for rows in (1, 3, 8, 9, 16):
+        inputs = _query_inputs(rows)
+        query_layer.metadata.slot_mapping = slots[: max(rows - 1, 1)]
+        results = []
+        for run in (query_layer.launches, query_layer.one_launch):
+            aiter_gemm.mla_query_bf16_small_m.reset_mock()
+            query_layer.pages.fill_(0xA5)
+            results.append((run(*inputs), query_layer.pages.clone()))
+        aiter_gemm.mla_query_bf16_small_m.assert_called_once()
+        assert all(torch.equal(a, b) for a, b in zip(*results))
+        assert (results[0][1] != 0xA5).any()
+
+
+@torch.inference_mode()
+def test_one_launch_query_in_a_graph_and_out_of_range(aiter_gemm, query_layer):
+    positions, x = _query_inputs(4)
+    query_layer.metadata.slot_mapping = query_layer.metadata.slot_mapping[:4]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        q = query_layer.one_launch(positions, x)
+    for new, old in zip(_query_inputs(4), (positions, x)):
+        old.copy_(new)
+    query_layer.fused_wqa_wkv.load(1)
+    query_layer.wq_b.load(2)
+    query_layer.process_weights()
+    graph.replay()
+    pages = query_layer.pages.clone()
+    query_layer.pages.zero_()
+    assert torch.equal(q, query_layer.launches(positions, x))
+    assert torch.equal(pages, query_layer.pages)
+    assert query_layer.one_launch(*_query_inputs(17)) is None
+
+
+def test_no_copy_for_layers_that_cannot_use_it(query_layer, monkeypatch):
+    for owner, name, value in (
+        (query_layer, "n_local_heads", 8),
+        (query_layer, "indexer", object()),
+        (query_layer.wq_b, "_small_m_weight", None),
+    ):
+        assert query_layer._small_m_wqa_wkv is not None
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, name, value)
+            query_layer.process_weights()
+        assert query_layer._small_m_wqa_wkv is None
+        assert query_layer._small_m_scratch is None
+        query_layer.process_weights()
