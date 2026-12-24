@@ -396,12 +396,15 @@ class XpuCommunicator(DeviceCommunicatorBase):
         dist.broadcast(input_, src=src, group=self.device_group)
 
     def batch_isend_irecv(self, p2p_ops: list):
+        assert self.device_group is not None
+        ops = []
+        for op in p2p_ops:
+            if op.op not in (dist.isend, dist.irecv):
+                raise ValueError(f"Unsupported P2P op: {op.op}")
+            ops.append((op.op is dist.isend, op.tensor, op.group_peer))
         # Elastic EP weight transfer passes ops that carry only op, tensor and a
         # group-local peer, on a possibly stateless device group.
-        batch_send_recv(
-            self.device_group,
-            [(op.op is dist.isend, op.tensor, op.group_peer) for op in p2p_ops],
-        )
+        batch_send_recv(self.device_group, ops)
 
     def dispatch_router_logits(
         self,
