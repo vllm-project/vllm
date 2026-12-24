@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import os
 import shutil
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from typing import Any
 
 from typing_extensions import override
@@ -29,10 +30,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
-from vllm.v1.kv_offload.cpu.endpoints.local import (
-    LocalCPUEndpoint,
-    registers_worker_slots,
-)
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -68,6 +66,19 @@ def _all_workers_barrier() -> None:
     except AssertionError:
         group = get_world_group()
     group.barrier()
+
+
+@contextlib.contextmanager
+def _run_on(cpus: frozenset[int]) -> Generator[None]:
+    """Run this thread on some of `cpus`, so pages it touches first are local to
+    them. No effect where none of them is allowed."""
+    allowed = os.sched_getaffinity(0)
+    if cpus & allowed:
+        os.sched_setaffinity(0, cpus & allowed)
+    try:
+        yield
+    finally:
+        os.sched_setaffinity(0, allowed)
 
 
 class CPUOffloadingSpec(OffloadingSpec):
@@ -207,6 +218,66 @@ class CPUOffloadingSpec(OffloadingSpec):
             )
         return definitions
 
+    @classmethod
+    @override
+    def plan_shared_host_kv_groups(
+        cls, config: OffloadingConfig
+    ) -> tuple[int, ...] | None:
+        runtime = get_device_runtime()
+        parallel = config.parallel
+        cpu_bytes = int(config.extra_config.get("cpu_bytes_to_use") or 0)
+        if (
+            not runtime.capabilities.replicated_shared_region
+            or not config.replicated_layout
+            # The topology and the limits below are this node's.
+            or parallel.local_world_size < parallel.world_size
+            or cpu_bytes <= 0
+        ):
+            return None
+
+        # One copy per CPU socket: devices that read one copy together across
+        # sockets load it at about half the speed.
+        first = parallel.first_device_index
+        sockets = (runtime.device_socket_cpus() or [])[
+            first : first + parallel.world_size
+        ]
+        if len(sockets) < parallel.world_size:
+            return None
+        order = list(dict.fromkeys(sockets))
+        num_copies = len(order)
+
+        # Count every DP engine as if on this node: overcounting only keeps the
+        # private buffers. Dense models run each engine with DP 1.
+        num_engines = max(parallel.data_parallel_size, parallel.node_data_parallel_size)
+        num_workers = num_engines * parallel.local_world_size
+        shm_free = shutil.disk_usage(SHM_PATH).free
+        fit_bytes = shm_free // num_engines
+        # Every worker registers the whole copy it uses.
+        budget = runtime.host_registration_budget(num_workers)
+        if budget is not None:
+            fit_bytes = min(fit_bytes, max(budget, 0) // num_workers * num_copies)
+        if cpu_bytes <= fit_bytes:
+            return tuple(order.index(socket) for socket in sockets)
+        logger.warning(
+            "CPU KV offload keeps a private copy of the replicated KV per worker: "
+            "cpu_bytes_to_use=%d is too large to share a copy per CPU socket (%d) "
+            "between the %d workers of each engine. At most %d (%.1f GiB) fits, "
+            "with %.1f GiB free in %s and a host registration budget of %s for %d "
+            "workers. See "
+            "https://docs.vllm.ai/en/latest/features/kv_offloading_usage/"
+            "#rocm-host-memory-limit",
+            cpu_bytes,
+            num_copies,
+            parallel.local_world_size,
+            fit_bytes,
+            fit_bytes / GiB_bytes,
+            shm_free / GiB_bytes,
+            SHM_PATH,
+            "unlimited" if budget is None else f"{budget / GiB_bytes:.1f} GiB",
+            num_workers,
+        )
+        return None
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self._runtime = get_device_runtime()
@@ -236,27 +307,59 @@ class CPUOffloadingSpec(OffloadingSpec):
                 "cpu_bytes_to_use must be specified in kv_connector_extra_config"
             )
 
-        # Cleared when the shared region cannot be used; the CPU tier is then
-        # re-sized for private buffers.
-        self._shared_region_fits = True
-        region_copies, shared_row_chunks = self._size_cpu_tier(cpu_bytes_to_use)
-        if self._uses_shared_region() and not self._check_shared_region_fits():
-            self._shared_region_fits = False
-            if not cpu_bytes_to_use:
-                # default_num_blocks comes from a host memory budget planned for
-                # the shared region: keep its bytes, not its block count.
-                cpu_bytes_to_use = (
-                    self.num_chunks * self.kv_bytes_per_chunk * region_copies
-                )
-            region_copies, shared_row_chunks = self._size_cpu_tier(cpu_bytes_to_use)
-        if self.num_chunks < shared_row_chunks and config.parallel.rank == 0:
-            logger.info(
-                "Per-rank CPU offload regions page-align each rank's slot: "
-                "%d chunks fit in cpu_bytes_to_use, %d fewer than with one "
-                "shared row per chunk.",
-                self.num_chunks,
-                shared_row_chunks - self.num_chunks,
+        world_size = config.parallel.world_size
+        self.num_chunks = 0
+        self.kv_bytes_per_chunk = 0
+        self.cpu_page_size_per_worker = 0
+        self.replicated_layout = config.replicated_layout and self._uses_shared_region()
+        region_copies = 1
+        if config.worker_kv_bytes_per_block > 0 and world_size > 0:
+            # Replicated workers share one row per copy. The configured budget
+            # covers every copy in the engine, including each row's padding.
+            if self.replicated_layout:
+                region_copies = world_size // config.parallel.local_world_size
+                if config.shared_host_kv_groups is not None:
+                    region_copies = max(config.shared_host_kv_groups) + 1
+            region_budget = int(cpu_bytes_to_use) // region_copies
+            num_copies = self._num_kv_copies()
+            kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
+            kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
+
+            # calculate cpu_page_size_per_worker
+            self.cpu_page_size_per_worker = kv_bytes_per_chunk // num_copies
+
+            # calculate num_chunks
+            aligned_kv_bytes_per_chunk = round_up(
+                kv_bytes_per_chunk, self.BLOCK_SIZE_ALIGNMENT
             )
+            shared_row_chunks = region_budget // aligned_kv_bytes_per_chunk
+            if (
+                self.SHARED_REGION_PER_RANK
+                and self._uses_shared_region()
+                and not self.replicated_layout
+            ):
+                aligned_kv_bytes_per_chunk = world_size * round_up(
+                    self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
+                )
+            self.num_chunks = region_budget // aligned_kv_bytes_per_chunk
+            if not cpu_bytes_to_use:
+                assert config.default_num_blocks is not None
+                self.num_chunks = cdiv(config.default_num_blocks, self.blocks_per_chunk)
+            if self.num_chunks < shared_row_chunks and config.parallel.rank == 0:
+                logger.info(
+                    "Per-rank CPU offload regions page-align each rank's slot: "
+                    "%d chunks fit in cpu_bytes_to_use, %d fewer than with one "
+                    "shared row per chunk.",
+                    self.num_chunks,
+                    shared_row_chunks - self.num_chunks,
+                )
+
+            # Expose aligned_kv_bytes_per_chunk as
+            # kv_bytes_per_chunk. Note that this might contain
+            # some padding. i.e. each offloaded chunk is of the form,
+            # |--- W0-C0---|---- W1-C0---| ... |---- Wn-C0---| *** maybe-pad *** |
+            # or |--- C0 (single copy) ---| *** maybe-pad *** |
+            self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
 
         self.cpu_info = CPUOffloadingInfo.from_config(
             config, self.num_chunks, self.kv_bytes_per_chunk * region_copies
@@ -282,60 +385,6 @@ class CPUOffloadingSpec(OffloadingSpec):
                 f"max_tracker_size must be >= 1 when store_threshold >= 2, "
                 f"got {self.max_tracker_size}"
             )
-
-    def _size_cpu_tier(self, cpu_bytes_to_use: int) -> tuple[int, int]:
-        """Size the CPU tier for the current buffer kind, shared region or
-        private; returns the region copies and the chunks of one shared row."""
-        config = self.config
-        world_size = config.parallel.world_size
-        self.num_chunks = 0
-        self.kv_bytes_per_chunk = 0
-        self.cpu_page_size_per_worker = 0
-        self.replicated_layout = config.replicated_layout and self._uses_shared_region()
-        self._region_row_bytes = 0
-        region_copies = 1
-        shared_row_chunks = 0
-        if config.worker_kv_bytes_per_block > 0 and world_size > 0:
-            # Replicated workers share one row per host. The configured budget
-            # covers every host in the engine, including each row's padding.
-            if self.replicated_layout:
-                region_copies = world_size // config.parallel.local_world_size
-            region_budget = cpu_bytes_to_use // region_copies
-            num_copies = self._num_kv_copies()
-            kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
-            kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
-
-            # calculate cpu_page_size_per_worker
-            self.cpu_page_size_per_worker = kv_bytes_per_chunk // num_copies
-
-            # calculate num_chunks
-            aligned_kv_bytes_per_chunk = round_up(
-                kv_bytes_per_chunk, self.BLOCK_SIZE_ALIGNMENT
-            )
-            shared_row_chunks = region_budget // aligned_kv_bytes_per_chunk
-            self._region_row_bytes = aligned_kv_bytes_per_chunk
-            if (
-                self.SHARED_REGION_PER_RANK
-                and self._uses_shared_region()
-                and not self.replicated_layout
-            ):
-                # Each rank's own region holds its page-aligned slot per row.
-                self._region_row_bytes = round_up(
-                    self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
-                )
-                aligned_kv_bytes_per_chunk = world_size * self._region_row_bytes
-            self.num_chunks = region_budget // aligned_kv_bytes_per_chunk
-            if not cpu_bytes_to_use:
-                assert config.default_num_blocks is not None
-                self.num_chunks = cdiv(config.default_num_blocks, self.blocks_per_chunk)
-
-            # Expose aligned_kv_bytes_per_chunk as
-            # kv_bytes_per_chunk. Note that this might contain
-            # some padding. i.e. each offloaded chunk is of the form,
-            # |--- W0-C0---|---- W1-C0---| ... |---- Wn-C0---| *** maybe-pad *** |
-            # or |--- C0 (single copy) ---| *** maybe-pad *** |
-            self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
-        return region_copies, shared_row_chunks
 
     @classmethod
     @override
@@ -370,110 +419,9 @@ class CPUOffloadingSpec(OffloadingSpec):
     def _uses_shared_region(self) -> bool:
         """Whether the worker CPU buffer is the shared mmap region (vs a private
         per-rank tensor); replicated-layout dedup is gated on this being True."""
-        return self._runtime.capabilities.shared_region and self._shared_region_fits
-
-    def _check_shared_region_fits(self) -> bool:
-        """Whether the shared region sized by _size_cpu_tier() may be used; logs
-        why when not. A subclass without a private-buffer fallback overrides
-        this to fail instead."""
-        parallel = self.config.parallel
-        reason: str | None
-        log = logger.warning
-        if self._runtime.capabilities.host_registration_limit and (
-            parallel.local_world_size < parallel.world_size or parallel.ray_workers
-        ):
-            # Each node has its own limit and /dev/shm, so nodes could choose
-            # differently. Ray can place workers on nodes vLLM sees as one.
-            # Nothing for the user to fix.
-            reason = "workers may span nodes with node-local limits"
-            log = logger.info
-        else:
-            # Count every DP engine as if on this node: overcounting only keeps
-            # the private buffers. Dense models run each engine with DP 1, and
-            # external_launcher already counts every DP rank in world_size.
-            num_engines = (
-                1
-                if parallel.per_rank_engine
-                else max(parallel.data_parallel_size, parallel.node_data_parallel_size)
-            )
-            reason = self._shared_region_over_limit(num_engines)
-            if reason is None and self._runtime.capabilities.host_registration_limit:
-                # Private buffers need no /dev/shm; keep them where it cannot
-                # hold the regions.
-                reason = self._shared_region_over_shm(num_engines)
-        if reason is None:
-            return True
-        if parallel.rank == 0:
-            log("CPU KV offload: %s. Using a private buffer per worker.", reason)
-        return False
-
-    def _host_registered_bytes(self) -> int:
-        """Upper bound on the bytes one host's workers register for the shared
-        region, following pin_mmap_region()."""
-        stride, slot = self._region_row_bytes, self.cpu_page_size_per_worker
-        page = self.BLOCK_SIZE_ALIGNMENT
-        per_worker = stride
-        if not self.config.canonical_layout and registers_worker_slots(
-            stride, slot, page
-        ):
-            # Page-rounded slots. Rows are page aligned, so only a slot that
-            # is not a page multiple can start inside a page.
-            per_worker = round_up(slot, page) + (page if slot % page else 0)
-        return self.num_chunks * self.config.parallel.local_world_size * per_worker
-
-    def _shared_region_over_shm(self, num_engines: int) -> str | None:
-        """Why the shared regions of `num_engines` engines on one host do not fit
-        in /dev/shm, or None when they do."""
-        regions = 1 if self.replicated_layout else self.config.parallel.local_world_size
-        needed = self.num_chunks * self._region_row_bytes * regions * num_engines
-        if not os.path.isdir(SHM_PATH):
-            return None
-        capacity = shutil.disk_usage(SHM_PATH).total
-        if needed <= capacity:
-            return None
-        return (
-            f"the shared regions need {needed / GiB_bytes:.1f} GiB per host in "
-            f"{SHM_PATH}, which holds {capacity / GiB_bytes:.1f} GiB (raise it "
-            "with e.g. --shm-size)"
-        )
-
-    def _shared_region_over_limit(self, num_engines: int) -> str | None:
-        """Why the shared regions of `num_engines` engines on one host exceed the
-        platform's host registration budget, or None when they fit."""
-        registered = self._host_registered_bytes() * num_engines
-        budget = self._runtime.host_registration_budget(
-            num_engines * self.config.parallel.local_world_size
-        )
-        if budget is None:
-            return None
-        budget = max(budget, 0)
-        if registered <= budget:
-            return None
-        # The tier is allocated in whole chunks.
-        max_chunks = budget // (registered // self.num_chunks)
-        cpu_bytes = int(self.extra_config.get("cpu_bytes_to_use") or 0)
-        if cpu_bytes:
-            size = f"cpu_bytes_to_use={cpu_bytes / GiB_bytes:.1f} GiB registers"
-            # Sizes exactly max_chunks chunks: the remainder past the last
-            # whole chunk scales down with them.
-            fit_bytes = cpu_bytes * max_chunks // self.num_chunks
-            fits = (
-                f"cpu_bytes_to_use={fit_bytes} "
-                f"({fit_bytes * 10 // GiB_bytes / 10:.1f} GiB) fits"
-            )
-        else:
-            # Sized by default_num_blocks.
-            blocks = self.num_chunks * self.blocks_per_chunk
-            size = f"{blocks} offloaded blocks register"
-            fits = f"at most {max_chunks * self.blocks_per_chunk} blocks fit"
-        if max_chunks == 0:
-            fits = "not even one chunk fits"
-        return (
-            f"{size} {registered / GiB_bytes:.1f} GiB per host, over the "
-            f"host registration budget of {budget / GiB_bytes:.1f} GiB; "
-            f"{fits} (see "
-            "https://docs.vllm.ai/en/latest/features/kv_offloading_usage/"
-            "#rocm-host-memory-limit)"
+        return self._runtime.capabilities.shared_region or (
+            self.config.replicated_layout
+            and self.config.shared_host_kv_groups is not None
         )
 
     @property
@@ -496,6 +444,11 @@ class CPUOffloadingSpec(OffloadingSpec):
     def _replicated_prefault_shard(self) -> tuple[int, int] | None:
         if not self.replicated_layout:
             return None
+        groups = self.config.shared_host_kv_groups
+        if groups is not None:
+            rank = self.worker_rank
+            sharing = [r for r, copy in enumerate(groups) if copy == groups[rank]]
+            return sharing.index(rank), len(sharing)
         local_size = min(
             self.config.parallel.local_world_size, self._workers_per_engine
         )
@@ -509,10 +462,16 @@ class CPUOffloadingSpec(OffloadingSpec):
         # mmap'd; fall back to the tensor path (empty tensors) as before.
         if self._uses_shared_region() and self.num_chunks > 0:
             engine_id = self.config.engine_id
-            row_bytes = self._region_row_bytes
+            row_bytes = self.kv_bytes_per_chunk
             prefault_shard = self._replicated_prefault_shard
+            placement: contextlib.AbstractContextManager[None] = (
+                contextlib.nullcontext()
+            )
             if not self.replicated_layout:
                 engine_id += f"_{self.worker_rank}"
+                row_bytes = round_up(
+                    self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
+                )
                 # Every rank checks its node's aggregate before any pre-faults.
                 try:
                     check_shm_free_space(
@@ -523,21 +482,30 @@ class CPUOffloadingSpec(OffloadingSpec):
                     )
                 finally:
                     self._shared_region_barrier()
+            elif self.config.shared_host_kv_groups is not None:
+                copy = self.config.shared_host_kv_groups[self.worker_rank]
+                engine_id += f"_copy{copy}"
+                if socket_cpus := runtime.device_socket_cpus():
+                    device = self.config.parallel.first_device_index + self.worker_rank
+                    placement = _run_on(socket_cpus[device])
 
-            mmap_region = SharedOffloadRegion(
-                engine_id=engine_id,
-                num_chunks=self.num_chunks,
-                rank=0,
-                kv_bytes_per_chunk=row_bytes,
-                cpu_page_size=self.cpu_page_size_per_worker,
-                barrier=self._shared_region_barrier if self.replicated_layout else None,
-                num_segments=REGION_SEGMENTS,
-                private=not self.replicated_layout,
-                unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
-                populate_shard=None if self.async_init else prefault_shard,
-                populate=not self.async_init,
-                registrar=runtime,
-            )
+            with placement:
+                mmap_region = SharedOffloadRegion(
+                    engine_id=engine_id,
+                    num_chunks=self.num_chunks,
+                    rank=0,
+                    kv_bytes_per_chunk=row_bytes,
+                    cpu_page_size=self.cpu_page_size_per_worker,
+                    barrier=self._shared_region_barrier
+                    if self.replicated_layout
+                    else None,
+                    num_segments=REGION_SEGMENTS,
+                    private=not self.replicated_layout,
+                    unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
+                    populate_shard=None if self.async_init else prefault_shard,
+                    populate=not self.async_init,
+                    registrar=runtime,
+                )
         endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,
             blocks_per_chunk=self.blocks_per_chunk,

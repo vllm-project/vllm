@@ -962,6 +962,16 @@ class OffloadingSpec(ABC):
         """How this spec's worker accesses the device KV cache."""
         return KVCacheAccess.IN_PROCESS
 
+    @classmethod
+    def plan_shared_host_kv_groups(
+        cls, config: OffloadingConfig
+    ) -> tuple[int, ...] | None:
+        """The host copy of replicated KV each worker should use, by rank, on a
+        platform that defaults to a copy per worker, or None to keep that
+        default. Asked once per engine, before any worker allocates; specs read
+        the answer from `config.shared_host_kv_groups`."""
+        return None
+
     def __init__(self, config: OffloadingConfig):
         if config.canonical_layout and not self.supports_canonical_layout:
             raise ValueError(

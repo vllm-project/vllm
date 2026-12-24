@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for translating vLLM cache metadata to native offloading config."""
 
+import mmap
 from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -22,6 +23,9 @@ from tests.v1.kv_connector.unit.utils import (
 )
 from vllm.config import AuxOutputConfig, KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import retained_objects
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    plan_shared_host_kv_groups,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
@@ -1671,3 +1675,55 @@ def test_fs_spec_uses_selected_backend_keys(tmp_path):
     assert spec.extra_config["custom_option"] is True
     with pytest.raises(ValueError, match="FSOffloadingSpec: gds_max_io_threads"):
         _create_connector_spec(**config, gds_max_io_threads=4)
+
+
+@pytest.mark.parametrize("fits", [False, True])
+def test_connector_roles_follow_the_engine_host_kv_decision(monkeypatch, fits):
+    """The connector's answer reaches both roles through the KV cache config."""
+    from vllm.v1.kv_offload.cpu import spec as cpu_spec
+    from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
+
+    kv_cache_config = _make_mla_kv_cache_config()
+    kv_cache_config.kv_tp_replicas = 4
+    cpu_bytes = 128 * round_up(2 * _MLA_PAGE, mmap.PAGESIZE)
+    vllm_config = _make_vllm_config(
+        extra_config={"cpu_bytes_to_use": cpu_bytes},
+        use_mla=True,
+        tensor_parallel_size=4,
+    )
+    vllm_config.parallel_config.distributed_executor_backend = "mp"
+    runtime = RocmRuntime()
+    monkeypatch.setattr(runtime, "host_registration_budget", lambda num_workers: None)
+    sockets = [frozenset({s}) for s in (0, 0, 1, 1)]
+    monkeypatch.setattr(runtime, "device_socket_cpus", lambda: sockets)
+    monkeypatch.setattr(cpu_spec, "get_device_runtime", lambda: runtime)
+    usage = MagicMock(free=cpu_bytes if fits else cpu_bytes - 1)
+    monkeypatch.setattr(cpu_spec.shutil, "disk_usage", lambda path: usage)
+
+    plan = plan_shared_host_kv_groups(vllm_config, kv_cache_config)
+    assert plan == ((0, 0, 1, 1) if fits else None)
+    kv_cache_config.shared_host_kv_groups = plan
+    usage.free = 0
+
+    writers = []
+    for rank in range(4):
+        vllm_config.parallel_config.rank = rank
+        worker = OffloadingConnector(
+            vllm_config, KVConnectorRole.WORKER, kv_cache_config
+        )
+        assert worker.connector_worker is not None
+        if worker.connector_worker._is_store_writer:
+            writers.append(rank)
+    # Every copy, shared or private, has exactly one writer.
+    assert writers == ([0, 2] if fits else [0, 1, 2, 3])
+    vllm_config.parallel_config.rank = 0
+    scheduler = OffloadingConnector(
+        vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+    )
+    assert worker.connector_worker is not None
+    worker_spec = worker.connector_worker.spec
+    assert isinstance(worker_spec, CPUOffloadingSpec)
+    assert worker_spec.replicated_layout is fits
+    assert worker_spec.num_chunks == (64 if fits else 32)
+    (info,) = scheduler.scheduler.manager.config_info()
+    assert int(info["cpu_num_chunks"]) == worker_spec.num_chunks

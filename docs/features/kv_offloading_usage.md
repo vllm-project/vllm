@@ -175,7 +175,14 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 
 ## ROCm Host Memory Limit
 
-On ROCm, the amdgpu driver charges every host memory registration, once per registering process, against a node-wide limit of about `RAM - RAM/64 - 1.5 GiB`. With the replicated layout every local worker registers the shared region, so the charge is `local_world_size` times the region. `CPUOffloadingSpec` uses the shared region only when that charge, for all DP engines, fits after leaving 10 GiB per worker for its other host allocations, only when all workers are on one node and not placed by the Ray executor (which can span nodes vLLM sees as one), and only when `/dev/shm` can hold the regions; otherwise it falls back to a private buffer per worker (no deduplication) and logs the largest `cpu_bytes_to_use` that fits (as a number of offloaded blocks when the tier is sized by `default_num_blocks`, in which case the private buffers keep the host memory the shared region would have used). `TieringOffloadingSpec` counts only the DP engines on its node (`--data-parallel-size-local`; with the Ray backend, the head node's value), has no fallback, and fails at startup instead. Neither spec counts other vLLM instances on the node, and `TieringOffloadingSpec` also misses external-LB DP ranks, so leave room for them in `cpu_bytes_to_use`. `TieringOffloadingSpec` always uses `/dev/shm`, so containers need a large enough `--shm-size`. Booting with `amdgpu.no_system_mem_limit=1` lifts the limit for every process on the node.
+KV that is replicated across TP ranks (MLA models) would be stored once per rank in the CPU tier. On ROCm, `CPUOffloadingSpec` instead keeps one shared copy per CPU socket, next to the GPUs that read it: with TP8 on two sockets, the same `cpu_bytes_to_use` holds four times the tokens. This needs the multiprocessing executor with all of an engine's workers on one node, and `cpu_bytes_to_use` has to fit both of these limits, for all DP engines together:
+
+- The free space in `/dev/shm`, which holds the copies. Give containers a large enough `--shm-size`.
+- The amdgpu driver's limit on host memory registered by GPU processes, about `RAM - RAM/64 - 1.5 GiB` per node. Every worker registers the whole copy it uses, so TP8 on two sockets is charged four times `cpu_bytes_to_use`. 10 GiB per worker is left for its other registrations. Booting with `amdgpu.no_system_mem_limit=1` lifts this limit for every process on the node.
+
+Otherwise each worker keeps a private copy, and a warning gives the largest `cpu_bytes_to_use` that fits. Each DP engine decides when it starts, so an engine that starts after another has filled part of `/dev/shm` can keep private copies. For all of them to share, leave twice their combined `cpu_bytes_to_use` free. Independent vLLM instances on the node are not counted, so leave room for them as well.
+
+`TieringOffloadingSpec` always uses a shared region in `/dev/shm`. A worker that cannot register it uses it unpinned, which is slower.
 
 ## `kv_connector_extra_config` Reference
 

@@ -2160,6 +2160,45 @@ class TestMultiConnectorStats:
         assert not stats.is_empty()
 
 
+@pytest.mark.parametrize(
+    ("children", "expected"),
+    [
+        (["NixlConnector", "OffloadingConnector"], (0, 1)),
+        (["NixlConnector"], None),
+        # Both children would read one answer.
+        (["OffloadingConnector", "OffloadingConnector"], None),
+    ],
+)
+def test_multi_connector_plan_shared_host_kv_groups(monkeypatch, children, expected):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+
+    asked = []
+
+    def plan(vllm_config, kv_cache_config):
+        asked.append(vllm_config.kv_transfer_config.kv_connector)
+        return (0, 1)
+
+    monkeypatch.setattr(
+        OffloadingConnector, "plan_shared_host_kv_groups", staticmethod(plan)
+    )
+    vllm_config = create_vllm_config()
+    vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": name, "kv_role": "kv_both"} for name in children
+            ]
+        },
+    )
+    assert (
+        MultiConnector.plan_shared_host_kv_groups(vllm_config, MagicMock()) == expected
+    )
+    assert asked == (["OffloadingConnector"] if expected else [])
+
+
 def test_multi_connector_overrides_all_base_methods(mc):
     """Ensure MultiConnector overrides all public methods from KVConnectorBase_V1."""
     # These are fine to inherit from KVConnectorBase_V1

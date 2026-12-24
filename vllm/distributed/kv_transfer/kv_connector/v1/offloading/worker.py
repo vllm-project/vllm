@@ -75,9 +75,10 @@ class OffloadingConnectorWorker:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.worker: OffloadingWorker | None = None
-        # In the direct replicated layout the first mp rank on each host writes
-        # its shared copy. Other ranks still ack since pending_count is world_size.
+        # In the direct replicated layout the first mp rank of each shared copy
+        # writes it. Other ranks still ack since pending_count is world_size.
         parallel = self.spec.config.parallel
+        copy_of_rank = self.spec.config.shared_host_kv_groups
         self._is_store_writer = (
             not self.spec.replicated_layout
             or self.spec.config.canonical_layout
@@ -85,6 +86,10 @@ class OffloadingConnectorWorker:
             or (
                 self.spec.config.replicated_layout
                 and parallel.rank % parallel.local_world_size == 0
+            )
+            or (
+                copy_of_rank is not None
+                and copy_of_rank.index(copy_of_rank[parallel.rank]) == parallel.rank
             )
         )
 

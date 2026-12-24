@@ -15,6 +15,7 @@ from vllm.config import (
     ParallelConfig,
     VllmConfig,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlConnector
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.engine.core import EngineCore
@@ -100,6 +101,78 @@ def test_global_layout_finalizes_worker_interleave_before_profiling(
     engine.model_executor = LocalExecutor()
     with pytest.raises(ProfilingStarted):
         engine._initialize_kv_caches(config)
+
+
+@pytest.mark.parametrize("plan", [None, (0, 1)])
+def test_host_kv_sharing_is_decided_once_before_workers_allocate(monkeypatch, plan):
+    """The scheduler and every worker get one answer. Asking again after the
+    workers have allocated could give another one."""
+    config = VllmConfig(
+        cache_config=CacheConfig(block_size=16, enable_extensible_kv_cache=False),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2, distributed_executor_backend="mp"
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector", kv_role="kv_both"
+        ),
+    )
+    config.model_config = SimpleNamespace(
+        supports_kv_cache_grouping=False,
+        max_model_len=64,
+        original_max_model_len=64,
+        is_hybrid=False,
+        uses_mrope=False,
+    )
+    config.cache_config.kv_cache_layout = "BLHNC"
+    events: list[str] = []
+    received: list[KVCacheConfig] = []
+
+    def plan_shared_host_kv_groups(vllm_config, kv_cache_config):
+        assert vllm_config is config
+        assert kv_cache_config.kv_cache_groups
+        events.append("decide")
+        return plan
+
+    class RecordingExecutor:
+        def get_kv_cache_layer_configs(self):
+            spec = AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+            )
+            return [{"layer": FullAttentionManager.layer_config(spec)}] * 2
+
+        def get_supported_kv_cache_layouts(self):
+            return [["BLHNC"]] * 2
+
+        def set_kv_cache_layout(self, *args):
+            pass
+
+        def determine_available_memory(self):
+            return [1 << 30] * 2
+
+        def initialize_from_config(self, kv_cache_configs):
+            events.append("allocate")
+            received.extend(kv_cache_configs)
+
+        def compile_or_warm_up_model(self):
+            return []
+
+        def collective_rpc(self, *args, **kwargs):
+            return [None] * 2
+
+    monkeypatch.setattr(
+        NixlConnector,
+        "plan_shared_host_kv_groups",
+        staticmethod(plan_shared_host_kv_groups),
+    )
+    engine = object.__new__(EngineCore)
+    engine.model_executor = RecordingExecutor()
+    scheduler_config = engine._initialize_kv_caches(config)
+
+    assert events == ["decide", "allocate"]
+    assert len(received) == 2
+    for kv_cache_config in (scheduler_config, *received):
+        assert kv_cache_config.shared_host_kv_groups == plan
 
 
 def _make_engine_core_with_dcp_manager() -> tuple[EngineCore, KVCacheManager]:

@@ -4,15 +4,17 @@
 
 ROCm exposes the same `torch.cuda` and `CudaRTLibrary` (HIP) surface, so only
 the differences live here: ROCm host mappings are not dereferenceable by the
-Triton kernel, deferred host setup is not used, and host registrations are
-charged against the amdkfd system memory limit.
+Triton kernel, deferred host setup is not used, and the shared mmap region is
+used only for replicated KV that fits the amdkfd system memory limit.
 """
 
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
 import psutil
 
 from vllm import _custom_ops as ops
+from vllm.platforms import current_platform
 from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 
@@ -37,21 +39,38 @@ def _kfd_system_mem_limit() -> int | None:
     return mem - (mem >> 6) - _KFD_RESERVE_MEM_LIMIT
 
 
+def _socket_cpus(numa_node: int) -> frozenset[int]:
+    """The CPUs of the socket that holds a NUMA node, which can hold several."""
+    node = Path(f"/sys/devices/system/node/node{numa_node}")
+    cpu_list = next(node.glob("cpu[0-9]*/topology/package_cpus_list")).read_text()
+    bounds = (part.partition("-") for part in cpu_list.strip().split(","))
+    return frozenset(
+        cpu for lo, _, hi in bounds for cpu in range(int(lo), int(hi or lo) + 1)
+    )
+
+
 class RocmRuntime(CudaRuntime):
     """Platform services for ROCm GPUs."""
 
     # Deferred host setup, the only caller of capture relaxation, is off.
-    capabilities = RuntimeCapabilities(
-        cpu_offload=True, shared_region=True, host_registration_limit=True
-    )
+    capabilities = RuntimeCapabilities(cpu_offload=True, replicated_shared_region=True)
 
-    def host_registration_budget(self, num_processes: int) -> int | None:
+    def host_registration_budget(self, num_workers: int) -> int | None:
         # amdkfd charges every registration, per process, against one node-wide
         # limit that each worker's other host allocations share.
         limit = _kfd_system_mem_limit()
         if limit is None:
             return None
-        return limit - num_processes * _KFD_WORKER_HEADROOM
+        return limit - num_workers * _KFD_WORKER_HEADROOM
+
+    def device_socket_cpus(self) -> list[frozenset[int]] | None:
+        nodes = current_platform.get_all_device_numa_nodes()
+        if nodes is None:
+            return None
+        try:
+            return [_socket_cpus(node) for node in nodes]
+        except (OSError, StopIteration):
+            return None
 
     def _select_copy_fn(
         self,

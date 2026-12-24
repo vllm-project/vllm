@@ -378,9 +378,10 @@ def build_offloading_config(
                 parallel_config.distributed_executor_backend == "external_launcher"
             ),
             node_data_parallel_size=parallel_config.node_data_parallel_size,
-            ray_workers=parallel_config.distributed_executor_backend == "ray",
+            first_device_index=parallel_config.get_local_gpu_index(0),
         ),
         replicated_layout=replicated_layout,
+        shared_host_kv_groups=kv_cache_config.shared_host_kv_groups,
         canonical_layout=canonical_layout,
         canonical_kv_replicas=canonical_kv_replicas,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,

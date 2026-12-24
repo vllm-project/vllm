@@ -218,6 +218,17 @@ def get_kv_connector_cache_layout(vllm_config: VllmConfig | None = None):
     return None
 
 
+def plan_shared_host_kv_groups(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+) -> tuple[int, ...] | None:
+    """See `KVConnectorBase_V1.plan_shared_host_kv_groups`."""
+    kv_config = vllm_config.kv_transfer_config
+    if kv_config is None:
+        return None
+    connector_cls = KVConnectorFactory.get_connector_class(kv_config)
+    return connector_cls.plan_shared_host_kv_groups(vllm_config, kv_cache_config)
+
+
 def kv_connector_may_load_foreign_kv(vllm_config: VllmConfig) -> bool:
     """Whether the configured KV connector may load bytes that vLLM's own
     cache writer did not produce for this KV cache layout.

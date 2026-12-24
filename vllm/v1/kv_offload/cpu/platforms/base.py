@@ -24,11 +24,12 @@ class RuntimeCapabilities:
     cpu_offload: bool = False
     # Whether the worker may use the shared mmap region for host memory.
     shared_region: bool = False
+    # Whether replicated KV may use that region when it fits
+    # `DeviceRuntime.host_registration_budget`; for platforms without
+    # `shared_region`.
+    replicated_shared_region: bool = False
     # Whether host setup may be deferred and run while the engine serves.
     async_init: bool = False
-    # Whether host registrations count against a per-node limit (see
-    # `DeviceRuntime.host_registration_budget`).
-    host_registration_limit: bool = False
 
 
 class DeviceRuntime(ABC):
@@ -61,7 +62,12 @@ class DeviceRuntime(ABC):
     def unregister_host(self, ptr: int) -> None:  # noqa: B027
         """Release a range previously registered by `register_host`."""
 
-    def host_registration_budget(self, num_processes: int) -> int | None:
-        """Bytes `num_processes` workers on one host may register in total, or
+    def host_registration_budget(self, num_workers: int) -> int | None:
+        """Bytes `num_workers` workers on one host may register in total, or
         None when the platform sets no limit."""
+        return None
+
+    def device_socket_cpus(self) -> list[frozenset[int]] | None:
+        """The CPUs of the socket each visible device is attached to, or None
+        when unknown."""
         return None

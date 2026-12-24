@@ -383,6 +383,14 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         return metrics
 
+    @classmethod
+    @override
+    def plan_shared_host_kv_groups(
+        cls, config: OffloadingConfig
+    ) -> tuple[int, ...] | None:
+        # Already shares its region on every platform.
+        return None
+
     def __init__(self, config: OffloadingConfig):
         if self._store_threshold(config.extra_config) >= 2:
             raise ValueError(
@@ -622,19 +630,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # Tiering always allocates on the shared region (every platform), so the
         # replicated-layout gate must not be narrowed by the CPU spec's
         # capabilities check.
-        return True
-
-    @override
-    def _check_shared_region_fits(self) -> bool:
-        # No private-buffer fallback: fail here. Count only the DP engines on
-        # this node, since others may run on other nodes; external_launcher
-        # already counts them in world_size.
-        parallel = self.config.parallel
-        reason = self._shared_region_over_limit(
-            1 if parallel.per_rank_engine else parallel.node_data_parallel_size
-        )
-        if reason is not None:
-            raise ValueError(f"TieringOffloadingSpec: {reason}.")
         return True
 
     @override

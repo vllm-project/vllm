@@ -30,9 +30,7 @@ PAGE = 0x100
         (
             PlatformEnum.ROCM,
             RocmRuntime,
-            RuntimeCapabilities(
-                cpu_offload=True, shared_region=True, host_registration_limit=True
-            ),
+            RuntimeCapabilities(cpu_offload=True, replicated_shared_region=True),
         ),
         (
             PlatformEnum.XPU,
@@ -119,3 +117,30 @@ def test_rocm_host_registration_budget(
     budget = RocmRuntime().host_registration_budget(8)
     assert budget == (None if expected is None else expected - 8 * (10 << 30))
     assert CudaRuntime().host_registration_budget(8) is None
+
+
+@pytest.mark.parametrize("nodes", [[0, 1, 2], None])
+def test_rocm_device_socket_cpus(monkeypatch, nodes):
+    # Nodes 0 and 1 are on one socket, whose CPUs are not contiguous.
+    import vllm.v1.kv_offload.cpu.platforms.rocm as rocm_platform
+
+    lists = {0: "0-3,8-9\n", 1: "0-3,8-9\n", 2: "4-7,10\n"}
+
+    class FakePath:
+        def __init__(self, path):
+            self.node = int(path.removeprefix("/sys/devices/system/node/node"))
+
+        def glob(self, pattern):
+            assert pattern.endswith("/topology/package_cpus_list")
+            return iter([MagicMock(read_text=lambda: lists[self.node])])
+
+    monkeypatch.setattr(rocm_platform, "Path", FakePath)
+    monkeypatch.setattr(
+        rocm_platform,
+        "current_platform",
+        MagicMock(get_all_device_numa_nodes=lambda: nodes),
+    )
+    first, second = frozenset({0, 1, 2, 3, 8, 9}), frozenset({4, 5, 6, 7, 10})
+    expected = None if nodes is None else [first, first, second]
+    assert RocmRuntime().device_socket_cpus() == expected
+    assert CudaRuntime().device_socket_cpus() is None

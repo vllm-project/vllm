@@ -130,8 +130,8 @@ class OffloadingParallelConfig:
     # Number of data parallel engines on this node, including dense-model
     # engines that run as if DP were 1.
     node_data_parallel_size: int = 1
-    # True when Ray places the workers, which can span nodes vLLM sees as one.
-    ray_workers: bool = False
+    # Visible device index of this engine's first worker on this node.
+    first_device_index: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +156,9 @@ class OffloadingConfig:
     # support it. Aggregate layout decision; per-layer replication metadata
     # is planned for CanonicalKVCacheRef (#48408).
     replicated_layout: bool = False
+    # The host copy of replicated KV each worker uses, by rank, or None for the
+    # platform's default (see `OffloadingSpec.plan_shared_host_kv_groups`).
+    shared_host_kv_groups: tuple[int, ...] | None = None
     # True when the canonical per-layer host byte layout was requested via
     # kv_connector_extra_config; certified per-layer at worker registration.
     canonical_layout: bool = False

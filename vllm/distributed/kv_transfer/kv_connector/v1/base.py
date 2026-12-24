@@ -909,6 +909,21 @@ class KVConnectorBase_V1(ABC):
         return None
 
     @classmethod
+    def plan_shared_host_kv_groups(
+        cls, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> tuple[int, ...] | None:
+        """Which workers share a host copy of replicated KV, on a platform that
+        defaults to a copy per worker: the copy of each worker, by rank, or None
+        to keep the default.
+
+        The engine core asks once, before any worker creates its connector, and
+        hands the answer to both connector roles as
+        `KVCacheConfig.shared_host_kv_groups`. The answer may depend on free
+        host memory, which changes once workers allocate.
+        """
+        return None
+
+    @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
         """Check if this connector requires PIECEWISE CUDA graph mode.
 

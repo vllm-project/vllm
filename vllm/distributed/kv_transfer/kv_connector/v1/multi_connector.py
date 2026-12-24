@@ -1170,6 +1170,20 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return next(iter(layouts), None)
 
     @classmethod
+    def plan_shared_host_kv_groups(
+        cls, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> tuple[int, ...] | None:
+        children = cls._get_connector_classes_and_configs(vllm_config)
+        # All children read one answer, which two of a kind may need to differ.
+        if len({connector_cls for connector_cls, _ in children}) < len(children):
+            return None
+        plans = (
+            connector_cls.plan_shared_host_kv_groups(child_config, kv_cache_config)
+            for connector_cls, child_config in children
+        )
+        return next((plan for plan in plans if plan is not None), None)
+
+    @classmethod
     def build_kv_connector_stats(
         cls, data: dict[str, Any] | None = None
     ) -> KVConnectorStats | None:

@@ -270,6 +270,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return KVCacheAccess[spec_cls.kv_cache_access(extra_config).name]
 
     @classmethod
+    def plan_shared_host_kv_groups(
+        cls, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+    ) -> tuple[int, ...] | None:
+        config = build_offloading_config(vllm_config, kv_cache_config)
+        spec_cls = OffloadingSpecFactory.get_spec_cls(config.extra_config)
+        return spec_cls.plan_shared_host_kv_groups(config)
+
+    @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
         if vllm_config.attention_config.hisparse_config is not None:
             # Match HiSparseConnector. Offload copies whole blocks, which works
