@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+mod python_literal;
+
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Number, Value};
 
+use self::python_literal::parse_python_literal;
 use crate::schema::{JsonType, ObjectSchema, OptionSource, SchemaRoot};
 use crate::tool::Tool;
 
@@ -319,17 +322,22 @@ fn try_convert_text_value(param_type: &JsonParamType<'_>, value: &str) -> Option
         JsonParamType::Boolean => try_convert_boolean(value),
         JsonParamType::Object(_) if value.trim().is_empty() => Some(Value::Object(Map::new())),
         JsonParamType::Array(_) if value.trim().is_empty() => Some(Value::Array(Vec::new())),
-        // For composite types with string input, interpret the string as JSON of that type.
-        JsonParamType::Object(_) => serde_json::from_str(value).ok().filter(Value::is_object),
-        JsonParamType::Array(_) => serde_json::from_str(value).ok().filter(Value::is_array),
+        // For composite types with string input, interpret the string as a value of that type.
+        JsonParamType::Object(_) => parse_json_or_python(value).filter(Value::is_object),
+        JsonParamType::Array(_) => parse_json_or_python(value).filter(Value::is_array),
         JsonParamType::Null => is_null_literal(value).then_some(Value::Null),
-        JsonParamType::Literal(literal) => serde_json::from_str::<Value>(value.trim())
-            .ok()
-            .filter(|value| value == *literal),
+        JsonParamType::Literal(literal) => {
+            parse_json_or_python(value).filter(|value| value == *literal)
+        }
         JsonParamType::OneOf(types) => {
             types.iter().find_map(|param_type| try_convert_text_value(param_type, value))
         }
     }
+}
+
+/// Parse text that spells a JSON value, as JSON or the way Python prints it.
+fn parse_json_or_python(value: &str) -> Option<Value> {
+    serde_json::from_str(value).ok().or_else(|| parse_python_literal(value))
 }
 
 /// Convert one structured parameter input to a normalized JSON type.
@@ -927,7 +935,8 @@ mod tests {
             "type": "object",
             "properties": {
                 "mode": { "enum": ["fast", 1] },
-                "flag": { "enum": ["auto", true] }
+                "flag": { "enum": ["auto", true] },
+                "sides": { "enum": ["auto", ["left", "right"]] }
             }
         }));
 
@@ -937,7 +946,13 @@ mod tests {
         // string first.
         assert_eq!(params.convert("mode", text("2")), json!("2"));
         assert_eq!(params.convert("flag", text("true")), json!(true));
+        assert_eq!(params.convert("flag", text("True")), json!(true));
         assert_eq!(params.convert("flag", text("auto")), json!("auto"));
+        assert_eq!(
+            params.convert("sides", text("['left', 'right']")),
+            json!(["left", "right"])
+        );
+        assert_eq!(params.convert("sides", text("['left']")), json!("['left']"));
     }
 
     #[test]
@@ -1028,6 +1043,30 @@ mod tests {
         assert_eq!(converted.get("items"), Some(&json!("not-json")));
         assert_eq!(converted.get("missing_type"), Some(&json!("42")));
         assert_eq!(converted.get("unknown_param"), Some(&json!("42")));
+    }
+
+    #[test]
+    fn composite_params_accept_python_spelling() {
+        let params = ToolSchema::from_schema(json!({
+            "type": "object",
+            "properties": {
+                "items": { "type": "array" },
+                "payload": { "type": "object" },
+                "name": { "type": "string" }
+            }
+        }));
+
+        assert_eq!(
+            params.convert("items", text("['a', None]")),
+            json!(["a", null])
+        );
+        assert_eq!(
+            params.convert("payload", text("{'a': True}")),
+            json!({"a": true})
+        );
+        // A value of another type than the schema's stays text.
+        assert_eq!(params.convert("payload", text("['a']")), json!("['a']"));
+        assert_eq!(params.convert("name", text("['a']")), json!("['a']"));
     }
 
     #[test]
