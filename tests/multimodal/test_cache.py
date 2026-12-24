@@ -13,7 +13,7 @@ import pytest
 import torch
 from PIL import Image
 
-from vllm import PoolingParams
+from vllm import PoolingParams, SamplingParams
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -57,6 +57,7 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.llm_engine import LLMEngine
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
@@ -1297,6 +1298,53 @@ def mm_cache_renderer():
     }
     try:
         yield renderer, prompt
+    finally:
+        renderer.shutdown()
+
+
+def test_embedding_inputs_do_not_evict_cached_images():
+    """Embedding inputs bypass the sender cache. If the receiver cached them, they
+    would evict images that the sender no longer sends with data."""
+    model_config = ModelConfig(
+        model="hf-internal-testing/tiny-random-Qwen2VLForConditionalGeneration",
+        max_model_len=2048,
+        enable_mm_embeds=True,
+        mm_processor_cache_gb=200 * 1024 / GiB_bytes,
+    )
+    vllm_config = VllmConfig(model_config=model_config)
+    renderer = renderer_from_config(vllm_config)
+    input_processor = InputProcessor(vllm_config, renderer)
+    receiver = engine_receiver_cache_from_config(vllm_config)
+
+    def send(image):
+        prompt = {
+            "prompt": "<|vision_start|><|image_pad|><|vision_end|>Describe.",
+            "multi_modal_data": {"image": image},
+        }
+        request = input_processor.process_inputs(
+            "0",
+            renderer.render_cmpl([prompt])[0],
+            SamplingParams(),
+            supported_tasks=("generate",),
+        )
+        features = request.mm_features
+        assert features is not None
+        is_resent = features[0].data is not None
+        receiver.get_and_update_features(features)
+        assert features[0].data is not None
+        return is_resent
+
+    image = Image.new("RGB", (56, 56))
+    try:
+        assert send(image)
+        for value in range(4):  # 64 KiB each, more than the cache holds
+            send(
+                {
+                    "image_embeds": torch.full((1024, 16), float(value)),
+                    "image_grid_thw": torch.tensor([[1, 64, 64]]),
+                }
+            )
+        assert not send(image)
     finally:
         renderer.shutdown()
 
