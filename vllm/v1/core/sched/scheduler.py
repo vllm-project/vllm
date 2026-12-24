@@ -895,10 +895,10 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            ec_limit = self._ec_prefill_limit(
+            ec_budget = self._ec_token_budget(
                 request, request.num_computed_tokens - request.num_output_placeholders
             )
-            if ec_limit == 0:
+            if ec_budget == 0:
                 req_index += 1
                 continue
 
@@ -910,7 +910,7 @@ class Scheduler(SchedulerInterface):
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(
-                num_new_tokens, token_budget, input_budget - draft_slots
+                num_new_tokens, token_budget, input_budget - draft_slots, ec_budget
             )
 
             # Make sure the input position does not exceed the max model len.
@@ -921,9 +921,6 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
                 - self.num_sampled_tokens_per_step,
             )
-
-            if ec_limit is not None:
-                num_new_tokens = min(num_new_tokens, ec_limit)
 
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
@@ -1435,10 +1432,10 @@ class Scheduler(SchedulerInterface):
                     ):
                         skip_request(request_queue)
                         continue
-                    ec_limit = self._ec_prefill_limit(
+                    ec_budget = self._ec_token_budget(
                         request, effective_computed_tokens, load_kv_async=load_kv_async
                     )
-                    if ec_limit == 0:
+                    if ec_budget == 0:
                         skip_request(request_queue)
                         continue
 
@@ -1463,10 +1460,10 @@ class Scheduler(SchedulerInterface):
                     num_computed_tokens = request.num_computed_tokens
                     effective_computed_tokens = num_computed_tokens
 
-                    ec_limit = self._ec_prefill_limit(
+                    ec_budget = self._ec_token_budget(
                         request, effective_computed_tokens
                     )
-                    if ec_limit == 0:
+                    if ec_budget == 0:
                         skip_request(request_queue)
                         continue
 
@@ -1560,9 +1557,9 @@ class Scheduler(SchedulerInterface):
                         # we can stop the scheduling here.
                         break
 
-                    if ec_limit is not None:
-                        num_new_tokens = min(num_new_tokens, ec_limit)
-                    num_new_tokens = min(num_new_tokens, request_token_budget)
+                    num_new_tokens = min(
+                        num_new_tokens, request_token_budget, ec_budget
+                    )
                     assert num_new_tokens > 0
 
                     # Apply Mamba alignment before encoder caps.
@@ -3209,38 +3206,14 @@ class Scheduler(SchedulerInterface):
             batch = ECEventBatch(ts=time.time(), events=ec_events)
             self.ec_event_publisher.publish(batch)
 
-    def _ec_prefill_limit(
+    def _ec_token_budget(
         self, request: Request, cursor: int, *, load_kv_async: bool = False
-    ) -> int | None:
-        """Maximum schedulable tokens before a missing embedding, or no cap."""
+    ) -> int:
         if self.ec_connector is None or not request.mm_features:
-            return None
-        if not (
-            self.scheduler_config.enable_chunked_prefill
-            and not self.is_encoder_decoder
-            and not self.is_mm_encoder_only
-            and request.ec_transfer_params
-            and request.ec_transfer_params.get("partial_prefill") is True
-        ):
-            return (
-                None if self.ec_connector.ensure_cache_available(request, cursor) else 0
-            )
-        end = self.ec_connector.get_prefill_ready_end(request, cursor)
-        # An async KV load schedules no model tokens. It can overlap the
-        # embedding transfers even when an image begins at the cursor.
-        if end is None or load_kv_async:
-            return None
-        # The drafter may read beyond the last scheduled position.
-        limit = max(0, end - cursor - self.num_prefill_lookahead)
-        if limit:
-            logger.debug(
-                "EC partial prefill req=%s cursor=%d pending_at=%d limit=%d",
-                request.request_id,
-                cursor,
-                end,
-                limit,
-            )
-        return limit
+            return self.max_num_scheduled_tokens
+        return self.ec_connector.get_token_budget(
+            request, cursor, self.max_num_scheduled_tokens, load_kv_async=load_kv_async
+        )
 
     @staticmethod
     def _is_blocked_waiting_status(status: RequestStatus) -> bool:
