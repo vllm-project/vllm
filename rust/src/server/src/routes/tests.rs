@@ -15548,8 +15548,8 @@ impl Llm for UnavailableLlm {
         })
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
-        Ok(())
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<usize> {
+        Ok(0)
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -15636,8 +15636,8 @@ impl Llm for StreamErrorLlm {
             .collect())
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
-        Ok(())
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<usize> {
+        Ok(0)
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -19860,7 +19860,7 @@ mod beam_search {
             Llm::generate_n(&self.llm, request, n).await
         }
 
-        async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<()> {
+        async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<usize> {
             if self.fail_abort {
                 return Err(vllm_llm::Error::Unavailable {
                     message: "engine abort failed".to_string(),

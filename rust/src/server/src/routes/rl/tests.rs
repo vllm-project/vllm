@@ -12,6 +12,7 @@ use vllm_engine_core_client::protocol::decode_value;
 use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::output::UtilityCallOutput;
 use vllm_engine_core_client::protocol::utility::{EngineCoreUtilityRequest, UtilityOutput};
+use vllm_engine_core_client::test_utils::decode_add_request;
 use vllm_metrics::METRICS;
 
 use crate::routes::tests::{
@@ -403,7 +404,10 @@ async fn abort_requests_route_returns_ok_for_well_formed_body() {
     let status = response.status();
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert!(body.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("decode json"),
+        json!({"status": "aborted", "aborted": 2})
+    );
     engine_task.abort_and_join().await;
 }
 
@@ -431,7 +435,10 @@ async fn abort_requests_route_aborts_all_when_request_ids_missing() {
     let status = response.status();
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert!(body.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("decode json"),
+        json!({"status": "aborted", "aborted": 0})
+    );
     engine_task.abort_and_join().await;
 }
 
@@ -483,8 +490,82 @@ async fn abort_requests_route_accepts_empty_id_list() {
     let status = response.status();
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert!(body.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("decode json"),
+        json!({"status": "aborted", "aborted": 0})
+    );
     engine_task.abort_and_join().await;
+}
+
+/// Listed IDs, as a string or an array, count as listed, and only they are
+/// aborted. Aborting all counts the engine requests in flight: both samples of
+/// the remaining `n=2` request, but not those of the one already aborted, whose
+/// response is still unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn abort_requests_route_reports_the_aborted_count() {
+    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, _push| {
+        boxed_test_future(async move {
+            let mut started = Vec::new();
+            for _ in 0..4 {
+                started.push(decode_add_request(&recv_engine_message(dealer).await).request_id);
+            }
+            for samples in started.chunks_mut(2) {
+                let abort = recv_engine_message(dealer).await;
+                assert_eq!(abort[0].as_ref(), b"\x01");
+                let mut aborted: Vec<String> =
+                    rmp_serde::from_slice(&abort[1]).expect("decode abort payload");
+                aborted.sort();
+                samples.sort();
+                assert_eq!(aborted, samples);
+            }
+        })
+    })
+    .await;
+
+    // Unread streaming responses, which keep their requests' streams open.
+    let mut responses = Vec::new();
+    for request_id in ["first", "second"] {
+        let request = json!({
+            "request_id": request_id,
+            "token_ids": [11, 22],
+            "stream": true,
+            "sampling_params": {"n": 2, "max_tokens": 8},
+        });
+        let response = app
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/inference/v1/generate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK);
+        responses.push(response);
+    }
+
+    let mut outcomes = Vec::new();
+    for body in [
+        json!({"request_ids": ["unknown", "other"]}),
+        json!({"request_ids": "generate-tokens-first"}),
+        json!({"request_ids": null}),
+        json!({}),
+    ] {
+        let (status, outcome) = post_json(&mut app, "/abort_requests", body.clone()).await;
+        outcomes.push(format!("{body}: {status} {outcome}"));
+    }
+    expect_test::expect![[r#"
+        [
+            "{\"request_ids\":[\"unknown\",\"other\"]}: 200 OK {\"status\":\"aborted\",\"aborted\":2}",
+            "{\"request_ids\":\"generate-tokens-first\"}: 200 OK {\"status\":\"aborted\",\"aborted\":1}",
+            "{\"request_ids\":null}: 200 OK {\"status\":\"aborted\",\"aborted\":2}",
+            "{}: 200 OK {\"status\":\"aborted\",\"aborted\":0}",
+        ]
+    "#]].assert_debug_eq(&outcomes);
+    engine_task.await.expect("mock engine task");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -154,7 +154,6 @@ impl StringOrArray {
         }
     }
 
-    #[allow(unused)]
     pub fn into_vec(self) -> Vec<String> {
         match self {
             StringOrArray::String(s) => vec![s],
