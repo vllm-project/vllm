@@ -150,7 +150,6 @@ class ECMooncakeWorker:
         self._failed_saves: set[str] = set()
         self._collecting_sources = False
         self._completed_loads: set[str] = set()
-        self._kept: dict[str, None] = {}
         self._failed_loads: set[str] = set()
         self._shutdown = False
         if self.is_producer:
@@ -655,30 +654,15 @@ class ECMooncakeWorker:
                 self._completed_loads.add(spec.transfer_id)
 
         # After the loads, so one dispatched before the finish is dropped too.
-        retired = []
+        dropped = []
         for mm_hash in metadata.dropped:
             tensor = encoder_cache.get(mm_hash)
             resident = self._consumer_memory.resident_tensor(mm_hash)
             if tensor is not None and tensor is resident:
                 del encoder_cache[mm_hash]
-                retired.append(mm_hash)
-        self._kept.update(dict.fromkeys(metadata.kept))
-        for mm_hash in list(self._kept) if metadata.kept or metadata.freed else ():
-            tensor = encoder_cache.get(mm_hash)
-            resident = self._consumer_memory.resident_tensor(mm_hash)
-            if tensor is not None and tensor is resident:
-                try:
-                    encoder_cache[mm_hash] = tensor.clone()
-                except torch.OutOfMemoryError:
-                    logger.warning_once(
-                        "EC Mooncake has no GPU memory to copy cached images out "
-                        "of the receive buffer; they keep their space until it does."
-                    )
-                    continue
-                retired.append(mm_hash)
-            del self._kept[mm_hash]
-        if retired:
-            self._reservations.retire_stale(encoder_cache, retired)
+                dropped.append(mm_hash)
+        if dropped:
+            self._reservations.retire_stale(encoder_cache, dropped)
 
     def _push_batch(self, pushes: list[ProducerPushRecord]) -> None:
         started_at = time.monotonic()
@@ -987,7 +971,6 @@ class ECMooncakeWorker:
         In-flight WRITING reservations are not cancelled. Safe to call
         before the receive slab is prepared.
         """
-        self._kept.clear()
         self._consumer_memory.invalidate_published()
 
     def close(self) -> None:

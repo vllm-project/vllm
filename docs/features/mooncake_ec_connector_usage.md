@@ -132,7 +132,7 @@ Producer and consumer must use the same `mooncake_protocol`.
 | --------- | ------- | --------- | ------- |
 | `mooncake_protocol` | `ec_connector_extra_config` | `rdma` | Set `tcp` when no verbs device is available. With TCP, also export `MC_FORCE_TCP=1`. |
 | `ec_ip` / `ec_port` | consumer `ECTransferConfig` | `127.0.0.1` / `14579` | ZMQ control host and base port. Each PCP/TP shard on the first pipeline stage listens on `ec_port + (dp_index * pcp_size + pcp_rank) * tp_size + tp_rank`. |
-| `ec_buffer_size` | `ECTransferConfig` | `1e9` | Registered receive arena on the consumer, in bytes. On an `ec_consumer`, the space of an embedding the engine has cached becomes eligible for reuse once a request using it finishes and no waiting request holds its own push of it. |
+| `ec_buffer_size` | `ECTransferConfig` | `1e9` | Registered receive arena on the consumer, in bytes. On an `ec_consumer`, the space of an embedding the engine has cached becomes eligible for reuse once the requests that need it have used it. |
 | `control_timeout_s` | `ec_connector_extra_config` | `30` | Reservation RPC timeout. |
 | `push_wait_timeout_s` | `ec_connector_extra_config` | `60` | How long the consumer waits for a matching encoder push. Requests without `ec_transfer_params` do not wait and are encoded locally. |
 | `WITH_NVIDIA_PEERMEM` | process environment | `1` | Read by Mooncake. Set `0` on hosts without `nvidia-peermem` (DMA-BUF path). |

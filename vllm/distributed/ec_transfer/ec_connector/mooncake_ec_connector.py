@@ -98,6 +98,10 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         self._scheduler.update_state_after_alloc(request, index)
 
+    def take_evictable_items(self) -> list[str]:
+        assert self._scheduler is not None
+        return self._scheduler.take_evictable_items()
+
     def update_state_after_free(self, request: Request, index: int) -> None:
         assert self._scheduler is not None
         self._scheduler.update_state_after_free(request, index)

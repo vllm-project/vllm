@@ -97,7 +97,7 @@ def _consumer_scheduler() -> ECMooncakeScheduler:
     conn._needed_by = {}
     conn._needs = {}
     conn._dropped = []
-    conn._kept = {}
+    conn._released = {}
     conn._store_candidates = []
     conn._cross_encoder_cache = False
     conn._pushes_to_prepare = {}
@@ -1003,7 +1003,6 @@ def _reservation_manager(
 
 def _worker_with_pool(pool: ConsumerMemoryPool) -> ECMooncakeWorker:
     worker = ECMooncakeWorker.__new__(ECMooncakeWorker)
-    worker._kept = {}
     worker._consumer_memory = pool
     return worker
 

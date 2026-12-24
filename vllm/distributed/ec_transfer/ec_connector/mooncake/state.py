@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import OrderedDict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -45,6 +46,7 @@ class SchedulerTransfer:
     state: SchedulerTransferState
     spec: ECMooncakeLoadSpec | None
     deadline: float | None
+    needed_until: float = 0.0
     notified_requests: set[str] = field(default_factory=set, repr=False)
 
 
@@ -186,13 +188,38 @@ class SchedulerTransferTable:
             return record, False
         record.spec = spec
         record.deadline = deadline
+        record.needed_until = max(record.needed_until, deadline)
         self._transition(record, SchedulerTransferState.AVAILABLE)
         return record, True
 
-    def touch_available(self, transfer_id: str, deadline: float) -> None:
+    def mark_needed(self, transfer_id: str, mm_hash: str, deadline: float) -> None:
         record = self._records.get(transfer_id)
-        if record is not None and record.state is SchedulerTransferState.AVAILABLE:
+        if record is None or not self._identity_matches(record, mm_hash):
+            return
+        record.needed_until = math.inf
+        if record.state is SchedulerTransferState.AVAILABLE:
             record.deadline = deadline
+
+    def is_needed(self, mm_hash: str, now: float) -> bool:
+        """Whether a loaded push of this hash is for a request yet to use it."""
+        return any(
+            record.needed_until > now
+            for record in self.records_for_hash(
+                mm_hash,
+                (SchedulerTransferState.READY, SchedulerTransferState.RESIDENT),
+            )
+        )
+
+    def is_retired_before_push(self, mm_hash: str, transfer_id: str) -> bool:
+        """Whether a load would reuse a retired copy with this push still to come."""
+        own = self._records.get(transfer_id)
+        if own is not None and own.state is not SchedulerTransferState.WAITING_EVENT:
+            return False
+        record = self.first_for_hash(
+            mm_hash,
+            (SchedulerTransferState.AVAILABLE, SchedulerTransferState.RESIDENT),
+        )
+        return record is not None and record.state is SchedulerTransferState.RESIDENT
 
     def begin_load(
         self,
@@ -217,8 +244,7 @@ class SchedulerTransferTable:
             )
         if record is None or record.spec is None:
             return None
-        if not record.request_id:
-            record.request_id = request_id
+        record.request_id = request_id or record.request_id
         # A dispatched load that never reports back would otherwise hold this
         # hash in LOADING for good, deferring every later request for it.
         record.deadline = deadline
@@ -340,12 +366,19 @@ class SchedulerTransferTable:
                 deadline=None,
             )
             self._insert(record)
+        record.needed_until = 0.0
         if record.state in {
             SchedulerTransferState.CANCELLED,
             SchedulerTransferState.READY,
             SchedulerTransferState.RESIDENT,
             SchedulerTransferState.FAILED,
         }:
+            return False
+        if (
+            record.state is SchedulerTransferState.LOADING
+            and request_id
+            and record.request_id != request_id
+        ):
             return False
         self._transition(record, SchedulerTransferState.CANCELLED, now=now)
         self._loads_to_dispatch.pop(transfer_id, None)
