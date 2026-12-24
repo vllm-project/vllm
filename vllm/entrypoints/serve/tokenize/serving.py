@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any
 
 from fastapi import Request
 
@@ -22,13 +22,9 @@ from vllm.entrypoints.serve.tokenize.protocol import (
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TokensPrompt, tokens_input
-from vllm.logger import init_logger
-from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import apply_max_tokenize_tokens, resolve_max_tokenize_tokens
 from vllm.tokenizers import TokenizerLike
-
-logger = init_logger(__name__)
 
 
 class ServingTokenization(BaseServing):
@@ -37,10 +33,6 @@ class ServingTokenization(BaseServing):
         models: OpenAIServingModels | OpenAIModelRegistry,
         online_renderer: OnlineRenderer,
         *,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
-        trust_request_chat_template: bool = False,
         request_logger: RequestLogger | None = None,
         max_tokenize_tokens: int | None = None,
     ) -> None:
@@ -52,10 +44,6 @@ class ServingTokenization(BaseServing):
 
         self.renderer = online_renderer.renderer
         self.online_renderer = online_renderer
-        self.chat_template = chat_template
-        self.chat_template_content_format: Final = chat_template_content_format
-        self.default_chat_template_kwargs = default_chat_template_kwargs or {}
-        self.trust_request_chat_template = trust_request_chat_template
         self.max_tokenize_tokens = resolve_max_tokenize_tokens(
             max_tokenize_tokens,
             online_renderer.model_config.max_model_len,
@@ -104,7 +92,6 @@ class ServingTokenization(BaseServing):
             error_check_ret = self.online_renderer.validate_chat_template(
                 request_chat_template=request.chat_template,
                 chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=self.trust_request_chat_template,
             )
             if error_check_ret is not None:
                 return error_check_ret
@@ -112,9 +99,6 @@ class ServingTokenization(BaseServing):
             _, engine_inputs = await self.online_renderer.preprocess_chat(
                 request,
                 request.messages,
-                default_template=self.chat_template,
-                default_template_content_format=self.chat_template_content_format,
-                default_template_kwargs=self.default_chat_template_kwargs,
                 tool_dicts=tool_dicts,
                 skip_mm_cache=True,
                 tok_params=tok_params,
@@ -197,7 +181,8 @@ class ServingTokenization(BaseServing):
     ) -> TokenizerInfoResponse | ErrorResponse:
         """Get comprehensive tokenizer information."""
         tokenizer = self.renderer.get_tokenizer()
-        info = TokenizerInfo(tokenizer, self.chat_template).to_dict()
+        chat_template = self.online_renderer.chat_template_config.chat_template
+        info = TokenizerInfo(tokenizer, chat_template).to_dict()
         return TokenizerInfoResponse(**info)
 
 

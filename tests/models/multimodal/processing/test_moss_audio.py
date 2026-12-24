@@ -69,6 +69,7 @@ class _ModelConfig:
         self.model = "OpenMOSS-Team/MOSS-Audio-4B-Instruct"
         self.revision = None
         self.max_model_len = 4096
+        self.runner_type = "generate"
         self.encoder_config = {}
         self.dtype = torch.float32
         self.hf_config = MossAudioConfig(language_config=Qwen3Config())
