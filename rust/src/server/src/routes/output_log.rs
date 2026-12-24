@@ -97,7 +97,7 @@ impl UpdateOutput {
     /// Record one visible text or reasoning block delta.
     pub(crate) fn push_block_delta(&mut self, kind: AssistantBlockKind, delta: &str) {
         match kind {
-            AssistantBlockKind::Text => self.content.push_str(delta),
+            AssistantBlockKind::Text { .. } => self.content.push_str(delta),
             AssistantBlockKind::Reasoning => self.reasoning.push_str(delta),
             AssistantBlockKind::ToolCall => {
                 unreachable!("tool calls must flow through dedicated tool-call events")
@@ -229,7 +229,7 @@ mod tests {
         let mut update = UpdateOutput::default();
         assert_eq!(update.describe(), None);
         update.push_block_delta(AssistantBlockKind::Reasoning, "Need tool.");
-        update.push_block_delta(AssistantBlockKind::Text, "Hello");
+        update.push_block_delta(AssistantBlockKind::Text { phase: None }, "Hello");
         update.tool_arguments.push_str("{\"city\": ");
         assert_eq!(
             update.describe().as_deref(),
@@ -238,7 +238,7 @@ mod tests {
 
         // Output a parser releases at finish continues the same parts.
         let mut released = UpdateOutput::default();
-        released.push_block_delta(AssistantBlockKind::Text, "<tool_ca");
+        released.push_block_delta(AssistantBlockKind::Text { phase: None }, "<tool_ca");
         update.append(released);
         assert_eq!(
             update.describe().as_deref(),
