@@ -40,11 +40,13 @@ class FileMapper:
         replicated_layout: bool = False,
         canonical_format: str | None = None,
         kv_cache_layout: str | None = None,
+        per_rank_files: bool = False,
     ):
         """Initialize the file mapper. Each worker constructs its own, but
         `config.json` is shared across workers since rank lives outside the hash.
         When `parallel_agnostic=True`, tp/pp/pcp/dcp are forced to 1 and rank
         to 0 so multiple parallelism layouts collapse into the same folder.
+        When `per_rank_files=True`, a file holds only one rank's part of a chunk.
         """
         if parallel_agnostic:
             tp_size = pp_size = pcp_size = dcp_size = 1
@@ -68,6 +70,8 @@ class FileMapper:
         # unchanged (False is the historical default and must not appear).
         if replicated_layout:
             self.fields["replicated_layout"] = True
+        if per_rank_files:
+            self.fields["per_rank_files"] = True
         # The canonical byte format is not interchangeable with the direct
         # layout (or with other canonical format versions/families), so its
         # identity participates in the storage namespace.
@@ -80,9 +84,10 @@ class FileMapper:
                     "format records it in the storage namespace."
                 )
             self.fields["kv_cache_layout"] = kv_cache_layout
-            # Raise when the position of a page in a file changes. Version 1 is the
-            # CPU row layout. Direct FS files without a version can have another.
-            self.fields["file_layout_version"] = 1
+            # Raise when the position of a page in a file changes. For canonical files,
+            # raise CANONICAL_FORMAT_VERSION instead. In version 1, direct FS could give
+            # a file with only rank 0's KV the name of a file with all ranks' KV.
+            self.fields["file_layout_version"] = 2
         self.base_path: str = self._compute_base_path(root_dir, self.fields)
 
     @classmethod
@@ -92,8 +97,10 @@ class FileMapper:
         offloading_spec: OffloadingSpec,
         blocks_per_file: int = 1,
         parallel_agnostic: bool = False,
+        rank: int | None = None,
+        per_rank_files: bool = False,
     ) -> "FileMapper":
-        """Build a FileMapper from an OffloadingSpec."""
+        """Build a FileMapper from an OffloadingSpec, by default for its own rank."""
         config = offloading_spec.config
         kv_cache_groups = [
             {
@@ -116,7 +123,7 @@ class FileMapper:
             pp_size=parallel.pp_size,
             pcp_size=parallel.pcp_size,
             dcp_size=parallel.dcp_size,
-            rank=parallel.rank,
+            rank=parallel.rank if rank is None else rank,
             dtype=config.model.dtype,
             kv_cache_groups=kv_cache_groups,
             parallel_agnostic=(
@@ -126,6 +133,7 @@ class FileMapper:
             replicated_layout=(parallel_agnostic and config.replicated_layout),
             canonical_format=canonical_format,
             kv_cache_layout=config.kv_cache_layout,
+            per_rank_files=per_rank_files,
         )
 
     def get_file_name(self, key: OffloadKey) -> str:
@@ -134,8 +142,10 @@ class FileMapper:
 
     @property
     def ranks(self) -> range:
-        """Every rank of this engine."""
+        """The ranks of this engine whose files hold a chunk."""
         f = self.fields
+        if "per_rank_files" not in f:
+            return range(self.rank, self.rank + 1)
         # DCP splits KV across the TP ranks, so it adds no ranks of its own.
         num_ranks = f["tp_size"] * f["pp_size"] * f["pcp_size"]
         # Ranks are laid out replica-major (e.g. DP with external_launcher), so

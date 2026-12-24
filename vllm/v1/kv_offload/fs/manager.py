@@ -3,7 +3,8 @@
 """Scheduler-side manager for direct device <-> filesystem offloading."""
 
 from collections import OrderedDict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 
 from typing_extensions import override
 
@@ -25,7 +26,11 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
-from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
+from vllm.v1.kv_offload.fs.common import (
+    FSLoadStoreSpec,
+    remove_temp_file,
+    temp_file_name,
+)
 from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -57,11 +62,13 @@ class FSOffloadingManager(OffloadingManager):
         self.locality = locality
         self._index_size = index_size
         self._index: OrderedDict[OffloadKey, None] = OrderedDict()
-        # Keys whose store is in flight; their files may be incomplete.
-        self._storing: set[OffloadKey] = set()
-        self._fs_lookup = FsAsyncLookupManager(
-            file_mapper, tier_type="fs", all_ranks=True
-        )
+        # Keys whose store is in flight, with its ID; their files may be incomplete.
+        self._storing: dict[OffloadKey, str] = {}
+        # The same for stores in flight during a cache reset, whose results are lost.
+        self._reset_stores: list[tuple[OffloadKey, str]] = []
+        self._file_mapper = file_mapper
+        self._cleanup_pool = ThreadPoolExecutor(1, "vllm_offloading_fs_cleanup")
+        self._fs_lookup = FsAsyncLookupManager(file_mapper, tier_type="fs")
 
     def _remember(self, key: OffloadKey) -> None:
         self._index[key] = None
@@ -133,11 +140,12 @@ class FSOffloadingManager(OffloadingManager):
         keys_to_store = [
             k for k in keys if k not in self._index and k not in self._storing
         ]
-        self._storing.update(keys_to_store)
+        store_spec = FSLoadStoreSpec(keys_to_store)
+        self._storing.update(dict.fromkeys(keys_to_store, store_spec.store_id))
         # Empty, not None: None counts as an allocation failure.
         return PrepareStoreOutput(
             keys_to_store=keys_to_store,
-            store_spec=FSLoadStoreSpec(keys_to_store),
+            store_spec=store_spec,
             evicted_keys=[],
         )
 
@@ -149,12 +157,19 @@ class FSOffloadingManager(OffloadingManager):
         trigger: StoreTrigger,
         success: bool = True,
     ) -> None:
-        for key in keys:
-            self._storing.discard(key)
-            if success:
-                self._remember(key)
+        stores = [(key, self._storing.pop(key)) for key in keys]
         if success:
+            for key in keys:
+                self._remember(key)
             self._fs_lookup.mark_present(keys)
+        else:
+            self._cleanup_pool.submit(self._clean_up, stores)
+
+    def _clean_up(self, stores: Iterable[tuple[OffloadKey, str]]) -> None:
+        """Remove what failed stores left."""
+        for key, store_id in stores:
+            file_path = self._file_mapper.get_file_name(key)
+            remove_temp_file(temp_file_name(file_path, store_id))
 
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
@@ -198,9 +213,19 @@ class FSOffloadingManager(OffloadingManager):
     def reset_cache(self) -> None:
         # Pre-reset jobs never reach complete_store, so drop them here too.
         self._index.clear()
+        self._reset_stores += self._storing.items()
         self._storing.clear()
         self._fs_lookup.reset()
 
     @override
+    def on_reset_flushed(self) -> None:
+        self._cleanup_pool.submit(self._clean_up, self._reset_stores)
+        self._reset_stores = []
+
+    @override
     def shutdown(self) -> None:
         self._fs_lookup.shutdown()
+        self._cleanup_pool.shutdown()
+        # EngineCore stops the ranks first. But after a rank died, others may still
+        # write and leave new temp files.
+        self._clean_up([*self._reset_stores, *self._storing.items()])

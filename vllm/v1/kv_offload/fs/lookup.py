@@ -20,13 +20,9 @@ from vllm.v1.kv_offload.file_mapper import FileMapper
 class FsAsyncLookupManager(AsyncLookupManager):
     """Async existence checks for files named by a FileMapper."""
 
-    def __init__(
-        self, file_mapper: FileMapper, tier_type: str, all_ranks: bool = False
-    ) -> None:
+    def __init__(self, file_mapper: FileMapper, tier_type: str) -> None:
         super().__init__(tier_type=tier_type)
         self._file_mapper = file_mapper
-        # Direct FS: each worker reads its own file, so a hit needs all of them.
-        self._ranks = tuple(file_mapper.ranks) if all_ranks else (file_mapper.rank,)
 
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
@@ -34,7 +30,7 @@ class FsAsyncLookupManager(AsyncLookupManager):
         fm = self._file_mapper
         found = [True] * len(keys)
         # One rank at a time, probing only keys whose files all exist so far.
-        for rank in self._ranks:
+        for rank in fm.ranks:
             alive = [i for i, hit in enumerate(found) if hit]
             if not alive:
                 break

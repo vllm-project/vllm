@@ -96,7 +96,7 @@ def test_get_file_name_full_structure():
     path = fm.get_file_name(key)
 
     expected_path = (
-        "/tmp/cache/test-model_a469a92f9c3a_r3/000/10_g2/0001020304050607.bin"
+        "/tmp/cache/test-model_fdc3908853cd_r3/000/10_g2/0001020304050607.bin"
     )
     assert path == expected_path
 
@@ -124,7 +124,7 @@ def test_get_run_config_fields():
         "dcp_size": 2,
         "dtype": "bfloat16",
         "kv_cache_layout": "LBNHC",
-        "file_layout_version": 1,
+        "file_layout_version": 2,
         "kv_cache_groups": [
             {
                 "tokens_per_block": 64,

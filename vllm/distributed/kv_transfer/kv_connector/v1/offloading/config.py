@@ -229,6 +229,10 @@ def build_offloading_config(
         vllm_config, kv_tp_replicas
     )
 
+    single_host = parallel_config.nnodes_within_dp == 1 and (
+        parallel_config.world_size == 1
+        or parallel_config.distributed_executor_backend == "mp"
+    )
     canonical_layout = get_bool_option(extra_config, "canonical_layout", False)
 
     # Only canonical pages can be parallelism-invariant: they are
@@ -296,11 +300,7 @@ def build_offloading_config(
                 for _, group in selected_groups
                 for spec in group.kv_cache_specs.values()
             )
-            and parallel_config.nnodes_within_dp == 1
-            and (
-                parallel_config.world_size == 1
-                or parallel_config.distributed_executor_backend == "mp"
-            )
+            and single_host
         )
 
     kv_events_config = vllm_config.kv_events_config
@@ -377,6 +377,7 @@ def build_offloading_config(
             per_rank_engine=(
                 parallel_config.distributed_executor_backend == "external_launcher"
             ),
+            single_host=single_host,
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,

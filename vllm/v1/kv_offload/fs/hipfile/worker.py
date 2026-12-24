@@ -10,6 +10,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import CanonicalKVCaches, KVCacheAccess
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.common import FileLayout
 from vllm.v1.kv_offload.fs.hipfile.hipfile_bindings import (
     disable_compat_mode,
     hipFileDriverClose,
@@ -48,7 +49,7 @@ class HipFileOffloadingWorker(DirectIOFSWorker):
         self,
         file_mapper: FileMapper,
         blocks_per_file: int,
-        min_file_size: int,
+        file_layout: FileLayout,
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,
@@ -67,7 +68,7 @@ class HipFileOffloadingWorker(DirectIOFSWorker):
         super().__init__(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
-            min_file_size=min_file_size,
+            file_layout=file_layout,
             device=device,
             kv_caches=kv_caches,
             root_dir=root_dir,

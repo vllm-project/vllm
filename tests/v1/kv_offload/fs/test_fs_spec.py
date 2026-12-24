@@ -5,10 +5,13 @@
 import dataclasses
 
 import pytest
+import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.v1.kv_offload.base import (
+    CanonicalKVCaches,
+    CanonicalKVCacheTensor,
     CompletedTransfer,
     Locality,
     Medium,
@@ -20,6 +23,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
@@ -74,7 +78,67 @@ def test_only_files_with_all_kv_are_padded_to_the_tier_row(
         **parallel,
     )
     row = TieringOffloadingSpec(config).kv_bytes_per_chunk
-    assert FSOffloadingSpec(config).min_file_size == (row if whole_row else 0)
+    assert FSOffloadingSpec(config).file_layout.min_size == (row if whole_row else 0)
+
+
+# slot_offset, num_ranks and rank_index of a rank that writes its file alone
+_ALONE = (0, 1, 0)
+
+
+@pytest.mark.parametrize(
+    "changes, whole_row, layouts",
+    [
+        ({}, True, [(0, 2, 0), (4096, 2, 1)]),
+        ({"replicated_layout": True}, True, [_ALONE] * 2),
+        ({"world_size": 1, "rank": 1, "per_rank_engine": True}, True, [_ALONE]),
+        ({"single_host": False}, False, [_ALONE] * 2),
+        ({"single_host": False, "per_rank_engine": True}, False, [_ALONE] * 2),
+        ({"worker_kv_bytes_per_block": 4096 + 512}, False, [_ALONE] * 2),
+        ({"tp_size": 1, "pp_size": 2}, False, [_ALONE] * 2),
+    ],
+)
+def test_ranks_write_the_tier_file_or_one_file_each(
+    tmp_path, changes, whole_row, layouts
+):
+    """The tier cannot load a file with one rank's part, so it has another name."""
+    kwargs = {
+        "rank": 0,
+        "world_size": 2,
+        "single_host": True,
+        "worker_kv_bytes_per_block": 4096,
+        "extra_config": {"root_dir": str(tmp_path)},
+    } | changes
+    specs = [
+        FSOffloadingSpec(make_offloading_config(**kwargs | {"rank": rank}))
+        for rank in range(kwargs["rank"], kwargs["rank"] + kwargs["world_size"])
+    ]
+    tier = TieringOffloadingSpec(make_offloading_config(**kwargs))
+    tier_mapper = FileMapper.from_offloading_spec(
+        str(tmp_path), tier, parallel_agnostic=True
+    )
+    key = make_offload_key(b"block-hash", 0)
+    names = [spec.file_mapper.get_file_name(key) for spec in specs]
+
+    actual = [spec.file_layout for spec in specs]
+    assert [(x.slot_offset, x.num_ranks, x.rank_index) for x in actual] == layouts
+    assert (tier_mapper.get_file_name(key) in names) is whole_row
+    assert len(set(names)) == (1 if whole_row else 2)
+    # A disk hit needs exactly the files that the ranks write.
+    mapper = specs[0].file_mapper
+    probed = [mapper.get_file_names([key], rank)[0] for rank in mapper.ranks]
+    assert probed == list(dict.fromkeys(names))
+
+
+def test_worker_must_fit_its_slot_in_a_shared_file(tmp_path):
+    config = make_offloading_config(
+        worker_kv_bytes_per_block=4096,
+        world_size=2,
+        single_host=True,
+        extra_config={"root_dir": str(tmp_path)},
+    )
+    tensor = CanonicalKVCacheTensor(torch.empty(0), 4096 + 512)
+    with pytest.raises(ValueError, match="its slot has 4096"):
+        FSOffloadingSpec(config).get_worker(CanonicalKVCaches([tensor], []))
 
 
 def test_rejects_canonical_layout(tmp_path):

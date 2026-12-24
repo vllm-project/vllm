@@ -44,6 +44,7 @@ def _file_mapper(
     pcp_size: int = 1,
     rank: int = 0,
     mapper_cls: type[FileMapper] = FileMapper,
+    per_rank_files: bool = True,
 ) -> FileMapper:
     return mapper_cls(
         root_dir=root_dir,
@@ -57,6 +58,7 @@ def _file_mapper(
         rank=rank,
         dtype="float16",
         kv_cache_layout="LBNHC",
+        per_rank_files=per_rank_files,
     )
 
 
@@ -304,7 +306,8 @@ def test_disk_hit_requires_every_rank_file(tmp_path, tp_size, pp_size, pcp_size)
 def test_single_rank_lookup_ignores_other_ranks(tmp_path):
     """Tiers that write one rank-0 file per chunk (the tiering FS tier) must
     still hit at TP=2, as no other rank's file is ever written."""
-    mapper, key = _file_mapper(str(tmp_path), tp_size=2), _key(1)
+    mapper = _file_mapper(str(tmp_path), tp_size=2, per_rank_files=False)
+    key = _key(1)
     _write_file(mapper, key)
     lookup = FsAsyncLookupManager(mapper, tier_type="fs")
     try:
@@ -330,7 +333,7 @@ def test_all_ranks_lookup_answers_each_key_alone(tmp_path):
     only_r1, only_r0, both = _key(1), _key(2), _key(3)
     for mapper, key in [(r1, only_r1), (r0, only_r0), (r0, both), (r1, both)]:
         _write_file(mapper, key)
-    lookup = FsAsyncLookupManager(r0, tier_type="fs", all_ranks=True)
+    lookup = FsAsyncLookupManager(r0, tier_type="fs")
     try:
         keys = [only_r1, only_r0, both]
         assert list(lookup.batch_lookup(keys, _CTX)) == [False, False, True]

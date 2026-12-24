@@ -1203,6 +1203,19 @@ def test_replicated_layout_parallel_gate(kwargs: dict[str, Any], case: str):
     assert not _replicated_layout(_make_mla_kv_cache_config(), **kwargs), case
 
 
+@pytest.mark.parametrize(
+    "backend, nnodes, single_host",
+    [("mp", 1, True), ("mp", 2, False), ("ray", 1, False)],
+)
+def test_single_host_is_only_known_with_mp_on_one_node(backend, nnodes, single_host):
+    config = _make_vllm_config(tensor_parallel_size=2)
+    config.parallel_config.distributed_executor_backend = backend
+    config.parallel_config.nnodes = nnodes
+    kv_cache_config = as_single_stage(_make_kv_cache_config())
+    parallel = build_offloading_config(config, kv_cache_config).parallel
+    assert parallel.single_host is single_host
+
+
 def test_multi_node_mla_replication_is_independent_of_backend():
     assert _replicated_layout(
         _make_mla_kv_cache_config(), nnodes=2, extra_config={"spec_name": "CustomSpec"}

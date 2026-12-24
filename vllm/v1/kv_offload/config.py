@@ -127,6 +127,9 @@ class OffloadingParallelConfig:
     # True when each rank runs its own engine (torchrun-style launch) rather
     # than one engine driving the workers over RPC.
     per_rank_engine: bool = False
+    # True when all workers are known to run on one host. Ray may spread several
+    # workers over hosts, so it is False there.
+    single_host: bool = False
 
 
 @dataclass(frozen=True, slots=True)
