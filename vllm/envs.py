@@ -147,6 +147,9 @@ if TYPE_CHECKING:
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
+    VLLM_ENABLE_MLP_SILU_MXFP8_FUSION: bool = False
+    VLLM_FUSED_GATEUP_SWIGLU_MXFP8: bool = False
+    VLLM_ROCM_MXFP8_AITER_HEURISTIC_SHAPES: str = ""
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
@@ -1373,6 +1376,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD": lambda: (
         os.getenv("VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD", "True").lower()
         in ("true", "1")
+    ),
+    # Experimental fused SwiGLU + MXFP8 quant of a RoCM MXFP8 MLP down_proj.
+    "VLLM_ENABLE_MLP_SILU_MXFP8_FUSION": lambda: (
+        os.getenv("VLLM_ENABLE_MLP_SILU_MXFP8_FUSION", "False").lower()
+        in ("true", "1")
+    ),
+    # Experimental fused MXFP8 gate_up + SwiGLU + MXFP8 quant for RoCM MLPs.
+    "VLLM_FUSED_GATEUP_SWIGLU_MXFP8": lambda: (
+        os.getenv("VLLM_FUSED_GATEUP_SWIGLU_MXFP8", "False").lower()
+        in ("true", "1")
+    ),
+    # Comma-separated NxK shapes whose untuned AITER MXFP8 FlyDSL GEMM
+    # heuristic is used instead of the native Triton kernel.
+    "VLLM_ROCM_MXFP8_AITER_HEURISTIC_SHAPES": lambda: os.getenv(
+        "VLLM_ROCM_MXFP8_AITER_HEURISTIC_SHAPES", ""
     ),
     # Minimum tokens per forward for residual sequence parallelism in supported
     # models Default: 1024;

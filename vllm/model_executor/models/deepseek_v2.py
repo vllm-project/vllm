@@ -62,6 +62,10 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -76,6 +80,9 @@ from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionW
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp8Dynamic,
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -244,6 +251,72 @@ class DeepseekAttention(nn.Module):
         return output
 
 
+_SILU_AND_MUL_MXFP8 = None
+_FUSED_GATEUP_SWIGLU_MXFP8 = None
+
+
+def _get_fused_gateup_swiglu_mxfp8():
+    global _FUSED_GATEUP_SWIGLU_MXFP8
+    if _FUSED_GATEUP_SWIGLU_MXFP8 is None:
+        from vllm.models.glm_loop.amd.fused_gateup_mxfp8 import (
+            mxfp8_gateup_swiglu,
+        )
+
+        _FUSED_GATEUP_SWIGLU_MXFP8 = mxfp8_gateup_swiglu
+    return _FUSED_GATEUP_SWIGLU_MXFP8
+
+
+def _get_silu_and_mul_mxfp8():
+    global _SILU_AND_MUL_MXFP8
+    if _SILU_AND_MUL_MXFP8 is None:
+        from vllm.models.deepseek_v4.amd.silu_and_mul_mxfp8 import (
+            silu_and_mul_mxfp8,
+        )
+
+        _SILU_AND_MUL_MXFP8 = silu_and_mul_mxfp8
+    return _SILU_AND_MUL_MXFP8
+
+
+def _gateup_is_row_major_mxfp8(linear: nn.Module) -> bool:
+    """Whether `linear` is a row-major (non-preshuffled) MXFP8 linear."""
+    if not current_platform.is_rocm():
+        return False
+    kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
+    weight = getattr(linear, "weight", None)
+    scale = getattr(linear, "weight_scale", None)
+    return (
+        kernel is not None
+        and "RocmDotScaled" in type(kernel).__name__
+        and weight is not None
+        and scale is not None
+        and weight.dim() == 2
+        and weight.element_size() == 1
+        and scale.shape[0] == weight.shape[0]
+    )
+
+
+def _takes_rocm_mxfp8_input(linear: nn.Module) -> bool:
+    """Whether `linear` consumes a row-major MXFP8 activation as is."""
+    if not current_platform.is_rocm():
+        return False
+    kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
+    weight = getattr(linear, "weight", None)
+    scale = getattr(linear, "weight_scale", None)
+    if (
+        kernel is None
+        or weight is None
+        or scale is None
+        or not hasattr(kernel, "supports_quantized_input")
+    ):
+        return False
+    return (
+        get_input_quant_key(linear) == kMxfp8Dynamic
+        and weight.element_size() == 1
+        and scale.shape[0] == weight.shape[0]
+        and kernel.supports_quantized_input(linear)
+    )
+
+
 class DeepseekV2MLP(nn.Module):
     def __init__(
         self,
@@ -283,10 +356,41 @@ class DeepseekV2MLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        self._fuse_act_mxfp8: bool | None = None
+        self._fuse_gateup_mxfp8: bool | None = None
 
     def forward(self, x):
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if self._fuse_gateup_mxfp8 is None:
+            self._fuse_gateup_mxfp8 = (
+                envs.VLLM_FUSED_GATEUP_SWIGLU_MXFP8
+                and x.dim() == 2
+                and _gateup_is_row_major_mxfp8(self.gate_up_proj)
+                and _takes_rocm_mxfp8_input(self.down_proj)
+            )
+        if self._fuse_gateup_mxfp8 and x.dim() == 2 and x.is_contiguous():
+            values, scales = _get_fused_gateup_swiglu_mxfp8()(
+                x,
+                self.gate_up_proj.weight,
+                self.gate_up_proj.weight_scale,
+            )
+            x = QuantizedActivation(
+                values, scales, x.dtype, values.shape, kMxfp8Dynamic
+            )
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            if self._fuse_act_mxfp8 is None:
+                self._fuse_act_mxfp8 = (
+                    envs.VLLM_ENABLE_MLP_SILU_MXFP8_FUSION
+                    and gate_up.dim() == 2
+                    and _takes_rocm_mxfp8_input(self.down_proj)
+                )
+            if self._fuse_act_mxfp8 and gate_up.is_contiguous():
+                values, scales = _get_silu_and_mul_mxfp8()(gate_up, None)
+                x = QuantizedActivation(
+                    values, scales, gate_up.dtype, values.shape, kMxfp8Dynamic
+                )
+            else:
+                x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 

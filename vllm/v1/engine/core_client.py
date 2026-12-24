@@ -1914,6 +1914,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             num_engines = len(current_counts)
             min_score: float = sys.maxsize
             eng_index = 0
+            scores = [0.0] * num_engines
             for i in range(num_engines):
                 # Start from client_index to help with balancing when engines
                 # are empty.
@@ -1936,9 +1937,67 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                     # the penalty stays off, preserving exact round-robin.
                     # Ramps from 0 at <=50% usage to 3x waiting at 100%.
                     score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
+                scores[idx] = score
                 if score < min_score:
                     min_score = score
                     eng_index = idx
+            # Prefix-cache affinity routing: keep multi-turn conversations on
+            # the DP rank holding their cached KV prefix while spreading new
+            # sessions across least-loaded ranks.
+            if num_engines > 1 and request.prompt_token_ids is not None:
+                import hashlib
+                from collections import OrderedDict
+
+                toks = request.prompt_token_ids
+                n_toks = len(toks)
+                block = 1024
+                if n_toks >= block:
+                    owner_map: OrderedDict[bytes, int] = getattr(
+                        self, "_dp_prefix_owner", None
+                    )
+                    if owner_map is None:
+                        owner_map = OrderedDict()
+                        self._dp_prefix_owner = owner_map
+                    raw = (
+                        toks.astype(np.int32, copy=False).tobytes()
+                        if isinstance(toks, np.ndarray)
+                        else array("i", toks).tobytes()
+                    )
+                    n_blocks = min(n_toks // block, 512)
+                    b_bytes = block * 4
+                    h = b""
+                    hashes: list[bytes] = []
+                    for bi in range(n_blocks):
+                        h = hashlib.blake2b(
+                            h + raw[bi * b_bytes : (bi + 1) * b_bytes],
+                            digest_size=8,
+                        ).digest()
+                        hashes.append(h)
+                    denom = min(n_toks, 512 * block)
+                    for bi in range(n_blocks - 1, -1, -1):
+                        owner = owner_map.get(hashes[bi])
+                        if owner is not None:
+                            matched = (bi + 1) * block
+                            if matched * 2 >= denom:
+                                import os
+                                slack = (
+                                    float(os.environ.get("VLLM_DP_PREFIX_AFFINITY_SLACK_LONG", "8.0"))
+                                    if matched >= 16384
+                                    else float(os.environ.get("VLLM_DP_PREFIX_AFFINITY_SLACK_SHORT", "4.0"))
+                                )
+                                if (
+                                    owner < num_engines
+                                    and scores[owner] <= min_score + slack
+                                    and current_counts[owner][2] < 0.88
+                                ):
+                                    eng_index = owner
+                                    owner_map.move_to_end(hashes[bi])
+                            break
+                    for hv in hashes:
+                        owner_map[hv] = eng_index
+                        owner_map.move_to_end(hv)
+                    while len(owner_map) > 65536:
+                        owner_map.popitem(last=False)
             # Increment local waiting count for better balancing between stats
             # updates from the coordinator (which happen every 100ms).
             current_counts[eng_index][0] += self.client_count

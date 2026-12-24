@@ -242,76 +242,93 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
                 f"GLM LoopLM does not support {option}={value!r}; {requirement}"
             )
 
-        if not current_platform.is_cuda():
-            raise NotImplementedError("GLM LoopLM is only implemented for CUDA")
-        # The window bank is one sparse FlashMLA call of its own width; the
-        # bf16 kernel needs topk >= 128 and a multiple of 2 * B_TOPK, and
-        # the fp8 kernel accepts any width.
+        if not (current_platform.is_cuda() or current_platform.is_rocm()):
+            raise NotImplementedError(
+                "GLM LoopLM is only implemented for CUDA and ROCm"
+            )
+        # The window bank is one sparse attention call of its own width; the
+        # bf16 FlashMLA kernel needs topk >= 128 and a multiple of 2 * B_TOPK,
+        # and the fp8 / ROCm kernels accept any multiple of 128.
         window = hf_config.loop_swa_window
         if window % GLM_LOOP_WINDOW_GRANULARITY != 0:
             raise ValueError(
                 f"GLM LoopLM loop_swa_window={window} must be a multiple of "
-                f"{GLM_LOOP_WINDOW_GRANULARITY} (FlashMLA sparse index width)"
+                f"{GLM_LOOP_WINDOW_GRANULARITY} (sparse attention index width)"
             )
-        # Explicit fp8_e4m3 KV cache runs on FLASHINFER_MLA_SPARSE (TRTLLM-Gen
-        # decode + FA4 1CTA FP8 prefill); auto / fp8_ds_mla / bfloat16 default
-        # to FLASHMLA_SPARSE; nvfp4_ds_mla works on both.
         attention_config = vllm_config.attention_config
-        if attention_config.backend is None:
-            attention_config.backend = (
-                AttentionBackendEnum.FLASHINFER_MLA_SPARSE
-                if requested_cache_dtype in ("fp8", "fp8_e4m3")
-                else AttentionBackendEnum.FLASHMLA_SPARSE
-            )
-        elif attention_config.backend not in (
-            AttentionBackendEnum.FLASHMLA_SPARSE,
-            AttentionBackendEnum.FLASHINFER_MLA_SPARSE,
-        ):
-            reject(
-                "--attention-backend",
-                attention_config.backend.name,
-                "Loop attention requires FLASHMLA_SPARSE or FLASHINFER_MLA_SPARSE",
-            )
-        # Every token runs the sparse MQA path: the continuous FP8 KV scales
-        # (see GlmLoopAttention) are written and read only there.
-        attention_config.sparse_mla_force_mqa = True
+        if current_platform.is_rocm():
+            if attention_config.backend is None:
+                attention_config.backend = AttentionBackendEnum.ROCM_AITER_MLA_SPARSE
+            elif attention_config.backend is not (
+                AttentionBackendEnum.ROCM_AITER_MLA_SPARSE
+            ):
+                reject(
+                    "--attention-backend",
+                    attention_config.backend.name,
+                    "ROCm Loop attention requires ROCM_AITER_MLA_SPARSE",
+                )
+            attention_config.sparse_mla_force_mqa = True
+        else:
+            # Explicit fp8_e4m3 KV cache runs on FLASHINFER_MLA_SPARSE
+            # (TRTLLM-Gen decode + FA4 1CTA FP8 prefill); auto / fp8_ds_mla /
+            # bfloat16 default to FLASHMLA_SPARSE; nvfp4_ds_mla works on both.
+            if attention_config.backend is None:
+                attention_config.backend = (
+                    AttentionBackendEnum.FLASHINFER_MLA_SPARSE
+                    if requested_cache_dtype in ("fp8", "fp8_e4m3")
+                    else AttentionBackendEnum.FLASHMLA_SPARSE
+                )
+            elif attention_config.backend not in (
+                AttentionBackendEnum.FLASHMLA_SPARSE,
+                AttentionBackendEnum.FLASHINFER_MLA_SPARSE,
+            ):
+                reject(
+                    "--attention-backend",
+                    attention_config.backend.name,
+                    "Loop attention requires FLASHMLA_SPARSE or FLASHINFER_MLA_SPARSE",
+                )
+            # Every token runs the sparse MQA path: the continuous FP8 KV
+            # scales (see GlmLoopAttention) are written and read only there.
+            attention_config.sparse_mla_force_mqa = True
         # Greedy MTP drafts take the argmax on each rank's vocab shard and
         # gather (value, index) pairs instead of the full logits.
         spec = vllm_config.speculative_config
         if (
-            spec is not None
+            current_platform.is_cuda()
+            and spec is not None
             and spec.use_local_argmax_reduction is None
             and spec.method == "mtp"
             and spec.draft_sample_method != "probabilistic"
             and not spec.enable_adaptive_verification
         ):
             spec.use_local_argmax_reduction = True
-        # Keep auto defaulting to fp8_ds_mla on FLASHMLA_SPARSE; allow
-        # fp8_e4m3 on FLASHINFER_MLA_SPARSE.
-        is_flashinfer = (
-            attention_config.backend is AttentionBackendEnum.FLASHINFER_MLA_SPARSE
-        )
-        if cache_config.cache_dtype in ("fp8", "fp8_e4m3") and not is_flashinfer:
-            if requested_cache_dtype == "auto":
-                cache_config.cache_dtype = "fp8_ds_mla"
-            else:
-                reject(
-                    "--kv-cache-dtype",
-                    cache_config.cache_dtype,
-                    "fp8_e4m3 requires --attention-backend FLASHINFER_MLA_SPARSE "
-                    "(FLASHMLA_SPARSE reads fp8 KV as fp8_ds_mla)",
-                )
-        if is_flashinfer and cache_config.cache_dtype not in (
-            "fp8",
-            "fp8_e4m3",
-            "nvfp4_ds_mla",
-        ):
-            reject(
-                "--attention-backend",
-                attention_config.backend.name,
-                "GLM LoopLM FLASHINFER_MLA_SPARSE requires --kv-cache-dtype "
-                "fp8_e4m3 or nvfp4_ds_mla",
+        if current_platform.is_cuda():
+            # Keep auto defaulting to fp8_ds_mla on FLASHMLA_SPARSE; allow
+            # fp8_e4m3 on FLASHINFER_MLA_SPARSE.
+            is_flashinfer = (
+                attention_config.backend is AttentionBackendEnum.FLASHINFER_MLA_SPARSE
             )
+            if cache_config.cache_dtype in ("fp8", "fp8_e4m3") and not is_flashinfer:
+                if requested_cache_dtype == "auto":
+                    cache_config.cache_dtype = "fp8_ds_mla"
+                else:
+                    reject(
+                        "--kv-cache-dtype",
+                        cache_config.cache_dtype,
+                        "fp8_e4m3 requires --attention-backend FLASHINFER_MLA_SPARSE "
+                        "(FLASHMLA_SPARSE reads fp8 KV as fp8_ds_mla)",
+                    )
+            if is_flashinfer and cache_config.cache_dtype not in (
+                "fp8",
+                "fp8_e4m3",
+                "nvfp4_ds_mla",
+            ):
+                reject(
+                    "--attention-backend",
+                    attention_config.backend.name,
+                    "GLM LoopLM FLASHINFER_MLA_SPARSE requires --kv-cache-dtype "
+                    "fp8_e4m3 or nvfp4_ds_mla",
+                )
 
         parallel_config = vllm_config.parallel_config
         if (
@@ -387,26 +404,58 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
                 True,
                 "micro-batching would split the per-slot Top-K index groups",
             )
-        from vllm.models.glm_loop.nvidia.ep_mega_moe import ep_mega_moe_enabled
+        if current_platform.is_rocm():
+            if loop_kv_options.layer_sharding:
+                reject(
+                    "loop_kv_cache_layer_sharding",
+                    True,
+                    "not implemented on ROCm",
+                )
+            if parallel_config.pipeline_parallel_size != 1:
+                reject(
+                    "--pipeline-parallel-size",
+                    parallel_config.pipeline_parallel_size,
+                    "pipeline parallelism for GLM LoopLM is not implemented on ROCm",
+                )
+            if (
+                parallel_config.prefill_context_parallel_size > 1
+                or parallel_config.decode_context_parallel_size > 1
+            ):
+                reject(
+                    "context parallelism",
+                    (
+                        parallel_config.prefill_context_parallel_size,
+                        parallel_config.decode_context_parallel_size,
+                    ),
+                    "context parallelism for GLM LoopLM is not implemented on ROCm",
+                )
+        if parallel_config.enable_eplb:
+            allow_eplb = False
+            if current_platform.is_cuda():
+                from vllm.models.glm_loop.nvidia.ep_mega_moe import ep_mega_moe_enabled
 
-        # The MegaMoE experts track the shared modules' load over all their
-        # slots, which is what one placement for every cycle balances.
-        if parallel_config.enable_eplb and not ep_mega_moe_enabled(vllm_config):
-            reject(
-                "--enable-eplb",
-                True,
-                "later cycles share the cycle-0 MoE modules and expert placement; "
-                "only the MegaMoE experts (--moe-backend deep_gemm_mega_moe, the "
-                "NVFP4 default) support it",
-            )
-        if (
-            vllm_config.speculative_config is not None
-            and vllm_config.speculative_config.method != "mtp"
+                allow_eplb = ep_mega_moe_enabled(vllm_config)
+            if not allow_eplb:
+                reject(
+                    "--enable-eplb",
+                    True,
+                    "later cycles share the cycle-0 MoE modules and expert placement; "
+                    "only the MegaMoE experts (--moe-backend deep_gemm_mega_moe, the "
+                    "NVFP4 default) support it",
+                )
+        # extract_hidden_states runs no draft model: it caches the aux hidden
+        # states the forward returns (set_aux_hidden_state_layers) for a draft
+        # trainer's teacher, so it shares none of the loop's KV or decode paths.
+        # dflash (DFlash/DFlash2 drafts) reads the same aux hidden states and
+        # keeps its own attention layers in separate KV cache groups.
+        if vllm_config.speculative_config is not None and (
+            vllm_config.speculative_config.method
+            not in ("mtp", "extract_hidden_states", "dflash")
         ):
             reject(
                 "--speculative-config",
                 vllm_config.speculative_config.method,
-                "only MTP speculative decoding is supported",
+                "only MTP, DFlash and extract_hidden_states are supported",
             )
         if vllm_config.attention_config.hisparse_config is not None:
             reject(

@@ -103,6 +103,14 @@ class GlmLoopForConditionalGeneration(
         ):
             setattr(self, name, getattr(self.language_model, name))
 
+    def make_sharded_verify(self, rejection_sampler):
+        make = getattr(self.language_model, "make_sharded_verify", None)
+        return make(rejection_sampler) if make is not None else None
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        # The decoder is not an EagleModelMixin; its causal LM sets the layers.
+        self.language_model.set_aux_hidden_state_layers(layers)
+
     def get_encoder_cudagraph_config(self):
         config = super().get_encoder_cudagraph_config()
         config.buffer_keys.remove("pos_embeds")

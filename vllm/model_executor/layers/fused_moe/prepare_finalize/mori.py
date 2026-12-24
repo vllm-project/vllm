@@ -5,8 +5,17 @@ import mori
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.distributed import get_dp_group
+from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
+
+# Round the host-side receive bound up to a multiple of this so AITER/FlyDSL
+# see a small set of distinct shapes across capture and eager steps.
+_RECV_ROW_ALIGN = 32
 
 
 class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
@@ -49,6 +58,27 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def supports_async(self) -> bool:
         return False
+
+    def _recv_rows_bound(self, a1: torch.Tensor, capacity: int) -> int:
+        dp_meta = (
+            get_forward_context().dp_metadata
+            if is_forward_context_available()
+            else None
+        )
+        if dp_meta is None:
+            return capacity
+        tokens = dp_meta.num_tokens_across_dp_cpu
+        n_dp = tokens.numel()
+        dp_rank = get_dp_group().rank_in_group
+        if dp_rank >= n_dp or a1.shape[0] > int(tokens[dp_rank]):
+            return capacity
+        if n_dp > 0 and self.num_dispatchers_ % n_dp == 0:
+            bound = self.num_dispatchers_ // n_dp * int(tokens.sum())
+        else:
+            bound = self.num_dispatchers_ * int(tokens.max())
+        bound = max(bound, 1)
+        bound = -(-bound // _RECV_ROW_ALIGN) * _RECV_ROW_ALIGN
+        return min(capacity, bound)
 
     def prepare(
         self,
@@ -129,6 +159,14 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             dispatch_ids,
             dispatch_recv_token_num,
         ) = self.mori_op.dispatch(a1, topk_weights, scale, topk_ids)
+
+        rows = self._recv_rows_bound(a1, dispatch_a1.shape[0])
+        if rows < dispatch_a1.shape[0]:
+            dispatch_a1 = dispatch_a1[:rows]
+            dispatch_weights = dispatch_weights[:rows]
+            dispatch_ids = dispatch_ids[:rows]
+            if dispatch_scale is not None:
+                dispatch_scale = dispatch_scale[:rows]
 
         expert_tokens_meta = mk.ExpertTokensMetadata(
             expert_num_tokens=dispatch_recv_token_num, expert_num_tokens_cpu=None

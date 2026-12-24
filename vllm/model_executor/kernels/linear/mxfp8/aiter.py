@@ -62,7 +62,7 @@ class AiterFlyDSLMxfp8LinearKernel(Mxfp8LinearKernel):
         # The FlyDSL GEMM writes bf16 only.
         if torch.get_default_dtype() != torch.bfloat16:
             return False, "requires a bf16 model"
-        if not rocm_aiter_ops.is_mxfp8_bpreshuffle_gemm_tuned(N, K):
+        if not rocm_aiter_ops.is_mxfp8_bpreshuffle_gemm_usable(N, K):
             return False, f"AITER has no tuned MXFP8 config for N={N}, K={K}"
         return True, None
 

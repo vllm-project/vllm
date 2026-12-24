@@ -183,6 +183,11 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
         # RoutedExperts.expert_map hands AITER experts the precomputed 0/1
         # expert_mask (with trailing sentinel) instead of the vLLM expert_map.
         expert_mask = expert_map
+        num_local_tokens = (
+            expert_tokens_meta.expert_num_tokens
+            if expert_tokens_meta is not None
+            else None
+        )
 
         # Route through the graph-safe ``rocm_aiter_fused_moe`` custom op so the
         # call is captured under HIP graphs / torch.compile (a direct
@@ -202,6 +207,7 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
             w2_scale=self.w2_scale_val,
             a1_scale=None,
             a2_scale=None,
+            num_local_tokens=num_local_tokens,
             # MXFP8 w1 and its scales are preshuffled into AITER's GUGU layout
             # during model loading. Declare that layout explicitly so AITER can
             # dispatch the gfx950-optimized FlyDSL kernel instead of CK.

@@ -5530,6 +5530,17 @@ class rocm_aiter_ops:
             return False
 
     @staticmethod
+    def is_mxfp8_bpreshuffle_gemm_usable(n: int, k: int) -> bool:
+        """Tuned row, or an explicitly enabled untuned shape (AITER's FlyDSL
+        BMM heuristic) listed in VLLM_ROCM_MXFP8_AITER_HEURISTIC_SHAPES."""
+        if rocm_aiter_ops.is_mxfp8_bpreshuffle_gemm_tuned(n, k):
+            return True
+        shapes = envs.VLLM_ROCM_MXFP8_AITER_HEURISTIC_SHAPES
+        if not shapes:
+            return False
+        return f"{n}x{k}" in {s.strip() for s in shapes.split(",")}
+
+    @staticmethod
     @functools.cache
     def is_mxfp8_bpreshuffle_gemm_tuned(n: int, k: int) -> bool:
         """Whether gemm_a8w8_blockscale_bpreshuffle has tuned 1x32 E8M0 rows

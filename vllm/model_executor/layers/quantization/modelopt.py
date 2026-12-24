@@ -1375,8 +1375,14 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
             moe_quant_algo = (config.get("moe_quant_algo") or "").upper() or None
             if moe_quant_algo is not None and (
                 moe_quant_algo != "NVFP4"
-                or config.get("moe_quant_format") != "nvfp4-pack-quantized"
-                or config.get("group_size") != 16
+                or (
+                    config.get("moe_quant_format") is not None
+                    and config.get("moe_quant_format") != "nvfp4-pack-quantized"
+                )
+                or (
+                    config.get("group_size") is not None
+                    and config.get("group_size") != 16
+                )
             ):
                 raise ValueError(
                     "Unsupported MXFP8 checkpoint MoE quantization: "
@@ -1450,6 +1456,12 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
             and isinstance(layer, RoutedExperts)
             and not self.is_layer_excluded(prefix)
         ):
+            if current_platform.is_rocm():
+                from vllm.model_executor.layers.quantization.online.nvfp4_requant import (  # noqa: E501
+                    NVFP4ExpertsAsMxfp4FusedMoE,
+                )
+
+                return NVFP4ExpertsAsMxfp4FusedMoE(self, layer)
             from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
                 CompressedTensorsW4A4Nvfp4MoEMethod,
             )
@@ -1635,6 +1647,42 @@ class ModelOptMxFp8FusedMoE(FusedMoEMethodBase):
         self._check_weight_dtypes(layer)
 
         layer.weight_block_size = self.weight_block_size
+
+        import os
+
+        if (
+            os.environ.get("VLLM_MXFP8_MOE_BACKEND", "").lower() == "amd_kernels"
+            and tuple(layer.w13_weight.shape) == (32, 4096, 6144)
+        ):
+            from vllm.model_executor.layers.fused_moe.experts.amd_kernels_mxfp8_moe import (  # noqa: E501
+                AmdKernelsMxfp8Experts,
+                prepare_mxfp8_moe_weights_for_amd_kernels,
+            )
+
+            w13, w2, w13_scale, w2_scale = (
+                prepare_mxfp8_moe_weights_for_amd_kernels(
+                    layer.w13_weight,
+                    layer.w2_weight,
+                    layer.w13_weight_scale,
+                    layer.w2_weight_scale,
+                )
+            )
+            replace_parameter(layer, "w13_weight", w13)
+            replace_parameter(layer, "w2_weight", w2)
+            replace_parameter(layer, "w13_weight_scale", w13_scale)
+            replace_parameter(layer, "w2_weight_scale", w2_scale)
+            self.experts_cls = AmdKernelsMxfp8Experts
+            self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+            assert self.moe_quant_config is not None
+            self.moe_kernel = make_fp8_moe_kernel(
+                moe_quant_config=self.moe_quant_config,
+                moe_config=self.moe,
+                fp8_backend=self.mxfp8_backend,
+                experts_cls=AmdKernelsMxfp8Experts,
+                routing_tables=layer._expert_routing_tables(),
+            )
+            self.moe_kernel.fused_experts.keep_constants(layer)
+            return
 
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
             experts_cls=self.experts_cls,

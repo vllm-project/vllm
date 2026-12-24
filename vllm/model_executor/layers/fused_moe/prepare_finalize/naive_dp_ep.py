@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Generator
 from contextlib import contextmanager
 
@@ -102,6 +103,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         super().__init__()
         self.is_sequence_parallel = is_sequence_parallel
         self._num_dispatchers = num_dispatchers
+        self._mxfp8_pre_ag = (
+            os.environ.get("VLLM_ROCM_MXFP8_PRE_AG_QUANT", "0") == "1"
+        )
         # Set by FusedMoEWithLoRA.set_mapping() when LoRA is active. When
         # present, prepare() dispatches the per-token LoRA mapping alongside
         # hidden_states and writes the gathered result back to the context so
@@ -197,6 +201,29 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 "apply_router_weight_on_input is only implemented for topk=1"
             )
             a1 = a1 * topk_weights.to(a1.dtype)
+
+        if (
+            self._mxfp8_pre_ag
+            and defer_input_quant
+            and not apply_router_weight_on_input
+            and self._lora_context is None
+            and quant_config.block_shape == [1, 32]
+            and a1.dim() == 2
+            and a1.shape[1] == 6144
+            and a1.dtype == torch.bfloat16
+            and topk_ids.dim() == 2
+            and topk_ids.shape[1] == 8
+        ):
+            a2a = get_ep_group().device_communicator.all2all_manager
+            if hasattr(a2a, "dispatch_mxfp8_packed"):
+                with self._comm_region():
+                    xq, xs, id_out, w_out = a2a.dispatch_mxfp8_packed(
+                        a1,
+                        topk_weights,
+                        topk_ids,
+                        is_sequence_parallel=self.is_sequence_parallel,
+                    )
+                return xq, xs, None, id_out, w_out
 
         a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
             a1, quant_config, defer_input_quant

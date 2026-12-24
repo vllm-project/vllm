@@ -592,6 +592,32 @@ class GlmLoopModelArchConfigConvertor(ModelArchConfigConvertorBase):
             and quant_cfg.get("quant_method") == "mxfp8"
             and quant_cfg.get("weight_block_size") is not None
         ):
+            from vllm.platforms import current_platform
+
+            if current_platform.is_rocm() and quant_cfg.get("weight_block_size") == [
+                1,
+                32,
+            ]:
+                # On ROCm, native 1x32 UE8M0 MXFP8 checkpoints run through
+                # ModelOptMxFp8Config, which reads `ignored_layers`. GLM-5.4
+                # stores exclusions in `modules_to_not_convert` under
+                # `model.language_model.*`.
+                raw_excluded = list(quant_cfg.get("ignored_layers") or []) + list(
+                    quant_cfg.get("modules_to_not_convert") or []
+                )
+                if raw_excluded:
+                    normalized: list[str] = []
+                    for name in raw_excluded:
+                        normalized.append(name)
+                        if name.startswith("model.language_model."):
+                            rest = name.removeprefix("model.language_model.")
+                            normalized.append(f"model.{rest}")
+                            normalized.append(f"language_model.model.{rest}")
+                    quant_cfg = {
+                        **quant_cfg,
+                        "ignored_layers": list(dict.fromkeys(normalized)),
+                    }
+                return quant_cfg
             # The block-FP8 schema selects DeepGEMM and validates 1x32 scales.
             # Plain MXFP8 metadata uses the native ModelOpt loader instead.
             quant_cfg = {**quant_cfg, "quant_method": "fp8"}
