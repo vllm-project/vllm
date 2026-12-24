@@ -25,11 +25,14 @@ from vllm.model_executor.warmup.b12x_warmup import b12x_warmup
 from vllm.model_executor.warmup.cutedsl_warmup import cutedsl_warmup
 from vllm.model_executor.warmup.deep_gemm_warmup import deep_gemm_warmup
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+    can_shard_flashinfer_autotune,
     flashinfer_autotune_skip_ops,
     get_flashinfer_mm_encoder_autotune_config,
     linear_kernels,
+    merge_sharded_flashinfer_autotune_configs,
     resolve_flashinfer_autotune_v2_root,
     resolve_rank_flashinfer_autotune_file,
+    shard_flashinfer_tuning_buckets,
     use_flashinfer_autotune_v2,
 )
 from vllm.model_executor.warmup.flashinfer_sparse_mla_warmup import (
@@ -66,6 +69,7 @@ from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
 if TYPE_CHECKING:
     from vllm.config import MultiModalConfig
+    from vllm.distributed.parallel_state import GroupCoordinator
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu_worker import Worker
 
@@ -532,7 +536,10 @@ def _run_flashinfer_autotune_mm_encoder(runner: "GPUModelRunner") -> None:
 
 
 def _run_flashinfer_autotune_dummy_runs(
-    runner: "GPUModelRunner", *, skip_attn: bool = False
+    runner: "GPUModelRunner",
+    *,
+    skip_attn: bool = False,
+    shard_group: "GroupCoordinator | None" = None,
 ) -> None:
     import vllm.utils.flashinfer as fi_utils
     from vllm.models.deepseek_v41.attention import autotune_indexer_wq_b
@@ -557,14 +564,33 @@ def _run_flashinfer_autotune_dummy_runs(
         tuning_buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(
             max_tuning_tokens
         )
-        logger.info(
-            "Running FlashInfer autotune with %d tokens and token buckets %s.",
-            num_tokens,
-            tuning_buckets,
-        )
-        # Round M up to match serving-time bucket selection for non-bucket M.
-        # See https://github.com/flashinfer-ai/flashinfer/issues/5450
-        with fi_utils.autotune(tuning_buckets=tuning_buckets, round_up=True):
+        if shard_group is not None and tuning_buckets:
+            rank_buckets = shard_flashinfer_tuning_buckets(
+                tuning_buckets,
+                shard_group.rank_in_group,
+                shard_group.world_size,
+            )
+            logger.info(
+                "Running sharded FlashInfer autotune (rank %d/%d) with %d "
+                "tokens and token buckets %s.",
+                shard_group.rank_in_group,
+                shard_group.world_size,
+                num_tokens,
+                rank_buckets,
+            )
+            autotune_ctx = fi_utils.autotune(tuning_buckets=rank_buckets, round_up=True)
+        else:
+            logger.info(
+                "Running FlashInfer autotune with %d tokens and token buckets %s.",
+                num_tokens,
+                tuning_buckets,
+            )
+            # Round M up to match serving-time bucket selection for non-bucket M.
+            # See https://github.com/flashinfer-ai/flashinfer/issues/5450
+            autotune_ctx = fi_utils.autotune(
+                tuning_buckets=tuning_buckets, round_up=True
+            )
+        with autotune_ctx:
             runner._dummy_run(
                 num_tokens=num_tokens,
                 skip_eplb=True,
@@ -632,14 +658,19 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
 
     With PP > 1, stages run different layers and may profile different ops,
     so each stage's TP group tunes separately with its own cache file;
-    otherwise the world group tunes together. Per-tactic timings are
-    averaged over the tuning group so all its ranks select the same tactic.
+    otherwise the world group tunes together. On FlashInfer >= 0.7.6 with
+    homogeneous ranks in the tuning group, legacy-cache dummy runs shard
+    power-of-2 bucket intervals across ranks (with per-tactic reduction
+    temporarily disabled), then deterministically merge and reload the full
+    config table across the tuning group before saving per-rank files.
+    Otherwise, per-tactic timings are averaged over the tuning group so all
+    ranks select the same tactic.
 
-    Legacy results are persisted per rank: FlashInfer keys MoE entries by tp/ep rank
-    (`MoERunner.get_cache_key_extras`), so one rank's file only hits on that
-    rank. A rank with a cache hit skips the per-tactic reduce the others block
-    in, so ranks keep loaded configs only if every rank in the tuning group
-    has a matching file and successfully loads it.
+    Legacy results are persisted per rank: older FlashInfer keyed MoE entries
+    by tp/ep rank (`MoERunner.get_cache_key_extras`), so one rank's file only
+    hits on that rank. A rank with a cache hit skips the per-tactic reduce the
+    others block in, so ranks keep loaded configs only if every rank in the
+    tuning group has a matching file and successfully loads it.
 
     """
     from flashinfer.autotuner import AutoTuner, set_autotune_process_group
@@ -695,6 +726,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
         autotune_context = fi_utils.autotune(tune_mode=True, **autotune_kwargs)
 
     group = tune_group.cpu_group if tune_group.world_size > 1 else None
+    sharded_merged = False
     set_autotune_process_group(group)
     try:
         with torch.inference_mode(), autotune_context:
@@ -707,7 +739,21 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                 # size, not the prefill-sized batch used for the full model.
                 autotune_hisparse_flashinfer_attention(runner)
             if not cache_hit:
-                _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
+                if not use_autotune_v2 and can_shard_flashinfer_autotune(
+                    runner, tune_group
+                ):
+                    set_autotune_process_group(None)
+                    try:
+                        _run_flashinfer_autotune_dummy_runs(
+                            runner, skip_attn=skip_attn, shard_group=tune_group
+                        )
+                    finally:
+                        set_autotune_process_group(group)
+                    sharded_merged = merge_sharded_flashinfer_autotune_configs(
+                        tuner, tune_group
+                    )
+                else:
+                    _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
                 _run_flashinfer_autotune_mm_encoder(runner)
             replayssm_autotune_warmup(runner)
             _autotune_kimi_k3_kda_qkvg(runner.get_model())
@@ -731,5 +777,5 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
             # All ranks serve the shared store's final state after publishing.
             autotune_v2_reload()
             world.barrier()
-    elif tuner._dirty:
+    elif tuner._dirty or sharded_merged:
         tuner.save_configs(str(cache_path))

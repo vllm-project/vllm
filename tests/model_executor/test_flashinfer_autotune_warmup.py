@@ -363,6 +363,9 @@ def test_flashinfer_autotune_lifecycle(
         lambda: SimpleNamespace(world_size=1),
     )
     monkeypatch.setattr(fi_utils, "has_flashinfer_autotune_v2", lambda: has_v2)
+    monkeypatch.setattr(
+        fi_utils, "has_flashinfer_rank_independent_autotune", lambda: has_v2
+    )
     monkeypatch.setattr(fi_utils, "autotune", events.autotune)
     monkeypatch.setattr(warmup.envs, "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS", skip_ops)
     resolve_file = Mock(return_value=rank_cache_path)
@@ -408,10 +411,18 @@ def test_flashinfer_autotune_lifecycle(
         ("replayssm", runner, {}),
         ("kimi", model, {}),
     ]
+    sharded_dummy = (not use_v2) and (not cache_hit) and has_v2 and world_size > 1
     if use_v2 or not cache_hit:
-        warmup_calls.insert(0, ("dummy", runner, {"skip_attn": hisparse}))
+        dummy_kwargs: dict[str, Any] = {"skip_attn": hisparse}
+        if sharded_dummy:
+            dummy_kwargs["shard_group"] = world
+        warmup_calls.insert(0, ("dummy", runner, dummy_kwargs))
     for name, arg, kwargs in warmup_calls:
+        if name == "dummy" and sharded_dummy:
+            expected.append(call.set_group(None))
         expected.append(getattr(call, name)(arg, **kwargs))
+        if name == "dummy" and sharded_dummy:
+            expected.append(call.set_group(world.cpu_group))
         if failure == name:
             break
     expected.append(call.exit())
@@ -707,6 +718,9 @@ def autotune_run(monkeypatch, tmp_path):
             lambda runner: run.cache_path(run.rank),
         )
         monkeypatch.setattr(warmup, "flashinfer_autotune_skip_ops", lambda runner: None)
+        monkeypatch.setattr(
+            warmup, "can_shard_flashinfer_autotune", lambda runner, group: False
+        )
         monkeypatch.setattr(
             warmup, "_run_flashinfer_autotune_dummy_runs", run.dummy_runs
         )
@@ -1183,3 +1197,453 @@ def test_text_only_kv_consumer_reuses_multimodal_table(tmp_path, model_family):
     assert multimodal.compile_factors() != text_only.compile_factors()
 
     assert _autotune_cache_hash(multimodal) == _autotune_cache_hash(text_only)
+
+
+@pytest.mark.parametrize("world_size", [1, 2, 4, 8, 16])
+def test_shard_flashinfer_tuning_buckets_preserves_pow2_intervals(world_size):
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        shard_flashinfer_tuning_buckets,
+    )
+
+    # Exact hybrid bucket schedule for max_tokens=8192 (20 buckets, 14 pow2 intervals).
+    buckets = (
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        768,
+        1024,
+        1280,
+        1536,
+        1792,
+        2048,
+        2560,
+        3072,
+        3584,
+        4096,
+        8192,
+    )
+    shards = [
+        shard_flashinfer_tuning_buckets(buckets, r, world_size)
+        for r in range(world_size)
+    ]
+
+    # Every rank gets a non-empty slice; union covers all unique buckets.
+    assert all(shards)
+    assert sorted({b for shard in shards for b in shard}) == list(buckets)
+    if world_size <= 14:
+        flattened = [b for shard in shards for b in shard]
+        assert len(flattened) == len(buckets)
+
+    # Every bucket sharing a power-of-2 ceiling stays intact on each rank.
+    for interval in (
+        (768, 1024),
+        (1280, 1536, 1792, 2048),
+        (2560, 3072, 3584, 4096),
+    ):
+        for shard in shards:
+            overlap = set(interval) & set(shard)
+            assert overlap in (set(), set(interval))
+
+    # On 4 ranks, LPT balances heavy multi-bucket intervals evenly (5-6 per rank).
+    if world_size == 4:
+        counts = [len(s) for s in shards]
+        assert max(counts) - min(counts) <= 1
+    if world_size == 16:
+        # Overflow ranks (> 14 pow2 intervals) fall back to the smallest bucket.
+        assert shards[14] == (1,) and shards[15] == (1,)
+
+
+def test_merge_flashinfer_autotune_configs_is_deterministic_and_complete():
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        merge_flashinfer_autotune_configs,
+    )
+
+    rank0 = {
+        "_metadata": {"gpu": "H100", "ver": "0.7.7"},
+        "_records": {"b": [1.0], "shared": [0.5]},
+        "op_b": ["tactic_b", 1],
+        "op_shared": ["rank0_winner", 0],
+        "('fp8_gemm', 'CudnnFp8GemmRunner', ((16, 128, 512),), (torch.bfloat16,))": [
+            "CudnnFp8GemmRunner",
+            1,
+        ],
+        "('batch_mla', '_BatchMLAPagedAttentionCutlassBackend', ((16, 128),), ())": [
+            "_BatchMLAPagedAttentionCutlassBackend",
+            3,
+        ],
+        "('custom_op', 'mode_a', ((16, 128),), ())": ["OtherRunner", 7],
+    }
+    rank1 = {
+        "_metadata": {"gpu": "H100", "ver": "0.7.7"},
+        "_records": {"a": [2.0], "shared": [0.9]},
+        "op_a": ["tactic_a", 2],
+        "op_shared": ["rank1_winner", 1],
+        "('fp8_gemm', 'CublasFp8GemmRunner', ((16, 128, 512),), (torch.bfloat16,))": [
+            "CublasFp8GemmRunner",
+            2,
+        ],
+        "('batch_mla', '_BatchMLAPagedAttentionCutileBackend', ((16, 128),), ())": [
+            "_BatchMLAPagedAttentionCutileBackend",
+            4,
+        ],
+        "('custom_op', 'mode_b', ((16, 128),), ())": ["OtherRunner", 8],
+    }
+
+    merged = merge_flashinfer_autotune_configs([rank0, rank1])
+    assert merged["_metadata"] == {"gpu": "H100", "ver": "0.7.7"}
+    assert merged["_records"] == {"a": [2.0], "b": [1.0], "shared": [0.5]}
+    assert merged["op_a"] == ["tactic_a", 2]
+    assert merged["op_b"] == ["tactic_b", 1]
+    # Rank 0 wins ties deterministically across both *Runner and *Backend
+    # classes, while distinct non-runner string elements ('mode_a'/'mode_b')
+    # are preserved without false deduplication.
+    assert merged["op_shared"] == ["rank0_winner", 0]
+    assert list(merged.keys()) == [
+        "_metadata",
+        "_records",
+        "('batch_mla', '_BatchMLAPagedAttentionCutlassBackend', ((16, 128),), ())",
+        "('custom_op', 'mode_a', ((16, 128),), ())",
+        "('custom_op', 'mode_b', ((16, 128),), ())",
+        "('fp8_gemm', 'CudnnFp8GemmRunner', ((16, 128, 512),), (torch.bfloat16,))",
+        "op_a",
+        "op_b",
+        "op_shared",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("has_v2", "installed_version", "expected"),
+    [
+        (False, "0.7.7", False),
+        (True, None, False),
+        (True, "0.7.5", False),
+        (True, "0.7.6.dev0", False),
+        (True, "0.7.6", True),
+        (True, "0.7.6.post1", True),
+        (True, "0.7.7", True),
+    ],
+)
+def test_has_flashinfer_rank_independent_autotune_version_gate(
+    monkeypatch, has_v2, installed_version, expected
+):
+    fi_utils.has_flashinfer_rank_independent_autotune.cache_clear()
+    monkeypatch.setattr(fi_utils, "has_flashinfer_autotune_v2", lambda: has_v2)
+    monkeypatch.setattr(fi_utils, "_installed_version", lambda _pkg: installed_version)
+    monkeypatch.setattr(fi_utils, "_get_submodule", lambda _name: None)
+    try:
+        assert fi_utils.has_flashinfer_rank_independent_autotune() is expected
+    finally:
+        fi_utils.has_flashinfer_rank_independent_autotune.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("world_size", "rank_independent", "peer_identity", "peer_shape", "expected"),
+    [
+        (1, True, ("0.7.7", (9, 0)), (4, 8), False),
+        (2, False, ("0.7.7", (9, 0)), (4, 8), False),
+        (2, True, ("0.7.7", (9, 0)), (4, 8), True),
+        (2, True, ("0.7.7", (10, 0)), (4, 8), False),
+        (2, True, ("0.7.7", (9, 0)), (3, 8), False),
+    ],
+)
+def test_can_shard_flashinfer_autotune_checks_version_identity_and_shapes(
+    monkeypatch, world_size, rank_independent, peer_identity, peer_shape, expected
+):
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        can_shard_flashinfer_autotune,
+    )
+
+    local_identity = ("0.7.7", (9, 0))
+    _autotune_identity(monkeypatch, local_identity)
+    monkeypatch.setattr(
+        fi_utils,
+        "has_flashinfer_rank_independent_autotune",
+        lambda: rank_independent,
+    )
+
+    local_model = torch.nn.Linear(8, 4, bias=False)
+    peer_model = torch.nn.Linear(8, peer_shape[0], bias=False)
+    runner = SimpleNamespace(get_model=lambda: local_model)
+    group = SimpleNamespace(world_size=world_size, cpu_group=object())
+
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        _model_param_shape_digest,
+    )
+
+    peer_sig = (peer_identity, _model_param_shape_digest(peer_model))
+
+    def fake_gather(out, obj, *, group):
+        out[:] = [obj, peer_sig][: len(out)]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_gather)
+    assert can_shard_flashinfer_autotune(runner, group) is expected
+
+
+def test_run_flashinfer_autotune_dummy_runs_shards_and_handles_small_buckets():
+    buckets = (1, 2)
+    seen_calls: list[tuple[int, dict[str, Any]]] = []
+
+    for rank in range(4):
+        runner = _make_runner([])
+        group = SimpleNamespace(rank_in_group=rank, world_size=4)
+        with (
+            patch(
+                "vllm.model_executor.warmup.kernel_warmup."
+                "_flashinfer_autotune_token_counts",
+                return_value=(2,),
+            ),
+            patch(
+                "vllm.utils.flashinfer.flashinfer_get_hybrid_num_tokens_buckets",
+                return_value=buckets,
+            ),
+            patch("vllm.utils.flashinfer.autotune") as mock_autotune,
+        ):
+            _run_flashinfer_autotune_dummy_runs(runner, shard_group=group)
+        assert runner._dummy_run.call_count == 1
+        seen_calls.append((rank, mock_autotune.call_args.kwargs))
+
+    assert all(kw["round_up"] is True and kw["tuning_buckets"] for _, kw in seen_calls)
+    assert sorted({b for _, kw in seen_calls for b in kw["tuning_buckets"]}) == [1, 2]
+    # Overflow ranks receive the smallest bucket rather than an empty tuple.
+    assert seen_calls[2][1]["tuning_buckets"] == (1,)
+    assert seen_calls[3][1]["tuning_buckets"] == (1,)
+
+
+@pytest.mark.parametrize(("pp", "tp"), [(1, 4), (2, 2)])
+def test_flashinfer_autotune_sharded_end_to_end_merge_and_warm_reload(
+    monkeypatch, tmp_path, pp, tp
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vllm.distributed import parallel_state
+
+    world_size = pp * tp
+    tls = threading.local()
+
+    class _SyncGroup:
+        def __init__(self, ranks: tuple[int, ...]) -> None:
+            self.ranks = ranks
+            self.world_size = len(ranks)
+            self._barrier = threading.Barrier(self.world_size, timeout=5.0)
+            self._gather_barrier = threading.Barrier(self.world_size, timeout=5.0)
+            self._gather_buf: list[Any] = [None] * self.world_size
+
+        def view(self, rank: int) -> Any:
+            parent = self
+            local_rank = self.ranks.index(rank)
+
+            class _View:
+                rank_in_group = local_rank
+                world_size = parent.world_size
+                cpu_group = parent
+
+                def barrier(self) -> None:
+                    parent._barrier.wait()
+
+                def gather(self, out: list[Any], obj: Any) -> None:
+                    parent._gather_buf[local_rank] = obj
+                    parent._gather_barrier.wait()
+                    out[:] = list(parent._gather_buf)
+                    parent._gather_barrier.wait()
+
+            return _View()
+
+    world_sync = _SyncGroup(tuple(range(world_size)))
+    tp_syncs = [_SyncGroup(tuple(range(s * tp, (s + 1) * tp))) for s in range(pp)]
+
+    class _FakeTuner:
+        def __init__(self) -> None:
+            self.data: dict[str, Any] = {}
+            self._dirty = False
+
+        def clear_cache(self) -> None:
+            self.data.clear()
+            self._dirty = False
+
+        def save_configs(self, path: str) -> None:
+            payload = {"_metadata": {"gpu": "H100"}, **self.data}
+            Path(path).write_text(json.dumps(payload, indent=2))
+
+        def load_configs(self, path: str) -> bool:
+            raw = json.loads(Path(path).read_text())
+            raw.pop("_metadata", None)
+            self.data = dict(raw)
+            # Simulate FlashInfer resetting _dirty on load_configs.
+            self._dirty = False
+            return True
+
+    tuners = {r: _FakeTuner() for r in range(world_size)}
+    active_groups: dict[int, list[Any]] = {r: [] for r in range(world_size)}
+    tuned_buckets_by_rank: dict[int, list[int]] = {r: [] for r in range(world_size)}
+    dummy_run_counts: dict[int, int] = {r: 0 for r in range(world_size)}
+    current_buckets: dict[int, tuple[int, ...]] = {}
+    current_tune_mode: dict[int, bool] = {}
+
+    @contextmanager
+    def fake_autotune(*, tune_mode: bool = True, tuning_buckets=None, **kwargs):
+        r = tls.rank
+        prev_mode = current_tune_mode.get(r, False)
+        prev_buckets = current_buckets.get(r, ())
+        current_tune_mode[r] = tune_mode
+        if tuning_buckets is not None:
+            current_buckets[r] = tuple(tuning_buckets)
+        try:
+            yield
+        finally:
+            current_tune_mode[r] = prev_mode
+            current_buckets[r] = prev_buckets
+
+    def fake_set_group(group: Any) -> None:
+        tls.autotune_group = group
+
+    def fake_all_gather(out: list[Any], obj: Any, *, group: Any) -> None:
+        rank = tls.rank
+        if group is world_sync:
+            world_sync.view(rank).gather(out, obj)
+        else:
+            tp_syncs[rank // tp].view(rank).gather(out, obj)
+
+    autotuner_mod = ModuleType("flashinfer.autotuner")
+    monkeypatch.setattr(
+        autotuner_mod,
+        "AutoTuner",
+        SimpleNamespace(get=lambda: tuners[tls.rank]),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        autotuner_mod,
+        "set_autotune_process_group",
+        fake_set_group,
+        raising=False,
+    )
+    monkeypatch.setitem(sys.modules, "flashinfer.autotuner", autotuner_mod)
+    _autotune_identity(monkeypatch, {"gpu": "H100", "ver": "0.7.7"})
+    monkeypatch.setattr(fi_utils, "has_flashinfer_autotune_v2", lambda: True)
+    monkeypatch.setattr(
+        fi_utils, "has_flashinfer_rank_independent_autotune", lambda: True
+    )
+    monkeypatch.setattr(fi_utils, "autotune", fake_autotune)
+    monkeypatch.setattr(
+        fi_utils,
+        "flashinfer_get_hybrid_num_tokens_buckets",
+        lambda _max_m: (1, 2, 4, 8, 16, 32, 64, 128),
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_world_group", lambda: world_sync.view(tls.rank)
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: tp_syncs[tls.rank // tp].view(tls.rank),
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_pp_group", lambda: SimpleNamespace(world_size=pp)
+    )
+    monkeypatch.setattr(parallel_state, "get_node_count", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather)
+    monkeypatch.setattr(
+        warmup,
+        "resolve_rank_flashinfer_autotune_file",
+        lambda _runner: tmp_path / f"autotune_dp0_rank{tls.rank}.json",
+    )
+    monkeypatch.setattr(warmup, "flashinfer_autotune_skip_ops", lambda _runner: None)
+    monkeypatch.setattr(
+        warmup, "_flashinfer_autotune_token_counts", lambda _runner: (128,)
+    )
+    monkeypatch.setattr(warmup, "replayssm_autotune_warmup", lambda _runner: None)
+    monkeypatch.setattr(warmup, "_autotune_kimi_k3_kda_qkvg", lambda _model: None)
+
+    def run_rank(rank: int) -> None:
+        tls.rank = rank
+        tls.autotune_group = None
+        stage = rank // tp
+        runner = _make_runner([])
+        runner.vllm_config.parallel_config.pipeline_parallel_size = pp
+
+        def dummy_run(**kwargs):
+            dummy_run_counts[rank] += 1
+            active_groups[rank].append(tls.autotune_group)
+            if current_tune_mode.get(rank):
+                for b in current_buckets.get(rank, ()):
+                    tuned_buckets_by_rank[rank].append(b)
+                    tuners[rank].data[f"stage{stage}_op_m{b}"] = [f"tactic_{b}", stage]
+                    tuners[rank]._dirty = True
+
+        runner._dummy_run.side_effect = dummy_run
+        flashinfer_autotune(runner)
+
+    # Cold run: sharded tuning + merge + save.
+    with ThreadPoolExecutor(max_workers=world_size) as pool:
+        list(pool.map(run_rank, range(world_size)))
+
+    expected_buckets = [1, 2, 4, 8, 16, 32, 64, 128]
+    for stage in range(pp):
+        stage_ranks = range(stage * tp, (stage + 1) * tp)
+        stage_tuned = [b for r in stage_ranks for b in tuned_buckets_by_rank[r]]
+        # Each bucket in the stage was tuned by exactly one rank.
+        assert sorted(stage_tuned) == expected_buckets
+        # Every rank disabled per-tactic all_reduce during sharded dummy runs.
+        assert all(active_groups[r] == [None] for r in stage_ranks)
+        # Every rank persisted an identical, complete merged config file.
+        saved_texts = [
+            (tmp_path / f"autotune_dp0_rank{r}.json").read_text() for r in stage_ranks
+        ]
+        assert len(set(saved_texts)) == 1
+        saved = json.loads(saved_texts[0])
+        assert {k for k in saved if k != "_metadata"} == {
+            f"stage{stage}_op_m{b}" for b in expected_buckets
+        }
+
+    # Warm restart: fresh tuners load merged per-rank files and skip dummy runs.
+    for r in range(world_size):
+        tuners[r] = _FakeTuner()
+        dummy_run_counts[r] = 0
+    with ThreadPoolExecutor(max_workers=world_size) as pool:
+        list(pool.map(run_rank, range(world_size)))
+    assert all(count == 0 for count in dummy_run_counts.values())
+    for r in range(world_size):
+        assert len(tuners[r].data) == len(expected_buckets)
+
+
+def test_merge_sharded_failure_clears_cache_and_dirty_flag(monkeypatch):
+    """A failed merge load must clear _dirty even if clear_cache does not."""
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        merge_sharded_flashinfer_autotune_configs,
+    )
+
+    class _StickyDirtyTuner:
+        def __init__(self) -> None:
+            self._dirty = True
+            self.cleared = False
+
+        def save_configs(self, path: str) -> None:
+            Path(path).write_text(json.dumps({"_metadata": {}, "op_a": ["R", 1]}))
+
+        def clear_cache(self) -> None:
+            self.cleared = True
+            # Intentionally leave _dirty=True to verify defensive reset.
+
+        def load_configs(self, _path: str) -> bool:
+            return True
+
+    tuner = _StickyDirtyTuner()
+    group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=object())
+
+    def fake_gather(out, obj, *, group):
+        if isinstance(obj, bool):
+            out[:] = [True, False]
+        else:
+            out[:] = [obj, obj]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_gather)
+    assert merge_sharded_flashinfer_autotune_configs(tuner, group) is False
+    assert tuner.cleared is True
+    assert tuner._dirty is False
