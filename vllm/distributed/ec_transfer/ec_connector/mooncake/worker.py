@@ -494,13 +494,6 @@ class ECMooncakeWorker:
         assert error is not None
         raise error
 
-    def _reserve_remote(self, spec: ECMooncakePushSpec) -> list[dict[str, Any]]:
-        """Reserve a destination on every shard of the consumer."""
-        result = self._reserve_remote_many([spec])[0]
-        if isinstance(result, Exception):
-            raise result
-        return result
-
     def _refresh_remote_reservations(
         self,
         spec: ECMooncakePushSpec,
