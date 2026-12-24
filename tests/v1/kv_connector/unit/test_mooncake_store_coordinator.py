@@ -279,6 +279,43 @@ def test_store_mask_full_attention_all_true():
     assert masks == (None,)
 
 
+def test_store_mask_sparse_swa_tail_uses_hash_boundary_with_partial_hash_hits():
+    """With partial hash hits enabled, sparse retention aligns SWA tails to
+    the hash boundary, like the local cache."""
+    groups = [
+        _group(["L0"], _full(32)),
+        _group(["L1"], _swa(16, 512)),
+        _group(["L2"], _mamba_align(32)),
+    ]
+    coord = _make_coord(
+        groups,
+        hash_block_size=16,
+        retention_interval=0,
+        enable_partial_hash_hits=True,
+    )
+    # The worker stores a 529-token prompt up to the 512-token checkpoint.
+    # The 512-token SWA window ending at 528 covers blocks 1..31 only.
+    masks = coord.store_mask(512, num_prompt_tokens=529)
+    assert masks[1][0] is False
+    assert all(masks[1][1:])
+
+
+def test_store_mask_dense_swa_tails_follow_hash_boundaries_with_partial_hash_hits():
+    """With partial hash hits enabled, dense retention keeps an SWA tail at
+    every hash boundary a hit can land on, like the local cache."""
+    groups = [
+        _group(["L0"], _full(32)),
+        _group(["L1"], _swa(16, 16)),
+        _group(["L2"], _mamba_align(32)),
+    ]
+    coord = _make_coord(groups, hash_block_size=16, enable_partial_hash_hits=True)
+    # The worker passes its lcm-aligned checkpoint length (64). Hits can land
+    # on the 16-token hash boundary inside it, so the local cache keeps every
+    # SWA block and the store must keep them too.
+    masks = coord.store_mask(64)
+    assert masks == (None, None, [False, False])
+
+
 def test_store_mask_zero_aligned_returns_empty_per_group():
     groups = [
         _group(["L0"], _full(16)),
