@@ -3041,6 +3041,8 @@ def _record_key_reports(manager: OffloadingManager) -> list[Any]:
 
 @pytest.mark.cpu_test
 def test_key_report_builds_no_keys_for_the_default_hook():
+    """The build count is the only observable of a lazy report: the lookup walk
+    builds the same keys anyway."""
     scheduler, _, status, _ = _make_connector_over(CPUOffloadingManager(num_chunks=4))
     with patch.object(
         state_module, "make_offload_key", wraps=make_offload_key

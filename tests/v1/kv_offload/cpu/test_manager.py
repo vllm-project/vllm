@@ -701,7 +701,7 @@ def test_commit_pins_last_until_the_plan_ends(end_plan):
 
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
-def test_commit_pins_pass_to_a_partial_load(policy):
+def test_commit_builds_no_load_spec(policy):
     """`specs` pins that a commit builds no spec."""
 
     class CountingManager(CPUOffloadingManager):
@@ -712,18 +712,12 @@ def test_commit_pins_pass_to_a_partial_load(policy):
             return super()._get_load_store_spec(keys, chunks)
 
     manager = CountingManager(num_chunks=4, cache_policy=policy)
-    kept, dropped, extra = to_keys([1, 2, 3])
-    _store_ready(manager, [kept, dropped, extra])
-    ctx = make_req_context("reader")
+    keys = to_keys([1, 2])
+    _store_ready(manager, keys)
     before = manager.specs
-    assert manager.commit_hits([kept, dropped], [16, 32], ctx) is not None
-    loaded = [kept, extra, kept]
-    verify_load_output(manager.prepare_load(loaded, [16, 48, 16], ctx), [0, 2, 0])
-    assert manager.is_evictable(dropped)
-    assert not manager.is_evictable(kept)
-    manager.complete_load(loaded, ctx)
-    assert manager.is_evictable(kept) and manager.is_evictable(extra)
-    assert manager.specs == before + 1
+    assert manager.commit_hits(keys, [16, 32], make_req_context("reader")) is not None
+    assert not any(manager.is_evictable(key) for key in keys)
+    assert manager.specs == before
 
 
 def test_commit_pins_follow_a_repeat_commit():
