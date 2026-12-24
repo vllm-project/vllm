@@ -37,7 +37,6 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
 )
-from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
 from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
 from vllm.utils.math_utils import cdiv
@@ -68,6 +67,7 @@ from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .ops.qsa_nvfp4 import qsa_store_nvfp4_cache
 from .qsa_indexer import QSAIndexer
+from .sequence_parallel import get_full_num_tokens, is_hc_sp_active, sp_gather
 
 
 class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
@@ -691,14 +691,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     ) -> torch.Tensor:
         """Under SP, `hidden_states` is this rank's token shard and the output is
         reduce-scattered back to a shard."""
-        hc_sp_active = model.is_hc_sp_active()
-        if not hc_sp_active:
-            qkv, _ = self.qkv_proj(hidden_states)
-        elif self.fuse_indexer_projection:
-            qkv = self.ag_gemm(hidden_states, model.get_full_num_tokens())
+        hc_sp_active = is_hc_sp_active()
+        if hc_sp_active and self.fuse_indexer_projection:
+            qkv = self.ag_gemm(hidden_states, get_full_num_tokens())
         else:
             # Both qkv_proj and indexer.index_qk_proj read hidden_states.
-            hidden_states = sp_all_gather(hidden_states)[: model.get_full_num_tokens()]
+            hidden_states = sp_gather(
+                hidden_states, hc_sp_active, get_full_num_tokens()
+            )
             qkv, _ = self.qkv_proj(hidden_states)
         if self.fuse_indexer_projection:
             qkv, projected_qk = qkv.split(

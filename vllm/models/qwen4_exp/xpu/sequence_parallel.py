@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""HC sequence parallelism (SP) for Qwen4Exp on XPU.
+
+SP is decided per batch: small batches keep the stream replicated. The model
+publishes the decision and the unpadded token count in the forward context.
+"""
+
+import torch
+
+from vllm import envs
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.forward_context import get_forward_context
+from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
+    sp_all_gather,
+    sp_reduce_scatter,
+    sp_shard,
+)
+
+from ..common.hyperconnection import (
+    is_hc_sequence_parallel_enabled as is_common_hc_sp_enabled,
+)
+
+
+def is_hc_sequence_parallel_enabled(vllm_config: VllmConfig) -> bool:
+    return (
+        is_common_hc_sp_enabled(vllm_config)
+        # LoRA wrappers bypass the projections the fused SP ops call directly.
+        and vllm_config.lora_config is None
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
+def get_hc_sp_min_tokens(vllm_config: VllmConfig) -> int:
+    # Keep SP off up to the largest graph capture size so captured graphs
+    # never see a sharded stream.
+    compilation_config = vllm_config.compilation_config
+    max_graph_tokens = (
+        compilation_config.max_cudagraph_capture_size or 0
+        if compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        else 0
+    )
+    return max(envs.VLLM_RESIDUAL_SP_MIN_TOKENS, max_graph_tokens + 1)
+
+
+def update_hc_sp_state(
+    always_active: bool, enabled: bool, full_num_tokens: int, min_tokens: int
+) -> bool:
+    active = always_active or is_sequence_parallel_active(
+        enabled, full_num_tokens, min_tokens
+    )
+    get_forward_context().additional_kwargs.update(
+        hc_sp_active=active, full_num_tokens=full_num_tokens
+    )
+    return active
+
+
+def is_hc_sp_active() -> bool:
+    return get_forward_context().additional_kwargs.get("hc_sp_active", False)
+
+
+def get_full_num_tokens() -> int:
+    return get_forward_context().additional_kwargs["full_num_tokens"]
+
+
+def sp_gather(x: torch.Tensor, active: bool, num_tokens: int) -> torch.Tensor:
+    return sp_all_gather(x)[:num_tokens] if active else x
+
+
+def sp_combine(x: torch.Tensor, is_partial: bool, active: bool) -> torch.Tensor:
+    """Combine per-rank outputs computed on full tokens.
+
+    Partial sums are reduced across TP ranks; complete outputs are kept as is.
+    Under SP the result is this rank's token shard.
+    """
+    if active:
+        return sp_reduce_scatter(x) if is_partial else sp_shard(x)
+    return tensor_model_parallel_all_reduce(x) if is_partial else x

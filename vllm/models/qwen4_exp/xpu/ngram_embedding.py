@@ -13,12 +13,7 @@ from transformers import Qwen4ExpTextConfig
 
 from vllm.config import get_current_vllm_config
 from vllm.device_allocator.alloc_conf import set_alloc_conf
-from vllm.distributed import (
-    get_engram_dp_group,
-    get_etp_group,
-    get_tp_group,
-    tensor_model_parallel_all_reduce,
-)
+from vllm.distributed import get_engram_dp_group, get_etp_group, get_tp_group
 from vllm.distributed.engram_pool import EngramTable, get_engram_pool
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
@@ -27,7 +22,6 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.utils import AutoWeightsLoader
-from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
 from vllm.utils.platform_utils import is_uva_available
@@ -47,6 +41,7 @@ from .host_staged_embedding import (
     Qwen4ExpPLEHostMemoryEmbedding,
     Qwen4ExpPLEHostStagedEmbedding,
 )
+from .sequence_parallel import is_hc_sp_active, sp_combine
 
 logger = init_logger(__name__)
 
@@ -646,21 +641,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             id_blocks.append(ids[request_indices, adjusted_columns])
         return torch.cat(id_blocks, dim=-1)
 
-    def _sp_shard_embeddings(
-        self, embeddings: torch.Tensor, sp_active: bool
-    ) -> torch.Tensor:
+    def _sp_shard_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
         """Shard embedding token rows, optionally reducing vocabulary contributions."""
         # Each embedding element has one vocabulary owner, including FP8 bytes.
         output_dtype = embeddings.dtype
         if is_fp8(embeddings):
             embeddings = embeddings.view(torch.int8)
-        if self.use_reduce_scatter:
-            if sp_active:
-                embeddings = sp_reduce_scatter(embeddings)
-            else:
-                embeddings = tensor_model_parallel_all_reduce(embeddings)
-        elif sp_active:
-            embeddings = sp_shard(embeddings)
+        embeddings = sp_combine(embeddings, self.use_reduce_scatter, is_hc_sp_active())
         return embeddings.view(output_dtype)
 
     def forward(
@@ -669,7 +656,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         input_ids: torch.Tensor,
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
-        sp_active: bool,
     ) -> torch.Tensor:
         """Return full embeddings or a token shard after combining vocabulary owners."""
         embedding = self.ngram_embedding
@@ -685,7 +671,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             embeddings = embedding(ngram_ids).flatten(-2)
         if not self.use_sequence_parallel:
             return embeddings
-        return self._sp_shard_embeddings(embeddings, sp_active)
+        return self._sp_shard_embeddings(embeddings)
 
     def start_prefetch(
         self,

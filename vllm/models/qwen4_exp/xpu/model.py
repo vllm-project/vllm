@@ -10,8 +10,8 @@ from torch import nn
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm import envs
-from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
+from vllm.config import VllmConfig
+from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
@@ -72,10 +72,8 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.models.common.ops.sequence_parallel import (
-    is_sequence_parallel_active,
     sp_all_gather,
     sp_padding_mask,
-    sp_reduce_scatter,
     sp_shard,
 )
 from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
@@ -88,9 +86,6 @@ from vllm.utils.torch_utils import aux_stream, current_stream
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from ..common.hyperconnection import (
-    is_hc_sequence_parallel_enabled as is_common_hc_sp_enabled,
-)
 from .hyperconnection import (
     BlockOutput,
     GatedResidual,
@@ -99,6 +94,15 @@ from .hyperconnection import (
 )
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+from .sequence_parallel import (
+    get_full_num_tokens,
+    get_hc_sp_min_tokens,
+    is_hc_sequence_parallel_enabled,
+    is_hc_sp_active,
+    sp_combine,
+    sp_gather,
+    update_hc_sp_state,
+)
 
 
 def without_modelopt_fp4(
@@ -175,46 +179,6 @@ _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
 )
 
 
-# The attention modules own their SP collectives: they gather a sharded input and
-# reduce-scatter the output. The model publishes whether SP is active for the
-# batch and the unpadded token count in the forward context.
-
-
-def is_hc_sequence_parallel_enabled(vllm_config: VllmConfig) -> bool:
-    return (
-        is_common_hc_sp_enabled(vllm_config)
-        # LoRA wrappers bypass the projections the fused SP ops call directly.
-        and vllm_config.lora_config is None
-        and not envs.VLLM_BATCH_INVARIANT
-    )
-
-
-def get_hc_sp_min_tokens(vllm_config: VllmConfig) -> int:
-    # Keep SP off up to the largest graph capture size so captured graphs
-    # never see a sharded stream.
-    compilation_config = vllm_config.compilation_config
-    max_graph_tokens = (
-        compilation_config.max_cudagraph_capture_size or 0
-        if compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-        else 0
-    )
-    return max(envs.VLLM_RESIDUAL_SP_MIN_TOKENS, max_graph_tokens + 1)
-
-
-def get_full_num_tokens() -> int:
-    return get_forward_context().additional_kwargs["full_num_tokens"]
-
-
-def is_hc_sp_active() -> bool:
-    return get_forward_context().additional_kwargs.get("hc_sp_active", False)
-
-
-def update_hc_sp_state(hc_sp_active: bool, full_num_tokens: int) -> None:
-    get_forward_context().additional_kwargs.update(
-        hc_sp_active=hc_sp_active, full_num_tokens=full_num_tokens
-    )
-
-
 class Qwen4ExpNextAttention(Qwen3NextAttention):
     """Full attention that, under SP, all-gathers its sharded input and
     reduce-scatters the output."""
@@ -248,9 +212,10 @@ class Qwen4ExpGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     def forward(  # type: ignore[override]
         self, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        if is_hc_sp_active():
-            # Gathered once: both in_proj_qkvz and in_proj_ba read the input.
-            hidden_states = sp_all_gather(hidden_states)[: get_full_num_tokens()]
+        # Gathered once: both in_proj_qkvz and in_proj_ba read the input.
+        hidden_states = sp_gather(
+            hidden_states, is_hc_sp_active(), get_full_num_tokens()
+        )
         return super().forward(hidden_states)
 
     def _output_projection(
@@ -496,23 +461,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
             # MoE consumes local tokens and returns complete local outputs.
             mlp_out = self.mlp(block_input, already_sequence_parallel=True)
         else:
-            # With HC-SP the MoE skips its final all-reduce so SP batches can
-            # reduce-scatter partial sums directly. Small batches run without
-            # SP and must all-reduce here. EP/all2all or a replicated shared
-            # expert already reduce inside the MoE.
+            # With HC-SP the MoE skips its final all-reduce and returns partial
+            # sums, unless EP/all2all or a replicated shared expert reduce inside.
             output_is_partial = self.mlp.experts.moe_config.skip_final_all_reduce
-            if is_hc_sp_active():
-                block_input = sp_all_gather(block_input)[: positions.shape[-1]]
-                mlp_out = self.mlp(block_input)
-                mlp_out = (
-                    sp_reduce_scatter(mlp_out)
-                    if output_is_partial
-                    else sp_shard(mlp_out)
-                )
-            else:
-                mlp_out = self.mlp(block_input)
-                if output_is_partial:
-                    mlp_out = tensor_model_parallel_all_reduce(mlp_out)
+            sp_active = is_hc_sp_active()
+            block_input = sp_gather(block_input, sp_active, positions.shape[-1])
+            mlp_out = sp_combine(self.mlp(block_input), output_is_partial, sp_active)
         return hidden_states, mlp_out, injection
 
 
@@ -712,10 +666,12 @@ class Qwen4ExpModel(nn.Module):
         deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         full_num_tokens = positions.shape[-1]
-        hc_sp_active = self.use_sequence_parallel or is_sequence_parallel_active(
-            self.use_hc_sequence_parallel, full_num_tokens, self.hc_sp_min_tokens
+        hc_sp_active = update_hc_sp_state(
+            self.use_sequence_parallel,
+            self.use_hc_sequence_parallel,
+            full_num_tokens,
+            self.hc_sp_min_tokens,
         )
-        update_hc_sp_state(hc_sp_active, full_num_tokens)
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
