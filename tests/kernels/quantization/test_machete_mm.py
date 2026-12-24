@@ -28,7 +28,9 @@ if not (current_platform.is_cuda() and current_platform.is_device_capability(90)
     pytest.skip("Machete requires SM90 (Hopper).", allow_module_level=True)
 
 CUDA_DEVICES = [
-    f"cuda:{i}" for i in range(1 if torch.accelerator.device_count() == 1 else 2)
+    f"cuda:{i}"
+    for i in range(min(torch.accelerator.device_count(), 2))
+    if current_platform.is_device_capability(90, device_id=i)
 ]
 
 MNK_SHAPES = [
