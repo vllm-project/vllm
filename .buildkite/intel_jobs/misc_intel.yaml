@@ -122,6 +122,32 @@ steps:
   commands:
     - pytest -v -s tests/v1/ec_connector/unit/test_ec_cpu_connector.py
 
+- label: ":intel: (BMG) EC CPU Connector NIXL P2P (2 GPUs)"
+  key: ec-cpu-connector-nixl-p2p-xpu-2-gpus
+  timeout_in_minutes: 30
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/config/ec_transfer.py
+    - vllm/distributed/ec_transfer/
+    - vllm/platforms/xpu.py
+    - vllm/utils/host_memory.py
+    - vllm/v1/core/encoder_cache_manager.py
+    - vllm/v1/core/sched/scheduler.py
+    - vllm/v1/worker/gpu/ec_connector.py
+    - vllm/v1/worker/gpu/mm/
+    - vllm/v1/worker/gpu/model_runner.py
+    - vllm/v1/worker/mm_encoder_model_runner.py
+    - vllm/v1/worker/xpu_model_runner.py
+    - examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py
+    - tests/v1/ec_connector/integration/test_nixl_failure.py
+  commands:
+    - pytest -v -s tests/v1/ec_connector/integration/test_nixl_failure.py
+
 - label: ":intel: (BMG) V1 Metrics + LM Eval"
   key: v1-metrics-lmeval-intel
   timeout_in_minutes: 60

@@ -66,6 +66,19 @@ class RecordingFSWorker(FSOffloadingWorker):
         ]
 
 
+def test_store_preserves_layers_with_different_page_sizes(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
+    worker = RecordingFSWorker(blocks_per_file=2)
+    ptrs = _make_device_ptrs(2, 2, 8192, (0,))
+    ptrs.sizes[2:] = 4096
+    worker.submit_store(1, ptrs, FSLoadStoreSpec(_keys(1)))
+
+    [(_, ops)] = worker.recorded
+    assert [op.file_offset for op in ops] == [0, 8192, 16384, 20480]
+
+
 def _make_device_ptrs(
     n_blocks: int,
     n_data_refs: int,
