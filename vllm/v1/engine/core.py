@@ -2319,6 +2319,11 @@ class EngineCoreProc(EngineCore):
                 if self.vllm_config.kv_transfer_config is not None
                 else []
             ),
+            ec_connector=(
+                self.vllm_config.ec_transfer_config.ec_connector
+                if self.vllm_config.ec_transfer_config is not None
+                else None
+            ),
             kv_cache_metrics=self.vllm_config.observability_config.kv_cache_metrics,
             kv_cache_groups=self._kv_cache_group_metadata(),
         )

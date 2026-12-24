@@ -41,7 +41,7 @@ use crate::protocol::output::{
 };
 use crate::protocol::request::{BlockHash, EngineCoreRequest, EngineCoreRequestType};
 use crate::protocol::sampling::EngineCoreSamplingParams;
-use crate::protocol::stats::{KvConnectorStats, SchedulerStats};
+use crate::protocol::stats::{EcConnectorStats, KvConnectorStats, SchedulerStats};
 use crate::protocol::task::{EngineTask, GenerationTask, PoolingTask};
 use crate::protocol::tensor::{WireArrayData, WireTensor};
 use crate::protocol::utility::{PauseMode, SleepLevel, UtilityOutput, UtilityResultEnvelope};
@@ -4091,6 +4091,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let kv_offload_stats_hex = lines.next().expect("missing kv offload stats fixture line");
     let hisparse_stats_hex = lines.next().expect("missing HiSparse stats fixture line");
     let hf3fs_stats_hex = lines.next().expect("missing HF3FS stats fixture line");
+    let ec_cpu_stats_hex = lines.next().expect("missing EC CPU stats fixture line");
     let inline_packed_logprobs_frames =
         lines.next().expect("missing inline packed logprobs fixture line");
     let multipart_packed_logprobs_frames =
@@ -4386,6 +4387,10 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         KvConnectorStats::Hf3fs(stats) if stats.num_failed_load == 2
     ));
 
+    let ec_cpu_stats: EcConnectorStats =
+        rmp_serde::from_slice(&hex::decode(ec_cpu_stats_hex).unwrap()).unwrap();
+    assert!(matches!(ec_cpu_stats, EcConnectorStats::Cpu(_)));
+
     let multi_connector_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(multi_connector_stats_hex).unwrap()).unwrap();
     let KvConnectorStats::Multi(multi_connector_stats) = multi_connector_stats else {
@@ -4418,6 +4423,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         0,
         &SchedulerStats {
             kv_connector_stats: Some(KvConnectorStats::Multi(multi_connector_stats)),
+            ec_connector_stats: Some(ec_cpu_stats),
             ..Default::default()
         },
     );
@@ -4477,6 +4483,14 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(
         rendered_metrics
             .contains("vllm:hf3fs_num_failed_load_total{model_name=\"test-model\",engine=\"0\"} 2")
+    );
+    assert!(rendered_metrics.contains(
+        "vllm:ec_cpu_save_time_seconds_total{model_name=\"test-model\",engine=\"0\"} 0.25"
+    ));
+    assert!(
+        rendered_metrics.contains(
+            "vllm:ec_cpu_save_size_bytes_count{model_name=\"test-model\",engine=\"0\"} 2"
+        )
     );
 
     let simple_cpu_offload_stats: KvConnectorStats =
@@ -4599,6 +4613,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("max_mm_embeds_per_request");
     legacy_ready.as_object_mut().unwrap().remove("device_type");
     legacy_ready.as_object_mut().unwrap().remove("kv_connectors");
+    legacy_ready.as_object_mut().unwrap().remove("ec_connector");
     legacy_ready.as_object_mut().unwrap().remove("kv_cache_metrics");
     legacy_ready.as_object_mut().unwrap().remove("supported_tasks");
     legacy_ready.as_object_mut().unwrap().remove("pooling_task");
@@ -4612,6 +4627,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(legacy_ready.max_mm_embeds_per_request.is_none());
     assert!(legacy_ready.device_type.is_none());
     assert!(legacy_ready.kv_connectors.is_empty());
+    assert!(legacy_ready.ec_connector.is_none());
     assert!(!legacy_ready.kv_cache_metrics);
     assert_eq!(legacy_ready.kv_cache_device(), "GPU");
     assert!(legacy_ready.supported_tasks.is_empty());
@@ -4636,6 +4652,10 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert_eq!(
         ready_response.kv_connectors,
         ["NixlConnector", "OffloadingConnector"]
+    );
+    assert_eq!(
+        ready_response.ec_connector.as_deref(),
+        Some("ECCPUConnector")
     );
     assert!(ready_response.kv_cache_metrics);
     assert_eq!(ready_response.kv_cache_device(), "CPU");

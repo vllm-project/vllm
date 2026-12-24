@@ -144,6 +144,7 @@ impl SchedulerStatsRecorder {
                 let ready = &engine.ready_response;
                 let config = SchedulerSeriesConfig {
                     kv_connectors: &ready.kv_connectors,
+                    ec_connector: ready.ec_connector.as_deref(),
                     kv_cache_metrics: ready.kv_cache_metrics,
                 };
                 let engine = engine.engine_id.engine_index()?;
@@ -246,6 +247,10 @@ impl SchedulerStatsRecorder {
         if let Some(kv_connector_stats) = &stats.kv_connector_stats {
             handles.kv_connector.record(kv_connector_stats);
         }
+
+        if let Some(ec_connector_stats) = &stats.ec_connector_stats {
+            handles.ec_connector.record(ec_connector_stats);
+        }
     }
 }
 
@@ -321,23 +326,25 @@ mod tests {
     }
 
     /// Each engine's ready response decides its startup series: the
-    /// configured connector's at zero, and `vllm:kv_block_*` only with
+    /// configured connectors' at zero, and `vllm:kv_block_*` only with
     /// `--kv-cache-metrics`.
     #[test]
     fn startup_series_follow_each_engine_ready_response() {
         let metrics = vllm_metrics::Metrics::new();
-        let engine = |index, kv_connectors: &[&str], kv_cache_metrics| ConnectedEngine {
+        let engine = |index, ready_response| ConnectedEngine {
             engine_id: EngineId::from_engine_index(index),
-            ready_response: EngineCoreReadyResponse {
-                kv_connectors: kv_connectors.iter().map(|name| name.to_string()).collect(),
-                kv_cache_metrics,
-                ..default_ready_response()
-            },
+            ready_response,
+        };
+        let configured = EngineCoreReadyResponse {
+            kv_connectors: vec!["NixlConnector".to_string()],
+            ec_connector: Some("ECCPUConnector".to_string()),
+            kv_cache_metrics: true,
+            ..default_ready_response()
         };
         SchedulerStatsRecorder::new(
             &metrics.scheduler,
             "model",
-            &[engine(0, &["NixlConnector"], true), engine(1, &[], false)],
+            &[engine(0, configured), engine(1, default_ready_response())],
         );
         let series = metrics
             .render()
@@ -345,12 +352,14 @@ mod tests {
             .lines()
             .filter(|line| {
                 line.starts_with("vllm:nixl_xfer_time_seconds_count")
+                    || line.starts_with("vllm:ec_cpu_save_size_bytes_count")
                     || line.starts_with("vllm:kv_block_lifetime_seconds_count")
             })
             .sorted()
             .join("\n");
 
         expect![[r#"
+            vllm:ec_cpu_save_size_bytes_count{model_name="model",engine="0"} 0
             vllm:kv_block_lifetime_seconds_count{model_name="model",engine="0"} 0
             vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 0"#]]
         .assert_eq(&series);

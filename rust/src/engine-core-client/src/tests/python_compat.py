@@ -597,6 +597,7 @@ class EngineCoreReadyResponse:
     max_mm_embeds_per_request: int | None = None
     device_type: str | None = None
     kv_connectors: list[str] = field(default_factory=list)
+    ec_connector: str | None = None
     kv_cache_metrics: bool = False
     supported_tasks: tuple[str, ...] = ()
     pooling_task: str | None = None
@@ -658,6 +659,7 @@ ready_response = EngineCoreReadyResponse(
     max_mm_embeds_per_request=16384,
     device_type="cpu",
     kv_connectors=["NixlConnector", "OffloadingConnector"],
+    ec_connector="ECCPUConnector",
     kv_cache_metrics=True,
 )
 
@@ -774,6 +776,19 @@ hf3fs_stats = {
     "num_failed_load": 2,
     "num_transfer_task": 5,
 }
+# `ECCPUConnectorStats.data`: metric types, and samples keyed by metric name.
+ec_cpu_stats = {
+    "types": {
+        "vllm:ec_cpu_save_bytes": "counter",
+        "vllm:ec_cpu_save_time_seconds": "counter",
+        "vllm:ec_cpu_save_size_bytes": "histogram",
+    },
+    "data": {
+        "vllm:ec_cpu_save_bytes": 12288,
+        "vllm:ec_cpu_save_time_seconds": 0.25,
+        "vllm:ec_cpu_save_size_bytes": [4096, 8192],
+    },
+}
 multi_connector_stats = {
     "NixlConnector": nixl_stats,
     "MooncakeConnector": mooncake_transfer_stats,
@@ -824,6 +839,7 @@ print(msgspec.msgpack.encode(simple_cpu_offload_stats).hex())
 print(msgspec.msgpack.encode(kv_offload_stats).hex())
 print(msgspec.msgpack.encode(hisparse_stats).hex())
 print(msgspec.msgpack.encode(hf3fs_stats).hex())
+print(msgspec.msgpack.encode(ec_cpu_stats).hex())
 print(
     " ".join(
         frame.hex() for frame in encode_output_frames(packed_logprobs_outputs_wire())

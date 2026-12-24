@@ -398,7 +398,7 @@ mod tests {
             0,
             SchedulerSeriesConfig {
                 kv_connectors: &kv_connectors,
-                kv_cache_metrics: false,
+                ..Default::default()
             },
         );
         let connector_series = metrics
@@ -461,7 +461,7 @@ mod tests {
             0,
             SchedulerSeriesConfig {
                 kv_connectors: &kv_connectors,
-                kv_cache_metrics: false,
+                ..Default::default()
             },
         );
         let failed_recvs = || {
