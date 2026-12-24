@@ -240,7 +240,7 @@ def test_minimax_reduce_rms_qk_rocm_aiter(
     not current_platform.is_cuda(),
     reason="CUDA required",
 )
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", [2, 4, 8, 16])
 @pytest.mark.parametrize("num_tokens", [1, 128, 333])
 @pytest.mark.parametrize(
     "hidden_dims",
@@ -261,6 +261,8 @@ def test_minimax_reduce_rms_qk(
     if num_gpus < world_size:
         pytest.skip(f"Need >= {world_size} GPUs, have {num_gpus}")
     hidden_q_full, hidden_k_full = hidden_dims
+    if world_size == 16:
+        hidden_k_full *= 2  # each of the 8 KV heads is held by two ranks
     port = str(get_open_port())
     spawn(
         _worker_forward_qk,

@@ -754,32 +754,35 @@ void minimax_reduce_rms_kernel_launcher_float4(
 
 template <int NRanks>
 void dispatch_dtype(MiniMaxReduceRMSParams const& params) {
-  // Use the optimized QK float4 kernel when:
-  //  - K input is present, AND
-  //  - the full (NRanks * per-rank) dimensions match the MiniMax M2 shape.
-  // Otherwise fall back to the scalar kernel.
-  bool use_float4 = (params.allreduce_in_k != nullptr) &&
-                    (params.hidden_dim * params.nranks == 6144) &&
-                    (params.hidden_dim_k * params.nranks == 1024);
+  // MiniMax M2 has 48 query and 8 KV heads of 128. 16 ranks hold each KV head
+  // twice.
+  constexpr int kOriginQDim = 6144;
+  constexpr int kOriginKDim = NRanks == 16 ? 2048 : 1024;
+  bool use_float4 = params.allreduce_in_k != nullptr;
+  // The scalar kernel only handles a contiguous Q, so it cannot be a fallback.
+  STD_TORCH_CHECK(!use_float4 || (params.hidden_dim * NRanks == kOriginQDim &&
+                                  params.hidden_dim_k * NRanks == kOriginKDim),
+                  "minimax_reduce_rms_op: unsupported QK dimensions");
 
   if (params.dtype == torch::headeronly::ScalarType::Half) {
     if (use_float4) {
-      minimax_reduce_rms_kernel_launcher_float4<half, NRanks, 6144, 1024>(
-          params);
+      minimax_reduce_rms_kernel_launcher_float4<half, NRanks, kOriginQDim,
+                                                kOriginKDim>(params);
     } else {
       minimax_reduce_rms_kernel_launcher<half, NRanks>(params);
     }
   } else if (params.dtype == torch::headeronly::ScalarType::BFloat16) {
     if (use_float4) {
-      minimax_reduce_rms_kernel_launcher_float4<__nv_bfloat16, NRanks, 6144,
-                                                1024>(params);
+      minimax_reduce_rms_kernel_launcher_float4<__nv_bfloat16, NRanks,
+                                                kOriginQDim, kOriginKDim>(
+          params);
     } else {
       minimax_reduce_rms_kernel_launcher<__nv_bfloat16, NRanks>(params);
     }
   } else if (params.dtype == torch::headeronly::ScalarType::Float) {
     if (use_float4) {
-      minimax_reduce_rms_kernel_launcher_float4<float, NRanks, 6144, 1024>(
-          params);
+      minimax_reduce_rms_kernel_launcher_float4<float, NRanks, kOriginQDim,
+                                                kOriginKDim>(params);
     } else {
       minimax_reduce_rms_kernel_launcher<float, NRanks>(params);
     }
