@@ -119,7 +119,6 @@ serde_repr = "0.1.20"
 serde_tuple = "1.1.3"
 serde_with = "3.21.0"
 serial_test = "3.2.0"
-sha2 = "0.10.9"
 smallvec = "1.15.1"
 socket2 = "0.6.3"
 strum = { version = "0.27.2", features = ["derive"] }
@@ -149,6 +148,7 @@ tonic-build = "0.14.6"
 tonic-health = "0.14.6"
 tonic-prost = "0.14.6"
 tonic-prost-build = "0.14.6"
+tonic-types = "0.14.6"
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.6.8", features = [
     "cors",

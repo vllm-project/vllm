@@ -66,6 +66,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
     scheduler as scheduler_module,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+    state as state_module,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
@@ -3048,6 +3051,19 @@ def _record_key_reports(manager: OffloadingManager) -> list[Any]:
 
 
 @pytest.mark.cpu_test
+def test_key_report_builds_no_keys_for_the_default_hook():
+    """The build count is the only observable of a lazy report: the lookup walk
+    builds the same keys anyway."""
+    scheduler, _, status, _ = _make_connector_over(CPUOffloadingManager(num_chunks=4))
+    with patch.object(
+        state_module, "make_offload_key", wraps=make_offload_key
+    ) as build:
+        scheduler._report_request_keys(status)
+    assert status.num_reported_hashes == 3
+    build.assert_not_called()
+
+
+@pytest.mark.cpu_test
 def test_gpu_hit_keys_are_reported_once_before_a_waiting_load():
     """The manager gets the keys of the GPU prefix, which the load leaves out,
     and committing the waiting plan again does not repeat any key."""
@@ -3066,7 +3082,9 @@ def test_gpu_hit_keys_are_reported_once_before_a_waiting_load():
         assert scheduler.get_num_new_matched_tokens(request, 16) == (None, False)
 
     assert events == [
-        [(b"h3", 0, 16), (b"h3", 1, 16), (b"h6", 0, 28), (b"h6", 1, 28)],
+        [(b"h3", 0, 16)],
+        [(b"h3", 1, 16)],
+        [(b"h6", 0, 28), (b"h6", 1, 28)],
         "commit",
         "commit",
     ]
@@ -3083,13 +3101,9 @@ def test_tail_that_ends_a_chunk_of_one_group_is_reported_once():
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
     assert events == [
-        [
-            (b"h7", 0, 32),
-            (b"h3", 1, 16),
-            (b"h7", 1, 32),
-            (b"h11", 1, 48),
-            (b"h11", 0, 48),
-        ]
+        [(b"h7", 0, 32)],
+        [(b"h3", 1, 16), (b"h7", 1, 32), (b"h11", 1, 48)],
+        [(b"h11", 0, 48)],
     ]
 
 
@@ -3108,14 +3122,19 @@ def test_streaming_turn_reports_new_and_rewritten_keys():
     request.block_hashes += [BlockHash(f"h{i}".encode()) for i in range(7, 11)]
     assert scheduler.get_num_new_matched_tokens(request, 0) == (44, True)
     assert events == [
-        [(b"h7", 0, 32), (b"h7", 1, 32), (b"h10", 0, 44), (b"h10", 1, 44)]
+        [(b"h7", 0, 32)],
+        [(b"h7", 1, 32)],
+        [(b"h10", 0, 44), (b"h10", 1, 44)],
     ]
     events.clear()
 
     request.block_hashes[3:] = [BlockHash(f"new{i}".encode()) for i in range(3, 11)]
     assert scheduler.get_num_new_matched_tokens(request, 0) == (44, True)
-    chunks = [(b"new3", 0, 16), (b"new7", 0, 32), (b"new3", 1, 16), (b"new7", 1, 32)]
-    assert events == [[*chunks, (b"new10", 0, 44), (b"new10", 1, 44)]]
+    assert events == [
+        [(b"new3", 0, 16), (b"new7", 0, 32)],
+        [(b"new3", 1, 16), (b"new7", 1, 32)],
+        [(b"new10", 0, 44), (b"new10", 1, 44)],
+    ]
     events.clear()
 
     # A rewrite can also leave fewer hashes than were reported.
@@ -3124,7 +3143,9 @@ def test_streaming_turn_reports_new_and_rewritten_keys():
     request.block_hashes[3:] = [BlockHash(f"cut{i}".encode()) for i in range(3, 7)]
     assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
     assert events == [
-        [(b"cut3", 0, 16), (b"cut3", 1, 16), (b"cut6", 0, 28), (b"cut6", 1, 28)]
+        [(b"cut3", 0, 16)],
+        [(b"cut3", 1, 16)],
+        [(b"cut6", 0, 28), (b"cut6", 1, 28)],
     ]
 
 
@@ -4124,7 +4145,9 @@ def test_handoff_reports_the_partial_tail_before_storing_it():
     )
     assert len(_partial_tail_store_jobs(scheduler, output)) == 1
     assert events == [
-        [(b"h3", 0, 16), (b"h3", 1, 16), (b"h6", 0, 28), (b"h6", 1, 28)],
+        [(b"h3", 0, 16)],
+        [(b"h3", 1, 16)],
+        [(b"h6", 0, 28), (b"h6", 1, 28)],
         "store",
     ]
 
