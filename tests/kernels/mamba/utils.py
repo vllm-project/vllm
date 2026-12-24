@@ -192,7 +192,9 @@ def selective_state_update_replayssm_output_only_ref(
         C_heads_b = C_heads[b]
 
         if is_flush:
-            B_scaled = (B_heads.float() * scale[:, :, None]).to(B_heads.dtype)
+            B_scaled = B_heads.float() * scale[:, :, None]
+            if state.dtype != torch.float32 or B_heads.dtype != torch.bfloat16:
+                B_scaled = B_scaled.to(B_heads.dtype)
             delta = torch.einsum("hdk,hkn->hdn", x_all.float(), B_scaled.float())
             state_new = state[b].float() * total_decay[:, None, None] + delta
             state[b].copy_(state_new.to(state.dtype))

@@ -10,9 +10,7 @@ recurrence.
 
 For every step we assert, against trusted oracles driven one token at a time:
 
-  * the ReplaySSM output matches its pure-PyTorch reference, which models the
-    kernel's exact arithmetic (including its bf16 reconstruction), at every
-    precision,
+  * the ReplaySSM output matches its pure-PyTorch reference at every precision,
   * when the state is fp32, the output also matches the baseline decode kernel
     (`selective_state_update`); at bf16 state the baseline legitimately
     differs -- it downcasts the fp32 state to bf16 every step, while ReplaySSM
@@ -228,9 +226,7 @@ def _run_standard_decode(
             max_cache_len=max_cache_len,
         )
 
-        # The reference models the kernel's exact arithmetic (including its bf16
-        # reconstruction), so the kernel must match it tightly at every
-        # precision. At fp32 this also flags any TF32 reconstruction drift.
+        # At fp32 this also flags any TF32 reconstruction drift.
         torch.testing.assert_close(out_cached, out_ref, rtol=rtol, atol=atol)
         # When the STATE is fp32 the baseline decode kernel is a valid oracle (it
         # does not downcast the state per step), so ReplaySSM must match it. At
@@ -257,11 +253,15 @@ def _run_standard_decode(
                 state_cached[is_flush], state_ref[is_flush], rtol=rtol, atol=atol
             )
             if state_dtype == torch.float32:
+                # Check the FP32 checkpoint independently of BF16 output rounding.
+                state_rtol, state_atol = _tolerances(
+                    torch.float32 if act_dtype == torch.bfloat16 else act_dtype
+                )
                 torch.testing.assert_close(
                     state_cached[is_flush],
                     state_baseline[is_flush],
-                    rtol=rtol,
-                    atol=atol,
+                    rtol=state_rtol,
+                    atol=state_atol,
                 )
 
         write_pos = torch.where(is_flush, torch.zeros_like(write_pos), write_pos + 1)
