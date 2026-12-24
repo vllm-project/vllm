@@ -880,7 +880,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         pending.copy_slices = []
         for i, request_id in enumerate(pending.request_ids):
             run = pending.runs[request_id]
-            if run.closed:
+            if run.closed or run.window_start == run.window_end:
                 continue
             start, end = pending.query_start_loc[i : i + 2]
             token_start = int(pending.token_starts[i])

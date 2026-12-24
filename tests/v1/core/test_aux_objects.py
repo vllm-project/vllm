@@ -227,6 +227,14 @@ class _Engine:
                 np.concatenate(rows)
             )
             pending = self.worker.prepare_output(_input_batch(ids, starts, counts))
+            for i, req_id in enumerate(ids):
+                window = scheduled[req_id].sampling_params.aux_output_range
+                if window is None or window[0] == window[1]:
+                    assert pending.copy_slices is not None
+                    lo, hi = pending.query_start_loc[i : i + 2]
+                    assert all(
+                        s.stop <= lo or s.start >= hi for s in pending.copy_slices
+                    )
         self._in_flight[id(out)] = (pending, scheduled)
         return out
 
@@ -783,6 +791,7 @@ def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expect
         ("job", True, "user", [], False, None),
         ("job", True, None, [], False, None),
         (None, True, "user", [], False, None),
+        (None, False, "user", [], False, None),
         ("job", False, "user", [], False, None),
         ("job", True, "user", ["END"], False, "stop strings"),
         ("job", True, None, [], True, "streaming input"),
@@ -791,13 +800,15 @@ def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expect
         "objects",
         "objects-without-cache-salt",
         "inline",
+        "default-disabled",
         "aux-disabled",
         "stop-strings",
         "streaming-input",
     ],
 )
+@pytest.mark.parametrize("window", [(0, None), (10, 20), None])
 def test_engine_core_checks_and_salts_object_requests(
-    key_prefix, enabled, cache_salt, stop, resumable, error
+    key_prefix, enabled, cache_salt, stop, resumable, error, window
 ):
     # The engine core folds the salt of every request on an objects engine,
     # including one whose frontend hashed the prompt with the client's salt.
@@ -813,7 +824,7 @@ def test_engine_core_checks_and_salts_object_requests(
     core.mm_receiver_cache = None
     core.request_block_hasher = get_request_block_hasher(_BLOCK, sha256)
     core.prefix_hash_config = PrefixHashConfig("sha256", _BLOCK, b"")
-    params = SamplingParams(max_tokens=1)
+    params = SamplingParams(max_tokens=1, aux_output_range=window)
     params.stop = stop
     frontend_hashes = [b"frontend"] * 2
     request = EngineCoreRequest(
@@ -829,6 +840,10 @@ def test_engine_core_checks_and_salts_object_requests(
         resumable=resumable,
         block_hashes=frontend_hashes,
     )
+    if window != (0, None) and (key_prefix is None or not enabled):
+        with pytest.raises(VLLMValidationError, match="aux_output_range requires"):
+            core.preprocess_add_request(request)
+        return
     if error is not None:
         with pytest.raises(VLLMValidationError, match=error) as exc_info:
             core.preprocess_add_request(request)
@@ -838,7 +853,9 @@ def test_engine_core_checks_and_salts_object_requests(
     if key_prefix is None or not enabled:
         assert req.cache_salt == cache_salt and req.block_hashes == frontend_hashes
         return
-    (expected,) = _requests(["r"], 40, 1, cache_salt=cache_salt)
+    (expected,) = _requests(
+        ["r"], 40, 1, cache_salt=cache_salt, aux_output_range=window
+    )
     assert req.cache_salt == expected.cache_salt
     assert client_cache_salt(req.cache_salt) == cache_salt
     assert req.block_hashes == expected.block_hashes
@@ -899,7 +916,7 @@ def test_abort_outputs_carry_listings_per_client():
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize(
-    "window", [None, (0, 0), (7, 19), (39, 43), (100, None), (7, None)]
+    "window", [None, (0, 0), (10, 10), (7, 19), (39, 43), (100, None), (7, None)]
 )
 def test_request_window_lists_only_selected_positions(async_scheduling, window):
     """Chunked prefill and decode return only the request's absolute window."""

@@ -123,6 +123,9 @@ The default `(0, None)` preserves shared-object delivery and
 `None` or an empty range such as `(0, 0)` opts out. A request that ends before
 its window returns an empty `aux_objects` listing. Windows apply to all enabled
 fields together, including hidden states, routed experts and top-k logprobs.
+Non-default ranges, including `None`, require enabled object-store delivery;
+they are rejected when auxiliary outputs are disabled or routed experts use
+inline delivery.
 Use the existing `read_aux_fields(_batch)` APIs to read the listed objects;
 no hidden-state tensors are attached to generation responses.
 
