@@ -12,6 +12,10 @@ from tests.conftest import VideoTestAssets
 from tests.multimodal.media.test_audio import _wav_without_decoder
 from tests.utils import ROCM_EXTRA_ARGS, RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "does not support --trust-request-mm-kwargs"
+)
+
 MODEL_NAME = "Qwen/Qwen2.5-Omni-3B"
 
 

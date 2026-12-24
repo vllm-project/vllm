@@ -233,6 +233,7 @@ pub(super) fn prepare_chat_request(
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: request.return_prompt_text.unwrap_or(false),
         attach_logprobs_to_blocks: false,
+        label_commentary: false,
     };
 
     Ok(PreparedRequest {
@@ -293,7 +294,7 @@ fn extract_last_assistant_content(messages: &[VllmChatMessage]) -> Option<String
     let text = content
         .iter()
         .filter_map(|block| match block {
-            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -324,10 +325,24 @@ fn assistant_content(
 /// Lower one OpenAI chat message into the `vllm-chat` message shape.
 pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, ApiError> {
     match message {
-        ChatMessage::System { content, .. } => {
-            let mut content = convert_content(content)?;
+        ChatMessage::System {
+            content,
+            tools,
+            name: _,
+        } => {
+            let mut content = match content {
+                Some(content) => convert_content(content)?,
+                None => ChatContent::Text(String::new()),
+            };
             strip_system_billing_headers(&mut content);
-            Ok(VllmChatMessage::system(content))
+            Ok(match convert_message_tools(tools)? {
+                Some(tools) => VllmChatMessage::tool_declaration_with_text(
+                    tools,
+                    OperatorRole::System,
+                    content,
+                ),
+                None => VllmChatMessage::system(content),
+            })
         }
         ChatMessage::User { content, .. } => Ok(VllmChatMessage::user(convert_content(content)?)),
         ChatMessage::Assistant {
@@ -421,12 +436,12 @@ fn convert_assistant_text_blocks(
     content: MessageContent,
 ) -> Result<Vec<AssistantContentBlock>, ApiError> {
     match content {
-        MessageContent::Text(text) => Ok(vec![AssistantContentBlock::Text { text }]),
+        MessageContent::Text(text) => Ok(vec![AssistantContentBlock::Text { text, phase: None }]),
         MessageContent::Parts(parts) => parts
             .into_iter()
             .map(|part| match part {
                 ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
-                    Ok(AssistantContentBlock::Text { text })
+                    Ok(AssistantContentBlock::Text { text, phase: None })
                 }
                 _ => bail_invalid_request!(
                     "Only text content parts are supported for assistant messages."
@@ -1343,6 +1358,104 @@ mod tests {
         );
     }
 
+    /// A system message that declares tools is a tool declaration, as a
+    /// developer message that does is. Its text keeps the system role, and
+    /// absent, null or empty `content` is no text.
+    #[test]
+    fn prepare_chat_request_lowers_system_tools_to_tool_declaration() {
+        let prepare = |role: &str, content: Option<Value>| {
+            let mut declaration = json!({
+                "role": role,
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": "lookup", "parameters": {"type": "object"}},
+                }],
+            });
+            if let Some(content) = content {
+                declaration["content"] = content;
+            }
+            let request: ChatCompletionRequest = serde_json::from_value(json!({
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    declaration,
+                ],
+                "tool_choice": "required",
+            }))
+            .expect("parse request");
+            prepare_chat_request(
+                request,
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+            )
+            .expect("request is valid")
+            .chat_request
+        };
+
+        let tools = || {
+            vec![VllmChatTool {
+                name: "lookup".to_string(),
+                description: None,
+                parameters: json!({"type": "object"}),
+                strict: None,
+                defer_loading: None,
+            }]
+        };
+        let declared = prepare("developer", Some(json!("")));
+        assert_eq!(
+            declared.messages[1],
+            VllmChatMessage::tool_declaration(tools())
+        );
+        // The declared tool is callable without request-level `tools`.
+        assert_eq!(declared.tool_choice(), &ChatToolChoice::Required);
+        for content in [None, Some(Value::Null), Some(json!(""))] {
+            assert_eq!(prepare("system", content.clone()), declared, "{content:?}");
+        }
+        for (role, text_role) in [
+            ("system", OperatorRole::System),
+            ("developer", OperatorRole::Developer),
+        ] {
+            assert_eq!(
+                prepare(role, Some(json!("policy"))).messages[1],
+                VllmChatMessage::tool_declaration_with_text(tools(), text_role, "policy")
+            );
+        }
+
+        // Kimi K3 renders the declaration where the message stands.
+        let tokenizer = Arc::new(TestTokenizer::new());
+        let prompt =
+            KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), KimiK3Variant::K3)
+                .render(&prepare("system", None))
+                .expect("Kimi K3 rendering succeeds")
+                .prompt;
+        let Prompt::TokenIds(prompt_token_ids) = prompt else {
+            panic!("Kimi K3 renders token IDs");
+        };
+        expect![[r#"
+            <|open|>message role="system" type="thinking-effort"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.
+            Now the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role="user"<|sep|>hello<|close|>message<|sep|><|end_of_msg|><|open|>message role="system" type="tool-declare"<|sep|>## New Tools Available
+            The system dynamically extends the toolset via lazy-loading.
+            You have access to all existing and extended tools.
+            Here are the specs for the extended tools.
+
+            ```json
+            [{"function":{"name":"lookup","parameters":{"type":"object"}},"type":"function"}]
+            ```<|close|>message<|sep|><|end_of_msg|><|open|>message role="system" type="tool-choice"<|sep|>The system is invoked with `tool_choice=required`.
+            You MUST call tools in the next message.<|close|>message<|sep|><|end_of_msg|><|open|>message role="assistant"<|sep|><|open|>think<|sep|>"#]].assert_eq(&tokenizer.decode(&prompt_token_ids, false).unwrap());
+    }
+
+    #[test]
+    fn chat_http_system_message_requires_content_without_tools() {
+        for message in [
+            json!({"role": "system"}),
+            json!({"role": "system", "content": null}),
+            json!({"role": "system", "tools": []}),
+        ] {
+            let error = serde_json::from_value::<ChatMessage>(message).unwrap_err();
+            expect!["a system message requires `content` unless it declares `tools`"]
+                .assert_eq(&error.to_report_string());
+        }
+    }
+
     #[test]
     fn chat_http_message_keeps_standard_role_errors() {
         let error = serde_json::from_value::<ChatMessage>(json!({
@@ -1562,6 +1675,7 @@ mod tests {
             prepared.chat_request.messages[1],
             VllmChatMessage::assistant_blocks(vec![AssistantContentBlock::Text {
                 text: "I can't help with that.".to_string(),
+                phase: None,
             }])
         );
         assert_eq!(
@@ -1721,6 +1835,7 @@ mod tests {
                 },
                 AssistantContentBlock::Text {
                     text: "answer".to_string(),
+                    phase: None,
                 },
             ])]
         );
@@ -1758,6 +1873,7 @@ mod tests {
                     },
                     AssistantContentBlock::Text {
                         text: "answer".to_string(),
+                        phase: None,
                     },
                 ])]
             );

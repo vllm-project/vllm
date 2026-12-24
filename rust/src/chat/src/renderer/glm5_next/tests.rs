@@ -261,6 +261,7 @@ fn empty_explicit_reasoning_suppresses_embedded_tag_parsing() {
             },
             AssistantContentBlock::Text {
                 text: "<think>literal</think>answer".into(),
+                phase: None,
             },
         ])],
         ..ChatRequest::for_test()
@@ -283,6 +284,7 @@ fn continue_final_message_matches_existing_hf_renderer() {
             },
             AssistantContentBlock::Text {
                 text: "partial".into(),
+                phase: None,
             },
             AssistantContentBlock::ToolCall(AssistantToolCall {
                 id: "call_0".into(),

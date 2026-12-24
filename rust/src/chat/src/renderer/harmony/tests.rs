@@ -16,7 +16,7 @@ use super::HarmonyChatRenderer;
 use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::error::{Error, ErrorKind};
-use crate::event::{AssistantContentBlock, AssistantToolCall};
+use crate::event::{AssistantContentBlock, AssistantToolCall, Phase};
 use crate::renderer::test_utils::{
     FixtureFile, FixtureRequestOptions, fixture_chat_request, tool_declaration_request,
     tool_search_request,
@@ -338,6 +338,79 @@ fn rejects_continue_final_assistant() {
 
     expect!["Harmony renderer does not support continue_final_message"]
         .assert_eq(&error.to_report_string());
+}
+
+#[test]
+fn writes_text_to_the_channel_its_phase_names() {
+    // One message that holds both phases: each text goes to its own channel,
+    // and the `final` answer drops the message's analysis.
+    let text = |text: &str, phase| AssistantContentBlock::Text {
+        text: text.to_string(),
+        phase: Some(phase),
+    };
+    let request = ChatRequest {
+        messages: vec![
+            ChatMessage::user("Weather?"),
+            ChatMessage::assistant_blocks(vec![
+                text("Checking.", Phase::Commentary),
+                AssistantContentBlock::Reasoning {
+                    text: "Dropped.".to_string(),
+                },
+                text("Sunny.", Phase::FinalAnswer),
+            ]),
+            ChatMessage::user("Thanks."),
+        ],
+        ..ChatRequest::for_test()
+    };
+
+    let rendered = render_prompt_text(&request);
+    let (_, conversation) = rendered.split_once("<|start|>user").unwrap();
+    expect!["<|message|>Weather?<|end|><|start|>assistant<|channel|>commentary<|message|>Checking.<|end|><|start|>assistant<|channel|>final<|message|>Sunny.<|end|><|start|>user<|message|>Thanks.<|end|><|start|>assistant"].assert_eq(conversation);
+}
+
+/// Python writes the commentary of a tool-call turn before its reasoning.
+#[test]
+fn writes_assistant_blocks_in_their_order() {
+    let reasoning = |text: &str| AssistantContentBlock::Reasoning {
+        text: text.to_string(),
+    };
+    let text = |text: &str| AssistantContentBlock::Text {
+        text: text.to_string(),
+        phase: None,
+    };
+    let call = |id: &str| {
+        AssistantContentBlock::ToolCall(AssistantToolCall {
+            id: id.to_string(),
+            name: "f".to_string(),
+            arguments: "{}".to_string(),
+        })
+    };
+    let request = ChatRequest {
+        messages: vec![
+            ChatMessage::user("Weather?"),
+            ChatMessage::assistant_blocks(vec![
+                reasoning("Look it up."),
+                text("Checking"),
+                text(" now."),
+                call("call_1"),
+                reasoning("Once more."),
+                call("call_2"),
+            ]),
+        ],
+        ..ChatRequest::for_test()
+    };
+
+    let rendered = render_prompt_text(&request);
+    let (_, conversation) = rendered.split_once("<|start|>user").unwrap();
+    expect![[r#"
+        <|message|>Weather?<|end|>
+        <|start|>assistant<|channel|>analysis<|message|>Look it up.<|end|>
+        <|start|>assistant<|channel|>commentary<|message|>Checking now.<|end|>
+        <|start|>assistant to=functions.f<|channel|>commentary json<|message|>{}<|call|>
+        <|start|>assistant<|channel|>analysis<|message|>Once more.<|end|>
+        <|start|>assistant to=functions.f<|channel|>commentary json<|message|>{}<|call|>
+        <|start|>assistant"#]]
+    .assert_eq(&conversation.replace("<|start|>", "\n<|start|>"));
 }
 
 #[test]
