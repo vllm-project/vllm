@@ -321,24 +321,35 @@ def test_eagle3_mm(vllm_runner: type[VllmRunner], tmp_path) -> None:
 @create_new_process_for_each_test("spawn")
 @override_parallel_groups(SingleRankGroup())
 def test_aux_hidden_states_average_residual_streams():
-    class MultiStreamLayer(nn.Module):
-        def forward(self, hidden_states, **kwargs):
-            return torch.stack((hidden_states, hidden_states + 2), dim=2)
+    class Decoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([nn.ReLU()])
+
+        def forward(self, inputs_embeds, **kwargs):
+            hidden_states = self.layers[0](inputs_embeds)
+            hidden_states.add_(1)  # Simulate a later fused layer.
+            return (hidden_states,)
 
     config = create_test_vllm_config(
         model_config_kwargs={"model_impl": "transformers", "enforce_eager": True}
     )
     with set_current_vllm_config(config):
         model = Base(vllm_config=config)
-        model.model.layers = nn.ModuleList([MultiStreamLayer()])
+        model.model = Decoder()
         model.set_aux_hidden_state_layers((0, 1))
 
-        inputs = torch.arange(3 * model.config.hidden_size, dtype=torch.float32)
-        inputs = inputs.view(3, -1)
-        _, (plain, averaged) = model(None, torch.arange(3), inputs_embeds=inputs)
-
-    torch.testing.assert_close(plain, inputs, rtol=0, atol=0)
-    torch.testing.assert_close(averaged, inputs + 1, rtol=0, atol=0)
+        values = torch.arange(-30, 30, dtype=torch.float32).view(3, 4, 5)
+        for count in (1, 2, 4):
+            streams = values[:, :count]
+            inputs = streams.squeeze(1)  # Ordinary decoders have no stream dimension.
+            main, (before, after) = model(
+                None, torch.arange(3), inputs_embeds=inputs[None]
+            )
+            torch.testing.assert_close(main, inputs.relu() + 1, rtol=0, atol=0)
+            torch.testing.assert_close(before, streams.mean(dim=1), rtol=0, atol=0)
+            expected = streams.relu().mean(dim=1)
+            torch.testing.assert_close(after, expected, rtol=0, atol=0)
 
 
 def test_infer_dynamic_arg_dims():
