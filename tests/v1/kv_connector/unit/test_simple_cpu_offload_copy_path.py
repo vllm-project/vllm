@@ -4,16 +4,18 @@
 
 Copies run on a background thread. A raise there used to end the thread, so
 every later copy silently never completed. Each failure is recorded instead: a
-failed load reports its GPU block ids to the engine as invalid so the request
-is recomputed, and a failed store is reported to the manager so the transfer is
-dropped instead of being cached.
+failed load is reported as failed recving so the request is recomputed, and a
+failed store is reported to the manager so the transfer is dropped instead of
+being cached.
 """
 
 import queue
 import threading
 import time
+from types import SimpleNamespace
 
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.simple_kv_offload import copy_backend as cb
 from vllm.v1.simple_kv_offload.manager import (
@@ -58,13 +60,13 @@ class _FailedEvent:
         return True
 
 
-def test_a_failure_through_the_backends_own_queues_is_reported(monkeypatch):
+def test_a_failure_through_the_backend_is_reported(monkeypatch):
     """`init()` must wire the copy loop to the reporting the worker reads.
 
-    Both copy kinds go through the backend's own queues and its own thread, so
-    a loop started with a private failure object -- one no caller ever drains
-    -- cannot pass: the GPU block ids and the store event index must come back
-    out of the public accessors, and shutdown must stop the thread.
+    Both copy kinds go through the backend's own thread, so a loop started with
+    a private failure object -- one no caller ever drains -- cannot pass: the
+    GPU block ids and the store event index must come back out of the public
+    accessors, and shutdown must stop the thread.
     """
 
     def boom(src_blocks, dst_blocks, params):
@@ -138,60 +140,38 @@ def test_a_failure_after_a_poll_is_still_reported():
 
 
 def test_the_shutdown_sentinel_ends_the_copy_loop(monkeypatch):
-    """A None sentinel must stop the loop, not spin on it.
+    """`shutdown()` must end the copy thread before anything else is copied.
 
-    `while item is None:` treated the sentinel as "nothing dequeued yet", so
-    the loop never exited and every shutdown waited out its join timeout. The
-    thread's own exception is captured so a crash cannot pass this test.
+    A sentinel the loop treated as "nothing dequeued yet" left it spinning, so
+    every shutdown waited out its join timeout. The thread must exit on the
+    sentinel and never pick up an item queued behind it.
     """
+    copied: list[list[int]] = []
+
+    def copy_blocks(src_blocks, dst_blocks, params):
+        copied.append(list(dst_blocks))
+
+    monkeypatch.setattr(cb, "copy_blocks", copy_blocks)
+    monkeypatch.setattr(cb, "build_params", lambda *args, **kwargs: object())
     monkeypatch.setattr(cb.current_platform, "set_device", lambda device: None)
-    load_queue: queue.SimpleQueue = queue.SimpleQueue()
-    store_queue: queue.SimpleQueue = queue.SimpleQueue()
-    caught: list[BaseException] = []
+    monkeypatch.setattr(
+        cb.torch, "Event", lambda: SimpleNamespace(record=lambda stream: None)
+    )
 
-    def run() -> None:
-        try:
-            cb.DmaCopyBackend._copy_loop(
-                load_queue, store_queue, "cpu", None, None, cb.CopyFailures()
-            )
-        except BaseException as exc:  # noqa: BLE001 - surfaced below
-            caught.append(exc)
+    backend = cb.DmaCopyBackend()
+    backend.init({}, {}, "cpu", None, None)
+    events: list = []
+    backend.launch_copy([1], [11], is_store=False, event_idx=0, events_list=events)
+    backend.shutdown()
 
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    # `shutdown()` sends one sentinel per queue; draining must not pop the
-    # second one and try to unpack it.
-    load_queue.put(None)
-    store_queue.put(None)
-    thread.join(timeout=2.0)
+    assert backend._thread is not None
+    assert not backend._thread.is_alive()
+    assert copied == [[11]]
 
-    assert not caught, caught
-    assert not thread.is_alive()
-
-
-def test_the_shutdown_handles_a_sentinel_on_both_queues(monkeypatch):
-    """Both queues get a sentinel; the drain path must not unpack the second."""
-    monkeypatch.setattr(cb.current_platform, "set_device", lambda device: None)
-    load_queue: queue.SimpleQueue = queue.SimpleQueue()
-    store_queue: queue.SimpleQueue = queue.SimpleQueue()
-    caught: list[BaseException] = []
-
-    def run() -> None:
-        try:
-            cb.DmaCopyBackend._copy_loop(
-                load_queue, store_queue, "cpu", None, None, cb.CopyFailures()
-            )
-        except BaseException as exc:  # noqa: BLE001 - surfaced below
-            caught.append(exc)
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    load_queue.put(None)  # load sentinel lands first, then the store one
-    store_queue.put(None)
-    thread.join(timeout=2.0)
-
-    assert not caught, caught
-    assert not thread.is_alive()
+    # The thread is gone, so a copy queued after `shutdown()` is never run.
+    backend.launch_copy([2], [12], is_store=False, event_idx=1, events_list=events)
+    time.sleep(0.05)
+    assert copied == [[11]]
 
 
 def test_a_failed_store_is_reported_not_completed(monkeypatch):
@@ -211,24 +191,21 @@ def test_a_failed_store_is_reported_not_completed(monkeypatch):
     monkeypatch.setattr(cb.torch, "Event", _FailedEvent)
 
     backend = cb.DmaCopyBackend()
-    load_queue: queue.SimpleQueue = queue.SimpleQueue()
-    store_queue: queue.SimpleQueue = queue.SimpleQueue()
+    q: queue.SimpleQueue = queue.SimpleQueue()
     events: list = []
     caught: list[BaseException] = []
 
     def run() -> None:
         try:
-            cb.DmaCopyBackend._copy_loop(
-                load_queue, store_queue, "cpu", None, None, backend._failures
-            )
+            cb.DmaCopyBackend._copy_loop(q, "cpu", None, None, backend._failures)
         except BaseException as exc:  # noqa: BLE001 - surfaced below
             caught.append(exc)
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     # A store (is_store=True) of GPU blocks 1, 2 into CPU blocks 21, 22.
-    store_queue.put(([1, 2], [21, 22], None, True, 7, events, None))
-    store_queue.put(None)
+    q.put(([1, 2], [21, 22], None, True, 7, events, None))
+    q.put(None)
     thread.join(timeout=10.0)
 
     assert not caught, caught
@@ -415,3 +392,360 @@ def test_a_failure_with_no_pending_event_is_still_reported():
     assert meta.completed_store_events == {}
     # Reported once, not on every step.
     assert worker.build_connector_worker_meta() is None
+
+
+def worker_with_a_failed_load(num_groups: int) -> SimpleCPUOffloadWorker:
+    """A worker holding one failed load of "r0" onto GPU blocks 11, 12."""
+    backend = cb.DmaCopyBackend()
+    backend._failures.loads.update({11, 12})
+    backend._failures.load_events.add(0)
+
+    worker = SimpleCPUOffloadWorker.__new__(SimpleCPUOffloadWorker)
+    worker._backend = backend
+    worker._load_events = []
+    worker._load_hwm = -1
+    worker._pending_load_event_indices = {0}
+    worker._load_event_to_reqs = {0: ["r0"]}
+    worker._failed_recving_req_ids = set()
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[object() for _ in range(num_groups)]
+    )
+    return worker
+
+
+def scheduler_handles_block_errors(worker: SimpleCPUOffloadWorker) -> set[str]:
+    """Run the scheduler's block-level handler on what this worker reports."""
+    block_ids = worker.get_block_ids_with_load_errors()
+    if not block_ids:
+        return set()
+    scheduler = SimpleNamespace(kv_cache_config=worker.kv_cache_config)
+    return Scheduler._handle_invalid_blocks(scheduler, block_ids, {})
+
+
+def test_a_failed_load_on_a_multi_group_model_fails_the_request():
+    """A failed load is one report, and it survives a two-group model.
+
+    The scheduler raises on block-level load errors once a model has more than
+    one KV cache group, since block ids are only unique within a group. A load
+    that reported its request and its blocks would therefore drop the step
+    instead of failing the request.
+    """
+    worker = worker_with_a_failed_load(num_groups=2)
+
+    _, finished_recving = worker.get_finished(set())
+
+    # The request fails, through the channel the scheduler acts on first.
+    assert finished_recving == {"r0"}
+    assert worker.take_failed_recving() == {"r0"}
+    # Nothing rides in invalid_block_ids, so the block-level handler is never
+    # reached for this connector's output.
+    assert scheduler_handles_block_errors(worker) == set()
+
+
+def test_a_failed_load_on_a_single_group_model_is_reported_once():
+    """A single-group model reports the failure once, not through both channels.
+
+    The scheduler acts on failed_recving first, so a block-level report of the
+    same failure adds a second report of one failure.
+    """
+    worker = worker_with_a_failed_load(num_groups=1)
+
+    _, finished_recving = worker.get_finished(set())
+
+    assert finished_recving == {"r0"}
+    assert worker.take_failed_recving() == {"r0"}
+    # The block ids are drained so the backend cannot accumulate them, and
+    # they are not reported a second time.
+    assert worker.get_block_ids_with_load_errors() == set()
+    assert worker._backend._failures.loads == set()
+
+
+class _RaisingRecordEvent:
+    """An event whose `record` raises after the copy has been queued."""
+
+    def __init__(self, log: list[str]) -> None:
+        self._log = log
+
+    def record(self, stream: object) -> None:
+        self._log.append("record")
+        raise RuntimeError("record failed")
+
+    def query(self) -> bool:
+        return True
+
+
+class _LoggingStream:
+    """A stream that logs the synchronise the failure path must issue."""
+
+    def __init__(self, log: list[str]) -> None:
+        self._log = log
+
+    def synchronize(self) -> None:
+        self._log.append("synchronize")
+
+
+class _LoggingBlockIds(set):
+    """A failed-load set that logs when the failure reaches it."""
+
+    def __init__(self, log: list[str]) -> None:
+        super().__init__()
+        self._log = log
+
+    def update(self, block_ids) -> None:
+        self._log.append("recorded")
+        super().update(block_ids)
+
+
+def test_a_raising_event_record_does_not_leave_the_copy_in_flight(monkeypatch):
+    """A record that raises must not leave the copy writing reused blocks.
+
+    `copy_blocks` queues device work before `event.record` runs, so reporting
+    the load failed with that work still in flight lets the engine recompute
+    into blocks the DMA is writing. The stream is waited out before the
+    failure is visible, using the stream because the failed record leaves no
+    event to wait on.
+    """
+    log: list[str] = []
+
+    def copy_blocks(src_blocks, dst_blocks, params):
+        log.append("copy")
+
+    monkeypatch.setattr(cb, "copy_blocks", copy_blocks)
+    monkeypatch.setattr(cb.current_platform, "set_device", lambda device: None)
+    monkeypatch.setattr(cb.torch, "Event", lambda: _RaisingRecordEvent(log))
+
+    failures = cb.CopyFailures()
+    failures.loads = _LoggingBlockIds(log)  # type: ignore[assignment]
+    q: queue.SimpleQueue = queue.SimpleQueue()
+    events: list = []
+    caught: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            cb.DmaCopyBackend._copy_loop(
+                q,
+                "cpu",
+                _LoggingStream(log),
+                None,
+                failures,
+            )
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            caught.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    # A load (is_store=False) of CPU blocks 1, 2 into GPU blocks 11, 12.
+    q.put(([1, 2], [11, 12], None, False, 0, events, None))
+    q.put(None)
+    thread.join(timeout=10.0)
+
+    assert not caught, caught
+    assert not thread.is_alive()
+
+    # The blocks are reported, so the request is recomputed rather than
+    # resumed on a hole, and the item still completes for any waiter.
+    assert failures.loads == {11, 12}
+    assert failures.load_events == {0}
+    assert events and events[0][0] == 0
+    # The queued copy is waited out first: the synchronise precedes the report.
+    assert log == ["copy", "record", "synchronize", "recorded"]
+
+
+def test_a_store_copy_failure_is_recorded_as_a_store_failure(monkeypatch):
+    """A failed store is recorded against its event, not as a failed load.
+
+    The store and load branches share one handler, so a store that raised must
+    land in the store set keyed by event index. Recording it as a load would
+    report block ids the manager never asked about and leave the transfer
+    reading as landed.
+    """
+
+    def boom(src_blocks, dst_blocks, params):
+        raise RuntimeError("dma failed")
+
+    monkeypatch.setattr(cb, "copy_blocks", boom)
+    monkeypatch.setattr(cb.current_platform, "set_device", lambda device: None)
+    monkeypatch.setattr(cb.torch, "Event", _FailedEvent)
+
+    failures = cb.CopyFailures()
+    q: queue.SimpleQueue = queue.SimpleQueue()
+    events: list = []
+    caught: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            cb.DmaCopyBackend._copy_loop(q, "cpu", None, None, failures)
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            caught.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    # A store (is_store=True) of GPU blocks 1, 2 into CPU blocks 21, 22.
+    q.put(([1, 2], [21, 22], None, True, 7, events, None))
+    q.put(None)
+    thread.join(timeout=10.0)
+
+    assert not caught, caught
+    assert not thread.is_alive()
+    # The event index is the store failure; nothing is reported as a load.
+    assert failures.stores == {7}
+    assert failures.loads == set()
+    assert failures.load_events == set()
+    assert events and events[0][0] == 7
+
+
+class _RaisingSynchroniseStream:
+    """A stream whose synchronise raises, as a lost context does."""
+
+    def synchronize(self) -> None:
+        raise RuntimeError("synchronise failed")
+
+
+def test_a_raising_synchronise_still_records_the_failure(monkeypatch):
+    """A synchronise that raises must not stop the failure being recorded.
+
+    The failure path waits the stream out before reporting, and that wait can
+    itself raise. Propagating would end the copy thread and strand every later
+    copy, so the failure is recorded anyway and the next item still runs.
+    """
+    copied: list[list[int]] = []
+
+    def copy_blocks(src_blocks, dst_blocks, params):
+        copied.append(list(dst_blocks))
+        if len(copied) == 1:
+            raise RuntimeError("dma failed")
+
+    monkeypatch.setattr(cb, "copy_blocks", copy_blocks)
+    monkeypatch.setattr(cb.current_platform, "set_device", lambda device: None)
+    monkeypatch.setattr(
+        cb.torch, "Event", lambda: SimpleNamespace(record=lambda stream: None)
+    )
+
+    failures = cb.CopyFailures()
+    q: queue.SimpleQueue = queue.SimpleQueue()
+    events: list = []
+    caught: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            cb.DmaCopyBackend._copy_loop(
+                q, "cpu", _RaisingSynchroniseStream(), None, failures
+            )
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            caught.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    q.put(([1, 2], [11, 12], None, False, 0, events, None))
+    q.put(([3], [13], None, False, 1, events, None))
+    q.put(None)
+    thread.join(timeout=10.0)
+
+    assert not caught, caught
+    assert not thread.is_alive()
+    # The failure is recorded despite the raising synchronise.
+    assert failures.loads == {11, 12}
+    assert failures.load_events == {0}
+    # The thread survived it and copied the item queued behind it.
+    assert copied == [[11, 12], [13]]
+    assert [event_idx for event_idx, _ in events] == [0, 1]
+
+
+def test_a_failed_copy_constructs_one_event(monkeypatch):
+    """The failure path must not build a second event.
+
+    A construction inside the handler can raise, and a raise there ends the
+    copy thread before the item is appended, so `get_finished` waits forever.
+    The one event built before the copy serves the shipped path.
+    """
+    built: list[object] = []
+
+    def record(stream: object) -> None:
+        raise RuntimeError("record failed")
+
+    def make_event():
+        event = SimpleNamespace(record=record, query=lambda: True)
+        built.append(event)
+        return event
+
+    monkeypatch.setattr(cb, "copy_blocks", lambda *args: None)
+    monkeypatch.setattr(cb.current_platform, "set_device", lambda device: None)
+    monkeypatch.setattr(cb.torch, "Event", make_event)
+
+    failures = cb.CopyFailures()
+    q: queue.SimpleQueue = queue.SimpleQueue()
+    events: list = []
+    caught: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            cb.DmaCopyBackend._copy_loop(q, "cpu", None, None, failures)
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            caught.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    q.put(([1, 2], [11, 12], None, False, 0, events, None))
+    q.put(None)
+    thread.join(timeout=10.0)
+
+    assert not caught, caught
+    assert not thread.is_alive()
+    # One event, built before the copy, and it is the one the item appends.
+    assert len(built) == 1
+    assert events and events[0][1] is built[0]
+
+
+def test_a_raising_event_constructor_does_not_kill_the_copy_loop(monkeypatch):
+    """A raising `torch.Event()` must leave the copy loop running.
+
+    The construction runs on the copy thread, so a raise there strands every
+    later copy and leaves `get_finished` waiting on an item that never
+    completes. The item completes with the sentinel and the failure is
+    recorded so the blocks are recomputed rather than resumed.
+    """
+    copied: list[list[int]] = []
+
+    def copy_blocks(src_blocks, dst_blocks, params):
+        copied.append(list(dst_blocks))
+
+    def make_event():
+        raise RuntimeError("no event")
+
+    monkeypatch.setattr(cb, "copy_blocks", copy_blocks)
+    monkeypatch.setattr(cb.current_platform, "set_device", lambda device: None)
+    monkeypatch.setattr(cb.torch, "Event", make_event)
+
+    failures = cb.CopyFailures()
+    q: queue.SimpleQueue = queue.SimpleQueue()
+    events: list = []
+    caught: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            cb.DmaCopyBackend._copy_loop(q, "cpu", None, None, failures)
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            caught.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    q.put(([1, 2], [11, 12], None, False, 0, events, None))
+
+    deadline = time.monotonic() + 10.0
+    while not events and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    # Still running after the raise: the loop took the next item, not the exit.
+    assert thread.is_alive()
+
+    q.put(None)
+    thread.join(timeout=10.0)
+
+    assert not caught, caught
+    assert not thread.is_alive()
+    # The item completes on the sentinel, so no waiter blocks on it forever.
+    assert [event_idx for event_idx, _ in events] == [0]
+    assert events[0][1].query()
+    assert copied == []
+    assert failures.loads == {11, 12}
+    assert failures.load_events == {0}

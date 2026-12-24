@@ -458,24 +458,17 @@ class SimpleCPUOffloadWorker:
         return meta
 
     def get_block_ids_with_load_errors(self) -> set[int]:
-        """Return GPU block ids whose load copy failed since the last call.
+        """Report no block ids: a failed load travels as failed_recving.
 
-        Reported to the engine as `invalid_block_ids`, so a request whose
-        restore did not land is recomputed instead of resuming on a hole.
+        `get_finished()` reports every failed load as failed recving and marks
+        the whole request for recomputation. A block-level report of the same
+        failure would be a second report, handled after failed_recving, and the
+        scheduler raises on it once a model has more than one KV cache group.
+        The block ids are still drained so the backend's record cannot grow.
         """
-        backend = self._backend
-        if backend is None:
-            return set()
-        failed = backend.take_load_failures()
-        kv_cache_config = self.kv_cache_config
-        if kv_cache_config is None or len(kv_cache_config.kv_cache_groups) > 1:
-            # The scheduler raises on invalid_block_ids once a model has more
-            # than one KV cache group, which would drop the whole step, so the
-            # failure has to travel as failed_recving instead. The group count
-            # is what decides this -- not nixl's `_is_hmr_required`, which also
-            # matches on the group manager type.
-            return set()
-        return failed
+        if self._backend is not None:
+            self._backend.take_load_failures()
+        return set()
 
     def handle_preemptions(
         self, kv_connector_metadata: SimpleCPUOffloadMetadata

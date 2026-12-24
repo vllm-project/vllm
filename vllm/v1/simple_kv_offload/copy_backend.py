@@ -21,11 +21,6 @@ from vllm.v1.simple_kv_offload.cuda_mem_ops import (
 
 logger = init_logger(__name__)
 
-# How long the copy thread waits on the store queue before looking for a load
-# to do first. The thread is its own; this bounds a load's wait behind an idle
-# store queue.
-_POLL_S = 0.001
-
 
 class CopyFailures:
     """What the copy thread saw fail: load block ids, store event indices.
@@ -44,23 +39,35 @@ class CopyFailures:
         self.lock = threading.Lock()
 
 
-class DmaCopyBackend:
-    """cuMemcpyBatchAsync copy backend (background thread).
+class _CompletedEvent:
+    """Stand-in for an event whose transfer never had work to wait for.
 
-    Two FIFOs, because the two kinds of copy are not equally urgent: a
-    **load** (a restore the scheduler is waiting on) outranks every **store**
-    (a demotion copied ahead of need). Each class keeps its own order -- a
-    store never overtakes an earlier store of the same block, and a load
-    never overtakes an earlier load -- so the priority costs no correctness.
+    Used when a stream event cannot be created: the item still has to complete
+    or the copy thread and its waiters stop moving.
     """
+
+    def record(self, stream: torch.cuda.Stream) -> None:
+        pass
+
+    def query(self) -> bool:
+        return True
+
+    def synchronize(self) -> None:
+        pass
+
+
+_COMPLETED_EVENT = _CompletedEvent()
+
+
+class DmaCopyBackend:
+    """cuMemcpyBatchAsync copy backend (background thread)."""
 
     def __init__(self) -> None:
         self._store_params: BatchMemcpyParams | None = None
         self._load_params: BatchMemcpyParams | None = None
         self._load_stream: torch.cuda.Stream | None = None
         self._store_stream: torch.cuda.Stream | None = None
-        self._load_queue: queue.SimpleQueue | None = None
-        self._store_queue: queue.SimpleQueue | None = None
+        self._queue: queue.SimpleQueue | None = None
         self._thread: threading.Thread | None = None
         self._shutdown: bool = False
         # Copies that raised. A failed copy must not read as a landed one: the
@@ -95,13 +102,11 @@ class DmaCopyBackend:
             src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
         )
 
-        self._load_queue = queue.SimpleQueue()
-        self._store_queue = queue.SimpleQueue()
+        self._queue = queue.SimpleQueue()
         self._thread = threading.Thread(
             target=self._copy_loop,
             args=(
-                self._load_queue,
-                self._store_queue,
+                self._queue,
                 device,
                 load_stream,
                 store_stream,
@@ -149,9 +154,8 @@ class DmaCopyBackend:
         wait_event: torch.Event | None = None,
     ) -> None:
         params = self._store_params if is_store else self._load_params
-        q = self._store_queue if is_store else self._load_queue
-        assert params is not None and q is not None
-        q.put(
+        assert params is not None and self._queue is not None
+        self._queue.put(
             (
                 src_blocks,
                 dst_blocks,
@@ -167,16 +171,14 @@ class DmaCopyBackend:
         if self._shutdown:
             return
         self._shutdown = True
-        for q in (self._load_queue, self._store_queue):
-            if q is not None:
-                q.put(None)
+        if self._queue is not None:
+            self._queue.put(None)
         if self._thread is not None:
             self._thread.join(timeout=5.0)
 
     @staticmethod
     def _copy_loop(
-        load_queue: queue.SimpleQueue,
-        store_queue: queue.SimpleQueue,
+        q: queue.SimpleQueue,
         device: torch.device,
         load_stream: torch.cuda.Stream,
         store_stream: torch.cuda.Stream,
@@ -184,30 +186,9 @@ class DmaCopyBackend:
     ) -> None:
         current_platform.set_device(device)
         while True:
-            # A restore waits on its load; nobody waits on a demotion. Both are
-            # drained on each pass, so a load queued while the thread sits on
-            # the store queue is picked up at once rather than behind the next
-            # store -- blocking on the store queue alone would starve it.
-            item = None
-            while True:
-                try:
-                    item = load_queue.get_nowait()
-                except queue.Empty:
-                    try:
-                        item = store_queue.get(timeout=_POLL_S)
-                    except queue.Empty:
-                        continue
-                break
+            item = q.get()
             if item is None:
-                # Drain load work queued before the sentinel: shutdown must
-                # not drop a read that the engine is already waiting on. A
-                # second sentinel means the other queue is done too.
-                try:
-                    item = load_queue.get_nowait()
-                except queue.Empty:
-                    return
-                if item is None:
-                    return
+                return
             (
                 src_blocks,
                 dst_blocks,
@@ -218,19 +199,27 @@ class DmaCopyBackend:
                 wait_event,
             ) = item
             stream = store_stream if is_store else load_stream
-            if wait_event is not None:
-                stream.wait_event(wait_event)
+            # The sentinel queries complete, so an item whose event cannot be
+            # created still completes and no waiter blocks forever.
+            event: torch.Event | _CompletedEvent = _COMPLETED_EVENT
             try:
-                copy_blocks(src_blocks, dst_blocks, params)
+                if wait_event is not None:
+                    stream.wait_event(wait_event)
                 event = torch.Event()
+                copy_blocks(src_blocks, dst_blocks, params)
                 event.record(stream)
             except Exception:
-                # A raise here used to end this thread, so every later copy
-                # silently never completed and get_finished hung. Report the
-                # blocks instead and complete the item: a record that stays
-                # unrecorded queries complete, so no waiter blocks forever,
-                # and the worker marks the blocks invalid so the engine
-                # recomputes rather than resuming on a hole.
+                # copy_blocks queued work on this stream before the raise, and
+                # the engine reuses these blocks as soon as the failure is
+                # reported, so wait that work out first. The raise may be the
+                # record itself, so no event is available to wait on.
+                try:
+                    stream.synchronize()
+                except Exception:
+                    logger.exception("KV copy stream failed to synchronise")
+                # Ending this thread would silently strand every later copy, so
+                # report the blocks and complete the item instead: an event
+                # that stays unrecorded, or the sentinel, queries complete.
                 logger.exception(
                     "KV copy failed (%s of %d blocks); reporting them invalid",
                     "store" if is_store else "load",
@@ -244,5 +233,4 @@ class DmaCopyBackend:
                     else:
                         failures.loads.update(dst_blocks)
                         failures.load_events.add(event_idx)
-                event = torch.Event()
             events_list.append((event_idx, event))
