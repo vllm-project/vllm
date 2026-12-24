@@ -167,10 +167,8 @@ class WeightShardSeed(Seedable):
             }
 
     def request_params(self, ctx: Any = None) -> dict[str, Any]:
-        """Ask the source for the shard, over the fitting mover."""
-        source = self.transport.source if self.transport is not None else None
-        backend = PEER_IPC_BACKEND if isinstance(source, str) else MOONCAKE_BACKEND
-        return {"seed_backend": backend}
+        """Ask the source for the shard over the remote mover."""
+        return {"seed_backend": MOONCAKE_BACKEND}
 
     def validate_payload(self, payload: Any) -> WeightsSeedPayload:
         """Structural checks plus the shard fingerprint against this rank."""

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Daemon-to-daemon seeding over authenticated JSON/TCP or local pickle.
+"""Peer-to-peer seeding over authenticated JSON/TCP.
 
 A `Seedable` is one kind of state a daemon can seed to or from a peer
 daemon, including warmup caches and weight shards. The target names what it
@@ -28,13 +28,7 @@ from collections.abc import Iterable
 from typing import Any, NamedTuple, Protocol
 
 from vllm.logger import init_logger
-from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
-from vllm.preload.protocol import (
-    WeightCacheUnavailableError,
-    recv_json,
-    send_json,
-    verify_socket_owner,
-)
+from vllm.preload.protocol import recv_json, send_json
 
 logger = init_logger(__name__)
 
@@ -80,16 +74,15 @@ class Seedable(Protocol):
 
 
 class SeedConfig(NamedTuple):
-    """A daemon's D2D endpoints and shared token (Unix paths need none)."""
+    """A peer's TCP seeding endpoints and shared token."""
 
     listen: tuple[str, int] | None = None
-    source: str | tuple[str, int] | None = None
+    source: tuple[str, int] | None = None
     token: str | None = None
-    seed_weights: bool = False
 
 
 class SeedTransport:
-    """The daemon's D2D seeding endpoint: serves and fetches seedables."""
+    """The peer seeding endpoint: serves and fetches seedables."""
 
     def __init__(
         self,
@@ -97,10 +90,9 @@ class SeedTransport:
         seed_config: SeedConfig | None = None,
     ):
         seed_config = seed_config or SeedConfig()
-        listen, source, token, _ = seed_config
-        remote_source = source is not None and not isinstance(source, str)
-        if (listen is not None or remote_source) and not token:
-            raise ValueError("A daemon-to-daemon listener/source requires a token")
+        listen, source, token = seed_config
+        if (listen is not None or source is not None) and not token:
+            raise ValueError("A peer seeding listener/source requires a token")
         self._seedables = list(seedables)
         self._seed_config = seed_config
         self._server: socket.socket | None = None
@@ -126,13 +118,9 @@ class SeedTransport:
         return seedable.validate_payload(response.get("payload"))
 
     @property
-    def source(self) -> str | tuple[str, int] | None:
-        """The configured source daemon address, if any."""
+    def source(self) -> tuple[str, int] | None:
+        """The configured source peer address, if any."""
         return self._seed_config.source
-
-    @property
-    def seeds_weights(self) -> bool:  # unref: ignore[unused-method]
-        return self._seed_config.seed_weights
 
     def adopt(self, seedable: Seedable, ctx: Any) -> None:
         """Best-effort: fetch and install `seedable` from the source daemon.
@@ -182,22 +170,17 @@ class SeedTransport:
         return {"status": "ok", "payload": payload}
 
     def request(self, payload: dict[str, Any]) -> dict[str, Any] | None:
-        """Send one request to the source daemon; None with a log line on failure."""
+        """Send one request to the source peer; None with a log line on failure."""
         source = self._seed_config.source
         if source is None:
             return None
         label = payload.get("kind", "payload")
         try:
-            if isinstance(source, str):
-                response = self._request_local(source, payload)
-            else:
-                with socket.create_connection(
-                    source, timeout=_REQUEST_TIMEOUT_S
-                ) as sock:
-                    send_json(sock, {**payload, "token": self._seed_config.token})
-                    sock.settimeout(_AUTHENTICATED_TIMEOUT_S)
-                    response = recv_json(sock)
-        except (OSError, ValueError, WeightCacheUnavailableError) as e:
+            with socket.create_connection(source, timeout=_REQUEST_TIMEOUT_S) as sock:
+                send_json(sock, {**payload, "token": self._seed_config.token})
+                sock.settimeout(_AUTHENTICATED_TIMEOUT_S)
+                response = recv_json(sock)
+        except (OSError, ValueError) as e:
             logger.warning(
                 "Cannot fetch %s from %s over D2D; falling back locally: %s",
                 label,
@@ -213,17 +196,6 @@ class SeedTransport:
             )
             return None
         return response
-
-    def _request_local(self, path: str, payload: dict[str, Any]) -> Any:
-        """Fetch over the source's owner-verified Unix socket (pickle)."""
-        verify_socket_owner(path, strict_perms=False)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(_REQUEST_TIMEOUT_S)
-            sock.connect(path)
-            # Authenticated by ownership: seed handlers may be slow.
-            sock.settimeout(_AUTHENTICATED_TIMEOUT_S)
-            send_msg(sock, {"cmd": "seed", **payload})
-            return recv_msg(sock)
 
     def start_listener(self) -> tuple[str, int] | None:
         """Serve this rank's seedables to peers; None when unconfigured."""

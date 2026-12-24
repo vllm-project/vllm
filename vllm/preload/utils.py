@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Helpers shared by the weight cache daemon, the IPC loader and the engine.
+"""Helpers shared by the weight vault, the IPC loader, and the engine.
 
 These live outside `protocol` so callers that only need to know whether a
-draft is cached, or how a daemon group is named, do not have to import the
-wire format.
+draft is cached, or how a role is named, do not have to import the wire format.
 """
 
 from collections.abc import Generator, Iterable
@@ -89,13 +88,8 @@ def is_draft_model_cacheable(speculative_config: SpeculativeConfig | None) -> bo
 
 
 def format_daemon_role(is_draft: bool) -> DaemonRole:
-    """Name of a daemon group: the target model or the draft."""
+    """Name of a weight cache role: the target model or the draft."""
     return "draft" if is_draft else "target"
-
-
-def format_socket_role_suffix(is_draft: bool) -> str:
-    """Socket-name suffix keeping the draft group distinct from the target."""
-    return "_draft" if is_draft else ""
 
 
 def get_engine_dp_placement(vllm_config: VllmConfig, dp_rank: int) -> tuple[int, int]:
@@ -115,13 +109,11 @@ def build_weight_cache_key(
     *,
     is_draft: bool = False,
 ) -> "WeightCacheKey":
-    """Fingerprint this rank's shard exactly as `WeightCacheDaemon` does.
+    """Fingerprint this rank's shard for the weight vault and peer sharing.
 
-    Shared with the daemon so the peer loader requests the shard its own
-    daemon fingerprinted: TP/PP ranks come from the rank the daemon (or
-    engine worker) stamped on `parallel_config.rank`, and the DP placement
-    follows the engine's per-worker view. Draft models always use a single
-    pipeline stage.
+    TP/PP ranks come from `parallel_config.rank`, and the DP placement follows
+    the engine's per-worker view. Draft models always use a single pipeline
+    stage.
     """
     from vllm.preload.protocol import WeightCacheKey
 
