@@ -417,15 +417,19 @@ def _replayssm_output_only_kernel(
             B_all_dot = tl.where(
                 offs_k_dot[:, None] == write_pos, B_cur_tile[None, :], B_all_dot
             )
-            # CUDA uses tf32x3 to keep fp32 parity with the elementwise
-            # baseline. Other platforms use their backend default; bf16/fp16
-            # inputs are unaffected by this flag.
-            B_scaled = (B_all_dot.to(tl.float32) * scale_dot[:, None]).to(
-                x_ptr.dtype.element_ty
-            )
-            delta_state = tl.dot(
-                x_all_ty, B_scaled, input_precision=DOT_INPUT_PRECISION
-            )
+            # Preserve the scaled B residual when updating an FP32 checkpoint.
+            B_scaled = B_all_dot.to(tl.float32) * scale_dot[:, None]
+            B_hi = B_scaled.to(x_ptr.dtype.element_ty)
+            if (
+                x_ptr.dtype.element_ty == tl.bfloat16
+                and state_ptr.dtype.element_ty == tl.float32
+            ):
+                B_lo = (B_scaled - B_hi.to(tl.float32)).to(tl.bfloat16)
+                delta_state = tl.dot(x_all_ty, B_hi, tl.dot(x_all_ty, B_lo))
+            else:
+                delta_state = tl.dot(
+                    x_all_ty, B_hi, input_precision=DOT_INPUT_PRECISION
+                )
             state_ptrs = (
                 state_ptr
                 + offs_m[:, None] * stride_state_dim
