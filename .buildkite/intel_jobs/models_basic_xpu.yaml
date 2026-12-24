@@ -240,6 +240,7 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    MOONCAKE_PROTOCOL: "tcp"
   agent_tags:
     label: production
     gpu: 4+

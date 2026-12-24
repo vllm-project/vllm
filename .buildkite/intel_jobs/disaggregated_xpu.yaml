@@ -184,6 +184,8 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    PREFILL_GPU_ID: "0"
+    DECODE_GPU_ID: "1"
   agent_tags:
     label: production
     gpu: 2+
@@ -333,6 +335,18 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    ENABLE_HMA_FLAG: "1"
+    DP_EP: "1"
+    GPU_MEMORY_UTILIZATION: "0.85"
+    PREFILLER_TP_SIZE: "4"
+    DECODER_TP_SIZE: "4"
+    PREFILL_BLOCK_SIZE: "256"
+    DECODE_BLOCK_SIZE: "256"
+    MODEL_NAMES: "deepseek-ai/DeepSeek-V4-Flash"
+    VLLM_ENGINE_READY_TIMEOUT_S: "1800"
+    VLLM_SERVE_EXTRA_ARGS: "--kv-cache-dtype,fp8"
+    PREFILLER_KV_LAYOUT: ""
+    DECODER_KV_LAYOUT: ""
   agent_tags:
     label: production
     gpu: 2+
@@ -357,6 +371,16 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    ENABLE_HMA_FLAG: "1"
+    DP_EP: "1"
+    GPU_MEMORY_UTILIZATION: "0.9"
+    VLLM_SSM_CONV_STATE_LAYOUT: "DS"
+    PREFILLER_TP_SIZE: "2"
+    DECODER_TP_SIZE: "2"
+    MODEL_NAMES: "moonshotai/Kimi-Linear-48B-A3B-Instruct"
+    PREFILL_BLOCK_SIZE: "2048"
+    DECODE_BLOCK_SIZE: "2048"
+    VLLM_SERVE_EXTRA_ARGS: "--max-model-len 32768"
   agent_tags:
     label: production
     gpu: 4+

@@ -200,6 +200,8 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    PYTHONUNBUFFERED: "1"
+    VLLM_WORKER_MULTIPROC_METHOD: "spawn"
   agent_tags:
     label: production
     gpu: 1+
@@ -261,6 +263,10 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    GIT_CONFIG_COUNT: "1"
+    GIT_CONFIG_KEY_0: http.version
+    GIT_CONFIG_VALUE_0: HTTP/1.1
+    GIT_TERMINAL_PROMPT: "0"
   agent_tags:
     label: production
     gpu: 1+

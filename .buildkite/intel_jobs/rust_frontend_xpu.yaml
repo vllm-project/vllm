@@ -13,6 +13,8 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: "1"
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
   agent_tags:
     label: production
     gpu: 1+
@@ -56,6 +58,8 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: "1"
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
   agent_tags:
     label: production
     gpu: 1+
@@ -89,6 +93,8 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: "1"
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
   agent_tags:
     label: production
     gpu: 1+
@@ -119,6 +125,8 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: "1"
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
   agent_tags:
     label: production
     gpu: 1+
@@ -160,6 +168,8 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: "1"
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
   agent_tags:
     label: production
     gpu: 1+
@@ -188,6 +198,8 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: "1"
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
   agent_tags:
     label: production
     gpu: 1+
@@ -218,6 +230,8 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: "1"
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
   agent_tags:
     label: production
     gpu: 1+
@@ -246,6 +260,8 @@ steps:
     REGISTRY: public.ecr.aws/q9t5s3a7
     REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: "1"
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
   agent_tags:
     label: production
     gpu: 1+
