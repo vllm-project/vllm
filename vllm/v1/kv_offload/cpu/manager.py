@@ -36,6 +36,7 @@ from vllm.v1.kv_offload.cpu.common import (
     CPUOffloadingMetrics,
 )
 from vllm.v1.kv_offload.cpu.hints import (
+    DEFAULT_RETENTION_TTL_S,
     INVALIDATE_ACTION_TYPE,
     RETAIN_ACTION_TYPE,
 )
@@ -97,6 +98,7 @@ class CPUOffloadingManager(OffloadingManager):
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
         info: CPUOffloadingInfo | None = None,
+        default_retention_ttl_s: float = DEFAULT_RETENTION_TTL_S,
     ):
         self.medium: Medium = Medium.CPU
         self._num_chunks: int = num_chunks
@@ -134,7 +136,7 @@ class CPUOffloadingManager(OffloadingManager):
         self._commit_pins: dict[str, set[OffloadKey]] = {}
         self._chunk_stats = OffloadingConnectorStats()
 
-        self._retention = RetentionLeases(self._policy)
+        self._retention = RetentionLeases(self._policy, default_retention_ttl_s)
 
         # Number of chunk references. It is ordered so can evict the LRU entry in O(1).
         self.counts: OrderedDict[OffloadKey, int] | None = (
@@ -451,6 +453,7 @@ class CPUOffloadingManager(OffloadingManager):
     def _drop_refs(self, keys: Iterable[OffloadKey]) -> None:
         """Drop one reference per chunk; a chunk left with none is evictable,
         or removed if it was invalidated."""
+        evictable: list[OffloadKey] = []
         removed_keys: list[OffloadKey] = []
         for key in keys:
             chunk = self._policy.get(key)
@@ -463,8 +466,10 @@ class CPUOffloadingManager(OffloadingManager):
                 self._remove_chunk(key, chunk)
                 removed_keys.append(key)
             else:
-                self._num_evictable_cache_chunks += 1  # ref_cnt 1 -> 0
-                self._policy.mark_evictable(key)
+                evictable.append(key)
+        if evictable:
+            self._num_evictable_cache_chunks += len(evictable)
+            self._policy.mark_evictable(evictable)
         self._add_removed_event(removed_keys)
 
     @override
@@ -694,6 +699,7 @@ class CPUOffloadingManager(OffloadingManager):
     ) -> list[OffloadKey]:
         stored_keys: list[OffloadKey] = []
         stored_positions: list[int | None] = []
+        evictable: list[OffloadKey] = []
         removed_keys: list[OffloadKey] = []
 
         now = monotonic()
@@ -706,8 +712,7 @@ class CPUOffloadingManager(OffloadingManager):
             if success and not chunk.invalidated:
                 chunk.ref_cnt = 0
                 chunk.ready_time = chunk.last_demand_time = now
-                self._num_evictable_cache_chunks += 1
-                self._policy.mark_evictable(key)
+                evictable.append(key)
                 if self.events is not None:
                     stored_keys.append(key)
                     stored_positions.append(
@@ -716,6 +721,9 @@ class CPUOffloadingManager(OffloadingManager):
             else:
                 self._remove_chunk(key, chunk)
                 removed_keys.append(key)
+        if evictable:
+            self._num_evictable_cache_chunks += len(evictable)
+            self._policy.mark_evictable(evictable)
 
         if removed_keys and self.events is not None:
             self.events.append(
