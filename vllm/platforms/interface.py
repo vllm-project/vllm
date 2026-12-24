@@ -1593,6 +1593,11 @@ class Platform:
         return False
 
     @classmethod
+    def supports_graph_capture_events(cls) -> bool:
+        """Return whether timing events can be recorded inside a captured graph."""
+        return True
+
+    @classmethod
     def stateless_init_device_torch_dist_pg(
         cls,
         backend: str,
