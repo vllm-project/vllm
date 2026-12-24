@@ -667,8 +667,10 @@ def _gdn_mapping(
     return mapping
 
 
-def _gdn_mappings(tp: int, layout: str = "ds") -> list[CanonicalPageMapping]:
-    spec = _gdn_spec(tp, layout)
+def _gdn_mappings(
+    tp: int, layout: str = "ds", window: int = 4
+) -> list[CanonicalPageMapping]:
+    spec = _gdn_spec(tp, layout, window)
     cache = _gdn_cache(spec)
     return [_gdn_mapping(spec, cache, _ctx(rank, tp=tp)) for rank in range(tp)]
 
@@ -688,26 +690,42 @@ def test_gdn_rank_major_mapping(tp, layout):
         assert mapping.num_writers == 1 and mapping.writer_index == 0
 
 
+@pytest.mark.parametrize("layout", ["ds", "sd"])
+@pytest.mark.parametrize("window", [3, 4, 6])
 @pytest.mark.parametrize(
-    ("writer_tp", "reader_tp"), [(4, 8), (8, 4), (4, 2), (2, 8), (1, 4)]
+    ("writer_tp", "reader_tp"), [(4, 8), (8, 4), (4, 2), (2, 4), (2, 8), (1, 4)]
 )
-def test_gdn_cross_tp_store_load(writer_tp, reader_tp):
-    """A page written at one TP is read back byte-identically at another TP."""
-    canonical_size = 1536  # page(4)=384 * 4 == page(8)=192 * 8
-    reference = bytes((11 + 37 * i) % 256 for i in range(canonical_size))
-    writer = _gdn_mappings(writer_tp)
+def test_gdn_cross_tp_store_load(writer_tp, reader_tp, layout, window):
+    """Compare each rank with independent Q/K/V and recurrent slices before
+    the round trip: two inverse permutations could otherwise hide a bad load.
+    """
+    # Distinct 16-bit values for every channel, history row and state element.
+    conv = torch.arange(window * 128, dtype=torch.int16).view(window, 128)
+    state = torch.arange(256, dtype=torch.int16).view(16, 4, 4) + conv.numel()
+
+    def rank_page(tp, rank):
+        parts = [part.chunk(tp, dim=1)[rank] for part in conv.split((32, 32, 64), 1)]
+        history = torch.cat(parts, dim=1)
+        if layout == "ds":
+            history = history.T
+        return history.numpy().tobytes() + state.chunk(tp)[rank].numpy().tobytes()
+
+    writer = _gdn_mappings(writer_tp, layout, window)
+    pages = [rank_page(writer_tp, rank) for rank in range(writer_tp)]
+    reference = b"".join(pages)
+    canonical_size = len(reference)
     assert all(m.canonical_page_size_bytes == canonical_size for m in writer)
-    pages = [_load_one(m, reference) for m in writer]
     assert _store_all(writer, pages, canonical_size) == reference
 
-    reader = _gdn_mappings(reader_tp)
+    reader = _gdn_mappings(reader_tp, layout, window)
     loaded = []
-    for mapping in reader:
+    for rank, mapping in enumerate(reader):
         runs = (mapping.cross_tp_runs or {}).get(writer_tp)
         assert runs is not None
         page = bytearray(mapping.local_page_size_bytes)
         for local, canonical, n in _triples(runs):
             page[local : local + n] = reference[canonical : canonical + n]
+        assert page == rank_page(reader_tp, rank)
         loaded.append(bytes(page))
     # Reader-layout canonical page of the same state.
     canonical_reader = _store_all(reader, loaded, canonical_size)
