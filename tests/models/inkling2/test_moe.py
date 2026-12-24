@@ -693,7 +693,11 @@ def test_linear_k_groups_bias(tokens: int, hidden: int):
 
 
 def _moe_reference(
-    moe: "Inkling2MoE", weights: dict[str, torch.Tensor], x: torch.Tensor, cfg
+    moe: "Inkling2MoE",
+    weights: dict[str, torch.Tensor],
+    x: torch.Tensor,
+    cfg,
+    loras=None,
 ) -> torch.Tensor:
     """Per-token loop over the dequantized checkpoint `weights`, with the
     activations quantized as Blackwell and ROCm do (Hopper keeps them in
@@ -708,7 +712,7 @@ def _moe_reference(
     nvfp4 = exp.nvfp4
     quantize = not exp.bf16_activations if _is_rocm else exp.sm100 or exp.sm120
 
-    def linear(a, name, e):
+    def linear(a, name, e, use_lora):
         prefix = f"experts.{name}_weight"
         w, s = weights[prefix][e], weights[f"{prefix}_scale"][e]
         if nvfp4:
@@ -722,13 +726,23 @@ def _moe_reference(
             w = dequant_mxfp8(w, s).double()
             if quantize:
                 a = dequant_mxfp8(*mxfp8_quantize(a))
-        return (a.double() @ w.T).bfloat16()
+        out = (a.double() @ w.T).bfloat16()
+        if use_lora:
+            assert loras is not None
+            index = 0 if name == "w13" else 1
+            adapters, outputs = loras
+            delta = (a.double() @ adapters[index][e].double().T).bfloat16()
+            out = (
+                out.double() + delta.double() @ outputs[index][e].double().T
+            ).bfloat16()
+        return out
 
     out = torch.zeros(x.shape, dtype=torch.float64, device=x.device)
     for t in range(x.shape[0]):
         for slot in range(ids.shape[1]):
             e = ids[t, slot].item()
-            gate_up = linear(x[t : t + 1], "w13", e).double()
+            use_lora = loras is not None and t % 2 == 0
+            gate_up = linear(x[t : t + 1], "w13", e, use_lora).double()
             gate, up = gate_up[:, 0::2], gate_up[:, 1::2]
             act = (
                 cfg.mlp_gate_softcap
@@ -738,7 +752,7 @@ def _moe_reference(
                 * torch.tanh(up / cfg.mlp_up_softcap)
                 * routing_weights[t, slot]
             )
-            out[t] += linear(act.bfloat16(), "w2", e)[0].double()
+            out[t] += linear(act.bfloat16(), "w2", e, use_lora)[0].double()
     return out.bfloat16()
 
 
@@ -823,6 +837,85 @@ def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int, a16: bool
     scale = ref.abs().max().item()
     assert scale > 0.1
     torch.testing.assert_close(out, ref, atol=1e-2 * scale, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90), reason="Hopper Humming experts"
+)
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("tokens", [5, 33])
+def test_humming_expert_lora_matches_reference(dist_init, fmt: str, tokens: int):
+    """Quantized experts apply both adapter projections to the selected tokens."""
+    from vllm.config.lora import LoRAConfig
+    from vllm.lora.layers import LoRAMapping
+    from vllm.lora.punica_wrapper import get_punica_wrapper
+    from vllm.models.inkling2.nvidia.lora import Inkling2MoEWithLoRA
+
+    weights = _random_moe_weights(fmt)
+    moe = _build_moe(fmt, weights)
+    assert moe.experts.supports_lora
+    config = LoRAConfig(max_loras=2, max_lora_rank=8, lora_dtype=torch.bfloat16)
+    wrapper = Inkling2MoEWithLoRA(moe)
+    wrapper.create_lora_weights(2, config)
+    adapters = [
+        (torch.randn(16, rank, dim, device="cuda") * 0.08).bfloat16()
+        for rank, dim in ((16, 512), (8, 256))
+    ]
+    outputs = [
+        (torch.randn(16, dim, rank, device="cuda") * 0.08).bfloat16()
+        for dim, rank in ((512, 16), (512, 8))
+    ]
+    wrapper.set_lora(0, adapters, outputs)
+    punica = get_punica_wrapper(tokens, tokens, "cuda", lora_config=config)
+    punica.update_metadata(
+        LoRAMapping([1 if i % 2 == 0 else 0 for i in range(tokens)], [1]),
+        [1, None],
+        2,
+        1024,
+    )
+    wrapper.set_mapping(punica)
+    x = torch.randn(tokens, 512, device="cuda").bfloat16()
+    base = moe(x)
+    actual = wrapper(x)
+    torch.testing.assert_close(actual[1::2], base[1::2], rtol=0, atol=0)
+
+    expected = _moe_reference(moe, weights, x, MOE_CONFIG, (adapters, outputs)).float()
+    expected_base = _moe_reference(moe, weights, x, MOE_CONFIG).float()
+    assert (
+        torch.linalg.vector_norm(actual.float() - expected)
+        / torch.linalg.vector_norm(expected)
+        < 0.01
+    )
+    expected_delta = expected - expected_base
+    assert (
+        torch.linalg.vector_norm(actual.float() - base.float() - expected_delta)
+        / torch.linalg.vector_norm(expected_delta)
+        < 0.03
+    )
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = wrapper(x)
+    graph.replay()
+    torch.testing.assert_close(captured, actual, rtol=0, atol=0)
+
+    wrapper.set_lora(1, [-a for a in adapters], outputs)
+    punica.update_metadata(
+        LoRAMapping([0 if i % 2 == 0 else 2 for i in range(tokens)], [2]),
+        [1, 2],
+        2,
+        1024,
+    )
+    other = wrapper(x)
+    punica.update_metadata(
+        LoRAMapping([1 if i % 2 == 0 else 2 for i in range(tokens)], [1, 2]),
+        [1, 2],
+        2,
+        1024,
+    )
+    mixed = wrapper(x)
+    torch.testing.assert_close(mixed[::2], actual[::2], rtol=0, atol=0)
+    torch.testing.assert_close(mixed[1::2], other[1::2], rtol=0, atol=0)
 
 
 @pytest.mark.skipif(

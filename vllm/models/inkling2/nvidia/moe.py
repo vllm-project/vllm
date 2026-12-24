@@ -46,12 +46,11 @@ class ExpertsLoRA(Protocol):
     """Adds the routed experts' LoRA deltas (`lora.Inkling2MoEWithLoRA`),
     for an experts implementation over expert-sorted rows: row `r` is token
     `perm[r] // topk`, and this rank's experts own rows
-    `[offsets[0], offsets[-1])`. The NVFP4 / MXFP8 experts here (tile-padded
-    rows, quantized activations) do not support it; the BF16 experts a model
-    may plug in instead (SkyRL's `Inkling2BF16Experts`) do.
+    `[offsets[0], offsets[-1])`. Humming experts and BF16 experts support it;
+    packed-activation experts do not.
     """
 
-    def add_w13(  # unref: ignore[unused-method]
+    def add_w13(
         self,
         gate_up: torch.Tensor,
         x: torch.Tensor,
@@ -60,7 +59,7 @@ class ExpertsLoRA(Protocol):
         topk: int,
     ) -> None: ...
 
-    def add_w2(  # unref: ignore[unused-method]
+    def add_w2(
         self,
         down: torch.Tensor,
         activated: torch.Tensor,
@@ -93,10 +92,6 @@ class Inkling2Gate(nn.Module):
 
 
 class Inkling2Experts(nn.Module):
-    # Expert LoRA (`ExpertsLoRA`) needs unquantized experts; experts that
-    # support it (e.g. BF16 ones plugged in by a model) need not define this.
-    supports_lora = False
-
     def __init__(self, config, quant_format: QuantFormat) -> None:
         super().__init__()
         self.ep_rank = get_tensor_model_parallel_rank()
@@ -153,6 +148,7 @@ class Inkling2Experts(nn.Module):
         # Humming weights are repacked after loading.
         self.sm100 = use_sm100_kernels()
         self.sm120 = current_platform.is_device_capability_family(120)
+        self.supports_lora = not (self.sm100 or self.sm120)
         vllm_config = get_current_vllm_config_or_none()
         self.humming_nvfp4 = (
             self.sm120
@@ -279,6 +275,7 @@ class Inkling2Experts(nn.Module):
         plan,
         reduce: bool = True,
         push: SeqParallel | None = None,
+        lora: ExpertsLoRA | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
         """`routing` and `quantized` (`x` in the expert layout) are from
         `ops.moe.route` (on Hopper, `routing` is from
@@ -313,6 +310,7 @@ class Inkling2Experts(nn.Module):
                 self.num_experts * self.ep_size,
                 self.gate_cap,
                 self.up_cap,
+                lora,
             )
         if push is not None:
             # Each rank's fp32 combine is rounded once to bf16.
@@ -379,16 +377,15 @@ class Inkling2MoE(nn.Module):
         Padding tokens (`is_padding` of the forward context) are routed to
         no expert and come out as 0. `lora` (`Inkling2MoEWithLoRA`) adds
         per-expert LoRA deltas inside the expert GEMMs, before any reduce or
-        push; the NVFP4 / MXFP8 experts here do not support it. With
+        push; the packed-activation experts do not support it. With
         routed-experts capture, the expert ids are recorded at the row of
         loop pass `pass_idx`."""
         capture_fn = self.routing_captures[pass_idx].capture_fn
         if capture_fn is not None:
             capture_fn(self.routed_expert_ids(x.contiguous()))
-        if lora is not None:
+        if lora is not None and not getattr(self.experts, "supports_lora", True):
             raise NotImplementedError(
-                "Inkling2 expert LoRA needs BF16 experts; the NVFP4 / MXFP8 "
-                "experts do not support it"
+                "Inkling2 expert LoRA is not supported by packed-activation experts"
             )
         x = x.contiguous()
         gate, experts = self.gate, self.experts
@@ -405,7 +402,7 @@ class Inkling2MoE(nn.Module):
                 experts.expert_bounds,
                 is_padding,
             )
-            return experts(x, selected, None, None, reduce, push)
+            return experts(x, selected, None, None, reduce, push, lora)
         plan = experts.plan(x.shape[0])
         routing, quantized = route(
             x,
