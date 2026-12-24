@@ -3,6 +3,8 @@
 
 import json
 import math
+from copy import deepcopy
+from functools import partial
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
@@ -18,6 +20,8 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import BatchEncoding, LlavaConfig, PreTrainedConfig, TokenizersBackend
 
+from tests.models.registry import HF_EXAMPLE_MODELS
+from tests.models.utils import dummy_hf_overrides
 from tests.quantization.utils import is_quant_method_supported
 from tests.utils import RemoteLaunchRenderServer
 from vllm import SamplingParams, envs
@@ -45,7 +49,9 @@ from vllm.multimodal.parse import (
 )
 from vllm.multimodal.processing.context import profiling_media
 from vllm.multimodal.utils import encode_image_url
+from vllm.multimodal.video_prune.evs import compute_retention_mask
 from vllm.platforms import current_platform
+from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.processors import nano_nemotron_vl as nemotron_processors
 from vllm.transformers_utils.processors.nano_nemotron_vl import (
     DynamicResolutionImageTiler,
@@ -1433,3 +1439,109 @@ def test_omni_mamba_ssm_cache_dtype(
         max_model_len=4096,
     ).create_engine_config()
     assert vllm_config.cache_config.mamba_ssm_cache_dtype == expected
+
+
+def _omni_overrides(config: PreTrainedConfig, *, temporal_patch_size: int):
+    model_info = HF_EXAMPLE_MODELS.get_hf_info("NemotronH_Nano_Omni_Reasoning_V3")
+    config = dummy_hf_overrides(
+        config,
+        exist_overrides=deepcopy(model_info.hf_overrides),
+        use_original_num_layers=model_info.use_original_num_layers,
+    )
+    config.vision_config.video_temporal_patch_size = temporal_patch_size
+    return config
+
+
+def _pruned_omni_kwargs(temporal_patch_size: int) -> dict:
+    model_info = HF_EXAMPLE_MODELS.get_hf_info("NemotronH_Nano_Omni_Reasoning_V3")
+    model_info.check_available_online(on_fail="skip")
+    model_info.check_transformers_version(on_fail="skip")
+    return dict(
+        model_name=model_info.default,
+        trust_remote_code=model_info.trust_remote_code,
+        load_format="dummy",
+        enforce_eager=True,
+        max_model_len=4096,
+        max_num_seqs=2,
+        limit_mm_per_prompt={"image": 0, "video": 1, "audio": 2},
+        video_pruning_rate=0.5,
+        hf_overrides=partial(_omni_overrides, temporal_patch_size=temporal_patch_size),
+    )
+
+
+def _check_pruned_video_layout(model: NemotronH_Nano_VL_V2):
+    num_frames, size = 5, 224
+    num_groups = math.ceil(num_frames / model.video_temporal_patch_size)
+    side = int(size * model.config.downsample_ratio // model.config.patch_size)
+    generator = torch.Generator(_DEVICE).manual_seed(0)
+    frames = torch.randn(num_frames, 3, size, size, device=_DEVICE, generator=generator)
+    frames[2:4] = frames[1]
+    video = dict(
+        pixel_values_flat_video=[frames],
+        video_num_patches=torch.tensor([num_frames]),
+        frames_indices=torch.arange(num_frames),
+        frame_duration_ms=torch.tensor([500]),
+    )
+    (pruned,) = model.embed_multimodal(**video)
+    pruning_rate, model.video_pruning_rate = model.video_pruning_rate, None
+    (full,) = model.embed_multimodal(**video)
+    model.video_pruning_rate = pruning_rate
+
+    mask = compute_retention_mask(full, (num_groups, side, side), 1, pruning_rate)
+    tokens_per_frame = mask.view(num_groups, -1).sum(dim=1).tolist()
+    assert len(set(tokens_per_frame)) > 1
+    token_ids = NanoNemotronVLProcessor.get_video_repl(
+        tokens_per_frame=tokens_per_frame,
+        frames_indices=list(range(num_frames)),
+        frame_duration_ms=500,
+        tokenizer=cached_tokenizer_from_config(model.model_config),
+        img_start_token_ids=model._img_start_token_ids,
+        img_end_token_ids=model._img_end_token_ids,
+        img_context_token_ids=model._img_context_token_ids,
+        video_temporal_patch_size=model.video_temporal_patch_size,
+    ).full
+    token_ids = torch.tensor(token_ids, device=_DEVICE)
+    expected = model.get_language_model().model.embed_tokens(token_ids)
+    expected[token_ids == model._img_context_token_ids[0]] = full[mask]
+    assert torch.equal(pruned, expected)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("temporal_patch_size", [1, 2])
+def test_omni_pruned_video_layout_and_no_gpu_sync(
+    monkeypatch, vllm_runner, enable_pickle, temporal_patch_size: int
+):
+    monkeypatch.setenv("VLLM_GPU_SYNC_CHECK", "error")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    rng = np.random.default_rng(0)
+    clips = [
+        (rng.normal(size=seconds * 16000).astype(np.float32), 16000)
+        for seconds in (3, 1)
+    ]
+    video = rng.integers(0, 255, (5, 224, 224, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 2.0,
+        "duration": 2.5,
+        "total_num_frames": 5,
+        "frames_indices": list(range(5)),
+        "video_backend": "opencv_dynamic",
+        "do_sample_frames": False,
+    }
+
+    with vllm_runner(**_pruned_omni_kwargs(temporal_patch_size)) as runner:
+        runner.apply_model(_check_pruned_video_layout)
+        outputs = runner.llm.generate(
+            [
+                {
+                    "prompt": "<so_embedding><so_embedding>Describe.",
+                    "multi_modal_data": {"audio": clips},
+                },
+                {
+                    "prompt": "<video>Describe.",
+                    "multi_modal_data": {"video": [(video, metadata)]},
+                },
+            ],
+            SamplingParams(temperature=0, max_tokens=4, ignore_eos=True),
+        )
+
+    assert [len(output.outputs[0].token_ids) for output in outputs] == [4, 4]
