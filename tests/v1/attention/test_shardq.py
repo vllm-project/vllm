@@ -31,7 +31,11 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops import shardq
-from vllm.v1.attention.ops.pcp import contiguous_partition, zigzag_partition
+from vllm.v1.attention.ops.pcp import (
+    contiguous_partition,
+    segment_token_ids,
+    zigzag_partition,
+)
 from vllm.v1.attention.ops.shardq import (
     allocate_shardq_buffers,
     build_attention_pcp_batch,
@@ -45,14 +49,11 @@ from vllm.v1.attention.ops.shardq import (
 def test_sp_split_matches_padded_contiguous_input(num_tokens, world):
     """No query may change owners between the SP projection and attention."""
     starts = np.array([0, num_tokens // 3, num_tokens])
-    partition = contiguous_partition(np.diff(starts), world)
     chunk = -(-num_tokens // world)
-    shards = np.split(
-        partition.token_ids(starts), np.cumsum(partition.token_counts)[:-1]
-    )
-    for rank, ids in enumerate(shards):
+    for rank, segments in enumerate(contiguous_partition(np.diff(starts), world)):
         np.testing.assert_array_equal(
-            ids, np.arange(num_tokens)[rank * chunk : (rank + 1) * chunk]
+            segment_token_ids(segments, starts),
+            np.arange(num_tokens)[rank * chunk : (rank + 1) * chunk],
         )
 
 
@@ -223,10 +224,10 @@ def test_sp_replicated_query_projection_returns_original_head_shards(tmp_path):
 @pytest.mark.parametrize("lens", [[4096], [65, 300, 7000], [1000, 64, 64, 129]])
 def test_zigzag_partition_balances_tokens(world, lens):
     qsl = np.r_[0, np.cumsum(lens)]
-    partition = zigzag_partition(np.array(lens), world)
-    per_rank = np.split(
-        partition.token_ids(qsl), np.cumsum(partition.token_counts)[:-1]
-    )
+    per_rank = [
+        segment_token_ids(segments, qsl)
+        for segments in zigzag_partition(np.array(lens), world)
+    ]
     merged = np.sort(np.concatenate(per_rank))
     np.testing.assert_array_equal(merged, np.arange(qsl[-1]))
     for idx in per_rank:

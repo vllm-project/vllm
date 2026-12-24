@@ -34,7 +34,11 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.cp_common import DirectCPWorkspace, direct_cp_enabled
-from vllm.v1.attention.ops.pcp import contiguous_partition, zigzag_partition
+from vllm.v1.attention.ops.pcp import (
+    contiguous_partition,
+    segment_token_ids,
+    zigzag_partition,
+)
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 logger = init_logger(__name__)
@@ -155,31 +159,34 @@ def build_attention_pcp_batch(
         if split_lens.sum() != common_attn_metadata.num_actual_tokens:
             return None
         num_decodes = num_decode_tokens = 0
-        partition = contiguous_partition(split_lens, world)
+        segments_by_rank = contiguous_partition(split_lens, world)
     else:
         split_lens = prefill_lens
-        partition = zigzag_partition(split_lens, world)
-    num_tokens_per_rank = partition.token_counts
+        segments_by_rank = zigzag_partition(split_lens, world)
+    split_starts = np.cumsum(split_lens) - split_lens
+    rank_token_ids = [
+        segment_token_ids(segments, split_starts) for segments in segments_by_rank
+    ]
+    num_tokens_per_rank = [len(ids) for ids in rank_token_ids]
     # A rank without tokens would run FlashMLA's kernel on an empty batch,
     # which it rejects. That takes every request here being shorter than
     # 2 * world tokens; steps large enough for sparse_mla_shard_q_min_tokens
     # virtually never look like that.
-    if num_tokens_per_rank.min() == 0:
+    if min(num_tokens_per_rank) == 0:
         return None
-    token_ids_cpu = partition.token_ids(np.cumsum(split_lens) - split_lens)
     rank_offsets = np.r_[0, np.cumsum(num_tokens_per_rank)]
     local = slice(rank_offsets[rank], rank_offsets[rank + 1])
     device = common_attn_metadata.query_start_loc.device
-    token_ids = async_tensor_h2d(token_ids_cpu, device=device)
+    token_ids = async_tensor_h2d(np.concatenate(rank_token_ids), device=device)
     return AttentionPCPBatch(
         sequence_parallel=sequence_parallel,
         num_decodes=num_decodes,
         num_decode_tokens=num_decode_tokens,
-        num_tokens_per_rank=num_tokens_per_rank.tolist(),
+        num_tokens_per_rank=num_tokens_per_rank,
         token_ids=token_ids,
         rank_offsets=async_tensor_h2d(rank_offsets, device=device),
         local_token_ids=token_ids[local],
-        local_token_ids_cpu=token_ids_cpu[local],
+        local_token_ids_cpu=rank_token_ids[rank],
     )
 
 

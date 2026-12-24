@@ -1708,15 +1708,13 @@ def test_v41_pcp_ring_links_match_request_positions(
     )
     manager = PCPManager(pcp_size, 0, torch.device("cpu"), shard_decode_requests=True)
     query_start = np.array([0, *np.cumsum(lengths)], dtype=np.int32)
-    partition, counts = manager._build_batch_layout(
+    segments_by_rank, counts = manager._build_batch_layout(
         np.array(lengths), np.array(starts), np.array(prefilling), query_start
     )
     width = max(counts)
     capacity = 8
     blocks = [1, (1 << 20) + 2]
-    max_num_segments = (
-        int(partition.segment_counts.max()) if use_active_segments else None
-    )
+    max_num_segments = max(map(len, segments_by_rank)) if use_active_segments else None
     num_rows = (
         max_num_segments
         if max_num_segments is not None
@@ -1730,15 +1728,14 @@ def test_v41_pcp_ring_links_match_request_positions(
         slots = torch.full((width,), -1, dtype=torch.int64)
         local_query_start = [0]
         keys = [-1] * num_rows
-        reqs, offsets, sizes = partition.rank_segments(rank)
-        for row, (req, offset, size) in enumerate(zip(reqs, offsets, sizes)):
+        for row, (req, offset, size) in enumerate(segments_by_rank[rank]):
             begin = starts[req] + offset
             local = slice(local_query_start[-1], local_query_start[-1] + size)
             positions[local] = torch.arange(begin, begin + size)
             slots[local] = blocks[req] * capacity + positions[local] % capacity
             local_query_start.append(local.stop)
             keys[row] = (blocks[req] << 32) | int(positions[local.stop - 1])
-        if reqs.size == 0:
+        if not segments_by_rank[rank]:
             local_query_start.append(0)
         metadata_by_rank.append(
             CompressorMetadata(
@@ -1918,7 +1915,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
         ranks = []
         for rank in range(pcp_size):
             manager = PCPManager(pcp_size, rank, device, shard_decode_requests=True)
-            partition, counts = manager._build_batch_layout(
+            segments_by_rank, counts = manager._build_batch_layout(
                 lengths, starts[request_order], np.array(prefilling), query_start
             )
             width = max(counts)
@@ -1926,10 +1923,10 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
             local_indices = manager._padded_gather_idx[
                 rank * width : (rank + 1) * width
             ]
-            reqs, _, sizes = partition.rank_segments(rank)
-            local_lengths = sizes.tolist() or [0]
+            local_segments = segments_by_rank[rank]
+            local_lengths = [s.length for s in local_segments] or [0]
             local_qsl = torch.tensor([0, *np.cumsum(local_lengths)], dtype=torch.int32)
-            local_reqs = reqs.tolist() or [0]
+            local_reqs = [s.request_index for s in local_segments] or [0]
             common = CommonAttentionMetadata(
                 query_start_loc=local_qsl.to(device),
                 query_start_loc_cpu=local_qsl,
@@ -1954,7 +1951,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
                 )
             )
 
-        max_num_segments = int(partition.segment_counts.max())
+        max_num_segments = max(map(len, segments_by_rank))
         # Each rank's builder contributes its last-row candidates to a gather.
         candidates: list[torch.Tensor] = []
         _build_pcp_ring_metadata(
