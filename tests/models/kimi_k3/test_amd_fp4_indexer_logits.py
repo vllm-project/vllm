@@ -227,3 +227,23 @@ def test_tp8_query_shards_preserve_causal_logits(ctx):
         for rank in range(8)
     ]
     _assert_same(c, _ours(c), torch.cat(rows))
+
+
+@pytest.mark.parametrize("length", [0, 65, 2047, 2048, 300663])
+def test_sampled_selection_overwrites_short_rows(length):
+    """The direct TP gather uses a fresh, uninitialized local index row."""
+    from aiter.ops.topk import top_k_per_row_prefill_sampled
+
+    from vllm.models.kimi_k3.amd.dsa import _sampled_buffers, _sampled_serves
+
+    width, k = 1048576, 2048
+    logits = torch.arange(width, device="cuda", dtype=torch.float32)[None]
+    indices = torch.full((1, k), -777, device="cuda", dtype=torch.int32)
+    ends = torch.tensor([length], device="cuda", dtype=torch.int32)
+    assert _sampled_serves(1, width, k, logits.get_device())
+    starts, scratch = _sampled_buffers(logits.device, 1, width, k)
+    top_k_per_row_prefill_sampled(
+        logits, starts, ends, indices, None, 1, width, 1, k, workspace=scratch
+    )
+    expected = torch.arange(length - k, length, device="cuda", dtype=torch.int32)
+    assert torch.equal(indices[0].sort().values, expected.clamp_min(-1))

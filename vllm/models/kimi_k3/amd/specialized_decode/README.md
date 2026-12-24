@@ -194,6 +194,11 @@ The collective costs more than it saves on short prompts. Disable this
 switch to benchmark short contexts. Top-k order may differ even when
 the set of selected indices is identical.
 
+With `K31_INDEX_TP8=1`, also set `K31_INDEX_DIRECT=1` to gather straight
+into the top-k buffer. This requires the AITER sampled top-k path and
+its registered or staged IPC all-gather. The ordinary gather followed by
+a copy remains the fallback.
+
 Unset the four tuning options after the prologue setting to
 restore the previous behavior. These are kernel tuning settings only.
 The draft model and rejection sampler are configured separately.

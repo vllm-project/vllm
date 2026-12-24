@@ -75,6 +75,7 @@ from .ops.fp4_indexer_prefill import (
     prefill_workspace_bytes,
 )
 
+_DIRECT_INDEX = os.getenv("K31_INDEX_DIRECT") == "1"
 _SHARD_INDEXER = os.environ.get("K31_INDEX_TP8") == "1"
 logger = init_logger(__name__)
 
@@ -362,6 +363,56 @@ def _score_shard(q_payload, q_scales, cache, weights, table, starts, ends, rank)
     )
 
 
+def _gather_selected(group, logits, ends, selected):
+    """Write the eight disjoint rows straight to the shared top-k buffer.
+
+    AITER sampled selection writes -1 into every unused slot, even on a
+    zero-length row. Use an independent input allocation so peer reads
+    cannot race the gather's stores. Restrict this to the known TP8 case.
+    """
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+        SAMPLED_TOPK,
+        lever_on,
+    )
+
+    comm = getattr(group.device_communicator, "aiter_ar_comm", None)
+    if comm is None:
+        return False
+    impl = getattr(comm, "_impl", None)
+    if (
+        impl is None
+        or comm.disabled
+        or not hasattr(impl, "_IS_CAPTURING")
+        or not hasattr(impl, "_capture_registered")
+        or not hasattr(impl, "all_gather_reg")
+        or not hasattr(impl, "all_gather_unreg")
+        or selected.dtype != torch.int32
+        or selected.shape != (8, 2048)
+        or not selected.is_contiguous()
+        or not lever_on(SAMPLED_TOPK)
+        or not _sampled_serves(1, logits.stride(0), 2048, logits.get_device())
+    ):
+        return False
+
+    local = torch.empty_like(selected[:1])
+    if not comm.should_custom_ag(local):
+        return False
+    _select(logits, ends, local)
+    # Same registration protocol and bitwise int32 view as AITER's
+    # custom_all_gather, with a caller-owned destination.
+    gather = impl.all_gather_unreg
+    if (
+        impl._IS_CAPTURING
+        and torch.cuda.is_current_stream_capturing()
+        and impl._capture_registered(local)
+    ):
+        gather = impl.all_gather_reg
+    gather(
+        local.view(torch.float32), out=selected.view(1, -1).view(torch.float32), dim=1
+    )
+    return True
+
+
 def _select_shard(quantized, cache, weights, table, starts, ends, selected):
     from vllm.distributed import get_tp_group
 
@@ -373,6 +424,11 @@ def _select_shard(quantized, cache, weights, table, starts, ends, selected):
     rank = group.rank_in_group
     payload, scales = quantized
     logits = _score_shard(payload, scales, cache, weights, table, starts, ends, rank)
+    if _DIRECT_INDEX and _gather_selected(
+        group, logits, ends[rank : rank + 1], selected
+    ):
+        logger.info_once("Kimi-K3.1 TP8 gathered index rows directly into top-k buffer")
+        return True
     local = selected[rank : rank + 1]
     _select(logits, ends[rank : rank + 1], local)
     selected.copy_(all_gather_last(local).view_as(selected))
@@ -474,6 +530,7 @@ def _fp4_indexer(
         mla_metadata = metadata.get(shardq_layer_name)
         shardq = getattr(mla_metadata, "shardq", None)
         if shardq is not None and shardq.gathered_context is not None:
+            assert mla_metadata is not None
             assert m.num_decode_tokens == shardq.num_decode_tokens
             mla_layer = get_forward_context().no_compile_layers[shardq_layer_name]
             index_view = shardq.gathered_context.gather(
