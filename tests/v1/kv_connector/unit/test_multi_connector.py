@@ -1046,6 +1046,10 @@ def test_shortened_fallback_validates_mooncake_window(adopted):
         config, KVConnectorRole.SCHEDULER, _range_cache("bounded")
     )
     request = create_request(num_tokens=97, do_remote_prefill=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params.update(
+        remote_bootstrap_addr="localhost:12345", transfer_id="transfer"
+    )
     assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
     assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, 96) == (0, 1)
     pd = connector.sub_connectors[1]

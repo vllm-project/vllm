@@ -39,6 +39,7 @@ class PullReqMeta:
     # destination blocks to prevent write-after-free from delayed peer writes.
     failed: bool = False
     num_external_tokens: int = 0
+    start_blocks: list[int | None] | None = None
 
 
 @dataclass(slots=True)
@@ -98,6 +99,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         kv_transfer_params: dict[str, Any],
         load_remote_cache: bool = True,
         num_external_tokens: int = 0,
+        start_blocks: list[int | None] | None = None,
     ):
         transfer_id = kv_transfer_params["transfer_id"]
         if load_remote_cache:
@@ -109,6 +111,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
                 remote_bootstrap_addr=kv_transfer_params["remote_bootstrap_addr"],
                 transfer_id=transfer_id,
                 num_external_tokens=num_external_tokens,
+                start_blocks=start_blocks,
             )
         else:
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)

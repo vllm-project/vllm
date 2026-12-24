@@ -45,6 +45,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
+    KVLoadRange,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -77,6 +78,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
     MooncakeLeaseHeartbeat,
+    MooncakeRangeRequest,
     MooncakeXferMetadata,
     MooncakeXferResponse,
     MooncakeXferResponseStatus,
@@ -116,10 +118,12 @@ from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -330,6 +334,7 @@ class TransferRequest:
     key: ReqId
     src_block_ids: list[list[int]]
     dst_block_ids: list[list[int]]
+    start_blocks: list[int | None] | None = None
 
 
 def _physical_block_pair(
@@ -350,6 +355,8 @@ def _group_blocks(
     source, target = request.src_block_ids, request.dst_block_ids
     if not plan.remapped and not (len(source) == len(target) == len(plan.splits)):
         raise ValueError("KV group count mismatch")
+    if request.start_blocks is not None and len(request.start_blocks) != len(target):
+        raise ValueError("Range start count mismatch")
     for pairs, copies in plan.by_group.items():
         src_ids: list[int] = []
         dst_ids: list[int] = []
@@ -357,6 +364,12 @@ def _group_blocks(
             if i >= len(source) or j >= len(target):
                 raise ValueError("Region-mapped imports reference a missing KV group")
             src, dst = source[i], target[j]
+            if request.start_blocks is not None:
+                start = request.start_blocks[j]
+                if start is not None:
+                    if start < 0:
+                        raise ValueError("Negative range start")
+                    src = src[start : start + len(dst)]
             if plan.remapped:
                 if any(block <= 0 for block in src + dst):
                     raise ValueError("Region-mapped imports cannot transfer null pages")
@@ -1109,6 +1122,31 @@ class MooncakeConnector(MooncakeBaseConnector):
                 connector_config=self.connector_config,
             )
 
+    @property
+    def supports_load_range(self) -> bool:
+        return bool(
+            self.connector_scheduler and self.connector_scheduler.supports_load_range
+        )
+
+    def get_loadable_window_group_ids(
+        self, request: "Request", end_token: int
+    ) -> tuple[int, ...]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_loadable_window_group_ids(
+            request, end_token
+        )
+
+    def update_state_after_alloc_for_range(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        load_range: KVLoadRange,
+    ) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.update_state_after_alloc_for_range(
+            request, blocks, load_range
+        )
+
 
 class MooncakeConnectorScheduler:
     """Implementation of Scheduler side methods."""
@@ -1120,6 +1158,16 @@ class MooncakeConnectorScheduler:
     @property
     def _kv_lease_duration(self) -> float | None:
         return self.connector_config.kv_lease_duration
+
+    _REMOTE_PREFILL_FIELDS = (
+        "remote_engine_id",
+        "remote_bootstrap_addr",
+        "transfer_id",
+    )
+
+    @classmethod
+    def _missing_remote_prefill_fields(cls, params: dict[str, Any]) -> list[str]:
+        return [field for field in cls._REMOTE_PREFILL_FIELDS if field not in params]
 
     def __init__(
         self,
@@ -1133,6 +1181,9 @@ class MooncakeConnectorScheduler:
         self.vllm_config = vllm_config
         self.block_size = vllm_config.cache_config.block_size
         self.kv_cache_config = kv_cache_config
+        self._scheduler_block_size, _ = resolve_kv_cache_block_sizes(
+            kv_cache_config, vllm_config
+        )
 
         assert vllm_config.kv_transfer_config
         self.is_kv_producer: bool = (
@@ -1158,11 +1209,25 @@ class MooncakeConnectorScheduler:
         self._bounded_replay = any(
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
         )
+        # Attention pages are independently addressable. Recurrent-state pages
+        # cannot be safely composed from concurrent prefix sources.
+        parallel = vllm_config.parallel_config
+        self.supports_load_range = (
+            not self._layerwise
+            and parallel.decode_context_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and all(
+                g.manager_cls in (FullAttentionManager, SlidingWindowManager)
+                and all(type(s) is AttentionSpec for s in g.kv_cache_specs.values())
+                for g in kv_cache_config.kv_cache_groups
+            )
+        )
 
         # Requests that need to start recv/send.
         # New requests are added by update_state_after_alloc in
         # the scheduler. Used to make metadata passed to Worker.
         self._reqs_need_recv: dict[ReqId, tuple[Request, list[list[int]], int]] = {}
+        self._range_start_blocks: dict[ReqId, list[int | None]] = {}
         self._reqs_need_send: dict[ReqId, tuple[Request, list[list[int]]]] = {}
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
@@ -1394,6 +1459,14 @@ class MooncakeConnectorScheduler:
         if params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
             assert not self.is_kv_producer
+            missing = self._missing_remote_prefill_fields(params)
+            if missing:
+                logger.warning(
+                    "Ignoring remote prefill for request %s: missing %s",
+                    request.request_id,
+                    ", ".join(missing),
+                )
+                return 0, False
             count = self._get_remote_prefill_token_count(request) - num_computed_tokens
             if count > 0:
                 return count, True
@@ -1418,14 +1491,13 @@ class MooncakeConnectorScheduler:
 
         if params.get("do_remote_prefill"):
             assert not self.is_kv_producer
-            if all(
-                p in params
-                for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
-            ):
+            if not self._missing_remote_prefill_fields(params):
                 # Zero means no load, including when MultiConnector chose
                 # another connector. Still notify P to release its blocks.
                 unhashed_block_ids = (
-                    blocks.get_unhashed_block_ids_all_groups()
+                    self.kv_cache_config.select_transfer_block_ids(
+                        blocks.get_unhashed_block_ids_all_groups()
+                    )
                     if num_external_tokens > 0
                     else ()
                 )
@@ -1465,6 +1537,65 @@ class MooncakeConnectorScheduler:
                 self._reqs_need_send[request.request_id] = (request, [])
                 self.far.track(request)
 
+    def get_loadable_window_group_ids(
+        self, request: "Request", end_token: int
+    ) -> tuple[int, ...]:
+        if not self.supports_load_range:
+            return ()
+        matched, _ = self.get_num_new_matched_tokens(request, 0)
+        if matched != end_token:
+            return ()
+        return tuple(
+            i
+            for i in self.kv_cache_config.transfer_group_ids
+            if self.kv_cache_config.kv_cache_groups[i].manager_cls
+            is SlidingWindowManager
+        )
+
+    def update_state_after_alloc_for_range(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        load_range: KVLoadRange,
+    ) -> None:
+        assert self.supports_load_range
+        assert not load_range.num_tokens or (
+            load_range.start_token % self._scheduler_block_size == 0
+        )
+        params = request.kv_transfer_params
+        assert params and params.get("do_remote_prefill")
+        assert not self.is_kv_producer
+        block_ids = blocks.get_block_ids()
+        selected: list[list[int]] = []
+        starts: list[int | None] = []
+        for group_id, block_size in zip(
+            self.kv_cache_config.transfer_group_ids,
+            (g.block_size for g in self.kv_cache_config.transfer_groups),
+            strict=True,
+        ):
+            manager = self.kv_cache_config.kv_cache_groups[group_id].manager_cls
+            group = block_ids[group_id]
+            if manager is SlidingWindowManager:
+                if group_id in load_range.window_group_ids:
+                    assert load_range.window_end_token is not None
+                    end = cdiv(load_range.window_end_token, block_size)
+                    selected.append(list(group[:end]))
+                else:
+                    selected.append([])
+                starts.append(None)
+            else:
+                start = load_range.start_token // block_size
+                end = cdiv(load_range.end_token, block_size)
+                selected.append(list(group[start:end]) if load_range.num_tokens else [])
+                starts.append(start)
+        self._reqs_need_recv[request.request_id] = (
+            request,
+            self.get_sw_clipped_blocks(selected),
+            load_range.num_tokens,
+        )
+        self._range_start_blocks[request.request_id] = starts
+        params["do_remote_prefill"] = False
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
@@ -1481,6 +1612,7 @@ class MooncakeConnectorScheduler:
                     local_block_ids=block_ids,
                     kv_transfer_params=req.kv_transfer_params,
                     num_external_tokens=num_external_tokens,
+                    start_blocks=self._range_start_blocks.pop(req_id, None),
                 )
             self._reqs_need_recv.clear()
 
@@ -1593,16 +1725,17 @@ class MooncakeConnectorScheduler:
 
         # TODO: check whether block_ids actually ever be 0. If not we could
         # remove the conditional below
-        delay_free_blocks = any(len(group) > 0 for group in block_ids)
+        transfer_block_ids = self.kv_cache_config.select_transfer_block_ids(block_ids)
+        delay_free_blocks = any(len(group) > 0 for group in transfer_block_ids)
 
         if delay_free_blocks:
             if self._layerwise:
                 self._pending_layerwise_sends.add(request.request_id)
             self._reqs_need_send[request.request_id] = (
                 request,
-                list(self.kv_cache_config.select_transfer_block_ids(block_ids))
+                list(transfer_block_ids)
                 if self._layerwise
-                else self.get_sw_clipped_blocks(block_ids),
+                else self.get_sw_clipped_blocks(transfer_block_ids),
             )
 
         return delay_free_blocks, None
@@ -2266,7 +2399,12 @@ class MooncakeConnectorWorker:
                 await sock.send_multipart((identity, self._encoder.encode(response)))
                 return
         expired_reqs: list[ReqId] = []
-        for d_req_id, (transfer_id, _) in meta.req_blocks.items():
+        for d_req_id, request_blocks in meta.req_blocks.items():
+            transfer_id = (
+                request_blocks.transfer_id
+                if isinstance(request_blocks, MooncakeRangeRequest)
+                else request_blocks[0]
+            )
             if transfer_id not in self.reqs_need_send:
                 if transfer_id in self._expired_transfer_ids:
                     expired_reqs.append(d_req_id)
@@ -2548,10 +2686,14 @@ class MooncakeConnectorWorker:
         meta: MooncakeXferMetadata,
         plan: TransferPlan,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[ReqId], str | None]:
-        requests = [
-            TransferRequest(req_id, send.local_block_ids, meta.req_blocks[req_id][1])
-            for req_id, send in ready_reqs
-        ]
+        requests = []
+        for req_id, send in ready_reqs:
+            blocks = meta.req_blocks[req_id]
+            if isinstance(blocks, MooncakeRangeRequest):
+                dst, starts = blocks.block_ids, blocks.start_blocks
+            else:
+                dst, starts = blocks[1], None
+            requests.append(TransferRequest(req_id, send.local_block_ids, dst, starts))
         return plan_transfer_descriptors(requests, plan)
 
     def _validate_region_mapped_layout(
@@ -3592,8 +3734,16 @@ class MooncakeConnectorWorker:
         # Filter the wire request only; all ranks retain their completion state.
         req_blocks = {
             req_id: (
-                pull_meta.transfer_id,
-                self._filter_host_block_ids(pull_meta.local_block_ids),
+                MooncakeRangeRequest(
+                    pull_meta.transfer_id,
+                    self._filter_host_block_ids(pull_meta.local_block_ids),
+                    pull_meta.start_blocks,
+                )
+                if pull_meta.start_blocks is not None
+                else (
+                    pull_meta.transfer_id,
+                    self._filter_host_block_ids(pull_meta.local_block_ids),
+                )
             )
             for req_id, pull_meta in pull_metas.items()
         }
@@ -3617,7 +3767,9 @@ class MooncakeConnectorWorker:
 
     def _build_xfer_metadata(
         self,
-        req_blocks: dict[ReqId, tuple[TransferId, list[list[int]]]],
+        req_blocks: dict[
+            ReqId, tuple[TransferId, list[list[int]]] | MooncakeRangeRequest
+        ],
         *,
         include_regions: bool,
         read_lease_timeout_s: float | None = None,

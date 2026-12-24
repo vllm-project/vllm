@@ -35,6 +35,7 @@ from vllm.config import CUDAGraphMode, KVTransferConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     kv_connector_may_load_foreign_kv,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     mooncake_connector,
     mooncake_pull_connector,
@@ -54,8 +55,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     LeaseHeartbeat,
     MooncakeConnector,
     MooncakeConnectorMetadata,
+    MooncakeConnectorScheduler,
     MooncakeConnectorWorker,
     MooncakeLeaseHeartbeat,
+    MooncakeRangeRequest,
     MooncakeXferMetadata,
     MooncakeXferResponse,
     MooncakeXferResponseStatus,
@@ -262,6 +265,105 @@ def _make_packed_mla_kv_cache_config(
         kv_cache_tensors=[],
         kv_cache_groups=groups,
     )
+
+
+@pytest.mark.parametrize(
+    "load_range,expected",
+    [
+        (KVLoadRange(16, 48), [[101, 102], []]),
+        (
+            KVLoadRange(64, 96, window_group_ids=(1,), window_end_token=96),
+            [[104, 105], [203, 204, 205]],
+        ),
+        (
+            KVLoadRange(95, 95, window_group_ids=(1,), window_end_token=95),
+            [[], [203, 204, 205]],
+        ),
+    ],
+)
+def test_piecewise_load_selects_exact_destination_groups(load_range, expected):
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+    from .utils import make_kv_cache_config
+
+    config = create_vllm_config(kv_connector="MooncakeConnector")
+    caches = make_kv_cache_config(16, swa_enabled=True, sw_size=32)
+    scheduler = MooncakeConnectorScheduler(
+        config,
+        "engine",
+        caches,
+        connector_config=resolve_connector_config(config.kv_transfer_config),
+    )
+    request = create_request(num_tokens=96, do_remote_prefill=True)
+    request.kv_transfer_params.update(
+        transfer_id="transfer", remote_bootstrap_addr="localhost:1234"
+    )
+    blocks = KVCacheBlocks(
+        tuple(
+            [KVCacheBlock(i) for i in range(start, start + 7)] for start in (100, 200)
+        )
+    )
+
+    scheduler.update_state_after_alloc_for_range(request, blocks, load_range)
+    assert scheduler._reqs_need_recv[request.request_id][1] == expected
+    assert scheduler._range_start_blocks[request.request_id] == [
+        load_range.start_token // 16,
+        None,
+    ]
+
+
+def test_piecewise_window_requires_original_prefill_endpoint():
+    from .utils import make_kv_cache_config
+
+    config = create_vllm_config(kv_connector="MooncakeConnector")
+    scheduler = MooncakeConnectorScheduler(
+        config,
+        "engine",
+        make_kv_cache_config(16, swa_enabled=True),
+        connector_config=resolve_connector_config(config.kv_transfer_config),
+    )
+    request = create_request(num_tokens=96, do_remote_prefill=True)
+    request.kv_transfer_params.update(
+        transfer_id="transfer", remote_bootstrap_addr="localhost:1234"
+    )
+    assert scheduler.get_loadable_window_group_ids(request, 96) == (1,)
+    assert scheduler.get_loadable_window_group_ids(request, 64) == ()
+    request.kv_transfer_params = None
+    assert scheduler.get_loadable_window_group_ids(request, 96) == ()
+
+
+@pytest.mark.parametrize("mamba", [False, True])
+def test_piecewise_recurrent_falls_back(mamba):
+    from .utils import make_kv_cache_config
+
+    config = create_vllm_config(kv_connector="MooncakeConnector")
+    scheduler = MooncakeConnectorScheduler(
+        config,
+        "engine",
+        make_kv_cache_config(16, mamba_enabled=mamba),
+        connector_config=resolve_connector_config(config.kv_transfer_config),
+    )
+    assert scheduler.supports_load_range is not mamba
+
+
+def test_range_wire_preserves_offsets_and_rejects_legacy_decoder():
+    value = MooncakeXferMetadata(
+        remote_hostname="localhost",
+        remote_port=1234,
+        remote_tp_size=1,
+        remote_tp_rank=0,
+        req_blocks={"req": MooncakeRangeRequest("transfer", [[100, 101]], [1])},
+        regions=[],
+    )
+    encoded = msgspec.msgpack.encode(value)
+    assert msgspec.msgpack.decode(encoded, type=MooncakeXferMetadata) == value
+
+    class LegacyMetadata(msgspec.Struct):
+        req_blocks: dict[str, tuple[str, list[list[int]]]]
+
+    with pytest.raises(msgspec.ValidationError):
+        msgspec.msgpack.decode(encoded, type=LegacyMetadata)
 
 
 class FakeMooncakeWrapper:
@@ -2689,6 +2791,36 @@ def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool
             ]
 
 
+def test_register_kv_caches_excludes_non_transfer_groups():
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=4,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    groups = [
+        make_kv_cache_group(
+            [f"model.layers.{i}.self_attn"],
+            spec,
+            enable_kv_transfer=i > 0,
+        )
+        for i in range(3)
+    ]
+    kv_cache_config, kv_caches = _allocate_kv_caches(groups)
+    with mooncake_register_worker(kv_cache_config) as (worker, _):
+        worker.register_kv_caches(kv_caches)
+        regions = worker.registered_regions
+        assert [r.layer_name for r in regions] == [
+            "model.layers.1.self_attn",
+            "model.layers.2.self_attn",
+        ]
+        assert [r.group_index for r in regions] == [0, 1]
+        assert [r.base_addr for r in regions] == [
+            kv_caches[name].data_ptr()
+            for name in ("model.layers.1.self_attn", "model.layers.2.self_attn")
+        ]
+
+
 def test_register_kv_caches_supports_mixed_mla_and_eagle_shapes():
     """Mixed MLA+Eagle caches should register by byte length, not shape."""
     block_size = maybe_update_block_size(16)
@@ -2856,7 +2988,8 @@ def test_contiguous_runs(src, dst, starts, run_lens):
 
 
 @pytest.mark.parametrize("kv_block_len", [256, 128])
-def test_plan_writes_fragmented_block_ids(kv_block_len):
+@pytest.mark.parametrize("range_load", [False, True])
+def test_plan_writes_fragmented_block_ids(kv_block_len, range_load):
     """Fragmented ids give one copy per contiguous run per layer, in layer order.
 
     A kv_block_len shorter than the block row cannot be merged across blocks.
@@ -2875,10 +3008,27 @@ def test_plan_writes_fragmented_block_ids(kv_block_len):
         ]
         for base in (0x100000, 0xA00000)
     )
-    request = mooncake_connector.TransferRequest("d", [[3, 4, 9, 6]], [[7, 8, 2, 5]])
+    transfer_id = "xfer-fragmented"
+    send_meta = SendBlockMeta(
+        p_req_id="p-fragmented",
+        transfer_id=transfer_id,
+        local_block_ids=[[3, 4, 9, 6]],
+        ready=asyncio.Event(),
+    )
+    xfer_meta = _xfer_meta(
+        remote_regions, {"d-fragmented": (transfer_id, [[7, 8, 2, 5]])}
+    )
+    if range_load:
+        send_meta.local_block_ids = [[80, 3, 4, 9, 6, 90]]
+        xfer_meta.req_blocks["d-fragmented"] = MooncakeRangeRequest(
+            transfer_id, [[7, 8, 2, 5]], [1]
+        )
+
     src_ptrs, dst_ptrs, lengths, err_reqs, err_msg = (
-        mooncake_connector.plan_transfer_descriptors(
-            [request], _test_plan(local_regions, remote_regions)
+        MooncakeConnectorWorker._plan_writes(
+            [("d-fragmented", send_meta)],
+            xfer_meta,
+            _test_plan(local_regions, remote_regions),
         )
     )
     if kv_block_len == block_len:
