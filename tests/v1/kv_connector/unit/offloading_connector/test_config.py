@@ -255,14 +255,20 @@ def _multi_layer_group(layer_names: list[str], spec_kind: str) -> KVCacheGroup:
 
 
 def _make_mamba_hybrid_kv_cache_config() -> KVCacheConfig:
-    return KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            make_kv_cache_group(["full_layer"], _full_attention_spec()),
-            _mamba_group(["mamba_layer"]),
-        ],
+    # Planning resolves the zeroing flag and the pipeline stages on a real
+    # engine; a hand-built config sets them here.
+    config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["full_layer"], _full_attention_spec()),
+                _mamba_group(["mamba_layer"]),
+            ],
+        )
     )
+    config.needs_kv_cache_zeroing = True
+    return config
 
 
 def _parallelism_agnostic(
@@ -488,7 +494,7 @@ def test_offloading_skips_scratch_group():
     ]
     config = _make_vllm_config()
 
-    kv_cache_config = as_single_stage(kv_cache_config)
+    kv_cache_config = as_single_stage(kv_cache_config, force=True)
     offloading_config = build_offloading_config(config, kv_cache_config)
     scheduler_config = SchedulerOffloadConfig.from_spec(
         MockOffloadingSpec(offloading_config), config, kv_cache_config

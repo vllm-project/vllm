@@ -138,7 +138,6 @@ def test_store_trigger_config_and_allowed_specs(tmp_path):
         " ON_PREEMPTION ",
         "ON_PREEMPTION",
         "on_handoff",
-        "on_overwrite",
         "unknown",
         123,
         None,

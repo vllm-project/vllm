@@ -124,7 +124,7 @@ class _OffloadEventMetadata(
 
 
 @dataclass(slots=True)
-class _RequestEventContext:
+class RequestEventContext:
     """Request data used to describe complete offloaded chunks."""
 
     block_hashes: list[BlockHash]
@@ -218,7 +218,7 @@ class OffloadingEventsTracker:
         # OffloadKey -> payload snapshot, kept until final removal or reset.
         self._pending_event_metadata: dict[OffloadKey, _OffloadEventMetadata] = {}
         # Active and recently-removed request data, by req_id.
-        self._request_contexts: dict[str, _RequestEventContext] = {}
+        self._request_contexts: dict[str, RequestEventContext] = {}
         # Removed req_ids whose contexts are kept for later events, oldest first.
         self._retired_request_contexts: OrderedDict[str, None] = OrderedDict()
         self._max_retired_request_contexts = max_retired_request_contexts
@@ -236,7 +236,7 @@ class OffloadingEventsTracker:
         if not self.self_describing_enabled:
             return
         self._retired_request_contexts.pop(request.request_id, None)
-        self._request_contexts[request.request_id] = _RequestEventContext(
+        self._request_contexts[request.request_id] = RequestEventContext(
             block_hashes=request.block_hashes,
             all_token_ids=request.all_token_ids,
             lora_request=request.lora_request,
@@ -260,7 +260,7 @@ class OffloadingEventsTracker:
 
     def _metadata_for(
         self,
-        state: _RequestEventContext,
+        state: RequestEventContext,
         key: OffloadKey,
         boundary: int | None,
     ) -> _OffloadEventMetadata | None:
@@ -317,6 +317,43 @@ class OffloadingEventsTracker:
         if existing := self._pending_event_metadata.get(key):
             meta.active_residencies |= existing.active_residencies
         self._pending_event_metadata[key] = meta
+
+    def request_event_context(self, req_id: str) -> RequestEventContext | None:
+        """The event context that `on_new_request` retained for a request."""
+        return self._request_contexts.get(req_id)
+
+    def record_lazy_store(
+        self,
+        state: RequestEventContext | None,
+        group_config: "GroupOffloadConfig",
+        chunk_idx: int,
+        offload_key: OffloadKey,
+    ) -> None:
+        """Snapshot the payload for a store offered after its request ended.
+
+        `state` is the context that `on_new_request` retained; the recorded
+        chunk holds it, so it outlives the request. Its lists are live, so a
+        request that another connector truncated since falls back to the
+        placeholder payload instead of failing the store batch.
+        """
+        if not self.self_describing_enabled or state is None:
+            return
+        if not describes_group(group_config):
+            return
+        # Guard the bounds that _build_event_metadata asserts.
+        last_hash_idx = (chunk_idx + 1) * group_config.hashes_per_chunk
+        if len(state.block_hashes) < last_hash_idx:
+            return
+        if len(state.all_token_ids) < (chunk_idx + 1) * group_config.tokens_per_chunk:
+            return
+        # Same refusal that _metadata_for applies on the manager-side path;
+        # the lazy path has no fallback that could rebuild the payload.
+        if state.resumable or (state.kv_transfer_params or {}).get("_p_side_truncated"):
+            return
+        meta = self._build_event_metadata(state, group_config, chunk_idx)
+        if existing := self._pending_event_metadata.get(offload_key):
+            meta.active_residencies |= existing.active_residencies
+        self._pending_event_metadata[offload_key] = meta
 
     def record_lookup(
         self,
@@ -487,7 +524,7 @@ class OffloadingEventsTracker:
 
     def _build_event_metadata(
         self,
-        req: Request | _RequestEventContext,
+        req: Request | RequestEventContext,
         group_config: "GroupOffloadConfig",
         chunk_idx: int,
     ) -> _OffloadEventMetadata:

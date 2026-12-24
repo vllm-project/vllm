@@ -240,6 +240,21 @@ def test_store_completed_after_finish_keeps_its_positions():
     assert event.positions == [16, 32]
 
 
+def test_cpu_stored_event_of_a_request_free_store_names_no_request():
+    manager = CPUOffloadingManager(num_chunks=2, enable_events=True)
+    keys = to_keys([1, 2])
+    assert (
+        manager.prepare_store(keys, [16, 32], None, trigger=StoreTrigger.ON_OVERWRITE)
+        is not None
+    )
+    manager.complete_store(keys, [16, 32], None, trigger=StoreTrigger.ON_OVERWRITE)
+
+    [event] = manager.take_events()
+    assert not event.removed
+    assert event.req_id is None
+    assert event.positions is None
+
+
 def test_on_step_end_reports_the_stored_events_and_stats():
     manager = CPUOffloadingManager(num_chunks=2, enable_events=True)
     req_context = make_req_context("writer")
@@ -3953,6 +3968,62 @@ def test_lru_insert_orders_positioned_chunks_without_followup_access(ready_on_in
     assert policy.get(head) is not None
 
 
+def test_lru_offer_without_a_request_makes_the_chunk_newest():
+    """A store with no request that names a resident chunk is an access."""
+    policy = LRUCachePolicy(cache_capacity=2)
+    first, second = to_keys([1, 2])
+    for chunk_id, key in enumerate([first, second]):
+        chunk = ChunkStatus(chunk_id)
+        chunk.ref_cnt = 0
+        policy.insert(key, chunk, None, None)
+
+    policy.on_request_access([first], {}, None)
+
+    evicted = policy.evict(1, set())
+    assert evicted is not None
+    assert [key for key, _ in evicted] == [second]
+
+
+def test_arc_offer_without_a_request_promotes_to_t2():
+    """A store with no request that names a resident chunk is a second
+    observation, so ARC moves it to the frequent list."""
+    policy = ARCCachePolicy(cache_capacity=4)
+    first, second = to_keys([1, 2])
+    for chunk_id, key in enumerate([first, second]):
+        chunk = ChunkStatus(chunk_id)
+        chunk.ref_cnt = 0
+        policy.insert(key, chunk, None, None)
+
+    policy.on_request_access([first], {}, None)
+
+    assert first in policy.t2
+    assert second in policy.t1
+
+    evicted = policy.evict(1, set())
+    assert evicted is not None
+    assert [key for key, _ in evicted] == [second]
+
+
+def test_arc_offer_without_a_request_keeps_the_prefix_newest():
+    """The handler offers the deepest chunk first, so the prefix must end up
+    last, and evict last, in the frequent list."""
+    policy = ARCCachePolicy(cache_capacity=4)
+    prefix, deep = to_keys([1, 2])
+    for chunk_id, key in enumerate([prefix, deep]):
+        chunk = ChunkStatus(chunk_id)
+        chunk.ref_cnt = 0
+        policy.insert(key, chunk, None, None)
+
+    policy.on_request_access([deep, prefix], {}, None)
+
+    assert list(policy.t2) == [deep, prefix]
+    assert not policy.t1
+
+    evicted = policy.evict(1, set())
+    assert evicted is not None
+    assert [key for key, _ in evicted] == [deep]
+
+
 def test_store_trigger_and_success_are_keyword_only():
     manager = CPUOffloadingManager(num_chunks=4)
     keys = to_keys([1])
@@ -3974,3 +4045,116 @@ def test_store_trigger_and_success_are_keyword_only():
             StoreTrigger.ON_COMPUTE,  # ty: ignore[too-many-positional-arguments]
         )
     manager.complete_store(keys, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+
+def test_overwrite_store_needs_no_request_context():
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2])
+
+    output = manager.prepare_store(
+        keys, [16, 32], None, trigger=StoreTrigger.ON_OVERWRITE
+    )
+    assert output is not None
+    assert output.keys_to_store == keys
+    manager.complete_store(keys, [16, 32], None, trigger=StoreTrigger.ON_OVERWRITE)
+    assert manager.lookup(keys[0], _EMPTY_REQ_CTX) == LookupResult.HIT
+
+
+def test_overwrite_store_of_an_in_flight_key_needs_no_request_context():
+    manager = make_cpu_manager()
+    [key] = to_keys([1])
+
+    assert manager.prepare_store([key], [16], None, trigger=StoreTrigger.ON_OVERWRITE)
+    # The first copy has not completed, so the chunk is pending, not ready.
+    assert manager.prepare_store([key], [16], None, trigger=StoreTrigger.ON_OVERWRITE)
+
+
+def test_a_held_chunk_that_gets_new_data_becomes_the_newest():
+    """A resident chunk whose GPU copy dies again was served by this tier, so
+    the offer makes it the newest chunk."""
+    manager = make_cpu_manager(num_chunks=2)
+    first, second, third = to_keys([1, 2, 3])
+    for key in (first, second):
+        assert manager.prepare_store(
+            [key], [16], None, trigger=StoreTrigger.ON_OVERWRITE
+        )
+        manager.complete_store([key], [16], None, trigger=StoreTrigger.ON_OVERWRITE)
+
+    output = manager.prepare_store(
+        [first], [16], None, trigger=StoreTrigger.ON_OVERWRITE
+    )
+    assert output is not None
+    assert not output.keys_to_store
+
+    output = manager.prepare_store(
+        [third], [16], None, trigger=StoreTrigger.ON_OVERWRITE
+    )
+    assert output is not None
+    assert output.evicted_keys == [second]
+
+
+def test_two_triggers_store_one_copy_of_a_key():
+    """A manager with both triggers drops a key that the other trigger stores
+    or has in flight, so the handlers need not know of each other."""
+    manager = make_cpu_manager()
+    in_flight, stored = to_keys([1, 2])
+    ctx = make_req_context("req")
+
+    output = manager.prepare_store(
+        [in_flight], [16], ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert output is not None and output.keys_to_store == [in_flight]
+    output = manager.prepare_store(
+        [in_flight], [16], None, trigger=StoreTrigger.ON_OVERWRITE
+    )
+    assert output is not None and not output.keys_to_store
+
+    assert manager.prepare_store(
+        [stored], [16], None, trigger=StoreTrigger.ON_OVERWRITE
+    )
+    manager.complete_store([stored], [16], None, trigger=StoreTrigger.ON_OVERWRITE)
+    output = manager.prepare_store([stored], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert output is not None and not output.keys_to_store
+
+
+def _overwrite_store(manager: CPUOffloadingManager, keys: list[OffloadKey]):
+    positions = [(i + 1) * 16 for i in range(len(keys))]
+    output = manager.prepare_store(
+        keys, positions, None, trigger=StoreTrigger.ON_OVERWRITE
+    )
+    assert output is not None
+    manager.complete_store(keys, positions, None, trigger=StoreTrigger.ON_OVERWRITE)
+    return output
+
+
+def _make_arc_ghost():
+    """Return an ARC manager with one chunk, and a key in B1."""
+    manager = make_cpu_manager(num_chunks=1, cache_policy="arc")
+    policy = manager._policy
+    assert isinstance(policy, ARCCachePolicy)
+    ghost, other = to_keys([1, 2])
+    return manager, policy, ghost, other
+
+
+def test_arc_overwrite_store_of_a_ghost_key_adapts():
+    """ARC learns from an ON_OVERWRITE store of an evicted key."""
+    manager, policy, ghost, other = _make_arc_ghost()
+    _overwrite_store(manager, [ghost])
+    _overwrite_store(manager, [other])
+    assert ghost in policy.b1
+
+    _overwrite_store(manager, [ghost])
+    assert policy.target_t1_size == 1
+    assert ghost in policy.t1
+
+
+def test_arc_compute_store_of_a_ghost_key_stays_in_t1():
+    """The eager store path does not change."""
+    manager, policy, ghost, other = _make_arc_ghost()
+    for i, key in enumerate((ghost, other, ghost)):
+        ctx = make_req_context(f"req-{i}")
+        assert manager.prepare_store([key], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store([key], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    assert policy.target_t1_size == 1
+    assert ghost in policy.t1
