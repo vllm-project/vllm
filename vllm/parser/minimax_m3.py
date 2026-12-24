@@ -20,7 +20,8 @@ items as `<item>`). Arguments are emitted once the whole `<invoke>` is
 parsed. Reasoning is handled by `MiniMaxM3ReasoningParser`.
 
 Unmatched parameter closing tags are ignored. Open parameters are closed at
-their ancestor's closing tag or at the end of the invoke body.
+their ancestor's closing tag or at the end of the parseable invoke body.
+Exceeding the depth limit discards the open parameter and logs a warning.
 """
 
 from __future__ import annotations
@@ -97,7 +98,8 @@ def _parse_invoke_params(raw_args: str) -> list[tuple[str, _Element]]:
     """Parse one `<invoke>` body, repairing mismatched parameter tags."""
     params: list[tuple[str, _Element]] = []
     stack: list[_OpenElement] = []
-    stray_closers = ancestor_repairs = end_repairs = 0
+    stray_closers = ancestor_repairs = 0
+    depth_exceeded = False
     pos = 0
 
     def close_element() -> None:
@@ -110,9 +112,6 @@ def _parse_invoke_params(raw_args: str) -> list[tuple[str, _Element]]:
             marker = raw_args.find(NAMESPACE, pos)
             if marker < 0:
                 stack[-1].text_parts.append(raw_args[pos:])
-                end_repairs = len(stack)
-                while stack:
-                    close_element()
                 break
             stack[-1].text_parts.append(raw_args[pos:marker])
         else:
@@ -139,16 +138,24 @@ def _parse_invoke_params(raw_args: str) -> list[tuple[str, _Element]]:
                     break
             else:
                 stray_closers += 1
-        elif not name.strip() or len(stack) >= MAX_ELEMENT_DEPTH:
+        elif not name.strip():
+            break
+        elif len(stack) >= MAX_ELEMENT_DEPTH:
+            depth_exceeded = True
             break
         else:
             stack.append(_OpenElement(name))
 
-    if stray_closers or ancestor_repairs or end_repairs:
+    end_repairs = 0 if depth_exceeded else len(stack)
+    for _ in range(end_repairs):
+        close_element()
+
+    if stray_closers or ancestor_repairs or end_repairs or depth_exceeded:
         logger.warning(
-            "Repaired MiniMax M3 tool arguments (ignored closing tags: %d, "
+            "%s MiniMax M3 tool arguments (ignored closing tags: %d, "
             "elements closed before ancestor: %d, elements closed at end: %d). "
             "Kept %d parameters (up to eight names: %r).",
+            "Depth limit exceeded while parsing" if depth_exceeded else "Repaired",
             stray_closers,
             ancestor_repairs,
             end_repairs,

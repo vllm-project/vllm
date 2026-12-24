@@ -229,13 +229,14 @@ def test_non_streaming_nested_tool_call(parser):
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
 @pytest.mark.parametrize(
-    ("params", "expected", "repair"),
+    ("params", "expected", "repair", "truncated"),
     [
         pytest.param(
             f"{NS}<shipping>{NS}<city>Montreal{NS}</shipping>"
             f"{NS}<user_id>42{NS}</user_id>",
             {"shipping": {"city": "Montreal"}, "user_id": 42},
             "elements closed before ancestor: 1",
+            False,
             id="ancestor-close",
         ),
         pytest.param(
@@ -243,21 +244,38 @@ def test_non_streaming_nested_tool_call(parser):
             f"{NS}<user_id>42{NS}</user_id>",
             {"note": "ab", "user_id": 42},
             "ignored closing tags: 2",
+            False,
             id="stray-close",
         ),
         pytest.param(
             f"{NS}<user_id>42{NS}</user_id>{NS}<shipping>{NS}<city>Montreal",
             {"user_id": 42, "shipping": {"city": "Montreal"}},
             "elements closed at end: 2",
+            False,
             id="invoke-end",
         ),
+        *[
+            pytest.param(
+                f"{NS}<user_id>1{NS}</user_id>{NS}<note>hello{suffix}",
+                {"user_id": 1, "note": "hello"},
+                "elements closed at end: 1",
+                True,
+                id=case,
+            )
+            for case, suffix in (
+                ("partial-close", f"{NS}</no"),
+                ("partial-open", f"{NS}<ci"),
+                ("bare-namespace", NS),
+            )
+        ],
     ],
 )
 def test_recovers_malformed_arguments(
-    parser, params, expected, repair, streaming, caplog_vllm
+    parser, params, expected, repair, truncated, streaming, caplog_vllm
 ):
-    invoke = f'{NS}<invoke name="create_order">{params}'
-    chunks = [f"{NS}<tool_call>{invoke}", f"{NS}</invoke>{NS}</tool_call>"]
+    chunks = [f'{NS}<tool_call>{NS}<invoke name="create_order">', params]
+    if not truncated:
+        chunks.append(f"{NS}</invoke>{NS}</tool_call>")
     if streaming:
         deltas = _feed(parser, chunks)
         if (final := parser.finish_streaming()) is not None:

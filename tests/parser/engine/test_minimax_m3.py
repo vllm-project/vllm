@@ -142,7 +142,7 @@ class TestArguments:
         params = element("user_id", "1") + "junk" + element("note", "dropped")
         assert parse_arguments(parser, mock_request, params) == {"user_id": 1}
 
-    def test_depth_limit(self, parser, mock_request):
+    def test_depth_limit(self, parser, mock_request, caplog_vllm):
         def nested(depth: int) -> str:
             body = "v"
             for _ in range(depth - 1):
@@ -151,8 +151,12 @@ class TestArguments:
 
         accepted = parse_arguments(parser, mock_request, nested(MAX_ELEMENT_DEPTH))
         assert "free" in accepted
-        rejected = parse_arguments(parser, mock_request, nested(MAX_ELEMENT_DEPTH + 1))
-        assert rejected == {}
+        assert caplog_vllm.messages == []
+        params = element("user_id", "1") + nested(MAX_ELEMENT_DEPTH + 1)
+        assert parse_arguments(parser, mock_request, params) == {"user_id": 1}
+        (warning,) = caplog_vllm.messages
+        assert "Depth limit exceeded" in warning
+        assert "'user_id'" in warning
 
 
 class TestToolBlock:
