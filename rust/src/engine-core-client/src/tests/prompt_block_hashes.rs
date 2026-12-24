@@ -11,11 +11,7 @@ use crate::protocol::handshake::PrefixHashConfig;
 use crate::protocol::lora::LoraRequest;
 use crate::protocol::request::{BlockHash, EngineCoreRequest};
 
-fn hasher(hash_algo: &str, block_size: u64, lookahead: u64) -> PromptBlockHasher {
-    let none_hash = match hash_algo {
-        "sha256" => SHA256_NONE_HASH,
-        _ => SHA256_CBOR_NONE_HASH,
-    };
+fn hasher(hash_algo: &str, none_hash: &str, block_size: u64, lookahead: u64) -> PromptBlockHasher {
     PromptBlockHasher::new(&PrefixHashConfig {
         hash_algo: hash_algo.to_string(),
         hash_block_size: block_size,
@@ -88,9 +84,14 @@ fn prompt_block_hashes_match_python_engine() {
             cache_salt: case.cache_salt,
             ..request(case.prompt_token_ids)
         };
-        let hashes = hasher(&case.hash_algo, case.block_size, case.num_lookahead_tokens)
-            .hash(request.to_hash_request().unwrap())
-            .unwrap_or_else(|| panic!("{} {}: not hashed", case.hash_algo, case.name));
+        let hashes = hasher(
+            &case.hash_algo,
+            &vectors.none_hashes[&case.hash_algo],
+            case.block_size,
+            case.num_lookahead_tokens,
+        )
+        .hash(request.to_hash_request().unwrap())
+        .unwrap_or_else(|| panic!("{} {}: not hashed", case.hash_algo, case.name));
         let hashes: Vec<_> = hashes.iter().map(|hash| hex::encode(&hash.0)).collect();
         assert_eq!(
             hashes, case.block_hashes,
@@ -104,7 +105,11 @@ fn prompt_block_hashes_match_python_engine() {
 fn empty_mm_features_do_not_prevent_hashing() {
     let mut req = request(vec![1, 2, 3, 4]);
     req.mm_features = Some(vec![]);
-    assert!(hasher("sha256", 2, 0).hash(req.to_hash_request().unwrap()).is_some());
+    assert!(
+        hasher("sha256", SHA256_NONE_HASH, 2, 0)
+            .hash(req.to_hash_request().unwrap())
+            .is_some()
+    );
 }
 
 #[test]
@@ -114,7 +119,7 @@ fn mixed_prompt_is_left_to_the_engine() {
         ..request(vec![1, 2, 3, 4])
     };
     assert_eq!(
-        hasher("sha256", 2, 0).hash(mixed.to_hash_request().unwrap()),
+        hasher("sha256", SHA256_NONE_HASH, 2, 0).hash(mixed.to_hash_request().unwrap()),
         None
     );
 }
