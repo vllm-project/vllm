@@ -41,18 +41,19 @@
 //! Resampling note: the reference image processor is torchvision-backed and
 //! its resize is `torch.nn.functional.interpolate(mode="bicubic",
 //! antialias=True)` on a `uint8` tensor, so this port uses
-//! [`resize_bicubic_torch_aa`] / [`resize_bicubic_torch_aa_rgb`], which mirror
-//! that resampler bit-exactly, rather than the Pillow-exact bicubic variant.
+//! [`resize_bicubic_torch_aa_rgb`], which mirrors that resampler bit-exactly,
+//! rather than the Pillow-exact bicubic variant.
 
 use image::{DynamicImage, RgbImage};
 
-use llm_multimodal::vision::transforms::{
-    resize_bicubic_torch_aa, resize_bicubic_torch_aa_rgb, round_half_to_even,
-};
+use llm_multimodal::vision::transforms::resize_bicubic_torch_aa_rgb;
 use llm_multimodal::{
     ModelSpecificValue, PixelNorm, PreProcessorConfig, PreprocessedEncoderInputs, RgbFrameRef,
     TransformError, VideoClipOptions, VisionPreProcessor,
 };
+
+use super::round_half_to_even;
+use crate::multimodal::models::{CLIP_MEAN, CLIP_STD, PreProcessorConfigExt};
 
 const DEFAULT_PATCH_SIZE: usize = 16;
 const DEFAULT_MERGE_SIZE: usize = 2;
@@ -122,8 +123,8 @@ impl HyV4VisionParams {
             video_max_image_size: DEFAULT_VIDEO_MAX_IMAGE_SIZE,
             use_image_newline_token: true,
             cat_extra_token: 0,
-            image_mean: PreProcessorConfig::CLIP_MEAN,
-            image_std: PreProcessorConfig::CLIP_STD,
+            image_mean: CLIP_MEAN,
+            image_std: CLIP_STD,
             rescale_factor: 1.0 / 255.0,
         }
     }
@@ -405,11 +406,11 @@ impl VisionPreProcessor for HyV4VLImageProcessor {
         // Reference `HYV4VLImageProcessor.image_mean` (OPENAI_CLIP_MEAN), the
         // stats `preprocess` normalizes with unless the checkpoint overrides
         // them (see the module docs).
-        PreProcessorConfig::CLIP_MEAN
+        CLIP_MEAN
     }
 
     fn default_std(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_STD
+        CLIP_STD
     }
 
     fn preprocess(
@@ -436,7 +437,7 @@ impl VisionPreProcessor for HyV4VLImageProcessor {
             let rgb = image.to_rgb8();
             let (width, height) = rgb.dimensions();
             let (h, w) = smart_resize(height, width, factor, params.min_pixels, params.max_pixels)?;
-            let resized = resize_bicubic_torch_aa(&DynamicImage::ImageRgb8(rgb), w, h).to_rgb8();
+            let resized = resize_bicubic_torch_aa_rgb(rgb.as_raw(), width, height, w, h)?;
             append_patchified(&resized, params.patch_size, &table, &mut pixels);
 
             let grid_h = h as usize / params.patch_size;
@@ -653,11 +654,11 @@ impl VisionPreProcessor for HyV4VLVideoProcessor {
         // The reference `HYV4VLVideoProcessor.image_mean` is 0.5/0.5, but
         // serving normalizes both lanes with the image processor's CLIP stats
         // (see the module docs), which is what `preprocess_video` applies.
-        PreProcessorConfig::CLIP_MEAN
+        CLIP_MEAN
     }
 
     fn default_std(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_STD
+        CLIP_STD
     }
 
     fn preprocess(
@@ -856,8 +857,8 @@ mod tests {
     /// The normalized value a patch byte carries: the processor's fused
     /// rescale (1/255) + CLIP normalize in byte units.
     fn normalized(byte: u8, channel: usize) -> f32 {
-        let mean = PreProcessorConfig::CLIP_MEAN[channel] as f32;
-        let std = PreProcessorConfig::CLIP_STD[channel] as f32;
+        let mean = CLIP_MEAN[channel] as f32;
+        let std = CLIP_STD[channel] as f32;
         (f32::from(byte) - mean * 255.0) / (std * 255.0)
     }
 
