@@ -370,6 +370,47 @@ def test_get_dynamic_sd_k_to_max_batch_size_composition():
         vllm_num_speculative_tokens=3,
     ) == {3: 8, 2: 32, 1: 32, 0: 32}
 
+    # Tiers starting above max_num_batched_tokens are unreachable and skipped.
+    assert get_dynamic_sd_k_to_max_batch_size(
+        num_speculative_tokens_per_batch_size=None,
+        num_speculative_tokens_per_prefill_tokens=[(0, 2047, 3), (2048, 8192, 2)],
+        vllm_max_batch_size=32,
+        vllm_num_speculative_tokens=3,
+        max_num_batched_tokens=1024,
+    ) == {3: 32}
+
+    # Boundary: a tier starting exactly at max_num_batched_tokens is reachable.
+    assert get_dynamic_sd_k_to_max_batch_size(
+        num_speculative_tokens_per_batch_size=None,
+        num_speculative_tokens_per_prefill_tokens=[(0, 2047, 3), (2048, 8192, 2)],
+        vllm_max_batch_size=32,
+        vllm_num_speculative_tokens=3,
+        max_num_batched_tokens=2048,
+    ) == {3: 32, 2: 32}
+
+    # Unreachable prefill tier does not suppress K=2 produced by batch_schedule.
+    assert get_dynamic_sd_k_to_max_batch_size(
+        num_speculative_tokens_per_batch_size=[(1, 8, 3), (9, 32, 2)],
+        num_speculative_tokens_per_prefill_tokens=[(0, 2047, 3), (2048, 8192, 1)],
+        vllm_max_batch_size=32,
+        vllm_num_speculative_tokens=3,
+        max_num_batched_tokens=1024,
+    ) == {3: 8, 2: 32}
+
+    # Invalid unreachable tiers are still rejected during validation.
+    with pytest.raises(ValueError, match="values must be >= 0"):
+        build_dynamic_prefill_schedule_lookup(
+            [(0, 2047, 3), (2048, 8192, -1)],
+            vllm_num_speculative_tokens=3,
+            max_num_batched_tokens=1024,
+        )
+    with pytest.raises(ValueError, match="max_num_batched_tokens must be > 0"):
+        build_dynamic_prefill_schedule_lookup(
+            [(0, 2047, 3)],
+            vllm_num_speculative_tokens=3,
+            max_num_batched_tokens=0,
+        )
+
 
 def test_scheduler_prefill_dsd_caps_k_during_prefill_and_restores_on_decode():
     scheduler = _make_scheduler_with_prefill_dsd(
