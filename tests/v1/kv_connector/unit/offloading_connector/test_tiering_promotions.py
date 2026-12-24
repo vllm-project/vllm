@@ -43,6 +43,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
 )
+from vllm.v1.kv_offload.base import LookupResult
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
@@ -67,6 +68,25 @@ def _hybrid_kv_cache(monkeypatch):
 class _HoldsEverything(dict):
     def __contains__(self, key):
         return True
+
+
+class AnswersNextStepTier(ExampleSecondaryTierManager):
+    """Resolves a request's first lookup of a key one step later, as the tiers
+    that look up in a background thread do."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._asked = set()
+        self._answered = set()
+
+    def lookup(self, key, req_context):
+        self._asked.add((req_context.req_id, key))
+        if (req_context.req_id, key) not in self._answered:
+            return LookupResult.RETRY
+        return super().lookup(key, req_context)
+
+    def on_schedule_end(self, context):
+        self._answered |= self._asked
 
 
 def _groups(layout):
@@ -139,7 +159,17 @@ def _serve(scheduler, prompt_chunks):
     return hit
 
 
-def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
+def _run(
+    layout,
+    prompt_chunks,
+    expected_hit_tokens,
+    resend=False,
+    *,
+    cpu_chunks=CAPACITY_CHUNKS,
+    empty_cpu_tier=False,
+    retention_interval=0,
+    tier=None,
+):
     mixed = layout == "full/full8"
     vllm_config = create_vllm_config(
         block_size=2 * BS if mixed else BS,
@@ -147,14 +177,14 @@ def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
         disable_hybrid_kv_cache_manager=False,
     )
     vllm_config.scheduler_config.async_scheduling = False
+    vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
     vllm_config.kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
         kv_connector_extra_config={
             "spec_name": "TieringOffloadingSpec",
-            "cpu_bytes_to_use": CAPACITY_CHUNKS
-            * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
-            "secondary_tiers": [{"type": "example"}],
+            "cpu_bytes_to_use": cpu_chunks * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+            "secondary_tiers": [tier or {"type": "example"}],
         },
     )
     kv_cache_config = KVCacheConfig(
@@ -177,12 +207,14 @@ def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
             secondary = manager.secondary_tiers[0]
             assert isinstance(secondary, ExampleSecondaryTierManager)
             secondary.chunks = _HoldsEverything()
-            assert manager.primary_tier._get_num_free_chunks() == CAPACITY_CHUNKS
+            assert manager.primary_tier._get_num_free_chunks() == cpu_chunks
 
             if resend:
                 secondary.chunks = {}
                 assert _serve(scheduler, prompt_chunks) == 0
                 assert scheduler.reset_prefix_cache()
+                if empty_cpu_tier:
+                    manager.primary_tier.reset_cache()
             assert _serve(scheduler, prompt_chunks) == expected_hit_tokens
         finally:
             scheduler.shutdown()
@@ -218,6 +250,36 @@ def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
 def test_resent_prompt_larger_than_the_cpu_tier_loads_what_fits(prompt_chunks):
     """Storing the prompt leaves part of it only on the secondary tier."""
     _run("full", prompt_chunks, CAPACITY_CHUNKS * BS, resend=True)
+
+
+@pytest.mark.parametrize("cpu_chunks", [12, 16])
+def test_refused_hit_falls_back_to_a_smaller_stored_window(cpu_chunks):
+    """A retention interval of 5 chunks stores the windows that end at chunks 5,
+    10, 15 and 16. The CPU tier fits 10 prefix chunks and their window, not 15."""
+    _run(
+        "full/swa2",
+        16,
+        10 * BS,
+        resend=True,
+        cpu_chunks=cpu_chunks,
+        empty_cpu_tier=True,
+        retention_interval=5 * BS,
+    )
+
+
+def test_refused_hit_waits_for_lookups_of_smaller_windows():
+    """Every window is stored, but the CPU tier still holds the last one, so the
+    hit's walk asks the secondary tier for no other. The commits refused until
+    those lookups converge do not mean a lack of room."""
+    _run(
+        "full/swa2",
+        16,
+        14 * BS,
+        resend=True,
+        cpu_chunks=16,
+        retention_interval=None,
+        tier={"type": "AnswersNextStepTier", "module_path": __name__},
+    )
 
 
 def test_promoted_hit_reports_its_secondary_tier():

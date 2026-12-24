@@ -1395,8 +1395,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         The floor is the hit primary-tier chunks give, whose commit needs no
         promotion. Boundaries every group can load, between the floor and the
         refused hit, are bisected with `commit_hits` as the oracle. Exact while
-        smaller boundaries keep committing; a sparse group's holes can stop it
-        short.
+        smaller boundaries keep committing.
         """
         primary_only = _LookupProbe(
             scheduling=probe.scheduling, load_tier_filter=_PRIMARY_ONLY
@@ -1410,27 +1409,44 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self._mamba_align_size or 1,
             *(group.tokens_per_chunk for group in self.config.kv_group_configs),
         )
-        # Boundary indices: `lo` commits; `hi` is refused or past the hit.
-        lo = floor_idx = (local_tokens + floor) // unit
-        hi = cdiv(local_tokens + refused_hit_tokens, unit)
-        if hi - lo <= 1:
+        candidates: Sequence[int] = range(
+            round_down(local_tokens + floor, unit) + unit,
+            local_tokens + refused_hit_tokens,
+            unit,
+        )
+        if not candidates:
             return floor
 
         floor_tail = req_status.partial_tail_boundary
         req_status.partial_tail_boundary = None
         req_context = req_status.make_req_context()
         committed = None
-        while hi - lo > 1:
-            mid = (lo + hi) // 2
-            keys, positions = self._keys_to_commit(req_status, mid * unit)
+        winner = None
+        has_windows = False
+        while candidates:
+            mid = len(candidates) // 2
+            keys, positions = self._keys_to_commit(req_status, candidates[mid])
             committed = self.manager.commit_hits(keys, positions, req_context)
-            if committed is None:
-                hi = mid
+            if committed is not None:
+                winner = candidates[mid]
+                candidates = candidates[mid + 1 :]
+            elif has_windows or self._loadable_boundaries(
+                req_status, candidates[mid : mid + 1], probe
+            ):
+                # Refused for lack of room, as any larger load would be.
+                candidates = candidates[:mid]
             else:
-                lo = mid
+                # A sparse group lacks the window there or has not looked it up.
+                # Look up the others too, and keep the boundaries that have one.
+                loadable = self._loadable_boundaries(req_status, candidates, probe)
+                if loadable is None:
+                    self._release_plan(req_status)
+                    return None
+                candidates = loadable
+                has_windows = True
 
-        if lo > floor_idx:
-            num_cached_tokens = lo * unit
+        if winner is not None:
+            num_cached_tokens = winner
         else:
             req_status.partial_tail_boundary = floor_tail
             num_cached_tokens = local_tokens + floor
@@ -1444,7 +1460,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.load_sources = {}
                 return 0
         req_status.load_sources = dict(committed.sources) if committed else {}
-        if lo == floor_idx:
+        if winner is None:
             return floor
         # The winner holds a commit: its own probe or the re-commit above.
         assert committed is not None
@@ -1456,6 +1472,57 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if not (readable and committed.readable):
             return None
         return num_hit_tokens
+
+    def _loadable_boundaries(
+        self,
+        req_status: RequestOffloadState,
+        boundaries: Sequence[int],
+        probe: _LookupProbe,
+    ) -> list[int] | None:
+        """Return the chunk-aligned `boundaries` at which every sparse group has a
+        window, or None if a lookup has not converged.
+
+        They lie below a hit, which covers the full-attention groups.
+        """
+        loadable = list(boundaries)
+        defer_lookup = False
+        req_context = req_status.make_req_context(probe.load_tier_filter)
+        for group_idx in self._sliding_window_groups:
+            group_config = self.config.kv_group_configs[group_idx]
+            if (
+                group_config.cache_hit_first_chunk(req_status.req.num_tokens)
+                is not None
+            ):
+                # An anchored window of a smaller boundary is part of the hit's.
+                continue
+            tokens_per_chunk = group_config.tokens_per_chunk
+            local_chunks = req_status.num_locally_computed_tokens // tokens_per_chunk
+            offload_keys = req_status.group_states[group_idx].offload_keys
+            candidates, loadable = loadable, []
+            # The next chunk to look up, and where the current run of hits starts.
+            next_chunk_idx = run_start = 0
+            for boundary in candidates:
+                window = group_config.load_window_size_in_chunks(boundary)
+                assert window is not None
+                end_chunk_idx = boundary // tokens_per_chunk
+                start_chunk_idx = max(local_chunks, end_chunk_idx - window)
+                if start_chunk_idx > next_chunk_idx:
+                    # No boundary reads the chunks in between.
+                    next_chunk_idx = run_start = start_chunk_idx
+                for chunk_idx in range(next_chunk_idx, end_chunk_idx):
+                    result = _manager_lookup(
+                        self, offload_keys[chunk_idx], req_context, probe=probe
+                    )
+                    if result is LookupResult.MISS:
+                        run_start = chunk_idx + 1
+                    elif result is LookupResult.RETRY:
+                        # It may become a hit. Don't break: keep scanning to let
+                        # the manager kick off async lookups.
+                        defer_lookup = True
+                next_chunk_idx = end_chunk_idx
+                if run_start <= start_chunk_idx:
+                    loadable.append(boundary)
+        return None if defer_lookup and loadable else loadable
 
     def _confirm_readable(
         self,
