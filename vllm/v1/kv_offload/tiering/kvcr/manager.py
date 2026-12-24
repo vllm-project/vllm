@@ -250,6 +250,14 @@ class _FrameworkPinAdapter:
     def has_active_pins(self) -> bool:
         return bool(self._pin_jobs)
 
+    def fail_active_pins(self) -> list[JobResult]:
+        results = [
+            JobResult(job_id=job_id, success=False)
+            for job_id in self._pin_jobs.values()
+        ]
+        self._pin_jobs.clear()
+        return results
+
     def take_pin_job_results(self) -> list[JobResult]:
         results = self._pin_job_results
         self._pin_job_results = []
@@ -513,6 +521,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         # End-token positions of each active request's keys, by req_id.
         self._request_positions: dict[str, dict[OffloadKey, int]] = {}
         self._failed_load_req_ids: set[str] = set()
+        self._kvcr_failed = False
 
     @override
     def lookup(
@@ -618,14 +627,23 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
+        polled = self._poll_finished_jobs()
         results = self._finished_jobs
         self._finished_jobs = []
-        results.extend(self._poll_finished_jobs())
+        results.extend(polled)
         return results
 
     @override
     def get_stats(self) -> OffloadingConnectorStats | None:
-        stats = cast(OffloadingConnectorStats | None, self._kvcr.get_stats())
+        if self._kvcr_failed:
+            return None
+        try:
+            stats = cast(OffloadingConnectorStats | None, self._kvcr.get_stats())
+        except Exception:
+            self._kvcr_failed = True
+            logger.warning("KVCR stats retrieval failed", exc_info=True)
+            self._finished_jobs.extend(self._fail_inflight_jobs())
+            return None
         if stats is not None:
             # Add the framework namespace only at the vLLM boundary.
             for metrics in stats.metric_sections():
@@ -640,7 +658,18 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     def _poll_finished_jobs(self) -> list[JobResult]:
         results: list[JobResult] = []
         completed_prefixes: list[tuple[dict[OffloadKey, int], int]] = []
-        for op_handle, entries in self._kvcr.poll_completed():
+        if self._kvcr_failed:
+            results.extend(self._framework_pin_adapter.fail_active_pins())
+            results.extend(self._framework_pin_adapter.take_pin_job_results())
+            return results
+        try:
+            completed = list(self._kvcr.poll_completed())
+        except Exception:
+            self._kvcr_failed = True
+            logger.warning("KVCR completion polling failed", exc_info=True)
+            results.extend(self._fail_inflight_jobs())
+            completed = []
+        for op_handle, entries in completed:
             job_state = self._jobs_by_op.get(op_handle)
             if job_state is None:
                 continue
@@ -682,6 +711,23 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             # Include earlier keys, even when only the tail transferred.
             self._align_prefix(positions, end_token)
         results.extend(self._framework_pin_adapter.take_pin_job_results())
+        return results
+
+    def _fail_inflight_jobs(self) -> list[JobResult]:
+        results = []
+        for job_state in self._jobs_by_op.values():
+            job = job_state.job
+            if job.is_promotion:
+                self._failed_load_req_ids.add(job.req_context.req_id)
+            results.append(
+                JobResult(
+                    job_id=job.job_id,
+                    success=False,
+                    successful_keys=job_state.successful_keys,
+                )
+            )
+        self._jobs_by_op.clear()
+        results.extend(self._framework_pin_adapter.fail_active_pins())
         return results
 
     @override
