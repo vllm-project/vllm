@@ -25,13 +25,7 @@ from vllm.device_allocator import (
     HandleType,
     discardable_allocations,
 )
-from vllm.device_allocator.alloc_conf import (
-    EXPANDABLE_SEGMENTS,
-    conf_flag_enabled,
-    current_alloc_conf,
-    set_alloc_conf,
-    with_conf_flag,
-)
+from vllm.device_allocator.alloc_conf import non_expandable_allocations
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.system_utils import find_loaded_library
@@ -212,10 +206,12 @@ class CuMemAllocator:
     ) -> Generator[
         tuple[torch.cuda.memory.MemPool, torch.cuda.memory.CUDAPluggableAllocator]
     ]:
-        new_alloc = self._get_pluggable_allocator()
-        mem_pool = torch.cuda.memory.MemPool(new_alloc._allocator)
-        with torch.cuda.memory.use_mem_pool(mem_pool):
-            yield mem_pool, new_alloc
+        # CUDA pluggable pools require non-expandable segments (pytorch/pytorch#147851).
+        with non_expandable_allocations():
+            new_alloc = self._get_pluggable_allocator()
+            mem_pool = torch.cuda.memory.MemPool(new_alloc._allocator)
+            with torch.cuda.memory.use_mem_pool(mem_pool):
+                yield mem_pool, new_alloc
 
     def release_pools(self) -> None:
         """Drop Python references to MemPool/pluggable allocators eagerly.
@@ -450,20 +446,6 @@ class CuMemAllocator:
 
         assert isinstance(tag, str)
 
-        # Expandable segments are incompatible with the memory pool used for
-        # sleep mode (see https://github.com/pytorch/pytorch/issues/147851).
-        # If the user has enabled expandable segments, temporarily disable
-        # them for the duration of the memory pool context and restore on
-        # exit. The whole config string is rewritten, not just this one
-        # field: torch resets every option that is absent from the string it
-        # is handed, so a bare "expandable_segments:False" would also drop
-        # max_split_size_mb, garbage_collection_threshold and
-        # roundup_power2_divisions for the rest of the process.
-        prev_conf = current_alloc_conf()
-        expandable_was_enabled = conf_flag_enabled(prev_conf, EXPANDABLE_SEGMENTS)
-        if expandable_was_enabled:
-            set_alloc_conf(with_conf_flag(prev_conf, EXPANDABLE_SEGMENTS, False))
-
         old_tag = self.current_tag
         self.current_tag = tag
         try:
@@ -493,8 +475,6 @@ class CuMemAllocator:
                 self._trim(data[0])
         finally:
             self.current_tag = old_tag
-            if expandable_was_enabled:
-                set_alloc_conf(prev_conf)
 
     def _trim(self, pool: Any) -> None:
         """Release free segments of a pool that is never allocated from again."""

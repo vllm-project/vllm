@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import gc
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import pytest
@@ -11,7 +12,7 @@ import torch
 
 import vllm.device_allocator.cumem as cumem
 from vllm import LLM, SamplingParams
-from vllm.device_allocator import get_mem_allocator_instance
+from vllm.device_allocator import alloc_conf, get_mem_allocator_instance
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -510,6 +511,48 @@ def test_workspace_scratch_discarded_on_sleep():
     backend.suspend()
     backend.resume(tags=["weights"])
     assert mapped_usage(allocator) == scratch.nbytes + big.nbytes
+
+
+def test_custom_pool_does_not_read_cuda_config(monkeypatch):
+    class CustomPool:
+        def snapshot(self):
+            return []
+
+    class CustomAllocator(cumem.CuMemAllocator):
+        @contextmanager
+        def _use_memory_pool_with_allocator(self):
+            yield CustomPool(), None
+
+    def unexpected_snapshot():
+        pytest.fail("A custom pool should not query the CUDA allocator")
+
+    monkeypatch.setattr(torch.cuda.memory, "_snapshot", unexpected_snapshot)
+    allocator = CustomAllocator()
+    with allocator.use_memory_pool("weights"):
+        assert allocator.current_tag == "weights"
+    assert allocator.current_tag == allocator.default_tag
+
+
+@create_new_process_for_each_test()
+@pytest.mark.skipif(current_platform.is_xpu(), reason="Uses the CuMem allocator")
+def test_cumem_restores_expandable_segments():
+    allocator = cumem.CuMemAllocator.get_instance()
+    conf = "expandable_segments:True,max_non_split_rounding_mb:96"
+    alloc_conf.set_alloc_conf(conf)
+    assert alloc_conf.expandable_segments_enabled() is True
+    with allocator.use_memory_pool("weights"):
+        assert alloc_conf.expandable_segments_enabled() is False
+        assert "max_non_split_rounding_mb:96" in alloc_conf.current_alloc_conf()
+    assert alloc_conf.current_alloc_conf() == conf
+
+    with (
+        pytest.raises(RuntimeError, match="pool body failed"),
+        allocator.use_memory_pool("weights"),
+    ):
+        assert alloc_conf.expandable_segments_enabled() is False
+        raise RuntimeError("pool body failed")
+    assert alloc_conf.current_alloc_conf() == conf
+    assert allocator.current_tag == allocator.default_tag
 
 
 @pytest.mark.parametrize("free_x_early", [True, False], ids=["x-freed", "x-alive"])
