@@ -68,6 +68,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadKey,
     ReqContext,
+    ScheduleEndContext,
     get_offload_block_hash,
 )
 from vllm.v1.kv_offload.config import (
@@ -507,9 +508,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         self._jobs_by_op: dict[OpHandle, _JobState] = {}
         # End-token positions of each active request's keys, by req_id.
         self._request_positions: dict[str, dict[OffloadKey, int]] = {}
+        self._failed_load_req_ids: set[str] = set()
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        if req_context.req_id in self._failed_load_req_ids:
+            return LookupResult.MISS
         block_key = self._key_adapter.decode_from_framework(key)
         status, _ = self._kvcr.query((block_key,), req_context.req_id)[0]
         if status is QueryStatus.FETCHING:
@@ -540,9 +544,22 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             )
             return
 
-        op_handle = self._kvcr.deliver(
-            blocks, request_id=job_metadata.req_context.req_id
-        )
+        try:
+            op_handle = self._kvcr.deliver(
+                blocks, request_id=job_metadata.req_context.req_id
+            )
+        except Exception:
+            logger.warning(
+                "KVCR deliver submission failed for job %d (request %s)",
+                job_metadata.job_id,
+                job_metadata.req_context.req_id,
+                exc_info=True,
+            )
+            self._failed_load_req_ids.add(job_metadata.req_context.req_id)
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+            return
         self._jobs_by_op[op_handle] = _JobState(
             job_metadata,
             len(blocks),
@@ -711,6 +728,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
+        self._failed_load_req_ids.discard(req_context.req_id)
         # The scheduler finalizes request recency instead of issuing touches.
         computed_tokens = req_context.num_computed_tokens
         in_flight = req_context.num_in_flight_tokens
@@ -736,6 +754,10 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         self._kvcr.discard_hint(req_context.req_id)
 
     @override
+    def on_schedule_end(self, context: ScheduleEndContext) -> None:
+        self._failed_load_req_ids.difference_update(context.preempted_req_ids)
+
+    @override
     def drain_jobs(self) -> None:
         while self._jobs_by_op or self._framework_pin_adapter.has_active_pins():
             drained = self._poll_finished_jobs()
@@ -743,6 +765,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 self._finished_jobs.extend(drained)
             else:
                 time.sleep(0.001)
+        self._failed_load_req_ids.clear()
 
     @override
     def shutdown(self) -> None:

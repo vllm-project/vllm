@@ -357,8 +357,8 @@ class _ChunkKeys(Sequence[OffloadKey]):
 class KeyBatch(NamedTuple):
     """Keys of one request and the end-token position of each."""
 
-    keys: list[OffloadKey]
-    positions: list[int]
+    keys: Sequence[OffloadKey]
+    positions: Sequence[int]
 
 
 class LoadPlanInputs(NamedTuple):
@@ -633,9 +633,10 @@ class RequestOffloadState:
             self.boundary_keys[key] = boundary_tokens
         return key
 
-    def take_unreported_keys(self) -> KeyBatch:
-        """Return the keys the request gained since the last call."""
-        batch = KeyBatch([], [])
+    def take_unreported_keys(self) -> list[KeyBatch]:
+        """Return the keys the request gained since the last call, in one batch
+        per group and one for the partial tails."""
+        batches: list[KeyBatch] = []
         hashes = self.req.block_hashes
         start, stop = self.num_reported_hashes, len(hashes)
         if start and (start > stop or hashes[start - 1] != self.last_reported_hash):
@@ -651,17 +652,21 @@ class RequestOffloadState:
                 first = start // group_config.hashes_per_chunk
                 last = stop // group_config.hashes_per_chunk
                 stride = group_config.tokens_per_chunk
-                batch.keys.extend(group_state.offload_keys[first:last])
-                batch.positions.extend(
-                    range((first + 1) * stride, (last + 1) * stride, stride)
-                )
+                if first < last:
+                    batches.append(
+                        KeyBatch(
+                            group_state.offload_keys[first:last],
+                            range((first + 1) * stride, (last + 1) * stride, stride),
+                        )
+                    )
         num_reported = self.num_reported_boundary_keys
         if len(self.boundary_keys) > num_reported:
-            for key, position in islice(self.boundary_keys.items(), num_reported, None):
-                batch.keys.append(key)
-                batch.positions.append(position)
+            tails = list(islice(self.boundary_keys.items(), num_reported, None))
+            batches.append(
+                KeyBatch([key for key, _ in tails], [pos for _, pos in tails])
+            )
             self.num_reported_boundary_keys = len(self.boundary_keys)
-        return batch
+        return batches
 
     def update_num_hit_chunks(self, num_cached_tokens: int) -> None:
         for group_config, group_state in zip(

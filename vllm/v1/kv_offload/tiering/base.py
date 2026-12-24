@@ -536,7 +536,7 @@ class SecondaryTierManager(ABC):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> None:
-        """Called with the keys a request gained since the previous call,
+        """Called with the keys a request gained since the previous report,
         including keys that no job of this tier transfers.
 
         See OffloadingManager.on_request_keys().
