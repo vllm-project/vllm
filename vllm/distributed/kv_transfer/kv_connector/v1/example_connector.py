@@ -135,8 +135,6 @@ class ExampleConnectorMetadata(KVConnectorMetadata):
 class ExampleConnector(KVConnectorBase_V1):
     # NOTE: This is Simple debug implementation of the KV connector.
     # It save / load the KV cache to / from the disk.
-    # It does extra work which will overwrite the existing prefix-cache in GPU
-    # - to remove the overhead, need to add some "mask" in the ReqMeta class
 
     def __init__(
         self,
@@ -389,27 +387,8 @@ class ExampleConnector(KVConnectorBase_V1):
             token_ids = new_req.prompt_token_ids or []
             mm_hashes = [f.identifier for f in new_req.mm_features]
             if new_req.req_id in self._requests_need_load:
-                num_external_tokens = self._requests_external_tokens.get(
-                    new_req.req_id, 0
-                )
-                valid_num_tokens = num_cached_tokens(
-                    len(token_ids),
-                    self._block_size,
-                    self._num_hash_lookahead_tokens,
-                    is_store=False,
-                )
-                if (
-                    num_external_tokens > 0
-                    and new_req.num_computed_tokens >= num_external_tokens
-                ):
-                    skip_tokens = new_req.num_computed_tokens - num_external_tokens
-                    end_tokens = min(valid_num_tokens, new_req.num_computed_tokens)
-                elif num_external_tokens > 0:
-                    skip_tokens = max(0, valid_num_tokens - num_external_tokens)
-                    end_tokens = valid_num_tokens
-                else:
-                    skip_tokens = 0
-                    end_tokens = valid_num_tokens
+                num_external_tokens = self._requests_external_tokens[new_req.req_id]
+                skip_tokens = new_req.num_computed_tokens - num_external_tokens
                 meta.add_request(
                     token_ids=token_ids,
                     block_ids=new_req.block_ids[0],
@@ -418,7 +397,7 @@ class ExampleConnector(KVConnectorBase_V1):
                     mm_hashes=mm_hashes,
                     num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
                     skip_tokens=skip_tokens,
-                    end_tokens=end_tokens,
+                    end_tokens=new_req.num_computed_tokens,
                 )
                 total_need_load += 1
             else:
