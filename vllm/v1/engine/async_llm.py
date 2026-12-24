@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import contextlib
 import os
 import socket
 import time
+import weakref
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from copy import copy
 from functools import partial
@@ -105,6 +107,90 @@ class InputStreamError(Exception):
     def __init__(self, cause: Exception):
         self.cause = cause
         super().__init__(str(cause))
+
+
+_abort_tasks: set[asyncio.Task[None]] = set()
+
+
+def _schedule_abort(
+    loop: asyncio.AbstractEventLoop,
+    llm: "AsyncLLM",
+    request_id: str,
+) -> None:
+    task = loop.create_task(llm.abort(request_id, internal=True))
+    _abort_tasks.add(task)
+    task.add_done_callback(_abort_tasks.discard)
+
+
+def _cleanup_unstarted_add_task(
+    llm_ref: "weakref.ReferenceType[AsyncLLM]",
+    add_task: "asyncio.Task[RequestOutputCollector]",
+) -> None:
+    if not add_task.done():
+        cancel_task_threadsafe(add_task)
+        return
+    if add_task.cancelled() or add_task.exception() is not None:
+        return
+    q = add_task.result()
+    q.close()
+    llm = llm_ref()
+    loop = add_task.get_loop()
+    if llm is not None and loop.is_running():
+        run_in_loop(loop, _schedule_abort, loop, llm, q.request_id)
+
+
+class _EagerGenerateStream(AsyncGenerator[RequestOutput, None]):
+    """AsyncGenerator backed by an eagerly scheduled `add_request` task."""
+
+    def __init__(
+        self,
+        llm: "AsyncLLM",
+        add_task: "asyncio.Task[RequestOutputCollector]",
+        request_id: str,
+    ) -> None:
+        self._llm = llm
+        self._add_task = add_task
+        self._inner = llm._stream_request(add_task, request_id)
+        self._started = False
+        self._closed = False
+        self._finalizer = weakref.finalize(
+            self, _cleanup_unstarted_add_task, weakref.ref(llm), add_task
+        )
+
+    def _mark_started(self) -> None:
+        if not self._started:
+            self._started = True
+            self._finalizer.detach()
+
+    async def __anext__(self) -> RequestOutput:
+        self._mark_started()
+        return await self._inner.__anext__()
+
+    async def asend(self, value: None) -> RequestOutput:
+        self._mark_started()
+        return await self._inner.asend(value)
+
+    async def athrow(self, *args: Any) -> RequestOutput:
+        if not self._started:
+            await self.aclose()
+        return await self._inner.athrow(*args)
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._finalizer.detach()
+        if self._started:
+            await self._inner.aclose()
+            return
+        q: RequestOutputCollector | None = None
+        if not self._add_task.done():
+            self._add_task.cancel()
+        with contextlib.suppress(BaseException):
+            q = await self._add_task
+        if q is not None:
+            q.close()
+            await self._llm.abort(q.request_id, internal=True)
 
 
 class AsyncLLM(EngineClient):
@@ -773,7 +859,7 @@ class AsyncLLM(EngineClient):
     # requests we don't need to send multiple messages to core proc,
     # and so we don't need multiple streams which then get
     # re-multiplexed in the API server anyhow.
-    async def generate(
+    def generate(
         self,
         prompt: EngineCoreRequest
         | PromptType
@@ -803,8 +889,9 @@ class AsyncLLM(EngineClient):
         pulling outputs from EngineCore and putting them into the
         per-request AsyncStream.
 
-        The caller of generate() iterates the returned AsyncGenerator,
-        returning the RequestOutput back to the caller.
+        Request submission is scheduled immediately rather than waiting for the
+        first `__anext__()` call so that streaming requests preserve FIFO order
+        with non-streaming requests that share the P0/P1 multimodal cache.
 
         Note:
             Passing a raw prompt string directly to this method is deprecated.
@@ -818,9 +905,8 @@ class AsyncLLM(EngineClient):
             >>> gen = self.generate(engine_input, sampling_params, request_id)
 
         """
-        q: RequestOutputCollector | None = None
-        try:
-            q = await self.add_request(
+        add_task = asyncio.create_task(
+            self.add_request(
                 request_id,
                 prompt,
                 sampling_params,
@@ -835,6 +921,24 @@ class AsyncLLM(EngineClient):
                 reasoning_ended=reasoning_ended,
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
             )
+        )
+        return _EagerGenerateStream(self, add_task, request_id)
+
+    async def _stream_request(
+        self,
+        add_task: asyncio.Task[RequestOutputCollector],
+        request_id: str,
+    ) -> AsyncGenerator[RequestOutput, None]:
+        q: RequestOutputCollector | None = None
+        try:
+            try:
+                q = await add_task
+            except asyncio.CancelledError:
+                if not add_task.done():
+                    add_task.cancel()
+                with contextlib.suppress(BaseException):
+                    q = await add_task
+                raise
 
             # The output_handler task pushes items into the queue.
             # This task pulls from the queue and yields to caller.

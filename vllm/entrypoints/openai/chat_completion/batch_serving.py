@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import contextlib
 import time
 from collections import Counter
 from collections.abc import AsyncGenerator
@@ -28,7 +29,6 @@ from vllm.entrypoints.openai.chat_completion.serving import (
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
-from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.outputs import RequestOutput
 from vllm.renderers.chat_utils import ConversationMessage
@@ -55,73 +55,6 @@ class OpenAIServingChatBatch(OpenAIServingChat):
     one choice per conversation indexed 0, 1, ..., N-1.
     """
 
-    async def render_batch_chat_request(
-        self,
-        request: BatchChatCompletionRequest,
-    ) -> (
-        tuple[
-            list[ChatCompletionRequest],
-            list[list[ConversationMessage]],
-            list[EngineInput],
-        ]
-        | ErrorResponse
-    ):
-        """Validate the model and preprocess a batched chat completion request.
-
-        Performs engine-aware checks then delegates per-conversation
-        preprocessing to OnlineRenderer, validating the chat template
-        once for the whole batch.
-
-        Returns:
-            A tuple of (single_requests, all_conversations, engine_prompts) on
-            success — one entry per conversation — or an ErrorResponse on
-            failure. The renderer adjusts `single_requests` in place, so
-            sampling must read them rather than rebuilding from `request`.
-
-        """
-        error_check_ret = await self._check_model(request)
-        if error_check_ret is not None:
-            logger.error("Error with model %s", error_check_ret)
-            return error_check_ret
-
-        self._preflight()
-
-        renderer = self.online_renderer
-
-        if not renderer.use_harmony:
-            # Common case: validate the chat template once for the whole batch.
-            error_check_ret = renderer.validate_chat_template(
-                request_chat_template=request.chat_template,
-                chat_template_kwargs=request.chat_template_kwargs,
-            )
-            if error_check_ret is not None:
-                return error_check_ret
-
-        tool_dicts: list[dict] | None = None
-
-        single_requests: list[ChatCompletionRequest] = []
-        all_conversations: list[list[ConversationMessage]] = []
-        all_engine_prompts: list[EngineInput] = []
-
-        for messages in request.messages:
-            single_request = request.to_chat_completion_request(messages)
-            if renderer.use_harmony:
-                renderer.adjust_harmony_request(single_request)
-                conversation, engine_prompts = renderer._make_request_with_harmony(
-                    single_request, should_include_tools=tool_dicts is not None
-                )
-            else:
-                conversation, engine_prompts = await renderer.preprocess_chat(
-                    single_request,
-                    messages,
-                    tool_dicts=tool_dicts,
-                )
-            single_requests.append(single_request)
-            all_conversations.append(conversation)
-            all_engine_prompts.append(engine_prompts[0])
-
-        return single_requests, all_conversations, all_engine_prompts
-
     async def create_batch_chat_completion(
         self,
         request: BatchChatCompletionRequest,
@@ -135,11 +68,22 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         """
         tokenizer = self.renderer.tokenizer
         assert tokenizer is not None
-        with use_media_request_budgets(MediaRequestBudgets()):
-            render_result = await self.render_batch_chat_request(request)
-        if isinstance(render_result, ErrorResponse):
-            return render_result
-        single_requests, all_conversations, engine_prompts = render_result
+        error_check_ret = await self._check_model(request)
+        if error_check_ret is not None:
+            logger.error("Error with model %s", error_check_ret)
+            return error_check_ret
+
+        self._preflight()
+
+        renderer = self.online_renderer
+        if not renderer.use_harmony:
+            # Common case: validate the chat template once for the whole batch.
+            error_check_ret = renderer.validate_chat_template(
+                request_chat_template=request.chat_template,
+                chat_template_kwargs=request.chat_template_kwargs,
+            )
+            if error_check_ret is not None:
+                return error_check_ret
 
         request_id = (
             f"chatcmpl-{self._base_request_id(raw_request, request.request_id)}"
@@ -152,62 +96,97 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         model_name = self.models.model_name(lora_request)
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
         max_model_len = self.model_config.max_model_len
+        trace_headers = (
+            None
+            if raw_request is None
+            else await self._get_trace_headers(raw_request.headers)
+        )
 
-        parser_cls = self.online_renderer.parser
+        parser_cls = renderer.parser
+        single_requests: list[ChatCompletionRequest] = []
+        all_conversations: list[list[ConversationMessage]] = []
+        mm_token_counts: list[dict[str, int]] = []
         generators: list[AsyncGenerator[RequestOutput, None]] = []
-        for i, engine_prompt in enumerate(engine_prompts):
-            sub_request_id = f"{request_id}_{i}"
-            max_tokens = get_max_tokens(
-                max_model_len,
-                request.max_completion_tokens
-                if request.max_completion_tokens is not None
-                else request.max_tokens,
-                self._extract_prompt_len(engine_prompt),
-                self.default_sampling_params,
-                self.override_max_tokens,
-            )
-            single_request = single_requests[i]
-            lora_request = self._maybe_get_adapters(
-                single_request, supports_default_mm_loras=True
-            )
-            sampling_params = single_request.to_sampling_params(
-                max_tokens, self.default_sampling_params
-            )
-            self._log_inputs(
-                sub_request_id,
-                engine_prompt,
-                params=sampling_params,
-                lora_request=lora_request,
-            )
-            trace_headers = (
-                None
-                if raw_request is None
-                else await self._get_trace_headers(raw_request.headers)
-            )
-            session_id = self._get_session_id(single_request, raw_request)
-            parser = chat_params = None
-            if parser_cls is not None and parser_cls.reasoning_parser_cls is not None:
-                parser, chat_params = self.online_renderer.prepare_parser(
-                    single_request
-                )
-            generators.append(
-                self.engine_client.generate(
-                    engine_prompt,
-                    sampling_params,
-                    sub_request_id,
-                    lora_request=lora_request,
-                    trace_headers=trace_headers,
-                    priority=request.priority,
-                    data_parallel_rank=data_parallel_rank,
-                    session_id=session_id,
-                    **self._engine_reasoning_kwargs(
-                        single_request,
-                        parser,
-                        chat_params,
-                        self._extract_prompt_components(engine_prompt).token_ids,
-                    ),
-                )
-            )
+        # Submit each conversation as soon as it is rendered so concurrent
+        # requests sharing its media items cannot overtake it in P1's cache.
+        try:
+            with use_media_request_budgets(MediaRequestBudgets()):
+                for i, messages in enumerate(request.messages):
+                    single_request = request.to_chat_completion_request(messages)
+                    if renderer.use_harmony:
+                        renderer.adjust_harmony_request(single_request)
+                        conversation, engine_prompts = (
+                            renderer._make_request_with_harmony(
+                                single_request, should_include_tools=False
+                            )
+                        )
+                    else:
+                        conversation, engine_prompts = await renderer.preprocess_chat(
+                            single_request,
+                            messages,
+                            tool_dicts=None,
+                        )
+                    engine_prompt = engine_prompts[0]
+                    single_requests.append(single_request)
+                    all_conversations.append(conversation)
+                    mm_token_counts.append(_get_mm_token_counts(engine_prompt))
+
+                    sub_request_id = f"{request_id}_{i}"
+                    max_tokens = get_max_tokens(
+                        max_model_len,
+                        request.max_completion_tokens
+                        if request.max_completion_tokens is not None
+                        else request.max_tokens,
+                        self._extract_prompt_len(engine_prompt),
+                        self.default_sampling_params,
+                        self.override_max_tokens,
+                    )
+                    lora_request = self._maybe_get_adapters(
+                        single_request, supports_default_mm_loras=True
+                    )
+                    sampling_params = single_request.to_sampling_params(
+                        max_tokens, self.default_sampling_params
+                    )
+                    self._log_inputs(
+                        sub_request_id,
+                        engine_prompt,
+                        params=sampling_params,
+                        lora_request=lora_request,
+                    )
+                    session_id = self._get_session_id(single_request, raw_request)
+                    parser = chat_params = None
+                    if (
+                        parser_cls is not None
+                        and parser_cls.reasoning_parser_cls is not None
+                    ):
+                        parser, chat_params = self.online_renderer.prepare_parser(
+                            single_request
+                        )
+                    generators.append(
+                        self.engine_client.generate(
+                            engine_prompt,
+                            sampling_params,
+                            sub_request_id,
+                            lora_request=lora_request,
+                            trace_headers=trace_headers,
+                            priority=request.priority,
+                            data_parallel_rank=data_parallel_rank,
+                            session_id=session_id,
+                            **self._engine_reasoning_kwargs(
+                                single_request,
+                                parser,
+                                chat_params,
+                                self._extract_prompt_components(
+                                    engine_prompt
+                                ).token_ids,
+                            ),
+                        )
+                    )
+        except BaseException:
+            for gen in generators:
+                with contextlib.suppress(BaseException):
+                    await gen.aclose()
+            raise
 
         return await self.chat_completion_full_generator_batch(
             single_requests,
@@ -217,7 +196,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             all_conversations,
             tokenizer,
             request_metadata,
-            mm_token_counts=[_get_mm_token_counts(p) for p in engine_prompts],
+            mm_token_counts=mm_token_counts,
         )
 
     async def chat_completion_full_generator_batch(
