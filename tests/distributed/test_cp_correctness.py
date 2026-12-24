@@ -82,7 +82,7 @@ def _lite_runner(vllm_runner, mode: CUDAGraphMode, **parallel):
         dtype="bfloat16",
         distributed_executor_backend="mp",
         attention_config={"backend": "FLASHMLA"},
-        kernel_config={"enable_flashinfer_autotune": False},
+        enable_flashinfer_autotune=False,
         block_size=64,
         max_num_batched_tokens=256,
         max_model_len=2048,
