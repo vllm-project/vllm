@@ -1070,3 +1070,163 @@ def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_cont
         ),
     ):
         torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+
+
+def test_nvfp4_context_kv_eligibility_guards():
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.quantization.modelopt import (
+        CSF_SCALE_ENCODINGS,
+        ModelOptNvFp4Config,
+    )
+    from vllm.model_executor.models.qwen3_dflash import _is_nvfp4_context_kv_linear
+
+    serialized_cfg = ModelOptNvFp4Config(
+        quant_method="W4A16_NVFP4", is_checkpoint_nvfp4_serialized=True
+    )
+    online_cfg = ModelOptNvFp4Config(
+        quant_method="W4A16_NVFP4", is_checkpoint_nvfp4_serialized=False
+    )
+    csf_cfg = ModelOptNvFp4Config(
+        quant_method="W4A16_NVFP4",
+        is_checkpoint_nvfp4_serialized=True,
+        weight_scale_encoding=next(iter(CSF_SCALE_ENCODINGS)),
+    )
+
+    quantized = SimpleNamespace(quant_config=serialized_cfg, quant_method=object())
+    online = SimpleNamespace(quant_config=online_cfg, quant_method=object())
+    unquantized = SimpleNamespace(
+        quant_config=serialized_cfg, quant_method=UnquantizedLinearMethod()
+    )
+    csf_encoded = SimpleNamespace(quant_config=csf_cfg, quant_method=object())
+
+    assert _is_nvfp4_context_kv_linear(quantized)
+    assert not _is_nvfp4_context_kv_linear(online)
+    assert not _is_nvfp4_context_kv_linear(unquantized)
+    assert not _is_nvfp4_context_kv_linear(csf_encoded)
+    assert not _is_nvfp4_context_kv_linear(None)
+
+
+def test_nvfp4_fused_context_kv_tee_sharding_rescaling_and_reload():
+    """Verify full `_tee_context_kv` via `DFlashQwen3Model.hf_to_vllm_mapper`
+    (including `midlayer` alias), TP row sharding, `weight_scale_2` folding,
+    `input_scale` max-reduction, reload idempotency, and zero-`ws2` safety."""
+    from torch import nn
+
+    from vllm.model_executor.models.qwen3_dflash import (
+        DFlashQwen3Model,
+        _load_context_kv_rows,
+    )
+
+    num_layers, kv_size, tp_size, tp_rank, k_groups = 2, 4, 2, 1, 2
+    total_out = num_layers * 2 * kv_size
+    proj = nn.Module()
+    proj.weight = nn.Parameter(
+        torch.zeros((total_out, k_groups * 8), dtype=torch.uint8),
+        requires_grad=False,
+    )
+    proj.weight_scale = nn.Parameter(
+        torch.zeros((total_out, k_groups), dtype=torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    proj.weight_scale_2 = nn.Parameter(
+        torch.zeros((1,), dtype=torch.float32), requires_grad=False
+    )
+    proj.input_scale = nn.Parameter(
+        torch.zeros((1,), dtype=torch.float32), requires_grad=False
+    )
+    proj.weight.weight_loader = _load_context_kv_rows
+    proj.weight_scale.weight_loader = _load_context_kv_rows
+
+    layers = [
+        SimpleNamespace(
+            self_attn=SimpleNamespace(
+                kv_size=kv_size,
+                qkv_proj=SimpleNamespace(tp_rank=tp_rank, num_kv_head_replicas=1),
+            )
+        )
+        for _ in range(num_layers)
+    ]
+    model = SimpleNamespace(
+        hf_to_vllm_mapper=DFlashQwen3Model.hf_to_vllm_mapper,
+        layers=layers,
+        _context_kv_proj=proj,
+        _context_kv_is_nvfp4=True,
+        _context_kv_offsets=[0, 2 * kv_size, 4 * kv_size],
+        _context_kv_ws2={},
+        _context_kv_input_scale=None,
+    )
+    model._load_context_kv = MethodType(DFlashQwen3Model._load_context_kv, model)
+
+    shard_ws2 = {
+        (0, "k"): 0.00016,
+        (0, "v"): 0.00024,
+        (1, "k"): 0.00032,
+        (1, "v"): 0.00020,
+    }
+    shard_in_scale = {(0, "k"): 0.25, (0, "v"): 0.50, (1, "k"): 0.75, (1, "v"): 0.40}
+    expected_eff = torch.zeros((total_out, k_groups), dtype=torch.float32)
+    expected_w = torch.zeros((total_out, k_groups * 8), dtype=torch.uint8)
+
+    gen = torch.Generator().manual_seed(42)
+    weights: list[tuple[str, torch.Tensor]] = []
+    for li in range(num_layers):
+        layer_prefix = "midlayer" if li == 0 else f"layers.{li}"
+        for sid in ("k", "v"):
+            off = model._context_kv_offsets[li] + (kv_size if sid == "v" else 0)
+            # Full unsharded checkpoint tensors (tp_size * kv_size rows).
+            w_full = torch.randint(
+                0,
+                256,
+                (tp_size * kv_size, k_groups * 8),
+                dtype=torch.uint8,
+                generator=gen,
+            )
+            ws_full = (
+                torch.empty((tp_size * kv_size, k_groups), dtype=torch.float32)
+                .uniform_(1.0, 16.0, generator=gen)
+                .to(torch.float8_e4m3fn)
+            )
+            r0 = tp_rank * kv_size
+            expected_w[off : off + kv_size] = w_full[r0 : r0 + kv_size]
+            expected_eff[off : off + kv_size] = (
+                ws_full[r0 : r0 + kv_size].float() * shard_ws2[(li, sid)]
+            )
+            p_base = f"{layer_prefix}.self_attn.{sid}_proj"
+            weights.extend(
+                [
+                    (f"{p_base}.weight", w_full),
+                    (f"{p_base}.weight_scale", ws_full),
+                    (
+                        f"{p_base}.weight_scale_2",
+                        torch.tensor(shard_ws2[(li, sid)], dtype=torch.float32),
+                    ),
+                    (
+                        f"{p_base}.input_scale",
+                        torch.tensor([shard_in_scale[(li, sid)]], dtype=torch.float32),
+                    ),
+                ]
+            )
+
+    # Consume generator through the real mapper + tee.
+    teed = list(DFlashQwen3Model._tee_context_kv(model, weights))
+    assert len(teed) == len(weights)
+    DFlashQwen3Model._finalize_nvfp4_context_kv_scales(model)
+
+    torch.testing.assert_close(proj.weight.data, expected_w)
+    assert proj.weight_scale_2.item() == pytest.approx(0.00032)
+    assert proj.input_scale.item() == pytest.approx(0.75)
+    actual_eff = proj.weight_scale.float() * proj.weight_scale_2.float()
+    # FP8 E4M3 has 3 mantissa bits (1/8 = 12.5% step, max rounding error ~6.25%).
+    torch.testing.assert_close(actual_eff, expected_eff, rtol=0.07, atol=1e-7)
+
+    # Zero-ws2 reload must not divide by zero or retain stale scales.
+    model._context_kv_ws2.clear()
+    model._context_kv_input_scale = None
+    zero_weights = [
+        ("midlayer.self_attn.k_proj.weight_scale_2", torch.tensor(0.0)),
+        ("midlayer.self_attn.k_proj.input_scale", torch.tensor([0.10])),
+    ]
+    list(DFlashQwen3Model._tee_context_kv(model, zero_weights))
+    DFlashQwen3Model._finalize_nvfp4_context_kv_scales(model)
+    assert proj.weight_scale_2.item() == 0.0
+    assert proj.input_scale.item() == pytest.approx(0.10)
