@@ -2819,7 +2819,7 @@ steps:
   - tests/compile/correctness_e2e/test_attn_quant.py
   - vllm/model_executor/kernels/linear/
   - vllm/model_executor/models/llama.py
-  - vllm/model_executor/models/muse_glimmer.py
+  - vllm/models/muse_glimmer/
   commands:
   - amd-smi
   - >-
@@ -4534,9 +4534,12 @@ steps:
   - csrc/
   - vllm/
   - tests/kernels/
+  - tests/models/muse_glimmer/test_amd_nvfp4.py
+  - tests/models/muse_glimmer/test_decoder_kernels.py
   - vllm/platforms/rocm.py
   commands:
-  - pytest -v -s
+  - >-
+      pytest -v -s
       tests/kernels/attention/test_minimax_m3_nvfp4_index.py
       tests/kernels/test_apply_repetition_penalties.py
       tests/kernels/test_awq_int4_to_int8.py
@@ -4563,6 +4566,8 @@ steps:
       tests/kernels/test_muse_spark_router_bf16x3.py
       tests/kernels/test_onednn.py
       tests/kernels/test_relu2_fp8_quant.py
+      tests/models/muse_glimmer/test_amd_nvfp4.py
+      tests/models/muse_glimmer/test_decoder_kernels.py
       --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
   - pytest -v -s tests/kernels/test_fused_muse_spark_qknorm_rope_kv_insert.py -k rocm
 
@@ -5060,6 +5065,7 @@ steps:
   - tests/models/test_vision.py
   - tests/models/test_deepseek_v4_vl_rocm.py
   - tests/models/test_deepseek_v4_vl.py
+  - tests/models/muse_glimmer/test_decoder.py
   - tests/models/test_muse_spark_fp32_rope.py
   - tests/models/test_utils.py
   - tests/models/ergo/test_amd_moe.py
@@ -5072,6 +5078,7 @@ steps:
     tests/models/test_registry.py
     tests/models/test_deepseek_v4_vl_rocm.py
     tests/models/test_deepseek_v4_vl.py
+    tests/models/muse_glimmer/test_decoder.py
     tests/models/test_muse_spark_fp32_rope.py
     tests/models/test_utils.py::test_merge_multimodal_embeddings_no_sync
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
