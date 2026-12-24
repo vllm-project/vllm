@@ -14967,13 +14967,26 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn finish_weight_update_compares_weights_against_baseline() {
-    let (mut app, engine_task) = admin_app_with_utility_replies(vec![
-        (json!(["finish_weight_update", null, [], {}]), json!([null])),
-        (
-            json!(["compute_weight_checksums", null, ["target"], {}]),
-            json!([{"tp0:a": "1"}]),
-        ),
-    ])
+    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            for (method, args, reply) in [
+                ("finish_weight_update", json!([null]), json!(null)),
+                (
+                    "collective_rpc",
+                    json!(["compute_weight_checksums", null, ["target"], {}]),
+                    json!([{"tp0:a": "1"}]),
+                ),
+            ] {
+                let frames = recv_engine_message(dealer).await;
+                let request: EngineCoreUtilityRequest =
+                    rmp_serde::from_slice(&frames[1]).expect("decode utility request");
+                assert_eq!(request.method_name, method);
+                assert_eq!(request.args, rmpv::ext::to_value(args).unwrap());
+                let call_id = request.call_id.as_u64().expect("call id");
+                send_outputs(push, utility_outputs(call_id, utility_result_value(reply))).await;
+            }
+        })
+    })
     .await;
 
     let (status, body) = post_json(
@@ -16330,10 +16343,10 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
                     "collective_rpc [\"start_weight_update\",null,[],{}]",
                     "collective_rpc [\"update_weights\",null,[],{\"update_info\":{\"names\":[\"model.embed_tokens.weight\"],\"dtype_names\":[\"bfloat16\"],\"shapes\":[[32,16]],\"is_checkpoint_format\":true}}]",
                     "collective_rpc [\"update_weights\",null,[],{\"update_info\":[{\"rank\":0,\"ipc_handles_pickled\":\"opaque-handle-0\"},{\"rank\":1,\"ipc_handles_pickled\":\"opaque-handle-1\"}]}]",
-                    "collective_rpc [\"finish_weight_update\",null,[],{}]",
-                    "set_weight_version [\"step-1\"]",
+                    "finish_weight_update [\"step-1\"]",
+                    "commit_weight_version [\"step-1\"]",
                     "collective_rpc [\"start_draft_weight_update\",null,[],{}]",
-                    "collective_rpc [\"finish_weight_update\",null,[],{}]",
+                    "finish_weight_update [null]",
                     "set_weight_version [\"step-2\"]",
                     "get_weight_version []",
                     "collective_rpc [\"shutdown_weight_transfer_engine\",null,[],{}]",
@@ -16506,11 +16519,8 @@ async fn weight_transfer_routes_do_not_commit_version_when_finish_fails() {
             let utility = recv_engine_message(dealer).await;
             let payload = decode_value(&utility[1]).expect("decode utility");
             let array = payload.as_array().expect("utility array");
-            assert_eq!(array[2], Value::from("collective_rpc"));
-            assert_eq!(
-                array[3].as_array().expect("args")[0],
-                Value::from("finish_weight_update")
-            );
+            assert_eq!(array[2], Value::from("finish_weight_update"));
+            assert_eq!(array[3], Value::from(vec![Value::from("step-1")]));
             send_outputs(
                 push,
                 UtilityCallOutput {

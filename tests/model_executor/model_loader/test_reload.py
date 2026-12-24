@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import hashlib
 import importlib.machinery
 import inspect
 import sys
 import types
+from contextlib import nullcontext
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +19,7 @@ from torch.nn.parameter import UninitializedParameter
 
 import vllm.model_executor.model_loader.reload.layerwise as reload_layerwise
 import vllm.model_executor.model_loader.reload.meta as reload_meta
-from vllm.config import CacheConfig, ModelConfig
+from vllm.config import CacheConfig, ModelConfig, WeightTransferConfig
 from vllm.distributed.weight_transfer.sparse_nccl_engine import (
     SparseNCCLWeightTransferEngine,
 )
@@ -1649,6 +1651,71 @@ def test_online_quantize_reload(
         mul_perp = llm.generate_prompt_perplexity(["3 4 = 12"], mask=["3 4 ="])[0]
         add_perp = llm.generate_prompt_perplexity(["3 4 = 7"], mask=["3 4 ="])[0]
         assert add_perp < mul_perp
+
+
+def _weight_digests(worker) -> dict[str, str]:
+    model = worker.get_model()
+    tensors = [*model.named_parameters(), *model.named_buffers()]
+    return {
+        name: hashlib.sha256(
+            t.detach().reshape(-1).view(torch.uint8).cpu().numpy()
+        ).hexdigest()
+        for name, t in tensors
+    }
+
+
+@pytest.mark.skipif(_fp8_reload_unsupported(), reason="Requires FP8 support")
+@pytest.mark.parametrize("chunk_fails", [False, True], ids=["active", "failed"])
+def test_weight_update_restarted_mid_layer(monkeypatch, vllm_runner, chunk_fails):
+    """Restarting after a partial layer must match a clean reload, whether the
+    first chunk succeeded (the update is still active) or failed."""
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "layerwise")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    add_model = "inference-optimization/Qwen3-0.6B-debug-add"
+    path = Path(hf_api().snapshot_download(add_model, allow_patterns="*.safetensors"))
+    files = sorted(str(f) for f in path.glob("*.safetensors"))
+
+    def checkpoint():
+        return safetensors_weights_iterator(files, use_tqdm_on_load=False)
+
+    def partial_checkpoint():
+        # leaves the first qkv_proj with only its q shard buffered
+        for name, tensor in checkpoint():
+            yield name, tensor
+            if name.endswith("q_proj.weight"):
+                if chunk_fails:
+                    raise RuntimeError("trainer lost")
+                return
+
+    with vllm_runner(
+        model_name="Qwen/Qwen3-0.6B",
+        quantization="fp8_per_tensor",
+        distributed_executor_backend="uni",
+        weight_transfer_config=WeightTransferConfig(backend="inproc"),
+        enable_prefix_caching=False,
+        max_model_len=16,
+        max_num_seqs=1,
+        gpu_memory_utilization=CacheConfig.DEFAULT_GPU_MEMORY_UTILIZATION,
+    ) as runner:
+        runner.collective_rpc("reload_weights", kwargs={"weights_path": add_model})
+        (clean,) = runner.collective_rpc(_weight_digests)
+
+        llm = runner.llm
+        llm.init_weight_transfer_engine({"init_info": {}})
+        llm.start_weight_update()
+        expected = (
+            pytest.raises(RuntimeError, match="trainer lost")
+            if chunk_fails
+            else nullcontext()
+        )
+        with expected:
+            llm.update_weights({"update_info": {"weights": partial_checkpoint()}})
+        llm.start_weight_update()
+        llm.update_weights({"update_info": {"weights": checkpoint()}})
+        llm.finish_weight_update()
+
+        (restarted,) = runner.collective_rpc(_weight_digests)
+        assert restarted == clean
 
 
 class _TwoLayerModel(torch.nn.Module):

@@ -221,9 +221,9 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 | -------- | ------ | ----------- |
 | `/init_weight_transfer_engine` | POST | Initialize the weight transfer engine with backend-specific info |
 | `/stage_weights` | POST | Prepare the next version while serving; returns when staging is done ([Staging](engines/staging.md)) |
-| `/start_weight_update` | POST | Start a weight update |
+| `/start_weight_update` | POST | Start a weight update; a start while an update is open abandons that update, as a failed `/update_weights` would, and starts again |
 | `/update_weights` | POST | Transfer a batch of weights with backend-specific metadata |
-| `/finish_weight_update` | POST | Finish the update and optionally commit its `weight_version` |
+| `/finish_weight_update` | POST | Finish the update and optionally commit its `weight_version`; repeating a successful finish of this version is a no-op |
 | `/shutdown_weight_transfer_engine` | POST | Release the transfer channel without stopping inference |
 | `/update_weight_version` | POST | Update `weight_version` without changing model weights |
 | `/weight_info` | GET | Get the latest committed weight version |

@@ -1933,6 +1933,10 @@ class Worker(WorkerBase):
         Delegates engine-specific preparation (e.g. layerwise reload setup) to
         the configured weight transfer engine. The worker only tracks that a
         session is active.
+
+        A start while a session is active ends that session, as a failed chunk
+        would, and starts again, so a caller can retry a start whose reply it
+        lost.
         """
         with set_current_vllm_config(self.vllm_config):
             self._start_weight_update()
@@ -1966,10 +1970,8 @@ class Worker(WorkerBase):
             )
 
         if self._weight_update_active:
-            raise RuntimeError(
-                "start_weight_update called while a weight update is already "
-                "active. Call finish_weight_update first."
-            )
+            # The weights stay incomplete until a full update finishes.
+            self._end_weight_update(refresh=False)
 
         draft_model = self.get_draft_model() if is_draft else None
         try:
