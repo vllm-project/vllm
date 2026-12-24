@@ -273,7 +273,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
-        self._reserve_full_isl = vllm_config.scheduler_config.scheduler_reserve_full_isl
+        # Core applies the same check to every async load.
+        self._full_sequence_must_fit = (
+            vllm_config.scheduler_config.scheduler_reserve_full_isl
+            or not self.config.sync_load_budget_bytes
+        )
         self._group_configs_by_id = {
             config.group_idx: config for config in self.config.kv_group_configs
         }
@@ -1281,13 +1285,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if num_free_gpu_blocks is not None:
             start = req_status.num_locally_computed_tokens
             end = start + num_hit_tokens
-            required_end = req_status.req.num_tokens if self._reserve_full_isl else end
-            # One block of slack per group keeps this a lower bound, as the
-            # scheduler may round the accepted hit down to a block.
+            if self._full_sequence_must_fit:
+                required_end, slack = req_status.req.num_tokens, 0
+            else:
+                # One block of slack per group keeps this a lower bound, as the
+                # scheduler may round the accepted hit down to a block.
+                required_end, slack = end, 1
             min_new_blocks = sum(
                 cdiv(required_end, group.tokens_per_block)
                 - start // group.tokens_per_block
-                - 1
+                - slack
                 for group in self.config.kv_group_configs
                 if issubclass(group.manager_cls, FullAttentionManager)
             )

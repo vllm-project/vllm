@@ -3329,6 +3329,7 @@ def _make_tiering_engine_scheduler(
     num_workers: int = 1,
     num_blocks: int = 64,
     model: str = "facebook/opt-125m",
+    reserve_full_isl: bool = True,
     **extra_config: Any,
 ):
     """A real engine scheduler whose OffloadingConnector runs the real
@@ -3338,6 +3339,7 @@ def _make_tiering_engine_scheduler(
     )
     vllm_config.parallel_config.world_size = num_workers
     vllm_config.scheduler_config.async_scheduling = False
+    vllm_config.scheduler_config.scheduler_reserve_full_isl = reserve_full_isl
     vllm_config.kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
@@ -3451,11 +3453,15 @@ class RecordingLRUCachePolicy(LRUCachePolicy):
 @pytest.mark.parametrize(
     "secondary_tiers", [[], [{"type": "example"}]], ids=["cpu", "cpu_and_secondary"]
 )
-@pytest.mark.parametrize("num_blocks, num_tokens", [(12, 17), (15, 29)])
+@pytest.mark.parametrize(
+    "num_blocks, num_tokens, reserve_full_isl",
+    [(14, 17, True), (15, 29, False)],
+)
 def test_waiting_cpu_hit_is_not_pinned(
-    secondary_tiers, num_blocks, num_tokens, tmp_path, monkeypatch
+    secondary_tiers, num_blocks, num_tokens, reserve_full_isl, tmp_path, monkeypatch
 ):
-    """A CPU hit stays unpinned until the full input fits."""
+    """A CPU hit of an async load stays unpinned until the full input fits,
+    with or without `scheduler_reserve_full_isl`."""
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
     )
@@ -3465,6 +3471,7 @@ def test_waiting_cpu_hit_is_not_pinned(
         secondary_tiers,
         num_blocks=num_blocks,
         model=str(model),
+        reserve_full_isl=reserve_full_isl,
         eviction_policy="RecordingLRUCachePolicy",
         cache_policy_module_path=__name__,
     )
@@ -3486,9 +3493,9 @@ def test_waiting_cpu_hit_is_not_pinned(
         scheduler.update_from_output(output, create_model_runner_output([blocker]))
 
         reader = create_request(request_id=2, num_tokens=num_tokens, block_size=4)
+        assert len(reader.block_hashes) == num_tokens // 4
         keys = [make_offload_key(h, 0) for h in reader.block_hashes[:4]]
         positions = [4 * (i + 1) for i in range(len(keys))]
-        assert len(keys) == 4
         writer = ReqContext("writer")
         trigger = StoreTrigger.ON_COMPUTE
         manager.on_new_request(writer)
