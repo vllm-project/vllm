@@ -26,7 +26,7 @@ pub(crate) struct ProcessCollector {
     /// `SC_CLK_TCK`, the unit of the CPU and start times in `/proc/self/stat`.
     clock_ticks: f64,
     /// Page size in bytes, the unit of the resident set size in
-    /// `/proc/self/stat`.
+    /// `/proc/self/statm`.
     page_size: u64,
 }
 
@@ -58,12 +58,6 @@ impl Collector for ProcessCollector {
             )?;
             encode_metric(
                 &mut encoder,
-                "process_resident_memory_bytes",
-                "Resident memory size in bytes.",
-                ConstGauge::new(stat.rss * self.page_size),
-            )?;
-            encode_metric(
-                &mut encoder,
                 "process_start_time_seconds",
                 "Start time of the process since unix epoch in seconds.",
                 ConstGauge::new(self.boot_time + stat.start_time as f64 / self.clock_ticks),
@@ -74,6 +68,14 @@ impl Collector for ProcessCollector {
                 "process_cpu_seconds",
                 "Total user and system CPU time spent in seconds.",
                 ConstCounter::new((stat.utime + stat.stime) as f64 / self.clock_ticks),
+            )?;
+        }
+        if let Some(resident_pages) = read_resident_pages() {
+            encode_metric(
+                &mut encoder,
+                "process_resident_memory_bytes",
+                "Resident memory size in bytes.",
+                ConstGauge::new(resident_pages * self.page_size),
             )?;
         }
         if let Ok(fds) = fs::read_dir("/proc/self/fd") {
@@ -114,6 +116,16 @@ fn read_boot_time() -> Option<f64> {
     btime.trim().parse().ok()
 }
 
+/// Read the resident set size in pages from `/proc/self/statm`.
+///
+/// The `rss` field of `/proc/self/stat`, which `prometheus_client` reads, misses
+/// updates still batched in per-CPU counters. With many CPUs and 64 KiB pages it
+/// can read 0.
+fn read_resident_pages() -> Option<u64> {
+    let statm = fs::read_to_string("/proc/self/statm").ok()?;
+    statm.split_ascii_whitespace().nth(1)?.parse().ok()
+}
+
 /// The fields of `/proc/self/stat` this collector reads, in the units of
 /// `proc_pid_stat(5)`.
 struct ProcStat {
@@ -125,8 +137,6 @@ struct ProcStat {
     start_time: u64,
     /// Virtual memory size in bytes.
     vsize: u64,
-    /// Resident set size in pages.
-    rss: u64,
 }
 
 impl ProcStat {
@@ -142,7 +152,6 @@ impl ProcStat {
             stime: field(15)?,
             start_time: field(22)?,
             vsize: field(23)?,
-            rss: field(24)?,
         })
     }
 }
@@ -180,15 +189,15 @@ mod tests {
             # HELP process_virtual_memory_bytes Virtual memory size in bytes.
             # TYPE process_virtual_memory_bytes gauge
             process_virtual_memory_bytes
-            # HELP process_resident_memory_bytes Resident memory size in bytes.
-            # TYPE process_resident_memory_bytes gauge
-            process_resident_memory_bytes
             # HELP process_start_time_seconds Start time of the process since unix epoch in seconds.
             # TYPE process_start_time_seconds gauge
             process_start_time_seconds
             # HELP process_cpu_seconds Total user and system CPU time spent in seconds.
             # TYPE process_cpu_seconds counter
             process_cpu_seconds_total
+            # HELP process_resident_memory_bytes Resident memory size in bytes.
+            # TYPE process_resident_memory_bytes gauge
+            process_resident_memory_bytes
             # HELP process_open_fds Number of open file descriptors.
             # TYPE process_open_fds gauge
             process_open_fds
@@ -215,5 +224,6 @@ mod tests {
         ] {
             assert!(value(name) > 0.0, "{name} is not positive");
         }
+        assert!(value("process_resident_memory_bytes") < value("process_virtual_memory_bytes"));
     }
 }

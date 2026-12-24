@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import partial
@@ -8,6 +7,7 @@ from functools import partial
 import numpy as np
 import pytest
 
+from tests.v1.kv_offload.conftest import positions_for
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     LoadStoreSpec,
@@ -17,6 +17,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
+    ScheduleEndContext,
     StepEndContext,
     StoreTrigger,
     make_offload_key,
@@ -28,19 +29,18 @@ from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.kv_offload.tiering.manager import CPUPrimaryTierOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
 def make_req_context(
     req_id: str = "",
     kv_transfer_params: dict | None = None,
-    positions: dict[OffloadKey, int] | None = None,
 ) -> ReqContext:
     """Create a ReqContext as production code would, from a request's params."""
     return ReqContext(
         req_id=req_id,
         kv_transfer_params=kv_transfer_params,
-        _offload_key_positions={} if positions is None else positions,
     )
 
 
@@ -72,15 +72,18 @@ class ExpectedPrepareStoreOutput:
     evicted_keys: list[int]
 
 
-class _CountingOrderedDict(OrderedDict):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+class _CountingEvictionIndex:
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
         self.items_yielded = 0
 
-    def items(self):
-        for item in super().items():
+    def __iter__(self):
+        for item in self._wrapped:
             self.items_yielded += 1
             yield item
+
+    def __getattr__(self, name: str):
+        return getattr(self._wrapped, name)
 
 
 def to_key(int_hash: int) -> OffloadKey:
@@ -91,10 +94,23 @@ def to_keys(int_hashes: list[int]) -> list[OffloadKey]:
     return [to_key(i) for i in int_hashes]
 
 
+def store_independent_keys(
+    manager: CPUOffloadingManager, keys: list[OffloadKey]
+) -> None:
+    """Seed oldest to newest, with one finished request per key."""
+    trigger = StoreTrigger.ON_COMPUTE
+    for key in keys:
+        ctx = make_req_context(f"seed-{key!r}")
+        out = manager.prepare_store([key], [16], ctx, trigger=trigger)
+        assert out is not None and out.keys_to_store == [key]
+        manager.complete_store([key], [16], ctx, trigger=trigger)
+        manager.on_request_finished(ctx)
+
+
 def reuse_keys(manager: CPUOffloadingManager, keys: list[OffloadKey]) -> None:
     """Load ready keys in one finished request, recording a single access."""
     ctx = make_req_context("reuse")
-    manager.prepare_load(keys, ctx)
+    manager.prepare_load(keys, positions_for(keys), ctx)
     manager.complete_load(keys, ctx)
     manager.on_request_finished(ctx)
 
@@ -170,40 +186,73 @@ def test_cpu_stored_event_carries_req_id_and_positions():
         enable_events=True,
     )
     keys = to_keys([1, 2])
-    req_context = make_req_context("writer", positions={keys[0]: 16, keys[1]: 32})
+    req_context = make_req_context("writer")
+    positions = [16, 32]
     assert (
-        manager.prepare_store(keys, req_context, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            keys, positions, req_context, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store(keys, req_context, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        keys, positions, req_context, trigger=StoreTrigger.ON_COMPUTE
+    )
 
     [event] = manager.take_events()
     assert event.req_id == "writer"
     assert event.positions == [16, 32]
 
-    unpositioned = make_req_context("no-pos")
-    extra = to_keys([3])
-    assert (
-        manager.prepare_store(extra, unpositioned, trigger=StoreTrigger.ON_COMPUTE)
-        is not None
-    )
-    manager.complete_store(extra, unpositioned, trigger=StoreTrigger.ON_COMPUTE)
 
-    events = list(manager.take_events())
-    [stored] = [e for e in events if not e.removed]
-    assert stored.req_id == "no-pos"
+def test_peer_write_event_without_positions():
+    manager = CPUPrimaryTierOffloadingManager(
+        num_chunks=1, mmap_region=None, enable_events=True
+    )
+    ctx = make_req_context("peer")
+    keys = to_keys([3])
+    assert manager.prepare_write(keys, {}, ctx) is not None
+    manager.complete_write(keys, {}, ctx)
+
+    [stored] = manager.take_events()
+    assert stored.req_id == "peer"
     assert stored.positions == [None]
+
+
+def test_store_completed_after_finish_keeps_its_positions():
+    """A store that completes after its request finished still reports the
+    positions it was transferred with."""
+    manager = CPUOffloadingManager(num_chunks=2, enable_events=True)
+    req_context = make_req_context("writer")
+    keys = to_keys([1, 2])
+    manager.prepare_store(keys, [16, 32], req_context, trigger=StoreTrigger.ON_COMPUTE)
+    manager.on_request_finished(req_context)
+
+    result = manager.on_step_end(
+        StepEndContext(
+            [
+                CompletedTransfer(
+                    keys, [16, 32], req_context, trigger=StoreTrigger.ON_COMPUTE
+                )
+            ]
+        )
+    )
+
+    [event] = result.events
+    assert event.positions == [16, 32]
 
 
 def test_on_step_end_reports_the_stored_events_and_stats():
     manager = CPUOffloadingManager(num_chunks=2, enable_events=True)
     req_context = make_req_context("writer")
     keys = to_keys([1])
-    manager.prepare_store(keys, req_context, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_store(keys, [16], req_context, trigger=StoreTrigger.ON_COMPUTE)
 
     result = manager.on_step_end(
         StepEndContext(
-            [CompletedTransfer(keys, req_context, trigger=StoreTrigger.ON_COMPUTE)]
+            [
+                CompletedTransfer(
+                    keys, [16], req_context, trigger=StoreTrigger.ON_COMPUTE
+                )
+            ]
         )
     )
 
@@ -216,21 +265,74 @@ def test_on_step_end_reports_the_stored_events_and_stats():
     assert manager.on_step_end(StepEndContext()).events == []
 
 
+def test_on_step_end_quarantines_a_fatal_store():
+    manager = make_cpu_manager(num_chunks=4)
+    stored = to_keys([1])
+    manager.prepare_store(stored, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    stored_chunk_id = manager._policy.get(stored[0]).chunk_id
+
+    manager.on_step_end(
+        StepEndContext(
+            [
+                CompletedTransfer(
+                    stored,
+                    [16],
+                    _EMPTY_REQ_CTX,
+                    trigger=StoreTrigger.ON_COMPUTE,
+                    success=False,
+                    fatal=True,
+                )
+            ]
+        )
+    )
+
+    # The failed write left the index but its chunk stays out of the pool.
+    assert manager.lookup(stored[0], _EMPTY_REQ_CTX) is LookupResult.MISS
+    assert stored_chunk_id in manager._quarantined_chunk_ids
+    assert stored_chunk_id not in manager._free_list
+
+
+def test_reset_cache_keeps_quarantined_chunks_out_of_the_pool():
+    manager = make_cpu_manager(num_chunks=4)
+    trigger = StoreTrigger.ON_COMPUTE
+    fatal, stored = to_keys([1]), to_keys([2])
+    manager.prepare_store(fatal + stored, [16, 32], _EMPTY_REQ_CTX, trigger=trigger)
+    quarantined_chunk_id = manager._policy.get(fatal[0]).chunk_id
+    manager.complete_store(stored, [32], _EMPTY_REQ_CTX, trigger=trigger)
+    manager.quarantine_store(fatal)
+
+    manager.reset_cache()
+
+    assert manager.lookup(stored[0], _EMPTY_REQ_CTX) is LookupResult.MISS
+    new_keys = to_keys([3, 4, 5])
+    assert (
+        manager.prepare_store(new_keys, [16, 32, 48], _EMPTY_REQ_CTX, trigger=trigger)
+        is not None
+    )
+    chunk_ids = {manager._policy.get(key).chunk_id for key in new_keys}
+    assert len(chunk_ids) == 3
+    assert quarantined_chunk_id not in chunk_ids
+    assert manager._get_num_free_chunks() == 0
+
+
 def test_on_step_end_completes_loads_and_failed_stores():
     manager = make_cpu_manager(num_chunks=4)
     loaded, failed = to_keys([1]), to_keys([2])
-    manager.prepare_store(loaded, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
-    manager.complete_store(loaded, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
-    manager.prepare_load(loaded, _EMPTY_REQ_CTX)
-    manager.prepare_store(failed, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_store(loaded, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        loaded, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.prepare_load(loaded, [16], _EMPTY_REQ_CTX)
+    manager.prepare_store(failed, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
     check_split_usage_stats(manager, write=0.25, read=0.25, total=0.5)
 
     manager.on_step_end(
         StepEndContext(
             [
-                CompletedTransfer(loaded, _EMPTY_REQ_CTX, trigger=None),
+                CompletedTransfer(loaded, [16], _EMPTY_REQ_CTX, trigger=None),
                 CompletedTransfer(
                     failed,
+                    [16],
                     _EMPTY_REQ_CTX,
                     trigger=StoreTrigger.ON_COMPUTE,
                     success=False,
@@ -248,16 +350,18 @@ def test_cpu_eviction_removed_precedes_stored():
     manager = make_cpu_manager(num_chunks=2, enable_events=True)
 
     manager.prepare_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     manager.complete_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     list(manager.take_events())
 
-    manager.prepare_store(to_keys([3]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_store(
+        to_keys([3]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
     manager.complete_store(
-        to_keys([3]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([3]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
 
     events = list(manager.take_events())
@@ -291,10 +395,10 @@ def test_already_stored_chunk_not_evicted_during_prepare_store(eviction_policy):
 
     # store [1, 2] and complete
     manager.prepare_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     manager.complete_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
 
     # reuse [1] to make chunk 2 the LRU candidate
@@ -305,7 +409,10 @@ def test_already_stored_chunk_not_evicted_during_prepare_store(eviction_policy):
     #   - chunk 2 must NOT be evicted even though it is the LRU candidate
     #   - chunk 1 (ID 0) is evicted instead; new chunks [3,4,5] get IDs 2,3,0
     prepare_store_output = manager.prepare_store(
-        to_keys([2, 3, 4, 5]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([2, 3, 4, 5]),
+        [32, 48, 64, 80],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     verify_store_output(
         prepare_store_output,
@@ -318,7 +425,10 @@ def test_already_stored_chunk_not_evicted_during_prepare_store(eviction_policy):
 
     # complete_store must not silently drop chunk 2
     manager.complete_store(
-        to_keys([2, 3, 4, 5]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([2, 3, 4, 5]),
+        [32, 48, 64, 80],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
 
     # chunk 2 must still be present in the cache
@@ -333,45 +443,289 @@ def test_drain_store_does_not_evict_the_requests_own_prefix():
     ctx = make_req_context("drain")
 
     manager.prepare_store(
-        to_keys([1, 2]), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+        to_keys([1, 2]), [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
     )
-    manager.complete_store(to_keys([1, 2]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        to_keys([1, 2]), [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
 
     # One chunk is free, and the only evictable chunks are this request's own
     # prefix.
     output = manager.prepare_store(
-        to_keys([3, 4]), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+        to_keys([3, 4]), [48, 64], ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
     )
     assert output is not None
     assert output.keys_to_store == to_keys([3])
     assert output.keys_to_retry == to_keys([4])
     assert output.evicted_keys == []
-    manager.complete_store(to_keys([3]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(to_keys([3]), [48], ctx, trigger=StoreTrigger.ON_COMPUTE)
     assert manager.lookup(to_key(1), ctx) is LookupResult.HIT
     assert manager.lookup(to_key(2), ctx) is LookupResult.HIT
 
-    # Outside a drain the same store may evict the request's own chunks.
+    # Outside a drain, chunk 3 is offered so chunk 2 is the last eligible key.
     output = manager.prepare_store(
-        to_keys([3, 4]), ctx, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([3, 4]), [48, 64], ctx, trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
-    assert output.evicted_keys == to_keys([1])
-    assert manager.lookup(to_key(1), ctx) is LookupResult.MISS
+    assert output.evicted_keys == to_keys([2])
+    assert manager.lookup(to_key(2), ctx) is LookupResult.MISS
+
+
+@pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])
+def test_drain_store_does_not_evict_the_requests_reused_prefix(reused_by: str):
+    """A drained request's prefix may be chunks it reused from the cache, by
+    loading them or by offering chunks another request stored, as well as
+    chunks it stored. The drain keeps both, but not another request's reused
+    chunk, and retries what does not fit."""
+    manager = make_cpu_manager(num_chunks=5, cache_policy="lru")
+    for req_id, stored in (("writer", [1, 2]), ("other", [9])):
+        writer = make_req_context(req_id)
+        positions = positions_for(stored)
+        manager.prepare_store(
+            to_keys(stored), positions, writer, trigger=StoreTrigger.ON_COMPUTE
+        )
+        manager.complete_store(
+            to_keys(stored), positions, writer, trigger=StoreTrigger.ON_COMPUTE
+        )
+        manager.on_request_finished(writer)
+    # A live request reuses chunk 9; that does not protect it from this drain.
+    reader = make_req_context("reader")
+    manager.prepare_load(to_keys([9]), [16], reader)
+    manager.complete_load(to_keys([9]), reader)
+
+    # The request reuses chunks 1 and 2, then stores chunk 3 itself.
+    ctx = make_req_context("drain")
+    if reused_by == "prepare_load":
+        manager.prepare_load(to_keys([1, 2]), [16, 32], ctx)
+        manager.complete_load(to_keys([1, 2]), ctx)
+    else:
+        output = manager.prepare_store(
+            to_keys([1, 2]), [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert output is not None
+        assert output.keys_to_store == []
+    manager.prepare_store(to_keys([3]), [48], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(to_keys([3]), [48], ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    # One chunk is free and four are evictable, but only chunk 9 is not the
+    # request's prefix, so two of the three offered chunks fit.
+    output = manager.prepare_store(
+        to_keys([4, 5, 6]),
+        [64, 80, 96],
+        ctx,
+        trigger=StoreTrigger.ON_COMPUTE,
+        drain=True,
+    )
+    assert output is not None
+    assert output.keys_to_store == to_keys([4, 5])
+    assert output.keys_to_retry == to_keys([6])
+    assert output.evicted_keys == to_keys([9])
+    manager.complete_store(
+        to_keys([4, 5]), [64, 80], ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+    # Nothing is free and every evictable chunk is the request's prefix.
+    # Re-offer the stored suffix so only the reused prefix can make room.
+    suffix = to_keys([3, 4, 5, 6])
+    positions = [48, 64, 80, 96]
+    output = manager.prepare_store(
+        suffix, positions, ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+    )
+    assert output is not None
+    assert output.keys_to_store == []
+    assert output.keys_to_retry == to_keys([6])
+    assert output.evicted_keys == []
+    for key in to_keys([1, 2, 3, 4, 5]):
+        assert manager.lookup(key, ctx) is LookupResult.HIT
+
+    # Outside a drain the same store may evict the reused prefix.
+    output = manager.prepare_store(
+        suffix, positions, ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert output is not None
+    assert output.keys_to_store == to_keys([6])
+    assert output.evicted_keys == to_keys([2])
+    assert manager.lookup(to_key(2), ctx) is LookupResult.MISS
+
+
+@pytest.mark.parametrize("eviction_policy", ["lru", "arc"])
+def test_drain_keeps_prefix_pending_during_store_offer(eviction_policy: str):
+    manager = make_cpu_manager(num_chunks=2, cache_policy=eviction_policy)
+    prefix, suffix, other = to_keys([1, 2, 9])
+    writer = make_req_context("writer")
+    unrelated = make_req_context("other")
+    ctx = make_req_context("drain")
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.prepare_store([prefix], [16], writer, trigger=trigger)
+    manager.prepare_store([other], [16], unrelated, trigger=trigger)
+
+    offer = manager.prepare_store([prefix, suffix], [16, 32], ctx, trigger=trigger)
+    assert offer is not None and offer.keys_to_retry == [suffix]
+    manager.complete_store([prefix], [16], writer, trigger=trigger)
+    manager.complete_store([other], [16], unrelated, trigger=trigger)
+
+    drain = manager.prepare_store(
+        offer.keys_to_retry, [32], ctx, trigger=trigger, drain=True
+    )
+    assert drain is not None and drain.evicted_keys == [other]
+    manager.complete_store(drain.keys_to_store, [32], ctx, trigger=trigger)
+    assert manager.lookup(prefix, ctx) is LookupResult.HIT
+    assert manager.lookup(suffix, ctx) is LookupResult.HIT
 
 
 def test_commit_hits_refuses_a_missing_key_and_reports_host():
-    """The CPU manager reserves nothing: it refuses a set with a missing key
-    and reports every committed key as a host hit."""
+    """The CPU manager refuses a set with a missing key and reports every
+    committed key as a host hit."""
     manager = make_cpu_manager()
     stored, missing = to_keys([1, 2])
-    manager.prepare_store([stored], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
-    manager.complete_store([stored], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_store(
+        [stored], [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.complete_store(
+        [stored], [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
 
-    assert manager.commit_hits([stored], _EMPTY_REQ_CTX) == {
+    assert manager.commit_hits([stored], [16], _EMPTY_REQ_CTX).sources == {
         stored: CacheHitSource.HOST
     }
-    assert manager.commit_hits([stored, missing], _EMPTY_REQ_CTX) is None
-    assert manager.commit_hits([], _EMPTY_REQ_CTX) is None
+    assert manager.commit_hits([stored, missing], [16, 32], _EMPTY_REQ_CTX) is None
+    assert manager.commit_hits([], (), _EMPTY_REQ_CTX) is None
+
+
+def test_commit_hits_is_readable_once_every_store_completes():
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2])
+    trigger = StoreTrigger.ON_COMPUTE
+    positions = positions_for(keys)
+    manager.prepare_store(keys, positions, _EMPTY_REQ_CTX, trigger=trigger)
+    manager.complete_store(keys[:1], positions[:1], _EMPTY_REQ_CTX, trigger=trigger)
+    pending = manager.commit_hits(keys, positions, _EMPTY_REQ_CTX)
+    assert pending is not None and not pending.readable
+
+    manager.complete_store(keys[1:], positions[1:], _EMPTY_REQ_CTX, trigger=trigger)
+    committed = manager.commit_hits(keys, positions, _EMPTY_REQ_CTX)
+    assert committed is not None and committed.readable
+
+
+def _store_ready(manager: CPUOffloadingManager, keys: list[OffloadKey]) -> None:
+    positions = positions_for(keys)
+    manager.prepare_store(
+        keys, positions, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.complete_store(
+        keys, positions, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+
+def _end_schedule(manager: CPUOffloadingManager, *live_req_ids: str) -> None:
+    manager.on_schedule_end(
+        ScheduleEndContext(
+            new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set(live_req_ids)
+        )
+    )
+
+
+def test_commit_pin_keeps_a_chunk_through_store_pressure():
+    """A store that needs room between the commit and prepare_load evicts
+    around the committed chunk, which is otherwise the LRU victim."""
+    manager = make_cpu_manager(num_chunks=4)
+    committed = to_key(1)
+    _store_ready(manager, to_keys([1, 2]))
+    ctx = make_req_context("reader")
+    committed_hits = manager.commit_hits([committed], [16], ctx)
+    assert committed_hits is not None
+    assert committed_hits.sources == {committed: CacheHitSource.HOST}
+
+    output = manager.prepare_store(
+        to_keys([2, 3, 4, 5]),
+        [32, 48, 64, 80],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+
+    assert output is not None
+    assert committed not in output.evicted_keys
+    verify_load_output(manager.prepare_load([committed], [16], ctx), [0])
+
+
+def _load(manager: CPUOffloadingManager, ctx: ReqContext) -> None:
+    manager.prepare_load([to_key(1)], [16], ctx)
+    manager.complete_load([to_key(1)], ctx)
+
+
+def _reset_and_store_again(manager: CPUOffloadingManager, ctx: ReqContext) -> None:
+    manager.reset_cache()
+    _store_ready(manager, [to_key(1)])
+
+
+@pytest.mark.parametrize(
+    "end_plan",
+    [
+        pytest.param(_load, id="load"),
+        pytest.param(lambda manager, ctx: _end_schedule(manager), id="unscheduled"),
+        pytest.param(
+            lambda manager, ctx: manager.on_request_finished(ctx), id="finished"
+        ),
+        pytest.param(
+            lambda manager, ctx: manager.commit_hits([], (), ctx), id="empty_commit"
+        ),
+        pytest.param(
+            lambda manager, ctx: manager.commit_hits(to_keys([1, 9]), [16, 32], ctx),
+            id="refused_commit",
+        ),
+        pytest.param(_reset_and_store_again, id="reset"),
+    ],
+)
+def test_commit_pins_last_until_the_plan_ends(end_plan):
+    """A commit pins its ready chunks and a live plan keeps them past the end
+    of the step; each way the plan ends releases every pin once."""
+    manager = make_cpu_manager()
+    key = to_key(1)
+    _store_ready(manager, [key])
+    ctx = make_req_context("reader")
+    available = manager.get_num_available_chunks()
+
+    assert manager.commit_hits([key], [16], ctx) is not None
+    _end_schedule(manager, ctx.req_id)
+    assert manager.is_evictable(key) is False
+    assert manager.get_num_available_chunks() == available - 1
+
+    end_plan(manager, ctx)
+    assert manager.is_evictable(key) is True
+    assert manager.get_num_available_chunks() == available
+
+    # A pin left behind would be released again here, from a chunk that holds
+    # no reference.
+    _end_schedule(manager)
+    assert manager.is_evictable(key) is True
+
+
+def test_commit_pins_follow_a_repeat_commit():
+    """A repeat commit releases the keys it drops and pins a kept key once; a
+    chunk still being stored is pinned by the first commit after it lands."""
+    manager = make_cpu_manager()
+    kept, dropped, pending = to_keys([1, 2, 3])
+    _store_ready(manager, [kept, dropped])
+    manager.prepare_store(
+        [pending], [48], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    ctx = make_req_context("reader")
+
+    assert manager.commit_hits([kept, dropped], [16, 32], ctx) is not None
+    assert manager.commit_hits([kept, pending], [16, 32], ctx) is not None
+    assert manager.is_evictable(kept) is False
+    assert manager.is_evictable(dropped) is True
+
+    manager.complete_store(
+        [pending], [48], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert manager.is_evictable(pending) is True
+    assert manager.commit_hits([kept, pending], [16, 32], ctx) is not None
+    assert manager.is_evictable(pending) is False
+
+    manager.on_request_finished(ctx)
+    assert manager.is_evictable(kept) is True
+    assert manager.is_evictable(pending) is True
 
 
 def test_filter_reused_manager_reports_stores_skipped_counter():
@@ -382,7 +736,10 @@ def test_filter_reused_manager_reports_stores_skipped_counter():
     )
 
     prepare_store_output = manager.prepare_store(
-        to_keys([1, 2, 3]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2, 3]),
+        [16, 32, 48],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
 
     verify_store_output(
@@ -431,27 +788,27 @@ def test_cpu_manager_reports_cache_usage_gauge():
 
     # After allocating 2 of 4 chunks: usage = 0.5
     manager.prepare_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     check_usage_stats(manager, 0.5)
 
     # After filling all 4 chunks: usage = 1.0
     manager.prepare_store(
-        to_keys([3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([3, 4]), [48, 64], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     check_usage_stats(manager, 1.0)
 
     # After completing store, the chunks become evictable as not actively used
     # and usage drops.
     manager.complete_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     check_usage_stats(manager, 0.5)
 
     # After completing store, the chunks become evictable as not actively used
     # and usage drops.
     manager.complete_store(
-        to_keys([3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([3, 4]), [48, 64], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     check_usage_stats(manager, 0.0)
 
@@ -460,13 +817,16 @@ def test_cpu_manager_reports_allocation_size_histogram():
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
 
     manager.prepare_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     manager.complete_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     manager.prepare_store(
-        to_keys([1, 2, 3]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2, 3]),
+        [16, 32, 48],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
 
     stats = manager.get_stats()
@@ -494,8 +854,10 @@ def test_cpu_manager_reports_chunk_eviction_metrics(monkeypatch):
 
     def store(key: int, success: bool = True) -> None:
         keys = to_keys([key])
-        assert offer(keys, _EMPTY_REQ_CTX)
-        manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=trigger, success=success)
+        assert offer(keys, [16], _EMPTY_REQ_CTX)
+        manager.complete_store(
+            keys, [16], _EMPTY_REQ_CTX, trigger=trigger, success=success
+        )
 
     # Chunk 1 is never demanded.
     store(1)
@@ -507,7 +869,7 @@ def test_cpu_manager_reports_chunk_eviction_metrics(monkeypatch):
     reuse_keys(manager, to_keys([2]))
     manager.on_demand(to_keys([2]), 35.0)
     clock = 45.0
-    offer(to_keys([2]), _EMPTY_REQ_CTX)
+    offer(to_keys([2]), [16], _EMPTY_REQ_CTX)
     clock = 100.0
     store(3)
     # A failed store evicts chunk 3 and is not an eviction itself.
@@ -545,7 +907,10 @@ def test_cpu_manager_reports_allocation_size_on_allocation_failure(monkeypatch):
 
     with pytest.raises(RuntimeError, match="allocation failed"):
         manager.prepare_store(
-            to_keys([1, 2, 3]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1, 2, 3]),
+            [16, 32, 48],
+            _EMPTY_REQ_CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
         )
 
     stats = manager.get_stats()
@@ -566,12 +931,17 @@ def nothing_stored(output: PrepareStoreOutput | None) -> bool:
 def test_cpu_manager_reports_allocation_size_of_a_trimmed_store():
     manager = make_cpu_manager(num_chunks=2, cache_policy="lru")
 
-    manager.prepare_store(to_keys([1]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_store(
+        to_keys([1]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
     manager.get_stats()
 
     for keys in ([2, 3], [3]):
         manager.prepare_store(
-            to_keys(keys), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys(keys),
+            positions_for(keys),
+            _EMPTY_REQ_CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
         )
 
     stats = manager.get_stats()
@@ -589,27 +959,27 @@ def test_cpu_manager_stores_the_leading_keys_that_fit():
     """
     manager = make_cpu_manager(num_chunks=5, cache_policy="lru")
     store = partial(manager.prepare_store, trigger=StoreTrigger.ON_COMPUTE)
-    store(to_keys([1, 2, 3]), _EMPTY_REQ_CTX)
+    store(to_keys([1, 2, 3]), [16, 32, 48], _EMPTY_REQ_CTX)
     manager.complete_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
-    manager.prepare_load(to_keys([1]), _EMPTY_REQ_CTX)
+    manager.prepare_load(to_keys([1]), [16], _EMPTY_REQ_CTX)
 
     # 2 free chunks. Key 1 is pinned, key 3 is pending and key 2 is offered.
-    output = store(to_keys([2, 4, 5, 6]), _EMPTY_REQ_CTX)
+    output = store(to_keys([2, 4, 5, 6]), [32, 64, 80, 96], _EMPTY_REQ_CTX)
     assert output is not None
     assert output.keys_to_store == to_keys([4, 5])
     assert output.evicted_keys == []
     assert output.keys_to_retry == to_keys([6])
 
     # Key 2 is no longer offered, so it is evicted for key 6.
-    output = store(to_keys([6, 7]), _EMPTY_REQ_CTX)
+    output = store(to_keys([6, 7]), [96, 112], _EMPTY_REQ_CTX)
     assert output is not None
     assert output.keys_to_store == to_keys([6])
     assert output.evicted_keys == to_keys([2])
     assert output.keys_to_retry == to_keys([7])
 
-    output = store(to_keys([7]), _EMPTY_REQ_CTX)
+    output = store(to_keys([7]), [112], _EMPTY_REQ_CTX)
     assert output is not None
     assert output.keys_to_store == []
     assert output.keys_to_retry == to_keys([7])
@@ -620,12 +990,11 @@ def test_cpu_manager_trims_a_store_by_key_position():
     so that a trimmed store covers the same tokens in every group."""
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
     keys = to_keys(range(6))
-    ctx = make_req_context(
-        "two-groups",
-        positions=dict(zip(keys, [16, 32, 48, 16, 32, 48])),
-    )
+    ctx = make_req_context("two-groups")
 
-    output = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    output = manager.prepare_store(
+        keys, [16, 32, 48, 16, 32, 48], ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
 
     assert output is not None
     assert output.keys_to_store == to_keys([0, 1, 3, 4])
@@ -637,18 +1006,18 @@ def test_cpu_manager_reports_cache_write_and_read_usage_gauges():
 
     # Store path: pins write usage until complete_store.
     manager.prepare_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     check_split_usage_stats(manager, write=0.5, read=0.0, total=0.5)
 
     manager.complete_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0)
 
     # Load path: pins read usage until complete_load.
     assert manager.lookup(to_key(1), _EMPTY_REQ_CTX) is LookupResult.HIT
-    manager.prepare_load(to_keys([1]), _EMPTY_REQ_CTX)
+    manager.prepare_load(to_keys([1]), [16], _EMPTY_REQ_CTX)
     check_split_usage_stats(manager, write=0.0, read=0.25, total=0.25)
 
     manager.complete_load(to_keys([1]), _EMPTY_REQ_CTX)
@@ -656,9 +1025,9 @@ def test_cpu_manager_reports_cache_write_and_read_usage_gauges():
 
     # Concurrent write + read pins are both reflected and additive.
     manager.prepare_store(
-        to_keys([3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([3, 4]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
-    manager.prepare_load(to_keys([2]), _EMPTY_REQ_CTX)
+    manager.prepare_load(to_keys([2]), [16], _EMPTY_REQ_CTX)
     check_split_usage_stats(manager, write=0.5, read=0.25, total=0.75)
 
 
@@ -666,12 +1035,16 @@ def test_cpu_manager_clears_write_usage_after_failed_store():
     manager = make_cpu_manager(num_chunks=4)
 
     manager.prepare_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     check_split_usage_stats(manager, write=0.5, read=0.0, total=0.5)
 
     manager.complete_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE, success=False
+        to_keys([1, 2]),
+        [16, 32],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
+        success=False,
     )
     check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0)
 
@@ -683,7 +1056,7 @@ def test_cpu_manager():
 
     # prepare store [1, 2]
     prepare_store_output = cpu_manager.prepare_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     verify_store_output(
         prepare_store_output,
@@ -703,7 +1076,7 @@ def test_cpu_manager():
 
     # complete store [1, 2]
     cpu_manager.complete_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     verify_events(cpu_manager.take_events(), expected_stores=({1, 2},))
 
@@ -714,7 +1087,10 @@ def test_cpu_manager():
 
     # prepare store [2, 3, 4, 5] -> evicts [1]
     prepare_store_output = cpu_manager.prepare_store(
-        to_keys([2, 3, 4, 5]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([2, 3, 4, 5]),
+        [32, 48, 64, 80],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     verify_store_output(
         prepare_store_output,
@@ -730,7 +1106,7 @@ def test_cpu_manager():
 
     # prepare store with no space (the offered [2] is not evicted)
     prepare_store_output = cpu_manager.prepare_store(
-        to_keys([2, 6]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([2, 6]), [32, 96], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     assert prepare_store_output is not None
     assert prepare_store_output.keys_to_store == []
@@ -738,7 +1114,10 @@ def test_cpu_manager():
 
     # complete store [2, 3, 4, 5]
     cpu_manager.complete_store(
-        to_keys([2, 3, 4, 5]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([2, 3, 4, 5]),
+        [32, 48, 64, 80],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
 
     # lookup (now that we have [2, 3, 4, 5])
@@ -751,12 +1130,15 @@ def test_cpu_manager():
 
     # prepare load [2, 3]
     load_ctx = make_req_context("load-2-3")
-    prepare_load_output = cpu_manager.prepare_load(to_keys([2, 3]), load_ctx)
+    prepare_load_output = cpu_manager.prepare_load(to_keys([2, 3]), [32, 48], load_ctx)
     verify_load_output(prepare_load_output, [1, 2])
 
     # prepare store with no space ([2, 3] is being loaded, [4, 5] is offered)
     prepare_store_output = cpu_manager.prepare_store(
-        to_keys([4, 5, 6, 7, 8]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([4, 5, 6, 7, 8]),
+        [64, 80, 96, 112, 128],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert prepare_store_output is not None
     assert prepare_store_output.keys_to_store == []
@@ -766,23 +1148,29 @@ def test_cpu_manager():
     cpu_manager.complete_load(to_keys([2, 3]), load_ctx)
     cpu_manager.on_request_finished(load_ctx)
 
-    # prepare store [6, 7, 8] -> evicts [4, 5, 3] (oldest). Within
+    # prepare store [6, 7, 8] -> evicts [5, 4, 3], tail first. Within
     # the accessed prefix [2, 3], the tail is less valuable than the head.
     prepare_store_output = cpu_manager.prepare_store(
-        to_keys([6, 7, 8]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([6, 7, 8]),
+        [96, 112, 128],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     verify_store_output(
         prepare_store_output,
         ExpectedPrepareStoreOutput(
             keys_to_store=[6, 7, 8],
-            store_chunk_ids=[2, 0, 3],
-            evicted_keys=[4, 5, 3],
+            store_chunk_ids=[2, 3, 0],
+            evicted_keys=[5, 4, 3],
         ),
     )
 
     # complete store [6, 7, 8]
     cpu_manager.complete_store(
-        to_keys([6, 7, 8]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([6, 7, 8]),
+        [96, 112, 128],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
 
     # reuse [2, 6, 7] (move to end of LRU order)
@@ -790,20 +1178,24 @@ def test_cpu_manager():
 
     # prepare store [7, 9] -> evicts [8] (oldest following previous reuse)
     prepare_store_output = cpu_manager.prepare_store(
-        to_keys([9]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([9]), [144], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     verify_store_output(
         prepare_store_output,
         ExpectedPrepareStoreOutput(
             keys_to_store=[9],
-            store_chunk_ids=[3],
+            store_chunk_ids=[0],
             evicted_keys=[8],
         ),
     )
 
     # complete store [7, 9] with failure
     cpu_manager.complete_store(
-        to_keys([7, 9]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE, success=False
+        to_keys([7, 9]),
+        [112, 144],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
+        success=False,
     )
 
     # assert [7] is still stored, but [9] is not
@@ -825,7 +1217,10 @@ def test_prepare_load_preserves_key_order():
 
     # Store all three keys and learn their chunk ID assignments
     store_output = manager.prepare_store(
-        [key_a, key_b, key_c], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        [key_a, key_b, key_c],
+        [16, 32, 48],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert store_output is not None
     assert isinstance(store_output.store_spec, CPULoadStoreSpec)
@@ -834,11 +1229,14 @@ def test_prepare_load_preserves_key_order():
         for k, cid in zip(store_output.keys_to_store, store_output.store_spec.chunk_ids)
     }
     manager.complete_store(
-        [key_a, key_b, key_c], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        [key_a, key_b, key_c],
+        [16, 32, 48],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
 
     # Forward order: [a, b, c]
-    spec_fwd = manager.prepare_load([key_a, key_b, key_c], _EMPTY_REQ_CTX)
+    spec_fwd = manager.prepare_load([key_a, key_b, key_c], [16, 32, 48], _EMPTY_REQ_CTX)
     assert isinstance(spec_fwd, CPULoadStoreSpec)
     assert [int(x) for x in spec_fwd.chunk_ids] == [
         key_to_chunk_id[key_a],
@@ -848,7 +1246,9 @@ def test_prepare_load_preserves_key_order():
     manager.complete_load([key_a, key_b, key_c], _EMPTY_REQ_CTX)  # order irrelevant
 
     # Arbitrary permutation: [b, c, a]
-    spec_perm = manager.prepare_load([key_b, key_c, key_a], _EMPTY_REQ_CTX)
+    spec_perm = manager.prepare_load(
+        [key_b, key_c, key_a], [32, 48, 16], _EMPTY_REQ_CTX
+    )
     assert isinstance(spec_perm, CPULoadStoreSpec)
     assert [int(x) for x in spec_perm.chunk_ids] == [
         key_to_chunk_id[key_b],
@@ -886,7 +1286,7 @@ def test_retained_chunks_are_evicted_last(retention_policy):
         assert not chunk.retained
         if key != pending:
             chunk.ref_cnt = 1 if key == pinned else 0
-        policy.insert(key, chunk, _EMPTY_REQ_CTX)
+        policy.insert(key, chunk, None, _EMPTY_REQ_CTX)
 
     set_lease_count(policy, old, 1)
     set_lease_count(policy, new, 1)
@@ -906,7 +1306,7 @@ def test_releasing_last_lease_restores_eviction_order(retention_policy, in_fligh
     for i, key in enumerate((old, new)):
         chunk = ChunkStatus(i)
         chunk.ref_cnt = 0
-        policy.insert(key, chunk, _EMPTY_REQ_CTX)
+        policy.insert(key, chunk, None, _EMPTY_REQ_CTX)
 
     set_lease_count(policy, old, 2)
     set_lease_count(policy, old, 1)
@@ -918,7 +1318,7 @@ def test_releasing_last_lease_restores_eviction_order(retention_policy, in_fligh
     set_lease_count(policy, old, 0)
     if in_flight:
         chunk.ref_cnt = 0
-        policy.mark_evictable(old)
+        policy.mark_evictable([old])
 
     evicted = policy.evict(2, set())
     assert evicted is not None
@@ -928,13 +1328,13 @@ def test_releasing_last_lease_restores_eviction_order(retention_policy, in_fligh
 def test_retention_preserves_tail_first_order_within_class(retention_policy):
     policy = retention_policy
     head, middle, tail = to_keys([1, 2, 3])
-    ctx = make_req_context("running", positions={head: 16, middle: 32, tail: 48})
+    ctx = make_req_context("running")
     for i, key in enumerate((head, middle, tail)):
         chunk = ChunkStatus(i)
         chunk.ref_cnt = 0
         if key != middle:
             chunk.lease_cnt = 1
-        policy.insert(key, chunk, ctx)
+        policy.insert(key, chunk, (i + 1) * 16, ctx)
 
     evicted = policy.evict(3, set())
     assert evicted is not None
@@ -945,17 +1345,16 @@ def test_store_makes_room_when_every_chunk_is_retained(retention_policy_name):
     manager = make_cpu_manager(num_chunks=2, cache_policy=retention_policy_name)
     old_keys = to_keys([1, 2])
     trigger = StoreTrigger.ON_COMPUTE
-    assert manager.prepare_store(old_keys, _EMPTY_REQ_CTX, trigger=trigger) is not None
-    manager.complete_store(old_keys, _EMPTY_REQ_CTX, trigger=trigger)
+    store_independent_keys(manager, old_keys)
     for key in old_keys:
         set_lease_count(manager._policy, key, 1)
 
     new_keys = to_keys([3, 4])
-    output = manager.prepare_store(new_keys, _EMPTY_REQ_CTX, trigger=trigger)
+    output = manager.prepare_store(new_keys, [16, 32], _EMPTY_REQ_CTX, trigger=trigger)
     assert output is not None
     assert output.keys_to_store == new_keys
     assert output.evicted_keys == old_keys
-    manager.complete_store(new_keys, _EMPTY_REQ_CTX, trigger=trigger)
+    manager.complete_store(new_keys, [16, 32], _EMPTY_REQ_CTX, trigger=trigger)
     assert all(
         manager.lookup(key, _EMPTY_REQ_CTX) is LookupResult.HIT for key in new_keys
     )
@@ -967,13 +1366,46 @@ def test_arc_prefers_non_retained_t2_chunk_over_retained_t1_chunk():
     for i, key in enumerate((recent, frequent)):
         chunk = ChunkStatus(i)
         chunk.ref_cnt = 0
-        policy.insert(key, chunk, _EMPTY_REQ_CTX)
-    policy.on_request_finished([[frequent]], set(), {frequent}, _EMPTY_REQ_CTX)
+        policy.insert(key, chunk, None, _EMPTY_REQ_CTX)
+    policy.on_request_finished([frequent], {frequent}, _EMPTY_REQ_CTX)
     set_lease_count(policy, recent, 1)
 
     evicted = policy.evict(2, set())
     assert evicted is not None
     assert [key for key, _ in evicted] == [frequent, recent]
+
+
+def test_lru_stored_chunks_enter_the_ordered_tail():
+    """Pins the O(1) tail placement. The sorted index evicts in the same order."""
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2, 3, 4])
+    _store_ready(manager, keys)
+
+    policy = manager._policy
+    assert isinstance(policy, LRUCachePolicy)
+    assert list(policy._indexes[False].tail) == list(reversed(keys))
+    assert not policy._indexes[False].sorted_ranks
+
+
+@pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])
+def test_lru_reused_prefix_stays_in_the_ordered_tail(reused_by: str):
+    """Pins the O(1) tail placement. The sorted index evicts in the same order."""
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2, 3, 4])
+    _store_ready(manager, keys)
+    manager.on_request_finished(_EMPTY_REQ_CTX)
+    ctx = make_req_context("reader")
+    positions = positions_for(keys)
+    if reused_by == "prepare_load":
+        manager.prepare_load(keys, positions, ctx)
+        manager.complete_load(keys, ctx)
+    else:
+        manager.prepare_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    policy = manager._policy
+    assert isinstance(policy, LRUCachePolicy)
+    assert list(policy._indexes[False].tail) == list(reversed(keys))
+    assert not policy._indexes[False].sorted_ranks
 
 
 def test_lru_batch_eviction_failure_is_atomic():
@@ -982,10 +1414,14 @@ def test_lru_batch_eviction_failure_is_atomic():
     assert isinstance(policy, LRUCachePolicy)
     keys = to_keys([1, 2, 3, 4])
     assert (
-        manager.prepare_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            keys, positions_for(keys), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        keys, positions_for(keys), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
 
     protected = set(keys[1:])
     assert policy.evict(2, protected) is None
@@ -1002,13 +1438,15 @@ def test_lru_repeated_pin_cycles_keep_one_index_entry():
     assert isinstance(policy, LRUCachePolicy)
     key = to_key(1)
     assert (
-        manager.prepare_store([key], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            [key], [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store([key], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([key], [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
 
     for _ in range(128):
-        manager.prepare_load([key], _EMPTY_REQ_CTX)
+        manager.prepare_load([key], [16], _EMPTY_REQ_CTX)
         manager.complete_load([key], _EMPTY_REQ_CTX)
 
     assert len(list(policy._iter_evictable())) == 1
@@ -1025,22 +1463,26 @@ def test_reset_discards_stale_request_access_classification():
     resumed_ctx = make_req_context("resumed")
 
     assert (
-        manager.prepare_store([key], resumed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([key], [16], resumed_ctx, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([key], resumed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([key], [16], resumed_ctx, trigger=StoreTrigger.ON_COMPUTE)
     manager.reset_cache()
 
     replacement_ctx = make_req_context("replacement")
     assert (
-        manager.prepare_store([key], replacement_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            [key], [16], replacement_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store([key], replacement_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        [key], [16], replacement_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     manager.on_request_finished(replacement_ctx)
     assert key in policy.t1
 
-    manager.prepare_load([key], resumed_ctx)
+    manager.prepare_load([key], [16], resumed_ctx)
     manager.complete_load([key], resumed_ctx)
     manager.on_request_finished(resumed_ctx)
 
@@ -1070,7 +1512,7 @@ class TestARCPolicy:
 
         # prepare store [1, 2]
         prepare_store_output = cpu_manager.prepare_store(
-            to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         verify_store_output(
             prepare_store_output,
@@ -1090,7 +1532,7 @@ class TestARCPolicy:
 
         # complete store [1, 2]
         cpu_manager.complete_store(
-            to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         verify_events(cpu_manager.take_events(), expected_stores=({1, 2},))
 
@@ -1111,10 +1553,10 @@ class TestARCPolicy:
 
         # store and complete chunk 1
         cpu_manager.prepare_store(
-            to_keys([1]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         cpu_manager.complete_store(
-            to_keys([1]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
 
         # chunk 1 starts in T1 (recent)
@@ -1136,7 +1578,10 @@ class TestARCPolicy:
 
         # prepare and complete store [1, 2, 3, 4]
         prepare_store_output = cpu_manager.prepare_store(
-            to_keys([1, 2, 3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1, 2, 3, 4]),
+            [16, 32, 48, 64],
+            _EMPTY_REQ_CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
         )
         verify_store_output(
             prepare_store_output,
@@ -1147,17 +1592,25 @@ class TestARCPolicy:
             ),
         )
         cpu_manager.complete_store(
-            to_keys([1, 2, 3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1, 2, 3, 4]),
+            [16, 32, 48, 64],
+            _EMPTY_REQ_CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
         )
 
         # prepare load [2, 3] (increases ref_cnt)
-        prepare_load_output = cpu_manager.prepare_load(to_keys([2, 3]), _EMPTY_REQ_CTX)
+        prepare_load_output = cpu_manager.prepare_load(
+            to_keys([2, 3]), [16, 32], _EMPTY_REQ_CTX
+        )
         verify_load_output(prepare_load_output, [1, 2])
 
         # prepare store [5, 6, 7] with [2, 3] being loaded
         # stores only [5, 6] because [2, 3] have ref_cnt > 0
         prepare_store_output = cpu_manager.prepare_store(
-            to_keys([5, 6, 7]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([5, 6, 7]),
+            [16, 32, 48],
+            _EMPTY_REQ_CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
         )
         assert prepare_store_output is not None
         assert prepare_store_output.keys_to_store == to_keys([5, 6])
@@ -1169,7 +1622,10 @@ class TestARCPolicy:
         # now prepare store [5, 6, 7] should store [7]
         # ARC will evict chunks one at a time from T1 as needed
         prepare_store_output = cpu_manager.prepare_store(
-            to_keys([5, 6, 7]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([5, 6, 7]),
+            [16, 32, 48],
+            _EMPTY_REQ_CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
         )
         assert prepare_store_output is not None
         # Should successfully evict enough chunks to make room (at least 1)
@@ -1183,21 +1639,16 @@ class TestARCPolicy:
         cpu_manager, arc_policy = self._make_manager(num_chunks=2, enable_events=False)
 
         # store chunks 1, 2 (fills cache)
-        cpu_manager.prepare_store(
-            to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-        )
-        cpu_manager.complete_store(
-            to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-        )
+        store_independent_keys(cpu_manager, to_keys([1, 2]))
 
         initial_target = arc_policy.target_t1_size
 
         # store chunk 3, evicting chunk 1 (moves to B1 ghost list)
         cpu_manager.prepare_store(
-            to_keys([3]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([3]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         cpu_manager.complete_store(
-            to_keys([3]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([3]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
 
         # chunk 1 should be in B1 (ghost list)
@@ -1206,7 +1657,10 @@ class TestARCPolicy:
         # store chunk 1 again (cache miss, but in B1)
         # this should increase target_t1_size (favor recency)
         cpu_manager.prepare_store(
-            to_keys([1]), make_req_context("ghost-hit"), trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1]),
+            [16],
+            make_req_context("ghost-hit"),
+            trigger=StoreTrigger.ON_COMPUTE,
         )
 
         # target should have increased
@@ -1219,12 +1673,7 @@ class TestARCPolicy:
         cpu_manager, arc_policy = self._make_manager(enable_events=False)
 
         # store chunks 1, 2, 3, 4
-        cpu_manager.prepare_store(
-            to_keys([1, 2, 3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-        )
-        cpu_manager.complete_store(
-            to_keys([1, 2, 3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-        )
+        store_independent_keys(cpu_manager, to_keys([1, 2, 3, 4]))
 
         # promote chunks 3, 4 to T2 by reusing them
         reuse_keys(cpu_manager, to_keys([3, 4]))
@@ -1239,13 +1688,13 @@ class TestARCPolicy:
 
         # store chunk 5, should evict from T1 (chunk 1, LRU in T1)
         output = cpu_manager.prepare_store(
-            to_keys([5]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([5]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert output is not None
         assert to_keys([1]) == output.evicted_keys
 
         cpu_manager.complete_store(
-            to_keys([5]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([5]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
 
         # chunk 1 should be in B1 (ghost list)
@@ -1259,23 +1708,17 @@ class TestARCPolicy:
             num_chunks=256, enable_events=False
         )
         keys = to_keys(list(range(256)))
-        cpu_manager.prepare_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
-        cpu_manager.complete_store(
-            keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-        )
+        store_independent_keys(cpu_manager, keys)
 
         reuse_keys(cpu_manager, keys[128:])
         arc_policy.target_t1_size = 64
 
         protected = {keys[0], keys[2], keys[255]}
-        arc_policy.t1[keys[1]].ref_cnt = 1
-        arc_policy.t2[keys[254]].ref_cnt = 1
+        cpu_manager.prepare_load([keys[1], keys[254]], [16, 32], _EMPTY_REQ_CTX)
 
         num_evictions = 124
         num_t1_evictions = len(arc_policy.t1) - int(arc_policy.target_t1_size) + 1
         num_t2_evictions = num_evictions - num_t1_evictions
-        t1_order = list(arc_policy.t1)
-        t2_order = list(arc_policy.t2)
         expected_t1 = [
             key
             for key, chunk in arc_policy.t1.items()
@@ -1286,13 +1729,17 @@ class TestARCPolicy:
             for key, chunk in arc_policy.t2.items()
             if chunk.ref_cnt == 0 and key not in protected
         ][:num_t2_evictions]
-        expected_t1_scans = t1_order.index(expected_t1[-1]) + 1
-        expected_t2_scans = t2_order.index(expected_t2[-1]) + 1
+        # Pinned keys are absent from the evictable indexes; only protected
+        # evictable keys preceding the last selected key are skipped.
+        expected_t1_scans = num_t1_evictions + 2
+        expected_t2_scans = num_t2_evictions + 1
 
-        counting_t1 = _CountingOrderedDict(arc_policy.t1)
-        counting_t2 = _CountingOrderedDict(arc_policy.t2)
-        arc_policy.t1 = counting_t1
-        arc_policy.t2 = counting_t2
+        counting_t1 = _CountingEvictionIndex(arc_policy._indexes[False][False])
+        counting_t2 = _CountingEvictionIndex(arc_policy._indexes[True][False])
+        arc_policy._indexes = (
+            (counting_t1, arc_policy._indexes[False][True]),
+            (counting_t2, arc_policy._indexes[True][True]),
+        )
 
         evicted = arc_policy.evict(num_evictions, protected)
 
@@ -1305,10 +1752,7 @@ class TestARCPolicy:
         """An exhausted T1 scan must keep falling back to T2."""
         cpu_manager, arc_policy = self._make_manager(num_chunks=8, enable_events=False)
         keys = to_keys(list(range(8)))
-        cpu_manager.prepare_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
-        cpu_manager.complete_store(
-            keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-        )
+        store_independent_keys(cpu_manager, keys)
 
         reuse_keys(cpu_manager, keys[6:])
         arc_policy.target_t1_size = 4
@@ -1316,8 +1760,9 @@ class TestARCPolicy:
         t1_order = list(arc_policy.t1)
         t2_order = list(arc_policy.t2)
         protected = set(t1_order[1:3])
-        for key in t1_order[3:]:
-            arc_policy.t1[key].ref_cnt = 1
+        cpu_manager.prepare_load(
+            t1_order[3:], positions_for(t1_order[3:]), _EMPTY_REQ_CTX
+        )
 
         # Selecting the sole eligible T1 entry leaves virtual_t1_size above
         # the target, so each remaining selection must retry T1 then use T2.
@@ -1329,16 +1774,20 @@ class TestARCPolicy:
         assert eligible_t1 == t1_order[:1]
         assert len(t1_order) - 1 >= int(arc_policy.target_t1_size)
 
-        counting_t1 = _CountingOrderedDict(arc_policy.t1)
-        counting_t2 = _CountingOrderedDict(arc_policy.t2)
-        arc_policy.t1 = counting_t1
-        arc_policy.t2 = counting_t2
+        counting_t1 = _CountingEvictionIndex(arc_policy._indexes[False][False])
+        counting_t2 = _CountingEvictionIndex(arc_policy._indexes[True][False])
+        arc_policy._indexes = (
+            (counting_t1, arc_policy._indexes[False][True]),
+            (counting_t2, arc_policy._indexes[True][True]),
+        )
 
         evicted = arc_policy.evict(3, protected)
 
         assert evicted is not None
         assert [key for key, _ in evicted] == [t1_order[0], *t2_order]
-        assert counting_t1.items_yielded == len(t1_order)
+        # Only the 3 evictable T1 entries are indexed; the 3 pinned entries are
+        # never scanned.
+        assert counting_t1.items_yielded == 3
         assert counting_t2.items_yielded == len(t2_order)
 
     @pytest.mark.parametrize(
@@ -1357,16 +1806,7 @@ class TestARCPolicy:
     ):
         """A preference for T2 must not reject stores that can reclaim T1."""
         manager, policy = self._make_manager(enable_events=False)
-        for keys in ([1, 2, 3, 4], [5, 6]):
-            assert (
-                manager.prepare_store(
-                    to_keys(keys), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-                )
-                is not None
-            )
-            manager.complete_store(
-                to_keys(keys), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-            )
+        store_independent_keys(manager, to_keys([1, 2, 3, 4, 5, 6]))
 
         # Ghost hits raise the target to 3; promotion leaves only 2 entries in T1.
         policy.on_store_miss(to_keys([1, 2]), _EMPTY_REQ_CTX)
@@ -1375,21 +1815,24 @@ class TestARCPolicy:
         assert policy.target_t1_size == 3
         assert list(policy.t1) == to_keys([3, 4])
         assert list(policy.t2) == to_keys([6, 5])
-        manager.prepare_load(to_keys(pinned), _EMPTY_REQ_CTX)
+        pin_ctx = make_req_context("pin")
+        manager.prepare_load(to_keys(pinned), positions_for(pinned), pin_ctx)
 
-        counting_t1 = _CountingOrderedDict(policy.t1)
-        counting_t2 = _CountingOrderedDict(policy.t2)
-        policy.t1 = counting_t1
-        policy.t2 = counting_t2
-        before = [list(q.items()) for q in (policy.t1, policy.t2, policy.b1, policy.b2)]
-        counting_t1.items_yielded = counting_t2.items_yielded = 0
-        output = manager.prepare_store(
-            to_keys(protected + new_keys),
-            _EMPTY_REQ_CTX,
-            trigger=StoreTrigger.ON_COMPUTE,
+        counting_t1 = _CountingEvictionIndex(policy._indexes[False][False])
+        counting_t2 = _CountingEvictionIndex(policy._indexes[True][False])
+        policy._indexes = (
+            (counting_t1, policy._indexes[False][True]),
+            (counting_t2, policy._indexes[True][True]),
         )
-        assert counting_t1.items_yielded <= len(before[0])
-        assert counting_t2.items_yielded <= len(before[1])
+        t1_evictable_before = len(counting_t1.tail) + len(counting_t1.sorted_ranks)
+        t2_evictable_before = len(counting_t2.tail) + len(counting_t2.sorted_ranks)
+        offered = to_keys(protected + new_keys)
+        positions = positions_for(offered)
+        output = manager.prepare_store(
+            offered, positions, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert counting_t1.items_yielded <= t1_evictable_before
+        assert counting_t2.items_yielded <= t2_evictable_before
 
         # Each eviction makes room for one new key. The rest is not consumed.
         stored_keys = new_keys[: len(expected_evicted)]
@@ -1397,21 +1840,26 @@ class TestARCPolicy:
         assert output.keys_to_store == to_keys(stored_keys)
         assert output.evicted_keys == to_keys(expected_evicted)
         manager.complete_store(
-            to_keys(stored_keys), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys(stored_keys),
+            positions[len(protected) : len(protected) + len(stored_keys)],
+            _EMPTY_REQ_CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
         )
         for key in stored_keys:
             assert manager.lookup(to_key(key), _EMPTY_REQ_CTX) is LookupResult.HIT
         for key in pinned + protected:
             assert manager.lookup(to_key(key), _EMPTY_REQ_CTX) is LookupResult.HIT
-        manager.complete_load(to_keys(pinned), _EMPTY_REQ_CTX)
+        manager.complete_load(to_keys(pinned), pin_ctx)
 
     def test_batch_eviction_failure_is_atomic(self):
         """Finding only some candidates must not partially evict the cache."""
         cpu_manager, arc_policy = self._make_manager(num_chunks=4, enable_events=False)
         keys = to_keys(list(range(4)))
-        cpu_manager.prepare_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+        cpu_manager.prepare_store(
+            keys, positions_for(keys), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         cpu_manager.complete_store(
-            keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            keys, positions_for(keys), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
 
         before_t1 = list(arc_policy.t1.items())
@@ -1431,19 +1879,19 @@ class TestARCPolicy:
 
         # fill cache with chunks 1, 2
         cpu_manager.prepare_store(
-            to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         cpu_manager.complete_store(
-            to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
 
         # store many chunks to fill ghost lists
         for i in range(3, 20):
             cpu_manager.prepare_store(
-                to_keys([i]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+                to_keys([i]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
             )
             cpu_manager.complete_store(
-                to_keys([i]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+                to_keys([i]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
             )
 
         # ghost lists should not exceed cache_capacity
@@ -1458,10 +1906,16 @@ class TestARCPolicy:
 
         # store chunks 1, 2, 3, 4
         cpu_manager.prepare_store(
-            to_keys([1, 2, 3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1, 2, 3, 4]),
+            [16, 32, 48, 64],
+            _EMPTY_REQ_CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
         )
         cpu_manager.complete_store(
-            to_keys([1, 2, 3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1, 2, 3, 4]),
+            [16, 32, 48, 64],
+            _EMPTY_REQ_CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
         )
 
         # promote 3, 4 to T2
@@ -1477,7 +1931,7 @@ class TestARCPolicy:
 
         # store chunk 5, should evict from T1 (chunk 2, only one in T1)
         prepare_store_output = cpu_manager.prepare_store(
-            to_keys([5]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([5]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         verify_store_output(
             prepare_store_output,
@@ -1495,23 +1949,22 @@ class TestARCPolicy:
         cpu_manager, arc_policy = self._make_manager()
 
         # store chunks 1, 2, 3, 4
-        cpu_manager.prepare_store(
-            to_keys([1, 2, 3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-        )
-        cpu_manager.complete_store(
-            to_keys([1, 2, 3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-        )
+        store_independent_keys(cpu_manager, to_keys([1, 2, 3, 4]))
 
         # prepare store chunk 5 (will evict chunk 1)
         prepare_store_output = cpu_manager.prepare_store(
-            to_keys([5]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([5]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert prepare_store_output is not None
         assert len(prepare_store_output.evicted_keys) == 1
 
         # complete store with failure
         cpu_manager.complete_store(
-            to_keys([5]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE, success=False
+            to_keys([5]),
+            [16],
+            _EMPTY_REQ_CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
+            success=False,
         )
 
         # chunk 5 should not be in cache
@@ -1530,23 +1983,17 @@ class TestARCPolicy:
         """
         cpu_manager, arc_policy = self._make_manager()
 
-        # store [1, 2]
-        cpu_manager.prepare_store(
-            to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-        )
-        cpu_manager.complete_store(
-            to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-        )
+        store_independent_keys(cpu_manager, to_keys([1, 2]))
 
-        # store [3, 4, 5] -> evicts [1]
-        prepare_store_output = cpu_manager.prepare_store(
-            to_keys([3, 4, 5]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-        )
-        assert prepare_store_output is not None
-        assert len(prepare_store_output.evicted_keys) == 1
-        cpu_manager.complete_store(
-            to_keys([3, 4, 5]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
-        )
+        # Store one prefix under pressure from the two older requests.
+        ctx = make_req_context("prefix")
+        keys = to_keys([3, 4, 5])
+        positions = positions_for(keys)
+        trigger = StoreTrigger.ON_COMPUTE
+        output = cpu_manager.prepare_store(keys, positions, ctx, trigger=trigger)
+        assert output is not None and output.evicted_keys == to_keys([1])
+        cpu_manager.complete_store(keys, positions, ctx, trigger=trigger)
+        cpu_manager.on_request_finished(ctx)
 
         # promote some chunks to T2
         reuse_keys(cpu_manager, to_keys([2, 3]))
@@ -1555,13 +2002,14 @@ class TestARCPolicy:
         assert len(arc_policy.t1) == 2
         assert len(arc_policy.t2) == 2
 
-        # store [6] -> should evict from T1 (4 is oldest in T1)
+        # store [6] -> should evict from T1 (5 is the tail)
         prepare_store_output = cpu_manager.prepare_store(
-            to_keys([6]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([6]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert prepare_store_output is not None
+        assert prepare_store_output.evicted_keys == to_keys([5])
         cpu_manager.complete_store(
-            to_keys([6]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([6]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
 
         # verify chunks 2, 3 (in T2) are still present
@@ -1580,28 +2028,32 @@ def test_take_events_prunes_retried_cleanup_and_drains_once():
 
     assert (
         manager.prepare_store(
-            to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         is not None
     )
     manager.complete_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE, success=False
+        to_keys([1, 2]),
+        [16, 32],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
+        success=False,
     )
     # A retry re-allocates key 1 before the cleanup is drained.
     assert (
         manager.prepare_store(
-            to_keys([1]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([1]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         is not None
     )
     assert (
         manager.prepare_store(
-            to_keys([3]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([3]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         is not None
     )
     manager.complete_store(
-        to_keys([3]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([3]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
 
     drain = iter(manager.take_events())
@@ -1632,7 +2084,7 @@ def test_filter_reused_manager():
 
     # 1st offer of [1, 2] -> tracked at count 1, not eligible yet
     prepare_store_output = manager.prepare_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     assert prepare_store_output is not None
     assert prepare_store_output.keys_to_store == []
@@ -1642,17 +2094,20 @@ def test_filter_reused_manager():
     # 2nd offer, by another request -> the whole repeated prefix becomes
     # eligible at once
     prepare_store_output = manager.prepare_store(
-        to_keys([1, 2]), make_req_context("second"), trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]),
+        [16, 32],
+        make_req_context("second"),
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert prepare_store_output is not None
     assert prepare_store_output.keys_to_store == to_keys([1, 2])
     manager.complete_store(
-        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
 
     # Offer [3, 4] -> 1st time, evicting the tracker's LRU entry [1]
     prepare_store_output = manager.prepare_store(
-        to_keys([3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([3, 4]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     assert prepare_store_output is not None
     assert prepare_store_output.keys_to_store == []
@@ -1662,7 +2117,7 @@ def test_filter_reused_manager():
 
     # [1] re-enters the tracker at count 1, so it is filtered again
     prepare_store_output = manager.prepare_store(
-        to_keys([1]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     assert prepare_store_output is not None
     assert prepare_store_output.keys_to_store == []
@@ -1678,19 +2133,25 @@ def test_filter_reused_manager_oversized_offer_makes_progress():
         max_tracker_size=3,
     )
     keys = to_keys([1, 2, 3, 4])
+    position_of = dict(zip(keys, positions_for(keys), strict=True))
     stored_keys: set[OffloadKey] = set()
 
     for i in range(4):
+        ctx = make_req_context(f"req-{i}")
         remaining_keys = [key for key in keys if key not in stored_keys]
         output = manager.prepare_store(
             remaining_keys,
-            make_req_context(f"req-{i}"),
+            [position_of[key] for key in remaining_keys],
+            ctx,
             trigger=StoreTrigger.ON_COMPUTE,
         )
         assert output is not None
         if output.keys_to_store:
             manager.complete_store(
-                output.keys_to_store, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+                output.keys_to_store,
+                [position_of[key] for key in output.keys_to_store],
+                ctx,
+                trigger=StoreTrigger.ON_COMPUTE,
             )
             stored_keys.update(output.keys_to_store)
 
@@ -1707,30 +2168,40 @@ def test_store_threshold_does_not_hide_ready_reuse():
     head, tail, noise_1, noise_2, replacement = to_keys(list(range(5)))
 
     output = manager.prepare_store(
-        [head, tail], make_req_context("seed-first"), trigger=StoreTrigger.ON_COMPUTE
+        [head, tail],
+        [16, 32],
+        make_req_context("seed-first"),
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert output is not None
     assert not output.keys_to_store
     seed_ctx = make_req_context("seed")
     output = manager.prepare_store(
-        [head, tail], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+        [head, tail], [16, 32], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.keys_to_store == [head, tail]
-    manager.complete_store([head, tail], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        [head, tail], [16, 32], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     manager.on_request_finished(seed_ctx)
 
     # Age both resident keys out of the admission tracker without storing the
     # noise keys. Reusing the tail recreates its counter at one, below the
     # threshold, but must still refresh its cache recency.
     output = manager.prepare_store(
-        [noise_1, noise_2], make_req_context("noise"), trigger=StoreTrigger.ON_COMPUTE
+        [noise_1, noise_2],
+        [16, 32],
+        make_req_context("noise"),
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert output is not None
     assert not output.keys_to_store
     reuse_ctx = make_req_context("reuse")
     skipped_before_reuse = manager.stores_skipped_in_current_batch
-    output = manager.prepare_store([tail], reuse_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    output = manager.prepare_store(
+        [tail], [32], reuse_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     assert output is not None
     assert not output.keys_to_store
     assert manager.stores_skipped_in_current_batch == skipped_before_reuse
@@ -1738,6 +2209,7 @@ def test_store_threshold_does_not_hide_ready_reuse():
 
     output = manager.prepare_store(
         [replacement],
+        [16],
         make_req_context("replacement-first"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -1745,7 +2217,7 @@ def test_store_threshold_does_not_hide_ready_reuse():
     assert not output.keys_to_store
     replacement_ctx = make_req_context("replacement")
     output = manager.prepare_store(
-        [replacement], replacement_ctx, trigger=StoreTrigger.ON_COMPUTE
+        [replacement], [16], replacement_ctx, trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.evicted_keys == [head]
@@ -1766,12 +2238,15 @@ def test_store_threshold_does_not_count_retries_of_a_failed_offer(
     for i in range(store_threshold - 1):
         manager.prepare_store(
             [*pinned, warm],
+            [16, 32, 48],
             make_req_context(f"warmup-{i}"),
             trigger=StoreTrigger.ON_COMPUTE,
         )
     # Fill both chunks with stores that stay in flight.
     pin_ctx = make_req_context("pin")
-    output = manager.prepare_store(pinned, pin_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    output = manager.prepare_store(
+        pinned, [16, 32], pin_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     assert output is not None
     assert output.keys_to_store == pinned
     manager.get_stats()  # drop the warm-up skips
@@ -1779,11 +2254,15 @@ def test_store_threshold_does_not_count_retries_of_a_failed_offer(
     ctx = make_req_context("req")
     for _ in range(2):
         assert nothing_stored(
-            manager.prepare_store([warm, cold], ctx, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                [warm, cold], [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
         )
     # The stores complete, so both chunks become evictable.
-    manager.complete_store(pinned, pin_ctx, trigger=StoreTrigger.ON_COMPUTE)
-    output = manager.prepare_store([warm, cold], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(pinned, [16, 32], pin_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    output = manager.prepare_store(
+        [warm, cold], [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     assert output is not None
     assert output.keys_to_store == [warm]
     assert manager.counts is not None
@@ -1805,20 +2284,25 @@ def test_store_threshold_counts_a_key_once_per_request(store_threshold: int):
     # Other requests offer `warm`, so one more offer admits it.
     for i in range(store_threshold - 1):
         manager.prepare_store(
-            [warm], make_req_context(f"warmup-{i}"), trigger=StoreTrigger.ON_COMPUTE
+            [warm],
+            [16],
+            make_req_context(f"warmup-{i}"),
+            trigger=StoreTrigger.ON_COMPUTE,
         )
     manager.get_stats()  # drop the warm-up skips
 
     ctx = make_req_context("req")
-    output = manager.prepare_store([warm, cold], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    output = manager.prepare_store(
+        [warm, cold], [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     assert output is not None
     assert output.keys_to_store == [warm]
-    manager.complete_store([warm], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([warm], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     # Preempted and rescheduled, as often as it takes to reach the threshold.
     for _ in range(store_threshold - 1):
         output = manager.prepare_store(
-            [warm, cold], ctx, trigger=StoreTrigger.ON_COMPUTE
+            [warm, cold], [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert output is not None
         assert output.keys_to_store == []
@@ -1829,7 +2313,7 @@ def test_store_threshold_counts_a_key_once_per_request(store_threshold: int):
     assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
     manager.prepare_store(
-        [cold], make_req_context("other"), trigger=StoreTrigger.ON_COMPUTE
+        [cold], [16], make_req_context("other"), trigger=StoreTrigger.ON_COMPUTE
     )
     assert manager.counts[cold] == 2
 
@@ -1840,14 +2324,71 @@ def test_store_threshold_counts_again_for_a_reused_request_id():
     manager = make_cpu_manager(num_chunks=4, store_threshold=2)
     key = to_key(1)
     first = make_req_context("req")
-    manager.prepare_store([key], first, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_store([key], [16], first, trigger=StoreTrigger.ON_COMPUTE)
     manager.on_request_finished(first)
 
     output = manager.prepare_store(
-        [key], make_req_context("req"), trigger=StoreTrigger.ON_COMPUTE
+        [key], [16], make_req_context("req"), trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.keys_to_store == [key]
+
+
+def test_reset_cache_preserves_store_threshold_counts_and_deduplicates_live_request():
+    """Admission history survives reset_cache, while a live request spanning the
+    reset still counts each key at most once."""
+    manager = make_cpu_manager(num_chunks=4, store_threshold=2)
+    key = to_key(1)
+    live_req = make_req_context("req-1")
+
+    first = manager.prepare_store(
+        [key], [16], live_req, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert first is not None
+    assert first.keys_to_store == []
+    assert manager.counts == {key: 1}
+
+    manager.reset_cache()
+    assert manager.counts == {key: 1}
+
+    # Re-offering from the same in-flight request must not double-count.
+    same_req_after_reset = manager.prepare_store(
+        [key], [16], live_req, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert same_req_after_reset is not None
+    assert same_req_after_reset.keys_to_store == []
+    assert manager.counts == {key: 1}
+    stats = manager.get_stats()
+    assert stats is not None
+    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
+
+    # A distinct request after reset still benefits from the preserved history.
+    other_req_after_reset = manager.prepare_store(
+        [key], [16], make_req_context("req-2"), trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert other_req_after_reset is not None
+    assert other_req_after_reset.keys_to_store == [key]
+    assert manager.counts == {key: 2}
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_request_with_only_counted_keys_can_finish_after_reset(cache_policy: str):
+    manager = make_cpu_manager(
+        num_chunks=2, cache_policy=cache_policy, store_threshold=2
+    )
+    ctx = make_req_context("req")
+    key = to_key(1)
+
+    output = manager.prepare_store([key], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert output is not None
+    assert output.keys_to_store == []
+    assert manager.counts == {key: 1}
+
+    manager.reset_cache()
+    manager.on_request_finished(ctx)
+
+    assert manager.counts == {key: 1}
+    assert ctx.req_id not in manager._request_accesses
 
 
 @pytest.mark.parametrize("restarted", [False, True])
@@ -1857,13 +2398,13 @@ def test_finished_request_id_used_again_warns_unless_restarted(
     """A finished req_id used again without on_new_request is logged."""
     manager = make_cpu_manager(num_chunks=4)
     first = make_req_context("req")
-    manager.prepare_store([to_key(1)], first, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_store([to_key(1)], [16], first, trigger=StoreTrigger.ON_COMPUTE)
     manager.on_request_finished(first)
 
     second = make_req_context("req")
     if restarted:
         manager.on_new_request(second)
-    manager.prepare_store([to_key(2)], second, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_store([to_key(2)], [16], second, trigger=StoreTrigger.ON_COMPUTE)
 
     warned = any("after it finished" in r.getMessage() for r in caplog_vllm.records)
     assert warned is not restarted
@@ -1883,24 +2424,30 @@ def test_evictable_cache_chunk_count(monkeypatch):
 
     # We get 3 chunks from the cache.
     manager.prepare_store(
-        to_keys([1, 2, 3]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2, 3]),
+        [16, 32, 48],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     # cache state [1', 2', 3', x] <- 1', 2', 3' are actively being used.
     assert manager._num_evictable_cache_chunks == 0
 
     # Completing stores makes them idle.
     manager.complete_store(
-        to_keys([1, 2, 3]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([1, 2, 3]),
+        [16, 32, 48],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     # cache state [1, 2, 3, x] <- 1, 2, 3 chunks are idle.
     assert manager._num_evictable_cache_chunks == 3
 
     # prepare_load pins a chunk: idle count decrements once even if the
     # same chunk is loaded by two concurrent callers.
-    manager.prepare_load(to_keys([1]), _EMPTY_REQ_CTX)
+    manager.prepare_load(to_keys([1]), [16], _EMPTY_REQ_CTX)
     # cache state [1', 2, 3, x] <- 2, 3 chunks are idle.
     assert manager._num_evictable_cache_chunks == 2
-    manager.prepare_load(to_keys([1]), _EMPTY_REQ_CTX)  # 2nd concurrent load
+    manager.prepare_load(to_keys([1]), [16], _EMPTY_REQ_CTX)  # 2nd concurrent load
     # cache state [1', 2, 3, x] <- 2, 3 chunks are idle.
     assert manager._num_evictable_cache_chunks == 2  # no double-decrement
 
@@ -1916,7 +2463,10 @@ def test_evictable_cache_chunk_count(monkeypatch):
     # Eviction decrements idle count.
     # Cache has 3 stored chunks and 1 free slot. Storing 3 new keys needs 2 eviction.
     manager.prepare_store(
-        to_keys([4, 5, 6]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([4, 5, 6]),
+        [16, 32, 48],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     # cache state [1, 4', 5', 6'] <- chunk 1 is idle
     assert manager._num_evictable_cache_chunks == 1
@@ -1924,6 +2474,7 @@ def test_evictable_cache_chunk_count(monkeypatch):
     # Failed store does not increment idle count (chunk discarded from cache).
     manager.complete_store(
         to_keys([4, 5, 6]),
+        [16, 32, 48],
         _EMPTY_REQ_CTX,
         trigger=StoreTrigger.ON_COMPUTE,
         success=False,
@@ -1938,12 +2489,18 @@ def test_evictable_cache_chunk_count(monkeypatch):
 
     # setup 3 chunks with loads so idle count drops to 0.
     manager.prepare_store(
-        to_keys([10, 11, 12]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([10, 11, 12]),
+        [16, 32, 48],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     manager.complete_store(
-        to_keys([10, 11, 12]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([10, 11, 12]),
+        [16, 32, 48],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
-    manager.prepare_load(to_keys([10, 11, 12]), _EMPTY_REQ_CTX)
+    manager.prepare_load(to_keys([10, 11, 12]), [16, 32, 48], _EMPTY_REQ_CTX)
     # cache state [10', 11', 12', x]
     assert manager._num_evictable_cache_chunks == 0
 
@@ -1959,7 +2516,7 @@ def test_evictable_cache_chunk_count(monkeypatch):
     monkeypatch.setattr(manager._policy, "evict", spy_evict)
     # cache state [10', 11', 12', x] <- cannot evict anything
     output = manager.prepare_store(
-        to_keys([14, 15]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([14, 15]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.keys_to_store == to_keys([14])
@@ -1974,14 +2531,14 @@ def test_evictable_cache_chunk_count(monkeypatch):
     assert manager._num_evictable_cache_chunks == 3
     assert (
         manager.prepare_store(
-            to_keys([14, 15]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            to_keys([14, 15]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         is not None
     )
     # cache state [10, 11, 14', 15'] <- 10, 11 are idle
     assert manager._num_evictable_cache_chunks == 2
     manager.complete_store(
-        to_keys([14, 15]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+        to_keys([14, 15]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
     # cache state [10, 11, 14, 15] <- all chunks idle
     assert manager._num_evictable_cache_chunks == 4
@@ -1996,16 +2553,21 @@ def test_request_finish_orders_lru_prefix_independent_of_store_completion(
     prefix = to_keys([1, 2, 3, 4])
     ctx = make_req_context("prefix")
 
-    output = manager.prepare_store(prefix, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    positions = positions_for(prefix)
+    output = manager.prepare_store(
+        prefix, positions, ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     assert output is not None
     if finish_before_completion:
         manager.on_request_finished(ctx)
-    manager.complete_store(set(prefix), ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        prefix[::-1], positions[::-1], ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     if not finish_before_completion:
         manager.on_request_finished(ctx)
 
     output = manager.prepare_store(
-        to_keys([5]), make_req_context("evict"), trigger=StoreTrigger.ON_COMPUTE
+        to_keys([5]), [16], make_req_context("evict"), trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.evicted_keys == to_keys([4])
@@ -2018,13 +2580,16 @@ def test_request_finish_orders_lru_prefix_independent_of_load_completion(
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
     prefix = to_keys([1, 2, 3, 4])
 
+    positions = positions_for(prefix)
     seed_ctx = make_req_context("seed")
-    output = manager.prepare_store(prefix, seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    output = manager.prepare_store(
+        prefix, positions, seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     assert output is not None
-    manager.complete_store(prefix, seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(prefix, positions, seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     reuse_ctx = make_req_context("reuse")
-    manager.prepare_load(prefix, reuse_ctx)
+    manager.prepare_load(prefix, positions, reuse_ctx)
     if finish_before_completion:
         manager.on_request_finished(reuse_ctx)
     manager.complete_load(set(prefix), reuse_ctx)
@@ -2032,7 +2597,7 @@ def test_request_finish_orders_lru_prefix_independent_of_load_completion(
         manager.on_request_finished(reuse_ctx)
 
     output = manager.prepare_store(
-        to_keys([5]), make_req_context("evict"), trigger=StoreTrigger.ON_COMPUTE
+        to_keys([5]), [16], make_req_context("evict"), trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.evicted_keys == to_keys([4])
@@ -2045,24 +2610,28 @@ def test_late_old_completion_does_not_override_newer_request_recency():
 
     old_ctx = make_req_context("old")
     assert (
-        manager.prepare_store(old_keys, old_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            old_keys, [16, 32], old_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
     manager.on_request_finished(old_ctx)
 
     new_ctx = make_req_context("new")
     assert (
-        manager.prepare_store(new_keys, new_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            new_keys, [16, 32], new_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store(new_keys, new_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(new_keys, [16, 32], new_ctx, trigger=StoreTrigger.ON_COMPUTE)
     manager.on_request_finished(new_ctx)
 
     # Physical completion is late, but the logical access is still older.
-    manager.complete_store(old_keys, old_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(old_keys, [16, 32], old_ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     output = manager.prepare_store(
-        to_keys([5]), make_req_context("evict"), trigger=StoreTrigger.ON_COMPUTE
+        to_keys([5]), [16], make_req_context("evict"), trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.evicted_keys == [old_keys[-1]]
@@ -2074,19 +2643,24 @@ def test_arc_counts_reuse_once_and_keeps_insertions_in_t1():
     assert isinstance(policy, ARCCachePolicy)
     prefix = to_keys([1, 2, 3, 4])
 
+    positions = positions_for(prefix)
     seed_ctx = make_req_context("seed")
     assert (
-        manager.prepare_store(prefix, seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            prefix, positions, seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store(prefix, seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(prefix, positions, seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
     # Repeated store offers from the same request must not become ARC hits.
     assert (
-        manager.prepare_store(prefix, seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            prefix, positions, seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
     # Nor should an internal read used to cascade the new chunks to a tier.
-    manager.prepare_load(prefix, seed_ctx)
+    manager.prepare_load(prefix, positions, seed_ctx)
     manager.complete_load(prefix, seed_ctx)
     manager.on_request_finished(seed_ctx)
 
@@ -2094,10 +2668,10 @@ def test_arc_counts_reuse_once_and_keeps_insertions_in_t1():
     assert not policy.t2
 
     reuse_ctx = make_req_context("reuse")
-    manager.prepare_load(prefix, reuse_ctx)
+    manager.prepare_load(prefix, positions, reuse_ctx)
     manager.complete_load(prefix, reuse_ctx)
     # A duplicate internal pin, as used by tiering cascades, is deduplicated.
-    manager.prepare_load(prefix, reuse_ctx)
+    manager.prepare_load(prefix, positions, reuse_ctx)
     manager.complete_load(prefix, reuse_ctx)
     manager.on_request_finished(reuse_ctx)
 
@@ -2113,29 +2687,29 @@ def test_arc_reuse_wins_if_same_request_later_reinserts_key():
 
     seed_ctx = make_req_context("seed")
     assert (
-        manager.prepare_store([key_1], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([key_1], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([key_1], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([key_1], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
     manager.on_request_finished(seed_ctx)
 
     reuse_ctx = make_req_context("reuse-and-reinsert")
-    manager.prepare_load([key_1], reuse_ctx)
+    manager.prepare_load([key_1], [16], reuse_ctx)
     manager.complete_load([key_1], reuse_ctx)
 
     other_ctx = make_req_context("evict-reused-key")
     assert (
-        manager.prepare_store([key_2], other_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([key_2], [16], other_ctx, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([key_2], other_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([key_2], [16], other_ctx, trigger=StoreTrigger.ON_COMPUTE)
     manager.on_request_finished(other_ctx)
 
     assert (
-        manager.prepare_store([key_1], reuse_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([key_1], [16], reuse_ctx, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([key_1], reuse_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([key_1], [16], reuse_ctx, trigger=StoreTrigger.ON_COMPUTE)
     manager.on_request_finished(reuse_ctx)
 
     assert key_1 not in policy.t1
@@ -2143,7 +2717,7 @@ def test_arc_reuse_wins_if_same_request_later_reinserts_key():
 
 
 def test_request_finish_forwards_grouped_deduplicated_accesses(monkeypatch):
-    manager = make_cpu_manager(num_chunks=5)
+    manager = CPUPrimaryTierOffloadingManager(num_chunks=5, mmap_region=None)
     existing = make_offload_key(b"existing", 0)
     group_0_new = make_offload_key(b"group-0-new", 0)
     group_1_head = make_offload_key(b"group-1-head", 1)
@@ -2151,31 +2725,25 @@ def test_request_finish_forwards_grouped_deduplicated_accesses(monkeypatch):
 
     seed_ctx = make_req_context("seed")
     assert (
-        manager.prepare_store([existing], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            [existing], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store([existing], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([existing], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     ctx = make_req_context("grouped")
     # Group 1 is observed first, but policy finalization follows group index.
     offered = [group_1_head, existing, group_0_new]
-    assert (
-        manager.prepare_store(offered, ctx, trigger=StoreTrigger.ON_COMPUTE) is not None
-    )
+    assert manager.prepare_write(offered, {}, ctx) is not None
     # Later offers extend a group's prefix and may repeat earlier keys.
-    assert (
-        manager.prepare_store(
-            [group_0_new, group_1_head, group_1_tail],
-            ctx,
-            trigger=StoreTrigger.ON_COMPUTE,
-        )
-        is not None
-    )
+    offered = [group_0_new, group_1_head, group_1_tail]
+    assert manager.prepare_write(offered, {}, ctx) is not None
 
     received = []
 
-    def on_request_finished(key_groups, insertion_only_keys, reused_keys, req_context):
-        received.append((key_groups, insertion_only_keys, reused_keys, req_context))
+    def on_request_finished(keys, reused_keys, req_context):
+        received.append((keys, reused_keys, req_context))
 
     monkeypatch.setattr(manager._policy, "on_request_finished", on_request_finished)
     manager.on_request_finished(ctx)
@@ -2183,8 +2751,7 @@ def test_request_finish_forwards_grouped_deduplicated_accesses(monkeypatch):
 
     assert received == [
         (
-            ((existing, group_0_new), (group_1_head, group_1_tail)),
-            {group_0_new, group_1_head, group_1_tail},
+            [existing, group_0_new, group_1_head, group_1_tail],
             {existing},
             ctx,
         )
@@ -2197,13 +2764,15 @@ def test_failed_store_records_access_once_and_uses_store_miss_hook(monkeypatch):
 
     seed_ctx = make_req_context("seed")
     assert (
-        manager.prepare_store([resident], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            [resident], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store([resident], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([resident], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     pin_ctx = make_req_context("pin")
-    manager.prepare_load([resident], pin_ctx)
+    manager.prepare_load([resident], [16], pin_ctx)
 
     record_calls = 0
     original_record = manager._record_request_cache_access
@@ -2220,8 +2789,8 @@ def test_failed_store_records_access_once_and_uses_store_miss_hook(monkeypatch):
 
     finalized = []
 
-    def on_request_finished(key_groups, insertion_only_keys, reused_keys, req_context):
-        finalized.append((key_groups, insertion_only_keys, reused_keys, req_context))
+    def on_request_finished(keys, reused_keys, req_context):
+        finalized.append((keys, reused_keys, req_context))
 
     monkeypatch.setattr(manager, "_record_request_cache_access", record_access)
     monkeypatch.setattr(manager._policy, "on_store_miss", on_store_miss)
@@ -2230,7 +2799,7 @@ def test_failed_store_records_access_once_and_uses_store_miss_hook(monkeypatch):
     ctx = make_req_context("failed-store")
     assert nothing_stored(
         manager.prepare_store(
-            [candidate, resident], ctx, trigger=StoreTrigger.ON_COMPUTE
+            [candidate, resident], [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
         )
     )
     assert record_calls == 1
@@ -2238,7 +2807,7 @@ def test_failed_store_records_access_once_and_uses_store_miss_hook(monkeypatch):
 
     manager.on_request_finished(ctx)
     assert finalized == [
-        (((candidate, resident),), set(), {resident}, ctx),
+        ([candidate, resident], {resident}, ctx),
     ]
 
     manager.complete_load([resident], pin_ctx)
@@ -2252,45 +2821,55 @@ def test_arc_ghost_hit_adapts_once_per_request_before_insertion():
 
     seed_ctx = make_req_context("seed")
     assert (
-        manager.prepare_store(keys[:2], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            keys[:2], [16, 32], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store(keys[:2], seed_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        keys[:2], [16, 32], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     manager.on_request_finished(seed_ctx)
 
     evict_ctx = make_req_context("create-ghost")
     output = manager.prepare_store(
-        [keys[2]], evict_ctx, trigger=StoreTrigger.ON_COMPUTE
+        [keys[2]], [16], evict_ctx, trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     [ghost_key] = output.evicted_keys
-    manager.complete_store([keys[2]], evict_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([keys[2]], [16], evict_ctx, trigger=StoreTrigger.ON_COMPUTE)
     manager.on_request_finished(evict_ctx)
     assert ghost_key in policy.b1
 
     resident_keys = [key for key in keys if key != ghost_key]
     pin_ctx = make_req_context("pin-residents")
-    manager.prepare_load(resident_keys, pin_ctx)
+    manager.prepare_load(resident_keys, positions_for(resident_keys), pin_ctx)
 
     ghost_ctx = make_req_context("ghost-hit")
     target_before = policy.target_t1_size
     assert nothing_stored(
-        manager.prepare_store([ghost_key], ghost_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            [ghost_key], [16], ghost_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
     )
     target_after_first_offer = policy.target_t1_size
     assert target_after_first_offer > target_before
     assert nothing_stored(
-        manager.prepare_store([ghost_key], ghost_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            [ghost_key], [16], ghost_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
     )
     assert policy.target_t1_size == target_after_first_offer
 
     manager.complete_load(resident_keys, pin_ctx)
     output = manager.prepare_store(
-        [ghost_key], ghost_ctx, trigger=StoreTrigger.ON_COMPUTE
+        [ghost_key], [16], ghost_ctx, trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert policy.target_t1_size == target_after_first_offer
-    manager.complete_store([ghost_key], ghost_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        [ghost_key], [16], ghost_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     manager.on_request_finished(ghost_ctx)
     assert ghost_key in policy.t1
     assert ghost_key not in policy.t2
@@ -2304,12 +2883,14 @@ def test_arc_pending_chunk_is_not_a_frequency_hit():
 
     writer_ctx = make_req_context("writer")
     assert (
-        manager.prepare_store([key], writer_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([key], [16], writer_ctx, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
 
     observer_ctx = make_req_context("pending-observer")
-    output = manager.prepare_store([key], observer_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    output = manager.prepare_store(
+        [key], [16], observer_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     assert output is not None and not output.keys_to_store
     manager.on_request_finished(observer_ctx)
 
@@ -2322,23 +2903,47 @@ def test_arc_pending_chunk_is_not_a_frequency_hit():
 def test_request_key_positions_override_store_observation_order():
     manager = make_cpu_manager(num_chunks=2, cache_policy="lru")
     head, tail = to_keys([1, 2])
-    ctx = make_req_context("out-of-order-store", positions={head: 16, tail: 32})
+    ctx = make_req_context("out-of-order-store")
 
     # A backfill or partial-tail path may offer a later key first.
     assert (
-        manager.prepare_store([tail], ctx, trigger=StoreTrigger.ON_COMPUTE) is not None
+        manager.prepare_store([tail], [32], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
     )
     assert (
-        manager.prepare_store([head], ctx, trigger=StoreTrigger.ON_COMPUTE) is not None
+        manager.prepare_store([head], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
     )
     manager.on_request_finished(ctx)
-    manager.complete_store({head, tail}, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([head, tail], [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     output = manager.prepare_store(
-        [to_key(3)], make_req_context("evict-tail"), trigger=StoreTrigger.ON_COMPUTE
+        [to_key(3)],
+        [16],
+        make_req_context("evict-tail"),
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert output is not None
     assert output.evicted_keys == [tail]
+
+
+def test_request_finish_orders_known_group_when_another_has_no_positions():
+    """An unpositioned group precludes global sorting, not the first group's order."""
+    manager = CPUPrimaryTierOffloadingManager(num_chunks=3, mmap_region=None)
+    head, tail = to_keys([1, 2])
+    other = make_offload_key(b"other", 1)
+    ctx = make_req_context("backfill")
+    trigger = StoreTrigger.ON_COMPUTE
+    for key, positions in [(tail, {tail: 32}), (head, {head: 16}), (other, {})]:
+        assert manager.prepare_write([key], positions, ctx) is not None
+        manager.complete_write([key], positions, ctx)
+    manager.on_request_finished(ctx)
+
+    out = manager.prepare_store(
+        to_keys([3, 4]), [16, 32], make_req_context("new"), trigger=trigger
+    )
+    assert out is not None
+    assert out.evicted_keys == [other, tail]
 
 
 def test_request_key_positions_order_tails_across_kv_groups():
@@ -2348,22 +2953,21 @@ def test_request_key_positions_order_tails_across_kv_groups():
     group_1_head = make_offload_key(b"group-1-head", 1)
     group_1_tail = make_offload_key(b"group-1-tail", 1)
     keys = [group_0_head, group_0_tail, group_1_head, group_1_tail]
-    ctx = make_req_context(
-        "hybrid-groups",
-        positions={
-            group_0_head: 16,
-            group_1_head: 16,
-            group_0_tail: 32,
-            group_1_tail: 32,
-        },
-    )
+    positions = [16, 32, 16, 32]
+    ctx = make_req_context("hybrid-groups")
 
-    assert manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE) is not None
-    manager.complete_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert (
+        manager.prepare_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
+    )
+    manager.complete_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
     manager.on_request_finished(ctx)
 
     output = manager.prepare_store(
-        to_keys([10, 11]), make_req_context("evict"), trigger=StoreTrigger.ON_COMPUTE
+        to_keys([10, 11]),
+        [16, 32],
+        make_req_context("evict"),
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert output is not None
     assert set(output.evicted_keys) == {group_0_tail, group_1_tail}
@@ -2377,8 +2981,7 @@ def test_unfinished_prefix_survives_pressure_across_store_batches(
 ):
     """Keep a contiguous prefix while its owner is still generating."""
     manager = make_cpu_manager(num_chunks=8, cache_policy=cache_policy)
-    positions: dict[OffloadKey, int] = {}
-    ctx = make_req_context("unfinished", positions=positions)
+    ctx = make_req_context("unfinished")
     groups = [
         [make_offload_key(str(position).encode(), group) for position in range(3)]
         for group in range(2)
@@ -2386,22 +2989,27 @@ def test_unfinished_prefix_survives_pressure_across_store_batches(
     batches = []
     for start in range(0, 3, batch_size):
         batch = [key for group in groups for key in group[start : start + batch_size]]
-        for group in groups:
-            for position in range(start, min(start + batch_size, 3)):
-                positions[group[position]] = (position + 1) * 16
+        positions = [16, 32, 48][start : start + batch_size] * len(groups)
         assert (
-            manager.prepare_store(batch, ctx, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                batch, positions, ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
-        batches.append(batch)
+        batches.append((batch, positions))
         if not reverse_completion:
-            manager.complete_store(batch, ctx, trigger=StoreTrigger.ON_COMPUTE)
+            manager.complete_store(
+                batch, positions, ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
     if reverse_completion:
-        for batch in reversed(batches):
-            manager.complete_store(batch, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        for batch, positions in reversed(batches):
+            manager.complete_store(
+                batch, positions, ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
 
     output = manager.prepare_store(
         to_keys([10, 11, 12, 13]),
+        [16, 32, 48, 64],
         make_req_context("B"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -2412,34 +3020,80 @@ def test_unfinished_prefix_survives_pressure_across_store_batches(
 
 
 @pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+@pytest.mark.parametrize("writer_ready_first", [True, False])
+@pytest.mark.parametrize("sharer_finishes", [False, True])
+def test_prefix_offered_while_pending_outlives_new_tail(
+    sharer_finishes, writer_ready_first, cache_policy
+):
+    manager = make_cpu_manager(num_chunks=3, cache_policy=cache_policy)
+    head, middle, tail = to_keys([1, 2, 3])
+    writer = make_req_context("writer")
+    sharer = make_req_context("sharer")
+    prefix, prefix_positions = [head, middle], [16, 32]
+    trigger = StoreTrigger.ON_COMPUTE
+
+    assert (
+        manager.prepare_store(prefix, prefix_positions, writer, trigger=trigger)
+        is not None
+    )
+    if writer_ready_first:
+        manager.complete_store(prefix, prefix_positions, writer, trigger=trigger)
+    offer = manager.prepare_store(prefix, prefix_positions, sharer, trigger=trigger)
+    assert offer is not None and not offer.keys_to_store
+    if not writer_ready_first:
+        manager.complete_store(prefix, prefix_positions, writer, trigger=trigger)
+    manager.on_request_finished(writer)
+    assert manager.prepare_store([tail], [48], sharer, trigger=trigger) is not None
+    manager.complete_store([tail], [48], sharer, trigger=trigger)
+    if sharer_finishes:
+        manager.on_request_finished(sharer)
+
+    output = manager.prepare_store(
+        [to_key(10)], [16], make_req_context("B"), trigger=trigger
+    )
+    assert output is not None
+    assert output.evicted_keys == [tail]
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
 @pytest.mark.parametrize("reuse_method", ["load", "store"])
 def test_unfinished_reused_prefix_outlives_new_tail(reuse_method, cache_policy):
     manager = make_cpu_manager(num_chunks=4, cache_policy=cache_policy)
     head, middle, tail = to_keys([1, 2, 3])
-    seed = make_req_context("seed", positions={head: 16, middle: 32})
+    seed = make_req_context("seed")
     assert (
-        manager.prepare_store([head, middle], seed, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            [head, middle], [16, 32], seed, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store([head, middle], seed, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        [head, middle], [16, 32], seed, trigger=StoreTrigger.ON_COMPUTE
+    )
     manager.on_request_finished(seed)
 
-    ctx = make_req_context("reuse", positions={head: 16, middle: 32, tail: 48})
+    ctx = make_req_context("reuse")
     if reuse_method == "load":
-        manager.prepare_load([head, middle], ctx)
+        manager.prepare_load([head, middle], [16, 32], ctx)
         manager.complete_load([middle, head], ctx)
     else:
         assert (
-            manager.prepare_store([head, middle], ctx, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                [head, middle], [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
     assert (
-        manager.prepare_store([tail], ctx, trigger=StoreTrigger.ON_COMPUTE) is not None
+        manager.prepare_store([tail], [48], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
     )
-    manager.complete_store([tail], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([tail], [48], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     output = manager.prepare_store(
-        to_keys([10, 11, 12]), make_req_context("B"), trigger=StoreTrigger.ON_COMPUTE
+        to_keys([10, 11, 12]),
+        [16, 32, 48],
+        make_req_context("B"),
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert output is not None
     assert set(output.evicted_keys) == {middle, tail}
@@ -2455,21 +3109,25 @@ def test_unfinished_concurrent_reused_prefix_survives_after_writer_finishes(
     manager = make_cpu_manager(num_chunks=4, cache_policy=cache_policy)
     head, middle, tail = to_keys([1, 2, 3])
 
-    writer = make_req_context("writer", positions={head: 16, middle: 32})
+    writer = make_req_context("writer")
     assert (
-        manager.prepare_store([head, middle], writer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            [head, middle], [16, 32], writer, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store([head, middle], writer, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        [head, middle], [16, 32], writer, trigger=StoreTrigger.ON_COMPUTE
+    )
 
-    sharer = make_req_context("sharer", positions={head: 16, middle: 32, tail: 48})
+    sharer = make_req_context("sharer")
     if reuse_method == "load":
-        manager.prepare_load([head, middle], sharer)
+        manager.prepare_load([head, middle], [16, 32], sharer)
         manager.complete_load([head, middle], sharer)
     else:
         assert (
             manager.prepare_store(
-                [head, middle], sharer, trigger=StoreTrigger.ON_COMPUTE
+                [head, middle], [16, 32], sharer, trigger=StoreTrigger.ON_COMPUTE
             )
             is not None
         )
@@ -2478,13 +3136,14 @@ def test_unfinished_concurrent_reused_prefix_survives_after_writer_finishes(
     manager.on_request_finished(writer)
 
     assert (
-        manager.prepare_store([tail], sharer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([tail], [48], sharer, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([tail], sharer, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([tail], [48], sharer, trigger=StoreTrigger.ON_COMPUTE)
 
     output = manager.prepare_store(
         to_keys([10, 11, 12]),
+        [16, 32, 48],
         make_req_context("pressure"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -2502,31 +3161,34 @@ def test_unfinished_concurrent_shared_prefix_evicts_all_tails_first(
     manager = make_cpu_manager(num_chunks=2, cache_policy=cache_policy)
     head, tail = to_keys([1, 2])
 
-    writer = make_req_context("writer", positions={head: 16})
+    writer = make_req_context("writer")
     assert (
-        manager.prepare_store([head], writer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([head], [16], writer, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([head], writer, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([head], [16], writer, trigger=StoreTrigger.ON_COMPUTE)
 
-    sharer = make_req_context("sharer", positions={head: 16, tail: 32})
+    sharer = make_req_context("sharer")
     if reuse_method == "load":
-        manager.prepare_load([head], sharer)
+        manager.prepare_load([head], [16], sharer)
         manager.complete_load([head], sharer)
     else:
         assert (
-            manager.prepare_store([head], sharer, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store([head], [16], sharer, trigger=StoreTrigger.ON_COMPUTE)
             is not None
         )
 
     assert (
-        manager.prepare_store([tail], sharer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([tail], [32], sharer, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([tail], sharer, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([tail], [32], sharer, trigger=StoreTrigger.ON_COMPUTE)
 
     output = manager.prepare_store(
-        [to_key(10)], make_req_context("pressure"), trigger=StoreTrigger.ON_COMPUTE
+        [to_key(10)],
+        [16],
+        make_req_context("pressure"),
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert output is not None
     assert output.evicted_keys == [tail]
@@ -2537,16 +3199,18 @@ def test_unfinished_concurrent_shared_prefix_evicts_all_tails_first(
 def test_unfinished_backfill_orders_by_token_position(cache_policy):
     manager = make_cpu_manager(num_chunks=3, cache_policy=cache_policy)
     head, middle, tail = to_keys([1, 2, 3])
-    ctx = make_req_context("backfill", positions={head: 16, middle: 32, tail: 48})
-    for key in [head, tail, middle]:
+    ctx = make_req_context("backfill")
+    for key, position in [(head, 16), (tail, 48), (middle, 32)]:
         assert (
-            manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                [key], [position], ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
-        manager.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store([key], [position], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     output = manager.prepare_store(
-        [to_key(4)], make_req_context("B"), trigger=StoreTrigger.ON_COMPUTE
+        [to_key(4)], [16], make_req_context("B"), trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.evicted_keys == [tail]
@@ -2556,32 +3220,39 @@ def test_arc_running_request_ages_as_its_oldest_t1_chunk():
     """Tail-first applies within a running request; requests stay in T1 order."""
     manager = make_cpu_manager(num_chunks=5, cache_policy="arc")
     old_key = to_key(1)
-    old = make_req_context("old", positions={old_key: 16})
+    old = make_req_context("old")
     assert (
-        manager.prepare_store([old_key], old, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([old_key], [16], old, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([old_key], old, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([old_key], [16], old, trigger=StoreTrigger.ON_COMPUTE)
 
     head, middle, tail = to_keys([2, 3, 4])
-    running = make_req_context("running", positions={head: 16, middle: 32, tail: 48})
-    for batch in ([head], [middle, tail]):
+    running = make_req_context("running")
+    for batch, positions in [([head], [16]), ([middle, tail], [32, 48])]:
         assert (
-            manager.prepare_store(batch, running, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                batch, positions, running, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
-        manager.complete_store(batch, running, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store(
+            batch, positions, running, trigger=StoreTrigger.ON_COMPUTE
+        )
 
     newer_key = to_key(5)
-    newer = make_req_context("newer", positions={newer_key: 16})
+    newer = make_req_context("newer")
     assert (
-        manager.prepare_store([newer_key], newer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([newer_key], [16], newer, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([newer_key], newer, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([newer_key], [16], newer, trigger=StoreTrigger.ON_COMPUTE)
 
     output = manager.prepare_store(
-        to_keys([10, 11, 12]), make_req_context("B"), trigger=StoreTrigger.ON_COMPUTE
+        to_keys([10, 11, 12]),
+        [16, 32, 48],
+        make_req_context("B"),
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert output is not None
     assert output.evicted_keys == [old_key, tail, middle]
@@ -2592,15 +3263,22 @@ def test_arc_running_request_ages_as_its_oldest_t1_chunk():
 def test_arc_running_request_can_be_evicted_entirely():
     manager = make_cpu_manager(num_chunks=2, cache_policy="arc")
     head, tail = to_keys([1, 2])
-    running = make_req_context("running", positions={head: 16, tail: 32})
+    running = make_req_context("running")
     assert (
-        manager.prepare_store([head, tail], running, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            [head, tail], [16, 32], running, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store([head, tail], running, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        [head, tail], [16, 32], running, trigger=StoreTrigger.ON_COMPUTE
+    )
 
     output = manager.prepare_store(
-        to_keys([10, 11]), make_req_context("B"), trigger=StoreTrigger.ON_COMPUTE
+        to_keys([10, 11]),
+        [16, 32],
+        make_req_context("B"),
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert output is not None
     assert output.evicted_keys == [tail, head]
@@ -2620,26 +3298,29 @@ def test_arc_repeated_pressure_does_not_rescan_evicted_chunks(pin_tail):
     policy = manager._policy
     assert isinstance(policy, ARCCachePolicy)
     keys = to_keys(list(range(num_keys)))
-    running = make_req_context(
-        "running",
-        positions={key: position * 16 for position, key in enumerate(keys, 1)},
+    positions = [16 * i for i in range(1, num_keys + 1)]
+    running = make_req_context("running")
+    manager.prepare_store(
+        keys[:1], positions[:1], running, trigger=StoreTrigger.ON_COMPUTE
     )
-    manager.prepare_store(keys[:1], running, trigger=StoreTrigger.ON_COMPUTE)
     state = policy._running_by_request[running.req_id]
     state.entries = CountingList(state.entries)
     assert (
-        manager.prepare_store(keys[1:], running, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            keys[1:], positions[1:], running, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store(keys, running, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(keys, positions, running, trigger=StoreTrigger.ON_COMPUTE)
     evictable = keys
     if pin_tail:
-        manager.prepare_load(keys[-1:], make_req_context("pin"))
+        manager.prepare_load(keys[-1:], positions[-1:], make_req_context("pin"))
         evictable = keys[:-1]
 
     for i in range(len(evictable) - 1):
         output = manager.prepare_store(
             [to_key(1000 + i)],
+            [16],
             make_req_context(f"{i}"),
             trigger=StoreTrigger.ON_COMPUTE,
         )
@@ -2653,27 +3334,27 @@ def test_arc_running_request_chunk_promoted_to_t2_leaves_its_t1_order():
     policy = manager._policy
     assert isinstance(policy, ARCCachePolicy)
     head, middle, tail = to_keys([1, 2, 3])
-    running = make_req_context("running", positions={head: 16, middle: 32, tail: 48})
+    running = make_req_context("running")
     assert (
         manager.prepare_store(
-            [head, middle, tail], running, trigger=StoreTrigger.ON_COMPUTE
+            [head, middle, tail], [16, 32, 48], running, trigger=StoreTrigger.ON_COMPUTE
         )
         is not None
     )
     manager.complete_store(
-        [head, middle, tail], running, trigger=StoreTrigger.ON_COMPUTE
+        [head, middle, tail], [16, 32, 48], running, trigger=StoreTrigger.ON_COMPUTE
     )
 
     reader = make_req_context("reader")
-    manager.prepare_load([middle], reader)
+    manager.prepare_load([middle], [32], reader)
     manager.complete_load([middle], reader)
     manager.on_request_finished(reader)
     assert middle in policy.t2
     pin = make_req_context("pin")
-    manager.prepare_load([tail], pin)
+    manager.prepare_load([tail], [48], pin)
 
     output = manager.prepare_store(
-        [to_key(10)], make_req_context("B"), trigger=StoreTrigger.ON_COMPUTE
+        [to_key(10)], [16], make_req_context("B"), trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.evicted_keys == [head]
@@ -2683,24 +3364,24 @@ def test_arc_running_request_chunk_promoted_to_t2_leaves_its_t1_order():
 def test_arc_request_finishing_after_reset_ignores_pre_reset_chunks():
     manager = make_cpu_manager(num_chunks=1, cache_policy="arc")
     head, tail = to_keys([1, 2])
-    running = make_req_context("running", positions={head: 16, tail: 32})
+    running = make_req_context("running")
     assert (
-        manager.prepare_store([head], running, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([head], [16], running, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([head], running, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([head], [16], running, trigger=StoreTrigger.ON_COMPUTE)
     manager.reset_cache()
 
     other = make_req_context("other")
     other_key = to_key(9)
     assert (
-        manager.prepare_store([other_key], other, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([other_key], [16], other, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([other_key], other, trigger=StoreTrigger.ON_COMPUTE)
-    manager.prepare_load([other_key], other)
+    manager.complete_store([other_key], [16], other, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_load([other_key], [16], other)
     assert nothing_stored(
-        manager.prepare_store([tail], running, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([tail], [32], running, trigger=StoreTrigger.ON_COMPUTE)
     )
     manager.on_request_finished(running)
     manager.complete_load([other_key], other)
@@ -2710,20 +3391,22 @@ def test_arc_request_finishing_after_reset_ignores_pre_reset_chunks():
 def test_arc_reused_request_id_starts_with_clean_running_state():
     manager = make_cpu_manager(num_chunks=2, cache_policy="arc")
     first_key, second_key = to_keys([1, 2])
-    first = make_req_context("req", positions={first_key: 16})
+    first = make_req_context("req")
     assert (
-        manager.prepare_store([first_key], first, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([first_key], [16], first, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([first_key], first, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([first_key], [16], first, trigger=StoreTrigger.ON_COMPUTE)
     manager.on_request_finished(first)
 
-    second = make_req_context("req", positions={second_key: 32})
+    second = make_req_context("req")
     assert (
-        manager.prepare_store([second_key], second, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            [second_key], [32], second, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store([second_key], second, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([second_key], [32], second, trigger=StoreTrigger.ON_COMPUTE)
     manager.on_request_finished(second)
     assert manager.lookup(second_key, second) is LookupResult.HIT
 
@@ -2737,47 +3420,54 @@ def test_arc_shared_prefix_tree_drains_all_running_branches_before_prefix(
 
     def build_manager():
         manager = make_cpu_manager(num_chunks=5, cache_policy="arc")
-        req_a = make_req_context("req_a", positions={k1: 16, k_a: 32})
+        req_a = make_req_context("req_a")
         assert (
-            manager.prepare_store([k1, k_a], req_a, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                [k1, k_a], [16, 32], req_a, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
-        manager.complete_store([k1, k_a], req_a, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store(
+            [k1, k_a], [16, 32], req_a, trigger=StoreTrigger.ON_COMPUTE
+        )
 
-        req_b = make_req_context("req_b", positions={k1: 16, k_b: 32})
-        manager.prepare_load([k1], req_b)
+        req_b = make_req_context("req_b")
+        manager.prepare_load([k1], [16], req_b)
         manager.complete_load([k1], req_b)
         assert (
-            manager.prepare_store([k_b], req_b, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store([k_b], [32], req_b, trigger=StoreTrigger.ON_COMPUTE)
             is not None
         )
-        manager.complete_store([k_b], req_b, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store([k_b], [32], req_b, trigger=StoreTrigger.ON_COMPUTE)
 
-        req_c_positions = {k_b: 32, k_c: 48}
-        if req_c_loads_k1:
-            req_c_positions[k1] = 16
-        req_c = make_req_context("req_c", positions=req_c_positions)
+        req_c = make_req_context("req_c")
         req_c_load_keys = [k1, k_b] if req_c_loads_k1 else [k_b]
-        manager.prepare_load(req_c_load_keys, req_c)
+        req_c_load_positions = [16, 32] if req_c_loads_k1 else [32]
+        manager.prepare_load(req_c_load_keys, req_c_load_positions, req_c)
         manager.complete_load(req_c_load_keys, req_c)
         assert (
-            manager.prepare_store([k_c], req_c, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store([k_c], [48], req_c, trigger=StoreTrigger.ON_COMPUTE)
             is not None
         )
-        manager.complete_store([k_c], req_c, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store([k_c], [48], req_c, trigger=StoreTrigger.ON_COMPUTE)
 
-        req_newer = make_req_context("req_newer", positions={k_newer: 16})
+        req_newer = make_req_context("req_newer")
         assert (
-            manager.prepare_store([k_newer], req_newer, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                [k_newer], [16], req_newer, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
-        manager.complete_store([k_newer], req_newer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store(
+            [k_newer], [16], req_newer, trigger=StoreTrigger.ON_COMPUTE
+        )
         return manager, req_a, req_b, req_c, req_newer
 
     # Evict 3 chunks: all branch suffixes (k_a, k_c, k_b) leave before k1.
     manager, req_a, _, _, req_newer = build_manager()
     output = manager.prepare_store(
         to_keys([10, 11, 12]),
+        [16, 32, 48],
         make_req_context("pressure-3"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -2790,6 +3480,7 @@ def test_arc_shared_prefix_tree_drains_all_running_branches_before_prefix(
     manager, _, _, _, req_newer = build_manager()
     output = manager.prepare_store(
         to_keys([10, 11, 12, 13]),
+        [16, 32, 48, 64],
         make_req_context("pressure-4"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -2800,9 +3491,10 @@ def test_arc_shared_prefix_tree_drains_all_running_branches_before_prefix(
     # Pinned intermediate k_b is skipped while draining k_a, k_c, then k1.
     manager, _, _, _, _ = build_manager()
     pin = make_req_context("pin")
-    manager.prepare_load([k_b], pin)
+    manager.prepare_load([k_b], [32], pin)
     output = manager.prepare_store(
         to_keys([10, 11, 12]),
+        [16, 32, 48],
         make_req_context("pressure-pin"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -2813,6 +3505,7 @@ def test_arc_shared_prefix_tree_drains_all_running_branches_before_prefix(
     manager, _, _, _, _ = build_manager()
     output = manager.prepare_store(
         [k_b, *to_keys([10, 11, 12])],
+        [32, 48, 64, 80],
         make_req_context("pressure-protected"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -2824,6 +3517,7 @@ def test_arc_shared_prefix_tree_drains_all_running_branches_before_prefix(
     set_lease_count(manager._policy, k_b, 1)
     output = manager.prepare_store(
         to_keys([10, 11, 12]),
+        [16, 32, 48],
         make_req_context("pressure-retained"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -2836,6 +3530,7 @@ def test_arc_shared_prefix_tree_drains_all_running_branches_before_prefix(
     set_lease_count(manager._policy, k_c, 1)
     output = manager.prepare_store(
         to_keys([10, 11, 12, 13]),
+        [16, 32, 48, 64],
         make_req_context("pressure-retained-pass"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -2849,42 +3544,55 @@ def test_arc_shared_prefix_tree_does_not_treat_queued_siblings_as_cycles():
 
     def build_manager():
         manager = make_cpu_manager(num_chunks=6, cache_policy="arc")
-        r1 = make_req_context("r1", positions={k_a: 16, k_b: 32})
+        r1 = make_req_context("r1")
         assert (
-            manager.prepare_store([k_a, k_b], r1, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                [k_a, k_b], [16, 32], r1, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
-        manager.complete_store([k_a, k_b], r1, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store(
+            [k_a, k_b], [16, 32], r1, trigger=StoreTrigger.ON_COMPUTE
+        )
 
-        r2 = make_req_context("r2", positions={k_a: 16, k_e: 32, k_c: 48})
-        manager.prepare_load([k_a], r2)
+        r2 = make_req_context("r2")
+        manager.prepare_load([k_a], [16], r2)
         manager.complete_load([k_a], r2)
         assert (
-            manager.prepare_store([k_e, k_c], r2, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                [k_e, k_c], [32, 48], r2, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
-        manager.complete_store([k_e, k_c], r2, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store(
+            [k_e, k_c], [32, 48], r2, trigger=StoreTrigger.ON_COMPUTE
+        )
 
-        r3 = make_req_context("r3", positions={k_a: 16, k_e: 32, k_d: 48})
-        manager.prepare_load([k_a, k_e], r3)
+        r3 = make_req_context("r3")
+        manager.prepare_load([k_a, k_e], [16, 32], r3)
         manager.complete_load([k_a, k_e], r3)
         assert (
-            manager.prepare_store([k_d], r3, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store([k_d], [48], r3, trigger=StoreTrigger.ON_COMPUTE)
             is not None
         )
-        manager.complete_store([k_d], r3, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store([k_d], [48], r3, trigger=StoreTrigger.ON_COMPUTE)
 
-        r_newer = make_req_context("r_newer", positions={k_newer: 16})
+        r_newer = make_req_context("r_newer")
         assert (
-            manager.prepare_store([k_newer], r_newer, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                [k_newer], [16], r_newer, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
-        manager.complete_store([k_newer], r_newer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store(
+            [k_newer], [16], r_newer, trigger=StoreTrigger.ON_COMPUTE
+        )
         return manager, r1, r2, r_newer
 
     manager, r1, r2, r_newer = build_manager()
     output = manager.prepare_store(
         to_keys([10, 11, 12]),
+        [16, 32, 48],
         make_req_context("pressure-3"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -2897,6 +3605,7 @@ def test_arc_shared_prefix_tree_does_not_treat_queued_siblings_as_cycles():
     manager, _, _, r_newer = build_manager()
     output = manager.prepare_store(
         to_keys([10, 11, 12, 13, 14]),
+        [16, 32, 48, 64, 80],
         make_req_context("pressure-5"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -2929,37 +3638,45 @@ def test_arc_shared_prefix_does_not_rescan_owners():
     k_tails = to_keys(list(range(1, num_sharers + 1)))
     k_newer = to_key(num_sharers + 1)
 
-    r0 = make_req_context("r0", positions={k_shared: 16, k_tails[0]: 32})
+    r0 = make_req_context("r0")
     assert (
         manager.prepare_store(
-            [k_shared, k_tails[0]], r0, trigger=StoreTrigger.ON_COMPUTE
+            [k_shared, k_tails[0]], [16, 32], r0, trigger=StoreTrigger.ON_COMPUTE
         )
         is not None
     )
-    manager.complete_store([k_shared, k_tails[0]], r0, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        [k_shared, k_tails[0]], [16, 32], r0, trigger=StoreTrigger.ON_COMPUTE
+    )
 
     for i in range(1, num_sharers):
-        sharer = make_req_context(f"r{i}", positions={k_shared: 16, k_tails[i]: 32})
-        manager.prepare_load([k_shared], sharer)
+        sharer = make_req_context(f"r{i}")
+        manager.prepare_load([k_shared], [16], sharer)
         manager.complete_load([k_shared], sharer)
         assert (
-            manager.prepare_store([k_tails[i]], sharer, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                [k_tails[i]], [32], sharer, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
-        manager.complete_store([k_tails[i]], sharer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store(
+            [k_tails[i]], [32], sharer, trigger=StoreTrigger.ON_COMPUTE
+        )
 
-    r_newer = make_req_context("r_newer", positions={k_newer: 16})
+    r_newer = make_req_context("r_newer")
     assert (
-        manager.prepare_store([k_newer], r_newer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([k_newer], [16], r_newer, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([k_newer], r_newer, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([k_newer], [16], r_newer, trigger=StoreTrigger.ON_COMPUTE)
 
     counted = _CountingOwners(policy._running[k_shared])
     policy._running[k_shared] = counted
 
+    pressure = to_keys(list(range(1000, 1000 + num_sharers + 1)))
     output = manager.prepare_store(
-        to_keys(list(range(1000, 1000 + num_sharers + 1))),
+        pressure,
+        positions_for(pressure),
         make_req_context("pressure"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -2983,39 +3700,47 @@ def test_arc_ineligible_shared_prefix_does_not_rescan_owners():
     k_tails = to_keys(list(range(2, num_sharers + 2)))
     k_newer = to_key(num_sharers + 2)
 
-    r0 = make_req_context("r0", positions={k1: 16, k_b: 32, k_tails[0]: 48})
+    r0 = make_req_context("r0")
     assert (
         manager.prepare_store(
-            [k1, k_b, k_tails[0]], r0, trigger=StoreTrigger.ON_COMPUTE
+            [k1, k_b, k_tails[0]], [16, 32, 48], r0, trigger=StoreTrigger.ON_COMPUTE
         )
         is not None
     )
-    manager.complete_store([k1, k_b, k_tails[0]], r0, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        [k1, k_b, k_tails[0]], [16, 32, 48], r0, trigger=StoreTrigger.ON_COMPUTE
+    )
 
     for i in range(1, num_sharers):
-        sharer = make_req_context(f"r{i}", positions={k1: 16, k_b: 32, k_tails[i]: 48})
-        manager.prepare_load([k1, k_b], sharer)
+        sharer = make_req_context(f"r{i}")
+        manager.prepare_load([k1, k_b], [16, 32], sharer)
         manager.complete_load([k1, k_b], sharer)
         assert (
-            manager.prepare_store([k_tails[i]], sharer, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                [k_tails[i]], [48], sharer, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
-        manager.complete_store([k_tails[i]], sharer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store(
+            [k_tails[i]], [48], sharer, trigger=StoreTrigger.ON_COMPUTE
+        )
 
-    r_newer = make_req_context("r_newer", positions={k_newer: 16})
+    r_newer = make_req_context("r_newer")
     assert (
-        manager.prepare_store([k_newer], r_newer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([k_newer], [16], r_newer, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([k_newer], r_newer, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([k_newer], [16], r_newer, trigger=StoreTrigger.ON_COMPUTE)
 
-    pin = make_req_context("pin")
-    manager.prepare_load([k_b], pin)
+    # Pin through an existing owner to keep exactly num_sharers owners.
+    manager.prepare_load([k_b], [32], r0)
     counted = _CountingOwners(policy._running[k_b])
     policy._running[k_b] = counted
 
+    pressure = to_keys(list(range(1000, 1000 + num_sharers + 1)))
     output = manager.prepare_store(
-        to_keys(list(range(1000, 1000 + num_sharers + 1))),
+        pressure,
+        positions_for(pressure),
         make_req_context("pressure"),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -3033,15 +3758,17 @@ def test_arc_sharer_finishing_promotes_shared_t1_without_corrupting_writer():
     assert isinstance(policy, ARCCachePolicy)
     k1, k2, k_new = to_keys([1, 2, 3])
 
-    writer = make_req_context("writer", positions={k1: 16, k2: 32})
+    writer = make_req_context("writer")
     assert (
-        manager.prepare_store([k1, k2], writer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            [k1, k2], [16, 32], writer, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store([k1, k2], writer, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([k1, k2], [16, 32], writer, trigger=StoreTrigger.ON_COMPUTE)
 
-    sharer = make_req_context("sharer", positions={k1: 16})
-    manager.prepare_load([k1], sharer)
+    sharer = make_req_context("sharer")
+    manager.prepare_load([k1], [16], sharer)
     manager.complete_load([k1], sharer)
     manager.on_request_finished(sharer)
 
@@ -3051,12 +3778,15 @@ def test_arc_sharer_finishing_promotes_shared_t1_without_corrupting_writer():
     # Fill remaining free slot, then force eviction of writer's T1 chunk k2.
     fill = make_req_context("fill")
     assert (
-        manager.prepare_store([k_new], fill, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([k_new], [16], fill, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([k_new], fill, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([k_new], [16], fill, trigger=StoreTrigger.ON_COMPUTE)
     output = manager.prepare_store(
-        [to_key(10)], make_req_context("pressure"), trigger=StoreTrigger.ON_COMPUTE
+        [to_key(10)],
+        [16],
+        make_req_context("pressure"),
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert output is not None
     assert output.evicted_keys == [k2]
@@ -3066,20 +3796,25 @@ def test_arc_sharer_finishing_promotes_shared_t1_without_corrupting_writer():
 def test_lru_failed_store_retry_preserves_prefix_order():
     manager = make_cpu_manager(num_chunks=2)
     head, tail = to_keys([1, 2])
-    ctx = make_req_context("retry", positions={head: 16, tail: 32})
+    ctx = make_req_context("retry")
     assert (
-        manager.prepare_store([head], ctx, trigger=StoreTrigger.ON_COMPUTE) is not None
+        manager.prepare_store([head], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
     )
-    manager.complete_store([head], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False)
-    for key in [head, tail]:
+    manager.complete_store(
+        [head], [16], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
+    )
+    for key, position in [(head, 16), (tail, 32)]:
         assert (
-            manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                [key], [position], ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
-        manager.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store([key], [position], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     output = manager.prepare_store(
-        [to_key(3)], make_req_context("B"), trigger=StoreTrigger.ON_COMPUTE
+        [to_key(3)], [16], make_req_context("B"), trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.evicted_keys == [tail]
@@ -3088,27 +3823,29 @@ def test_lru_failed_store_retry_preserves_prefix_order():
 def test_lru_reset_discards_unfinished_request_recency():
     manager = make_cpu_manager(num_chunks=2)
     head = to_key(1)
-    ctx = make_req_context("resumed", positions={head: 16})
+    ctx = make_req_context("resumed")
     assert (
-        manager.prepare_store([head], ctx, trigger=StoreTrigger.ON_COMPUTE) is not None
+        manager.prepare_store([head], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
     )
-    manager.complete_store([head], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([head], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
     manager.reset_cache()
 
     other_key = to_key(9)
-    other = make_req_context("other", positions={other_key: 16})
+    other = make_req_context("other")
     assert (
-        manager.prepare_store([other_key], other, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store([other_key], [16], other, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store([other_key], other, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([other_key], [16], other, trigger=StoreTrigger.ON_COMPUTE)
     assert (
-        manager.prepare_store([head], ctx, trigger=StoreTrigger.ON_COMPUTE) is not None
+        manager.prepare_store([head], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
     )
-    manager.complete_store([head], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([head], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     output = manager.prepare_store(
-        [to_key(10)], make_req_context("B"), trigger=StoreTrigger.ON_COMPUTE
+        [to_key(10)], [16], make_req_context("B"), trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.evicted_keys == [other_key]
@@ -3117,27 +3854,29 @@ def test_lru_reset_discards_unfinished_request_recency():
 def test_lru_reused_request_id_gets_a_new_rank():
     manager = make_cpu_manager(num_chunks=2)
     old_key, finished_key, running_key = to_keys([1, 2, 3])
-    first = make_req_context("req", positions={old_key: 16})
-    other = make_req_context("other", positions={finished_key: 16})
+    first = make_req_context("req")
+    other = make_req_context("other")
     for ctx, key in ((first, old_key), (other, finished_key)):
         assert (
-            manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store([key], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
             is not None
         )
-        manager.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store([key], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
         manager.on_request_finished(ctx)
 
     # Still running, so it ranks newer than the finished request.
-    running = make_req_context("req", positions={running_key: 16})
+    running = make_req_context("req")
     output = manager.prepare_store(
-        [running_key], running, trigger=StoreTrigger.ON_COMPUTE
+        [running_key], [16], running, trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.evicted_keys == [old_key]
-    manager.complete_store([running_key], running, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(
+        [running_key], [16], running, trigger=StoreTrigger.ON_COMPUTE
+    )
 
     output = manager.prepare_store(
-        [to_key(4)], make_req_context("new"), trigger=StoreTrigger.ON_COMPUTE
+        [to_key(4)], [16], make_req_context("new"), trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.evicted_keys == [finished_key]
@@ -3146,53 +3885,30 @@ def test_lru_reused_request_id_gets_a_new_rank():
 def test_older_lru_request_does_not_demote_a_newer_shared_access():
     manager = make_cpu_manager(num_chunks=3)
     pinned, cold, shared = to_keys([1, 2, 3])
-    old_positions = {pinned: 16}
-    old = make_req_context("old", positions=old_positions)
-    for context, key in [
-        (old, pinned),
-        (make_req_context("cold", positions={cold: 16}), cold),
-        (make_req_context("newer", positions={shared: 32}), shared),
+    old = make_req_context("old")
+    for context, key, position in [
+        (old, pinned, 16),
+        (make_req_context("cold"), cold, 16),
+        (make_req_context("newer"), shared, 32),
     ]:
         assert (
-            manager.prepare_store([key], context, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                [key], [position], context, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
-        manager.complete_store([key], context, trigger=StoreTrigger.ON_COMPUTE)
-    manager.prepare_load([pinned], old)
-
-    old_positions[shared] = 32
-    manager.prepare_load([shared], old)
+        manager.complete_store(
+            [key], [position], context, trigger=StoreTrigger.ON_COMPUTE
+        )
+    manager.prepare_load([pinned], [16], old)
+    manager.prepare_load([shared], [32], old)
     manager.complete_load([shared], old)
     output = manager.prepare_store(
-        [to_key(4)], make_req_context("pressure"), trigger=StoreTrigger.ON_COMPUTE
+        [to_key(4)], [16], make_req_context("pressure"), trigger=StoreTrigger.ON_COMPUTE
     )
     assert output is not None
     assert output.evicted_keys == [cold]
     manager.complete_load([pinned], old)
-
-
-def test_lru_incremental_stores_do_not_rescan_the_prefix():
-    position_lookups = 0
-
-    class CountingContext(ReqContext):
-        def get_offload_key_position(self, key: OffloadKey) -> int | None:
-            nonlocal position_lookups
-            position_lookups += 1
-            return super().get_offload_key_position(key)
-
-    keys = to_keys(list(range(64)))
-    manager = make_cpu_manager(num_chunks=len(keys))
-    positions: dict[OffloadKey, int] = {}
-    ctx = CountingContext(req_id="incremental", _offload_key_positions=positions)
-    for position, key in enumerate(keys, 1):
-        positions[key] = position * 16
-        assert (
-            manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
-            is not None
-        )
-        manager.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
-
-    assert 0 < position_lookups <= 3 * len(keys)
 
 
 @pytest.mark.parametrize("ready_on_insert", [False, True])
@@ -3200,15 +3916,16 @@ def test_lru_insert_orders_positioned_chunks_without_followup_access(ready_on_in
     """Insertion alone orders new chunks, including out-of-order backfills."""
     policy = LRUCachePolicy(cache_capacity=3)
     head, middle, tail = to_keys([1, 2, 3])
-    ctx = make_req_context("insert", positions={head: 16, middle: 32, tail: 48})
+    ctx = make_req_context("insert")
+    positions = {head: 16, middle: 32, tail: 48}
     for chunk_id, key in enumerate([head, tail, middle]):
         chunk = ChunkStatus(chunk_id)
         if ready_on_insert:
             chunk.ref_cnt = 0
-        policy.insert(key, chunk, ctx)
+        policy.insert(key, chunk, positions[key], ctx)
         if not ready_on_insert:
             chunk.ref_cnt = 0
-            policy.mark_evictable(key)
+            policy.mark_evictable([key])
 
     evicted = policy.evict(2, set())
     assert evicted is not None
@@ -3220,12 +3937,20 @@ def test_store_trigger_and_success_are_keyword_only():
     manager = CPUOffloadingManager(num_chunks=4)
     keys = to_keys([1])
     with pytest.raises(TypeError):
-        manager.prepare_store(  # type: ignore[misc]
-            keys, _EMPTY_REQ_CTX, StoreTrigger.ON_COMPUTE
+        manager.prepare_store(  # type: ignore[misc]  # ty: ignore[missing-argument]
+            keys,
+            [16],
+            _EMPTY_REQ_CTX,
+            StoreTrigger.ON_COMPUTE,  # ty: ignore[too-many-positional-arguments]
         )
-    assert manager.prepare_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    assert manager.prepare_store(
+        keys, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
     with pytest.raises(TypeError):
-        manager.complete_store(  # type: ignore[misc]
-            keys, _EMPTY_REQ_CTX, StoreTrigger.ON_COMPUTE
+        manager.complete_store(  # type: ignore[misc]  # ty: ignore[missing-argument]
+            keys,
+            [16],
+            _EMPTY_REQ_CTX,
+            StoreTrigger.ON_COMPUTE,  # ty: ignore[too-many-positional-arguments]
         )
-    manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(keys, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
