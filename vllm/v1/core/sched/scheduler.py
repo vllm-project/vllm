@@ -1075,6 +1075,11 @@ class Scheduler(SchedulerInterface):
                                     preempted_req, self.ec_connector.cancel_pending_load
                                 )
                             scheduled_running_reqs.remove(preempted_req)
+                            if preempted_req.is_prefill_chunk:
+                                prefill_used_budget = any(
+                                    scheduled_req.is_prefill_chunk
+                                    for scheduled_req in scheduled_running_reqs
+                                )
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
                             input_budget += restored + draft_slots

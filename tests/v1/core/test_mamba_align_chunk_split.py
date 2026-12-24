@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from tests.v1.core.test_prefix_caching import make_request
+from tests.v1.core.test_scheduler import create_requests_with_priority
 from vllm.config import (
     CacheConfig,
     KVTransferConfig,
@@ -40,7 +41,7 @@ from vllm.v1.kv_cache_interface import (
     is_mamba_prefill_checkpoint_valid,
 )
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from .utils import create_requests, create_scheduler, mamba_layer, new_kv_cache_group
@@ -939,6 +940,77 @@ def test_decode_leaves_sub_block_budget_only_for_first_mamba_prefill(tmp_path):
     assert chunks == {
         prompt.request_id: [(0, 1536), (1536, 2000)] for prompt in prompts
     }
+
+
+def test_priority_preempted_mamba_prefill_releases_budget(tmp_path):
+    """A preempted prefill must not keep the next prefill from using the budget."""
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt", '
+        '"max_position_embeddings": 1024}'
+    )
+    block_size = 8
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_num_seqs=16,
+        max_num_batched_tokens=36,
+        max_model_len=1024,
+        enable_prefix_caching=True,
+        block_size=block_size,
+        long_prefill_token_threshold=8,
+        num_speculative_tokens=7,
+        scheduling_policy="priority",
+        num_blocks=21,
+        mamba_layer_config=mamba_layer(
+            MambaSpec(
+                block_size=block_size,
+                shapes=((1, 1),),
+                dtypes=(torch.float32,),
+            ),
+            enable_prefix_caching=True,
+            num_speculative_blocks=0,
+        ),
+    )
+
+    def make_req(req_id, num_tokens, priority, arrival_time, starting_idx):
+        return create_requests_with_priority(
+            num_requests=1,
+            priorities=[priority],
+            arrival_times=[arrival_time],
+            num_tokens=num_tokens,
+            max_tokens=64,
+            block_size=block_size,
+            req_ids=[req_id],
+            starting_idx=starting_idx,
+        )[0]
+
+    victim = make_req("victim", 44, priority=9, arrival_time=1.0, starting_idx=0)
+    decodes = [
+        make_req(f"decode-{i}", 1, priority=0, arrival_time=10.0 + i, starting_idx=i)
+        for i in range(4)
+    ]
+    target = make_req("target", 24, priority=1, arrival_time=100.0, starting_idx=100)
+
+    scheduler.add_request(victim)
+    out = scheduler.schedule()
+    scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
+
+    for request in decodes:
+        scheduler.add_request(request)
+    scheduler.add_request(target)
+    out = scheduler.schedule()
+    scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
+
+    scheduler.update_draft_token_ids(
+        DraftTokenIds(
+            [request.request_id for request in decodes],
+            [[1, 2, 3, 4, 5, 6, 7] for _ in decodes],
+        )
+    )
+    out = scheduler.schedule()
+
+    assert victim.status == RequestStatus.PREEMPTED
+    assert out.num_scheduled_tokens[target.request_id] == 4
 
 
 @pytest.fixture(scope="module")
