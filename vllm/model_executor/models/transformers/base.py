@@ -1070,7 +1070,11 @@ class Base(
 
         # Remove batch dimension after exiting Transformers model
         hidden_states = outputs[0][0, ...]
-        aux_hidden_states = [x[0, ...] for x in self._aux_hidden_states]
+        # Average mHC residual streams so draft models receive [T, H].
+        aux_hidden_states = [
+            x[0, ...].mean(dim=1) if x.ndim == 4 else x[0, ...]
+            for x in self._aux_hidden_states
+        ]
 
         if not self.pp_group.is_last_rank:
             return IntermediateTensors(

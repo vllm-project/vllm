@@ -84,6 +84,7 @@ from vllm.model_executor.parameter import (
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from ...config_utils import create_test_vllm_config
 from ...conftest import HfRunner, VllmRunner
 from ...single_rank_group import SingleRankGroup, override_parallel_groups
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
@@ -315,6 +316,29 @@ def test_eagle3_mm(vllm_runner: type[VllmRunner], tmp_path) -> None:
         },
     ) as llm:
         llm.generate_greedy(["Hello"], max_tokens=8)
+
+
+@create_new_process_for_each_test("spawn")
+@override_parallel_groups(SingleRankGroup())
+def test_aux_hidden_states_average_residual_streams():
+    class MultiStreamLayer(nn.Module):
+        def forward(self, hidden_states, **kwargs):
+            return torch.stack((hidden_states, hidden_states + 2), dim=2)
+
+    config = create_test_vllm_config(
+        model_config_kwargs={"model_impl": "transformers", "enforce_eager": True}
+    )
+    with set_current_vllm_config(config):
+        model = Base(vllm_config=config)
+        model.model.layers = nn.ModuleList([MultiStreamLayer()])
+        model.set_aux_hidden_state_layers((0, 1))
+
+        inputs = torch.arange(3 * model.config.hidden_size, dtype=torch.float32)
+        inputs = inputs.view(3, -1)
+        _, (plain, averaged) = model(None, torch.arange(3), inputs_embeds=inputs)
+
+    torch.testing.assert_close(plain, inputs, rtol=0, atol=0)
+    torch.testing.assert_close(averaged, inputs + 1, rtol=0, atol=0)
 
 
 def test_infer_dynamic_arg_dims():
