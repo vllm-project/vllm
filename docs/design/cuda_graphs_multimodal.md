@@ -54,10 +54,13 @@ Audio encoders use the same manager and protocol:
 | `Qwen2AudioForConditionalGeneration` | `Qwen2-Audio` | Transformer layers | `FLASH_ATTN`, `TRITON_ATTN` |
 | `Qwen3ASRForConditionalGeneration` | `Qwen3-ASR` | Transformer layers and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
 | `Qwen3OmniMoeThinkerForConditionalGeneration` | `Qwen3-Omni` (audio tower) | Transformer layers and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
+| `FireRedASR2ForConditionalGeneration` | `FireRedASR2-LLM` | Conformer blocks and adapter | Not used (the Conformer computes masked attention itself) |
 
 For these audio towers, the convolutional frontend runs eagerly before each replay. Token budgets count encoder output tokens. By default, Qwen2-Audio starts at 64 tokens (about 2.56 s), while Qwen3-ASR and Qwen3-Omni start at one attention window (104 tokens, 8 s). Other attention backends keep the audio tower eager.
 
 Qwen2-Audio showed the most consistent gains in time to first token (TTFT) on long clips (30 s in testing). Short clips and batches with multiple clips can be slower with graphs. A smaller clip limit (`encoder_cudagraph_max_vision_items_per_batch`) can reduce padding without improving TTFT. Batches above the limit run eagerly.
+
+FireRedASR2 pads features to the longest clip in the batch, so it captures one graph per (clip count, frame count) bucket instead of per token budget: up to 8 clips (or `encoder_cudagraph_max_vision_items_per_batch`) and 1024 frames (10.24 s). Larger or longer batches run eagerly.
 
 Audio frontend optimizations also apply when encoder graphs are disabled.
 
