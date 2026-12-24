@@ -41,8 +41,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Copy CTAs per rank; more starve the overlapped GEMMs of SMs.
-_COPY_CTAS = 32
+# Copy CTAs per rank. The copies are bandwidth-bound, and a persistent kernel
+# overlapped with them (e.g. DeepGEMM MegaMoE) waits for every SM a copy holds,
+# so more CTAs finish sooner and stall it less. Past 64 they slow the overlapped
+# compute instead.
+_COPY_CTAS = 64
 
 # Ranks each KV cache block is sharded across (1: off).
 _size = 1

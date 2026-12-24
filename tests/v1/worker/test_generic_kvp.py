@@ -87,7 +87,7 @@ def _assert_pages(
 
 
 @requires_cuda
-@pytest.mark.parametrize("copy_ctas", [1, 32])
+@pytest.mark.parametrize("copy_ctas", [1, 64])
 def test_layers_see_all_pages_and_persist_new_writes(monkeypatch, copy_ctas):
     monkeypatch.setattr(kvp, "_COPY_CTAS", copy_ctas)
     layers = {name: _Layer() for name in NAMES}
