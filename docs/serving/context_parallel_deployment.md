@@ -201,7 +201,7 @@ Unless noted otherwise, constraints in the **PCP** column also apply to combined
 ??? note "Attention backend constraints (when setting `--attention-backend`)"
     See [Attention Backend Feature Support](../design/attention_backends.md) for the full hardware and dtype matrix. Context-parallel constraints by backend:
 
-    - **`FLASH_ATTN` / `FLASHINFER`**: DCP for compatible non-MLA models. FlashAttention 4 with FP8 KV dequantization on Hopper (SM90) does not support DCP.
+    - **`FLASH_ATTN` / `FLASHINFER`**: DCP for compatible non-MLA models. FlashAttention 4 with FP8 KV dequantization on Hopper (SM90) does not support DCP. `FLASH_ATTN` and `FLASH_ATTN_DIFFKV` DCP do not support layers that share a KV cache (`num_kv_shared_layers > 0`, as in Gemma 3n). `FLASH_ATTN` DCP with an FP8 KV cache does not support cross-attention or Whisper attention with block pooling (Voxtral Realtime).
     - **`FLASH_ATTN_DIFFKV`**: DCP for models with unequal Q/K and V head dimensions (FlashAttention 3 or 4).
     - **`FLASHMLA` / `FLASHINFER_MLA` / `ROCM_AITER_MLA`**: Dense MLA supports PCP or DCP separately. `FLASHINFER_MLA` DCP requires `--cp-kv-cache-interleave-size 1`.
     - **`FLASHMLA_SPARSE`**: Combined PCP + DCP on CUDA with `--kv-cache-dtype fp8_ds_mla`.

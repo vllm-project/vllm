@@ -465,6 +465,7 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
         output=None,
         output_scale=None,
         output_block_scale=None,
+        unquantized_query=None,
         dsa_proxy_query=None,
         dsa_proxy_key=None,
         dsa_proxy_weights=None,
