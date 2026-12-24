@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import cast
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -86,6 +87,16 @@ class RopeState:
         for i in range(self.num_dims):
             pos = prefill_positions[i].numpy()
             self.prefill_positions.stage_write(self.num_dims * req_idx + i, 0, pos)
+
+    def stage_prefill_positions(
+        self, req_idx: int, positions: np.ndarray, delta: int
+    ) -> None:
+        """Stage known prefill positions ([num_dims, len]) for a request."""
+        self.prefill_delta.np[req_idx] = delta
+        for i in range(self.num_dims):
+            self.prefill_positions.stage_write(
+                self.num_dims * req_idx + i, 0, positions[i]
+            )
 
     def apply_staged_writes(self) -> None:
         self.prefill_positions.apply_write()
