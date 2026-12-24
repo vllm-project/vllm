@@ -200,6 +200,7 @@ def _as_window_blocks(
     if live_suffix_start:
         meta.parent_block_hash = meta.block_hashes[live_suffix_start - 1]
         meta.block_hashes = meta.block_hashes[live_suffix_start:]
+        meta.extra_keys = meta.extra_keys[live_suffix_start:]
     return meta
 
 
