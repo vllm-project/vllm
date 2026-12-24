@@ -19,13 +19,14 @@ def test_canvas_mrope_sizes_survive_prefix_cache_stripping():
 
     `strip_covered_mm_data` drops the payload of a prefix-cache-covered item and
     keeps only CPU-side metadata. Canvas M-RoPE places slices from `tgt_sizes`,
-    so 4.7 marks it `keep_on_cpu` while the shared 4.6 config stays as it was.
+    so 4.7 marks it `keep_on_cpu`; the shared 4.6 config does too, so that the
+    vision tower reads it without a device sync.
     """
     from vllm.model_executor.models.minicpmv4_6 import _minicpmv4_6_field_config
 
     shared = _minicpmv4_6_field_config({})
-    assert shared["tgt_sizes"].field.keep_on_cpu is False
-    assert shared["video_tgt_sizes"].field.keep_on_cpu is False
+    assert shared["tgt_sizes"].field.keep_on_cpu is True
+    assert shared["video_tgt_sizes"].field.keep_on_cpu is True
 
     processor = MiniCPMV4_7MultiModalProcessor.__new__(MiniCPMV4_7MultiModalProcessor)
     fields = processor._get_mm_fields_config({}, {})

@@ -6,18 +6,25 @@ meta:
   provider: "Muse (Meta)"
   description: "Dense 29.6B vision-language model (including a ~1.8B ViT-G/14 perception encoder) with a 1M-token context, built on Muse Glimmer 1.0 for agentic and coding work on local hardware. It ships BF16 and NVFP4 checkpoints, each with a DFlash2 drafter, and emits channel-scoped reasoning and ATEM tool calls, so it needs the `muse_glimmer` parsers."
   date_added: 2026-12-18
-  date_updated: 2026-12-19
+  date_updated: 2026-12-20
   tasks:
     - text
     - multimodal
   related_recipes: ["meta-models/Muse-Glimmer-30B"]
   default_hardware: dgx_spark_gb10
+  default_variant:
+    dgx_spark_gb10: nvfp4
+    rtx_pro_6000: nvfp4
   hardware:
     gb200: verified
     gb300: verified
     # Restricted profile: the main arm64 image with the memory cap below.
     dgx_spark_gb10: verified
+    rtx_pro_6000: supported
+    rtx_5090: verified
     mi350x: verified
+    # Restricted profile: the NVFP4 checkpoint, weight-only, with the limits below.
+    rtx_4090: verified
 
 model:
   model_id: "meta-models/Muse-Glimmer-1.5-30B"
@@ -40,6 +47,9 @@ model:
   base_args:
     # Reads generation_config.json: the model's stop tokens and default sampling.
     - "--generation-config"
+    - "auto"
+    # Uses the full 1M context when KV cache allows and auto-fits otherwise.
+    - "--max-model-len"
     - "auto"
   base_env: {}
 
@@ -64,13 +74,21 @@ features:
         description: "The NVFP4 checkpoint's drafter, meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant."
         variants: [nvfp4]
         args: ["--max-num-seqs", "64", "--speculative-config", '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant","num_speculative_tokens":15}']
+        hardware_overrides:
+          # RTX 4090 keeps the 16 requests of its hardware_overrides (omit --max-num-seqs 64) and pins
+          # the KV cache at 3 GB: with the drafter, --max-model-len auto fits only ~62K tokens.
+          rtx_4090:
+            args: ["--kv-cache-memory", "3000000000", "--speculative-config", '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant","num_speculative_tokens":15}']
+          # RTX 5090 caps concurrency at 8 in hardware_overrides; omit --max-num-seqs 64 so feature args don't override it.
+          rtx_5090:
+            args: ["--speculative-config", '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant","num_speculative_tokens":15}']
   kv_cache_4bit:
     label: "4-bit KV Cache"
     description: "Store the 13 global-attention layers' KV cache in NVFP4 and the 39 sliding-window layers' in FP8, the hybrid cache the NVFP4 checkpoint was trained for. Without the drafter it holds about twice as many tokens as the default BF16 cache; with the drafter on, it adds little capacity."
     args: ["--kv-cache-dtype", "nvfp4_swa_fp8"]
     # Validated on GB200 and GB300 with the NVFP4 checkpoint; B200 and B300 run
     # the same Blackwell kernels. Exact ids, because the blackwell generation
-    # also covers DGX Spark.
+    # also covers DGX Spark and SM120 workstation/consumer GPUs.
     hardware:
       default: unsupported
       gb200: supported
@@ -79,8 +97,9 @@ features:
       b300: supported
 
 # The 4-bit KV cache is an option everywhere. The drafter is on by default only
-# on DGX Spark, which mostly serves one user at a time; per-GPU lists add to
-# opt_in_features, so the datacenter GPUs list it here.
+# on local/workstation GPUs (DGX Spark, RTX Pro 6000, RTX 5090), which mostly
+# serve one user at a time; per-GPU lists add to opt_in_features, so the
+# datacenter GPUs list it here.
 opt_in_features: [kv_cache_4bit]
 hardware_opt_in_features:
   gb200: [spec_decoding]
@@ -90,6 +109,8 @@ hardware_opt_in_features:
   h200: [spec_decoding]
   mi355x: [spec_decoding]
   mi350x: [spec_decoding]
+  # The RTX 4090 is local too, but on 24 GB the drafter roughly halves the context.
+  rtx_4090: [spec_decoding]
 
 variants:
   default:
@@ -97,40 +118,94 @@ variants:
     # 59.55 GB of safetensors x 1.2
     vram_minimum_gb: 72
     description: "BF16 weights, the reference precision. Runs on every listed GPU, including AMD."
-    supported_hardware: [gb300, gb200, b300, b200, h200, dgx_spark_gb10, mi355x, mi350x]
+    supported_hardware: [gb300, gb200, b300, b200, h200, dgx_spark_gb10, rtx_pro_6000, mi355x, mi350x]
     supported_features: [tool_calling, reasoning, spec_decoding]
   nvfp4:
     model_id: "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
     precision: nvfp4
+    # NVFP4 defaults to Blackwell; the RTX 4090 runs these weights through Marlin.
+    # supported_hardware still lists the GPUs.
+    precision_hardware: { brand: NVIDIA }
     # 17.40 GB of safetensors x 1.2
     vram_minimum_gb: 21
-    description: "NVFP4 from quantization-aware distillation (ModelOpt): NVFP4 weights everywhere, NVFP4 activations on the FFN layers, and a mixed NVFP4 / MXFP8 perception encoder. About a third of BF16's memory; the checkpoint Meta recommends for vLLM on Blackwell."
-    supported_hardware: [gb300, gb200, b300, b200, dgx_spark_gb10]
+    description: "NVFP4 from quantization-aware distillation (ModelOpt): NVFP4 weights everywhere, NVFP4 activations on the FFN layers, and a mixed NVFP4 / MXFP8 perception encoder. About a third of BF16's memory; the checkpoint Meta recommends for vLLM on Blackwell. On the RTX 4090 (Ada) vLLM serves it weight-only, as W4A16 through Marlin, with no extra flags."
+    supported_hardware: [gb300, gb200, b300, b200, dgx_spark_gb10, rtx_pro_6000, rtx_5090, rtx_4090]
 
 compatible_strategies:
   - single_node_tp
 
 hardware_overrides:
   dgx_spark_gb10:
-    # Leave the CPU its share of the unified memory, and fit the context to
-    # what is left: the full 1M tokens do not fit beside BF16 and its drafter.
-    extra_args: ["--gpu-memory-utilization", "0.7", "--max-model-len", "auto"]
+    # Leave the CPU its share of the unified memory.
+    extra_args: ["--gpu-memory-utilization", "0.7"]
+  rtx_5090:
+    # Fit NVFP4 weights + DFlash2 drafter + KV cache + image inputs inside 32 GB VRAM.
+    extra_args: ["--max-num-seqs", "8", "--limit-mm-per-prompt", '{"video":0}']
+  rtx_4090:
+    # 24 GB: text-only by default, which leaves the most memory for the KV cache; the
+    # Image input preset turns the vision encoder back on.
+    extra_args: ["--max-num-seqs", "16", "--language-model-only"]
 
 strategy_overrides:
   single_node_tp:
     tp: 1
+
+# RTX 4090 presets, deltas on the rtx_4090 command above.
+presets:
+  rtx_4090_images:
+    label: "Image input"
+    hardware: rtx_4090
+    variants: [nvfp4]
+    workload: "Images"
+    description: "Turns the vision encoder on for image inputs, with video off as on the RTX 5090. The drafter does not fit next to the vision encoder."
+    select:
+      features: { spec_decoding: false }
+    remove_args: ["--language-model-only"]
+    args: ["--limit-mm-per-prompt", '{"video":0}']
+  rtx_4090_images_video:
+    label: "Image and video input"
+    hardware: rtx_4090
+    variants: [nvfp4]
+    workload: "Images and video"
+    description: "Turns the vision encoder on for images and for videos, sampled to at most 32 frames. The drafter does not fit next to the vision encoder."
+    select:
+      features: { spec_decoding: false }
+    remove_args: ["--language-model-only"]
+    # The video size hint keeps startup's encoder profiling small enough to leave room for the
+    # KV cache; --media-io-kwargs samples chat videos to at most 32 frames.
+    args: ["--limit-mm-per-prompt", '{"video": {"count": 1, "num_frames": 32, "width": 640, "height": 360}}',
+           "--media-io-kwargs", '{"video": {"num_frames": 32}}']
+  rtx_4090_512k_fp8_kv:
+    label: "512K context, FP8 KV"
+    hardware: rtx_4090
+    variants: [nvfp4]
+    workload: "Very long documents"
+    description: "Up to 512K tokens, with an FP8 KV cache on FlashInfer."
+    select:
+      features: { spec_decoding: false }
+    args: ["--kv-cache-dtype", "fp8", "--max-model-len", "524288", "--max-num-seqs", "4"]
 
 notes:
   - title: "DGX Spark"
     when:
       hardware: [dgx_spark_gb10]
     body: |
-      DGX Spark shares 128 GB of memory between the CPU and the GPU, so the command caps vLLM's share at 70% and lets vLLM fit the context length to the memory left after the weights (`--max-model-len auto`). Either checkpoint fits with its drafter; NVFP4 leaves much more memory for the KV cache and so a longer context. The drafter is on by default here, since a local server mostly serves one user at a time.
+      DGX Spark shares 128 GB of memory between the CPU and the GPU, so the command caps vLLM's share at 70% and lets vLLM fit the context length to the memory left after the weights (`--max-model-len auto`). Either checkpoint fits with its drafter; NVFP4 is selected by default since it leaves much more memory for the KV cache and so a longer context. The drafter is on by default here, since a local server mostly serves one user at a time.
+  - title: "RTX 5090"
+    when:
+      hardware: [rtx_5090]
+    body: |
+      On a 32 GB RTX 5090, the NVFP4 checkpoint (~17.4 GB) and its DFlash2 drafter (~1.9 GB) fit together when concurrency is capped (`--max-num-seqs 8`), video inputs are disabled (`--limit-mm-per-prompt '{"video":0}'`), and context length is auto-sized (`--max-model-len auto`). Text and image inputs work as usual.
   - title: "AMD GPUs"
     when:
       hardware: [amd]
     body: |
       Serve the BF16 checkpoint. The NVFP4 checkpoint's attention, embedding and LM-head layers are W4A16 NVFP4, which only has a CUDA kernel, so it does not start on ROCm.
+  - title: "RTX 4090"
+    when:
+      hardware: [rtx_4090]
+    body: |
+      The NVFP4 checkpoint fits one 24 GB RTX 4090, served weight-only since NVFP4 tensor cores are Blackwell-only. The command is text-only (`--language-model-only`), which leaves the most memory for context, and fits the context to the memory left (`--max-model-len auto`). For images, use the **Image input** preset: it turns the vision encoder on with video off. **Image and video input** also takes videos, sampled to at most 32 frames. Both leave less room for context, and neither has room for the drafter. Turning on speculative decoding adds the drafter: it is faster up to about 8 concurrent requests and roughly halves the context. For text prompts up to 512K tokens, use the **512K context, FP8 KV** preset.
 
 troubleshooting:
   - title: "Long or high-resolution videos are rejected"
@@ -151,7 +226,7 @@ guide: |
 
   | Checkpoint | Size | DFlash2 drafter | vLLM |
   |---|---|---|---|
-  | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | 17.4 GB | [`-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant), 1.9 GB | NVIDIA Blackwell, including DGX Spark |
+  | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | 17.4 GB | [`-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant), 1.9 GB | NVIDIA Blackwell, including DGX Spark; RTX 4090 (weight-only) |
   | [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (BF16) | 59.6 GB | [`-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant), 5.5 GB | NVIDIA and AMD |
   | [`meta-models/Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | 16.0 GB | | not loadable |
 
@@ -162,7 +237,7 @@ guide: |
   ## Prerequisites
 
   - **Image**: `vllm/vllm-openai:muse-glimmer-15` (NVIDIA, amd64 and arm64, built with CUDA 13.0 so it also runs on DGX Spark and driver-580 systems) or `vllm/vllm-openai-rocm:muse-glimmer-15` (AMD MI350X and MI355X).
-  - **Hardware**: one GPU with room for the weights: NVFP4 on any Blackwell GPU or DGX Spark, BF16 on Blackwell, Hopper, DGX Spark or AMD.
+  - **Hardware**: one GPU with room for the weights: NVFP4 on any Blackwell GPU (including RTX 5090, RTX Pro 6000, and DGX Spark) or an RTX 4090, BF16 on Blackwell (96 GB+ VRAM), Hopper, DGX Spark or AMD.
 
   ## Client Usage
 

@@ -20,6 +20,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
     _wait_for_file_size,
 )
+from vllm.platforms import current_platform
 from vllm.utils import host_memory
 
 
@@ -348,7 +349,8 @@ def test_pin_memory_success_sets_flag(region):
     fake_cudart.cudaHostUnregister.return_value = 0
 
     with (
-        patch("torch.cuda.is_available", return_value=True),
+        patch.object(current_platform, "is_cuda_alike", return_value=True),
+        patch.object(current_platform, "is_xpu", return_value=False),
         patch.object(host_memory, "_cudart", return_value=fake_cudart),
     ):
         region.pin_memory()
@@ -368,7 +370,8 @@ def test_pin_memory_failure_leaves_flag_false():
         fake_cudart.cudaHostRegister.return_value = 1  # non-zero == error
 
         with (
-            patch("torch.cuda.is_available", return_value=True),
+            patch.object(current_platform, "is_cuda_alike", return_value=True),
+            patch.object(current_platform, "is_xpu", return_value=False),
             patch.object(host_memory, "_cudart", return_value=fake_cudart),
         ):
             r.pin_memory()
@@ -381,9 +384,36 @@ def test_pin_memory_failure_leaves_flag_false():
         r.cleanup()
 
 
+@pytest.mark.parametrize("ok", [True, False])
+def test_pin_memory_xpu(region, ok):
+    """XPU pin_memory registers/unregisters via xpu_host_(un)register."""
+    fake_ops_c = MagicMock()
+    fake_ops_c.xpu_host_register.return_value = ok
+    fake_ops_c.xpu_host_unregister.return_value = True
+
+    with (
+        patch.object(current_platform, "is_cuda_alike", return_value=False),
+        patch.object(current_platform, "is_xpu", return_value=True),
+        patch.object(torch.ops, "_C", fake_ops_c),
+    ):
+        region.pin_memory()
+        assert region._is_pinned is ok
+        fake_ops_c.xpu_host_register.assert_called_once_with(
+            region._blocks_ptr, region._blocks_nbytes
+        )
+        region.cleanup()
+        if ok:
+            fake_ops_c.xpu_host_unregister.assert_called_once_with(region._blocks_ptr)
+        else:
+            fake_ops_c.xpu_host_unregister.assert_not_called()
+
+
 def test_pin_memory_noop_without_cuda(region):
-    """pin_memory is a no-op when CUDA is not available."""
-    with patch("torch.cuda.is_available", return_value=False):
+    """pin_memory is a no-op when no supported accelerator is available."""
+    with (
+        patch.object(current_platform, "is_cuda_alike", return_value=False),
+        patch.object(current_platform, "is_xpu", return_value=False),
+    ):
         region.pin_memory()
         assert region._is_pinned is False
 
