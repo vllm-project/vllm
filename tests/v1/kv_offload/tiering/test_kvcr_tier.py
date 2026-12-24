@@ -50,6 +50,7 @@ from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.kvcr import manager as kvcr_manager
 from vllm.v1.kv_offload.tiering.kvcr.manager import KVCRSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import (
+    JobKind,
     TieringTransferJob,
 )
 
@@ -185,7 +186,7 @@ def _job(
     return TieringTransferJob(
         job_id=job_id,
         keys=[key],
-        is_promotion=True,
+        kind=JobKind.PROMOTION,
         req_context=req_context,
         alloc_fn=lambda keys, _positions, ctx: (list(keys), chunk_ids),
         positions={key: position} if position is not None else {},
@@ -204,7 +205,7 @@ def _store_job(
         job_id=job_id,
         req_context=req_context,
         keys=[key],
-        is_promotion=False,
+        kind=JobKind.STORE,
         chunk_ids=chunk_ids,
         positions={key: position} if position is not None else {},
     )
@@ -454,29 +455,53 @@ def test_kvcr_tier_refreshes_processed_prefix(
         num_in_flight_tokens=in_flight,
         num_prompt_tokens=64 if computed is not None else None,
         num_tokens=total_tokens if computed is not None else None,
-        _offload_key_positions={key: (i + 1) * 16 for i, key in enumerate(keys)},
     )
     tier.on_new_request(ctx)
+    tier.on_request_keys(keys, [16, 32, 48, 64, 80], ctx)
     tier.on_request_finished(ctx)
 
     assert kvcr.submit_hint_calls == []
     assert kvcr.align_sequence_calls == (
         [(keys[:expected_keys], True)] if expected_keys else []
     )
-    assert list(ctx._offload_key_positions) == keys
+
+
+def test_kvcr_tier_aligns_untransferred_keys_after_request_finished(monkeypatch):
+    """A job that transfers only the tail aligns the request's earlier keys, even
+    ones reported after its submission, and even when it completes after the
+    request finished and its ID was reused."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    head, tail, reused = map(OffloadKey, (b"h", b"t", b"r"))
+    ctx = ReqContext(req_id="req")
+    tier.on_request_keys([tail], [32], ctx)
+    tier.submit_store(_store_job(1, ctx, key=tail, position=32))
+    tier.on_request_keys([head], [16], ctx)
+    tier.on_request_finished(ctx)
+    tier.on_request_keys([reused], [16], ctx)
+    tier.submit_store(_store_job(2, ctx, key=reused, position=16))
+
+    assert list(tier.get_finished_jobs()) == [JobResult(1, True), JobResult(2, True)]
+    tier.on_request_finished(ctx)
+    assert kvcr.align_sequence_calls == [
+        ([head, tail], True),
+        ([head, tail], False),
+        ([reused], False),
+        ([reused], True),
+    ]
 
 
 def test_kvcr_tier_batches_consecutive_completions(monkeypatch):
-    """Batch completions by req_id, merging the key positions of each
-    context, without reordering requests that share keys."""
+    """Batch consecutive completions of one request, without reordering
+    requests that share keys."""
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr)
     head, middle, tail, future = map(OffloadKey, (b"h", b"m", b"t", b"f"))
-    ctx = ReqContext(
-        req_id="req", _offload_key_positions={tail: 48, head: 16, future: 64}
-    )
-    ctx_next = ReqContext(req_id="req", _offload_key_positions={head: 16, middle: 32})
-    other = ReqContext(req_id="other", _offload_key_positions={head: 16})
+    ctx, ctx_next = ReqContext(req_id="req"), ReqContext(req_id="req")
+    other = ReqContext(req_id="other")
+    tier.on_request_keys([tail, head, future], [48, 16, 64], ctx)
+    tier.on_request_keys([head, middle], [16, 32], ctx_next)
+    tier.on_request_keys([head], [16], other)
     tier.submit_store(_store_job(7, ctx, key=tail, position=48))
     tier.submit_load(_job(8, ctx_next, key=middle, position=32))
     tier.submit_store(_store_job(9, other, key=head, position=16))
@@ -547,7 +572,7 @@ def test_kvcr_tier_serves_primary_pin_request(
                     job_id=11,
                     keys=claimed,
                     chunk_ids=np.array(chunk_ids, dtype=np.int32),
-                    is_promotion=False,
+                    kind=JobKind.SERVE,
                     req_context=req_context,
                 ),
                 pending_keys=[],
@@ -599,6 +624,17 @@ def test_kvcr_tier_serves_primary_pin_request(
 
     assert polls == 1
     assert list(tier.get_finished_jobs()) == [JobResult(11, True)]
+
+
+def test_kvcr_enable_telemetry_rejects_a_string(monkeypatch):
+    with pytest.raises(ValueError, match="enable_telemetry must be a boolean"):
+        KVCRSecondaryTierManager.build_metric_definitions({"enable_telemetry": "false"})
+    with pytest.raises(ValueError, match="enable_telemetry must be a boolean"):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            enable_telemetry="false",  # type: ignore[arg-type]
+        )
 
 
 @pytest.mark.parametrize(
@@ -729,6 +765,20 @@ def test_kvcr_tier_requires_self_describing_inventory_events(monkeypatch):
         )
 
 
+def test_kvcr_tier_reports_failed_store_when_deposit_raises(monkeypatch):
+    """A deposit failure is surfaced as a failed JobResult to release pins."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+
+    def deposit_raises(blocks):
+        raise RuntimeError("deposit rejected")
+
+    monkeypatch.setattr(kvcr, "deposit", deposit_raises)
+    tier.submit_store(_store_job(11, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
+
+    assert list(tier.get_finished_jobs()) == [JobResult(11, False)]
+
+
 @pytest.mark.parametrize(
     ("successes", "expected"),
     [
@@ -747,7 +797,7 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, expected):
         TieringTransferJob(
             job_id=13,
             keys=keys,
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             req_context=ReqContext(req_id="req"),
             alloc_fn=lambda keys, _positions, ctx: (
                 list(keys),

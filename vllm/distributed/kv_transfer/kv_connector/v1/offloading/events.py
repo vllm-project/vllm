@@ -17,12 +17,16 @@ last hash only. Their `BlockStored` therefore carries that single hash, its
 parent, an empty `token_ids` and `kv_cache_spec_kind` `"mamba"`. A
 consumer aligns it by hash with the attention group's blocks, and a hybrid
 prefix is reusable only up to a boundary where every group has a residency.
-Windowed attention groups keep the legacy placeholder payload.
+
+A windowed attention chunk (sliding window, chunked local) can hold null pages
+for blocks behind the window, and only its store knows which. Its events list
+the hashes of the blocks after the last null page, without tokens. A chunk with
+no captured store keeps the placeholder payload.
 """
 
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import msgspec
@@ -130,15 +134,19 @@ class _RequestEventContext:
     resumable: bool
     kv_transfer_params: dict[str, Any] | None
     group_configs: dict[int, "GroupOffloadConfig"]
-    pending_stores: dict[OffloadKey, _OffloadEventMetadata] | None = None
+    # Captured stores that wait for their stored event.
+    pending_stores: dict[OffloadKey, _OffloadEventMetadata] = field(
+        default_factory=dict
+    )
 
 
 def describes_group(group_config: "GroupOffloadConfig") -> bool:
-    """Whether the tracker builds self-describing payloads for this group.
+    """Whether a chunk of this group can be described from the request alone.
 
-    Full-attention groups and recurrent state groups (`MambaManager`) do;
-    windowed attention groups (sliding window, chunked local) keep the legacy
-    placeholder because a window's hashes do not identify a reusable prefix.
+    True for full-attention groups and recurrent state groups
+    (`MambaManager`). A windowed attention chunk (sliding window, chunked
+    local) can hold null pages for blocks behind the window, so only its store
+    knows which blocks it holds (`record_store`).
     """
     if group_config.sliding_window_size_in_chunks is None:
         return True
@@ -163,6 +171,24 @@ def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
         meta.parent_block_hash = meta.block_hashes[-2]
     meta.block_hashes = meta.block_hashes[-1:]
     meta.token_ids = ()
+    return meta
+
+
+def _as_window_blocks(
+    meta: _OffloadEventMetadata, live_suffix_start: int
+) -> _OffloadEventMetadata:
+    """Reduce a chunk payload to the blocks after the chunk's last null page.
+
+    Null pages stand for blocks behind the window when the chunk was stored.
+    The payload lists the hashes from `live_suffix_start` on, chained to the
+    hash before them, and no tokens: as with a recurrent group's checkpoint,
+    the consumer aligns it with the attention group's blocks by hash. Live
+    pages before an inner null page are left out.
+    """
+    assert 0 <= live_suffix_start < len(meta.block_hashes)
+    if live_suffix_start:
+        meta.parent_block_hash = meta.block_hashes[live_suffix_start - 1]
+        meta.block_hashes = meta.block_hashes[live_suffix_start:]
     return meta
 
 
@@ -218,7 +244,6 @@ class OffloadingEventsTracker:
             resumable=request.resumable,
             kv_transfer_params=request.kv_transfer_params,
             group_configs={config.group_idx: config for config in group_configs},
-            pending_stores=None if self.config.primary_removal_expected else {},
         )
 
     def on_request_removed(self, req_id: str) -> None:
@@ -265,26 +290,30 @@ class OffloadingEventsTracker:
         group_config: "GroupOffloadConfig",
         chunk_idx: int,
         offload_key: OffloadKey,
+        live_suffix_start: int = 0,
     ) -> None:
         """Snapshot the KV cache event payload for one offloaded chunk.
 
-        No-op when self-describing event capture is disabled or for windowed
-        attention groups, which keep the legacy placeholder payload.
+        The event of a windowed attention chunk lists its blocks from
+        `live_suffix_start` on, the position after the chunk's last null page.
+        No-op when self-describing event capture is disabled.
         """
         if not self.self_describing_enabled:
             return
-        if not describes_group(group_config):
-            return
         meta = self._build_event_metadata(req, group_config, chunk_idx)
-        self._record_store_metadata(req.request_id, offload_key, meta)
+        if describes_group(group_config):
+            self._record_store_metadata(req.request_id, offload_key, meta)
+            return
+        # An earlier store of this key can have held other blocks, and its removal
+        # may still be queued, so this payload waits for its own stored event.
+        context = self._request_contexts[req.request_id]
+        context.pending_stores[offload_key] = _as_window_blocks(meta, live_suffix_start)
 
     def _record_store_metadata(
         self, req_id: str, key: OffloadKey, meta: _OffloadEventMetadata
     ) -> None:
         if not self.config.primary_removal_expected:
-            state = self._request_contexts[req_id]
-            assert state.pending_stores is not None
-            state.pending_stores[key] = meta
+            self._request_contexts[req_id].pending_stores[key] = meta
             return
         if existing := self._pending_event_metadata.get(key):
             meta.active_residencies |= existing.active_residencies
@@ -407,8 +436,9 @@ class OffloadingEventsTracker:
         """Translate raw OffloadingEvents into self-describing KV events.
 
         Complete metadata is available for full-attention and recurrent
-        state groups when the tracker is enabled. Windowed attention groups
-        retain the legacy placeholder payload so consumers can ignore them.
+        state groups when the tracker is enabled. A windowed attention chunk
+        lists the blocks its store captured, without tokens, and falls back to
+        the placeholder payload when no store was captured.
 
         Yields:
             `BlockStored`, `BlockRemoved`, or `AllBlocksCleared` events
@@ -451,8 +481,7 @@ class OffloadingEventsTracker:
         requests and events drained during cache reset."""
         self._pending_event_metadata.clear()
         for state in self._request_contexts.values():
-            if state.pending_stores is not None:
-                state.pending_stores.clear()
+            state.pending_stores.clear()
 
     def _lookahead_tokens(
         self, all_token_ids: Sequence[int], start: int, end: int, block_size: int
@@ -475,7 +504,8 @@ class OffloadingEventsTracker:
         """Build the payload snapshot for one offloaded chunk: its
         constituent per-block hashes, the whole chunk's tokens, and the
         per-block `block_size`. A recurrent group's chunk is reduced to
-        its state checkpoint (see `_as_state_checkpoint`)."""
+        its state checkpoint (see `_as_state_checkpoint`), a windowed
+        attention chunk to the blocks it holds (see `_as_window_blocks`)."""
         hashes_per_chunk = group_config.hashes_per_chunk
         assert hashes_per_chunk > 0
         assert chunk_idx >= 0
@@ -497,13 +527,6 @@ class OffloadingEventsTracker:
             group_config.tokens_per_chunk // group_config.tokens_per_block
         )
 
-        if not describes_group(group_config):
-            # The recording methods filter these out before calling this helper.
-            raise AssertionError(
-                "self-describing events only support full-attention and "
-                "recurrent state groups"
-            )
-
         parent_block_hash: BlockHash | None
         if first_hash_idx == 0:
             parent_block_hash = None
@@ -514,11 +537,18 @@ class OffloadingEventsTracker:
         tok_start = chunk_idx * group_config.tokens_per_chunk
         tok_end = tok_start + group_config.tokens_per_chunk
         assert tok_end <= len(req.all_token_ids)
-        # A recurrent chunk's payload carries no tokens; skip the copy.
+        # Only a full-attention chunk's payload carries tokens; skip the copy.
         token_ids: tuple[int, ...] = (
             ()
-            if _is_recurrent_group(group_config)
+            if group_config.sliding_window_size_in_chunks is not None
             else tuple(req.all_token_ids[tok_start:tok_end])
+        )
+        lookahead_token_ids = (
+            self._lookahead_tokens(
+                req.all_token_ids, tok_start, tok_end, group_config.tokens_per_block
+            )
+            if describes_group(group_config)
+            else None
         )
 
         lora_id: int | None = None
@@ -531,9 +561,7 @@ class OffloadingEventsTracker:
             block_hashes=tuple(chunk_hashes),
             parent_block_hash=parent_block_hash,
             token_ids=token_ids,
-            lookahead_token_ids=self._lookahead_tokens(
-                req.all_token_ids, tok_start, tok_end, group_config.tokens_per_block
-            ),
+            lookahead_token_ids=lookahead_token_ids,
             block_size=group_config.tokens_per_block,
             lora_id=lora_id,
             lora_name=lora_name,
@@ -598,10 +626,18 @@ class OffloadingEventsTracker:
                 "OffloadingEvent.positions length must match keys length"
             )
         for idx, key in enumerate(event.keys):
-            if req_state is not None and req_state.pending_stores is not None:
-                meta = req_state.pending_stores.pop(key, None)
-            else:
-                meta = self._pending_event_metadata.get(key)
+            meta = self._pending_event_metadata.get(key)
+            captured = (
+                req_state.pending_stores.pop(key, None)
+                if req_state is not None
+                else None
+            )
+            # One payload describes the removals of every copy of a key, so the
+            # hashes stay while another tier still announces them.
+            if captured is not None and (meta is None or not meta.active_residencies):
+                meta = captured
+                if event.removal_expected:
+                    self._pending_event_metadata[key] = meta
             if meta is None and req_state is not None and positions is not None:
                 meta = self._metadata_for(req_state, key, positions[idx])
                 if meta is not None and event.removal_expected:
@@ -618,8 +654,8 @@ class OffloadingEventsTracker:
                         "OffloadingEventsTracker: no event metadata for "
                         "offload key during BlockStored emission; emitting a "
                         "placeholder payload. Expected for windowed attention "
-                        "groups and promotions not observed as a primary-tier "
-                        "hit before translation."
+                        "chunks with no captured store and for promotions not "
+                        "observed as a primary-tier hit before translation."
                     )
                 yield self._placeholder_stored(
                     key, event.medium, locality, event.ownership
