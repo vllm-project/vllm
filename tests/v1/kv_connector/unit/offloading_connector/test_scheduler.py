@@ -11786,3 +11786,65 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
     [(_, job)] = jobs.items()
     assert isinstance(job.src_spec, GPULoadStoreSpec)
     assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def _make_host_restore_scheduler():
+    """A 16-token request whose host prefix ends at token 4; its next two host
+    blocks need a restore, and its offloaded chunks are all readable."""
+    scheduler = _make_dense_drain_scheduler()
+    request = create_request(num_tokens=16, block_size=4)
+    scheduler.on_new_request(request)
+    host_keys = [make_offload_key(h, 1) for h in request.block_hashes]
+    restoring = set(host_keys[1:3])
+
+    def lookup(key, req_context):
+        if key == host_keys[3]:
+            return LookupResult.MISS
+        return LookupResult.HIT_PENDING if key in restoring else LookupResult.HIT
+
+    scheduler._host = SimpleNamespace(
+        block_size=4,
+        keys_of=lambda req, start, end: host_keys[start:end],
+        lookup=lambda key: lookup(key, None),
+    )
+    _as_mock(scheduler.manager.lookup).side_effect = lookup
+    return scheduler, request, host_keys, restoring
+
+
+@pytest.mark.cpu_test
+def test_host_restore_waits_without_rewalking_until_the_prefix_grows():
+    scheduler, request, host_keys, restoring = _make_host_restore_scheduler()
+    manager = scheduler.manager
+    commit_hits = _as_mock(manager.commit_hits)
+    commit_hits.side_effect = lambda keys, positions, ctx: CommittedHits(
+        dict.fromkeys(keys, CacheHitSource.HOST),
+        readable=restoring.isdisjoint(keys),
+    )
+    assert scheduler.get_num_new_matched_tokens(request, 0, 4) == (None, False)
+    keys, positions, _ = commit_hits.call_args.args
+    assert dict(zip(keys, positions)) == {
+        **{make_offload_key(request.block_hashes[i], 0): 4 * i + 4 for i in range(3)},
+        host_keys[1]: 8,
+        host_keys[2]: 12,
+    }
+
+    lookups = _as_mock(manager.lookup)
+    lookups.reset_mock()
+    assert scheduler.get_num_new_matched_tokens(request, 0, 4) == (None, False)
+    lookups.assert_not_called()
+
+    restoring.clear()
+    assert scheduler.get_num_new_matched_tokens(request, 0, 12) == (12, True)
+    assert not set(host_keys) & set(commit_hits.call_args.args[0])
+
+
+@pytest.mark.cpu_test
+def test_refused_host_restore_loads_within_the_host_prefix():
+    scheduler, request, host_keys, _ = _make_host_restore_scheduler()
+    commit_hits = _as_mock(scheduler.manager.commit_hits)
+    commit_hits.side_effect = lambda keys, positions, ctx: (
+        None
+        if set(host_keys) & set(keys)
+        else CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable=True)
+    )
+    assert scheduler.get_num_new_matched_tokens(request, 0, 4) == (4, True)
