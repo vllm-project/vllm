@@ -54,6 +54,7 @@ from vllm.v1.worker.utils import (
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu.sample.sampler import Sampler
+    from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
 
 logger = init_logger(__name__)
 
@@ -255,6 +256,8 @@ class DraftModelSpeculator(BaseSpeculator):
         )
         self.use_acceptance_estimator = self.enable_adaptive_verification
         self.acceptance_estimator: OnlineAcceptanceEstimator | None = None
+        # Set by autoregressive drafters with draft_early_exit.
+        self.early_exit: DraftEarlyExit | None = None
 
         # Pre-temperature logits, cached from the previous decode step.
         # Allocated in load_model. See _init_draft_logits.
@@ -337,6 +340,9 @@ class DraftModelSpeculator(BaseSpeculator):
                     "use_local_argmax_reduction never materializes. Disable one "
                     "of them."
                 )
+            logger.info_once(
+                "Adaptive verification uses the online acceptance estimator."
+            )
             self.acceptance_estimator = OnlineAcceptanceEstimator(
                 self.max_num_reqs,
                 self.num_speculative_steps,
@@ -710,6 +716,13 @@ class DraftModelSpeculator(BaseSpeculator):
     ) -> None:
         """Per-step work between verifying the last drafts and the next
         `propose`."""
+        if self.early_exit is not None and input_batch.num_draft_tokens > 0:
+            num_rejected = self.early_exit.graded_rejections(
+                num_rejected,
+                input_batch.cu_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+                input_batch.idx_mapping,
+            )
         self.observe_verification(input_batch.idx_mapping, num_sampled, num_rejected)
         if isinstance(sampler, GPUWatermarkSampler):
             self.prepare_watermarking(sampler, input_batch.idx_mapping)

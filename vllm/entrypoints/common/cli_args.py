@@ -14,6 +14,7 @@ from typing import Any, Literal
 import vllm.envs as envs
 from vllm.config import config
 from vllm.config.mm_tensor_refs import MMTensorRefsConfig
+from vllm.config.utils import get_from_deprecated_env_if_set
 from vllm.engine.arg_utils import AsyncEngineArgs, optional_type
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicDisabledThinkingEffortOption,
@@ -229,6 +230,11 @@ class BaseFrontendArgs:
     Has no effect on `vllm launch render` or `vllm serve --tokens-only` which
     always register their required endpoints regardless of this flag.
     """
+    skip_model_name_validation: bool = False
+    """If set, accept any model name in the `model` field of requests, served
+    by the base model unless it names a loaded LoRA adapter. Useful behind
+    proxies and gateways that send other names. Replaces the deprecated
+    `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable."""
     fingerprint_mode: Literal["full", "hash", "custom", "none"] = "full"
     """Controls the `system_fingerprint` field on responses.
 
@@ -319,9 +325,10 @@ class FrontendArgs(BaseFrontendArgs):
     `'{"azure_allowed_uri_prefix": "az://container/prefix"}'`."""
     grpc_port: int | None = None
     """Enable the Rust frontend's additional gRPC Inference and Control services
-    on this port. Requires `VLLM_USE_RUST_FRONTEND=1 vllm serve`; HTTP remains on
-    `--port`. Binds on `--host`, or 127.0.0.1 with `--uds`. Cannot be combined
-    with the Python gRPC server's `--grpc` flag."""
+    on this port, which makes `vllm serve` choose the Rust frontend; not available
+    with `VLLM_USE_RUST_FRONTEND=0`. HTTP remains on `--port`. Binds on `--host`,
+    or 127.0.0.1 with `--uds`. Cannot be combined with the Python gRPC server's
+    `--grpc` flag."""
     data_parallel_supervisor_port: int = 9256
     """HTTP port for aggregated health endpoints in multi-port external LB
     mode."""
@@ -411,6 +418,11 @@ class FrontendArgs(BaseFrontendArgs):
     endpoint_plugin_stop_timeout: int = ENDPOINT_PLUGIN_STOP_TIMEOUT_DEFAULT
     """Total seconds the API server waits for all endpoint plugin `stop` hooks
     during shutdown. Must be positive."""
+    keep_alive_on_engine_death: bool = False
+    """If set, the API server keeps running (returning errors for new
+    requests) after the engine becomes permanently unhealthy, instead of
+    shutting down. Replaces the deprecated `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`
+    environment variable."""
 
     @classmethod
     def _customize_cli_kwargs(
@@ -442,6 +454,34 @@ class FrontendArgs(BaseFrontendArgs):
             del frontend_kwargs["disable_access_log_for_endpoints"]["nargs"]
 
         return frontend_kwargs
+
+
+def resolve_skip_model_name_validation(value: bool) -> bool:
+    """Resolve `--skip-model-name-validation`, including the deprecated env.
+
+    The env var still skips the validation when the flag is off.
+    """
+    if get_from_deprecated_env_if_set(
+        "VLLM_SKIP_MODEL_NAME_VALIDATION",
+        removal_version="v0.36.0",
+        field_name="--skip-model-name-validation",
+    ):
+        return value or envs.VLLM_SKIP_MODEL_NAME_VALIDATION
+    return value
+
+
+def resolve_keep_alive_on_engine_death(value: bool) -> bool:
+    """Resolve `--keep-alive-on-engine-death`, including the deprecated env.
+
+    The env var still enables keep-alive when the flag is off.
+    """
+    if get_from_deprecated_env_if_set(
+        "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
+        removal_version="v0.36.0",
+        field_name="--keep-alive-on-engine-death",
+    ):
+        return value or envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH
+    return value
 
 
 def resolve_default_chat_template_kwargs(
