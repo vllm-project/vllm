@@ -3706,6 +3706,8 @@ class VllmConfig:
                 "elastic EP scale-up skips warmup and reuses the profiled KV "
                 "cache size, so no measurement would size the cache"
             )
+        elif self.parallel_config.dcp_gather:
+            unsupported = "--dcp-gather allocates the KV cache from symmetric memory"
         elif KVCacheAccess.LEGACY_IPC in kv_cache_access:
             unsupported = (
                 "a KV connector (e.g. LMCacheMPConnector) shares the KV cache "

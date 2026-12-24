@@ -139,6 +139,7 @@ from vllm.v1.worker.extensible_kv_cache import (
 from vllm.v1.worker.gpu.generic_kvp import (
     generic_kvp_kv_cache_fraction,
     get_generic_kvp_size,
+    get_kv_cache_dcp_size,
     maybe_enter_generic_kvp_mode,
 )
 from vllm.v1.worker.iteration_timing import (
@@ -1059,7 +1060,7 @@ class Worker(WorkerBase):
         parallel_config = self.vllm_config.parallel_config
         if parallel_config.prefill_context_parallel_size > 1:
             pcp_rank = get_pcp_group().rank_in_group
-            if parallel_config.decode_context_parallel_size > 1:
+            if get_kv_cache_dcp_size(parallel_config) > 1:
                 tp_rank += pcp_rank * parallel_config.tensor_parallel_size
             elif pcp_rank > 0:
                 return None
@@ -1121,6 +1122,11 @@ class Worker(WorkerBase):
             if has_kv_transfer_group():
                 mem_pool_context = get_kv_transfer_group().get_mem_pool_context()
                 if mem_pool_context is not None:
+                    if get_generic_kvp_size() > 1:
+                        raise NotImplementedError(
+                            "DCP gather allocates the KV cache from symmetric "
+                            "memory and cannot use a KV connector's memory pool."
+                        )
                     allocation_context = mem_pool_context
 
         # Offload KV-init state, except on XPU, whose outermost pool would win.

@@ -111,6 +111,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     group_kernel_blocks,
 )
+from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp_rank, get_generic_kvp_size
 
 from .metrics import MooncakeStoreConnectorStats
 
@@ -1731,6 +1732,13 @@ class MooncakeStoreWorker:
         ) % self.pp_size
         self.dcp_size = get_dcp_group().world_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
+        # DCP gather: rank r stores page r of every scheduler block.
+        self.generic_kvp = get_generic_kvp_size() > 1
+        if self.generic_kvp:
+            self.dcp_size, self.dcp_rank = (
+                get_generic_kvp_size(),
+                get_generic_kvp_rank(),
+            )
         # Writer copies follow TP x PCP chunk order, not DCP rank order.
         self._tp_pcp_rank = self.tp_rank * self.pcp_size + self.pcp_rank
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
@@ -2388,6 +2396,18 @@ class MooncakeStoreWorker:
                     tuple((0, 0, rank) for rank in range(self.dcp_size))
                     if group.dcp_sharded
                     else ((0, 0, 0),)
+                )
+            if self.generic_kvp:
+                # DCP gather shards over consecutive ranks of PCP x TP, with TP
+                # innermost.
+                return tuple(
+                    (
+                        tp_rank,
+                        pcp_rank,
+                        (pcp_rank * self.tp_size + tp_rank) % self.dcp_size,
+                    )
+                    for pcp_rank in range(self.pcp_size)
+                    for tp_rank in range(self.tp_size)
                 )
             if self.dcp_size > 1:
                 # Match initialize_model_parallel: chunk TP x PCP, then sort.
