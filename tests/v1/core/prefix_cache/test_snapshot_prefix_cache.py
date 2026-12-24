@@ -358,6 +358,36 @@ def test_decoding_inside_a_block_commits_nothing(layout: str, monkeypatch):
         _step(scheduler)
 
 
+@pytest.mark.parametrize("layout", ["fa", "swa", "conv", "mamba+mtp"])
+def test_rejected_draft_is_never_reusable(layout: str):
+    """Draft `[7, 13]`, sample `[7, 29]`, around every offset of a block end."""
+    groups = (LAYOUTS | SPEC_LAYOUTS)[layout]
+    for prompt_len in range(28, 45):
+        scheduler = _scheduler(groups(), num_blocks=128, num_speculative_tokens=2)
+        request = _request(list(range(prompt_len)), max_tokens=40)
+        scheduler.add_request(request)
+        while scheduler.requests:
+            output = scheduler.schedule()
+            before = list(request.all_token_ids)
+            drafts = output.scheduled_spec_decode_tokens.get(request.request_id)
+            scheduler.update_from_output(
+                output,
+                ModelRunnerOutput(
+                    req_ids=[request.request_id],
+                    sampled_token_ids=[[7, 29] if drafts else [7]],
+                ),
+            )
+            if drafts:
+                assert _hit(scheduler, before + [7, 13] + [5] * 32) <= len(before) + 1
+            # The sampled 29 replaces the rejected 13, whose KV must not be reused.
+            hit = _hit(scheduler, list(request.all_token_ids) + [5] * 32)
+            assert hit <= request.num_computed_tokens < request.num_tokens
+            if scheduler.requests:
+                scheduler.update_draft_token_ids(
+                    DraftTokenIds([request.request_id], [[7, 13]])
+                )
+
+
 def _pop_uncached(scheduler: Scheduler) -> list:
     """Hand out every uncached free block, so the next pop needs a victim."""
     pool = scheduler.kv_cache_manager.block_pool
@@ -832,8 +862,6 @@ def test_turn_eviction_order(layout: str):
             labels[node] = f"{name}{turn + 1}"
     if layout == "mamba":
         expected = ["a1", "c1", "b", "a2", "a3", "c2", "c3"]
-    elif layout == "mamba":
-        expected = ["b", "a1", "a2", "a3", "c1", "c2", "c3"]
     else:
         expected = ["b", "a3", "a2", "a1", "c3", "c2", "c1"]
     assert _eviction_order(scheduler, labels) == expected
