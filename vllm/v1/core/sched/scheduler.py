@@ -1289,6 +1289,26 @@ class Scheduler(SchedulerInterface):
                             max_cache_hit_length
                         )
                         max_cache_hit_length = max(0, max_cache_hit_length - 1)
+                    if (
+                        self.prefix_replay_tokens
+                        and self.connector is not None
+                        and request.kv_transfer_params
+                        and request.kv_transfer_params.get("do_remote_prefill")
+                        and not request.skip_reading_external_kv
+                    ):
+                        # Keep the last replay window out of the local prefix hit
+                        # so the remote prefill transfer restores the un-cached
+                        # sliding-window KV groups instead of replaying locally.
+                        replay_window_cap = max(
+                            0,
+                            request.get_max_cache_hit_length()
+                            - self.prefix_replay_tokens,
+                        )
+                        max_cache_hit_length = (
+                            replay_window_cap
+                            if max_cache_hit_length is None
+                            else min(max_cache_hit_length, replay_window_cap)
+                        )
                     (
                         new_computed_blocks,
                         num_new_local_computed_tokens,
