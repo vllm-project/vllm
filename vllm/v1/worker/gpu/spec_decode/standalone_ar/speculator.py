@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 from typing import Any
 
 import torch
@@ -7,6 +8,7 @@ import torch.nn as nn
 
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, replace
+from vllm.config.cache import QUANTIZED_MAMBA_SSM_DTYPES
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.model_executor.model_loader import get_model
@@ -75,6 +77,12 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
     def attn_vllm_config(self) -> VllmConfig:
         if self.speculative_config.kv_cache_dtype is not None:
             return self._draft_vllm_config
+        if self.vllm_config.cache_config.use_replayssm:
+            config = copy.copy(self.vllm_config)
+            config.cache_config = copy.copy(config.cache_config)
+            config.cache_config.use_replayssm = False
+            config.cache_config.use_kda_recoverssm = False
+            return config
         return self.vllm_config
 
     def set_attn(
@@ -110,14 +118,28 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
     ) -> nn.Module:
         spec = self.speculative_config
         assert spec is not None
+        base_config = spec.apply_draft_overrides(self.vllm_config)
+        config_overrides: dict[str, Any] = {}
+        if base_config.cache_config.use_replayssm:
+            # Standalone drafters manage their own expanded prefill and decode
+            # steps outside the target's ReplaySSM tracker lifecycle.
+            cache_config = replace(base_config.cache_config, use_replayssm=False)
+            if cache_config.mamba_ssm_cache_dtype in QUANTIZED_MAMBA_SSM_DTYPES:
+                cache_config = replace(cache_config, mamba_ssm_cache_dtype="auto")
+                if base_config.mamba_config.enable_stochastic_rounding:
+                    config_overrides["mamba_config"] = replace(
+                        base_config.mamba_config, enable_stochastic_rounding=False
+                    )
+            config_overrides["cache_config"] = cache_config
         draft_vllm_config = replace(
-            spec.apply_draft_overrides(self.vllm_config),
+            base_config,
             model_config=self.draft_model_config,
             quant_config=None,
             parallel_config=replace(
                 spec.draft_parallel_config,
                 rank=self.vllm_config.parallel_config.rank,
             ),
+            **config_overrides,
         )
         draft_vllm_config.parallel_config.data_parallel_index = (
             self.vllm_config.parallel_config.data_parallel_index
