@@ -103,6 +103,9 @@ class MooncakeXferMetadata(
     # Per-request token counts assigned to this connector by D's scheduler.
     # Independent of layout caching; zero means a release-only notification.
     req_num_external_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
+    # P/D hidden-state handoff: the record layout both sides must agree on
+    # (`get_hidden_state_handoff_compat`, empty when off).
+    hidden_state_handoff: str = ""
 
     @property
     def worker_key(self) -> WorkerKey:

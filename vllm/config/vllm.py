@@ -2617,6 +2617,9 @@ class VllmConfig:
                 "that produces KV (kv_producer or kv_both)."
             )
         self._verify_aux_output_compatibility()
+        from vllm.v1.core.hidden_state_record import verify_hidden_state_handoff
+
+        verify_hidden_state_handoff(self)
 
         # Hybrid KV cache manager (HMA) runtime rules:
         # - Explicit enable (--enable-hybrid-kv-cache-manager): error if runtime

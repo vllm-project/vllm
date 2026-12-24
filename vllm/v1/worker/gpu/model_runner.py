@@ -141,9 +141,14 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.cudagraph_utils import (
     profile_cudagraph_memory as _profile_cudagraph_memory,
 )
-from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu.dp_utils import (
+    DPSyncState,
+    dispatch_cg_and_sync_dp,
+    drafter_dp_sync,
+)
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
+from vllm.v1.worker.gpu.hidden_state_handoff import HiddenStateHandoff
 from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -401,6 +406,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # KV Connector if configured.
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
+        # P/D hidden-state handoff, set up with the KV cache when enabled.
+        self.hidden_state_handoff: HiddenStateHandoff | None = None
 
         # For transferring state from execute_model to subsequent sample_tokens call.
         self.execute_model_state: ExecuteModelState | None = None
@@ -943,6 +950,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_caches_by_layer = kv_caches_dict
+            self.hidden_state_handoff = HiddenStateHandoff.create(self, kv_caches_dict)
             self.kv_connector = get_kv_connector(
                 self.vllm_config,
                 self.kv_cache_config,
@@ -984,6 +992,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
         allow_skip_drafts: bool = False,
+        hidden_state_record_req_ids: set[str] | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
@@ -1035,6 +1044,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         dummy_scheduler_output.num_scheduled_tokens = num_scheduled_tokens
         dummy_scheduler_output.num_spec_tokens_to_schedule = self.num_speculative_steps
         dummy_scheduler_output.skip_drafts = allow_skip_drafts
+        # A step whose rows all sample from P/D hidden-state records: the
+        # caller samples and drafts them after this forward.
+        dummy_scheduler_output.hidden_state_record_req_ids = hidden_state_record_req_ids
 
         # Disable any use of KVConnector for dummy runs.
         self.kv_connector.set_disabled(True)
@@ -1073,9 +1085,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Non-last PP ranks don't produce output for sampling.
         if not self.is_last_pp_rank:
             return None, None
+        if hidden_state_record_req_ids:
+            # The forward only; the caller takes over self.execute_model_state.
+            return None, None
 
         assert self.execute_model_state is not None
         input_batch = self.execute_model_state.input_batch
+        assert input_batch is not None
         attn_metadata = self.execute_model_state.attn_metadata
         slot_mappings_by_layer = self.execute_model_state.slot_mappings_by_layer
         hidden_states = self.execute_model_state.hidden_states
@@ -1117,6 +1133,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
                 )
+            dp_sync_state = drafter_dp_sync(
+                dp_sync_state,
+                input_batch.num_reqs,
+                input_batch.num_tokens_after_padding,
+                self.dp_size,
+                self.dp_rank,
+                self.parallel_config,
+            )
             with self.draft_context():
                 self.speculator.propose(
                     input_batch=input_batch,
@@ -1541,8 +1565,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_drafts_iter, dtype=np.int32, count=num_reqs
             )
             if self.adaptive_verification is not None:
+                extra_logits = 0
+                if self.hidden_state_handoff is not None:
+                    extra_logits = len(self.hidden_state_handoff.sample_only_req_ids)
                 num_toks = self.adaptive_verification.get_num_tokens(
-                    num_scheduled_tokens, num_draft_tokens_np, idx_mapping_np
+                    num_scheduled_tokens,
+                    num_draft_tokens_np,
+                    idx_mapping_np,
+                    num_extra_logits=extra_logits,
                 )
 
         prefill_runs_as_decode_np = None
@@ -1988,12 +2018,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for req_id, updates in scheduler_output.encoder_input_updates.items():
                     self.encoder_cache.update_encoder_inputs(req_id, updates)
             self.block_tables.apply_staged_writes()
+            if self.hidden_state_handoff is not None:
+                # Rows sampled from a P/D hidden-state record skip the forward.
+                scheduler_output = self.hidden_state_handoff.begin_step(
+                    scheduler_output
+                )
             if self.aux_output_connector is not None:
                 # Register this step before the GPU forward.
                 self.aux_output_connector.begin_step(
                     scheduler_output.aux_output_connector_metadata
                 )
             if scheduler_output.total_num_scheduled_tokens == 0:
+                hidden_state_handoff = self.hidden_state_handoff
+                if hidden_state_handoff and hidden_state_handoff.has_sample_only_reqs:
+                    # Every row samples from a P/D hidden-state record.
+                    state = hidden_state_handoff.skip_forward(scheduler_output)
+                    self.execute_model_state = state
+                    return None
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
                 output = self._merge_ec_connector_no_forward(
@@ -2049,6 +2090,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            drafter_batch_differs=self.hidden_state_handoff is not None
+            and self.hidden_state_handoff.drafter_batch_differs(scheduler_output),
         )
 
         if batch_desc.num_tokens == 0:
@@ -2395,6 +2438,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_spec_tokens_to_schedule=(
                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
             ),
+            has_structured_output_reqs=scheduler_output.has_structured_output_requests,
         )
 
         if not self.is_last_pp_rank:
@@ -2431,9 +2475,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ec_connector_output = self.execute_model_state.ec_connector_output
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        has_struct_output_reqs = self.execute_model_state.has_structured_output_reqs
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
+            assert input_batch is not None
             # Non-last PP rank: hidden_states is None because this rank produced
             # IntermediateTensors instead of final hidden states. Receive the
             # sampled tokens broadcast from the last rank and update local state.
@@ -2459,12 +2505,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return self.kv_connector.add_kv_checksums(output)
 
         # Last rank: sample tokens
-        assert hidden_states is not None
         draft_hidden_states = hidden_states
         if self.pcp_manager is not None:
+            assert hidden_states is not None
             hidden_states, aux_hidden_states, input_batch = (
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
+
+        fwd_batch = input_batch
+        if self.hidden_state_handoff is not None:
+            input_batch, hidden_states = self.hidden_state_handoff.prepare_sampling(
+                input_batch, hidden_states, aux_hidden_states, has_struct_output_reqs
+            )
+        assert input_batch is not None and hidden_states is not None
 
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
@@ -2571,18 +2624,45 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_propose(
                     input_batch, num_sampled, num_rejected, self.sampler
                 )
-            spec_hidden_states = get_drafter_hidden_states(
-                self.model, draft_hidden_states
+            hidden_state_handoff = self.hidden_state_handoff
+            if hidden_state_handoff and hidden_state_handoff.has_sample_only_reqs:
+                (
+                    draft_batch,
+                    spec_hidden_states,
+                    aux_hidden_states,
+                    attn_metadata,
+                    slot_mappings_by_layer,
+                    draft_num_rejected,
+                ) = hidden_state_handoff.prepare_drafting(
+                    fwd_batch,
+                    draft_hidden_states,
+                    aux_hidden_states,
+                    input_batch,
+                    num_rejected,
+                )
+            else:
+                draft_batch = input_batch
+                draft_num_rejected = num_rejected
+                spec_hidden_states = get_drafter_hidden_states(
+                    self.model, draft_hidden_states
+                )
+            dp_sync_state = drafter_dp_sync(
+                dp_sync_state,
+                draft_batch.num_reqs,
+                draft_batch.num_tokens_after_padding,
+                self.dp_size,
+                self.dp_rank,
+                self.parallel_config,
             )
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
-                    input_batch,
+                    draft_batch,
                     attn_metadata,
                     slot_mappings_by_layer,
                     spec_hidden_states,
                     aux_hidden_states,
                     num_sampled,
-                    num_rejected,
+                    draft_num_rejected,
                     self.req_states.last_sampled_tokens,
                     self.req_states.next_prefill_tokens,
                     self.sampler.sampling_states.draft_temperature.gpu,
@@ -2663,6 +2743,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return None
 
         input_batch = self.execute_model_state.input_batch
+        assert input_batch is not None
         hidden_states = self.execute_model_state.hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
         ec_connector_output = self.execute_model_state.ec_connector_output
@@ -2796,7 +2877,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
 
 class ExecuteModelState(NamedTuple):
-    input_batch: InputBatch
+    # None when no forward ran: every row samples from a hidden-state record.
+    input_batch: InputBatch | None
     attn_metadata: dict[str, Any] | None
     slot_mappings_by_layer: dict[str, torch.Tensor] | None
     hidden_states: torch.Tensor | None
@@ -2806,6 +2888,7 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     num_spec_tokens_to_schedule: int
+    has_structured_output_reqs: bool
 
 
 class BatchReqState(NamedTuple):

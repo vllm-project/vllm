@@ -44,6 +44,7 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
 )
+from vllm.v1.core.hidden_state_record import HiddenStateHandoffScheduler
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -366,6 +367,9 @@ class Scheduler(SchedulerInterface):
             f"Prefix replay windows should agree: {sorted(replay_windows)}"
         )
         self.prefix_replay_tokens = replay_windows.pop() if replay_windows else 0
+        self.hidden_state_handoff = HiddenStateHandoffScheduler.create(
+            vllm_config, kv_cache_config
+        )
         self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
         # The model runner skips drafting in steps where no scheduled request
         # can use the drafts. Only drafters with their own forward pass reserve
@@ -415,7 +419,10 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
         self.kv_checksum = KVChecksumScheduler.create(
-            self.vllm_config, self.kv_cache_manager, self.connector
+            self.vllm_config,
+            self.kv_cache_manager,
+            self.connector,
+            self.hidden_state_handoff,
         )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
@@ -991,7 +998,9 @@ class Scheduler(SchedulerInterface):
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_lookahead_tokens=max(
+                            self.num_lookahead_tokens, self._record_tail_tokens(request)
+                        ),
                     )
 
                     if new_blocks is not None:
@@ -1487,6 +1496,10 @@ class Scheduler(SchedulerInterface):
                     take_async_kv = False
                     continue
 
+                request_draft_slots = draft_slots
+                if request.sample_from_hidden_state_record:
+                    assert self.hidden_state_handoff is not None
+                    request_draft_slots += self.hidden_state_handoff.draft_slots
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
@@ -1499,7 +1512,11 @@ class Scheduler(SchedulerInterface):
                     # compute to a cadence-aligned step.
                     break
                 else:
-                    request_token_budget = min(token_budget, input_budget - draft_slots)
+                    request_token_budget = min(
+                        token_budget, input_budget - request_draft_slots
+                    )
+                    if request_token_budget <= 0:
+                        break
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         num_replay_tokens = self._mark_prefix_replay(
@@ -1521,6 +1538,7 @@ class Scheduler(SchedulerInterface):
                         and num_new_tokens == 1
                         and not prefill_scheduled
                         and (scheduled_running_reqs or num_computed_tokens > 0)
+                        and not request.sample_from_hidden_state_record
                     ):
                         padded_num_tokens = 1 + self.num_spec_tokens
                         # Pad only when there is room for the sampled token(s).
@@ -1553,8 +1571,10 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens = min(num_new_tokens, request_token_budget)
                     assert num_new_tokens > 0
 
-                    # Apply Mamba alignment before encoder caps.
-                    if self.need_mamba_block_aligned_split:
+                    # Apply Mamba alignment before encoder caps. Neither applies
+                    # to a step that samples from a P/D hidden-state record.
+                    sample_only = request.sample_from_hidden_state_record
+                    if self.need_mamba_block_aligned_split and not sample_only:
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
                             num_new_tokens,
@@ -1577,7 +1597,7 @@ class Scheduler(SchedulerInterface):
                             pad_spec_decode = False
 
                     # Schedule encoder inputs.
-                    if request.has_encoder_inputs:
+                    if request.has_encoder_inputs and not sample_only:
                         (
                             encoder_inputs_to_schedule,
                             num_new_tokens,
@@ -1631,6 +1651,10 @@ class Scheduler(SchedulerInterface):
                 limit_lookahead_tokens = load_kv_async and self.num_lookahead_tokens > 0
                 effective_lookahead_tokens = (
                     0 if limit_lookahead_tokens else self.num_lookahead_tokens
+                )
+                effective_lookahead_tokens = max(
+                    effective_lookahead_tokens,
+                    self._record_tail_tokens(request, load=load_kv_async),
                 )
 
                 # Determine if we need to allocate cross-attention blocks.
@@ -1814,7 +1838,7 @@ class Scheduler(SchedulerInterface):
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
-                input_budget -= num_new_tokens + draft_slots
+                input_budget -= num_new_tokens + request_draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
@@ -2153,6 +2177,11 @@ class Scheduler(SchedulerInterface):
             # Drop from the in-flight-prefill set once it's no longer prefilling.
             if not request.is_prefill_chunk:
                 self._inflight_prefills.discard(request)
+            if request.hidden_state_record_tokens:
+                assert self.hidden_state_handoff is not None
+                self.hidden_state_handoff.add_step(
+                    request, num_scheduled_token, scheduler_output
+                )
             # Safe before the step runs: a freed entry stays in the worker's
             # cache until a later step evicts it, and the worker runs steps
             # in order.
@@ -3528,6 +3557,9 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
+            if self.hidden_state_handoff is not None:
+                # Before the connector, which backs off only without a record.
+                self.hidden_state_handoff.add_request(request)
             if self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
                 self.connector.on_new_request(request)
@@ -4031,7 +4063,8 @@ class Scheduler(SchedulerInterface):
 
         block_ids = self.kv_cache_manager.get_block_ids_for_computed_tokens(
             request_id=request.request_id,
-            num_computed_tokens=request.num_computed_tokens,
+            num_computed_tokens=request.num_computed_tokens
+            + self._record_tail_tokens(request),
         )
         partial_tail_delay = False
         if finished_partial_tails:
@@ -4171,7 +4204,10 @@ class Scheduler(SchedulerInterface):
         # DSV41 SWA bounded replay recomputes the tail of a hit loaded without
         # its window, or of a failed load, which may have lost it; the replay
         # covers the last token. Otherwise a full prompt hit re-computes that
-        # token so the next one can be sampled.
+        # token so the next one can be sampled, unless the load carried the P/D
+        # hidden-state record: the last token is then still scheduled, but
+        # only as a sample-only step that takes its hidden state from the
+        # record and runs no forward pass.
         num_replay_tokens = self._mark_prefix_replay(
             request,
             request.num_computed_tokens,
@@ -4182,6 +4218,13 @@ class Scheduler(SchedulerInterface):
             request.num_computed_tokens -= num_replay_tokens
         elif request.num_computed_tokens == request.num_tokens:
             request.num_computed_tokens = request.num_tokens - 1
+            request.sample_from_hidden_state_record = (
+                not load_failed
+                and self.hidden_state_handoff is not None
+                and self.hidden_state_handoff.loaded(
+                    request, self.connector.get_loaded_kv_cache_group_ids(request)
+                )
+            )
         self.finished_recving_kv_req_ids.remove(request.request_id)
 
     def _can_start_waiting(self, request: Request) -> bool:
@@ -4196,6 +4239,12 @@ class Scheduler(SchedulerInterface):
             grammar = struct_output_req.grammar if struct_output_req else None
             return grammar is not None and not isinstance(grammar, Exception)
         return request.status != RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    def _record_tail_tokens(self, request: Request, load: bool = False) -> int:
+        """P/D hidden-state handoff: the record's slots past the prompt that an
+        allocation, a KV load (`load`) or P's hand-over covers."""
+        handoff = self.hidden_state_handoff
+        return handoff.tail(request, load) if handoff is not None else 0
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if

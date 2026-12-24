@@ -574,24 +574,30 @@ def test_budget_caps_at_one_rejection_sampler_chunk():
     manager._max_total_logits = 3  # 2 bonus logits + at most 1 draft
     manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), np.arange(2))
     assert manager._batch_budget is not None
-    _, _, draft_budget = manager._batch_budget
+    _, _, draft_budget, _ = manager._batch_budget
     assert draft_budget <= 1
 
 
 @pytest.mark.parametrize(
-    ("graph_tokens", "max_total_logits", "expected_budget"),
-    [(5, 16, 3), (8, 16, 4), (8, 3, 1)],
-    ids=["graph", "scheduled-drafts", "logits"],
+    ("graph_tokens", "max_total_logits", "num_extra_logits", "expected_budget"),
+    [(5, 16, 0, 3), (8, 16, 0, 4), (8, 3, 0, 1), (8, 4, 1, 1)],
+    ids=["graph", "scheduled-drafts", "logits", "extra-logits"],
 )
-def test_refill_draft_budget_limits(graph_tokens, max_total_logits, expected_budget):
-    """Refilling a DP-synced graph stops at the tightest of its three limits."""
+def test_refill_draft_budget_limits(
+    graph_tokens, max_total_logits, num_extra_logits, expected_budget
+):
+    """Refilling a DP-synced graph stops at the tightest of its three limits;
+    the logits limit leaves room for logits sampled outside the batch."""
     # Any draft is too expensive, so the initial budget is zero.
     manager = make_manager(
         np.full((2, 2), 0.9, dtype=np.float32), np.array([1.0] * 3 + [100.0] * 4)
     )
     manager._max_total_logits = max_total_logits
     num_tokens = manager.get_num_tokens(
-        np.array([3, 3]), np.array([2, 2]), np.arange(2)
+        np.array([3, 3]),
+        np.array([2, 2]),
+        np.arange(2),
+        num_extra_logits=num_extra_logits,
     )
     assert num_tokens == 2
 
@@ -628,7 +634,7 @@ def test_zero_budget_rebuilds_cpu_cu_num_logits():
     drafts = np.array([2, 2, 0], dtype=np.int32)
     manager.get_num_tokens(scheduled, drafts, np.arange(3))
     assert manager._batch_budget is not None
-    _, _, draft_budget = manager._batch_budget
+    _, _, draft_budget, _ = manager._batch_budget
     assert draft_budget == 0
 
     scheduled_cu_num_logits = np.array([0, 3, 6, 7], dtype=np.int32)

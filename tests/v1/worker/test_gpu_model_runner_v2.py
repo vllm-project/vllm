@@ -58,6 +58,7 @@ def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bo
     runner = Mock(
         lora_config=None,
         aux_output_connector=None,
+        hidden_state_handoff=None,
         encoder_cache=None,
         pcp_manager=None,
         is_encoder_decoder=False,
@@ -217,6 +218,7 @@ def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
         ec_connector_output=None,
         cudagraph_stats=None,
         num_spec_tokens_to_schedule=0,
+        has_structured_output_reqs=False,
     )
 
     runner.sample_tokens(None)

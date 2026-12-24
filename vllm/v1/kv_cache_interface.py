@@ -1007,6 +1007,12 @@ class KVCacheConfig:
     """Whether newly allocated attention blocks must be zeroed before use,
     resolved by planning across every pipeline stage."""
 
+    hidden_state_record_layers: tuple[tuple[str, int], ...] = ()
+    """P/D hidden-state handoff: the target model's layers holding the record
+    (the carrier group's, on the prefiller's last pipeline stage), each with the
+    bytes one head of one token slot holds; resolved by planning, empty when the
+    handoff is off (see `vllm.v1.core.hidden_state_record`)."""
+
     def stage_groups(self, layers: Container[str]) -> list[KVCacheGroup]:
         """The whole model's kv cache groups, each holding only those of its
         layers in `layers` (a pipeline stage's)."""

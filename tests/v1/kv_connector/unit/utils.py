@@ -209,6 +209,7 @@ def create_vllm_config(
     kv_connector: str = "NixlConnector",
     kv_connector_module_path: str | None = None,
     kv_role: str = "kv_consumer",
+    kv_buffer_device: str | None = None,
     disable_hybrid_kv_cache_manager: bool | None = None,
     num_speculative_tokens: int | None = None,
 ) -> VllmConfig:
@@ -244,6 +245,7 @@ def create_vllm_config(
         enable_permute_local_kv=enable_permute_local_kv,
         kv_connector_extra_config=kv_connector_extra_config or {},
         kv_load_failure_policy=kv_load_failure_policy,
+        **({"kv_buffer_device": kv_buffer_device} if kv_buffer_device else {}),
     )
     attention_config = AttentionConfig(backend=attention_backend)
     speculative_config = (

@@ -222,6 +222,15 @@ class KVTransferConfig:
         segment must then be backed by one physical allocation."""
         return self.kv_cache_access().needs_single_chunk()
 
+    @property
+    def hidden_state_handoff(self) -> bool:
+        """P/D: the prefiller computes the whole prompt and hands the decoder
+        the last prompt position's hidden state with the KV cache, instead of
+        the decoder recomputing the last prompt token. Enabled by
+        `kv_connector_extra_config={"hidden_state_handoff": true}` on both the
+        prefiller and the decoder."""
+        return bool(self.get_from_extra_config("hidden_state_handoff", False))
+
     def has_connector(self, connector_name: str) -> bool:
         """Whether `connector_name` is configured, directly or in MultiConnector."""
         nixl_pull_names = ("NixlConnector", "NixlPullConnector")

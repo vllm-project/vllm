@@ -699,7 +699,9 @@ class KVChecksumWorker:
                 batch = batches[group_id]
                 batch.segments.append((req_id, start, len(block_ids)))
                 batch.block_ids.extend(block_ids)
-                batch.num_tokens.append(blocks.num_tokens)
+                batch.num_tokens.append(
+                    blocks.num_tokens + blocks.tail_tokens.get(group_id, 0)
+                )
         if not batches:
             return
         groups = [

@@ -224,6 +224,13 @@ class Request:
         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0
+        # P/D hidden-state handoff: the token slots past the prompt holding the
+        # request's record, which the prefiller writes and the decoder loads
+        # with the prompt's KV (0: none), set by the scheduler on arrival.
+        self.hidden_state_record_tokens = 0
+        # The remote load delivered every prompt token plus the record, so the
+        # next step samples from it instead of computing the last prompt token.
+        self.sample_from_hidden_state_record = False
 
         # The number of NaNs in logits. A value greater than 0
         # indicates that the output is corrupted

@@ -98,6 +98,10 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.network_utils import make_zmq_path
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.core.hidden_state_record import (
+    describe_hidden_state_handoff_mismatch,
+    get_hidden_state_handoff_compat,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -1189,6 +1193,10 @@ class NixlBaseConnectorWorker:
                     got_metadata_time - start_time,
                 )
 
+                if self.enforce_compat_hash:
+                    self._check_hidden_state_handoff_compat(
+                        handshake_payload.hidden_state_handoff
+                    )
                 # Check compatibility hash BEFORE decoding agent metadata
                 assert self.compat_hash is not None
                 if (
@@ -1749,7 +1757,16 @@ class NixlBaseConnectorWorker:
         self.xfer_handshake_metadata = NixlHandshakePayload(
             compatibility_hash=self.compat_hash,
             agent_metadata_bytes=encoder.encode(agent_metadata),
+            hidden_state_handoff=get_hidden_state_handoff_compat(
+                self.vllm_config, self.kv_cache_config
+            ),
         )
+
+    def _check_hidden_state_handoff_compat(self, remote: str) -> None:
+        """Both sides must agree on the P/D hidden-state record layout."""
+        local = get_hidden_state_handoff_compat(self.vllm_config, self.kv_cache_config)
+        if msg := describe_hidden_state_handoff_mismatch(local, remote):
+            raise RuntimeError(f"NIXL handshake: {msg}")
 
     def unregister_kv_caches(self) -> None:
         if self._kv_unregistered or not self._registered_descs:

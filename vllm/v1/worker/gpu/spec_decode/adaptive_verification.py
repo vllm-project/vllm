@@ -319,16 +319,24 @@ def fill_undrafted(
 
 
 class AdmittedDraftCounts:
-    """Per-request admitted draft counts, in flight to the host."""
+    """Per-request admitted draft counts, in flight to the host, then
+    `num_appended` requests that verify no drafts."""
 
-    def __init__(self, cpu: torch.Tensor, event: torch.Event):
+    def __init__(self, cpu: torch.Tensor, event: torch.Event, num_appended: int = 0):
         self._cpu = cpu
         self._event = event
+        self._num_appended = num_appended
+
+    def append(self, num_reqs: int) -> "AdmittedDraftCounts":
+        """These counts, then `num_reqs` more requests that verify no drafts."""
+        return AdmittedDraftCounts(
+            self._cpu, self._event, self._num_appended + num_reqs
+        )
 
     def wait(self) -> np.ndarray:
         with gpu_sync_allowed():
             self._event.synchronize()
-        return self._cpu.numpy()
+        return np.pad(self._cpu.numpy(), (0, self._num_appended))
 
 
 class AdaptiveVerificationManager:
@@ -357,7 +365,9 @@ class AdaptiveVerificationManager:
         self.kv_cost_ms_per_token = 0.0
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
-        self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
+        # Scheduled drafts, non-draft tokens, the chosen draft budget and the
+        # largest one the batch's logits allow.
+        self._batch_budget: tuple[np.ndarray, np.ndarray, int, int] | None = None
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
         self._confidence_probs = torch.empty(
@@ -588,11 +598,14 @@ class AdaptiveVerificationManager:
         scheduled_tokens: np.ndarray,
         scheduled_drafts: np.ndarray,
         slots: np.ndarray,
+        num_extra_logits: int = 0,
     ) -> int:
         """Token count once the draft budget is trimmed to fit.
 
         Stashes the chosen budget in `_batch_budget` for the compaction and
-        reallocation that follow in the same batch order.
+        reallocation that follow in the same batch order. `num_extra_logits`
+        are logits sampled alongside this batch but outside it (P/D
+        hidden-state handoff rows), which must fit the same verification chunk.
         """
         assert self.cost_tables is not None
         num_reqs = scheduled_tokens.shape[0]
@@ -609,9 +622,10 @@ class AdaptiveVerificationManager:
         valid = steps[None, :] < scheduled_drafts[:, None]
         scores = np.sort(survival_probability[valid])[::-1]
         num_non_draft_tokens_total = int(num_non_draft_tokens.sum())
+        used_logits = num_reqs * self.num_bonus_tokens + num_extra_logits
         max_draft_budget = min(
             int(scheduled_drafts.sum()),
-            max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
+            max(0, self._max_total_logits - used_logits),
         )
         scores = scores[:max_draft_budget]
         draft_cost_ms, verify_cost_ms = self.cost_tables
@@ -648,7 +662,12 @@ class AdaptiveVerificationManager:
         draft_budget, self._draft_stop_threshold = get_tp_group().broadcast_object(
             (draft_budget, draft_stop_threshold), src=0
         )
-        self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
+        self._batch_budget = (
+            scheduled_drafts,
+            num_non_draft_tokens,
+            draft_budget,
+            max_draft_budget,
+        )
         return num_non_draft_tokens_total + draft_budget
 
     def refill_draft_budget(
@@ -670,15 +689,11 @@ class AdaptiveVerificationManager:
             or num_tokens >= batch_desc.num_tokens
         ):
             return num_tokens
-        drafts, non_drafts, budget = batch_budget
+        drafts, non_drafts, budget, max_budget = batch_budget
         num_non_draft_tokens = int(non_drafts.sum())
-        budget_limit = min(
-            int(drafts.sum()),
-            self._max_total_logits - len(drafts) * self.num_bonus_tokens,
-            batch_desc.num_tokens - num_non_draft_tokens,
-        )
+        budget_limit = min(max_budget, batch_desc.num_tokens - num_non_draft_tokens)
         if budget_limit > budget:
-            self._batch_budget = (drafts, non_drafts, budget_limit)
+            self._batch_budget = (drafts, non_drafts, budget_limit, max_budget)
             budget = budget_limit
         return num_non_draft_tokens + budget
 
@@ -696,7 +711,7 @@ class AdaptiveVerificationManager:
         """
         batch_budget = self._batch_budget
         assert batch_budget is not None
-        _, _, draft_budget = batch_budget
+        _, _, draft_budget, _ = batch_budget
         num_drafts = int(num_draft_tokens_per_req.sum())
         if draft_budget == num_drafts:
             return num_scheduled_tokens, cu_num_logits_np
@@ -730,7 +745,7 @@ class AdaptiveVerificationManager:
         """
         batch_budget, self._batch_budget = self._batch_budget, None
         assert batch_budget is not None
-        scheduled_drafts, num_non_draft_tokens, draft_budget = batch_budget
+        scheduled_drafts, num_non_draft_tokens, draft_budget, _ = batch_budget
         num_reqs = idx_mapping.shape[0]
         num_tokens = int(num_non_draft_tokens.sum()) + draft_budget
         if self._early_exit is not None:
