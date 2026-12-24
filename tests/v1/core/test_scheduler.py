@@ -2485,36 +2485,51 @@ def test_reserve_running_prefills_by_priority(
 
 
 def test_reserve_running_prefills_leaves_async_loads_unchanged():
-    """The flag changes no async KV load decision: neither a new load's admission
-    nor the promotion of a load whose KV has arrived, which holds its blocks."""
+    """The flag changes no async KV load decision: neither a new load's admission,
+    beside a running prefill or a parked load, nor the promotion of a load whose
+    KV has arrived, which holds its blocks."""
 
     def load_statuses(reserve: bool) -> list[RequestStatus]:
         scheduler = create_scheduler(
-            max_num_batched_tokens=64,
+            max_num_batched_tokens=96,
             long_prefill_token_threshold=32,
-            num_blocks=21,
+            num_blocks=27,
             use_kv_connector=mock_kv(matched_tokens=32, is_async=True),
             scheduler_reserve_running_prefills=reserve,
         )
         params = SamplingParams(max_tokens=2, skip_reading_prefix_cache=True)
-        [local] = create_requests(1, 192, req_ids=["local"], sampling_params=params)
+        [local] = create_requests(1, 256, req_ids=["local"], sampling_params=params)
+        [late] = create_requests(1, 64, req_ids=["late"], sampling_params=params)
         [load] = create_requests(1, num_tokens=160, req_ids=["load"])
+        [second_load] = create_requests(1, num_tokens=64, req_ids=["second_load"])
         scheduler.add_request(local)
         _step(scheduler)
         scheduler.add_request(load)
         _step(scheduler)
         started = load.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         statuses = [load.status]
+        scheduler.add_request(late)
+        scheduler.add_request(second_load)
         # The worker reports the KV as received only for a load it started.
         _step(scheduler, {"load"} if started else None)
-        statuses.append(load.status)
+        statuses += [load.status, second_load.status]
         _step(scheduler)
         return statuses + [load.status]
 
-    # When the load arrives, 14 blocks are free and the local prefill still needs
-    # 6: the load's 10 blocks fit in the 14, not in the other 8. When it is
-    # promoted, 8 are free, it needs 8 more, and the local prefill 2 more.
-    assert load_statuses(reserve=True) == load_statuses(reserve=False)
+    # When the load arrives, 18 blocks are free and the local prefill still needs
+    # 8: the load's 10 blocks fit beside those 8, not beside 16. While it is
+    # parked, a late local prompt starts and 12 blocks are free: the second
+    # load's 4 blocks fit beside the 8 that the two running prefills still need,
+    # not beside the parked load's 8 as well. When the load is promoted, 8 are
+    # free, it needs 8 more, and the local prefill 4 more.
+    statuses = load_statuses(reserve=False)
+    assert statuses == [
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING,
+        RequestStatus.RUNNING,
+    ]
+    assert load_statuses(reserve=True) == statuses
 
 
 @pytest.mark.parametrize(("num_blocks", "admitted"), [(81, True), (71, False)])
