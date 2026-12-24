@@ -116,7 +116,7 @@ variants:
       # 8x H200 (1128 GB) leaves about 38 GiB/GPU for KV after the
       # 754B MXFP8 weights and multimodal activations, about 300K BF16-KV
       # tokens (1.53x a 192K request). Cap the 1M default at 192K and keep
-      # BF16 KV (fp8 KV selects the SM100-only FLASHINFER_MLA_SPARSE backend).
+      # BF16 KV (the guide covers the FP8 KV trade-off).
       h200:
         extra_args:
           - "--max-model-len"
@@ -401,10 +401,25 @@ guide: |
   1,215 tok/s (50.8 ms). Both reach 98.5% on the first 200 GSM8K questions.
 
   Both H200 configurations keep the BF16 KV cache and cap `--max-model-len` at 196,608
-  tokens. Do not set `--kv-cache-dtype fp8` on H200: an explicit FP8 KV dtype selects
-  the SM100-only `FLASHINFER_MLA_SPARSE` attention backend. FlashInfer autotuning is
-  disabled to keep startup short; CUDA graphs still capture normally, so do not add
-  `--enforce-eager` unless debugging.
+  tokens. FlashInfer autotuning is disabled to keep startup short; CUDA graphs still
+  capture normally, so do not add `--enforce-eager` unless debugging.
+
+  **FP8 KV cache on H200.** Add `--attention-backend FLASHMLA_SPARSE --kv-cache-dtype
+  fp8_ds_mla` to store the KV cache in FP8. Name the backend: `--kv-cache-dtype fp8`
+  alone selects the SM100-only `FLASHINFER_MLA_SPARSE` backend and fails at startup. With
+  the FP8 checkpoint on 8× H200, FP8 KV trades prefill speed for capacity:
+
+  | | BF16 KV (default) | FP8 KV |
+  |---|---|---|
+  | KV cache | 335K tokens (1.70x 192K) | 568K tokens (2.89x 192K) |
+  | 1K/1K median TPOT, 1 / 8 requests | 17.0 / 23.0 ms | 14.2 / 20.9 ms |
+  | 1K/1K output throughput, 64 requests | 1,386 tok/s | 1,197 tok/s |
+  | Mean TTFT, 1K input at 8 / 64 requests | 0.70 / 1.75 s | 1.21 / 3.76 s |
+  | 8K-input output throughput, 8 requests | 175 tok/s | 137 tok/s |
+  | GSM8K (200) / 173K-token needle | 98.5% / 3 of 3 | 98.0% / 3 of 3 |
+
+  Use FP8 KV for long contexts, many concurrent long requests, or latency-bound
+  low-concurrency decode. Keep BF16 KV for prefill-heavy or high-throughput serving.
 
   ## Reasoning modes
 
