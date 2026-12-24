@@ -626,8 +626,11 @@ mod tests {
             source: Some(pb::media_item::Source::DataUri(uri.clone())),
             ..Default::default()
         };
+        let RawMedia::Unexpanded(parts) = from_proto(vec![media], None).unwrap().raw else {
+            panic!("a raw data URI should be unexpanded");
+        };
         assert!(matches!(
-            &from_proto(vec![media], None).unwrap().raw[..],
+            parts.as_slice(),
             [MediaContentPart::ImageUrl { url, .. }] if **url == uri
         ));
     }
