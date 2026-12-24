@@ -15,6 +15,18 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 
+@triton.jit
+def _round_to_tf32(x):
+    return tl.inline_asm_elementwise(
+        "cvt.rna.tf32.f32 $0, $1;",
+        constraints="=r,f",
+        args=[x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
 @triton.heuristics(
     {
         "HAS_STATE_BATCH_INDICES": lambda args: (
@@ -218,6 +230,7 @@ def _replayssm_output_only_kernel(
     FL_DSTATE_TILE: tl.constexpr,
     FL_NDS: tl.constexpr,
     DOT_INPUT_PRECISION: tl.constexpr,
+    USE_TF32X2: tl.constexpr,
     USE_RS_ROUNDING: tl.constexpr,
     PHILOX_ROUNDS: tl.constexpr,
     # heuristic-computed
@@ -419,16 +432,26 @@ def _replayssm_output_only_kernel(
             )
             # Preserve the scaled B residual when updating an FP32 checkpoint.
             B_scaled = B_all_dot.to(tl.float32) * scale_dot[:, None]
-            B_hi = B_scaled.to(x_ptr.dtype.element_ty)
-            if (
+            if USE_TF32X2:
+                # BF16 X is exactly representable in TF32. Only scaled B needs
+                # the second dot, seeded into the FP32 accumulator first.
+                B_hi = _round_to_tf32(B_scaled)
+                B_lo = _round_to_tf32(B_scaled - B_hi)
+                x_fp32 = x_all_ty.to(tl.float32)
+                residual = tl.dot(x_fp32, B_lo, input_precision="tf32")
+                delta_state = tl.dot(x_fp32, B_hi, residual, input_precision="tf32")
+            elif (
                 x_ptr.dtype.element_ty == tl.bfloat16
                 and state_ptr.dtype.element_ty == tl.float32
             ):
+                B_hi = B_scaled.to(tl.bfloat16)
                 B_lo = (B_scaled - B_hi.to(tl.float32)).to(tl.bfloat16)
                 delta_state = tl.dot(x_all_ty, B_hi, tl.dot(x_all_ty, B_lo))
             else:
                 delta_state = tl.dot(
-                    x_all_ty, B_hi, input_precision=DOT_INPUT_PRECISION
+                    x_all_ty,
+                    B_scaled.to(x_ptr.dtype.element_ty),
+                    input_precision=DOT_INPUT_PRECISION,
                 )
             state_ptrs = (
                 state_ptr
@@ -581,8 +604,13 @@ def selective_state_update_replayssm_output_only(
 
     block_size_k_cache = max(1, triton.next_power_of_2(max_cache_len))
     block_size_k_dot = max(16, block_size_k_cache)
+    use_tf32x2 = (
+        current_platform.is_cuda()
+        and x.dtype == torch.bfloat16
+        and state.dtype == torch.float32
+    )
     block_size_m, num_warps, nf_tile, fl_tile, num_stages = get_replayssm_config(
-        "mamba2_output_only", dstate=dstate, L=max_cache_len
+        "mamba2_output_only", dstate=dstate, L=max_cache_len, use_tf32x2=use_tf32x2
     )
     bs_dstate = triton.next_power_of_2(dstate)
     nf_dstate_tile = max(16, min(nf_tile, bs_dstate))
@@ -717,6 +745,7 @@ def selective_state_update_replayssm_output_only(
             fl_dstate_tile,
             fl_nds,
             dot_input_precision,
+            use_tf32x2,
             enable_stochastic_rounding,
             cache_philox_rounds,
             num_warps=num_warps,
