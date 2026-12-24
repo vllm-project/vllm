@@ -497,9 +497,11 @@ def _event(scheduler: Scheduler, req: Request, event: str) -> list:
         pool.release_cache_held(cache.evict(1))
     elif event == "cover_loses_state":
         # The block enters every window from the third snapshot on.
+        assert nodes[2].state is not None
         scheduler.kv_cache_manager.evict_blocks({nodes[2].state[0][2].block_id})
     elif event == "replace_window_block":
         # Only the leaf, which holds its parent's window, holds its last block.
+        assert nodes[-1].state is not None
         block = nodes[-1].state[0][-1]
         pool.touch([block])
         (copy,) = pool.get_new_blocks(1)
@@ -517,6 +519,7 @@ def _event(scheduler: Scheduler, req: Request, event: str) -> list:
     elif event == "nothing_frees":
         # Only shared blocks stay idle: the fallback reads the covered windows.
         leaf = nodes[-1]
+        assert leaf.state is not None
         busy = [*(b for group in leaf.blocks for b in group), leaf.state[0][-1]]
         pool.touch(busy)
         released = cache.evict(2)

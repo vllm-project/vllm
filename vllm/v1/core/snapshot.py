@@ -148,7 +148,9 @@ class Snapshot:
     ) -> list[KVCacheBlock] | None:
         if gid not in layout.state_groups:
             return self.blocks[gid]
-        return self.state and self.state[[*layout.state_groups].index(gid)]
+        if self.state is None:
+            return None
+        return self.state[[*layout.state_groups].index(gid)]
 
     def chain(self) -> list["Snapshot"]:
         nodes: list[Snapshot] = []
