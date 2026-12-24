@@ -262,6 +262,44 @@ def test_abort_during_kv_transfer():
     assert_scheduler_empty(scheduler)
 
 
+@pytest.mark.parametrize("kv_connector", ["NixlConnector", "NixlPushConnector"])
+def test_blocks_held_for_remote_reads_are_reported(kv_connector):
+    """The producer reports what its finished requests hold until their KV is
+    sent. The prefix blocks that two of them share count once."""
+    vllm_config = create_vllm_config(kv_connector=kv_connector, kv_role="kv_producer")
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    requests = [
+        create_request(
+            request_id=i,
+            block_size=block_size,
+            num_tokens=3 * block_size,
+            common_prefix_len=2 * block_size,
+            do_remote_decode=True,
+        )
+        for i in (1, 2)
+    ]
+    for request in requests:
+        # Push mode pairs P and D by it.
+        request.kv_transfer_params["transfer_id"] = request.request_id
+        scheduler.add_request(request)
+
+    def step(reqs, finished_sending=None):
+        """Run one step; return the pinned (requests, blocks) it reports."""
+        outputs = scheduler.update_from_output(
+            scheduler.schedule(),
+            create_model_runner_output(reqs, finished_sending=finished_sending),
+        )
+        stats = outputs[0].scheduler_stats.kv_connector_stats
+        return stats and (stats["pinned_requests"], stats["pinned_blocks"])
+
+    assert step(requests) == ([2], [4])
+    assert step([]) is None  # nothing changed
+    assert step([], {requests[0].request_id}) == ([1], [3])
+    assert step([], {requests[1].request_id}) == ([0], [0])
+    assert_scheduler_empty(scheduler)
+
+
 def test_pending_kv_transfers_until_send_finishes():
     """Workers are told to poll while finished requests' blocks await a send."""
     vllm_config = create_vllm_config()

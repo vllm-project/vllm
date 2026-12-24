@@ -867,6 +867,7 @@ def make_nixl_scheduler(
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.scheduler import (
         NixlConnectorScheduler,
     )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import PinnedBlocks
 
     sched = object.__new__(NixlConnectorScheduler)
     sched._has_mamba = has_mamba
@@ -900,6 +901,7 @@ def make_nixl_scheduler(
         # Fields touched by build_connector_meta / request_finished:
         sched._reqs_need_recv = {}
         sched._reqs_need_send = {}
+        sched._pinned_blocks = PinnedBlocks()
         sched._reqs_in_batch = set()
         sched._reqs_not_processed = set()
         sched._reqs_need_save = {}
@@ -933,12 +935,14 @@ def make_nixl_push_scheduler(
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
         NixlPushConnectorScheduler,
     )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import PinnedBlocks
 
     sched = object.__new__(NixlPushConnectorScheduler)
 
     # Base scheduler fields (shared with pull / heartbeat path).
     sched._reqs_need_recv = {}
     sched._reqs_need_send = {}
+    sched._pinned_blocks = PinnedBlocks()
     sched._reqs_in_batch = set()
     sched._reqs_not_processed = set()
     sched._reqs_need_save = {}

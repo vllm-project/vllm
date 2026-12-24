@@ -2140,10 +2140,8 @@ def test_kv_connector_stats_failure_grouping():
     assert reduced["Num declined expired reads"] == 1
 
 
-def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
-    """vllm:nixl_num_failed_transfers counts handshake and notification
-    failures too, while vllm:nixl_num_kv_expired_reqs stays a separate
-    counter."""
+def _make_nixl_prom_metrics():
+    """Return NixlPromMetrics on a registry of its own, and a reader for it."""
     from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
@@ -2177,6 +2175,21 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
         per_engine_labelvalues={0: ["engine-0"]},
     )
 
+    def metric_value(name: str) -> float:
+        for metric in registry.collect():
+            for sample in metric.samples:
+                if sample.name == name:
+                    return sample.value
+        raise AssertionError(f"metric {name} not found in registry")
+
+    return prom, metric_value
+
+
+def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
+    """vllm:nixl_num_failed_transfers counts handshake and notification
+    failures too, while vllm:nixl_num_kv_expired_reqs stays a separate
+    counter."""
+    prom, counter_value = _make_nixl_prom_metrics()
     stats = NixlKVConnectorStats()
     stats.record_failed_transfer()
     stats.record_failed_handshake()
@@ -2186,17 +2199,36 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
     stats.record_declined_expired_read()
     prom.observe(stats.data, engine_idx=0)
 
-    def counter_value(name: str) -> float:
-        for metric in registry.collect():
-            for sample in metric.samples:
-                if sample.name == name:
-                    return sample.value
-        raise AssertionError(f"metric {name} not found in registry")
-
     assert counter_value("vllm:nixl_num_failed_transfers_total") == 3.0
     assert counter_value("vllm:nixl_num_kv_expired_reqs_total") == 1.0
     assert counter_value("vllm:nixl_num_notifications_after_expiry_total") == 1.0
     assert counter_value("vllm:nixl_num_declined_expired_reads_total") == 1.0
+
+
+def test_nixl_pinned_gauges_hold_the_last_snapshot():
+    prom, gauge_value = _make_nixl_prom_metrics()
+
+    def gauges() -> tuple[float, float]:
+        return (
+            gauge_value("vllm:nixl_pinned_requests"),
+            gauge_value("vllm:nixl_pinned_blocks"),
+        )
+
+    stats = NixlKVConnectorStats()
+    stats.set_pinned(num_requests=5, num_blocks=40)
+    newer = NixlKVConnectorStats()
+    newer.set_pinned(num_requests=2, num_blocks=16)
+    stats.aggregate(newer)
+    prom.observe(stats.data, engine_idx=0)
+    assert gauges() == (2.0, 16.0)
+    # The interval log reports events, not gauges.
+    assert stats.reduce() == {}
+
+    # Steps that report no snapshot, like a worker's, leave the gauges as is.
+    events = NixlKVConnectorStats()
+    events.record_failed_transfer()
+    prom.observe(events.data, engine_idx=0)
+    assert gauges() == (2.0, 16.0)
 
 
 @patch(

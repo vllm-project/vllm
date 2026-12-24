@@ -300,6 +300,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             self._reqs_need_send[request.request_id] = (
                 time.perf_counter() + self._kv_lease_duration
             )
+            self._pinned_blocks.add(request.request_id, block_ids)
 
             block_ids = self.get_exchange_clipped_blocks(block_ids)
             remote_num_tokens = request.num_computed_tokens
