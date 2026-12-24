@@ -167,20 +167,22 @@ def _observed_rows(worker):
         "use_shardq",
         "kv_cache_dtype",
         "residual_sp_min_tokens",
+        "hisparse",
     ),
     [
-        (None, False, None, None, True, "fp8_ds_mla", 1024),
-        ("fp8", False, None, None, True, "fp8_ds_mla", 1024),
-        (None, True, None, None, True, "fp8_ds_mla", 1024),
-        (None, False, "ngram", None, True, "fp8_ds_mla", 1024),
-        (None, False, "mtp", None, True, "fp8_ds_mla", 1024),
-        (None, False, "mtp", "FULL_AND_PIECEWISE", True, "fp8_ds_mla", 1024),
-        (None, False, None, None, False, "auto", 1024),
-        ("fp8", False, None, None, False, "fp8_ds_mla", 1024),
-        (None, False, "mtp", "FULL_AND_PIECEWISE", False, "fp8_ds_mla", 1024),
-        (None, False, "mtp", "FULL", False, "fp8_ds_mla", 1024),
-        (None, False, None, None, True, "fp8_ds_mla", 512),
-        (None, False, None, None, True, "fp8_ds_mla", 0),
+        (None, False, None, None, True, "fp8_ds_mla", 1024, False),
+        ("fp8", False, None, None, True, "fp8_ds_mla", 1024, False),
+        (None, True, None, None, True, "fp8_ds_mla", 1024, False),
+        (None, False, "ngram", None, True, "fp8_ds_mla", 1024, False),
+        (None, False, "mtp", None, True, "fp8_ds_mla", 1024, False),
+        (None, False, "mtp", "FULL_AND_PIECEWISE", True, "fp8_ds_mla", 1024, False),
+        (None, False, None, None, False, "auto", 1024, False),
+        ("fp8", False, None, None, False, "fp8_ds_mla", 1024, False),
+        (None, False, "mtp", "FULL_AND_PIECEWISE", False, "fp8_ds_mla", 1024, False),
+        (None, False, "mtp", "FULL", False, "fp8_ds_mla", 1024, False),
+        (None, False, None, None, True, "fp8_ds_mla", 512, False),
+        (None, False, None, None, True, "fp8_ds_mla", 0, False),
+        (None, False, "mtp", None, True, "fp8_ds_mla", 1024, True),
     ],
     ids=[
         "bf16",
@@ -195,6 +197,7 @@ def _observed_rows(worker):
         "mtp-cudagraph-full-fallback",
         "bf16-custom-sp-threshold",
         "bf16-no-sp",
+        "hisparse-mtp",
     ],
 )
 def test_shardq_keeps_tp_weights_and_projects_local_rows(
@@ -210,6 +213,7 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
     use_shardq,
     kv_cache_dtype,
     residual_sp_min_tokens,
+    hisparse,
 ):
     """Preserve TP generation across the SP threshold, with or without ShardQ."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -275,6 +279,7 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
                 "sparse_mla_shard_q_min_tokens": shardq_min_tokens
                 if use_shardq
                 else 2048,
+                "hisparse_config": {"auto_total_host_mem_gib": 1} if hisparse else None,
             },
             gpu_memory_utilization=0.1,
             # A fixed KV cache keeps the test's memory the same on any GPU size.

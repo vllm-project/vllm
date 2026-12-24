@@ -225,7 +225,6 @@ class DeepseekV32Model(torch.nn.Module):
             prefix=f"{prefix}.layers",
         )
         speculative_config = vllm_config.speculative_config
-        attention_config = vllm_config.attention_config
         self.residual_sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
         # Preserve LoRA's global row mapping and auxiliary-state layouts.
         self.use_residual_sequence_parallel = (
@@ -235,7 +234,6 @@ class DeepseekV32Model(torch.nn.Module):
             and parallel_config.prefill_context_parallel_size == 1
             and parallel_config.decode_context_parallel_size == 1
             and vllm_config.lora_config is None
-            and attention_config.hisparse_config is None
             and (
                 speculative_config is None
                 or not speculative_config.uses_aux_hidden_states
