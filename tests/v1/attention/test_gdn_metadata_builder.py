@@ -791,9 +791,17 @@ def test_plan_flashinfer_checkpoints_writes_only_used_states():
     assert rows == [0, 0, 0, 1]
 
 
+def _set_batch_invariant(monkeypatch, value: bool):
+    # `envs` resolves its variables lazily, so patch the module dict: undoing
+    # it then leaves no stale attribute behind.
+    from vllm.v1.attention.backends import gdn_attn
+
+    monkeypatch.setitem(vars(gdn_attn.envs), "VLLM_BATCH_INVARIANT", value)
+
+
 def _cp_builder(monkeypatch, major, num_sms, heads):
-    """A builder on a faked device."""
-    from vllm.platforms.interface import DeviceCapability
+    """A builder on a faked device whose arch has a loaded FlashInfer CP kernel
+    if FlashInfer has one for it."""
     from vllm.v1.attention.backends import gdn_attn
 
     monkeypatch.setattr(
@@ -801,14 +809,11 @@ def _cp_builder(monkeypatch, major, num_sms, heads):
         "num_compute_units",
         lambda device_id=None: num_sms,
     )
-    monkeypatch.setattr(
-        gdn_attn.current_platform,
-        "get_device_capability",
-        lambda device_id=None: DeviceCapability(major, 0),
-    )
+    _set_batch_invariant(monkeypatch, False)
     builder = object.__new__(GDNAttentionMetadataBuilder)
     builder.device = torch.device("cuda", 0)
     builder._flashinfer_heads_per_rank = heads
+    builder._flashinfer_cp_available = major in gdn_attn._FLASHINFER_GDN_CP_KERNELS
     return builder
 
 
@@ -850,14 +855,98 @@ def test_builder_drops_slots_only_where_cp_runs(
 def test_builder_keeps_slots_under_batch_invariance(monkeypatch):
     """The layer skips CP under batch invariance, so dropping slots for it
     would only cost the dense checkpoint writes."""
-    from vllm.v1.attention.backends import gdn_attn
-
     builder = _cp_builder(monkeypatch, *_RTX_5090, 16)
-    monkeypatch.setattr(gdn_attn.envs, "VLLM_BATCH_INVARIANT", False)
     assert builder._flashinfer_takes_cp(8192, 1, 1)
 
-    monkeypatch.setattr(gdn_attn.envs, "VLLM_BATCH_INVARIANT", True)
+    _set_batch_invariant(monkeypatch, True)
     assert not builder._flashinfer_takes_cp(8192, 1, 1)
+
+
+def test_builder_keeps_slots_when_cp_kernel_is_unavailable(monkeypatch):
+    """FlashInfer's heuristic picks CP here, but without the arch's CP kernel
+    it falls back to the non-CP route, which needs the slots."""
+    builder = _cp_builder(monkeypatch, *_RTX_5090, 16)
+    builder._flashinfer_cp_available = False
+    assert not builder._flashinfer_takes_cp(8192, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("major", "loaded", "available"),
+    [
+        (12, True, True),
+        (12, False, False),  # the kernel failed to load
+        (9, True, True),
+        (10, True, True),
+        (8, True, False),  # SM80 also decides CP by sequence length
+    ],
+)
+def test_flashinfer_gdn_cp_kernel_available(monkeypatch, major, loaded, available):
+    gdn_prefill = pytest.importorskip("flashinfer.gdn_prefill")
+    from vllm.v1.attention.backends import gdn_attn
+
+    for kernel in gdn_attn._FLASHINFER_GDN_CP_KERNELS.values():
+        # Fails if FlashInfer renames a kernel.
+        assert hasattr(gdn_prefill, kernel)
+        monkeypatch.setattr(gdn_prefill, kernel, object() if loaded else None)
+    assert gdn_attn.flashinfer_gdn_cp_kernel_available(major) is available
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize(
+    ("device", "kernel_loaded", "cp_available"),
+    [
+        (torch.device("cuda", 0), True, True),
+        (torch.device("cuda", 0), False, False),
+        (torch.device("cuda"), True, False),
+    ],
+    ids=["indexed", "kernel-missing", "no-index"],
+)
+def test_builder_init_reads_heads_and_cp_kernel(
+    monkeypatch, device, kernel_loaded, cp_available
+):
+    """The real constructor reads the SSM state's heads and asks for the
+    device's CP kernel, and keeps slots without a device index."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
+    from vllm.v1.attention.backends import gdn_attn
+
+    monkeypatch.setattr(
+        qwen_gdn_linear_attn,
+        "_resolve_gdn_prefill_backend",
+        lambda vllm_config: (None, "flashinfer"),
+    )
+    monkeypatch.setattr(
+        gdn_attn.current_platform,
+        "get_device_capability",
+        lambda device_id=0: SimpleNamespace(major=12),
+    )
+    monkeypatch.setattr(
+        gdn_attn,
+        "flashinfer_gdn_cp_kernel_available",
+        lambda major: kernel_loaded and major == 12,
+    )
+    block_size = 64
+    vllm_config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
+    )
+    vllm_config.cache_config.enable_prefix_caching = True
+    vllm_config.cache_config.prefix_match_unit = block_size
+    register_mamba_layers(vllm_config, ["layer.0"], block_size)
+    builder = GDNAttentionMetadataBuilder(
+        kv_cache_spec=MambaSpec(
+            block_size=block_size,
+            shapes=((16, 64), (8, 128, 128)),
+            dtypes=(torch.float16, torch.float32),
+        ),
+        layer_names=["layer.0"],
+        vllm_config=vllm_config,
+        device=device,
+    )
+
+    assert builder.plan_flashinfer_checkpoints
+    assert builder._flashinfer_heads_per_rank == 8
+    assert builder._flashinfer_cp_available is cp_available
 
 
 def test_dense_flashinfer_checkpoint_rows_index_every_emitted_state():

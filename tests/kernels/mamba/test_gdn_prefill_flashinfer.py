@@ -74,13 +74,15 @@ def test_flashinfer_gdn_prefill_passes_cu_seqlens_through(monkeypatch):
     reason="FlashInfer GDN prefill checkpoints need SM8.x, SM90, SM100 or SM120.",
 )
 @pytest.mark.parametrize(
-    ("offsets", "query_lens"),
+    ("offsets", "query_lens", "use_slots"),
     [
-        ([0, 128, 0, 192], [200, 50, 300]),  # 2 of 7 states used: slots
-        ([0, 128, 0, 128], [200, 50, 200]),  # all used: no slots
+        # 2 of 7 states used: slots, or all 7 written densely.
+        ([0, 128, 0, 192], [200, 50, 300], True),
+        ([0, 128, 0, 192], [200, 50, 300], False),
+        ([0, 128, 0, 128], [200, 50, 200], False),  # all used: no slots
     ],
+    ids=["slots", "dense", "all-used"],
 )
-@pytest.mark.parametrize("use_slots", [True, False])
 @pytest.mark.parametrize("use_cp", [True, False])
 @pytest.mark.parametrize("ssm_dtype", [torch.float32, torch.bfloat16])
 def test_flashinfer_checkpoints_export_the_state_at_each_offset(
@@ -144,6 +146,11 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(
         slots = None
     if slots is not None and use_cp:
         pytest.skip("FlashInfer takes checkpoint slots on the non-CP route only.")
+    if (
+        current_platform.is_device_capability_family(100)
+        and current_platform.get_cuda_runtime_major() < 13
+    ):
+        pytest.skip("FlashInfer's GDN prefill on SM100 needs CUDA 13.")
     # NaN, so a missing write fails.
     num_rows = 2 if slots is not None else cu_starts[-1]
     state_checkpoints = torch.full(

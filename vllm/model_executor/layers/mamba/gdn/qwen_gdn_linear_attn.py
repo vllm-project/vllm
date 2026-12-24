@@ -3071,6 +3071,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self._checkpoint_buffer_spec
             )
             state_checkpoints = state_checkpoints[: plan.num_checkpoints]
+            # FlashInfer writes `num_checkpoints` states and does not check the
+            # buffer's size.
+            assert state_checkpoints.shape[0] == plan.num_checkpoints
         core_out, _ = fi_chunk_gated_delta_rule(
             q=q,
             k=k,

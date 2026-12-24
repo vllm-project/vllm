@@ -108,8 +108,8 @@ def flashinfer_gdn_prefill_takes_cp(
     """Whether the GDN layer allows FlashInfer to try its CP prefill route for
     a batch without checkpoint slots.
 
-    It pays off only for a few long sequences: FlashInfer takes it with fewer
-    (sequence, head) tiles than SMs on every GPU. Whether it runs depends on
+    It pays off only for a few long sequences: FlashInfer takes it only with
+    several times fewer (sequence, head) tiles than SMs. Whether it runs depends on
     what shares the step, so batch invariance skips it. The metadata builder
     drops slots, which force the other route, only when this holds.
     """
@@ -120,13 +120,37 @@ def flashinfer_gdn_prefill_takes_cp(
     )
 
 
-# Archs where FlashInfer's `use_cp="auto"` decides by work per SM alone. SM80
-# also requires a long sequence, and SM110 is left out.
-_FLASHINFER_GDN_CP_ARCHS = (9, 10, 12)
+# Per arch where FlashInfer's `use_cp="auto"` decides by work per SM alone, its
+# CP kernel. SM80 also requires a long sequence, and SM110 is left out.
+_FLASHINFER_GDN_CP_KERNELS = {
+    9: "cp_delta_rule_dsl_sm90",
+    10: "cp_delta_rule_dsl_sm100",
+    12: "cp_delta_rule_dsl_sm120",
+}
 # FlashInfer's `use_cp="auto"` picks CP when `k * work < SMs`, with `k` per
-# device and at most 4 (SM100/103). `4 * work < SMs` holds only where every
-# device picks it.
+# device and at most 4 (SM100/103, FlashInfer 0.7.7). `4 * work < SMs` holds
+# only where every device picks it. Recheck when FlashInfer changes this.
 _FLASHINFER_GDN_CP_MAX_WORK_FACTOR = 4
+
+
+def flashinfer_gdn_cp_kernel_available(arch_major: int) -> bool:
+    """Whether FlashInfer can run its GDN CP prefill kernel on this arch.
+
+    Where it cannot, e.g. the CuTe DSL kernel failed to import, `use_cp="auto"`
+    falls back to the non-CP route, which then needs the slots. The SM100
+    kernel's CUDA 13 requirement is already met: vLLM picks the FlashInfer GDN
+    backend there only on CUDA 13. On any error, e.g. if FlashInfer renames the
+    kernel, this is False, which keeps slots (#69401).
+    """
+    kernel = _FLASHINFER_GDN_CP_KERNELS.get(arch_major)
+    if kernel is None:
+        return False
+    try:
+        from flashinfer import gdn_prefill
+
+        return getattr(gdn_prefill, kernel, None) is not None
+    except Exception:
+        return False
 
 
 def dense_flashinfer_checkpoint_rows(
@@ -324,6 +348,19 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         # rank, `(v_heads, head_v_dim, head_k_dim)`. 0 (unknown) keeps slots.
         shapes = kv_cache_spec.shapes
         self._flashinfer_heads_per_rank = shapes[1][0] if len(shapes) > 1 else 0
+        # Whether FlashInfer can run its CP route here at all. Without a device
+        # index, e.g. a bare `torch.device("cuda")`, slots stay.
+        self._flashinfer_cp_available = False
+        if (
+            self.plan_flashinfer_checkpoints
+            and device.type == "cuda"
+            and device.index is not None
+        ):
+            capability = current_platform.get_device_capability(device.index)
+            self._flashinfer_cp_available = (
+                capability is not None
+                and flashinfer_gdn_cp_kernel_available(capability.major)
+            )
 
         if self.speculative_config:
             assert self.speculative_config.num_speculative_tokens is not None
@@ -491,18 +528,16 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
     def _flashinfer_takes_cp(
         self, num_prefill_tokens: int, num_prefills: int, num_prefill_rows: int
     ) -> bool:
-        """Whether this step would run FlashInfer's CP route without slots: the
-        layer allows it, and FlashInfer's `use_cp="auto"` picks it on any
-        device. FlashInfer counts every prefill row, zero-length ones included.
+        """Whether this step would run FlashInfer's CP route without slots: its
+        CP kernel can run here, the layer allows it, and FlashInfer's
+        `use_cp="auto"` picks it on any device. FlashInfer counts every prefill
+        row, zero-length ones included.
 
         Checkpoint slots force the non-CP route. Where CP would run, writing
         every emitted state is cheaper than giving it up.
         """
         heads = self._flashinfer_heads_per_rank
-        if self.device.type != "cuda" or heads <= 0:
-            return False
-        capability = current_platform.get_device_capability(self.device.index)
-        if capability is None or capability.major not in _FLASHINFER_GDN_CP_ARCHS:
+        if not self._flashinfer_cp_available or heads <= 0:
             return False
         return flashinfer_gdn_prefill_takes_cp(
             num_prefill_tokens, num_prefills, heads, self.device
