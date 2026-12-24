@@ -611,6 +611,7 @@ def test_non_hybrid_model_skips_hybrid_block_size_alignment(monkeypatch):
         block_size=16,
         user_specified_block_size=True,
         kv_cache_dtype_skip_layers=None,
+        sliding_window_cache_dtype=None,
     )
     vllm_config = SimpleNamespace(
         cache_config=cache_config,
