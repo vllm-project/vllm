@@ -149,6 +149,7 @@ tonic-build = "0.14.6"
 tonic-health = "0.14.6"
 tonic-prost = "0.14.6"
 tonic-prost-build = "0.14.6"
+tonic-types = "0.14.6"
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.6.8", features = [
     "cors",
