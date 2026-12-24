@@ -34,12 +34,16 @@ DEFAULT_ALL2ALL_BACKEND = "allgather_reducescatter"
 
 def _send_scale_command(
     server: RemoteOpenAIServer, new_dp_size: int, **options: str
-) -> requests.Response:
-    return requests.post(
-        server.url_for("scale_elastic_ep"),
-        json={"new_data_parallel_size": new_dp_size, **options},
-        timeout=300,
-    )
+) -> bool:
+    url = server.url_for("scale_elastic_ep")
+    payload = {"new_data_parallel_size": new_dp_size, **options}
+    headers = {"Content-Type": "application/json"}
+
+    try:
+        response = requests.post(url, json=payload, headers=headers, timeout=300)
+        return response.status_code == 200
+    except requests.exceptions.RequestException:
+        return False
 
 
 def _traffic_loop(
@@ -117,8 +121,7 @@ def _scale_with_traffic(
         try:
             ready.wait(timeout=120)
             start_time = time.perf_counter()
-            response = _send_scale_command(server, new_dp_size)
-            assert response.status_code == 200, response.text
+            assert _send_scale_command(server, new_dp_size)
             scale_seconds = time.perf_counter() - start_time
             finished.set()
             probe_result, *results = [future.result(timeout=120) for future in futures]
@@ -294,14 +297,18 @@ def test_elastic_ep_scaling(
                 (target_dp_size, "unknown"),
                 (initial_dp_size, "restore"),
             ]:
-                invalid = _send_scale_command(
-                    server, size, expert_reshuffle_policy=policy
+                invalid = requests.post(
+                    server.url_for("scale_elastic_ep"),
+                    json={
+                        "new_data_parallel_size": size,
+                        "expert_reshuffle_policy": policy,
+                    },
+                    timeout=300,
                 )
                 assert invalid.status_code == 400, invalid.text
-            response = _send_scale_command(
+            assert _send_scale_command(
                 server, target_dp_size, expert_reshuffle_policy="restore"
             )
-            assert response.status_code == 200, response.text
             restored_accuracy = _run_gsm8k_eval(server, "After restore")
             assert restored_accuracy >= initial_accuracy - ACCURACY_TOL
 
