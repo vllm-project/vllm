@@ -605,43 +605,6 @@ if hasattr(torch.ops._C, "awq_gemm"):
 
 
 # gptq
-def gptq_gemm(
-    a: torch.Tensor,
-    b_q_weight: torch.Tensor,
-    b_gptq_qzeros: torch.Tensor,
-    b_gptq_scales: torch.Tensor,
-    use_exllama: bool,
-    use_v2_format: bool,
-    bit: int,
-) -> torch.Tensor:
-    return torch.ops._C.gptq_gemm(
-        a,
-        b_q_weight,
-        b_gptq_qzeros,
-        b_gptq_scales,
-        use_exllama,
-        use_v2_format,
-        bit,
-    )
-
-
-if hasattr(torch.ops._C, "gptq_gemm"):
-
-    @register_fake("_C::gptq_gemm")
-    def _gptq_gemm_fake(
-        a: torch.Tensor,
-        b_q_weight: torch.Tensor,
-        b_gptq_qzeros: torch.Tensor,
-        b_gptq_scales: torch.Tensor,
-        use_exllama: bool,
-        use_v2_format: bool,
-        bit: int,
-    ) -> torch.Tensor:
-        return torch.empty(
-            (a.size(0), b_q_weight.size(1)), dtype=a.dtype, device=a.device
-        )
-
-
 def gptq_shuffle(q_weight: torch.Tensor, bit: int) -> None:
     torch.ops._C.gptq_shuffle(q_weight, bit)
 
@@ -747,6 +710,38 @@ def moe_w4a8_decode_rdna3(
         w2,
         w2_scale,
         w2_zp,
+    )
+
+
+def moe_q4_wmma_gemm_rdna3(
+    a: torch.Tensor,
+    c: torch.Tensor,
+    w: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor,
+    topk_weights: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    a_div: int,
+    output_topk: int,
+    block_size_m: int,
+    use_v2_format: bool,
+) -> None:
+    torch.ops._rocm_C.moe_q4_wmma_gemm_rdna3(
+        a,
+        c,
+        w,
+        scales,
+        qzeros,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        a_div,
+        output_topk,
+        block_size_m,
+        use_v2_format,
     )
 
 
@@ -2088,6 +2083,57 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
         return torch.empty((a.size(0), b_q.size(0)), dtype=a.dtype, device=a.device)
 
 
+def wvSplitK_int8(
+    weight: torch.Tensor,
+    activation: torch.Tensor,
+    scale: torch.Tensor,
+    cu_count: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.wvSplitK_int8(weight, activation, scale, bias, cu_count)
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitK_int8"):
+
+    @register_fake("_rocm_C::wvSplitK_int8")
+    def _wvSplitK_int8_fake(
+        in_a: torch.Tensor,
+        in_b: torch.Tensor,
+        in_scale: torch.Tensor,
+        in_bias: torch.Tensor | None,
+        CuCount: int,
+    ) -> torch.Tensor:
+        return torch.empty(
+            (in_b.size(0), in_a.size(0)), dtype=in_b.dtype, device=in_b.device
+        )
+
+
+def fused_moe_wvSplitK_int4_gemm(
+    a: torch.Tensor,
+    w: torch.Tensor,
+    scales: torch.Tensor,
+    c: torch.Tensor,
+    expert_ids: torch.Tensor,
+    block_size_m: int,
+    cu_count: int,
+    group_size: int,
+    sorted_token_ids: torch.Tensor | None = None,
+    top_k: int = 1,
+) -> None:
+    torch.ops._rocm_C.fused_moe_wvSplitK_int4_gemm(
+        a,
+        w,
+        scales,
+        c,
+        expert_ids,
+        sorted_token_ids,
+        block_size_m,
+        top_k,
+        cu_count,
+        group_size,
+    )
+
+
 def wvSplitKrc(
     a: torch.Tensor, b: torch.Tensor, cu_count: int, bias: torch.Tensor = None
 ) -> torch.Tensor:
@@ -2327,16 +2373,16 @@ def fp32_router_gemm(
     return output
 
 
-def hy_v4_ihc_boundary_supported(hc_mult: int, hidden_size: int) -> bool:
+def ihc_boundary_supported(hc_mult: int, hidden_size: int) -> bool:
     return (
         hc_mult == 4
         and hidden_size % 64 == 0
         and hidden_size <= 8192
-        and hasattr(torch.ops._C, "hy_v4_ihc_boundary")
+        and hasattr(torch.ops._C, "ihc_boundary")
     )
 
 
-def hy_v4_ihc_boundary(
+def ihc_boundary(
     residual: torch.Tensor,
     x: torch.Tensor | None,
     post: torch.Tensor | None,
@@ -2350,13 +2396,14 @@ def hy_v4_ihc_boundary(
     variance_eps: float,
     round_before_norm: bool = False,
     fp8_out: bool = False,
+    post_eps: float | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     tuple[torch.Tensor, torch.Tensor] | None,
 ]:
-    """HY V4 iHC boundary: optional post step, then pre and RMSNorm.
+    """IHC boundary: optional post step, then pre and RMSNorm.
 
     Returns `(residual, hidden_states, post_gates, hidden_fp8)`. With `x`
     and `post` the residual is a new tensor holding `post * x + residual`;
@@ -2365,9 +2412,10 @@ def hy_v4_ihc_boundary(
     kernel, unless `round_before_norm` rounds it to BF16 first, as the
     unfused path does. With `fp8_out`, `hidden_fp8` equals
     `per_token_group_quant_fp8_packed_for_deepgemm(hidden_states, 128)`;
-    otherwise it is None.
+    otherwise it is None. The post gates add `post_eps`, which defaults to
+    `hc_eps`.
     """
-    hidden, post_out, residual_out, q, s = torch.ops._C.hy_v4_ihc_boundary(
+    hidden, post_out, residual_out, q, s = torch.ops._C.ihc_boundary(
         residual,
         x,
         post,
@@ -2377,6 +2425,7 @@ def hy_v4_ihc_boundary(
         norm_weight,
         magnitude,
         hc_eps,
+        hc_eps if post_eps is None else post_eps,
         rms_eps,
         variance_eps,
         round_before_norm,
@@ -2545,7 +2594,7 @@ def grouped_topk(
     )
 
 
-if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "grouped_topk"):
+if hasattr(torch.ops._moe_C, "grouped_topk"):
 
     @register_fake("_moe_C::grouped_topk")
     def _grouped_topk_fake(
@@ -2622,7 +2671,7 @@ def moe_wna16_marlin_gemm(
     )
 
 
-if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "moe_wna16_marlin_gemm"):
+if hasattr(torch.ops._moe_C, "moe_wna16_marlin_gemm"):
 
     @register_fake("_moe_C::moe_wna16_marlin_gemm")
     def moe_wna16_marlin_gemm_fake(
@@ -2781,9 +2830,12 @@ def fused_muse_spark_qknorm_rope_kv_insert(
     v_scale: torch.Tensor | None = None,
     q_fp8_out: torch.Tensor | None = None,
     q_scale: torch.Tensor | None = None,
+    q_weight: torch.Tensor | None = None,
+    k_weight: torch.Tensor | None = None,
 ) -> None:
-    """In-place weightless QK RMSNorm + GPT-J RoPE, optionally writing k/v to cache.
+    """In-place QK RMSNorm + GPT-J RoPE, optionally writing k/v to cache.
 
+    The norm is weightless unless fp32 `q_weight` and `k_weight` are given.
     When `kv_cache` is given, the caller must skip the attention layer's own KV write.
     With `q_fp8_out`, write scaled E4M3 Q there instead of rewriting Q in `qkv`.
     """
@@ -2804,6 +2856,8 @@ def fused_muse_spark_qknorm_rope_kv_insert(
         v_scale,
         q_fp8_out,
         q_scale,
+        q_weight,
+        k_weight,
     )
 
 
@@ -3275,8 +3329,10 @@ def cp_gather_and_upconvert_nvfp4_kv_cache(
     workspace_starts: torch.Tensor,
     batch_size: int,
     seq_starts: torch.Tensor | None = None,
+    kv_cache_dtype: str = "nvfp4_ds_mla",
+    scale: torch.Tensor | None = None,
 ) -> None:
-    """Gather and upconvert an nvfp4_ds_mla KV cache to a BF16 workspace.
+    """Gather and upconvert an NVFP4 MLA KV cache to a BF16 workspace.
 
     Args:
         src_cache: NVFP4 KV cache [num_blocks, block_size, 352] (uint8)
@@ -3286,6 +3342,12 @@ def cp_gather_and_upconvert_nvfp4_kv_cache(
         batch_size: Number of requests
         seq_starts: Per-request token offset into the context to start
             reading from [num_reqs]; None reads from the first token.
+        kv_cache_dtype: "nvfp4_ds_mla", or "nvfp4" for the dense-MLA cache
+            (same bytes per token, plain-order block scales).
+        scale: For "nvfp4", the per-tensor (global) KV scale [1], i.e. the
+            layer's k_scale: the cache stores x / scale, with a computed E4M3
+            scale per 16 values. It comes from the checkpoint, or is 1.0 when
+            the checkpoint has none. Unused for nvfp4_ds_mla.
 
     """
     torch.ops._C_cache_ops.cp_gather_and_upconvert_nvfp4_kv_cache(
@@ -3295,6 +3357,8 @@ def cp_gather_and_upconvert_nvfp4_kv_cache(
         workspace_starts,
         batch_size,
         seq_starts,
+        kv_cache_dtype,
+        scale,
     )
 
 

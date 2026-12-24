@@ -125,6 +125,8 @@ def _make_consumer_worker(inbox: _Inbox) -> MoRIIOConnectorWorker:
     )
     worker._unmatched_write_failures = OrderedDict()
     worker._failed_read_block_ids_to_zero = set()
+    worker._failed_sync_recving = set()
+    worker._wait_for_decode_alloc = False
     # Absent on main, where the reproducer runs too.
     timer = getattr(moriio_connector, "_WriteRecvTimerWorker", None)
     if timer is not None:

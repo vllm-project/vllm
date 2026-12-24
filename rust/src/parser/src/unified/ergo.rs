@@ -21,7 +21,8 @@
 //! even after a thinking-off prompt closed it; output grammars still exclude
 //! it there. Any other framing token the current channel does not expect stays
 //! text of that channel, except inside a call, where it makes the call
-//! malformed.
+//! malformed, and except `<ctrl2>` in content, which closes reasoning the
+//! model kept there and is dropped.
 //!
 //! A call body is one JSON object, `{"name":..,"arguments":{..}}`. The name is
 //! emitted as soon as its string closes, and the `arguments` object streams
@@ -45,7 +46,10 @@ use winnow::prelude::*;
 use winnow::stream::{Partial, Stream};
 use winnow::token::{literal, rest};
 
-use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, marker_token};
+use super::{
+    Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput,
+    marker_token,
+};
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel};
 use crate::tool::{Tool, ToolCallDelta};
 use crate::utils::{
@@ -206,7 +210,7 @@ impl ErgoUnifiedParser {
     ) {
         match event {
             ErgoEvent::Reasoning => output.push_reasoning(piece),
-            ErgoEvent::Text => output.push_text(piece.text),
+            ErgoEvent::Text => output.push_text(piece),
             // Framing tokens and call syntax are drained and dropped.
             ErgoEvent::ReasoningStart => self.mode = ErgoMode::Reasoning,
             ErgoEvent::ReasoningEnd | ErgoEvent::CallEnd => self.mode = ErgoMode::Content,
@@ -245,21 +249,18 @@ impl ErgoUnifiedParser {
         }
     }
 
-    fn reset_state(&mut self) -> String {
+    fn reset_state(&mut self) -> DecodedText {
         self.mode = ErgoMode::default();
         self.call_count = 0;
-        self.buffer.take().text
+        self.buffer.take()
+    }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
     }
 }
 
 impl UnifiedParser for ErgoUnifiedParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Self::new(tools, tokenizer).map(|parser| Box::new(parser) as Box<dyn UnifiedParser>)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.reset_state();
         // Only the thinking generation prompt ends with an open reasoning block.
@@ -305,7 +306,7 @@ impl UnifiedParser for ErgoUnifiedParser {
         let mut output = UnifiedParserOutput::default();
         match self.mode {
             ErgoMode::Reasoning => output.push_reasoning(self.buffer.take()),
-            ErgoMode::Content => output.push_text(self.buffer.take().text),
+            ErgoMode::Content => output.push_text(self.buffer.take()),
             ErgoMode::Call(_) => {
                 return Err(UnifiedParserError::IncompleteToolCall { parser: "Ergo" });
             }
@@ -315,7 +316,7 @@ impl UnifiedParser for ErgoUnifiedParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.reset_state()
     }
 }
@@ -355,6 +356,7 @@ fn parse_content_event(input: &mut ErgoInput<'_>) -> ModalResult<ErgoEvent> {
     alt((
         markers.function_start.value(ErgoEvent::CallStart),
         markers.reasoning_start.value(ErgoEvent::ReasoningStart),
+        markers.reasoning_end.value(ErgoEvent::ReasoningEnd),
         turn_end_event,
         safe_text_event,
     ))
@@ -383,7 +385,7 @@ fn safe_reasoning_event(input: &mut ErgoInput<'_>) -> ModalResult<ErgoEvent> {
     .map(|_| ErgoEvent::Reasoning)
 }
 
-/// Parse safe text before the next call, reasoning block, or the turn end.
+/// Parse safe text before the next call, reasoning marker, or the turn end.
 fn safe_text_event(input: &mut ErgoInput<'_>) -> ModalResult<ErgoEvent> {
     let markers = input.markers();
     safe_text_len_mul(
@@ -391,6 +393,7 @@ fn safe_text_event(input: &mut ErgoInput<'_>) -> ModalResult<ErgoEvent> {
         &[
             &markers.function_start,
             &markers.reasoning_start,
+            &markers.reasoning_end,
             &markers.interaction_end,
             &markers.eos,
         ],

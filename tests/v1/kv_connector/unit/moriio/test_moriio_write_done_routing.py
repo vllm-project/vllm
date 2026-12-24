@@ -38,6 +38,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import
     MoRIIOConnector,
     MoRIIOConnectorScheduler,
     MoRIIOConnectorWorker,
+    _prefill_waits_for_decode_alloc,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
     MoRIIOWrapper,
@@ -685,6 +686,7 @@ def test_write_scheduler_waits_for_worker_ack_past_defer_deadline():
     scheduler = SimpleNamespace(
         is_producer=True,
         mode=MoRIIOMode.WRITE,
+        _wait_for_decode_alloc=False,
         _defer_timeout=60.0,
         _deferred_send_deadlines={"req-1": (time.monotonic() - 1.0, "tA")},
         _pending_sent_acks={},
@@ -702,6 +704,50 @@ def test_write_scheduler_waits_for_worker_ack_past_defer_deadline():
     assert scheduler._deferred_send_deadlines == {}
 
 
+@pytest.mark.parametrize("wait_for_decode_alloc", [False, True])
+def test_write_producer_admits_request_after_decode_blocks(wait_for_decode_alloc):
+    wrapper = _real_wrapper()
+    if wait_for_decode_alloc:
+        wrapper.new_allocated_transfer_ids = []
+    worker = SimpleNamespace(
+        _wait_for_decode_alloc=wait_for_decode_alloc,
+        moriio_wrapper=wrapper,
+        _failed_read_block_ids_to_zero=set(),
+    )
+    scheduler = SimpleNamespace(
+        is_producer=True,
+        mode=MoRIIOMode.WRITE,
+        _wait_for_decode_alloc=wait_for_decode_alloc,
+        _allocated_transfer_ids=set(),
+        _finished_transfer_ids=OrderedDict(),
+        _admission_deadlines={},
+        _defer_timeout=60.0,
+        _deferred_send_deadlines={},
+        _pending_sent_acks={},
+    )
+    request = SimpleNamespace(
+        kv_transfer_params={"do_remote_decode": True, "transfer_id": "tA"}
+    )
+    expected = (None, False) if wait_for_decode_alloc else (0, False)
+    assert (
+        MoRIIOConnectorScheduler.get_num_new_matched_tokens(scheduler, request, 0)
+        == expected
+    )
+
+    with patch.object(moriio_engine, "get_role", return_value=ROLE.PRODUCER):
+        wrapper._handle_structured_message(
+            {"type": "remote_blocks", "transfer_id": "tA", "block_notify_list": [1]}
+        )
+    meta = MoRIIOConnectorWorker.build_connector_worker_meta(worker)
+    assert wrapper.new_allocated_transfer_ids == ([] if wait_for_decode_alloc else None)
+    output = SimpleNamespace(finished_sending=set(), kv_connector_worker_meta=meta)
+    MoRIIOConnectorScheduler.update_connector_output(scheduler, output)
+
+    assert MoRIIOConnectorScheduler.get_num_new_matched_tokens(
+        scheduler, request, 0
+    ) == (0, False)
+
+
 def test_write_failed_is_reported_as_failed_recving_on_owning_rank():
     wrapper = _real_wrapper()
     with patch.object(moriio_engine, "get_role", return_value=ROLE.CONSUMER):
@@ -716,6 +762,7 @@ def test_write_failed_is_reported_as_failed_recving_on_owning_rank():
         transfer_id_to_request_id={"tA": "req-1"},
         _unmatched_write_failures=OrderedDict(),
         _write_recv_timer=moriio_connector._WriteRecvTimerWorker(),
+        _failed_sync_recving=set(),
         get_finished=lambda: (set(), set()),
     )
 
@@ -1164,3 +1211,109 @@ def test_parked_ack_of_an_aborted_prefill_is_dropped_after_the_defer_timeout(
     assert producer.connector._pending_sent_acks == {}
     assert request.request_id not in producer.scheduler.requests
     assert producer.free_blocks() == free_before
+
+
+def _held_producer_scheduler():
+    return SimpleNamespace(
+        is_producer=True,
+        mode=MoRIIOMode.WRITE,
+        _wait_for_decode_alloc=True,
+        _allocated_transfer_ids=set(),
+        _finished_transfer_ids=OrderedDict(),
+        _admission_deadlines={},
+        _defer_timeout=60.0,
+        _deferred_send_deadlines={},
+        _pending_sent_acks={},
+    )
+
+
+def test_held_prefill_is_admitted_after_admission_deadline():
+    scheduler = _held_producer_scheduler()
+    request = SimpleNamespace(
+        request_id="req-1",
+        kv_transfer_params={"do_remote_decode": True, "transfer_id": "tA"},
+    )
+    get = MoRIIOConnectorScheduler.get_num_new_matched_tokens
+    assert get(scheduler, request, 0) == (None, False)
+    assert "tA" in scheduler._admission_deadlines
+
+    # The decode never allocates: once the deadline passes, prefill anyway,
+    # also on a later step if this one cannot schedule the request.
+    scheduler._admission_deadlines["tA"] = time.monotonic() - 1.0
+    assert get(scheduler, request, 0) == (0, False)
+    assert get(scheduler, request, 0) == (0, False)
+
+
+def test_decode_release_admits_held_prefill():
+    wrapper = _real_wrapper()
+    wrapper.new_allocated_transfer_ids = []
+    worker = SimpleNamespace(
+        _wait_for_decode_alloc=True,
+        moriio_wrapper=wrapper,
+        _failed_read_block_ids_to_zero=set(),
+    )
+    scheduler = _held_producer_scheduler()
+    request = SimpleNamespace(
+        request_id="req-1",
+        kv_transfer_params={"do_remote_decode": True, "transfer_id": "tA"},
+    )
+    get = MoRIIOConnectorScheduler.get_num_new_matched_tokens
+    assert get(scheduler, request, 0) == (None, False)
+
+    # The decode aborted the request (or needs nothing from the prefill) and
+    # releases the transfer instead of allocating it.
+    with patch.object(moriio_engine, "get_role", return_value=ROLE.PRODUCER):
+        wrapper._handle_structured_message({"type": "release", "transfer_id": "tA"})
+    meta = MoRIIOConnectorWorker.build_connector_worker_meta(worker)
+    output = SimpleNamespace(finished_sending=set(), kv_connector_worker_meta=meta)
+    MoRIIOConnectorScheduler.update_connector_output(scheduler, output)
+
+    assert get(scheduler, request, 0) == (0, False)
+
+
+def test_decode_release_after_an_aborted_held_prefill_is_not_recorded(write_producer):
+    producer = write_producer
+    connector, worker = producer.connector, producer.worker
+    connector._wait_for_decode_alloc = True
+    vars(worker).update(
+        _wait_for_decode_alloc=True, _failed_read_block_ids_to_zero=set()
+    )
+    worker.moriio_wrapper.new_allocated_transfer_ids = []
+    request = _add_write_request(producer, "tA", num_tokens=_TOKEN_BUDGET)
+    _step(producer)
+    assert "tA" in connector._admission_deadlines
+
+    # The client aborts the held prefill; the decode then aborts its request
+    # too and only now releases the transfer.
+    producer.scheduler.finish_requests(
+        request.request_id, RequestStatus.FINISHED_ABORTED
+    )
+    _decode_releases(producer, "tA")
+    meta = worker.build_connector_worker_meta()
+    assert meta.allocated_transfer_ids == {"tA"}
+    connector.update_connector_output(
+        SimpleNamespace(finished_sending=set(), kv_connector_worker_meta=meta)
+    )
+
+    assert connector._allocated_transfer_ids == set()
+    assert connector._admission_deadlines == {}
+
+
+@pytest.mark.parametrize(
+    ("extra", "mode", "expected"),
+    [
+        ({}, MoRIIOMode.WRITE, False),
+        ({"prefill_admission": "immediate"}, MoRIIOMode.WRITE, False),
+        ({"prefill_admission": "after_decode_alloc"}, MoRIIOMode.WRITE, True),
+        ({"prefill_admission": "after_decode_alloc"}, MoRIIOMode.READ, False),
+    ],
+)
+def test_prefill_admission_config(extra, mode, expected):
+    config = SimpleNamespace(kv_connector_extra_config=extra)
+    assert _prefill_waits_for_decode_alloc(config, mode) is expected
+
+
+def test_prefill_admission_rejects_unknown_value():
+    config = SimpleNamespace(kv_connector_extra_config={"prefill_admission": "on"})
+    with pytest.raises(ValueError, match="prefill_admission"):
+        _prefill_waits_for_decode_alloc(config, MoRIIOMode.WRITE)

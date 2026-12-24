@@ -1,0 +1,186 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+
+meta:
+  title: "ZAYA1.5-8B-Diffusion"
+  slug: "zaya1.5-8b-diffusion"
+  provider: "Zyphra"
+  description: "8.8B-parameter MoE (1.3B active) with compressed convolutional attention and top-1 routing over 16 experts that also drafts blocks of future tokens from mask rows, so vLLM decodes it with self-speculative decoding and no separate draft model."
+  date_added: 2026-12-10
+  date_updated: 2026-12-10
+  tasks:
+    - text
+  performance_headline: "Up to 2.2x autoregressive throughput on one GPU with single-forward self-speculative decoding"
+  default_hardware: gb300
+  hardware:
+    gb300: verified
+    gb200: verified
+    b300: verified
+    h200: verified
+    # Restricted profile: the main arm64 image with the two flags below.
+    dgx_spark_gb10: verified
+    mi355x: verified
+    mi350x: verified
+
+model:
+  model_id: "Zyphra/ZAYA1.5-8B-Diffusion"
+  min_vllm_version: "0.36.0"
+  nightly_required: true
+  docker_image:
+    nvidia: "vllm/vllm-openai:zaya"
+    amd: "vllm/vllm-openai-rocm:zaya"
+  install:
+    docker:
+      note: "Serve from the ZAYA image until a vLLM release carries the model."
+    pip: false
+  architecture: moe
+  parameter_count: "8.8B"
+  active_parameters: "1.3B"
+  context_length: 131072
+
+features:
+  tool_calling:
+    description: "ZAYA tool-call parser with automatic tool choice."
+    args: ["--enable-auto-tool-choice", "--tool-call-parser", "zaya"]
+  reasoning:
+    description: "ZAYA reasoning parser: returns the reasoning apart from the answer."
+    args: ["--reasoning-parser", "zaya"]
+  spec_decoding:
+    description: "Self-speculative decoding: the model drafts from its own mask rows, with no separate draft model. Verification is lossless, so outputs follow the model's distribution at any temperature. Turn it off for plain autoregressive decoding."
+    default_mode: single_forward
+    modes:
+      single_forward:
+        label: "Single-forward"
+        description: "The mask rows ride along each verification step: one forward pass verifies the previous drafts and proposes the next 7."
+        args: ["--speculative-config", '{"method":"single_forward"}']
+        hardware_overrides:
+          amd:
+            args: ["--speculative-config", '{"method":"single_forward"}', "--max-num-seqs", "256"]
+      double_forward:
+        label: "Double-forward"
+        description: "A mask-row draft forward runs after each verification step and proposes 15 drafts, the first from the model's own head."
+        args: ["--speculative-config", '{"method":"double_forward"}']
+  fp8_kv_cache:
+    label: "FP8 KV Cache"
+    description: "Store the KV cache in FP8 instead of the default BF16, for about twice as many tokens in the same memory. Useful for long contexts or many long sessions; throughput stays about the same."
+    args: ["--kv-cache-dtype", "fp8"]
+    # Validated on the datacenter Blackwell GPUs and H200. Exact ids, because the
+    # blackwell generation also covers DGX Spark.
+    hardware:
+      default: unsupported
+      b200: supported
+      b300: supported
+      gb200: supported
+      gb300: supported
+      h200: supported
+    hardware_overrides:
+      # On Hopper the drafting passes need FlashAttention 3, which vLLM would
+      # replace with FlashAttention 4 for an FP8 KV cache, and single-forward's
+      # FP8 decode must skip FlashInfer's TRT-LLM kernel, which needs Blackwell.
+      h200:
+        args: ["--kv-cache-dtype", "fp8", "--attention-config.flash_attn_version=3"]
+        env:
+          ZAYA_SF_TRTLLM_ATTN: "0"
+
+# Self-speculative decoding is the reason to serve this checkpoint, and the
+# performance headline is measured with it, so it is on by default. The FP8 KV
+# cache is an option; the published numbers use the default BF16 cache.
+opt_in_features: [fp8_kv_cache]
+
+variants:
+  default:
+    precision: bf16
+    # 8.8B x 2 bytes x 1.2
+    vram_minimum_gb: 22
+    description: "BF16 checkpoint. vLLM quantizes the routed experts to FP8 at load and picks the MoE and attention backends and CUDA graph sizes itself."
+    supported_hardware: [gb300, gb200, b300, b200, h200, dgx_spark_gb10, mi355x, mi350x]
+    hardware_overrides:
+      dgx_spark_gb10:
+        # Same image as the other NVIDIA GPUs (built for CUDA 13.0, which the DGX Spark
+        # driver supports). The nightly wheel's CUDA 13.2 attention kernels cannot load
+        # there, so the pip tab stays hidden on Spark.
+        extra_args: ["--gpu-memory-utilization", "0.5", "--max-num-seqs", "24"]
+        install:
+          pip: false
+
+compatible_strategies:
+  - single_node_tp
+
+hardware_overrides:
+  amd:
+    extra_args: []
+    extra_env:
+      VLLM_ROCM_USE_AITER: "1"
+
+strategy_overrides:
+  single_node_tp:
+    tp: 1
+
+notes:
+  - title: "DGX Spark"
+    when:
+      hardware: [dgx_spark_gb10]
+    body: |
+      DGX Spark shares 128 GB of memory between the CPU and the GPU, so the command caps vLLM's share at half. It also keeps fewer than 32 requests in flight: from 32 requests both drafting methods ask the attention for split-KV decode, which FlashAttention 2 on GB10 does not support, and the server fails at startup.
+  - title: "Self-speculative decoding on ROCm"
+    when:
+      hardware: [amd]
+      features: [spec_decoding]
+    body: |
+      Both drafting methods need a BF16 KV cache on ROCm, which is the default: don't add `--kv-cache-dtype fp8`. Single-forward's ROCm attention serves at most 256 requests at a time, so its command sets `--max-num-seqs 256`; without it, vLLM's default of 1,024 on MI355X and MI350X stops the server at startup.
+  - title: "FP8 KV cache on H200"
+    when:
+      hardware: [h200]
+      features: [fp8_kv_cache]
+    body: |
+      With an FP8 KV cache vLLM would pick FlashAttention 4 on Hopper, which this model's drafting passes do not support there, so the command keeps FlashAttention 3 (`--attention-config.flash_attn_version=3`). `ZAYA_SF_TRTLLM_ATTN=0` keeps single-forward's FP8 decode off FlashInfer's TRT-LLM kernel, which needs Blackwell.
+
+troubleshooting:
+  - title: "Startup fails with \"engine input registration timed out\""
+    body: |
+      The first launch compiles kernels into an empty cache, and with the Rust frontend it can take longer than the default 600-second engine startup timeout. Raise it with `VLLM_ENGINE_READY_TIMEOUT_S=1800`; later launches reuse the cache.
+  - title: "tool_choice \"required\" or a named tool is not enforced"
+    body: |
+      The Rust frontend does not constrain `tool_choice` `required` or a named tool choice with a grammar, so the model may answer without calling the tool. Use the Python frontend when a request must call a tool.
+  - title: "Short pauses on the first requests"
+    when:
+      hardware: [b200, b300, gb200, gb300, amd]
+      features: [spec_decoding]
+    body: |
+      A kernel compiles on its first use while serving, once per server start. Single-forward compiles one on its first request: a pause of about 0.2 seconds on B200, B300, GB200 and GB300, and 0.5 seconds on MI355X and MI350X. With the FP8 KV cache on B200, B300, GB200 and GB300, double-forward compiles one on its first large batch, which can pause it for a few seconds. H200, DGX Spark and autoregressive decoding have none.
+
+guide: |
+  ## Overview
+
+  ZAYA1.5-8B-Diffusion is Zyphra's 8.8B-parameter mixture-of-experts language model with 1.3B active parameters: 40 layers of compressed convolutional attention (CCA) and a top-1 router over 16 experts, with a 131,072-token context. It is text-only. Besides predicting the next token, it drafts a block of future tokens from rows of mask tokens, and vLLM uses those drafts for self-speculative decoding with no separate draft model. Pick the decoding mode with the Spec Decoding feature:
+
+  - **Single-forward** (default): every decode step runs one forward pass with 8 causal verification rows and 16 bidirectional mask rows per request. The pass verifies the 7 drafts of the previous step and drafts the next 7.
+  - **Double-forward**: a separate mask-row forward pass after each verification pass drafts 15 tokens.
+  - **Autoregressive**: turn Spec Decoding off.
+
+  Drafts are sampled and verified against the model's own output distribution, so all three modes produce the same distribution at any sampling temperature. The serving defaults (FP8 experts, the MoE and attention backends, CUDA graph sizes) and the draft temperature come from the checkpoint and the model code, so the command needs no tuning flags. On B200, B300, GB200, GB300 and H200, the FP8 KV Cache option stores the KV cache in FP8, which holds about twice as many tokens, for long contexts or many long sessions.
+
+  ## Performance
+
+  On one GPU, on a selected set of agentic and reasoning prompts with up to 4,096 output tokens per request at temperature 1, single-forward decoding gives 2.2x the autoregressive throughput at 1 request on GB300, 2.1x on GB200 and 1.8x at 8 requests on MI355X. At 128 concurrent requests it gives 1.7x, 1.6x and 1.25x. These numbers use the default BF16 KV cache.
+
+  ## Client Usage
+
+  ```python
+  from openai import OpenAI
+
+  client = OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
+  resp = client.chat.completions.create(
+      model="Zyphra/ZAYA1.5-8B-Diffusion",
+      messages=[{"role": "user", "content": "Write a Python function that checks whether a number is prime."}],
+      temperature=0.6,
+      top_p=0.95,
+  )
+  print(resp.choices[0].message.content)
+  ```
+
+  ## References
+
+  - [Model card](https://huggingface.co/Zyphra/ZAYA1.5-8B-Diffusion)
+  - [vLLM pull request](https://github.com/vllm-project/vllm/pull/73426)
+  - [Zyphra's announcement](https://www.zyphra.com/our-work/zaya1.5-8b-diffusion)
+  - [vLLM blog post](https://vllm.ai/blog/2026-12-10-zaya1.5-8b-diffusion)

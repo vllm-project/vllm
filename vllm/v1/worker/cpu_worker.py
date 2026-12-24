@@ -15,6 +15,7 @@ from vllm import envs
 from vllm.config import CompilationMode, VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
+from vllm.tracing import startup_timing
 from vllm.utils.cpu_resource_utils import (
     get_allowed_cpu_list,
     get_memory_node_info,
@@ -151,7 +152,7 @@ class CPUWorker(Worker):
                 StandaloneCPUModelRunner,
             )
 
-            self.model_runner: CPUModelRunner = StandaloneCPUModelRunner(  # type: ignore
+            self.model_runner: CPUModelRunner = StandaloneCPUModelRunner(
                 self.vllm_config, self.device
             )
         else:
@@ -282,6 +283,7 @@ class CPUWorker(Worker):
         set_random_seed(
             self.model_config.seed, self.parallel_config.data_parallel_index
         )
+        startup_timing.dump()
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,

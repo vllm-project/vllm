@@ -14,9 +14,10 @@ use expect_test::expect;
 use serde_json::json;
 use tempfile::tempdir;
 use thiserror_ext::AsReport as _;
-use vllm_tokenizer::{TiktokenTokenizer, Tokenizer};
+use vllm_tokenizer::{TiktokenOptions, TiktokenTokenizer, Tokenizer};
 
 use super::{HfToken, ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource};
+use crate::backend::hf::load_model_config;
 
 fn source(id: impl AsRef<std::ffi::OsStr>, revision: Option<&str>) -> ModelSource {
     ModelSource {
@@ -53,6 +54,26 @@ async fn overrides_keep_configs_alive_across_clones_and_isolate_instances() {
         fs::read_to_string(source.path().join("config.json")).unwrap(),
         original
     );
+}
+
+#[tokio::test]
+async fn overrides_name_the_source_config_that_fails() {
+    let source = tempdir().unwrap();
+    fs::write(source.path().join("tokenizer.json"), "{}").unwrap();
+    let patch = serde_json::from_value(json!({"vocab_size": 20})).unwrap();
+    let mut errors = String::new();
+    for config in ["{", "[]"] {
+        fs::write(source.path().join("config.json"), config).unwrap();
+        let mut files =
+            ResolvedModelFiles::new(source.path().to_str().unwrap(), None).await.unwrap();
+        errors += &files.apply_overrides(&patch).unwrap_err().to_report_string();
+        errors += "\n";
+    }
+
+    expect![[r#"
+        tokenizer error: failed to materialize HF overrides: failed to parse <dir>/config.json: EOF while parsing an object at line 1 column 1
+        tokenizer error: failed to materialize HF overrides: HF model config <dir>/config.json must be a JSON object
+    "#]].assert_eq(&errors.replace(source.path().to_str().unwrap(), "<dir>"));
 }
 
 #[tokio::test]
@@ -750,7 +771,7 @@ async fn partial_hub_cache_handles_files_the_hub_fails_to_serve() {
         request /test/model/resolve/<commit>/generation_config.json: 1
         no_exist: chat_template.jinja, chat_template.json, preprocessor_config.json, processor_config.json, tokenizer_config.json, video_preprocessor_config.json
         == listed tokenizer answers 503
-        error: tokenizer error: failed to download 'tokenizer.json' for model 'test/model': request error: HTTP status server error (503 Service Unavailable) for url (<hub>/test/model/resolve/<commit>/tokenizer.json)
+        error: tokenizer error: failed to download 'tokenizer.json' for model 'test/model' at commit '<commit>': request error: HTTP status server error (503 Service Unavailable) for url (<hub>/test/model/resolve/<commit>/tokenizer.json)
         request /api/models/test/model/revision/<commit>: 1
         request /test/model/resolve/<commit>/tokenizer.json: 1
         no_exist: tokenizer_config.json
@@ -884,9 +905,15 @@ async fn tiktoken_real_kimi_k25_tokenizer_files_load_and_handle_special_tokens()
         other => panic!("expected tiktoken tokenizer source, got {other:?}"),
     };
 
+    let model_config = load_model_config(files.config_path.as_deref()).unwrap();
+    let options = TiktokenOptions {
+        model_type: model_config.model_type(),
+        vocab_size: Some(model_config.vocab_size().unwrap()),
+    };
     for backend in [
-        TiktokenTokenizer::new_riptoken(&tokenizer_path).expect("load riptoken backend"),
-        TiktokenTokenizer::new_tiktoken_rs(&tokenizer_path).expect("load tiktoken-rs backend"),
+        TiktokenTokenizer::new_riptoken(&tokenizer_path, options).expect("load riptoken backend"),
+        TiktokenTokenizer::new_tiktoken_rs(&tokenizer_path, options)
+            .expect("load tiktoken-rs backend"),
     ] {
         let think_id = backend.token_to_id("<think>").expect("resolve <think>");
         let end_think_id = backend.token_to_id("</think>").expect("resolve </think>");

@@ -22,7 +22,11 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import (
+    refill_derived,
+    replace_parameter,
+    set_weight_attrs,
+)
 from vllm.platforms import current_platform
 
 from .ops import use_sm100_kernels
@@ -47,7 +51,7 @@ class ExpertsLoRA(Protocol):
     may plug in instead (SkyRL's `Inkling2BF16Experts`) do.
     """
 
-    def add_w13(
+    def add_w13(  # unref: ignore[unused-method]
         self,
         gate_up: torch.Tensor,
         x: torch.Tensor,
@@ -56,7 +60,7 @@ class ExpertsLoRA(Protocol):
         topk: int,
     ) -> None: ...
 
-    def add_w2(
+    def add_w2(  # unref: ignore[unused-method]
         self,
         down: torch.Tensor,
         activated: torch.Tensor,
@@ -210,23 +214,32 @@ class Inkling2Experts(nn.Module):
             global_scale = None
             if amax is not None and denominator is not None:
                 global_scale = (
-                    self.ones if self.humming_nvfp4 else amax.data / denominator.data
+                    self.ones.clone()
+                    if self.humming_nvfp4
+                    else amax.data / denominator.data
                 )
             weights[name] = (
                 getattr(self, f"{name}_weight").data,
                 getattr(self, f"{name}_weight_scale").data,
                 global_scale,
             )
-        self.humming = (
+        humming = (
             HummingNVFP4Experts(weights, self.shapes)
             if self.humming_nvfp4
             else HummingExperts(weights, self.shapes, self.nvfp4)
         )
-        # The Humming copies replace the checkpoint layout.
-        for name in ("w13", "w2"):
-            for suffix in ("weight", "weight_scale"):
-                param = getattr(self, f"{name}_{suffix}")
-                param.data = param.data.new_empty((0,))
+        # Humming tensors live in the checkpoint parameters' storage or are
+        # refilled in place, so a reload keeps the addresses graphs captured.
+        for name, tensors in humming.tensors.items():
+            for key, tensor in tensors.items():
+                attr = f"{name}_{key}"
+                if attr in self._parameters:
+                    replace_parameter(self, attr, tensor)
+                    tensors[key] = getattr(self, attr).data
+                else:
+                    tensors[key] = refill_derived(self, f"_humming_{attr}", tensor)
+        humming.locks = refill_derived(self, "_humming_locks", humming.locks)
+        self.humming = humming
 
     def plan(self, tokens: int):
         return expert_plan(tokens, self.topk, self.num_experts, self.nvfp4, self.shapes)

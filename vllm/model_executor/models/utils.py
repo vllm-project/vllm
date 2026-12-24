@@ -20,8 +20,12 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.interfaces import supports_any_eagle
+from vllm.model_executor.models.interfaces import (
+    MultiModalEmbeddings,
+    supports_any_eagle,
+)
 from vllm.multimodal import NestedTensors
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -845,6 +849,50 @@ def _merge_multimodal_embeddings(
     return inputs_embeds
 
 
+class DeepStackEmbeddingMixin:
+    """Split packed vision features and align residuals with text placeholders."""
+
+    visual_dim: int
+    multiscale_dim: int
+    deepstack_num_level: int
+
+    def _compute_deepstack_embeds(
+        self,
+        inputs_embeds: torch.Tensor,
+        multimodal_embeddings: MultiModalEmbeddings,
+        is_multimodal: torch.Tensor,
+    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
+        main_embeds = []
+        multiscale_embeds = []
+        for embed in multimodal_embeddings:
+            if getattr(embed, "modality", None) == "prompt_embeds":
+                # Text occupies placeholder positions but has no visual residuals.
+                main = embed
+                multiscale = embed.new_zeros((len(embed), self.multiscale_dim))
+            else:
+                main, multiscale = embed.split(
+                    [self.visual_dim, self.multiscale_dim], dim=-1
+                )
+            main_embeds.append(main)
+            multiscale_embeds.append(multiscale)
+
+        deepstack_input_embeds = inputs_embeds.new_zeros(
+            inputs_embeds.size(0), self.deepstack_num_level * inputs_embeds.size(1)
+        )
+
+        deepstack_input_embeds = _merge_multimodal_embeddings(
+            inputs_embeds=deepstack_input_embeds,
+            multimodal_embeddings=multiscale_embeds,
+            is_multimodal=is_multimodal,
+        )
+        deepstack_input_embeds = deepstack_input_embeds.view(
+            inputs_embeds.shape[0], self.deepstack_num_level, self.visual_dim
+        )
+        deepstack_input_embeds = deepstack_input_embeds.permute(1, 0, 2)
+
+        return deepstack_input_embeds, main_embeds
+
+
 class StageMissingLayer(nn.Module):
     def __init__(self, stage_name: str, module: nn.Module | None = None) -> None:
         super().__init__()
@@ -960,16 +1008,47 @@ def spec_decode_needs_target_embed(vllm_config: VllmConfig) -> bool:
     """Whether the last PP rank needs the target input embedding, for a
     hidden-state drafter that may reuse it (see `maybe_share_target_embed`)."""
     from vllm.distributed.parallel_state import get_pp_group
+    from vllm.model_executor.model_loader.utils import get_model_cls
 
     speculative_config = vllm_config.speculative_config
-    if (
-        speculative_config is None
-        or not speculative_config.uses_target_hidden_states
-        or not speculative_config.draft_model_config.may_use_target_embed
-    ):
+    if speculative_config is None or not speculative_config.uses_target_hidden_states:
         return False
     pp = get_pp_group()
-    return pp.world_size > 1 and pp.is_last_rank
+    if pp.world_size == 1 or not pp.is_last_rank:
+        return False
+    draft_cls = get_model_cls(speculative_config.draft_model_config)
+    return not getattr(draft_cls, "has_own_embed_tokens", False)
+
+
+def build_target_embed_for_drafter(
+    model: nn.Module, vllm_config: VllmConfig, prefix: str = ""
+) -> None:
+    """Build the input embedding a model left out on this PP stage, if the
+    drafter on it may reuse it (see `spec_decode_needs_target_embed`).
+
+    Runs before weight loading, so the model's `load_weights` fills it.
+    """
+    if not spec_decode_needs_target_embed(vllm_config):
+        return
+    language_model = (
+        model.get_language_model() if hasattr(model, "get_language_model") else model
+    )
+    inner = getattr(language_model, "model", None)
+    missing = getattr(inner, "embed_tokens", None) or getattr(inner, "embedding", None)
+    if not isinstance(missing, PPMissingLayer):
+        return
+    path = next(name for name, module in model.named_modules() if module is missing)
+    parent, _, name = path.rpartition(".")
+    model_config = vllm_config.model_config
+    model.get_submodule(parent).register_module(
+        name,
+        VocabParallelEmbedding(
+            model_config.get_vocab_size(),
+            model_config.get_hidden_size(),
+            quant_config=vllm_config.quant_config,
+            prefix=maybe_prefix(prefix, path),
+        ),
+    )
 
 
 def make_layers(
@@ -1124,8 +1203,12 @@ def make_empty_intermediate_tensors_factory(
     keys: list[str],
     hidden_size: int,
     buffers: Mapping[str, torch.Tensor] | None = None,
+    sequence_parallel: bool = False,
 ):
-    """`buffers` are token-major cross-layer state sent along with `keys`."""
+    """`buffers` are token-major cross-layer state sent along with `keys`.
+    `sequence_parallel` shards `keys` across tensor-parallel ranks, each holding
+    `cdiv(batch_size, tp_size)` rows; `PPHandler` reads the layout from the row
+    counts."""
     buffers = buffers or {}
 
     def make_empty_intermediate_tensors(
@@ -1133,9 +1216,12 @@ def make_empty_intermediate_tensors_factory(
         dtype: torch.dtype,
         device: torch.device,
     ) -> IntermediateTensors:
+        rows = batch_size
+        if sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         return IntermediateTensors(
             {
-                key: torch.zeros((batch_size, hidden_size), dtype=dtype, device=device)
+                key: torch.zeros((rows, hidden_size), dtype=dtype, device=device)
                 for key in keys
             }
             | {
@@ -1181,11 +1267,23 @@ def get_draft_quant_config(vllm_config: VllmConfig) -> "QuantizationConfig | Non
     draft_model_config = speculative_config.draft_model_config
     draft_load_config = vllm_config.load_config
 
-    return (
-        VllmConfig.get_quantization_config(draft_model_config, draft_load_config)
-        if draft_model_config
-        else None
+    if not draft_model_config:
+        return None
+    quant_config = VllmConfig.get_quantization_config(
+        draft_model_config, draft_load_config
     )
+    if quant_config is None:
+        return None
+
+    # The draft model's packed_modules_mapping never reaches the draft's quant
+    # config: SupportsQuant and configure_quant_config() set it only on the
+    # target's config. Without it, fused layers such as qkv_proj and gate_up_proj
+    # match none of the checkpoint's per-projection targets and are built
+    # unquantized.
+    draft_cls = get_model_cls(draft_model_config)
+    if packed_modules_mapping := getattr(draft_cls, "packed_modules_mapping", None):
+        quant_config.packed_modules_mapping.update(packed_modules_mapping)
+    return quant_config
 
 
 def map_draft_quant_config(

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
+use vllm_tokenizer::{DecodedText, Tokenizer};
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::alt;
 use winnow::prelude::*;
@@ -15,7 +15,9 @@ use super::utils::{
     MarkerToken, Scan, incomplete, parse_buffered_event_attributed, safe_text_len, scan_markers,
     take_json_object, take_until_marker,
 };
-use super::{Result, Tool, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
+use super::{
+    Result, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError, ToolParserOutput,
+};
 
 const TOOL_CALLS: &str = "[TOOL_CALLS]";
 const ARGS: &str = "[ARGS]";
@@ -135,7 +137,7 @@ impl MistralToolParser {
     /// Apply one parsed event to parser state and output.
     fn apply_event(&mut self, event: MistralEvent, output: &mut ToolParserOutput) {
         match event {
-            MistralEvent::Text { len } => output.push_text(&self.buffer.text[..len]),
+            MistralEvent::Text { len } => output.push_text_prefix(&self.buffer, len),
             MistralEvent::ToolCallStart => self.mode = MistralMode::Name,
             MistralEvent::Name {
                 name,
@@ -171,17 +173,18 @@ impl MistralToolParser {
     }
 }
 
-impl ToolParser for MistralToolParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        match MistralMarkers::new(tokenizer.as_ref()) {
+impl MistralToolParser {
+    /// Construct the parser for the tokenizer's format, which is
+    /// [`MistralJsonArrayToolParser`] for a tokenizer without `[ARGS]`.
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        match MistralMarkers::new(ctx.tokenizer.as_ref()) {
             Some(markers) => Ok(Box::new(Self::new(markers))),
-            None => MistralJsonArrayToolParser::create(tools, tokenizer),
+            None => MistralJsonArrayToolParser::create(ctx),
         }
     }
+}
 
+impl ToolParser for MistralToolParser {
     fn preserve_special_tokens(&self) -> bool {
         true
     }
@@ -199,7 +202,7 @@ impl ToolParser for MistralToolParser {
             })?
         {
             self.apply_event(event, output);
-            let _ = self.buffer.drain_prefix(consumed_len);
+            self.buffer.discard_prefix(consumed_len);
         }
 
         Ok(())
@@ -208,7 +211,7 @@ impl ToolParser for MistralToolParser {
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
         match self.mode {
-            MistralMode::Text => output.push_text(&self.buffer.text),
+            MistralMode::Text => output.push_text(self.buffer.take()),
             // Only whitespace can be left over after a complete call.
             MistralMode::BetweenCalls => {}
             MistralMode::Name | MistralMode::CallId { .. } | MistralMode::Arguments { .. } => {
@@ -219,11 +222,11 @@ impl ToolParser for MistralToolParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = MistralMode::Text;
         self.emitted_tool_count = 0;
         self.call_ids.clear();
-        std::mem::take(&mut self.buffer).text
+        std::mem::take(&mut self.buffer)
     }
 }
 
@@ -309,7 +312,7 @@ mod tests {
     use crate::tool::test_utils::{
         collect_attributed_stream, decode_ids, split_by_chars, test_tools,
     };
-    use crate::tool::{ToolParser, ToolParserOutput};
+    use crate::tool::{ToolParser, ToolParserContext, ToolParserOutput};
 
     /// A v11+ tokenizer, where the markers are control tokens.
     fn tokenizer() -> TestTokenizer {
@@ -320,7 +323,11 @@ mod tests {
     }
 
     fn parser() -> Box<dyn ToolParser> {
-        MistralToolParser::create(&test_tools(), Arc::new(tokenizer())).unwrap()
+        MistralToolParser::create(ToolParserContext {
+            tools: &test_tools(),
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap()
     }
 
     fn call(name: &str, arguments: &str) -> String {
@@ -459,16 +466,15 @@ mod tests {
 
     #[test]
     fn mistral_without_args_token_parses_json_arrays() {
-        let tokenizer = TestTokenizer::new().with_special_token(TOOL_CALLS, 256);
-        let mut parser = MistralToolParser::create(&test_tools(), Arc::new(tokenizer)).unwrap();
-        let mut output = ToolParserOutput::default();
+        let tokenizer = Arc::new(TestTokenizer::new().with_special_token(TOOL_CALLS, 256));
+        let mut parser = MistralToolParser::create(ToolParserContext {
+            tools: &test_tools(),
+            tokenizer: tokenizer.clone(),
+        })
+        .unwrap();
         let text = r#"[TOOL_CALLS] [{"name": "add", "arguments": {"x": 1}}]"#;
-        parser
-            .parse_into(vllm_tokenizer::DecodedText::unattributed(text), &mut output)
-            .unwrap();
-        output.append(parser.finish().unwrap());
-
-        let output = output.coalesce();
+        assert!(parser.preserve_special_tokens());
+        let output = collect_attributed_stream(parser.as_mut(), tokenizer.as_ref(), &[text]);
         assert_eq!(output.calls()[0].name.as_deref(), Some("add"));
         assert_eq!(output.calls()[0].arguments, r#"{"x": 1}"#);
     }

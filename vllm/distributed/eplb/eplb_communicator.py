@@ -31,7 +31,7 @@ from vllm.distributed.parallel_state import (
     is_local_first_rank,
 )
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
-from vllm.distributed.utils import is_weak_contiguous
+from vllm.distributed.utils import cpu_all_reduce_, is_weak_contiguous
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -95,6 +95,13 @@ class EplbCommunicator(ABC):
 
         """
 
+    def on_activated(self) -> None:  # noqa: B027
+        """Called once this communicator has replaced the previous one.
+
+        A backend that holds per peer state can use this to let go of the
+        ranks this reconfiguration removed. Default is a no-op.
+        """
+
     @property
     def needs_recv_rows(self) -> bool:
         """Whether set_transfer_context must be given every rank's recv rows."""
@@ -113,6 +120,14 @@ class EplbCommunicator(ABC):
 
     def set_stream(self, stream: torch.Stream | None) -> None:
         self._stream = stream
+
+    def record_buffer_consumed(self) -> None:  # noqa: B027
+        """Called right after the copies out of the expert buffer are queued.
+
+        Backends whose receives are not stream-ordered (e.g. NIXL) record an
+        event here and wait for it before writing into the buffer again.
+        Default is a no-op.
+        """
 
     def _log_initialized(self) -> None:
         if is_local_first_rank():
@@ -335,6 +350,7 @@ class NixlEplbCommunicator(EplbCommunicator):
         cpu_group: ProcessGroup,
         all_expert_weights: Sequence[Sequence[torch.Tensor]],
         expert_buffer: Sequence[torch.Tensor],
+        prev_communicator: "NixlEplbCommunicator | None" = None,
     ) -> None:
         """Create a NIXL-backed EPLB communicator.
 
@@ -342,6 +358,9 @@ class NixlEplbCommunicator(EplbCommunicator):
             cpu_group: CPU process group for metadata exchange.
             all_expert_weights: Expert weight tensors for all MoE layers.
             expert_buffer: Pre-allocated receive buffer tensors.
+            prev_communicator: Communicator this one replaces on
+                reconfiguration. Its agent, which already has these tensors
+                registered, is reused.
 
         """
         assert all_expert_weights, (
@@ -381,27 +400,51 @@ class NixlEplbCommunicator(EplbCommunicator):
         # Per-rank expert_id -> physical row; set by set_transfer_context.
         self._expert_to_src_row: list[dict[int, int]] | None = None
         self._layer_idx: int | None = None
+        self._buffer_consumed_event: torch.Event | None = None
         self.set_stream(None)
 
-        nixl_agent_config = nixl_utils.nixl_agent_config
-        config = (
-            nixl_agent_config(capture_telemetry=False)
-            if nixl_agent_config is not None
-            else None
-        )
-        self._nixl_wrapper = nixl_wrapper_cls(self._make_agent_name(), config)
+        self._cuda_device_id = int(self._device.index or 0)
         self._nixl_memory_type = "VRAM"
-        # NIXL registration handles; deregistered in __del__.
-        self._registered_descs: list[object] = []
         self._remote_agents: dict[int, str] = {}
         # peer -> (layer, tensor) -> (base_ptr, bytes_per_expert, dev_id).
         self._remote_send_meta: dict[
             int, dict[tuple[int, int], tuple[int, int, int]]
         ] = {}
 
-        self._cuda_device_id = int(self._device.index or 0)
-        self._init_step("buffers", self._init_registered_buffers)
+        # Expert weights and expert_buffer keep their storage across elastic EP
+        # reconfigurations, so the agent (and its registrations) is shared by
+        # all communicators of this worker instead of registering the same
+        # memory again with a new agent.
+        if prev_communicator is None:
+            # A replacement communicator adds its peers to an agent the outgoing
+            # one may still be running transfers on, which the NIXL default of
+            # NIXL_THREAD_SYNC_NONE leaves unguarded.
+            nixl_agent_config = nixl_utils.nixl_agent_config
+            sync_mode = nixl_utils.nixl_thread_sync_t
+            if nixl_agent_config is None or sync_mode is None:
+                raise RuntimeError(
+                    "Sharing one NIXL agent across EPLB communicators requires "
+                    "NIXL_THREAD_SYNC_STRICT, which the installed NIXL does not "
+                    "expose. Please upgrade NIXL."
+                )
+            config = nixl_agent_config(
+                capture_telemetry=False,
+                sync_mode=sync_mode.NIXL_THREAD_SYNC_STRICT,
+            )
+            self._nixl_wrapper = nixl_wrapper_cls(self._make_agent_name(), config)
+            self._init_step("buffers", self._init_registered_buffers)
+        else:
+            self._nixl_wrapper = prev_communicator._nixl_wrapper
         self._init_remote_state()
+        # Peers the previous communicator reached but this one does not. They
+        # are released on activation, not here, because the previous
+        # communicator may still be reading from them until it is replaced.
+        self._departed_agents: set[str] = (
+            set(prev_communicator._remote_agents.values())
+            - set(self._remote_agents.values())
+            if prev_communicator is not None
+            else set()
+        )
         self._log_initialized()
 
     def _init_remote_state(self) -> None:
@@ -430,8 +473,9 @@ class NixlEplbCommunicator(EplbCommunicator):
         uid = uuid.uuid4().hex[:8]
         return f"eplb-{self._rank}{pp_suffix}-{uid}"
 
-    def set_stream(self, stream: torch.Stream | None) -> None:
-        self._stream = stream
+    def record_buffer_consumed(self) -> None:
+        self._buffer_consumed_event = torch.Event()
+        self._buffer_consumed_event.record()
 
     def add_send(
         self,
@@ -454,13 +498,12 @@ class NixlEplbCommunicator(EplbCommunicator):
             f"pending transfers from layer {self._layer_idx}; "
             f"execute() was not called after previous add_recv() calls"
         )
-        # NIXL READs bypass device streams; wait for pending copies out of
-        # the receive buffer before add_recv overwrites it.
-        if current_platform.is_rocm():
+        # NIXL READs bypass device streams; wait for the copies out of the
+        # receive buffer before add_recv overwrites it.
+        if self._buffer_consumed_event is not None:
             with gpu_sync_allowed():
-                torch.accelerator.current_stream().synchronize()
-                if self._stream is not None:
-                    self._stream.synchronize()
+                self._buffer_consumed_event.synchronize()
+            self._buffer_consumed_event = None
         self._layer_idx = layer_idx
         n = self._num_local_experts
         rank_experts = old_indices[: self._world_size * n].reshape(self._world_size, n)
@@ -525,6 +568,7 @@ class NixlEplbCommunicator(EplbCommunicator):
                 continue
             peer_metadata = gathered_metadata[peer]
             assert peer_metadata is not None
+            # No-op if the (shared) agent already knows this peer.
             self._remote_agents[peer] = self._nixl_wrapper.add_remote_agent(
                 peer_metadata
             )
@@ -537,7 +581,6 @@ class NixlEplbCommunicator(EplbCommunicator):
 
         descs = self._nixl_wrapper.get_reg_descs(all_tensors)
         self._nixl_wrapper.register_memory(descs)
-        self._registered_descs.append(descs)
 
     def _exchange_remote_send_meta(self) -> None:
         """Exchange per-layer per-tensor metadata so receivers can compute
@@ -639,19 +682,9 @@ class NixlEplbCommunicator(EplbCommunicator):
         return (local_handle, remote_handle, xfer_handle)
 
     def _post_read_barrier(self) -> None:
-        """Correctness fence: prevents overwrite-while-remote-read race.
-
-        We avoid `torch.distributed.monitored_barrier` because it
-        calls `get_backend(group)` which fails for stateless groups
-        (elastic EP).  An async `all_reduce` + `wait(timeout)`
-        works with both regular and stateless groups and provides
-        equivalent timeout detection.
-        """
-        _dummy = torch.zeros(1, dtype=torch.int32)
-        work = torch.distributed.all_reduce(
-            _dummy, group=self._cpu_group, async_op=True
-        )
-        work.wait(timeout=timedelta(minutes=5))
+        """Wait for all peers to finish reading before overwriting expert weights."""
+        dummy = torch.zeros(1, dtype=torch.int32, device="cpu")
+        cpu_all_reduce_(dummy, self._cpu_group, timeout=timedelta(minutes=5))
 
     def execute(self) -> None:
         assert self._layer_idx is not None or not self._xfer_entries, (
@@ -674,7 +707,38 @@ class NixlEplbCommunicator(EplbCommunicator):
             self._expert_to_src_row = None
             self._layer_idx = None
 
+    def disconnect_ranks(self, ranks: Sequence[int]) -> None:
+        for rank in ranks:
+            if (agent_name := self._remote_agents.get(rank)) is not None:
+                self._nixl_wrapper.remove_remote_agent(agent_name)
+                del self._remote_agents[rank]
+                self._remote_send_meta.pop(rank, None)
+
+    def on_activated(self) -> None:
+        departed, self._departed_agents = self._departed_agents, set()
+        for agent_name in departed:
+            try:
+                self._nixl_wrapper.remove_remote_agent(agent_name)
+            except Exception:
+                logger.warning(
+                    "Could not disconnect from departed EPLB peer %s.",
+                    agent_name,
+                    exc_info=True,
+                )
+        if departed and is_local_first_rank():
+            logger.info("EPLB disconnected from %d departed peers.", len(departed))
+
     def __del__(self) -> None:
+        # At interpreter shutdown the module globals this body needs, down to
+        # `contextlib` itself, may already be None, and every worker exit then
+        # prints a traceback per communicator. Nothing here is worth that, so
+        # the whole teardown is guarded without touching a module global.
+        try:  # noqa: SIM105 `contextlib` is exactly what may be gone here
+            self._teardown()
+        except BaseException:  # noqa: BLE001
+            pass
+
+    def _teardown(self) -> None:
         with contextlib.suppress(Exception):
             for local_h, remote_h, xfer_h in self._xfer_entries:
                 with contextlib.suppress(Exception):
@@ -683,16 +747,9 @@ class NixlEplbCommunicator(EplbCommunicator):
                     self._nixl_wrapper.release_dlist_handle(local_h)
                 with contextlib.suppress(Exception):
                     self._nixl_wrapper.release_dlist_handle(remote_h)
-        with contextlib.suppress(Exception):
-            for descs in self._registered_descs:
-                with contextlib.suppress(Exception):
-                    self._nixl_wrapper.deregister_memory(descs)
-            self._registered_descs.clear()
-        with contextlib.suppress(Exception):
-            for agent_name in self._remote_agents.values():
-                with contextlib.suppress(Exception):
-                    self._nixl_wrapper.remove_remote_agent(agent_name)
-            self._remote_agents.clear()
+        # Registrations and remote agents belong to the shared agent and may
+        # still be used by a newer communicator, which releases the departed
+        # ones itself; NIXL drops the rest with the agent.
 
 
 class PyNcclEplbCommunicator(EplbCommunicator):
@@ -857,6 +914,7 @@ def create_eplb_communicator(
     backend: str,
     expert_weights: Sequence[Sequence[torch.Tensor]],
     expert_buffer: Sequence[torch.Tensor] | None,
+    prev_communicator: EplbCommunicator | None = None,
 ) -> EplbCommunicator:
     """Create an EPLB communicator for the given backend.
 
@@ -878,6 +936,8 @@ def create_eplb_communicator(
         expert_buffer: Pre-allocated receive buffer tensors (one per
             weight tensor in a single layer). `symm_mem` ignores it and
             uses its own `owned_expert_buffer`.
+        prev_communicator: Communicator being replaced, if any. The NIXL
+            backend reuses its agent and memory registrations.
 
     """
     first_layer = expert_weights[0] if expert_weights else []
@@ -957,6 +1017,11 @@ def create_eplb_communicator(
                 cpu_group=group_coordinator.cpu_group,
                 all_expert_weights=expert_weights,
                 expert_buffer=expert_buffer,
+                prev_communicator=(
+                    prev_communicator
+                    if isinstance(prev_communicator, NixlEplbCommunicator)
+                    else None
+                ),
             )
         except Exception as exc:
             raise RuntimeError(

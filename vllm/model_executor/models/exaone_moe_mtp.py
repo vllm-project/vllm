@@ -21,8 +21,6 @@ from vllm.sequence import IntermediateTensors
 
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 
-KVCache = tuple[torch.Tensor, torch.Tensor]
-
 
 @support_torch_compile
 class ExaoneMoeMultiTokenPredictor(nn.Module):
@@ -54,6 +52,7 @@ class ExaoneMoeMultiTokenPredictor(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(
             self.vocab_size,
             config.hidden_size,
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
         self.fc = ColumnParallelLinear(

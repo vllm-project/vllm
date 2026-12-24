@@ -139,11 +139,21 @@ WRITE mode is used by default. READ mode can be configured by setting `--kv-tran
 
 ### Hybrid attention and recurrent state
 
-WRITE mode supports hybrid attention plus Mamba/KDA models, including DSpark. Use matching cache layouts on both instances, keep prefix caching enabled, and `read_mode: false` in each instance's `kv_connector_extra_config`. Both peers must support hybrid WRITE. Sliding-window WRITE and hybrid speculative methods other than DSpark remain unsupported.
+WRITE mode supports hybrid attention plus Mamba/KDA models, including DSpark. Use matching cache layouts on both instances, keep prefix caching enabled, and `read_mode: false` in each instance's `kv_connector_extra_config`. Both peers must support hybrid WRITE. WRITE also supports sliding-window groups, MLA or not (for example DeepSeek-V4, or a DSpark drafter with a sliding window), with or without speculative decoding; P writes only the window blocks D backs. Speculative methods other than DSpark on Mamba/KDA models remain unsupported in WRITE mode.
 
 For DSpark, configure the same draft model on both instances through `--speculative-config`. Target and draft attention groups retain their own block IDs and token spans; only the running recurrent state is transferred, not speculative scratch slots. The producer transfers the state after the first N-1 prompt tokens, and the consumer recomputes the last prompt token. Convolution and SSM transfers must both finish before the layer is complete.
 
 Hybrid READ transfers every attention group, so drafters that share the target's attention groups (such as MTP) also work. Plain-attention WRITE retains its existing notification format.
+
+For Mamba/KDA hybrids with independent sliding-window draft groups, READ and WRITE peers both select
+the window ending at the producer-computed prompt prefix (`max(1, N-1)` tokens on decode).
+This includes the cache manager's extra retained tokens, but excludes allocated
+speculative lookahead pages. Each group uses its own block size and DCP sharding,
+including replicated draft groups. Both peers must use this prompt-relative selection;
+mixing it with older tail-relative window clipping is not supported. The extra retained
+tokens depend on the speculative config, so run both instances with the same one: the
+handshake refuses a peer that advertises a different per-group window reach. Peers on
+builds that do not advertise it are not checked.
 
 ### Kimi-K3 specialized decode
 

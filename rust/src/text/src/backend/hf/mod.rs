@@ -12,8 +12,8 @@ use serde_json::{Map, Value};
 use tracing::info;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_tokenizer::{
-    DynTokenizer, HuggingFaceTokenizer, TekkenTokenizer, TiktokenTokenizer, Tokenizer,
-    UnavailableTokenizer,
+    DynTokenizer, HuggingFaceTokenizer, TekkenTokenizer, TiktokenOptions, TiktokenTokenizer,
+    Tokenizer, UnavailableTokenizer,
 };
 
 use self::config::{GenerationConfig, load_generation_config, parse_sampling_defaults};
@@ -28,10 +28,18 @@ pub use self::overrides::HfOverrides;
 use crate::backend::{DefaultMaxTokens, GenerationConfigMode, SamplingHints, TextBackend};
 use crate::error::Result;
 
-fn load_tokenizer(tokenizer: &TokenizerSource) -> Result<DynTokenizer> {
+/// Load the tokenizer; a bare tiktoken file takes its split pattern and
+/// reserved-token range from the effective model config.
+fn load_tokenizer(tokenizer: &TokenizerSource, model_config: &ModelConfig) -> Result<DynTokenizer> {
     match tokenizer {
         TokenizerSource::HuggingFace(path) => Ok(Arc::new(HuggingFaceTokenizer::new(path)?)),
-        TokenizerSource::Tiktoken(path) => Ok(Arc::new(TiktokenTokenizer::new(path)?)),
+        TokenizerSource::Tiktoken(path) => Ok(Arc::new(TiktokenTokenizer::new(
+            path,
+            TiktokenOptions {
+                model_type: model_config.model_type(),
+                vocab_size: Some(model_config.vocab_size()?),
+            },
+        )?)),
         TokenizerSource::Tekken(path) => Ok(Arc::new(TekkenTokenizer::new(path)?)),
     }
 }
@@ -63,7 +71,7 @@ impl HfTextBackend {
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_vocab_size = model_config.vocab_size()? as usize;
         let tokenizer = match &files.tokenizer {
-            Some(tokenizer) => load_tokenizer(tokenizer)?,
+            Some(tokenizer) => load_tokenizer(tokenizer, &model_config)?,
             None => Arc::new(UnavailableTokenizer::new(model_vocab_size)),
         };
         let generation_config = load_generation_config(files.generation_config_path.as_deref())?;
@@ -217,8 +225,8 @@ mod tests {
     use vllm_tokenizer::{AddedTokens, Tokenizer};
 
     use super::{
-        GenerationConfig, GenerationConfigMode, HfTextBackend, HfTokenizerConfig, ModelConfig,
-        ModelFileSources, ModelSource, ResolvedModelFiles, build_sampling_hints,
+        GenerationConfig, GenerationConfigMode, HfOverrides, HfTextBackend, HfTokenizerConfig,
+        ModelConfig, ModelFileSources, ModelSource, ResolvedModelFiles, build_sampling_hints,
         resolve_eos_token_ids,
     };
     use crate::backend::TextBackend as _;
@@ -250,6 +258,84 @@ mod tests {
         fn id_to_token(&self, id: u32) -> Option<String> {
             (id == 2).then(|| "</s>".to_string())
         }
+    }
+
+    /// A bare tiktoken file takes its split pattern from the effective
+    /// `model_type` and its reserved range from the effective `vocab_size`.
+    #[tokio::test]
+    async fn tiktoken_options_come_from_the_effective_model_config() {
+        fn base64(bytes: &[u8]) -> String {
+            const DIGITS: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let n = chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+                for i in 0..4 {
+                    out.push(if i <= chunk.len() {
+                        DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char
+                    } else {
+                        '='
+                    });
+                }
+            }
+            out
+        }
+
+        // One token per byte, plus merges up to "中a" as a single token. The
+        // `cl100k_base` pattern keeps "中a" in one piece; Kimi's splits Han
+        // characters from Latin ones.
+        let merges: [&[u8]; 3] = [&"中".as_bytes()[..2], "中".as_bytes(), "中a".as_bytes()];
+        let bpe: String = (0u8..=255)
+            .map(|byte| vec![byte])
+            .chain(merges.iter().map(|merge| merge.to_vec()))
+            .enumerate()
+            .map(|(rank, token)| format!("{} {rank}\n", base64(&token)))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tiktoken.model"), bpe).unwrap();
+        // The padded `vocab_size` is not the tokenizer's: rows past
+        // `unpadded_vocab_size` are not tokens.
+        let config = serde_json::json!({
+            "text_config": {
+                "model_type": "gpt2",
+                "vocab_size": 300,
+                "unpadded_vocab_size": 270,
+            }
+        });
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let load = async |overrides: HfOverrides| {
+            let mut files =
+                ResolvedModelFiles::new(dir.path().to_str().unwrap(), None).await.unwrap();
+            files.apply_overrides(&overrides).unwrap();
+            HfTextBackend::from_resolved_model_files(
+                files,
+                "test-model".to_string(),
+                GenerationConfigMode::Auto,
+                &Default::default(),
+            )
+            .unwrap()
+        };
+
+        let generic = load(HfOverrides::default()).await;
+        assert_eq!(generic.tokenizer().vocab_size(), 270);
+        assert_eq!(generic.tokenizer().encode("中a", false).unwrap(), [258]);
+
+        // The override exists only in the effective config, not in the
+        // `config.json` next to `tiktoken.model`.
+        let kimi = load(HfOverrides(
+            serde_json::json!({"text_config": {"model_type": "kimi_k25"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        ))
+        .await;
+        assert_eq!(
+            kimi.tokenizer().encode("中a", false).unwrap(),
+            [257, u32::from(b'a')]
+        );
     }
 
     #[tokio::test]

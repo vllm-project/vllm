@@ -106,14 +106,16 @@ class LayerStages:
     dense: dict[int, Any]
 
     def _build_moe(self, prefill_q: int = 1) -> dict[int, Any]:
-        if set(self.policy.tables["moe"].values()) == {"triton"}:
-            from ..triton_moe import build_triton_moe
+        if not self.policy.enabled("moe"):
+            return {}
+        from ..moe import build_moe
 
-            moe = build_triton_moe(self.moe_layers, self.policy)
-            if moe and self.policy.enabled("router"):
-                self._prepare_router()
-            return moe
-        return self._build_mega(prefill_q) if self.policy.enabled("moe") else {}
+        moe = build_moe(self.moe_layers)
+        if moe is None:
+            return self._build_mega(prefill_q)
+        if moe and self.policy.enabled("router"):
+            self._prepare_router()
+        return moe
 
     @staticmethod
     def _prepare_router() -> None:
@@ -336,11 +338,14 @@ class LayerStages:
         moe_tokens = x.shape[0] if moe_policy_tokens is None else moe_policy_tokens
         choice = self.policy("moe", moe_tokens)
         if choice and (moe := self.moe.get(layer.layer_idx)) is not None:
-            if partial:
-                if callable(moe):
-                    return moe(x, self._router), True
+            if callable(moe):
+                if partial:
+                    out = moe(x, self._router)
+                    if out is not None:
+                        return out, True
+            elif partial:
                 return self._mega_moe(layer, x, choice), True
-            if choice == "grouped":
+            elif choice == "grouped":
                 return self._grouped_moe(layer, x), False
         if layer._mlp_is_moe:
             config = layer.mlp.experts.moe_config

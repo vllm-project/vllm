@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """`int4_per_group_32` MoE config resolution, as used for Kimi-K3 on gfx942."""
 
-import os
 from unittest.mock import patch
 
 import pytest
@@ -52,10 +51,8 @@ def test_unknown_online_moe_weight_still_raises():
         config.resolve_quant_method_cls(RoutedExperts, _PREFIX)
 
 
-def test_mxfp4_requantization_source_skips_k3_aiter_setup(monkeypatch):
-    """As a requantization source, Kimi-K3's MXFP4 experts only dequantize: the
-    gfx950 AITER route, and its AITER_BF16_FP8_MOE_BOUND override, stay off."""
-    monkeypatch.delenv("AITER_BF16_FP8_MOE_BOUND", raising=False)
+def test_mxfp4_requantization_source_skips_k3_aiter_setup():
+    """Kimi-K3's MXFP4 requantization source skips the gfx950 AITER route."""
     moe = make_dummy_moe_config(
         num_experts=8,
         hidden_dim=256,
@@ -72,4 +69,3 @@ def test_mxfp4_requantization_source_skips_k3_aiter_setup(monkeypatch):
         method = Mxfp4MoEMethod(moe)
     assert not method.is_k3_situ_aiter
     assert method.mxfp4_backend == Mxfp4MoeBackend.NONE
-    assert "AITER_BF16_FP8_MOE_BOUND" not in os.environ

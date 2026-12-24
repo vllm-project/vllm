@@ -7,7 +7,9 @@ use super::detect_hy_token_suffix;
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext};
 use crate::reasoning::HyReasoningParser;
 use crate::tool::{HyDialect, HyToolMarkers, HyToolParser, Tool};
-use crate::unified::{CombinedParser, Result, UnifiedParser, UnifiedParserOutput, token_id};
+use crate::unified::{
+    CombinedParser, Result, UnifiedParser, UnifiedParserContext, UnifiedParserOutput, token_id,
+};
 
 /// Unified reasoning and tool parser for HY3 output.
 pub struct HyV3UnifiedParser {
@@ -29,16 +31,13 @@ impl HyV3UnifiedParser {
             inner: CombinedParser::new(Some(Box::new(reasoning)), Some(Box::new(tool))),
         })
     }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
+    }
 }
 
 impl UnifiedParser for HyV3UnifiedParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Self::new(tools, tokenizer).map(|parser| Box::new(parser) as Box<dyn UnifiedParser>)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
     }
@@ -66,7 +65,7 @@ impl UnifiedParser for HyV3UnifiedParser {
         self.inner.finish()
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.inner.reset()
     }
 }
@@ -139,13 +138,15 @@ mod tests {
         }
         output.append(parser.finish().unwrap());
 
+        let pieces = decode_chunks(
+            tokenizer.as_ref(),
+            &["reasoning", "</think:opensource>", "answer"],
+        );
         assert_eq!(
             output.events,
             vec![
-                UnifiedParserEvent::Reasoning(
-                    decode_chunks(tokenizer.as_ref(), &["reasoning"]).remove(0),
-                ),
-                UnifiedParserEvent::Text("answer".to_string()),
+                UnifiedParserEvent::Reasoning(pieces[0].clone()),
+                UnifiedParserEvent::text(pieces[2].clone()),
                 UnifiedParserEvent::ToolCall(crate::tool::ToolCallDelta {
                     tool_index: 0,
                     name: Some("get_weather".to_string()),
@@ -169,6 +170,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: None,
                 tool_choice: &ToolChoice::required(),
+                commentary: None,
             })
             .unwrap()
             .unwrap();
@@ -199,6 +201,7 @@ mod tests {
                     tool_strict_level: Default::default(),
                     parallel_tool_calls: true,
                     answer: None,
+                    commentary: None,
                 })
                 .unwrap()
                 .unwrap();
