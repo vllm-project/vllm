@@ -4,7 +4,7 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
@@ -49,6 +49,10 @@ from .attention import (
     GlmLoopROCmLaterCycleAttention,
     GlmLoopROCmStepCache,
 )
+from .specialized_decode import DecodeConfig, specialized_decode_config
+
+if TYPE_CHECKING:
+    from .specialized_decode.decode import SpecializedDecode
 
 
 class GlmLoopROCmDecoderLayer(DeepseekV32DecoderLayer):
@@ -223,6 +227,12 @@ class GlmLoopROCmModel(DeepseekV32Model):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
+        # Before any weight is allocated: an unsupported deployment that asked for
+        # the specialized decode fails here.
+        self.specialized_decode_config: DecodeConfig | None = specialized_decode_config(
+            vllm_config
+        )
+        self.specialized_decode: SpecializedDecode | None = None
 
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
@@ -277,6 +287,18 @@ class GlmLoopROCmModel(DeepseekV32Model):
             nn.Linear(config.hidden_size, 1) for _ in range(layout.cycles)
         )
 
+    def build_specialized_decode(self) -> "SpecializedDecode":
+        from .specialized_decode.attention import AttentionLaunch
+        from .specialized_decode.decode import SpecializedDecode
+        from .specialized_decode.ffn import FfnLaunch
+
+        config = self.specialized_decode_config
+        assert config is not None
+        self.specialized_decode = SpecializedDecode(
+            self.layers, config, AttentionLaunch, FfnLaunch if config.ffn else None
+        )
+        return self.specialized_decode
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -291,6 +313,12 @@ class GlmLoopROCmModel(DeepseekV32Model):
             hidden_states = self.embed_input_ids(input_ids)
         residual: torch.Tensor | None = None
 
+        decode = self.specialized_decode
+        step = (
+            decode.plan(positions, hidden_states.shape[0])
+            if decode is not None
+            else None
+        )
         layout = self.loop_layout
         state = _GlmLoopState()
         aux_layers = self.aux_hidden_state_layers
@@ -302,9 +330,14 @@ class GlmLoopROCmModel(DeepseekV32Model):
                 )
             if slot in aux_layers:
                 aux_hidden_states.append(self._stream(hidden_states, residual))
-            hidden_states, residual = self.layers[slot](
-                positions, hidden_states, residual
-            )
+            if step is not None:
+                hidden_states, residual = step.layer(
+                    slot, positions, hidden_states, residual
+                )
+            else:
+                hidden_states, residual = self.layers[slot](
+                    positions, hidden_states, residual
+                )
 
         if layout.coda_layers == 0:
             hidden_states, residual = self._enter_region(
@@ -317,6 +350,8 @@ class GlmLoopROCmModel(DeepseekV32Model):
             out = cast(torch.Tensor, self.norm(hidden_states))
         else:
             out, _ = fused_allreduce_rms_norm(hidden_states, residual, self.norm)
+        if decode is not None:
+            decode.after_step()
         if aux_hidden_states:
             return out, aux_hidden_states  # type: ignore[return-value]
         return out
@@ -341,9 +376,7 @@ class GlmLoopROCmModel(DeepseekV32Model):
         state: _GlmLoopState,
     ) -> tuple[torch.Tensor, None]:
         if residual is not None:
-            hidden_states = (
-                tensor_model_parallel_all_reduce(hidden_states) + residual
-            )
+            hidden_states = tensor_model_parallel_all_reduce(hidden_states) + residual
         layout = self.loop_layout
         ends_cycle = slot >= layout.first_coda_slot or layout.cycle_index(slot) > 0
         if ends_cycle and state.cycle_input is not None:
@@ -368,6 +401,11 @@ class GlmLoopROCmModel(DeepseekV32Model):
 
 class GlmLoopForCausalLM(DeepseekV32ForCausalLM, GlmLoopTextMRoPE):
     model_cls = GlmLoopROCmModel
+
+    def get_model_state_cls(self):
+        from .model_state import GlmLoopModelState
+
+        return GlmLoopModelState
 
     def set_moe_parameters(self):
         self.num_expert_groups = getattr(self.config, "n_group", 1)

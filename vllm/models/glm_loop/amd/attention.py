@@ -51,13 +51,24 @@ class GlmLoopROCmStepCache:
         self._values: dict[str, Any] = {}
 
     def get(self, key: Any, compute: Callable[[], Any]) -> Any:
+        values = self._current()
+        if key not in values:
+            values[key] = compute()
+        return values[key]
+
+    def put(self, key: Any, value: Any) -> None:
+        self._current()[key] = value
+
+    def peek(self, key: Any) -> Any:
+        """The step's value of `key`, or None."""
+        return self._current().get(key)
+
+    def _current(self) -> dict[Any, Any]:
         context = get_forward_context()
         if self._context is not context:
             self._context = context
             self._values = {}
-        if key not in self._values:
-            self._values[key] = compute()
-        return self._values[key]
+        return self._values
 
 
 class GlmLoopROCmAttention(DeepseekV32MLAAttention):
@@ -108,9 +119,7 @@ class GlmLoopROCmAttention(DeepseekV32MLAAttention):
             )
         if self.loop_step_cache is None:
             return self._mrope_inputs(positions)
-        return self.loop_step_cache.get(
-            "mrope", lambda: self._mrope_inputs(positions)
-        )
+        return self.loop_step_cache.get("mrope", lambda: self._mrope_inputs(positions))
 
     def _mrope_inputs(
         self, positions: torch.Tensor
@@ -122,6 +131,16 @@ class GlmLoopROCmAttention(DeepseekV32MLAAttention):
         cache = cache.gather(0, axes).squeeze(0)
         rows = torch.arange(positions.shape[-1], device=positions.device)
         return rows, cache, cache
+
+    @staticmethod
+    def _sequence_positions(metadata: SparseMLACommonMetadata) -> torch.Tensor:
+        assert metadata.req_id_per_token is not None
+        assert metadata.query_start_loc is not None
+        assert metadata.seq_lens is not None
+        rows = metadata.req_id_per_token[: metadata.num_actual_tokens].long()
+        ends = metadata.query_start_loc[rows + 1]
+        offsets = torch.arange(rows.numel(), device=rows.device)
+        return metadata.seq_lens[rows] - ends + offsets
 
     def _build_q_for_attn(
         self,
@@ -399,6 +418,16 @@ class GlmLoopROCmLaterCycleAttention(GlmLoopROCmAttention):
         prefix_topk = self.topk_indices_buffer[:num_actual]
         window_topk = self._step_window_indices(attn_metadata)
 
+        # A specialized index launch publishes the source's top-k as an unstrided CSR
+        # and leaves the logical buffer alone.
+        published = (
+            None
+            if self.loop_step_cache is None
+            else self.loop_step_cache.peek(
+                ("published_csr", id(self.topk_indices_buffer))
+            )
+        )
+
         if (
             self._use_fused_dual_fp8
             and self.kv_cache.ndim in (3, 4)
@@ -420,7 +449,7 @@ class GlmLoopROCmLaterCycleAttention(GlmLoopROCmAttention):
                 attn_metadata,
                 unstrided=True,
             )
-            pre_csr = self._step_cached_csr(
+            pre_csr = published or self._step_cached_csr(
                 (
                     "csr_pre",
                     True,
@@ -450,6 +479,8 @@ class GlmLoopROCmLaterCycleAttention(GlmLoopROCmAttention):
             self._compute_uv_out(merged, output, num_actual)
             return
 
+        if published is not None:
+            raise RuntimeError("the published top-k needs the fused dual-bank kernel")
         pre_csr = self._step_cached_csr(
             (
                 "csr_pre",
@@ -525,13 +556,3 @@ class GlmLoopROCmLaterCycleAttention(GlmLoopROCmAttention):
     def _window_indices(self, positions: torch.Tensor) -> torch.Tensor:
         window = positions.to(torch.int32).unsqueeze(1) + self.loop_window_offsets
         return torch.where(window >= 0, window, -1)
-
-    @staticmethod
-    def _sequence_positions(metadata: SparseMLACommonMetadata) -> torch.Tensor:
-        assert metadata.req_id_per_token is not None
-        assert metadata.query_start_loc is not None
-        assert metadata.seq_lens is not None
-        rows = metadata.req_id_per_token[: metadata.num_actual_tokens].long()
-        ends = metadata.query_start_loc[rows + 1]
-        offsets = torch.arange(rows.numel(), device=rows.device)
-        return metadata.seq_lens[rows] - ends + offsets

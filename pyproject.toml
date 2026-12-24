@@ -71,6 +71,9 @@ include = ["vllm*"]
 "tests/distributed/test_packed_tensor.py" = ["TID251"]
 # Wraps the torch.cuda synchronization APIs.
 "vllm/v1/conf_compute_utils.py" = ["TID251"]
+# GLM-5.4 decoder-layer kernel adapted from sgl-amd-mono: traced FlyDSL code whose
+# closures and nested `if`s are what the tracer rewrites, kept as upstream wrote them.
+"vllm/models/glm_loop/amd/specialized_decode/mono/**" = ["E501", "B002", "B008", "B023", "SIM102", "UP042"]
 
 [tool.ruff.lint]
 select = [
@@ -153,6 +156,19 @@ include = ["tests/**", "**/test_*.py"]
 invalid-argument-type = "ignore"
 invalid-assignment = "ignore"
 missing-union-attribute = "ignore"
+
+[[tool.ty.overrides]]
+# GLM-5.4 decoder-layer kernel adapted from sgl-amd-mono: traced FlyDSL code whose
+# values are MLIR builders that the stubs type as None or Unknown
+include = ["vllm/models/glm_loop/amd/specialized_decode/mono/**"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+missing-union-attribute = "ignore"
+no-matching-overload = "ignore"
+not-callable = "ignore"
+not-iterable = "ignore"
+not-subscriptable = "ignore"
 
 # Not run in CI, mirrors the ty config above for mypy users
 [tool.mypy]
@@ -271,6 +287,9 @@ TPE = "TPE"
 stride_bse = "stride_bse"
 
 [tool.typos.default.extend-words]
+# GLM-5.4 decode kernel: expert-input symbol, RoPE lane of a thread
+ein = "ein"
+tpe = "tpe"
 # Muse Spark monokernel: shuffled-weight / scale tags, o_proj flag region
 shs = "shs"
 shw = "shw"

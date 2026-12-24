@@ -255,3 +255,24 @@ weight transfer, use the fused BF16 WK and gate projection. In batch invariant
 mode, the separate gate projection keeps the reduction order fixed and returns FP32. When using
 preprocessed weights from a weight cache daemon, run both sides on the same
 configuration.
+
+## ROCm specialized decode
+
+On MI355X (gfx950) with `--tensor-parallel-size 8` and MTP speculative
+decoding, `--monokernel` runs the attention half of the decoder layers of
+decode steps with 1-4 requests (4, 8, 12 or 16 rows) as fused FlyDSL launches
+and captures a CUDA graph for each of these widths. Two optional keys extend it:
+
+```bash
+--monokernel \
+    --additional-config '{"decode_ffn_launch": true, "decode_dual_attention_launch": true}'
+```
+
+`decode_ffn_launch` also runs the FFN half of each MoE layer (all-reduces,
+norm, router and experts) in one launch. It needs the `amd_kernels` package
+`moe.ffn_mxfp8_h6144_i256_e256_top8`, which comes in a separate
+[amd-kernels](https://github.com/Inferact/amd-kernels) change; the key is off
+by default, and setting it without that package stops startup with the reason. `decode_dual_attention_launch` covers
+the later loop cycles' attention as well. Other steps run the regular layers.
+Unsupported settings (other parallel layouts, LoRA, non-MTP speculation and
+others) are rejected at startup with the reason.
