@@ -255,16 +255,15 @@ def _configure_vllm_root_logger(config: "LoggingConfig | None" = None) -> None:
     if log_config_file:
         if not path.exists(log_config_file):
             raise RuntimeError(
-                "Could not load logging config. File does not exist: %s",
-                log_config_file,
+                f"Could not load logging config. File does not exist: {log_config_file}"
             )
         with open(log_config_file, encoding="utf-8") as file:
             custom_config = json.loads(file.read())
 
         if not isinstance(custom_config, dict):
             raise ValueError(
-                "Invalid logging config. Expected dict, got %s.",
-                type(custom_config).__name__,
+                "Invalid logging config. Expected dict, got "
+                f"{type(custom_config).__name__}."
             )
         logging_config = custom_config
 
