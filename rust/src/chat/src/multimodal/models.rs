@@ -36,10 +36,7 @@ static SPECS: &[&dyn ModelProcessorSpec] = &[
 /// model's own metadata.
 const MODEL_TYPE_ALIASES: &[(&str, &str)] = &[
     ("kimi_k31", "kimi_k3"), // Kimi K3.1 ships K3's vision tower and preprocessing unchanged.
-    // GLM-5.4 (`GlmLoopForConditionalGeneration`) reuses GLM5Next's vision
-    // tower, processor, and media tokens; only the language model's loop
-    // schedule differs, and nothing the spec reads depends on it.
-    ("glm_loop", "glm5_next"),
+    ("glm_loop", "glm5_next"), // GLM-5.4 ships GLM-5.3-Flash's processor and media tokens unchanged.
 ];
 
 /// `(model_type, modality, item count)` caps per prompt for a modality that

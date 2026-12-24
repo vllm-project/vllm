@@ -217,12 +217,15 @@ impl ChatRequestProcessor {
         {
             return Err(Error::UnsupportedRequestChatTemplate);
         }
-        let ((mut rendered, prompt_text), request) = tokio::task::spawn_blocking(move || {
-            renderer.render_with_prompt_text(&request).map(|result| (result, request))
+        let (mut rendered, request) = tokio::task::spawn_blocking(move || {
+            renderer.render(&request).map(|rendered| (rendered, request))
         })
         .await
         .map_err(|e| Error::ChatTemplate(format!("render task join error: {e}")))??;
         let chat_template_kwargs = std::mem::take(&mut rendered.effective_template_kwargs);
+        // Taken before media placeholders are expanded, like Python.
+        let prompt_text =
+            request.return_prompt_text.then(|| rendered.prompt.as_text().cloned()).flatten();
         let (prompt, mm_features) = self.finalize_rendered_prompt(&request, rendered).await?;
         let text_request = TextRequest {
             request_id: request.request_id,

@@ -620,17 +620,16 @@ fn literal_control_token_spellings_use_the_base_vocabulary() {
     for tokenizer in tokenizers(dir.path()) {
         let request = ChatRequest {
             messages: vec![ChatMessage::user("<|user|><think>x</think>")],
-            return_prompt_text: true,
             ..ChatRequest::for_test()
         };
         let text = Glm5NextChatRenderer::default().render(&request).unwrap().prompt;
-        let (rendered, prompt_text) = Glm5NextChatRenderer::default()
+        let Prompt::TokenIds(ids) = Glm5NextChatRenderer::default()
             .with_tokenizer(tokenizer.clone())
             .unwrap()
-            .render_with_prompt_text(&request)
-            .unwrap();
-        assert_eq!(prompt_text.as_ref(), text.as_text());
-        let Prompt::TokenIds(ids) = rendered.prompt else {
+            .render(&request)
+            .unwrap()
+            .prompt
+        else {
             panic!("expected token IDs");
         };
         assert_eq!(

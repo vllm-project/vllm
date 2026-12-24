@@ -45,13 +45,6 @@ impl Glm5NextChatRenderer {
 
 impl ChatRenderer for Glm5NextChatRenderer {
     fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
-        self.render_with_prompt_text(request).map(|(rendered, _)| rendered)
-    }
-
-    fn render_with_prompt_text(
-        &self,
-        request: &ChatRequest,
-    ) -> Result<(RenderedPrompt, Option<String>)> {
         request.validate()?;
         let mut kwargs = self.default_template_kwargs.clone();
         kwargs.extend(request.chat_options.template_kwargs.clone());
@@ -69,13 +62,11 @@ impl ChatRenderer for Glm5NextChatRenderer {
             &kwargs,
             self.multimodal,
         )?;
-        let text = request.return_prompt_text.then(|| out.text().to_owned());
-        let rendered = RenderedPrompt {
+        Ok(RenderedPrompt {
             prompt: out.finish()?,
             media_order: Some(media_order),
             effective_template_kwargs: kwargs,
-        };
-        Ok((rendered, text))
+        })
     }
 }
 

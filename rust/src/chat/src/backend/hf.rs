@@ -31,7 +31,7 @@ use crate::renderer::{
     KimiK3Variant,
 };
 use crate::request::ChatRequest;
-use crate::{ChatTemplateContentFormatOption, DynChatOutputProcessor, RendererSelection};
+use crate::{DynChatOutputProcessor, RendererSelection};
 
 /// [`ChatBackend`] implementation built on Hugging Face model files.
 pub struct HfChatBackend {
@@ -96,18 +96,7 @@ impl HfChatBackend {
             )?)
         };
 
-        // GLM-5.4 previously used Jinja. Keep explicitly configured template
-        // handling when auto-selecting its renderer.
-        let renderer = if model_type == RendererSelection::GLM_LOOP_MODEL_TYPE
-            && options.renderer == RendererSelection::Auto
-            && (options.chat_template.is_some()
-                || options.trust_request_chat_template
-                || options.chat_template_content_format == ChatTemplateContentFormatOption::String)
-        {
-            RendererSelection::Hf
-        } else {
-            options.renderer.resolve(model_type)
-        };
+        let renderer = options.renderer.resolve(model_type);
         // Only the HF renderer renders Jinja templates.
         if renderer != RendererSelection::Hf && options.chat_template.is_some() {
             return Err(Error::UnsupportedChatTemplateOption { renderer });
@@ -584,15 +573,6 @@ mod tests {
         const TEMPLATE: &str = "{{ messages[0].content }}!";
 
         load_backend(Auto, HF_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)).unwrap();
-        let glm_loop = load_backend(
-            Auto,
-            r#"{"model_type":"glm_loop"}"#,
-            TOKENIZER_CONFIG,
-            Some(TEMPLATE),
-        )
-        .unwrap();
-        let prompt = glm_loop.chat_renderer().render(&request_with_user_text("hello")).unwrap();
-        assert_eq!(prompt.prompt.into_text().unwrap(), "hello!");
         let Err(error) = load_backend(Auto, NATIVE_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)) else {
             panic!("native renderers should reject --chat-template");
         };

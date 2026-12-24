@@ -198,15 +198,11 @@ class ModelConfig:
     - "kimi_k3" requires a tokenizer with native Kimi K3 XTML chat encoding.
       It rejects the generic Hugging Face Jinja fallback.
     - "glm5_next" uses the "hf" tokenizer and renderer on the Python frontend;
-      the Rust frontend renders GLM-5.3, GLM-5.3-Flash, and GLM-5.4 prompts
-      natively. This is the default for GLM-5.3-Flash (`glm5_next`) and
-      standard GLM-5.4 (`glm_loop`), where text can quote `<|image|>`
-      without placing an image. For a custom GLM-5.4 checkpoint template,
-      use `--tokenizer-mode hf`. In "auto" mode, `--chat-template`,
-      `--trust-request-chat-template`, or `--chat-template-content-format string`
-      also selects HF, which does not distinguish literal image tokens.
-      GLM-5.3-Flash multimodal inputs require the Rust frontend; Python supports
-      text-only inference with image and video limits set to zero.
+      the Rust frontend renders GLM-5.3, GLM-5.3-Flash and GLM-5.4 prompts
+      natively, and selects this under "auto" for the `glm5_next`
+      (GLM-5.3-Flash) and `glm_loop` (GLM-5.4) model types. Multimodal inputs
+      of these two require the Rust frontend; Python supports text-only
+      inference with image and video limits set to zero.
     - "cohere" uses the standard HF tokenizer but renders the chat template
       via the `cohere_melody` library (cmd3 / cmd4 templates) instead of
       Jinja, and surfaces grounded-citation metadata on responses.

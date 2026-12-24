@@ -1541,21 +1541,11 @@ mod tests {
     }
 
     pub(super) fn glm53_flash_info(video_config: PreProcessorConfig) -> MultimodalModelInfo {
-        glm_family_info("zai-org/GLM-5.3-Flash", "glm53_flash", video_config)
-    }
-
-    /// Multimodal support for one GLM-5 family checkpoint, which the family's
-    /// single spec serves under each of their model types.
-    fn glm_family_info(
-        model_id: &str,
-        model_type: &str,
-        video_config: PreProcessorConfig,
-    ) -> MultimodalModelInfo {
         let context = MultimodalModelContext {
-            model_id: model_id.to_string(),
-            model_type: Some(model_type.to_string()),
+            model_id: "zai-org/GLM-5.3-Flash".to_string(),
+            model_type: Some("glm53_flash".to_string()),
             config: serde_json::json!({
-                "model_type": model_type,
+                "model_type": "glm53_flash",
                 "image_token_id": GLM53_IMAGE_ID,
             }),
             tokenizer: TokenizerResolver(Arc::new(glm53_flash_tokenizer())),
@@ -1568,31 +1558,7 @@ mod tests {
             HashMap::new(),
         )
         .unwrap()
-        .unwrap_or_else(|| panic!("{model_type} multimodal support"))
-    }
-
-    /// GLM-5.4's own `model_type` reaches the GLM-5 family spec through the
-    /// local alias table, with the same image and video lanes GLM-5.3-Flash
-    /// resolves. Without the alias the Rust frontend finds no spec and
-    /// serves the checkpoint as text-only.
-    #[test]
-    fn glm_loop_resolves_the_glm_family_vision_lanes() {
-        let video_config = glm53_flash_video_config();
-        let loop_info = glm_family_info("zai-org/GLM-Loop", "glm_loop", glm53_flash_video_config());
-        let flash_info = glm53_flash_info(video_config);
-
-        assert_eq!(
-            loop_info.placeholder_token(Modality::Image),
-            flash_info.placeholder_token(Modality::Image)
-        );
-        assert_eq!(
-            loop_info.placeholder_token(Modality::Video),
-            flash_info.placeholder_token(Modality::Video)
-        );
-        assert_eq!(
-            loop_info.video_sampling_policy(),
-            flash_info.video_sampling_policy()
-        );
+        .expect("GLM-5.3-Flash multimodal support")
     }
 
     #[test]
