@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 from collections.abc import Callable, Iterable
-from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from math import lcm
@@ -1135,11 +1134,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def has_pending_block_frees(self) -> bool:
         return any(c.has_pending_block_frees() for c in self._connectors)
 
-    def get_armed_send_req_ids(self) -> AbstractSet[str]:
-        armed: set[str] = set()
-        for c in self._connectors:
-            armed.update(c.get_armed_send_req_ids())
-        return armed
+    def can_preempt(self, request_id: str) -> bool:
+        return all(c.can_preempt(request_id) for c in self._connectors)
 
     def has_pending_push_work(self) -> bool:
         return any(c.has_pending_push_work() for c in self._connectors)

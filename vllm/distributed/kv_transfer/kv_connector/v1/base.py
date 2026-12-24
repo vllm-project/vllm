@@ -42,7 +42,6 @@ The class provides the following primitives:
 import enum
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
-from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -878,13 +877,9 @@ class KVConnectorBase_V1(ABC):
         """Whether pending transfers can release blocks instead of preemption."""
         return False
 
-    def get_armed_send_req_ids(self) -> AbstractSet[str]:
-        """Return request IDs whose KV blocks are armed for a pre-finish send.
-
-        The scheduler must not preempt or reset running requests in this set
-        before `request_finished()` commits or cancels their send.
-        """
-        return frozenset()
+    def can_preempt(self, request_id: str) -> bool:
+        """Whether KV pressure or a prefix-cache reset may preempt this request."""
+        return True
 
     def has_pending_push_work(self) -> bool:
         """Return True if the connector has push-mode work that requires

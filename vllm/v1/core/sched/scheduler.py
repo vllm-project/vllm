@@ -1014,13 +1014,9 @@ class Scheduler(SchedulerInterface):
                     else:
                         preempted_req = self.running[-1]
 
-                    # A deferred free will not help with immediate allocation,
-                    # and an armed pre-finish KV send keeps its blocks pinned.
-                    if not self._request_blocks_can_be_freed(preempted_req) or (
-                        self.connector is not None
-                        and preempted_req.request_id
-                        in self.connector.get_armed_send_req_ids()
-                    ):
+                    if not self._request_blocks_can_be_freed(
+                        preempted_req
+                    ) or not self._connector_allows_preemption(preempted_req):
                         break
 
                     if self.policy == SchedulingPolicy.PRIORITY:
@@ -2083,6 +2079,9 @@ class Scheduler(SchedulerInterface):
         if not self.needs_kv_cache_zeroing:
             return None
         return new_block_ids_to_zero or None
+
+    def _connector_allows_preemption(self, request: Request) -> bool:
+        return self.connector is None or self.connector.can_preempt(request.request_id)
 
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
@@ -3838,13 +3837,10 @@ class Scheduler(SchedulerInterface):
         is no running requests taking KV cache.
         """
         if reset_running_requests:
-            if self.connector is not None:
-                armed_req_ids = self.connector.get_armed_send_req_ids()
-                if any(r.request_id in armed_req_ids for r in self.running):
-                    raise RuntimeError(
-                        "Failed to reset KV cache while requests with in-flight "
-                        "forward-anchored KV sends are running."
-                    )
+            if not all(self._connector_allows_preemption(r) for r in self.running):
+                raise RuntimeError(
+                    "Cannot reset KV cache while a connector prevents preemption."
+                )
             # For logging.
             timestamp = time.monotonic()
             # Invalidate all the current running requests KV's by pushing them to

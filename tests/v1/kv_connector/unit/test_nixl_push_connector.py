@@ -2349,7 +2349,7 @@ class TestFarPush:
         assert len(metas) == 3
         assert [m.push_armed_blocks for m in metas[:2]] == [{}, {}]
         assert len(metas[2].push_armed_blocks["id-1"][0][0]) == 10
-        assert sched.connector.get_armed_send_req_ids() == {"id-1"}
+        assert not sched.connector.can_preempt("id-1")
 
         sched.add_request(reqs[1])
         sched.add_request(reqs[2])
@@ -2358,7 +2358,9 @@ class TestFarPush:
         assert {"id-2", "id-3"} <= set(out.kv_connector_metadata.push_armed_blocks)
         sched.finish_requests(reqs[2].request_id, RequestStatus.FINISHED_ABORTED)
         sched.update_from_output(out, create_model_runner_output([reqs[1]]))
-        assert sched.connector.get_armed_send_req_ids() == {"id-1"}
+        assert not sched.connector.can_preempt("id-1")
+        assert sched.connector.can_preempt("id-2")
+        assert sched.connector.can_preempt("id-3")
         meta = sched.schedule().kv_connector_metadata
         assert isinstance(meta, NixlConnectorMetadata)
         assert set(meta.reqs_to_send) == {"id-2"} and "id-3" in meta.reqs_not_processed

@@ -4329,13 +4329,13 @@ def test_far_scheduler_and_guards():
     sched.add_request(r_chunk)
     # Unarmed prefill chunk (1 of 3) must not block prefix-cache reset.
     assert r_chunk.request_id in sched.schedule().num_scheduled_tokens
-    assert not sched.connector.get_armed_send_req_ids()
+    assert sched.connector.can_preempt(r_chunk.request_id)
     assert sched.reset_prefix_cache(reset_running_requests=True)
     metas = [sched.schedule().kv_connector_metadata for _ in range(3)]
     assert metas[0].reqs_to_send == {"id-1": ("xfer-1", [])}
     assert [m.reqs_to_arm for m in metas[:2]] == [{}, {}]
     assert len(metas[2].reqs_to_arm["id-1"][1][0]) == 10
-    assert sched.connector.get_armed_send_req_ids() == {"id-1"}
+    assert not sched.connector.can_preempt("id-1")
     with pytest.raises(RuntimeError):
         sched.reset_prefix_cache(reset_running_requests=True)
 
@@ -4357,13 +4357,13 @@ def test_far_scheduler_and_guards():
     r_decode = create_request(request_id=1, num_tokens=16, max_tokens=8)
     fenced.add_request(r_decode)
     assert r_decode.request_id in fenced.schedule().num_scheduled_tokens
-    assert not fenced.connector.get_armed_send_req_ids()
+    assert fenced.connector.can_preempt(r_decode.request_id)
     assert fenced.reset_prefix_cache(reset_running_requests=True)
 
     pf = _far_mc_req(2, 48)
     fenced.add_request(pf)
     assert fenced.schedule().kv_connector_metadata.reqs_to_arm
-    assert fenced.connector.get_armed_send_req_ids() == {pf.request_id}
+    assert not fenced.connector.can_preempt(pf.request_id)
     with pytest.raises(RuntimeError):
         fenced.reset_prefix_cache(reset_running_requests=True)
     assert not fenced.schedule().num_scheduled_tokens

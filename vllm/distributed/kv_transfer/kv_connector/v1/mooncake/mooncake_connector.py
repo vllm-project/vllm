@@ -10,7 +10,6 @@ import threading
 import time
 from collections import OrderedDict, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Sequence
-from collections.abc import Set as AbstractSet
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from queue import Empty, SimpleQueue
@@ -1043,11 +1042,10 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.save_kv_layer(layer_name)
 
-    def get_armed_send_req_ids(self) -> AbstractSet[str]:
+    def can_preempt(self, request_id: str) -> bool:
         return (
-            self.connector_scheduler.far.armed_req_ids
-            if self.connector_scheduler is not None
-            else frozenset()
+            self.connector_scheduler is None
+            or self.connector_scheduler.far.can_preempt(request_id)
         )
 
     def wait_for_save(self) -> None:
