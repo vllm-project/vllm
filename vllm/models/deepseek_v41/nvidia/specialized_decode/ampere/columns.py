@@ -34,8 +34,7 @@ from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.platforms import current_platform
 
-from .all_gather import AmpereAllGather
-from .all_reduce import FRAGMENT_BYTES, MAX_ROWS
+from .all_gather import FRAGMENT_BYTES, MAX_ROWS, AmpereAllGather
 
 if TYPE_CHECKING:
     from vllm.distributed.device_communicators.cuda_communicator import (

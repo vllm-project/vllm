@@ -96,6 +96,25 @@ def test_dummy_batch_preserves_dp_agreement(physical_tokens, query_len):
 
 
 @pytest.mark.parametrize(
+    "graph_rows,expected_lens",
+    [
+        (7, [3, 4, 0, 0, 0, 0, 0]),
+        (1, [3, 4]),
+        (None, [3, 4]),
+    ],
+)
+def test_make_dummy_pads_to_graph_rows(graph_rows, expected_lens):
+    """A FULL graph reads all its rows, so those past the dummy requests must be
+    in the batch with zero length."""
+    buffers = InputBuffers(8, 8, torch.device("cpu"))
+    batch = InputBatch.make_dummy(2, 7, buffers, num_reqs_after_padding=graph_rows)
+    assert batch.num_reqs == 2
+    assert batch.num_reqs_after_padding == len(expected_lens)
+    assert batch.seq_lens.tolist() == expected_lens
+    assert batch.query_start_loc.diff().tolist() == expected_lens
+
+
+@pytest.mark.parametrize(
     "num_reqs,num_tokens",
     [
         (256, 496),  # remainder 240: previously gave the last request 241 tokens
