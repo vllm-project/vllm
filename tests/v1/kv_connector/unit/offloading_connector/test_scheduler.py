@@ -3441,9 +3441,10 @@ class RecordingLRUCachePolicy(LRUCachePolicy):
         super().mark_non_evictable(key)
         self.transitions.append("pin")
 
-    def mark_evictable(self, key: OffloadKey) -> None:
-        super().mark_evictable(key)
-        self.transitions.append("unpin")
+    def mark_evictable(self, keys: Iterable[OffloadKey]) -> None:
+        keys = list(keys)
+        super().mark_evictable(keys)
+        self.transitions.extend(["unpin"] * len(keys))
 
 
 @pytest.mark.parametrize(
