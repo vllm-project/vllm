@@ -1739,3 +1739,129 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 
     assert barrier.call_count == (2 if failure_phase == "population" else 1)
     assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+
+
+def test_thp_range_is_pmd_aligned(monkeypatch):
+    alignment = 2 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
+    start, length = region_module._thp_range(0x1000, 8 << 20)
+
+    assert start == alignment - 0x1000
+    assert length == 6 << 20
+    assert (0x1000 + start) % alignment == 0
+    assert start + length <= 8 << 20
+
+
+def test_thp_range_uses_larger_pmd_size(monkeypatch):
+    alignment = 512 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
+    start, length = region_module._thp_range(0x1000, 2 * alignment)
+
+    assert start == alignment - 0x1000
+    assert length == alignment
+    assert (0x1000 + start) % alignment == 0
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [("default", False), ("shm", False), ("thp", True)],
+)
+def test_parse_use_thp(backend, expected):
+    assert region_module.parse_use_thp({"cpu_memory_backend": backend}) is expected
+
+
+def test_parse_use_thp_rejects_unknown_backend():
+    with pytest.raises(ValueError, match="Invalid cpu_memory_backend"):
+        region_module.parse_use_thp({"cpu_memory_backend": "hugepages"})
+
+
+def test_parse_use_thp_rejects_non_linux(monkeypatch):
+    monkeypatch.setattr(region_module.sys, "platform", "darwin")
+    with pytest.raises(ValueError, match="only supported on Linux"):
+        region_module.parse_use_thp({"cpu_memory_backend": "thp"})
+
+
+def test_enable_thp_restores_process_flag_on_madvise_failure(monkeypatch):
+    restored = []
+    monkeypatch.setattr(region_module, "_MADV_HUGEPAGE", -1)
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: 2 << 20)
+    monkeypatch.setattr(region_module, "_clear_process_thp_disable", lambda: True)
+    monkeypatch.setattr(
+        region_module, "_restore_process_thp_disable", lambda: restored.append(True)
+    )
+    mapping = mmap.mmap(-1, 4 << 20)
+    try:
+        with pytest.raises(RuntimeError, match="Could not request"):
+            region_module._enable_thp(mapping, len(mapping))
+    finally:
+        mapping.close()
+    assert restored == [True]
+
+
+def test_region_requests_thp_when_enabled(iid, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda _mmap_obj, total_size, offset=0: calls.append((total_size, offset))
+        or (offset, total_size),
+    )
+
+    with _region(iid, use_thp=True) as region:
+        assert region.use_thp
+        total_size = region.total_size_bytes
+        mmap_offset = region._mmap_offset
+
+    assert calls == [(total_size, mmap_offset)]
+
+
+def test_thp_region_aligns_base_and_segment_starts(iid, monkeypatch):
+    alignment = 2 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda _mmap_obj, total_size, offset=0: (offset, total_size),
+    )
+
+    with _region(
+        iid,
+        use_thp=True,
+        num_chunks=4,
+        num_workers=1,
+        cpu_page_size=1 << 20,
+        num_segments=3,
+    ) as region:
+        assert len(region._segments) == 2
+        assert all(offset % alignment == 0 for _, offset, _ in region._segments)
+        assert region.base_tensor.data_ptr() % alignment == 0
+        assert region._mmap_offset % PAGE_SIZE == 0
+
+
+def test_region_does_not_request_thp_by_default(iid, monkeypatch):
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        MagicMock(side_effect=AssertionError("THP must stay opt-in")),
+    )
+
+    with _region(iid) as region:
+        assert not region.use_thp
+
+
+def test_hugetlbfs_region_rounds_mapping_and_keeps_logical_view(iid, tmp_path):
+    mmap_path = str(tmp_path / "vllm_offload_hugetlb.mmap")
+    with _region(
+        iid,
+        num_chunks=1,
+        cpu_page_size=PAGE_SIZE,
+        mmap_path=mmap_path,
+        use_hugetlbfs=True,
+        hugepage_size=2 << 20,
+    ) as region:
+        assert region.use_hugetlbfs
+        assert region.total_size_bytes == PAGE_SIZE
+        assert region.mapped_size_bytes == 2 << 20
+        assert region.base_tensor.numel() == PAGE_SIZE
+        assert os.path.getsize(mmap_path) == 2 << 20
