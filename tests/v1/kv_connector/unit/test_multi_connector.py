@@ -416,10 +416,9 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
             )
             ready: set[str] = self.parked_sends - hold
             self.parked_sends -= ready
-            out = (
-                {req_id for req_id in out if req_id in own and req_id not in hold}
-                | ready
-            )
+            out = {
+                req_id for req_id in out if req_id in own and req_id not in hold
+            } | ready
         if self.deferred_sends:
             hold = set(self.options.get("hold_sends", ()))
             ready = self.deferred_sends - hold
