@@ -187,7 +187,8 @@ class CudaRuntime(DeviceRuntime):
         # Fall back to the C++ DMA path where Triton isn't usable.
         if not HAS_TRITON:
             return ops.swap_blocks_batch
-        # Triton wins only on small, 8-byte-aligned payloads.
+        # Triton wins only on small, 8-byte-aligned payloads. One function serves
+        # the whole engine, so a single other size keeps every load on DMA.
         if (
             not copy_sizes
             or max(copy_sizes) >= THRESHOLD_BYTES
