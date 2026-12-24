@@ -77,7 +77,6 @@ class _ExternalFIFOPolicy(CachePolicy):
     def on_request_finished(
         self,
         keys: Sequence[OffloadKey],
-        insertion_only_keys: set[OffloadKey],
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:
@@ -275,6 +274,20 @@ def test_parse_resolves_envelope_order_ttl_and_duplicates() -> None:
         invalidations=["L6"],
         invalidate_request=True,
         outcomes={("cpu.retain", "applied"): 1, ("cpu.invalidate", "applied"): 2},
+    )
+
+
+def test_parse_uses_the_given_default_ttl() -> None:
+    envelope = _env(
+        [
+            _act("cpu.retain", lease_id="L1"),
+            _act("cpu.retain", lease_id="L2", ttl_s=None),
+            _act("cpu.retain", lease_id="L3", ttl_s=30),
+        ]
+    )
+    assert parse_cpu_actions(envelope, None, default_ttl_s=60.0) == CPUActions(
+        retains={"L1": 60.0, "L2": 60.0, "L3": 30.0},
+        outcomes={("cpu.retain", "applied"): 3},
     )
 
 
@@ -484,6 +497,23 @@ def test_ttl_default_and_clamp(clock: _FakeClock, policy: str) -> None:
     clock.advance(1)
     mgr.on_schedule_end(_STEP)
     assert _store(mgr, [_key(7)]) == [_key(5)]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_configured_default_ttl(clock: _FakeClock, policy: str) -> None:
+    mgr = CPUOffloadingManager(
+        num_chunks=2, cache_policy=policy, default_retention_ttl_s=60
+    )
+    k1, k2 = _key(1), _key(2)
+    _store(mgr, [k1], retain="L1")
+    _store(mgr, [k2])
+
+    clock.advance(59)
+    mgr.on_schedule_end(_STEP)
+    assert _store(mgr, [_key(3)]) == [k2]
+    clock.advance(1)
+    mgr.on_schedule_end(_STEP)
+    assert _store(mgr, [_key(4)]) == [k1]
 
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
