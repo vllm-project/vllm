@@ -84,15 +84,22 @@ def test_siglip_casts_patch_inputs(default_vllm_config, dtype):
         torch.testing.assert_close(tower(inputs), expected, rtol=0, atol=0)
 
 
-def test_patchify_inputs_respects_image_size_override():
+@pytest.mark.parametrize(
+    "key", ["pixel_values", "pixel_values_flat", "pixel_values_videos"]
+)
+def test_patchify_inputs_respects_image_size_override(key):
     config = SiglipVisionConfig(image_size=8, patch_size=2)
     pixels = torch.arange(48, dtype=torch.float32).reshape(1, 3, 4, 4)
-    data = BatchFeature({"pixel_values_flat": pixels})
-    with pytest.raises(ValueError, match="Expected 8x8"):
-        patchify_inputs(data, config)
+    data = BatchFeature({key: pixels})
+    assert patchify_inputs(data, config)[key] is pixels
     packed = patchify_inputs(data, config, image_size=4)
     expected = torch.nn.functional.unfold(pixels, 2, stride=2).transpose(1, 2)
-    torch.testing.assert_close(packed["pixel_values_flat"], expected, rtol=0, atol=0)
+    torch.testing.assert_close(packed[key], expected, rtol=0, atol=0)
+
+
+def test_patchify_pixels_rejects_wrong_model_input_size():
+    with pytest.raises(ValueError, match="Expected 8x8"):
+        patchify_pixels(torch.empty(1, 3, 4, 4), 2, image_size=8)
 
 
 def _run_test(

@@ -27,20 +27,18 @@ def patchify_inputs(
 ) -> BatchFeature:
     size = image_size or config.image_size
 
+    def pack(item: torch.Tensor) -> torch.Tensor:
+        # Render can override resizing. Each cached item must keep its own layout.
+        if item.shape[-2:] != (size, size):
+            return item
+        return patchify_pixels(item, config.patch_size)
+
     for key in ("pixel_values", "pixel_values_flat", "pixel_values_videos"):
         pixels = data.get(key)
-        if key == "pixel_values_videos" and pixels is not None:
-            # Render requests may override resizing. Keep one layout per batch.
-            videos = pixels if isinstance(pixels, list) else [pixels]
-            if any(video.shape[-2:] != (size, size) for video in videos):
-                continue
         if isinstance(pixels, list):
-            data[key] = [
-                patchify_pixels(item, config.patch_size, image_size=size)
-                for item in pixels
-            ]
+            data[key] = [pack(item) for item in pixels]
         elif isinstance(pixels, torch.Tensor):
-            data[key] = patchify_pixels(pixels, config.patch_size, image_size=size)
+            data[key] = pack(pixels)
     return data
 
 
