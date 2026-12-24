@@ -1506,21 +1506,22 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._req_status[request.request_id] = req_status
         try:
             with self._manager_locked():
-                req_status.offloading_context = self.manager.on_new_request(
-                    req_status.make_req_context()
-                )
-                self._hand_over_prefetch_hints(request)
+                req_context = req_status.make_req_context()
+                req_status.offloading_context = self.manager.on_new_request(req_context)
+                self._hand_over_prefetch_hints(request, req_context)
         except Exception:
             del self._req_status[request.request_id]
             raise
         self._events_tracker.on_new_request(request, self.config.kv_group_configs)
 
-    def _hand_over_prefetch_hints(self, request: Request) -> None:
+    def _hand_over_prefetch_hints(
+        self, request: Request, req_context: ReqContext
+    ) -> None:
         """Hand every `cpu.prefetch` action the request carries to the manager.
 
         A hint only warms the cache for a load still to come, so one that
         cannot be parsed, planned or submitted is dropped without failing the
-        request that carried it.
+        request that carried it. A violated assertion is a bug and surfaces.
         """
         if (
             request.kv_hints is None
@@ -1539,9 +1540,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return
         for hashes in prefetches:
             try:
-                planned = self._plan_prefetch(hashes)
-                if planned is not None:
-                    self.manager.prefetch(*planned)
+                batch = self._plan_prefetch(hashes)
+                if batch is not None:
+                    self.manager.prefetch(batch.keys, batch.positions, req_context)
+            except AssertionError:
+                raise
             except Exception:
                 logger.warning(
                     "Ignoring a prefetch hint of request %s",
@@ -2874,9 +2877,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         with self._manager_locked():
             self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
-    def _plan_prefetch(
-        self, hashes: Sequence[bytes]
-    ) -> tuple[tuple[OffloadKey, ...], tuple[int, ...]] | None:
+    def _plan_prefetch(self, hashes: Sequence[bytes]) -> KeyBatch | None:
         """Return the keys and end tokens of the load a prefetch hint precedes.
 
         The hint names the block-hash prefix of a request still on its way.
@@ -2920,7 +2921,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             positions.extend(batch.positions)
         if not keys:
             return None
-        return tuple(keys), tuple(positions)
+        return KeyBatch(keys, positions)
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats: OffloadingConnectorStats | None = None

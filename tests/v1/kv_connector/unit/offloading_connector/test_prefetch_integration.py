@@ -20,7 +20,7 @@ from tests.v1.kv_connector.unit.utils import EOS_TOKEN_ID
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
-from vllm.v1.kv_offload.base import get_offload_group_idx
+from vllm.v1.kv_offload.base import make_offload_key
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu.hints import PREFETCH_ACTION_TYPE
 
@@ -80,11 +80,27 @@ def prefetch_envelope(hint_sets):
     )
 
 
-def plan_for(runner, hashes):
-    """The keys and positions the connector should build for these hashes."""
-    plan = runner.connector_scheduler._plan_prefetch(hashes)
-    assert plan is not None
-    return plan
+def chunk_plan(
+    first_chunk,
+    num_chunks,
+    *,
+    blocks_per_chunk=1,
+    group_idx=0,
+    hash_offset=0,
+):
+    """The literal keys and end positions of a run of chunks in a hint."""
+    keys = tuple(
+        make_offload_key(
+            HINT_HASHES[hash_offset + (chunk + 1) * blocks_per_chunk - 1],
+            group_idx,
+        )
+        for chunk in range(first_chunk, first_chunk + num_chunks)
+    )
+    positions = tuple(
+        (chunk + 1) * blocks_per_chunk * BLOCK_SIZE
+        for chunk in range(first_chunk, first_chunk + num_chunks)
+    )
+    return keys, positions
 
 
 def add_hint(runner, *hint_sets, req_id="carrier"):
@@ -105,19 +121,26 @@ def run_carrier(runner, post_step_fn=None):
 
 
 def handed_over(runner):
-    """The `prefetch()` arguments the manager received, in order."""
-    return [call.args for call in runner.manager.prefetch.call_args_list]
+    """The `prefetch()` keys, positions and carrier id the manager received."""
+    return [
+        (tuple(call.args[0]), tuple(call.args[1]), call.args[2].req_id)
+        for call in runner.manager.prefetch.call_args_list
+    ]
 
 
 def test_hint_hands_its_plan_to_the_manager(request_runner):
     runner = make_runner(request_runner, blocks_per_chunk=2)
-    keys, positions = plan_for(runner, HINT_HASHES[:4])
+    keys, positions = chunk_plan(0, 2, blocks_per_chunk=2)
 
     add_hint(runner, HINT_HASHES[:4])
     run_carrier(runner)
 
     # Two chunks of two hashes: the key of each is its last hash.
-    assert handed_over(runner) == [(keys, positions)]
+    assert handed_over(runner) == [(keys, positions, "carrier")]
+    assert keys == (
+        make_offload_key(HINT_HASHES[1], 0),
+        make_offload_key(HINT_HASHES[3], 0),
+    )
     assert positions == (8, 16)
 
 
@@ -142,16 +165,18 @@ def test_hint_keys_a_sliding_window_group_only_where_it_loads(request_runner):
     add_hint(runner, HINT_HASHES)
     run_carrier(runner)
 
-    keys, positions = plan_for(runner, HINT_HASHES)
-    assert handed_over(runner) == [(keys, positions)]
+    full_keys, full_positions = chunk_plan(0, len(HINT_HASHES))
+    windowed_keys, windowed_positions = chunk_plan(6, 2, group_idx=1)
     # The full-attention group keys every chunk; the sliding-window group is
     # keyed over the two chunks a load to the hint's end reads.
-    windowed_positions = [
-        position
-        for key, position in zip(keys, positions)
-        if get_offload_group_idx(key) == 1
+    assert handed_over(runner) == [
+        (
+            full_keys + windowed_keys,
+            full_positions + windowed_positions,
+            "carrier",
+        )
     ]
-    assert windowed_positions == [28, 32]
+    assert windowed_positions == (28, 32)
 
 
 def test_a_dflash_hint_keys_the_anchor_load(request_runner):
@@ -171,14 +196,13 @@ def test_a_dflash_hint_keys_the_anchor_load(request_runner):
 
     add_hint(runner, HINT_HASHES)
 
-    keys, positions = handed_over(runner)[0]
+    full_keys, full_positions = chunk_plan(0, len(HINT_HASHES))
+    draft_keys, draft_positions = chunk_plan(6, 2, group_idx=1)
     # 32 hinted tokens with a 7-token reach: the drafter reads chunks 6 and 7.
-    draft_positions = [
-        position
-        for key, position in zip(keys, positions)
-        if get_offload_group_idx(key) == 1
+    assert handed_over(runner) == [
+        (full_keys + draft_keys, full_positions + draft_positions, "carrier")
     ]
-    assert draft_positions == [28, 32]
+    assert draft_positions == (28, 32)
 
 
 def test_a_hint_without_a_whole_chunk_is_declined(request_runner):
@@ -207,32 +231,41 @@ def test_a_hint_stops_at_a_boundary_every_group_shares(request_runner):
 
     # Six hashes: the longest prefix whole in both groups is four hashes,
     # ending at token 16; the two groups key 2 and 1 chunks of it.
-    assert cs._plan_prefetch(HINT_HASHES[:6]) is not None
-    assert plan_for(runner, HINT_HASHES[:6])[1] == (8, 16, 16)
+    batch = cs._plan_prefetch(HINT_HASHES[:6])
+    group0_keys, group0_positions = chunk_plan(0, 2, blocks_per_chunk=2)
+    group1_keys, group1_positions = chunk_plan(0, 1, blocks_per_chunk=4, group_idx=1)
+    assert batch is not None
+    assert tuple(batch.keys) == group0_keys + group1_keys
+    assert tuple(batch.positions) == group0_positions + group1_positions
+    assert tuple(batch.positions) == (8, 16, 16)
     assert cs._plan_prefetch(HINT_HASHES[:2]) is None
 
 
 def test_each_hint_is_handed_over_once(request_runner):
     runner = make_runner(request_runner)
+    first_keys, first_positions = chunk_plan(0, 2)
+    second_keys, second_positions = chunk_plan(0, 2, hash_offset=2)
 
     add_hint(runner, HINT_HASHES[:2], req_id="carrier-a")
     add_hint(runner, HINT_HASHES[2:4], req_id="carrier-b")
     runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
 
     assert handed_over(runner) == [
-        plan_for(runner, HINT_HASHES[:2]),
-        plan_for(runner, HINT_HASHES[2:4]),
+        (first_keys, first_positions, "carrier-a"),
+        (second_keys, second_positions, "carrier-b"),
     ]
 
 
 def test_every_prefetch_action_is_handed_over(request_runner):
     runner = make_runner(request_runner, blocks_per_chunk=2)
+    first_keys, first_positions = chunk_plan(0, 2, blocks_per_chunk=2)
+    second_keys, second_positions = chunk_plan(0, 2, blocks_per_chunk=2, hash_offset=4)
 
     add_hint(runner, HINT_HASHES[:4], HINT_HASHES[4:])
 
     assert handed_over(runner) == [
-        plan_for(runner, HINT_HASHES[:4]),
-        plan_for(runner, HINT_HASHES[4:]),
+        (first_keys, first_positions, "carrier"),
+        (second_keys, second_positions, "carrier"),
     ]
 
 
@@ -248,31 +281,35 @@ def test_a_connector_that_does_not_read_ignores_hints(request_runner):
 def test_a_hint_the_manager_refuses_does_not_fail_its_carrier(request_runner):
     runner = make_runner(request_runner, blocks_per_chunk=2)
     runner.manager.prefetch.side_effect = [RuntimeError("advisory hint"), None]
+    first_keys, first_positions = chunk_plan(0, 1, blocks_per_chunk=2)
+    second_keys, second_positions = chunk_plan(0, 1, blocks_per_chunk=2, hash_offset=2)
 
     add_hint(runner, HINT_HASHES[:2], HINT_HASHES[2:4])
     run_carrier(runner)
 
     # The refused hint is logged and the next one still handed over.
     assert handed_over(runner) == [
-        plan_for(runner, HINT_HASHES[:2]),
-        plan_for(runner, HINT_HASHES[2:4]),
+        (first_keys, first_positions, "carrier"),
+        (second_keys, second_positions, "carrier"),
     ]
     assert "carrier" not in runner.connector_scheduler._req_status
 
 
 def test_a_hint_leaves_no_state_for_the_connector_to_keep(request_runner):
     runner = make_runner(request_runner)
+    keys, positions = chunk_plan(0, 2)
 
     add_hint(runner, HINT_HASHES[:2])
     run_carrier(runner)
 
-    assert handed_over(runner) == [plan_for(runner, HINT_HASHES[:2])]
+    assert handed_over(runner) == [(keys, positions, "carrier")]
     assert not runner.scheduler_connector.has_pending_push_work()
 
 
 def test_a_hint_is_handed_over_when_its_carrier_is_added(request_runner):
     runner = make_runner(request_runner)
+    keys, positions = chunk_plan(0, 2)
 
     add_hint(runner, HINT_HASHES[:2])
 
-    assert handed_over(runner) == [plan_for(runner, HINT_HASHES[:2])]
+    assert handed_over(runner) == [(keys, positions, "carrier")]

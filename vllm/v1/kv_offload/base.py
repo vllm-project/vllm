@@ -507,24 +507,29 @@ class OffloadingManager(ABC):
         self,
         keys: Sequence[OffloadKey],
         positions: Sequence[int],
+        req_context: ReqContext,
     ) -> None:
         """Warm the offloaded cache for a request that has not arrived yet.
 
         A hint, not a request: the caller names the keys a future load will
         read, and the manager owns whatever bookkeeping that needs. Keys and
         positions are parallel, as for commit_hits(), and may name a longer
-        prefix than the tiers can serve.
+        prefix than the tiers can serve. `req_context` is the context of the
+        request carrying the hint: a manager that promotes keeps its tier
+        restriction, and derives a context of its own for the hint's job.
 
         The manager converges lookups that answer RETRY, for a bounded wait,
         and then commits the hint's whole key set or declines it; it never
         commits a subset. A committed hint is promoted, and its job closes once
         its keys are readable, once its promotion settles, when its lookups
-        stop settling, or on cache reset. A manager with nothing to promote
-        may do nothing.
+        stop settling, or on cache reset. Only a tiering manager promotes; a
+        manager with nothing to promote does nothing and does not count the
+        hint as applied.
 
         Args:
             keys: Keys to warm, in load order.
             positions: Each key's end-token position, parallel to `keys`.
+            req_context: Context of the request that carries the hint.
 
         """
         return

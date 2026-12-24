@@ -388,7 +388,6 @@ def test_parse_decodes_prefetch_and_validates_block_hashes() -> None:
     assert parse_cpu_actions(envelope, None) == CPUActions(
         prefetches=[(b"\xaa", b"\xbb"), (b"\xcc",)],
         outcomes={
-            ("cpu.prefetch", "applied"): 2,
             ("cpu.prefetch", "rejected"): 5,
             ("cpu.prefetch", "ignored"): 1,
         },

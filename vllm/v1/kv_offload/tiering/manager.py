@@ -24,7 +24,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from itertools import chain
 from typing import Any, NamedTuple
@@ -54,7 +54,8 @@ from vllm.v1.kv_offload.base import (
     StepResult,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.hints import OUTCOME_APPLIED, PREFETCH_ACTION_TYPE
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager, key_positions
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
@@ -137,9 +138,11 @@ class PrefetchJob:
     req_context: ReqContext
     keys: tuple[OffloadKey, ...]
     positions: tuple[int, ...]
-    committed: bool = False
     # Drop the hint if its lookups still answer RETRY at this monotonic time.
-    retry_deadline: float = 0.0
+    retry_deadline: float
+    committed: bool = False
+    # Keys still answering RETRY; only these are probed again.
+    retry_keys: tuple[OffloadKey, ...] = ()
 
 
 PrimaryAllocFn = Callable[
@@ -604,6 +607,8 @@ class TieringOffloadingManager(OffloadingManager):
         self._promotion_failed_requests: set[str] = set()
         # Open prefetch hints, keyed by the synthetic request id owning each.
         self._prefetch_jobs: dict[str, PrefetchJob] = {}
+        # (action_type, outcome) counts of the prefetch hints accepted here.
+        self._prefetch_hint_outcomes: dict[tuple[str, str], int] = {}
 
     @override
     def on_workers_ready(self) -> None:
@@ -1240,20 +1245,42 @@ class TieringOffloadingManager(OffloadingManager):
         self,
         keys: Sequence[OffloadKey],
         positions: Sequence[int],
+        req_context: ReqContext,
     ) -> None:
         """Start a hint's job; on_schedule_end() advances it each step."""
         if not keys or not self.secondary_tiers:
             return
         assert len(keys) == len(positions)
         # The id is unguessable so no client request can collide with a hint.
-        req_context = ReqContext(req_id=f"kv-prefetch-{uuid.uuid4().hex}")
-        self.on_new_request(req_context)
-        self._prefetch_jobs[req_context.req_id] = PrefetchJob(
-            req_context=req_context,
+        # The job keeps the carrier's tier restriction, but not its hints: a
+        # copied envelope would re-apply its retains to the job.
+        job_context = replace(
+            req_context,
+            req_id=f"kv-prefetch-{uuid.uuid4().hex}",
+            kv_hints=None,
+        )
+        try:
+            self.on_new_request(job_context)
+        except Exception:
+            self._finish_unregistered_hint(job_context)
+            raise
+        self._prefetch_jobs[job_context.req_id] = PrefetchJob(
+            req_context=job_context,
             keys=tuple(keys),
             positions=tuple(positions),
             retry_deadline=time.monotonic() + _PREFETCH_RETRY_TIMEOUT_S,
         )
+        labels = (PREFETCH_ACTION_TYPE, OUTCOME_APPLIED)
+        self._prefetch_hint_outcomes[labels] = (
+            self._prefetch_hint_outcomes.get(labels, 0) + 1
+        )
+
+    def _finish_unregistered_hint(self, req_context: ReqContext) -> None:
+        """Release a hint's request from tiers that saw it before failure."""
+        self.primary_tier.on_request_finished(req_context)
+        for tier in self.secondary_tiers:
+            tier.on_request_finished(req_context)
+        self._metrics.on_request_finished(req_context)
 
     def _advance_prefetch_jobs(self) -> None:
         """Converge, commit, promote, and close every open hint's job."""
@@ -1268,16 +1295,26 @@ class TieringOffloadingManager(OffloadingManager):
 
         The hint names the key set one load to its end reads, load windows
         included, so that set is what the job promotes: a shorter prefix
-        could need window chunks the hint never named. A RETRY keeps the job
-        open for a later step, but not past the hint's retry deadline; a key
-        that is gone closes it.
+        could need window chunks the hint never named. Each key is probed
+        once; a key answering RETRY is probed again on its own, without sync
+        accounting, until the retry deadline. A key that is gone closes it.
         """
         ctx = job.req_context
-        results = [self.lookup(key, ctx) for key in job.keys]
-        if any(result is LookupResult.MISS for result in results):
+        if job.retry_keys:
+            results = [
+                (key, self.lookup(key, ctx, record_sync=False))
+                for key in job.retry_keys
+            ]
+        else:
+            results = [(key, self.lookup(key, ctx)) for key in job.keys]
+        if any(result is LookupResult.MISS for _, result in results):
             self._close_prefetch_job(req_id)
             return
-        if any(result is LookupResult.RETRY for result in results):
+        retry_keys = tuple(
+            key for key, result in results if result is LookupResult.RETRY
+        )
+        job.retry_keys = retry_keys
+        if retry_keys:
             if time.monotonic() < job.retry_deadline:
                 return
             self._close_prefetch_job(req_id)
@@ -2475,6 +2512,13 @@ class TieringOffloadingManager(OffloadingManager):
         if stats is not None and stats.is_empty():
             stats = None
 
+        prefetch_stats = self._take_prefetch_hint_stats()
+        if prefetch_stats is not None:
+            if stats is None:
+                stats = prefetch_stats
+            else:
+                stats.aggregate(prefetch_stats)
+
         self._metrics.record_backpressure(self.secondary_tiers)
         self._metrics.record_tier_ready(self.secondary_tiers)
         metrics_stats = self._metrics.take_stats()
@@ -2494,6 +2538,18 @@ class TieringOffloadingManager(OffloadingManager):
             else:
                 stats.aggregate(tier_stats)
 
+        return stats
+
+    def _take_prefetch_hint_stats(self) -> OffloadingConnectorStats | None:
+        """Drain the prefetch hints this manager accepted into a stats payload."""
+        if not self._prefetch_hint_outcomes:
+            return None
+        stats = OffloadingConnectorStats()
+        for labels, count in self._prefetch_hint_outcomes.items():
+            stats.increase_counter(
+                CPUOffloadingMetrics.HINT_ACTIONS, count, labelvalues=labels
+            )
+        self._prefetch_hint_outcomes.clear()
         return stats
 
     @override
