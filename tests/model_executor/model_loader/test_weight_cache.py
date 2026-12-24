@@ -1548,19 +1548,37 @@ def _vault_rpc(socket_path: str, msg: dict[str, Any]) -> dict[str, Any]:
         return recv_msg(conn)
 
 
+@contextmanager
+def _serving_vault(**kwargs: Any):
+    from vllm.preload.daemon import WeightVault
+
+    with WeightVault(**kwargs) as vault:
+        thread = threading.Thread(
+            target=vault.serve_forever, name="test-weight-vault", daemon=True
+        )
+        thread.start()
+        try:
+            yield vault
+        finally:
+            vault.stop()
+            thread.join(timeout=5.0)
+
+
 def test_weight_vault_never_initializes_cuda(tmp_path):
     """Starting and serving `WeightVault` must never initialize a CUDA context."""
     code = (
-        "import socket, torch; "
+        "import socket, threading, torch; "
         "from vllm.preload.daemon import WeightVault; "
         "from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg; "
         f"vault = WeightVault(socket_dir={str(tmp_path)!r}); "
         "vault.start(); "
+        "t = threading.Thread(target=vault.serve_forever, daemon=True); "
+        "t.start(); "
         "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
         "s.connect(vault.socket_path); "
         "send_msg(s, {'cmd': 'get_memory', 'gpu_uuid': 'gpu-0', 'role': 'target'}); "
         "assert recv_msg(s)['memory_bytes'] == 0; "
-        "s.close(); vault.close(); "
+        "s.close(); vault.stop(); t.join(5.0); vault.close(); "
         "assert not torch.cuda.is_initialized()"
     )
     subprocess.check_call([sys.executable, "-c", code])
@@ -1571,7 +1589,6 @@ def test_weight_vault_lifecycle(tmp_path):
     import errno
     from dataclasses import replace
 
-    from vllm.preload.daemon import WeightVault
     from vllm.preload.ipc_backends.memfd_storage import MemfdStorageEntry
     from vllm.preload.ipc_backends.serial_utils import SharedFileDescriptor
     from vllm.preload.protocol import WeightCacheKey
@@ -1596,7 +1613,7 @@ def test_weight_vault_lifecycle(tmp_path):
         vllm_version="v",
     )
 
-    with WeightVault(socket_dir=str(tmp_path)) as vault:
+    with _serving_vault(socket_dir=str(tmp_path)) as vault:
         sock = vault.socket_path
         base = {"gpu_uuid": "gpu-0", "role": "target"}
         assert _vault_rpc(sock, {"cmd": "get_state", "cache_key": key, **base}) == {
@@ -1657,6 +1674,49 @@ def test_weight_vault_lifecycle(tmp_path):
         with pytest.raises(OSError) as exc:
             os.fstat(held_fd)
         assert exc.value.errno == errno.EBADF
+
+
+def test_weight_vault_lifecycle_and_stalled_client(tmp_path, monkeypatch):
+    """Relative socket paths, lock contention, idempotent close, and stalled clients."""
+    import socket
+
+    import vllm.preload.daemon as daemon_mod
+    from vllm.preload.daemon import WeightVault
+    from vllm.preload.protocol import WeightCacheUnavailableError
+
+    monkeypatch.setattr(daemon_mod, "_CLIENT_TIMEOUT_S", 0.2)
+
+    # close() before start() is safe and idempotent.
+    unstarted = WeightVault(socket_dir=str(tmp_path))
+    unstarted.close()
+    unstarted.close()
+
+    # Relative bare socket_path is normalized to an absolute path.
+    monkeypatch.chdir(tmp_path)
+    with _serving_vault(socket_path="vault.sock") as vault:
+        assert os.path.isabs(vault.socket_path)
+        assert vault.socket_path == str(tmp_path / "vault.sock")
+
+        # Second vault on the same socket raises without removing the live socket.
+        contender = WeightVault(socket_path=vault.socket_path)
+        with pytest.raises(WeightCacheUnavailableError):
+            contender.start()
+        assert os.path.exists(vault.socket_path)
+
+        # A stalled client must not block other clients or hang shutdown.
+        stalled = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stalled.connect(vault.socket_path)
+        try:
+            resp = _vault_rpc(
+                vault.socket_path,
+                {"cmd": "get_memory", "gpu_uuid": "gpu-0", "role": "target"},
+            )
+            assert resp == {"status": "ok", "memory_bytes": 0, "gpu_uuid": "gpu-0"}
+        finally:
+            stalled.close()
+
+    vault.close()
+    assert not os.path.exists(vault.socket_path)
 
 
 def _vmm_vault_test_config(model_dir: str):
@@ -1748,8 +1808,6 @@ def test_read_through_vault_miss_populates_then_restart_hits_zero_copy(tmp_path)
     a restarted engine maps them zero-copy after Engine #1 exits."""
     from transformers import LlamaConfig
 
-    from vllm.preload.daemon import WeightVault
-
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     cfg = LlamaConfig(
@@ -1763,7 +1821,7 @@ def test_read_through_vault_miss_populates_then_restart_hits_zero_copy(tmp_path)
     cfg.save_pretrained(model_dir)
 
     ctx = multiprocessing.get_context("spawn")
-    with WeightVault(socket_dir=str(tmp_path)) as vault:
+    with _serving_vault(socket_dir=str(tmp_path)) as vault:
         for warm in (False, True):
             proc = ctx.Process(
                 target=_read_through_engine_worker,

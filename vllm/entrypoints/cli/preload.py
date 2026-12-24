@@ -10,7 +10,6 @@ map post-processed weights zero-copy without reloading from disk.
 import argparse
 import signal
 import sys
-import threading
 import typing
 
 from vllm.entrypoints.cli.types import CLISubcommand
@@ -43,23 +42,21 @@ class PreloadSubcommand(CLISubcommand):
     def cmd(args: argparse.Namespace) -> None:
         from vllm.preload.daemon import WeightVault
 
-        shutdown_event = threading.Event()
         exit_code = 0
-
-        def _on_signal(signum, frame):
-            nonlocal exit_code
-            exit_code = 128 + signum
-            shutdown_event.set()
-
-        signal.signal(signal.SIGINT, _on_signal)
-        signal.signal(signal.SIGTERM, _on_signal)
-
         with WeightVault(socket_dir=args.weight_cache_socket_dir) as vault:
-            logger.info_once(
+
+            def _on_signal(signum, frame):
+                nonlocal exit_code
+                exit_code = 128 + signum
+                vault.stop()
+
+            signal.signal(signal.SIGINT, _on_signal)
+            signal.signal(signal.SIGTERM, _on_signal)
+            logger.info(
                 "===== Weight Vault READY: serving on %s =====",
                 vault.socket_path,
             )
-            shutdown_event.wait()
+            vault.serve_forever()
         sys.exit(exit_code)
 
     def subparser_init(
