@@ -47,6 +47,7 @@ def test_nixl_side_channel_host_is_not_compile_factor(
         ("VLLM_EC_SIDE_CHANNEL_PORT", "5801"),
         ("VLLM_MOONCAKE_BOOTSTRAP_PORT", "8999"),
         ("MOONCAKE_REQUESTER_LOCAL_HOSTNAME", "node-1"),
+        ("MOONCAKE_PREFERRED_SEGMENT", "10.0.0.40:50053"),
     ],
 )
 def test_connector_network_envs_are_not_compile_factors(

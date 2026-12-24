@@ -2647,6 +2647,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_EC_SIDE_CHANNEL_PORT",
         "VLLM_MOONCAKE_BOOTSTRAP_PORT",
         "MOONCAKE_REQUESTER_LOCAL_HOSTNAME",
+        "MOONCAKE_PREFERRED_SEGMENT",
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
         "VLLM_MODEL_REDIRECT_PATH",
         "VLLM_HOST_IP",
