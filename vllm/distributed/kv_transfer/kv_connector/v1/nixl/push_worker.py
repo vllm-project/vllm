@@ -199,12 +199,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             if writer.is_alive():
                 raise TimeoutError("NIXL push writer still using registered KV memory")
 
-        # Concurrent callers share one drain.
-        with self._sending_transfers_lock:
+        # Wait for an active engine poll, then let one caller drain the WRITEs.
+        remaining = max(0, deadline - time.monotonic())
+        if not self._sending_transfers_lock.acquire(timeout=remaining):
+            raise TimeoutError("NIXL push completion poll still in progress")
+        try:
             previous = self._shutdown_future
             if previous is None:
-                future: Future[None] = Future()
-                self._shutdown_future = future
+                self._shutdown_future = future = Future()
+        finally:
+            self._sending_transfers_lock.release()
         if previous is not None:
             return previous.result(timeout=max(0, deadline - time.monotonic()))
 
@@ -968,9 +972,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             return results
         done_sending = results.finished_sending
 
-        # ``_pop_done_transfers`` mutates ``_sending_transfers``; the
-        # writer thread also appends to it, so guard the pop.
         with self._sending_transfers_lock:
+            # Shutdown can take over the WRITEs while we collect notifications.
+            if self._push_writer_stop.is_set():
+                return results
             done_pushing, failed_pushing = self._pop_done_transfers(
                 self._sending_transfers
             )

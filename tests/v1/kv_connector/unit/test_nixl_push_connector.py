@@ -2447,9 +2447,11 @@ class TestPushShutdown:
         from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
         from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 
-        monkeypatch.setattr(base_worker, "get_tensor_model_parallel_rank", lambda: 0)
+        tp = MagicMock(rank_in_group=0, world_size=1)
+        tp.broadcast_object.side_effect = lambda obj, src: obj
+        monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
         monkeypatch.setattr(
-            base_worker, "get_tensor_model_parallel_world_size", lambda: 1
+            base_worker, "get_current_attn_backends", lambda _: [FlashAttentionBackend]
         )
         monkeypatch.setattr(base_worker.current_platform, "set_device", lambda _: None)
         agent = MagicMock()
@@ -2468,18 +2470,9 @@ class TestPushShutdown:
             num_blocks=100,
             device="cpu",
         )
-        with (
-            patch.object(parallel_state, "get_tp_group") as group,
-            patch.object(
-                base_worker,
-                "get_current_attn_backends",
-                return_value=[FlashAttentionBackend],
-            ),
-        ):
-            group.return_value.broadcast_object.side_effect = lambda obj, src: obj
-            kv_transfer_state.ensure_kv_transfer_initialized(
-                config, as_single_stage(kv_cache_config)
-            )
+        kv_transfer_state.ensure_kv_transfer_initialized(
+            config, as_single_stage(kv_cache_config)
+        )
         connector = kv_transfer_state.get_kv_transfer_group()
         assert isinstance(connector, NixlPushConnector)
         worker = connector.connector_worker
@@ -2601,8 +2594,6 @@ class TestPushShutdown:
 
     @staticmethod
     def _expire_drain(worker):
-        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import push_worker
-
         with patch.object(push_worker, "time", wraps=time) as clock:
             # Expire the budget on the first backoff, without sleeping.
             budget = envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS

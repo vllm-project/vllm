@@ -341,14 +341,14 @@ Two per-request timers are armed on the scheduler:
 
 ## Shutdown
 
-Keep D running while P drains its WRITEs. P polls active WRITEs so D can
-receive completion notifications. It releases completed and failed WRITE
-handles before unregistering KV memory.
+Keep D running while P shuts down so it can receive completion notifications.
+P stops the writer, polls outstanding WRITEs and releases their handles
+before unregistering KV memory.
 
-`--shutdown-timeout` controls request draining. The worker has a separate
-`VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` budget for the writer, handshakes
-and WRITE cleanup, including release retries. On timeout the worker raises
-`TimeoutError` and keeps KV memory registered for the next shutdown attempt.
+`--shutdown-timeout` controls request draining. The writer, handshakes and
+WRITE cleanup share the worker's `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`
+budget. On timeout, the worker raises `TimeoutError` and keeps KV memory
+registered for the next shutdown attempt.
 
 ## Failure handling
 
@@ -358,10 +358,10 @@ and WRITE cleanup, including release retries. On timeout the worker raises
   records the failure and keeps the receive pending. Earlier registrations
   may still trigger WRITEs into the same blocks.
 * **P-side handshake failure** — P logs the failure and skips the WRITE.
-  P's lease and D's watchdog expire as usual.
-* **P-side WRITE submission failure** — P records the failure and releases
-  the handle if it has one. During shutdown, the writer passes the handle
-  to the drain because NIXL may already have posted the WRITE.
+  P reclaims the blocks when the lease expires.
+* **P-side WRITE submission failure** — P records the failure. If submission
+  raises during shutdown, NIXL may already have accepted the WRITE, so P
+  polls the handle before releasing it.
 
 ## Summary
 
