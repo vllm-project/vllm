@@ -81,7 +81,6 @@ async def test_chat_with_input_type(client: openai.AsyncOpenAI):
     assert response.status == "completed"
 
 
-@pytest.mark.skip_rust_frontend("rejects agent_message input items")
 @pytest.mark.asyncio
 async def test_agent_message_input(client: openai.AsyncOpenAI):
     """A task Codex sends a subagent: a header, then the payload in plain text."""
