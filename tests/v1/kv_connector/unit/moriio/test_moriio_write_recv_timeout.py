@@ -134,11 +134,14 @@ def test_dead_prefill_fails_its_request(monkeypatch, multi, policy):
     assert decode.pool.get_num_free_blocks() == free_before
 
 
-@pytest.mark.parametrize("same_step", [False, True])
-def test_finished_save_does_not_free_a_pending_receive(monkeypatch, same_step):
-    """Another MultiConnector child can report `finished_sending` for the
-    timed-out request while the prefill may still write its blocks."""
+@pytest.mark.parametrize("order", ["save_first", "receive_first", "same_step"])
+def test_blocks_wait_for_both_the_receive_and_a_save(monkeypatch, order):
+    """Another MultiConnector child can delay the free of a timed-out request
+    until its own `finished_sending`."""
     decode = _Decode(monkeypatch)
+    monkeypatch.setattr(
+        decode.scheduler, "_connector_finished", lambda request: (True, None)
+    )
     free_before = decode.pool.get_num_free_blocks()
     request = decode.add_waiting_request()
     held = decode.pool.get_num_free_blocks()
@@ -146,10 +149,15 @@ def test_finished_save_does_not_free_a_pending_receive(monkeypatch, same_step):
     decode.clock.now += TIMEOUT_S
     decode.step()
 
-    if not same_step:
+    if order == "save_first":
         decode.step(saved=req_ids)
-        assert decode.pool.get_num_free_blocks() == held
-    decode.step(req_ids, saved=req_ids if same_step else None)
+    elif order == "receive_first":
+        decode.step(req_ids)
+    assert decode.pool.get_num_free_blocks() == held
+    decode.step(
+        req_ids if order != "receive_first" else (),
+        saved=req_ids if order != "save_first" else None,
+    )
     assert request.request_id not in decode.scheduler.requests
     assert decode.pool.get_num_free_blocks() == free_before
 

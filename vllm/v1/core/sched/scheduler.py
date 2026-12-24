@@ -546,6 +546,8 @@ class Scheduler(SchedulerInterface):
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         self._aborted_kv_loads: set[str] = set()
+        # The aborted loads whose request also waits for a finished_sending.
+        self._aborted_kv_loads_saving: set[str] = set()
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
@@ -3678,6 +3680,8 @@ class Scheduler(SchedulerInterface):
 
         if connector_delay_free_blocks:
             self._kv_transfer_req_ids.add(request_id)
+            if delay_free_blocks:
+                self._aborted_kv_loads_saving.add(request_id)
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
             self._free_blocks(request)
@@ -4260,20 +4264,23 @@ class Scheduler(SchedulerInterface):
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
             assert req_id in self.requests
+            self._aborted_kv_loads_saving.discard(req_id)
             if req_id in self._aborted_kv_loads:
                 continue  # A load still writes the blocks: finished_recving frees.
             self._free_blocks(self.requests[req_id])
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
             assert req_id in self.requests
-            self._kv_transfer_req_ids.discard(req_id)
             req = self.requests[req_id]
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                self._kv_transfer_req_ids.discard(req_id)
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
             else:
                 assert RequestStatus.is_finished(req.status)
                 self._aborted_kv_loads.discard(req_id)
+                if req_id in self._aborted_kv_loads_saving:
+                    continue  # finished_sending frees.
                 self._free_blocks(self.requests[req_id])
 
     def _update_requests_with_invalid_blocks(
