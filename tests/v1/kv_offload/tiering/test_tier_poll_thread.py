@@ -19,6 +19,7 @@ import pytest
 
 import vllm.v1.kv_offload.tiering.manager as tiering_manager
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     LookupResult,
     Medium,
     OffloadingManager,
@@ -855,16 +856,16 @@ def test_commit_hits_pins_readable_keys():
         ctx = ReqContext(req_id="req-1")
         manager.on_new_request(ctx)
         key = OffloadKey(b"k")
-        write = manager.primary_tier.prepare_write([key], ctx)
+        write = manager.primary_tier.prepare_write([key], {}, ctx)
         assert write is not None
-        manager.primary_tier.complete_write(write.keys_to_store, ctx, True)
+        manager.primary_tier.complete_write(write.keys_to_store, {}, ctx, True)
         assert manager.primary_tier.lookup(key, ctx) is LookupResult.HIT
 
-        sources = manager.commit_hits([key], ctx)
-        assert sources == {key: CacheHitSource.HOST}
+        committed = manager.commit_hits([key], [16], ctx)
+        assert committed == CommittedHits({key: CacheHitSource.HOST}, readable=True)
         assert key in manager._req_state["req-1"].commit_pins
 
-        manager.commit_hits((), ctx)
+        manager.commit_hits((), (), ctx)
     finally:
         manager.shutdown()
 
@@ -889,7 +890,7 @@ def test_failed_submit_drops_batch_and_marks_request():
         ctx = ReqContext(req_id="req-1")
         manager.on_new_request(ctx)
         key = OffloadKey(b"k")
-        manager._queue_promotion(0, key, ctx)
+        manager._queue_promotion(0, key, None, ctx)
         assert key in manager._inflight_promotion_keys
 
         with pytest.raises(RuntimeError):
@@ -913,7 +914,7 @@ def test_failed_submit_after_materialize_releases_primary_write():
     try:
         ctx = ReqContext(req_id="req-1")
         manager.on_new_request(ctx)
-        manager._queue_promotion(0, OffloadKey(b"k"), ctx)
+        manager._queue_promotion(0, OffloadKey(b"k"), 16, ctx)
 
         with pytest.raises(RuntimeError):
             manager._flush_pending_promotions()

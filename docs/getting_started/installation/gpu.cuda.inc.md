@@ -38,8 +38,9 @@ precompiled kernels for the installed FlashInfer and CUDA versions. Without them
 vLLM downloads and compiles kernels at startup, which can add several minutes on
 Ampere and newer GPUs, **especially Blackwell**, and logs a warning. Run it in the
 same Python environment after every vLLM install or upgrade, and in custom
-container images. The kernels are tied to the FlashInfer version, and FlashInfer
-refuses to import when they do not match, so an upgrade needs them refreshed.
+container images. It does not need a GPU. The kernels are tied to the FlashInfer
+version, and FlashInfer ignores kernels that do not match, so an upgrade needs
+them refreshed.
 With a PyTorch built for CUDA older than 12.9, only `flashinfer-cubin` is
 installed, because FlashInfer does not publish `flashinfer-jit-cache` for it.
 For CUDA overrides and nightly kernels, use the
@@ -162,6 +163,11 @@ You can find more information about vLLM's wheels in [Install the latest code](#
     It is recommended to use the same commit ID for the source code as the vLLM wheel you have installed. Please refer to [Install the latest code](#install-the-latest-code) for instructions on how to install a specified wheel.
 
 #### Full build (with compilation) {#full-build}
+
+!!! warning "CUDA Toolkit requirement"
+    Building vLLM CUDA extensions from source requires CUDA Toolkit 12.8 or newer.
+    Support for CUDA 12.8 is deprecated and will be removed in a future release.
+    DeepGEMM, FlashMLA and DeepSelect require CUDA 12.9 or newer.
 
 !!! note "Compiler requirement"
     Building from source requires GCC/G++ ≥ 13 ([#58158](https://github.com/vllm-project/vllm/issues/58158)).

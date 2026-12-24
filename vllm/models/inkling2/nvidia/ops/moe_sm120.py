@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SM120/121 expert GEMMs with native NVFP4 MMA and dequantized MXFP8.
+"""SM120/121 expert GEMMs with block-scaled NVFP4 and MXFP8 operands.
 
 Weights remain row-major, while activations retain Inkling2's tile-padded
 R8c4/R128c4 layout and its four-or-six quantization and outer row scales.
@@ -85,22 +85,6 @@ def _expert_gemm(
 
 
 @triton.jit
-def _dequant_e4m3(values, exponents):
-    exponents = exponents.to(tl.uint32)
-    scales = tl.where(exponents == 0, 0x00400000, exponents << 23)
-    scales = scales.to(tl.float32, bitcast=True)
-    return (values.to(tl.float32) * scales).to(tl.bfloat16)
-
-
-@triton.jit
-def _expand_scales(scales):
-    rows: tl.constexpr = scales.shape[0]
-    groups: tl.constexpr = scales.shape[1]
-    scales = tl.broadcast_to(scales[:, :, None], (rows, groups, 32))
-    return tl.reshape(scales, (rows, groups * 32))
-
-
-@triton.jit
 def _mxfp8_gemm(
     Act,
     ActScale,
@@ -139,25 +123,19 @@ def _mxfp8_gemm(
             weight + cols[:, None].to(tl.int64) * K + kp[None, :],
             col_mask[:, None],
         )
-        w_scale = _expand_scales(
-            tl.load(
-                weight_scale + cols[:, None] * (K // 32) + kg[None, :],
-                col_mask[:, None],
-            )
+        w_scale = tl.load(
+            weight_scale + cols[:, None] * (K // 32) + kg[None, :],
+            col_mask[:, None],
         )
         a = tl.load(
             Act + rows[:, None].to(tl.int64) * K + kp[None, :],
             row_mask[:, None],
         )
-        a_scale = _expand_scales(
-            tl.load(
-                ActScale + _scale_offsets(rows[:, None], kg[None, :], K // 32, TILE),
-                row_mask[:, None],
-            )
+        a_scale = tl.load(
+            ActScale + _scale_offsets(rows[:, None], kg[None, :], K // 32, TILE),
+            row_mask[:, None],
         )
-        acc = tl.dot(
-            _dequant_e4m3(w, w_scale), tl.trans(_dequant_e4m3(a, a_scale)), acc
-        )
+        acc = tl.dot_scaled(w, w_scale, "e4m3", tl.trans(a), a_scale, "e4m3", acc)
     acc = acc * tl.load(ExpertScale + expert)
     tl.store(
         Out + rows[None, :].to(tl.int64) * N + cols[:, None],
@@ -220,11 +198,9 @@ def mxfp8_bmm(
     n, k = weight.shape[1:]
     assert k % 128 == 0
     if plan.tile <= 16:
-        block_n, block_t, num_warps = 128, 16, 4
-    elif plan.tile <= 64:
-        block_n, block_t, num_warps = 128, 64, 4
+        block_n, block_t, num_warps, num_stages = 64, 16, 4, 3
     else:
-        block_n, block_t, num_warps = 256, 128, 8
+        block_n, block_t, num_warps, num_stages = 128, min(64, plan.tile), 4, 2
     grid = (triton.cdiv(n, block_n), plan.max_ctas * triton.cdiv(plan.tile, block_t))
     return grid, dict(
         Act=act,
@@ -242,7 +218,7 @@ def mxfp8_bmm(
         BT=block_t,
         BK=128,
         num_warps=num_warps,
-        num_stages=3,
+        num_stages=num_stages,
         launch_pdl=True,
     )
 

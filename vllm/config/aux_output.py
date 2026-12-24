@@ -24,6 +24,11 @@ class AuxOutputConfig:
     """Store the final hidden states (LM-head input) in shared objects under
     `object_key_prefix`."""
 
+    return_topk_logprobs: int | None = Field(default=None, gt=0)
+    """Store the top-`k` next-token IDs (`topk_token_ids`, int32 `[k]`) and
+    log-probabilities (`topk_logprobs`, float32 `[k]`, log-softmax of the raw
+    logits) in shared objects under `object_key_prefix`."""
+
     max_bytes: int | None = Field(default=None, gt=0)
     """Initial capacity, or `None` to derive it from the KV cache capacity.
     Grows when every object is referenced."""
@@ -56,11 +61,12 @@ class AuxOutputConfig:
     @property
     def aux_fields(self) -> frozenset[str]:
         """Registry-managed auxiliary output fields enabled in shared objects."""
-        return (
-            frozenset(("hidden_states",))
-            if self.enable_return_hidden_states
-            else frozenset()
-        )
+        fields: list[str] = []
+        if self.enable_return_hidden_states:
+            fields.append("hidden_states")
+        if self.return_topk_logprobs is not None:
+            fields.append("topk_logprobs")
+        return frozenset(fields)
 
     @property
     def enabled(self) -> bool:
@@ -73,6 +79,7 @@ class AuxOutputConfig:
         """
         ignored_factors = {
             "enable_return_hidden_states",
+            "return_topk_logprobs",
             "max_bytes",
             "object_key_prefix",
             "object_store",

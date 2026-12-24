@@ -12,10 +12,15 @@ its num_computed_tokens then measures how much offloaded KV actually loaded.
 Expected hits: How many tokens we expect to load for different attention patterns;
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group, sliding_window_layer
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    create_worker_offload_region,
+)
 from tests.v1.kv_connector.unit.utils import (
     create_model_runner_output,
     create_request,
@@ -26,6 +31,9 @@ from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    OffloadingConnectorScheduler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
@@ -38,6 +46,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 BS = 4  # tokens per block, and per offloaded chunk
 MAX_STEPS = 40
@@ -84,7 +93,53 @@ def _groups(layout):
     return [new_kv_cache_group([f"layer{i}"], s) for i, s in enumerate(specs)]
 
 
-def _run(layout, prompt_chunks, expected_hit_tokens):
+def _serve(scheduler, prompt_chunks):
+    """Run one prompt and its stores to completion; return its hit tokens."""
+    num_tokens = prompt_chunks * BS + 1
+    request = create_request(
+        num_tokens=num_tokens,
+        common_prefix_len=num_tokens,
+        block_size=BS,
+        max_tokens=1,
+    )
+    scheduler.add_request(request)
+    hit = None
+    steps = 0
+    while scheduler.has_requests() and steps < MAX_STEPS:
+        steps += 1
+        output = scheduler.schedule()
+        is_scheduled = False
+        if output.scheduled_new_reqs:
+            assert len(output.scheduled_new_reqs) == 1
+            assert output.scheduled_new_reqs[0].req_id == request.request_id
+            is_scheduled = True
+            hit = output.scheduled_new_reqs[0].num_computed_tokens
+
+        step_requests = [request] if is_scheduled else []
+
+        # There is no worker. Once load_jobs are reported, fake all jobs
+        # complete; async loads therefore report finished_recving now.
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        jobs = set(meta.load_jobs) | set(meta.store_jobs)
+        finished_recving = {e.req_id for e in meta.load_jobs.values() if not e.sync}
+
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output(
+                step_requests,
+                finished_recving=finished_recving or None,
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs=dict.fromkeys(jobs, 1)
+                ),
+            ),
+        )
+
+    assert request.is_finished(), f"not finished within {MAX_STEPS} steps"
+    return hit
+
+
+def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
     mixed = layout == "full/full8"
     vllm_config = create_vllm_config(
         block_size=2 * BS if mixed else BS,
@@ -105,70 +160,34 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
     kv_cache_config = KVCacheConfig(
         num_blocks=1024, kv_cache_tensors=[], kv_cache_groups=_groups(layout)
     )
-    scheduler = create_scheduler(
-        vllm_config,
-        kv_cache_config=kv_cache_config,
-        hash_block_size=BS if mixed else None,
-    )
+    # join_only: the scheduler maps a region the worker already created.
+    worker_region = create_worker_offload_region(vllm_config, kv_cache_config)
     try:
-        connector = scheduler.connector
-        assert isinstance(connector, OffloadingConnector)
-        assert connector.connector_scheduler is not None
-        manager = connector.connector_scheduler.manager
-        assert isinstance(manager, TieringOffloadingManager)
-        secondary = manager.secondary_tiers[0]
-        assert isinstance(secondary, ExampleSecondaryTierManager)
-        secondary.chunks = _HoldsEverything()
-        assert manager.primary_tier._get_num_free_chunks() == CAPACITY_CHUNKS
-
-        request = create_request(
-            num_tokens=prompt_chunks * BS + 1, block_size=BS, max_tokens=1
+        scheduler = create_scheduler(
+            vllm_config,
+            kv_cache_config=kv_cache_config,
+            hash_block_size=BS if mixed else None,
         )
-        scheduler.add_request(request)
-        hit = None
-        steps = 0
-        while not request.is_finished() and steps < MAX_STEPS:
-            steps += 1
-            output = scheduler.schedule()
-            is_scheduled = False
-            if output.scheduled_new_reqs:
-                assert len(output.scheduled_new_reqs) == 1
-                assert output.scheduled_new_reqs[0].req_id == request.request_id
-                is_scheduled = True
-                hit = output.scheduled_new_reqs[0].num_computed_tokens
+        try:
+            connector = scheduler.connector
+            assert isinstance(connector, OffloadingConnector)
+            assert connector.connector_scheduler is not None
+            manager = connector.connector_scheduler.manager
+            assert isinstance(manager, TieringOffloadingManager)
+            secondary = manager.secondary_tiers[0]
+            assert isinstance(secondary, ExampleSecondaryTierManager)
+            secondary.chunks = _HoldsEverything()
+            assert manager.primary_tier._get_num_free_chunks() == CAPACITY_CHUNKS
 
-            step_requests = [request] if is_scheduled else []
-
-            # There is no worker. Once load_jobs are reported, fake all jobs
-            # complete; async loads therefore report finished_recving now.
-            meta = output.kv_connector_metadata
-            assert isinstance(meta, OffloadingConnectorMetadata)
-            jobs = set(meta.load_jobs) | set(meta.store_jobs)
-            finished_recving = {e.req_id for e in meta.load_jobs.values() if not e.sync}
-
-            scheduler.update_from_output(
-                output,
-                create_model_runner_output(
-                    step_requests,
-                    finished_recving=finished_recving or None,
-                    kv_connector_worker_meta=OffloadingWorkerMetadata(
-                        completed_jobs=dict.fromkeys(jobs, 1)
-                    ),
-                ),
-            )
-
-        assert request.is_finished(), f"not finished within {MAX_STEPS} steps"
-        assert hit is not None
-        multi_group = len(kv_cache_config.kv_cache_groups) > 1
-        if multi_group and prompt_chunks > CAPACITY_CHUNKS:
-            # The connector cannot yet shrink a multi-group promotion set:
-            # joint demand over the capacity collapses the walk to zero.
-            # Assert against expected_hit_tokens when it can.
-            assert hit == 0
-        else:
-            assert hit == expected_hit_tokens
+            if resend:
+                secondary.chunks = {}
+                assert _serve(scheduler, prompt_chunks) == 0
+                assert scheduler.reset_prefix_cache()
+            assert _serve(scheduler, prompt_chunks) == expected_hit_tokens
+        finally:
+            scheduler.shutdown()
     finally:
-        scheduler.shutdown()
+        worker_region.cleanup()
 
 
 @pytest.mark.parametrize(
@@ -193,3 +212,33 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
 )
 def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
     _run(layout, prompt_chunks, expected_hit_tokens)
+
+
+@pytest.mark.parametrize("prompt_chunks", [16, 24])
+def test_resent_prompt_larger_than_the_cpu_tier_loads_what_fits(prompt_chunks):
+    """Storing the prompt leaves part of it only on the secondary tier."""
+    _run("full", prompt_chunks, CAPACITY_CHUNKS * BS, resend=True)
+
+
+def test_promoted_hit_reports_its_secondary_tier():
+    """Chunks promoted while the request waits count as secondary-tier hits."""
+    get_hit_sources = OffloadingConnectorScheduler.get_external_cache_hit_sources
+    reported = []
+
+    def record_hit_sources(self, *args, **kwargs):
+        reported.append(get_hit_sources(self, *args, **kwargs))
+        return reported[-1]
+
+    with (
+        # The example tier is CPU-backed; give it a source the primary lacks.
+        patch.object(
+            ExampleSecondaryTierManager, "cache_hit_source", CacheHitSource.DISK
+        ),
+        patch.object(
+            OffloadingConnectorScheduler,
+            "get_external_cache_hit_sources",
+            record_hit_sources,
+        ),
+    ):
+        _run("full", 8, 32)
+    assert reported[-1] == {CacheHitSource.DISK: 32}

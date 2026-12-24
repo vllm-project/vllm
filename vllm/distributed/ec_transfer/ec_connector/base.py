@@ -26,6 +26,7 @@ The class provides the following primitives:
 import enum
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -235,6 +236,10 @@ class ECConnectorBase(ABC):
 
         """
         return None
+
+    def time_encoder_forward(self) -> AbstractContextManager[None]:
+        """Optionally measure a scheduled multimodal encoder batch."""
+        return nullcontext()
 
     def get_ec_connector_stats(self) -> "ECConnectorStats | None":
         """Get the EC connector stats collected during the last interval.

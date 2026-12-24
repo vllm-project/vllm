@@ -36,6 +36,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingManager,
     OffloadingSpec,
     OffloadingWorker,
+    StoreTrigger,
     TransferResult,
 )
 from vllm.v1.kv_offload.config import (
@@ -106,6 +107,7 @@ def _make_worker(
     rank: int = 0,
     canonical_layout: bool = False,
     config_replicated_layout: bool = True,
+    store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,),
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -115,6 +117,7 @@ def _make_worker(
     spec = MagicMock(spec=OffloadingSpec)
     spec.replicated_layout = replicated_layout
     spec.async_init = False
+    spec.store_triggers = store_triggers
     spec.config = MagicMock()
     spec.config.replicated_layout = replicated_layout and config_replicated_layout
     spec.config.canonical_layout = canonical_layout
@@ -141,16 +144,25 @@ def _make_worker(
     return worker, spec
 
 
-def _store_metadata(job_id: int) -> OffloadingConnectorMetadata:
+def _store_metadata(
+    job_id: int,
+    *,
+    src_block_id: int = 0,
+    dst_spec: LoadStoreSpec | None = None,
+    jobs_to_flush: set[int] | None = None,
+) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={},
         store_jobs={
             job_id: TransferJob(
                 req_id="req",
-                src_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
-                dst_spec=LoadStoreSpec(),
+                src_spec=GPULoadStoreSpec(
+                    [src_block_id], group_sizes=(1,), block_indices=(0,)
+                ),
+                dst_spec=dst_spec if dst_spec is not None else LoadStoreSpec(),
             )
         },
+        jobs_to_flush=jobs_to_flush,
     )
 
 
@@ -381,8 +393,9 @@ def test_failed_load_fails_its_request():
     _, finished_recving = worker.get_finished(set())
 
     assert finished_recving == {"req"}
-    assert worker.take_failed_recving() == {"req"}
     assert worker.take_failed_recving() == set()
+    assert worker.get_block_ids_with_load_errors() == {0}
+    assert worker.get_block_ids_with_load_errors() == set()
     meta = worker.build_connector_worker_meta()
     assert meta is not None
     assert meta.completed_jobs == {12: 1}
@@ -422,7 +435,8 @@ def test_async_load_submit_rejected_fails_its_request():
 
     _, finished_recving = worker.get_finished(set())
     assert finished_recving == {"req"}
-    assert worker.take_failed_recving() == {"req"}
+    assert worker.take_failed_recving() == set()
+    assert worker.get_block_ids_with_load_errors() == {0}
     meta = worker.build_connector_worker_meta()
     assert meta is not None
     assert meta.completed_jobs == {15: 1}
@@ -463,6 +477,18 @@ def test_fatal_load_is_terminal():
 
     with pytest.raises(RuntimeError, match="load job 18 failed fatally"):
         worker.get_finished(set())
+
+
+def test_async_load_failure_with_multiple_groups_uses_failed_recving():
+    worker, _ = _make_worker(_kv_cache_config(2))
+    worker.start_kv_transfers(_load_metadata(20))
+    worker.worker.get_finished.return_value = _failed(20)
+
+    _, finished_recving = worker.get_finished(set())
+
+    assert finished_recving == {"req"}
+    assert worker.take_failed_recving() == {"req"}
+    assert worker.get_block_ids_with_load_errors() == set()
 
 
 def test_offloading_connector_worker_accepts_plugin_spec_default_layout():
@@ -1044,17 +1070,24 @@ def test_the_flush_copy_goes_out_before_the_background_ones():
 def test_no_flush_submits_the_deferred_stores_without_a_wait():
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.prepare_store_kv(_store_metadata(70))
+    meta = _store_metadata(71)
 
-    worker.handle_preemptions(_empty_metadata())
+    worker.handle_preemptions(meta)
 
     assert worker.worker is not None
-    worker.worker.submit_store.assert_called_once()
+    assert [c.args[0] for c in worker.worker.submit_store.call_args_list] == [70]
+    assert list(meta.store_jobs) == [71]
     worker.worker.make_compute_wait.assert_not_called()
+
+    worker.prepare_store_kv(meta)
+    worker.handle_preemptions(_empty_metadata())
+    assert [c.args[0] for c in worker.worker.submit_store.call_args_list] == [70, 71]
 
 
 def test_a_flushed_load_job_makes_compute_wait():
     """A cache reset and a preempted sync load put load ids in jobs_to_flush."""
     worker, _ = _make_worker(_kv_cache_config(1))
+    worker.start_kv_transfers(_load_metadata(77))
     metadata = _empty_metadata()
     metadata.jobs_to_flush = {77}
 
@@ -1077,6 +1110,193 @@ def test_make_compute_wait_covers_only_the_flush_jobs():
     worker.worker.make_compute_wait.assert_called_once_with({51})
 
 
+@pytest.mark.parametrize(
+    ("jobs_to_flush", "expected"),
+    [
+        ({59, 60, 62}, [("wait", {59}), ("submit", 62), ("wait", {60, 62})]),
+        ({60, 62}, [("submit", 62), ("wait", {60, 62})]),
+        ({58, 60, 62}, [("wait", {58}), ("submit", 62), ("wait", {60, 62})]),
+    ],
+    ids=["async-load", "stores-only", "sync-load"],
+)
+def test_flushed_loads_are_fenced_before_current_stores(
+    jobs_to_flush: set[int], expected: list[tuple[str, object]]
+):
+    """Submit flushed stores in order and leave background stores until last."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    events: list[tuple[str, object]] = []
+    assert worker.worker is not None
+    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+        events.append(("submit", job_id)) or True
+    )
+    worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
+        ("wait", set(job_ids))
+    )
+
+    worker.start_kv_transfers(_load_metadata(58, sync=True))
+    worker.start_kv_transfers(_load_metadata(59, sync=False))
+    worker.prepare_store_kv(_store_metadata(60))
+    worker.prepare_store_kv(_store_metadata(61))
+    worker.handle_preemptions(_store_metadata(62, jobs_to_flush=jobs_to_flush))
+
+    assert events == [("submit", 60), *expected, ("submit", 61)]
+
+
+@pytest.mark.parametrize(
+    ("jobs_to_flush", "expected_events"),
+    [
+        ({62}, [("submit_store", 62), ("compute_wait", {62}), ("submit_store", 63)]),
+        (None, [("submit_store", 62), ("submit_store", 63)]),
+    ],
+)
+def test_preemption_stores_submit_in_handle_preemptions(
+    jobs_to_flush: set[int] | None,
+    expected_events: list[tuple[str, object]],
+):
+    worker, _ = _make_worker(
+        _kv_cache_config(1), store_triggers=(StoreTrigger.ON_PREEMPTION,)
+    )
+    events: list[tuple[str, object]] = []
+    assert worker.worker is not None
+    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+        events.append(("submit_store", job_id)) or True
+    )
+    worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
+        ("compute_wait", set(job_ids))
+    )
+
+    meta = _store_metadata(62, jobs_to_flush=jobs_to_flush)
+    meta.store_jobs.update(_store_metadata(63, src_block_id=1).store_jobs)
+
+    worker.handle_preemptions(meta)
+    assert events == expected_events
+    assert meta.store_jobs == {}
+    worker.prepare_store_kv(meta)
+    assert worker._unsubmitted_store_jobs == []
+
+    # Later reuse fences background store 63 once without resubmitting it.
+    events.clear()
+    later = _empty_metadata()
+    later.jobs_to_flush = {63}
+    worker.handle_preemptions(later)
+    assert events == [("compute_wait", {63})]
+
+
+def test_preemption_non_writer_acks_in_handle_preemptions():
+    non_writer, _ = _make_worker(
+        _kv_cache_config(1),
+        replicated_layout=True,
+        rank=1,
+        store_triggers=(StoreTrigger.ON_PREEMPTION,),
+    )
+    meta = _store_metadata(80)
+    non_writer.handle_preemptions(meta)
+    assert non_writer.worker is not None
+    non_writer.worker.submit_store.assert_not_called()
+    assert meta.store_jobs == {}
+    wmeta = non_writer.build_connector_worker_meta()
+    assert wmeta is not None and wmeta.completed_jobs == {80: 1}
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_preemption_store_runs_async_and_fences_on_later_reuse():
+    """Flushed urgent stores fence compute before overwrite, and background
+    preemption stores submitted in handle_preemptions() preserve source bytes
+    when fenced on a later step's reuse."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+    connector_worker, _ = _make_worker(
+        _kv_cache_config(1), store_triggers=(StoreTrigger.ON_PREEMPTION,)
+    )
+    worker = _cpu_worker(connector_worker)
+    connector_worker.worker = worker
+    try:
+        kv_tensor = connector_worker._kv_caches.tensors[0].tensor
+        kv_tensor[1].fill_(33)  # urgent reused block
+        kv_tensor[2].fill_(44)  # background block reused on a later step
+        kv_tensor[3].zero_()
+        kv_tensor[4].zero_()
+
+        metadata = _store_metadata(
+            1, src_block_id=1, dst_spec=CPULoadStoreSpec([0]), jobs_to_flush={1}
+        )
+        metadata.store_jobs.update(
+            _store_metadata(
+                2, src_block_id=2, dst_spec=CPULoadStoreSpec([1])
+            ).store_jobs
+        )
+        connector_worker.handle_preemptions(metadata)
+        assert metadata.store_jobs == {}
+
+        # Overwriting urgent block 1 must wait for job 1 via make_compute_wait.
+        kv_tensor[1].fill_(99)
+
+        # Next step reuses background block 2: handle_preemptions() fences job 2.
+        later = _empty_metadata()
+        later.jobs_to_flush = {2}
+        connector_worker.handle_preemptions(later)
+        kv_tensor[2].fill_(88)
+        torch.accelerator.current_stream().synchronize()
+        worker.wait({1, 2})
+        finished = worker.get_finished()
+        assert {(r.job_id, r.success) for r in finished} == {(1, True), (2, True)}
+
+        load_ptrs = resolve_device_pointers(
+            GPULoadStoreSpec([3, 4], group_sizes=(2,), block_indices=(0,)),
+            connector_worker._kv_caches,
+        )
+        assert worker.submit_load(3, CPULoadStoreSpec([0, 1]), load_ptrs)
+        worker.wait({3})
+        assert torch.equal(kv_tensor[3], torch.full_like(kv_tensor[3], 33))
+        assert torch.equal(kv_tensor[4], torch.full_like(kv_tensor[4], 44))
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_reset_flushed_store_is_not_overwritten_by_stale_deferred_store():
+    """A pre-reset deferred store must not overwrite a post-reset flushed store
+    that reuses the same CPU chunk."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
+    worker = _cpu_worker(connector_worker)
+    connector_worker.worker = worker
+    try:
+        kv_tensor = connector_worker._kv_caches.tensors[0].tensor
+        kv_tensor[1].fill_(11)  # stale pre-reset KV
+        kv_tensor[2].fill_(22)  # fresh post-reset KV
+        kv_tensor[3].zero_()
+
+        connector_worker.prepare_store_kv(
+            _store_metadata(1, src_block_id=1, dst_spec=CPULoadStoreSpec([0]))
+        )
+        connector_worker.handle_preemptions(
+            _store_metadata(
+                2,
+                src_block_id=2,
+                dst_spec=CPULoadStoreSpec([0]),
+                jobs_to_flush={1, 2},
+            )
+        )
+        torch.accelerator.current_stream().synchronize()
+
+        finished = worker.get_finished()
+        assert {(r.job_id, r.success) for r in finished} == {(1, True), (2, True)}
+
+        load_ptrs = resolve_device_pointers(
+            GPULoadStoreSpec([3], group_sizes=(1,), block_indices=(0,)),
+            connector_worker._kv_caches,
+        )
+        assert worker.submit_load(3, CPULoadStoreSpec([0]), load_ptrs)
+        worker.wait({3})
+        assert torch.equal(kv_tensor[3], torch.full_like(kv_tensor[3], 22))
+    finally:
+        worker.shutdown()
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
     """A fresh store makes compute wait without blocking the host."""
@@ -1096,6 +1316,36 @@ def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
 
     finished = worker.get_finished()
     assert [(r.job_id, r.success) for r in finished] == [(1, True)]
+
+
+def test_block_error_recovery_requires_one_full_attention_group():
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        _supports_block_error_recovery,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        MambaManager,
+        SingleTypeKVCacheManager,
+        SlidingWindowManager,
+    )
+
+    def config(params, count: int = 1):
+        group = SimpleNamespace(
+            manager_config=SimpleNamespace(params=params),
+        )
+        return SimpleNamespace(kv_cache_groups=[group] * count)
+
+    assert _supports_block_error_recovery(config(SingleTypeKVCacheManager.Params()))
+    assert not _supports_block_error_recovery(
+        config(SlidingWindowManager.Params(sliding_window=32))
+    )
+    assert not _supports_block_error_recovery(
+        config(MambaManager.Params(enable_prefix_caching=True))
+    )
+    assert not _supports_block_error_recovery(
+        config(SingleTypeKVCacheManager.Params(), count=2)
+    )
 
 
 def test_register_mamba_cache_block_stride_exceeds_page():

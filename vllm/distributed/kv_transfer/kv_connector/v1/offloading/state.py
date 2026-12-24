@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from itertools import islice
+from math import gcd
 from typing import Any, NamedTuple, overload
 
 from vllm.config import VllmConfig
@@ -13,10 +15,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    RSWAManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
@@ -31,8 +36,6 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
     TierFilter,
     TierMatcher,
-    get_offload_block_hash,
-    get_offload_group_idx,
     make_offload_key,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -61,10 +64,26 @@ class GroupOffloadConfig(NamedTuple):
     # Partial-tail data for this group comes from the scheduler's CoW hand-off
     # rather than the request block table.
     requires_cow_source: bool = False
+    # Blocks at the end of each stored chunk that must be readable by a hit.
+    required_suffix_blocks: int = 0
 
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
         return self.manager_config.manager_cls
+
+    @property
+    def frees_running_blocks(self) -> bool:
+        """Whether blocks of a running request can be freed and reused."""
+        return self.sliding_window_size_in_chunks is not None or issubclass(
+            self.manager_cls, RSWAManager
+        )
+
+    def cache_hit_first_chunk(self, num_tokens: int) -> int | None:
+        """First chunk a DFlash hit for `num_tokens` reads; None for other groups."""
+        if not issubclass(self.manager_cls, DFlashSlidingWindowManager):
+            return None
+        reach = self.manager_cls.sliding_window_reach(self.manager_config)
+        return max(num_tokens - reach, 0) // self.tokens_per_chunk
 
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
         window = self.sliding_window_size_in_chunks
@@ -77,10 +96,7 @@ class GroupOffloadConfig(NamedTuple):
             window = max(
                 window,
                 cdiv(
-                    config.params.sliding_window
-                    - 1
-                    + config.params.extra_retained_tokens
-                    + right_padding,
+                    self.manager_cls.sliding_window_reach(config) + right_padding,
                     self.tokens_per_chunk,
                 ),
             )
@@ -181,20 +197,29 @@ class SchedulerOffloadConfig(NamedTuple):
             kv_cache_config, vllm_config
         )
 
+        chunk_size_gcd = gcd(*spec.tokens_per_block) * spec.blocks_per_chunk
         kv_group_configs_list: list[GroupOffloadConfig] = []
         for group in spec.config.groups:
             group_id = group.group_id
             tokens_per_block = group.tokens_per_block
+            tokens_per_chunk = tokens_per_block * spec.blocks_per_chunk
             kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
+            required_suffix_blocks = 0
+            if issubclass(kv_cache_group.manager_cls, SlidingWindowManager):
+                # A shorter hit can end in any chunk, one token early for
+                # logits or at another group's chunk boundary.
+                max_hit_shift = max(1, tokens_per_chunk - chunk_size_gcd)
+                required_suffix_blocks = cdiv(
+                    kv_cache_group.sliding_window_reach + max_hit_shift,
+                    tokens_per_block,
+                )
             kv_group_configs_list.append(
                 GroupOffloadConfig(
                     group_idx=group_id,
                     tokens_per_block=tokens_per_block,
-                    tokens_per_chunk=tokens_per_block * spec.blocks_per_chunk,
-                    hashes_per_chunk=(
-                        (tokens_per_block * spec.blocks_per_chunk)
-                        // spec.tokens_per_hash
-                    ),
+                    tokens_per_chunk=tokens_per_chunk,
+                    hashes_per_chunk=tokens_per_chunk // spec.tokens_per_hash,
+                    required_suffix_blocks=required_suffix_blocks,
                     sliding_window_size_in_chunks=group.sliding_window_size_in_chunks,
                     block_size=kv_cache_group.block_size,
                     manager_config=kv_cache_group.manager_config,
@@ -207,10 +232,14 @@ class SchedulerOffloadConfig(NamedTuple):
             config.requires_cow_source for config in kv_group_configs
         )
         store_triggers = spec.store_triggers
-        if StoreTrigger.ON_PREEMPTION in store_triggers and has_partial_recurrent_group:
+        if (
+            StoreTrigger.ON_PREEMPTION in store_triggers
+            and has_partial_recurrent_group
+            and (retention_interval != 0 or spec.blocks_per_chunk != 1)
+        ):
             raise ValueError(
-                "store_trigger='on_preemption' is not supported for models with "
-                "Mamba prefix-caching KV cache groups."
+                "store_trigger='on_preemption' with Mamba prefix caching requires "
+                "prefix_cache_retention_interval=0 and blocks_per_chunk=1."
             )
         # Store sub-block tails only when core can reuse them. Recurrent blocks
         # stay unsharded under DCP and must divide the full-attention chunk.
@@ -258,6 +287,11 @@ class SchedulerOffloadConfig(NamedTuple):
 
         # Per-step KV bytes (per worker) loaded within the step (0 disables).
         sync_load_budget_bytes = int(spec.extra_config.get("sync_load_budget_bytes", 0))
+        if sync_load_budget_bytes < 0:
+            raise ValueError(
+                f"sync_load_budget_bytes "
+                f"({sync_load_budget_bytes}) must be non-negative."
+            )
         if sync_load_budget_bytes and has_partial_recurrent_group:
             # Sync loads are not yet ordered before the Mamba state pre-copy (#70632).
             logger.warning_once(
@@ -303,9 +337,7 @@ class _ChunkKeys(Sequence[OffloadKey]):
         group_idx: int,
         stride: int,
         indices: range | None = None,
-        remember_positions: tuple[dict[OffloadKey, int], int] | None = None,
     ):
-        self.remember_positions = remember_positions
         self.hashes = hashes
         self.group_idx = group_idx
         self.stride = stride
@@ -320,10 +352,7 @@ class _ChunkKeys(Sequence[OffloadKey]):
         return len(self._range())
 
     def __iter__(self) -> Iterator[OffloadKey]:
-        indices = self._range()
-        if self.remember_positions is None:
-            return (make_offload_key(self.hashes[i], self.group_idx) for i in indices)
-        return (self[i] for i in range(len(indices)))
+        return (make_offload_key(self.hashes[i], self.group_idx) for i in self._range())
 
     @overload
     def __getitem__(self, idx: int) -> OffloadKey: ...
@@ -333,100 +362,35 @@ class _ChunkKeys(Sequence[OffloadKey]):
     def __getitem__(self, idx: int | slice) -> "OffloadKey | _ChunkKeys":
         index = self._range()[idx]
         if isinstance(index, range):
-            return _ChunkKeys(
-                self.hashes, self.group_idx, self.stride, index, self.remember_positions
-            )
-        key = make_offload_key(self.hashes[index], self.group_idx)
-        if self.remember_positions is not None:
-            positions, tokens_per_hash = self.remember_positions
-            positions[key] = (index + 1) * tokens_per_hash
-        return key
+            return _ChunkKeys(self.hashes, self.group_idx, self.stride, index)
+        return make_offload_key(self.hashes[index], self.group_idx)
 
 
-class _RequestKeyIndex:
-    """Positions of one request's chunk keys, derived from its block hashes on
-    demand and shared by every ReqContext built for the request."""
+class KeyBatch(NamedTuple):
+    """Keys of one request and the end-token position of each."""
 
-    __slots__ = (
-        "config",
-        "hashes",
-        "groups",
-        "positions",
-        "hash_indices",
-        "indexed_hash_count",
-        "enumerated_hash_count",
-    )
-
-    def __init__(self, config: "SchedulerOffloadConfig", hashes: Sequence[bytes]):
-        self.config = config
-        self.hashes = hashes
-        self.groups = {group.group_idx: group for group in config.kv_group_configs}
-        self.positions: dict[OffloadKey, int] = {}
-        self.hash_indices: dict[bytes, int] = {}
-        self.indexed_hash_count = 0
-        self.enumerated_hash_count = 0
-
-    def _update_hash_index(self) -> None:
-        hashes = self.hashes
-        stop = len(hashes)
-        last = self.indexed_hash_count - 1
-        # A change to the last indexed chained hash invalidates the prefix.
-        if last >= 0 and (last >= stop or self.hash_indices.get(hashes[last]) != last):
-            self.hash_indices.clear()
-            self.enumerated_hash_count = 0
-            self.indexed_hash_count = 0
-        if self.indexed_hash_count < stop:
-            self.hash_indices.update(
-                (hashes[i], i) for i in range(self.indexed_hash_count, stop)
-            )
-            self.indexed_hash_count = stop
-
-    def get_position(self, key: OffloadKey) -> int | None:
-        position = self.positions.get(key)
-        if position is not None:
-            return position
-        group = self.groups.get(get_offload_group_idx(key))
-        if group is not None:
-            self._update_hash_index()
-            idx = self.hash_indices.get(get_offload_block_hash(key))
-            if idx is not None and (idx + 1) % group.hashes_per_chunk == 0:
-                return (idx + 1) * self.config.tokens_per_hash
-        return None
-
-    def get_prefix_keys(self, end_token: int | None) -> list[OffloadKey]:
-        # KVCR needs earlier resident keys even when only the tail transferred.
-        self._update_hash_index()
-        start = self.enumerated_hash_count
-        stop = len(self.hashes)
-        config = self.config
-        if end_token is not None:
-            stop = min(stop, end_token // config.tokens_per_hash)
-        if start < stop:
-            for group in config.kv_group_configs:
-                stride = group.hashes_per_chunk
-                first = (start // stride + 1) * stride - 1
-                for i in range(first, stop, stride):
-                    key = make_offload_key(self.hashes[i], group.group_idx)
-                    self.positions[key] = (i + 1) * config.tokens_per_hash
-            self.enumerated_hash_count = stop
-        positions = self.positions
-        keys = (
-            key
-            for key, position in positions.items()
-            if end_token is None or position <= end_token
-        )
-        return sorted(keys, key=positions.__getitem__)
+    keys: Sequence[OffloadKey]
+    positions: Sequence[int]
 
 
-@dataclass(frozen=True, slots=True)
-class _VllmReqContext(ReqContext):
-    _key_index: _RequestKeyIndex = field(kw_only=True, repr=False, compare=False)
+class LoadPlanInputs(NamedTuple):
+    """What a committed load plan was computed from; a change re-plans."""
 
-    def get_offload_key_position(self, key: OffloadKey) -> int | None:
-        return self._key_index.get_position(key)
+    num_computed_tokens: int
+    max_num_new_tokens: int | None
+    max_load_tokens: int | None
+    num_block_hashes: int
+    # Catches hashes a streaming turn replaced without changing their count.
+    last_block_hash: BlockHash | None
 
-    def get_prefix_keys(self, end_token: int | None) -> Sequence[OffloadKey]:
-        return self._key_index.get_prefix_keys(end_token)
+
+class CommittedLoadPlan(NamedTuple):
+    """A committed load that waits for its keys to become readable."""
+
+    keys: tuple[OffloadKey, ...]
+    # Each key's end-token position, parallel to `keys`.
+    positions: tuple[int, ...]
+    inputs: LoadPlanInputs
 
 
 @dataclass(slots=True)
@@ -509,6 +473,10 @@ class RequestOffloadState:
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
+    # Offload tokens beyond the locally computed prefix that this admission's
+    # own lookup confirmed readable from the offload tiers. 0 when lookup
+    # missed (e.g. when this connector cannot read the producer's tier).
+    num_offload_hit_tokens: int = 0
     # In-flight job IDs. Per the connector's invariant, at any given time
     # this contains either a single load job, or one or more store jobs.
     transfer_jobs: set[int] = field(default_factory=set)
@@ -534,29 +502,28 @@ class RequestOffloadState:
     # A load for this request failed; all its later lookups, including after
     # preemption, skip the offloaded cache so a faulting load is not retried.
     load_failed: bool = False
+    # Committed again instead of re-walked while its inputs hold; dropped once
+    # the load is prepared or the plan is released.
+    committed_plan: CommittedLoadPlan | None = None
     # Sources returned by the commit, kept for
     # get_external_cache_hit_sources().
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
     # Context captured at request_finished() and reused by post-finish calls.
     finished_context: ReqContext | None = None
-    key_index: _RequestKeyIndex = field(init=False)
+    # Positions of the partial-tail keys selected for a load or a store, without
+    # those that end a chunk of their group.
+    boundary_keys: dict[OffloadKey, int] = field(default_factory=dict)
+    # How far the manager knows the request's keys: the number of block hashes,
+    # the last of them, and the number of boundary keys.
+    num_reported_hashes: int = 0
+    last_reported_hash: BlockHash | None = None
+    num_reported_boundary_keys: int = 0
 
     def __post_init__(self) -> None:
         hashes = self.req.block_hashes
-        tokens_per_hash = self.config.tokens_per_hash
-        self.key_index = _RequestKeyIndex(self.config, hashes)
-        # A streaming turn can replace hashes while managers still hold earlier keys.
-        remember_positions = (
-            (self.key_index.positions, tokens_per_hash) if self.req.resumable else None
-        )
         self.group_states = tuple(
             RequestGroupState(
-                _ChunkKeys(
-                    hashes,
-                    group.group_idx,
-                    group.hashes_per_chunk,
-                    remember_positions=remember_positions,
-                )
+                _ChunkKeys(hashes, group.group_idx, group.hashes_per_chunk)
             )
             for group in self.config.kv_group_configs
         )
@@ -590,20 +557,35 @@ class RequestOffloadState:
     def freeze_context(self) -> None:
         self.finished_context = self.make_req_context()
 
-    def make_req_context(self) -> ReqContext:
+    def load_plan_inputs(self, max_num_new_tokens: int | None) -> LoadPlanInputs:
+        hashes = self.req.block_hashes
+        return LoadPlanInputs(
+            num_computed_tokens=self.num_locally_computed_tokens,
+            max_num_new_tokens=max_num_new_tokens,
+            max_load_tokens=self.max_load_tokens,
+            num_block_hashes=len(hashes),
+            last_block_hash=hashes[-1] if hashes else None,
+        )
+
+    def make_req_context(
+        self, load_tier_filter: TierFilter | None = None
+    ) -> ReqContext:
+        """Build the request's context; `load_tier_filter`, if given, replaces
+        the request's own for this call."""
         if self.finished_context is not None:
             return self.finished_context
-        return _VllmReqContext(
+        if load_tier_filter is None:
+            load_tier_filter = self.load_tier_filter
+        return ReqContext(
             req_id=self.req.request_id,
             kv_transfer_params=self.req.kv_transfer_params,
             kv_hints=self.req.kv_hints,
             session_id=self.req.session_id,
-            load_tier_filter=self.load_tier_filter,
+            load_tier_filter=load_tier_filter,
             num_computed_tokens=self.req.num_computed_tokens,
             num_in_flight_tokens=self.req.num_in_flight_tokens,
             num_prompt_tokens=self.req.num_prompt_tokens,
             num_tokens=self.req.num_tokens,
-            _key_index=self.key_index,
         )
 
     def update_block_id_groups(
@@ -649,11 +631,54 @@ class RequestOffloadState:
         limit = self.offload_token_limit
         return num if limit is None else min(num, limit)
 
-    def register_boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
+    def boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
         hash_idx = boundary_tokens // self.config.tokens_per_hash - 1
-        key = make_offload_key(self.req.block_hashes[hash_idx], group_idx)
-        self.key_index.positions[key] = boundary_tokens
+        return make_offload_key(self.req.block_hashes[hash_idx], group_idx)
+
+    def register_boundary_key(
+        self, group_config: GroupOffloadConfig, boundary_tokens: int
+    ) -> OffloadKey:
+        """Build a partial-tail key and record it for `take_unreported_keys()`."""
+        key = self.boundary_key(group_config.group_idx, boundary_tokens)
+        # The hash cursor reports a key that ends one of the group's chunks.
+        if boundary_tokens % group_config.tokens_per_chunk != 0:
+            self.boundary_keys[key] = boundary_tokens
         return key
+
+    def take_unreported_keys(self) -> list[KeyBatch]:
+        """Return the keys the request gained since the last call, in one batch
+        per group and one for the partial tails."""
+        batches: list[KeyBatch] = []
+        hashes = self.req.block_hashes
+        start, stop = self.num_reported_hashes, len(hashes)
+        if start and (start > stop or hashes[start - 1] != self.last_reported_hash):
+            # A streaming turn replaced hashes. They are chained, so an
+            # unchanged last hash means an unchanged prefix.
+            start = 0
+        if start < stop:
+            self.num_reported_hashes = stop
+            self.last_reported_hash = hashes[stop - 1]
+            for group_config, group_state in zip(
+                self.config.kv_group_configs, self.group_states
+            ):
+                first = start // group_config.hashes_per_chunk
+                last = stop // group_config.hashes_per_chunk
+                stride = group_config.tokens_per_chunk
+                if first < last:
+                    batches.append(
+                        KeyBatch(
+                            group_state.offload_keys[first:last],
+                            range((first + 1) * stride, (last + 1) * stride, stride),
+                        )
+                    )
+        num_reported = self.num_reported_boundary_keys
+        if len(self.boundary_keys) > num_reported:
+            tails = list(islice(self.boundary_keys.items(), num_reported, None))
+            batches.append(
+                KeyBatch([key for key, _ in tails], [pos for _, pos in tails])
+            )
+            self.num_reported_boundary_keys = len(self.boundary_keys)
+        return batches
 
     def update_num_hit_chunks(self, num_cached_tokens: int) -> None:
         for group_config, group_state in zip(

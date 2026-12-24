@@ -115,7 +115,7 @@ def pair_total(acc):
 
 @asm()
 def fence_async_shared():
-    """Order this thread's shared-memory writes before later bulk copies."""
+    """Order generic shared-memory accesses before later bulk copies."""
     return "fence.proxy.async.shared::cta;", "~{memory}", ()
 
 
@@ -395,8 +395,11 @@ class KdaWS:
             if t_g == 0:  # once every thread holds item j: item j + 1's page
                 wait(state_empty, j % 2, scope="cta")
                 if j + 1 < count:
+                    fence_async_shared()  # page: generic reads before the refill
                     self.load_page(args, page, following, state_full)
-            wait(ops_full + b, (j // 4) % 2, scope="cta")
+            cute.arch.mbarrier_wait(ops_full + b, (j // 4) % 2)
+            # Lets ptxas prove the warp is converged: no slow fallback copy of the scan.
+            cute.arch.sync_warp()
             if meta[b, 0] != 0:
                 request, head = meta[b, 1], meta[b, 2]
                 for t in cutlass.range_constexpr(T):

@@ -336,12 +336,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   // conditionally compiled so impl registration is in source file
   ops.def("fp32_router_gemm(Tensor! output, Tensor mat_a, Tensor mat_b) -> ()");
 
-  // HY V4 iHC boundary: optional post step, pre and RMSNorm (SM90+).
+  // iHC boundary: optional post step, pre and RMSNorm (SM90+).
   // conditionally compiled so impl registration is in source file
   ops.def(
-      "hy_v4_ihc_boundary(Tensor residual, Tensor? x, Tensor? post, "
+      "ihc_boundary(Tensor residual, Tensor? x, Tensor? post, "
       "Tensor weight, Tensor hc_scale, Tensor hc_base, Tensor? norm_weight, "
-      "float magnitude, float hc_eps, float rms_eps, float variance_eps, "
+      "float magnitude, float hc_eps, float post_eps, float rms_eps, "
+      "float variance_eps, "
       "bool round_before_norm, bool fp8_out=False) -> "
       "(Tensor, Tensor, Tensor, Tensor, Tensor)");
 #endif
@@ -1228,7 +1229,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
   ops.def(
       "cp_gather_and_upconvert_nvfp4_kv_cache(Tensor src_cache, Tensor! dst, "
       "Tensor block_table, Tensor workspace_starts, int batch_size, Tensor? "
-      "seq_starts=None) -> ()");
+      "seq_starts=None, str kv_cache_dtype=\"nvfp4_ds_mla\", Tensor? "
+      "scale=None) -> ()");
 
   ops.def(
       "indexer_k_quant_and_cache(Tensor k, Tensor! kv_cache, Tensor "
@@ -1315,4 +1317,4 @@ STABLE_TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, ops) {
            TORCH_BOX(&cp_gather_indexer_k_quant_cache));
 }
 
-REGISTER_EXTENSION(_C_stable_libtorch)
+REGISTER_EXTENSION(_C)

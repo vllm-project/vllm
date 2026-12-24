@@ -239,10 +239,7 @@ def test_filesystem_entry_survives_restart_and_is_promoted(
 
     cache_root = tmp_path / "encoder-cache"
     common = _server_args(cache_root)
-    env = {
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
-        "VLLM_LOGGING_LEVEL": "DEBUG",
-    }
+    env = {"VLLM_LOGGING_LEVEL": "DEBUG"}
     body = _request_body()
 
     with RemoteOpenAIServer(
@@ -296,7 +293,6 @@ def reset_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     if not current_platform.is_cuda() or current_platform.device_count() < 1:
         pytest.skip("Requires one CUDA GPU")
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     cache_root = tmp_path / "encoder-cache"
     prompt = {

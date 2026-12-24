@@ -11,20 +11,24 @@ Locking design
 --------------
 There is no explicit lock.  Thread safety is achieved by ownership:
 
-* _lookup_state and _lookup_batch are owned by whichever thread holds the
-  OffloadingManager lock.  lookup(), flush(), and cleanup() read and write
-  them directly.  That is usually the scheduler thread, but a tier reached
+* _lookup_state, _req_keys, and _lookup_batch are owned by whichever thread
+  holds the OffloadingManager lock.  lookup(), flush(), cleanup(), and reset()
+  access them directly.  That is usually the scheduler thread, but a tier reached
   through ParentManager -- a peer lookup fanning out from another tier, say --
   can arrive on the tiering manager's tier-poll thread instead.  Both hold
   the manager lock, so the accesses stay serialized.
 
 * _lookup_queue is written by the scheduler (flush → put_nowait, one item
-  per step) and read by the background thread (get).  queue.Queue is
-  thread-safe.
+  per step) and read by the background thread (get).  reset() also empties
+  it under the manager lock.  queue.SimpleQueue is thread-safe.
 
 * _pending_results is written by the background thread (put) and read by
   the scheduler (get_nowait inside drain_results).  queue.SimpleQueue is
   thread-safe by design.
+
+* _first_live_generation is written by reset() under the manager lock and
+  read by the background thread without it.  A stale read only costs an
+  extra probe, whose results drain_results() discards.
 
 lookup() accumulates new keys in _lookup_batch without touching the queue.
 flush() is called once per step from the tier's on_schedule_end(), posting
@@ -32,7 +36,7 @@ the entire batch as a single queue item so the background thread sees one
 batch per step.
 Results are drained on the first lookup after each flush, at flush(), and
 after worker shutdown. In-flight lookups with no remaining request references
-are retained until their results are drained, allowing new requests to share
+are retained until drained or reset, allowing new requests to share
 the same probe; a successful store drops such an orphan instead (see
 mark_present()).
 """
@@ -100,6 +104,8 @@ class AsyncLookupManager(ABC):
         # Results from an older state must not be applied after cleanup removes
         # and recreates a key.
         self._next_generation = 0
+        # Probes with an older generation were queued before the last reset().
+        self._first_live_generation = 0
 
         # Accumulates (key, req_context, generation) triples during lookup().
         # Flushed as one queue item per step by flush().
@@ -259,8 +265,8 @@ class AsyncLookupManager(ABC):
             if not state.request_ids:
                 del self._lookup_state[key]
                 continue
-            # Generations are opaque identity tokens compared for equality
-            # only, so bumping one key cannot affect another key's results.
+            # Results match on the exact generation, so bumping one key
+            # cannot affect another key's results.
             state.generation = self._next_generation
             self._next_generation += 1
             state.result = True
@@ -277,6 +283,19 @@ class AsyncLookupManager(ABC):
             state.request_ids.discard(req_id)
             if not state.request_ids and state.phase is not LookupPhase.IN_FLIGHT:
                 del self._lookup_state[key]
+
+    def reset(self) -> None:
+        """Discard cached and outstanding probes without waiting for the worker."""
+        # Keep generations increasing so late results cannot match new probes.
+        self._lookup_state.clear()
+        self._req_keys.clear()
+        self._lookup_batch.clear()
+        self._first_live_generation = self._next_generation
+        while True:
+            try:
+                self._lookup_queue.get_nowait()
+            except queue.Empty:
+                break
 
     def shutdown(self) -> None:
         """Stop the worker thread and drain completed lookups."""
@@ -306,6 +325,10 @@ class AsyncLookupManager(ABC):
                 continue
 
             for req_context, entries in batches.values():
+                # reset() clears _lookup_batch, so a batch never mixes generations
+                # from before and after a reset. One entry represents the group.
+                if entries[0][1] < self._first_live_generation:
+                    continue
                 keys = [key for key, _ in entries]
                 try:
                     hits = list(self.batch_lookup(keys, req_context))
