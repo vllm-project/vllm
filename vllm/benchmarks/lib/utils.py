@@ -5,8 +5,12 @@ import argparse
 import json
 import math
 import os
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
+
+import numpy as np
 
 
 def redact_sensitive_namespace(
@@ -126,6 +130,39 @@ def write_to_json(filename: str, records: list) -> None:
             cls=InfEncoder,
             default=lambda o: f"<{type(o).__name__} is not JSON serializable>",
         )
+
+
+@dataclass(frozen=True, slots=True)
+class LatencyStats:
+    """Summary of a latency distribution, in milliseconds."""
+
+    mean: float
+    std: float
+    median: float
+    # (percentile, value) pairs in the requested order.
+    percentiles: list[tuple[float, float]]
+
+
+def summarize_latencies_ms(
+    values_s: Sequence[float], selected_percentiles: Iterable[float]
+) -> LatencyStats:
+    """Summarize latencies given in seconds; an empty input yields zeros."""
+    values = values_s or 0
+    return LatencyStats(
+        mean=np.mean(values) * 1000,
+        std=np.std(values) * 1000,
+        median=np.median(values) * 1000,
+        percentiles=[
+            (p, np.percentile(values, p) * 1000) for p in selected_percentiles
+        ],
+    )
+
+
+def compute_tpot(latency: float, ttft: float, output_len: int) -> float | None:
+    """Mean time per output token after the first; None if output_len <= 1."""
+    if output_len <= 1:
+        return None
+    return (latency - ttft) / (output_len - 1)
 
 
 @contextmanager

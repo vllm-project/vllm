@@ -1139,6 +1139,10 @@ class ECCPUScheduler:
         return (size_bytes + block_size - 1) // block_size
 
     def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
+        # Prompt embeddings bypass the encoder and have no encoder output width.
+        if feature.modality == "prompt_embeds":
+            return
+
         mm_hash = feature.identifier
         if self._is_producer and self._cache.get(mm_hash) is None:
             shape = (
@@ -1249,6 +1253,8 @@ class ECCPUScheduler:
                     self._poll_step()
                 self._promote_completed_reads()
             meta.loads = self._pending_loads
+            # EmbeddingCache.alloc sorts the unique block IDs of each entry.
+            meta.load_blocks_sorted = True
             self._pending_loads = {}
         if self._nixl_enabled:
             self._first_in_batch = True

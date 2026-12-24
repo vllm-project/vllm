@@ -1704,7 +1704,6 @@ class MLADCPManager:
         self.output_head_dim = output_head_dim
         self.query_dtype = query_dtype
         self.output_dtype = output_dtype
-        self.is_lse_base_on_e = is_lse_base_on_e
         self.direct_a2a: DirectDCPA2AWorkspace | None = None
         # Set when the combine can merge W_UV-projected outputs instead.
         self.v_up_proj_combine: Callable[..., None] | None = None
