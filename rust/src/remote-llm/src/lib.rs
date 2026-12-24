@@ -401,14 +401,42 @@ fn tokenizer_from_model_info(
     }
 }
 
+/// Map a worker's gRPC status to an [`Error`] that carries the worker's
+/// error chain as is. Redacting it for clients is up to the HTTP layer.
 fn status_to_llm_error(status: Status) -> Error {
-    let message = status.to_report_string();
-    match status.code() {
+    let code = status.code();
+    let message = StatusChain(&status).to_report_string();
+    match code {
+        // The worker's own message, as a local request error would read.
         Code::InvalidArgument | Code::OutOfRange | Code::FailedPrecondition => {
             Error::RemoteInvalidRequest { message }
         }
         Code::Unavailable | Code::ResourceExhausted => Error::Unavailable { message },
-        _ => remote_error(message),
+        // Every other code becomes an internal error; keep it in the text.
+        _ => remote_error(format!("{code:?}: {message}")),
+    }
+}
+
+/// A gRPC status as an error chain: the status message, then the local
+/// transport error, if any, that produced the status. Unlike `Status`'s own
+/// `Display`, it leaves out tonic's `code: '...', message: "..."` framing.
+/// The message is optional on the wire; without one, the code's description
+/// stands in.
+#[derive(Debug)]
+struct StatusChain<'a>(&'a Status);
+
+impl std::fmt::Display for StatusChain<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.message() {
+            "" => f.write_str(self.0.code().description()),
+            message => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for StatusChain<'_> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(self.0)
     }
 }
 
@@ -664,6 +692,39 @@ mod tests {
                 cached_token_count: 3,
                 cache_creation_token_count: 0,
             }
+        );
+    }
+
+    /// The worker's message passes through without tonic's framing, after
+    /// the gRPC code when the code has no error kind of its own; a status
+    /// without a message reads as its code's description, and one made from a
+    /// local transport error keeps that error's chain.
+    #[test]
+    fn status_errors_carry_the_worker_chain() {
+        let mut local = Status::unknown("transport error");
+        local.set_source(Arc::new(std::io::Error::other("connection reset by peer")));
+        let statuses = [
+            Status::internal("failed to collect: engine failed during generation"),
+            Status::deadline_exceeded("request timed out"),
+            Status::invalid_argument("top_p must be in (0, 1]."),
+            Status::unavailable("worker stopped"),
+            Status::invalid_argument(""),
+            local,
+        ];
+        let rendered = statuses
+            .into_iter()
+            .map(|status| status_to_llm_error(status).to_report_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered,
+            [
+                "remote error: Internal: failed to collect: engine failed during generation",
+                "remote error: DeadlineExceeded: request timed out",
+                "top_p must be in (0, 1].",
+                "unavailable: worker stopped",
+                "Client specified an invalid argument",
+                "remote error: Unknown: transport error: connection reset by peer",
+            ]
         );
     }
 
