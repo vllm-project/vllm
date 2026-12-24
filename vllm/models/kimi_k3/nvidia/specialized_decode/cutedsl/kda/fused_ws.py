@@ -360,6 +360,7 @@ class KdaFusedWS:
             if t_g == 0:
                 wait(state_empty, j % 2, scope="cta")
                 if j + 1 < count:
+                    fence_async_shared()  # page: generic reads before the refill
                     self.load_page(args, page, following, state_full)
             wait(ops_full + b, (j // 4) % 2, scope="cta")
             if meta[b, 0] != 0:
