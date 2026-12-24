@@ -17,6 +17,7 @@ meta:
     810e: int8
   hardware:
     gb300: verified
+    gb200: verified
     mi350x: verified
     m890: supported
     810e: supported
@@ -66,6 +67,14 @@ features:
           - "--speculative-config"
           - '{"method":"mtp","num_speculative_tokens":3}'
         hardware_overrides:
+          # Two GB200 trays run out of memory for the KV cache with MTP at the
+          # default --max-num-seqs (CUDA graphs alone take 41 GiB per GPU).
+          gb200:
+            args:
+              - "--speculative-config"
+              - '{"method":"mtp","num_speculative_tokens":3}'
+              - "--max-num-seqs"
+              - "16"
           amd:
             # The ROCm MTP head has no get_top_tokens() yet; local argmax
             # reduction is a no-op at TP1 (DP8 + EP8) anyway.
@@ -102,6 +111,7 @@ variants:
     precision: mxfp8
     supported_hardware:
       - gb300
+      - gb200
       - b300
       - mi350x
       - mi355x
@@ -178,6 +188,11 @@ hardware_overrides:
       - "nvfp4_ds_mla"
       - "--kernel-config"
       - '{"sparse_indexer_topk_backend":"flashinfer_gvr2"}'
+  gb200:
+    # Two trays (TP8). Loading the weights and compiling the kernels outlasts
+    # the default 600 s engine-ready timeout.
+    extra_env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
   amd:
     # AITER selects the MXFP8 MoE and linear kernels; without it the MoE
     # falls back to the native Triton MXFP8 experts. FP8 KV cache on AITER's
@@ -450,7 +465,7 @@ guide: |
 
   The default checkpoint is **MXFP8**, which runs on Blackwell and on AMD Instinct MI350X /
   MI355X (gfx950). One 4-GPU GB300 tray (TP4) holds the weights with room for KV cache; an
-  8-GPU B300 node runs TP8; an 8-GPU MI350X node runs DP8 + EP8.
+  8-GPU B300 node runs TP8; two GB200 trays run TP8; an 8-GPU MI350X node runs DP8 + EP8.
 
   A TP engine without expert parallelism decodes on GLM-5.4's specialized decode kernels;
   with data or expert parallelism the stock decode runs. On GB300 the presets cover the
@@ -462,8 +477,21 @@ guide: |
   - The `vllm/vllm-openai:glm54` image (NVIDIA) or `vllm/vllm-openai-rocm:glm54` (AMD):
     no vLLM release supports GLM-5.4 yet.
   - **GPU:** Blackwell or AMD Instinct MI350X / MI355X. One 4-GPU GB300 tray (288 GB
-    each), one 8-GPU B300 node or one 8-GPU MI350X / MI355X node for the 780 GB of MXFP8
-    weights.
+    each), two GB200 trays (4 × 192 GB each), one 8-GPU B300 node or one 8-GPU MI350X /
+    MI355X node for the 780 GB of MXFP8 weights.
+
+  ## NVIDIA GB200
+
+  One GB200 tray (768 GB) cannot hold the 780 GB of MXFP8 weights, so the recipe runs TP8
+  over two trays, on the specialized decode kernels.
+
+  - The KV cache holds about 1.68M NVFP4 tokens, about 1.6 concurrent 1M-token contexts.
+  - Loading and compiling take about 24 minutes, so the recipe raises
+    `VLLM_ENGINE_READY_TIMEOUT_S` to 3600.
+  - With MTP the recipe caps `--max-num-seqs` at 16; at the default, startup runs out of
+    memory for the KV cache. DFlash2 is not verified on GB200.
+  - Outside Docker (e.g. Slurm with enroot), pass `--numa-bind` if workers fail with
+    `Executable was changed during NUMA binding context`.
 
   ## AMD Instinct MI350X / MI355X
 
