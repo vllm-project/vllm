@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
+import math
+
+import pytest
+
+from benchmarks.kv_offload.benchmark_trace_replay import main
+
+
+@pytest.mark.parametrize("ids_per_block", [1, 32], ids=["mooncake", "qwen"])
+def test_trace_replay_compares_store_policies(tmp_path, capsys, ids_per_block):
+    """A session returns twice, each time after two one-off prompts.
+
+    The GPU cache holds one prompt of 2 blocks and the CPU tier holds two, so
+    storing the one-off prompts evicts the session before it returns. The one-off
+    prompts end like the session's first, but after another prefix, so they do not
+    hit its blocks.
+    """
+    one_off = [[n, 2, 3] for n in (10, 20, 30, 40)]
+    prompts = [[1, 2, 3], *one_off[:2], [1, 2, 4, 5], *one_off[2:], [1, 2, 4, 6, 7]]
+    id_size = 512 // ids_per_block
+    timestamps_per_second = 1000 if ids_per_block == 1 else 1
+    trace = tmp_path / "tiny.jsonl"
+    with trace.open("w") as f:
+        for second, blocks in enumerate(prompts):
+            # The last block of a prompt is not full, so it is never cached.
+            length = 512 * len(blocks) - 100
+            # Only the last ID of a block tells the blocks apart.
+            ids = [i for block in blocks for i in [0] * (ids_per_block - 1) + [block]]
+            request = {
+                "timestamp": second * timestamps_per_second,
+                "input_length": length,
+                "hash_ids": ids[: math.ceil(length / id_size)],
+            }
+            f.write(json.dumps(request) + "\n")
+
+    def replay(*options):
+        main(
+            [
+                str(trace),
+                "--gpu-tokens=1024",
+                "--cpu-tokens=2048",
+                f"--chunk-hash-size={id_size}",
+                f"--sec-multiplier={1 / timestamps_per_second}",
+                *options,
+            ]
+        )
+        header, *_, no_offload, store_all, threshold, label, wrong_label = (
+            capsys.readouterr().out.strip().splitlines()
+        )
+        # The seed flips none of these seven labels.
+        assert wrong_label == label.replace("by label", "by label, 10% wrong")
+        return header, no_offload, store_all, threshold, label
+
+    assert replay() == (
+        "tiny: 7 requests from 0 s to 6 s, 11,588 prompt tokens",
+        "| no offload | 0.0% | 0 | 0 |",
+        "| store all | 0.0% | 0 | 8,704 |",
+        # The second turn stores blocks 1 and 2. The third loads them and stores 4.
+        "| store_threshold 2 | 8.8% | 1,024 | 1,536 |",
+        # The first turn stores 1 and 2, the second loads them and stores 4, and the
+        # third loads all three.
+        "| by label | 22.1% | 2,560 | 1,536 |",
+    )
+    # With the first three prompts as a warm-up, the second turn still loads what the
+    # first one stored, but only the store of block 4 counts.
+    assert replay("--window", "3", "inf") == (
+        "tiny: 4 requests from 3 s to 6 s, 7,280 prompt tokens",
+        "| no offload | 0.0% | 0 | 0 |",
+        "| store all | 0.0% | 0 | 5,632 |",
+        "| store_threshold 2 | 14.1% | 1,024 | 1,536 |",
+        "| by label | 35.2% | 2,560 | 512 |",
+    )
