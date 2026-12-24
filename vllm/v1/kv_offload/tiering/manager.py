@@ -25,6 +25,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from itertools import chain
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -222,6 +223,15 @@ class TieringTransferJob(TransferJob):
     @property
     def is_cancelled(self) -> bool:
         return self._is_cancelled
+
+    @property
+    def is_pending_alloc(self) -> bool:
+        return (
+            self.is_promotion
+            and not self.is_materialized()
+            and not self.is_cancelled
+            and not self._is_alloc_failed
+        )
 
     @property
     def keys(self) -> Collection[OffloadKey]:
@@ -767,16 +777,24 @@ class TieringOffloadingManager(OffloadingManager):
         self._process_finished_jobs()
 
     def _maybe_update_plan_sources(
-        self, job_metadata: JobMetadata, failed_keys: Collection[OffloadKey]
+        self,
+        job_metadata: JobMetadata,
+        failed_keys: Collection[OffloadKey],
+        skipped_keys: Collection[OffloadKey] = (),
     ):
-        """Update request load sources for failed keys of a transfer job"""
+        """Update request load sources for the keys a transfer job failed to
+        deliver, or skipped because another store had taken their slots."""
         transfer_job = job_metadata.transfer_job
         state = self._req_state.get(transfer_job.req_context.req_id)
         if state is not None:
             source = self.secondary_tiers[job_metadata.tier_idx].cache_hit_source
-            for key in failed_keys:
+            for key in (*failed_keys, *skipped_keys):
                 if state.plan_sources.get(key) == source:
-                    del state.plan_sources[key]
+                    if key in skipped_keys or key in state.commit_pins:
+                        # A host hit: another store lands it in the primary tier.
+                        state.plan_sources[key] = CacheHitSource.HOST
+                    else:
+                        del state.plan_sources[key]
 
     def _complete_promotion(
         self, job_metadata: JobMetadata, completed_job: JobResult
@@ -809,11 +827,10 @@ class TieringOffloadingManager(OffloadingManager):
             )
         failed_keys = set(transfer_job.keys) - set(successful_keys)
 
-        # Keys the promotion skipped because they were already in the
-        # primary and were not fetched from the tier for this request; drop
-        # their entries so they are reported as host hits.
-        already_in_primary = set(transfer_job.requested_keys) - set(transfer_job.keys)
-        self._maybe_update_plan_sources(job_metadata, failed_keys | already_in_primary)
+        # Keys the promotion skipped because another store had taken their
+        # slots were not fetched from the tier for this request: host hits.
+        skipped_keys = set(transfer_job.requested_keys) - set(transfer_job.keys)
+        self._maybe_update_plan_sources(job_metadata, failed_keys, skipped_keys)
 
         if successful_keys:
             self.primary_tier.complete_write(
@@ -1124,6 +1141,11 @@ class TieringOffloadingManager(OffloadingManager):
         # A key the re-commit dropped needs no protection or promotion.
         self._unpin(state, [k for k in state.commit_pins if k not in wanted])
         self._drop_unshared_queued_promotions(req_id, keep=wanted)
+        # Keys added to a plan compete with the promotions it waits on, which
+        # another request may have queued.
+        adds_keys_among_pending_promotions = len(state.plan_sources) < len(
+            wanted
+        ) and not wanted.isdisjoint(self._unallocated_promotion_keys)
 
         # A recorded key can be evicted while the plan waits; check every key.
         to_promote: list[tuple[int, OffloadKey]] = []
@@ -1140,8 +1162,12 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
-        if to_promote and not self._admit_promotions(
-            state, [key for _, key in to_promote], residents=wanted
+        if (
+            to_promote or adds_keys_among_pending_promotions
+        ) and not self._admit_promotions(
+            state,
+            [key for _, key in to_promote],
+            self._count_pending_evictable_residents(wanted),
         ):
             self._release_plan(req_id)
             return None
@@ -1204,6 +1230,21 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.clear()
         self._drop_unshared_queued_promotions(req_id)
 
+    def _promotion_req_state(
+        self,
+        req_id: str,
+        offload_keys: Collection[OffloadKey],
+    ) -> RequestState | None:
+        """Return `req_id`'s state if its current plan awaits any unpinned
+        key in `offload_keys`."""
+        state = self._req_state.get(req_id)
+        if state is not None and any(
+            key in state.plan_sources and key not in state.commit_pins
+            for key in offload_keys
+        ):
+            return state
+        return None
+
     def _promotion_allocation(
         self,
         tier_idx: int,
@@ -1215,13 +1256,8 @@ class TieringOffloadingManager(OffloadingManager):
         request's readable plan keys so the allocation cannot evict them.
         If the allocation fails, the request keeps no pins."""
         self._unallocated_promotion_keys.difference_update(offload_keys)
-        state = self._req_state.get(req_context.req_id)
         # A job submitted for a plan since replaced leaves the new plan's pins.
-        if state is not None and not any(
-            key in state.plan_sources and key not in state.commit_pins
-            for key in offload_keys
-        ):
-            state = None
+        state = self._promotion_req_state(req_context.req_id, offload_keys)
         if state is not None:
             self._pin_readable(state, list(state.plan_sources))
         primary_write_result = self.primary_tier.prepare_write(
@@ -1247,6 +1283,8 @@ class TieringOffloadingManager(OffloadingManager):
         key: OffloadKey,
         position: int | None,
         req_context: ReqContext,
+        *,
+        num_pending_residents: int,
     ) -> bool:
         """Queue a chunk for promotion if the request may promote it.
 
@@ -1255,6 +1293,8 @@ class TieringOffloadingManager(OffloadingManager):
             key: Chunk to promote
             position: The key's end-token position, if known.
             req_context: Per-request context forwarded to the promotion job.
+            num_pending_residents: Precomputed count of evictable residents
+                that pending promotions will pin before allocating.
 
         Returns:
             True if promotion was scheduled or already in flight.
@@ -1267,7 +1307,11 @@ class TieringOffloadingManager(OffloadingManager):
             return False
         if key in self._inflight_promotion_keys:
             return True
-        if not self._admit_promotions(self._req_state[req_context.req_id], [key]):
+        if not self._admit_promotions(
+            self._req_state[req_context.req_id],
+            [key],
+            num_pending_residents,
+        ):
             return False
         self._queue_promotion(tier_idx, key, position, req_context)
         return True
@@ -1286,23 +1330,53 @@ class TieringOffloadingManager(OffloadingManager):
         """
         return self.primary_tier.is_invalidated(key)
 
+    def _count_pending_evictable_residents(
+        self,
+        residents: Collection[OffloadKey] = (),
+    ) -> int:
+        """Count evictable primary chunks that `residents` and plans with
+        unmaterialized promotions will pin before allocating. Cancelled and
+        allocation-failed promotion jobs are excluded via `is_pending_alloc`,
+        since they will never claim primary slots."""
+        pending_residents = set(residents)
+        pending_promotions = chain(
+            (
+                (req_id, entry.keys)
+                for pending_by_ctx in self._pending_load_submissions.values()
+                for req_id, entry in pending_by_ctx.items()
+            ),
+            (
+                (job.req_context.req_id, job.requested_keys)
+                for job_meta in self._jobs.values()
+                if (job := job_meta.transfer_job).is_pending_alloc
+            ),
+        )
+        for req_id, offload_keys in pending_promotions:
+            if (state := self._promotion_req_state(req_id, offload_keys)) is not None:
+                pending_residents.update(state.plan_sources)
+        return sum(
+            bool(self.primary_tier.is_evictable(key)) for key in pending_residents
+        )
+
     def _admit_promotions(
         self,
         state: RequestState,
         keys: Collection[OffloadKey],
-        residents: Collection[OffloadKey] = (),
+        num_pending_residents: int,
     ) -> bool:
         """Whether the request may promote every one of `keys` and the primary
-        tier fits them besides the promotions yet to claim a slot. Evictable
-        `residents` count too: the claim pins them before it allocates."""
-        if state.req_context.req_id in self._promotion_failed_requests:
+        tier fits them besides the promotions yet to claim a slot.
+        `num_pending_residents` counts the evictable residents of this request
+        and other plans with unmaterialized promotions, since each claim pins
+        its plan's residents before allocating. An earlier failed promotion
+        refuses the request only if `keys` is non-empty."""
+        if keys and state.req_context.req_id in self._promotion_failed_requests:
             return False
         if any(self._promotion_cannot_hit(key) for key in keys):
             return False
-        num_evictable = sum(
-            bool(self.primary_tier.is_evictable(key)) for key in residents
+        num_needed = (
+            len(keys) + num_pending_residents + len(self._unallocated_promotion_keys)
         )
-        num_needed = len(keys) + num_evictable + len(self._unallocated_promotion_keys)
         return num_needed <= self.primary_tier.get_num_available_chunks()
 
     def _queue_promotion(
@@ -1931,9 +2005,16 @@ class TieringOffloadingManager(OffloadingManager):
 
         rejected: list[OffloadKey] = []
         # A key the primary tier cannot fit is rejected.
+        num_pending_residents = (
+            self._count_pending_evictable_residents() if to_promote else 0
+        )
         for source_tier, key in to_promote:
             if self._initiate_promotion(
-                source_tier, key, positions.get(key), req_context
+                source_tier,
+                key,
+                positions.get(key),
+                req_context,
+                num_pending_residents=num_pending_residents,
             ):
                 pending.append(key)
             else:
