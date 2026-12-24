@@ -337,8 +337,13 @@ class Scheduler(SchedulerInterface):
         # re-injects them once finished_recving arrives).
         self._req_pending_async_reports: dict[str, list[KVLoadFailureReport]] = {}
         # Update steps each deferred async report has remained
-        # deferred (liveness bound; reset on each fresh deferral).
+        # deferred (liveness bound; reset on each fresh deferral). The
+        # wall-clock floor beside it keeps a fast async schedule-ahead loop
+        # from expiring a genuinely in-flight TP attempt before its slow
+        # ranks finish: both the step count and the wall-clock floor must
+        # pass before the fail-closed fallback fires.
         self._req_async_report_deferrals: dict[str, int] = {}
+        self._req_async_report_deferred_since: dict[str, float] = {}
         # Requests whose external transfer evidence failed closed at
         # least once: the connector is not re-consulted
         # for them -- the retry is a local recompute, never an unbounded
@@ -524,6 +529,9 @@ class Scheduler(SchedulerInterface):
         # adds an equivalent-token budget charge at the repair admission.
         self.recovery_plans: dict[str, RecoveryPlan] = {}
         self._next_repair_plan_id = 0
+        # First deferral timestamp of each DETECTED plan (wall-clock floor
+        # for the admission-deferral bound).
+        self._plan_admission_deferred_since: dict[str, float] = {}
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -1140,12 +1148,17 @@ class Scheduler(SchedulerInterface):
         REPAIR_MAX_ADMISSION_DEFERRALS steps without either admitting
         or dissolving to the recompute fallback (which chunks, and
         therefore always makes progress)."""
+        now = time.monotonic()
         for req_id in list(self.recovery_plans):
             plan = self.recovery_plans[req_id]
             if plan.state != "DETECTED" or req_id in num_scheduled_tokens:
                 continue
             plan.num_deferrals += 1
-            if plan.num_deferrals >= self.REPAIR_MAX_ADMISSION_DEFERRALS:
+            since = self._plan_admission_deferred_since.setdefault(req_id, now)
+            if (
+                plan.num_deferrals >= self.REPAIR_MAX_ADMISSION_DEFERRALS
+                and now - since >= self.REPAIR_MAX_ADMISSION_DEFERRAL_SECONDS
+            ):
                 self._dissolve_recovery_plan(plan, "admission deferral bound")
 
     def _dissolve_recovery_plan(self, plan: RecoveryPlan, reason: str) -> None:
@@ -1156,6 +1169,7 @@ class Scheduler(SchedulerInterface):
         as consumed: a late re-delivery of it is
         absorbed, never re-authorized on top of the fallback."""
         self.recovery_plans.pop(plan.request_id, None)
+        self._plan_admission_deferred_since.pop(plan.request_id, None)
         self._remember_consumed_evidence(plan)
         logger.warning(
             "Repair plan dissolved: req=%s plan_id=%d span=%s E=%d "
@@ -1545,6 +1559,7 @@ class Scheduler(SchedulerInterface):
                 repair_charges[request_id] = recovery_surcharge
             recovery_plan = self.recovery_plans.get(request_id)
             if recovery_plan is not None and recovery_plan.state == "DETECTED":
+                self._plan_admission_deferred_since.pop(request_id, None)
                 recovery_plan.state = "ADMITTED"
                 recovery_plan.admitted_step = self.current_step
                 repair_admitted = True
@@ -2227,6 +2242,7 @@ class Scheduler(SchedulerInterface):
                         # would drop their late arrivals as stale anyway).
                         self._req_transfer_attestations.pop(request_id, None)
                         self._req_pending_async_reports.pop(request_id, None)
+                        self._req_async_report_deferred_since.pop(request_id, None)
                         self.connector.note_transfer_attempt(
                             request, self._next_transfer_generation
                         )
@@ -2343,6 +2359,7 @@ class Scheduler(SchedulerInterface):
                     repair_charges[request_id] = recovery_surcharge
                 recovery_plan = self.recovery_plans.get(request_id)
                 if recovery_plan is not None and recovery_plan.state == "DETECTED":
+                    self._plan_admission_deferred_since.pop(request_id, None)
                     recovery_plan.state = "ADMITTED"
                     recovery_plan.admitted_step = self.current_step
                     repair_admitted = True
@@ -2695,6 +2712,7 @@ class Scheduler(SchedulerInterface):
             preempted_plan = self.recovery_plans.pop(request.request_id, None)
             if preempted_plan is not None:
                 self._remember_consumed_evidence(preempted_plan)
+            self._plan_admission_deferred_since.pop(request.request_id, None)
             # The preempted request's blocks are freed, so its pending
             # delayed publication must not survive to a later update (the
             # hash entries would map onto freed blocks); and its transfer
@@ -2714,6 +2732,7 @@ class Scheduler(SchedulerInterface):
             self._req_transfer_attestations.pop(request.request_id, None)
             self._req_pending_async_reports.pop(request.request_id, None)
             self._req_async_report_deferrals.pop(request.request_id, None)
+            self._req_async_report_deferred_since.pop(request.request_id, None)
         if self.collect_stats:
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
 
@@ -3379,6 +3398,7 @@ class Scheduler(SchedulerInterface):
                 step_reports = list(step_reports or [])
                 for req_id in retrigger:
                     self._req_async_report_deferrals.pop(req_id, None)
+                    self._req_async_report_deferred_since.pop(req_id, None)
                     step_reports.extend(self._req_pending_async_reports.pop(req_id))
             # Liveness: age every still-deferred attempt one update
             # step; past the bound the request is failed closed (the
@@ -3386,17 +3406,23 @@ class Scheduler(SchedulerInterface):
             # stranding in WAITING_FOR_REMOTE_KVS holding blocks with
             # its failure evidence never judged.
             expired: list[str] = []
+            now = time.monotonic()
             for req_id in list(self._req_pending_async_reports):
                 if req_id in terminal_async_req_ids:
                     continue
                 deferrals = self._req_async_report_deferrals.get(req_id, 0) + 1
                 self._req_async_report_deferrals[req_id] = deferrals
-                if deferrals > self.ASYNC_REPORT_MAX_DEFERRAL_STEPS:
+                since = self._req_async_report_deferred_since.setdefault(req_id, now)
+                if (
+                    deferrals > self.ASYNC_REPORT_MAX_DEFERRAL_STEPS
+                    and now - since >= self.ASYNC_REPORT_MAX_DEFERRAL_SECONDS
+                ):
                     expired.append(req_id)
             for req_id in expired:
                 request = self.requests.get(req_id)
                 deferred_reports = self._req_pending_async_reports.pop(req_id, [])
                 self._req_async_report_deferrals.pop(req_id, None)
+                self._req_async_report_deferred_since.pop(req_id, None)
                 if request is None or request.is_finished():
                     continue
                 logger.warning(
@@ -4499,6 +4525,8 @@ class Scheduler(SchedulerInterface):
             self._req_transfer_attestations.pop(request_id, None)
             self._req_pending_async_reports.pop(request_id, None)
             self._req_async_report_deferrals.pop(request_id, None)
+            self._req_async_report_deferred_since.pop(request_id, None)
+            self._plan_admission_deferred_since.pop(request_id, None)
             self._consumed_report_evidence.pop(request_id, None)
             self._untrusted_external_reqs.discard(request_id)
         self.finished_req_ids.add(request_id)
@@ -5008,6 +5036,7 @@ class Scheduler(SchedulerInterface):
             # if the attempt were still verifiable.
             self._req_transfer_attestations.pop(req_id, None)
             self._req_pending_async_reports.pop(req_id, None)
+            self._req_async_report_deferred_since.pop(req_id, None)
 
     def _release_failed_async_claim(self, request: Request) -> None:
         """Release an async request whose external claim was failed closed:
@@ -5059,6 +5088,7 @@ class Scheduler(SchedulerInterface):
                     )
                     self._req_transfer_attestations.pop(request.request_id, None)
                     self._req_pending_async_reports.pop(request.request_id, None)
+                    self._req_async_report_deferred_since.pop(request.request_id, None)
                 self._release_failed_async_claim(request)
                 return
 
@@ -5272,6 +5302,7 @@ class Scheduler(SchedulerInterface):
                 )
                 if flat_conflicted_plan is not None:
                     self._remember_consumed_evidence(flat_conflicted_plan)
+                    self._plan_admission_deferred_since.pop(req_id, None)
                     logger.warning(
                         "Repair plan dissolved: req=%s conflicted with the "
                         "flat invalid-blocks channel -> the flat recompute "
@@ -5301,12 +5332,20 @@ class Scheduler(SchedulerInterface):
     # within a few scheduling rounds. Not a public knob: the fallback it
     # arms (full recompute) is always correct, only more expensive.
     REPAIR_MAX_ADMISSION_DEFERRALS = 32
+    # Wall-clock floor beside REPAIR_MAX_ADMISSION_DEFERRALS: an async
+    # schedule-ahead loop can execute many update steps per second while a
+    # plan waits for a slot or a peer rank; both the step count and this
+    # floor must pass before the plan dissolves to the recompute fallback.
+    REPAIR_MAX_ADMISSION_DEFERRAL_SECONDS = 30.0
     # Liveness bound: async transfer evidence may stay deferred (the
-    # attempt not yet terminal) for at most this many update steps before
-    # the request is failed closed to the recompute fallback -- a
-    # connector whose receive thread never returns the request must not
-    # strand it in WAITING_FOR_REMOTE_KVS holding blocks indefinitely.
+    # attempt not yet terminal) for at most this many update steps AND at
+    # most this wall-clock floor before the request is failed closed to
+    # the recompute fallback -- a connector whose receive thread never
+    # returns the request must not strand it in WAITING_FOR_REMOTE_KVS
+    # holding blocks indefinitely, while a slow TP peer must still be
+    # allowed to finish its GET under fast scheduler steps.
     ASYNC_REPORT_MAX_DEFERRAL_STEPS = 32
+    ASYNC_REPORT_MAX_DEFERRAL_SECONDS = 30.0
 
     def _repair_estimate(self, n_eff: int, layer_end: int) -> int:
         n_layers = self.vllm_config.model_config.hf_config.num_hidden_layers
@@ -5531,6 +5570,7 @@ class Scheduler(SchedulerInterface):
                     # A fresh deferral epoch: a stale counter of an
                     # earlier (judged) deferral must not age this one.
                     self._req_async_report_deferrals[req_id] = 0
+                    self._req_async_report_deferred_since[req_id] = time.monotonic()
                 self._req_pending_async_reports.setdefault(req_id, []).extend(
                     reports_by_request.pop(req_id)
                 )
@@ -5835,6 +5875,7 @@ class Scheduler(SchedulerInterface):
                 )
                 self._req_transfer_attestations.pop(req_id, None)
                 self._req_pending_async_reports.pop(req_id, None)
+                self._req_async_report_deferred_since.pop(req_id, None)
         return newly_failed
 
     def _check_transfer_attestations(
@@ -5898,6 +5939,7 @@ class Scheduler(SchedulerInterface):
                 )
                 self._req_transfer_attestations.pop(req_id, None)
                 self._req_pending_async_reports.pop(req_id, None)
+                self._req_async_report_deferred_since.pop(req_id, None)
         return skip_req_ids
 
     def _attestation_violation(
@@ -6390,6 +6432,7 @@ class Scheduler(SchedulerInterface):
                 transfer_generation=report.transfer_generation,
             )
             self.recovery_plans[report.request_id] = plan
+            self._plan_admission_deferred_since.pop(report.request_id, None)
             skip_req_ids.add(report.request_id)
             # The attempt's positive evidence is consumed into the plan:
             # its accumulated attestations have served their purpose (the
@@ -6699,6 +6742,7 @@ class Scheduler(SchedulerInterface):
             # The plan's evidence was superseded by this rejection: a
             # late re-delivery of it is absorbed, not re-authorized.
             self._remember_consumed_evidence(dissolved)
+        self._plan_admission_deferred_since.pop(request.request_id, None)
         # The attempt's accumulated positive evidence dies with the
         # rejection -- it failed closed, and no later gate may read the
         # stale state as if the attempt were still verifiable.
@@ -6706,6 +6750,7 @@ class Scheduler(SchedulerInterface):
             request.request_id, None
         )
         self._req_pending_async_reports.pop(request.request_id, None)
+        self._req_async_report_deferred_since.pop(request.request_id, None)
         well_formed = [
             r for r in reports if self._validate_load_failure_report(r) is None
         ]
@@ -6839,6 +6884,7 @@ class Scheduler(SchedulerInterface):
         plan.state = "REPAIRING"
         request = self.requests.get(result.request_id)
         self.recovery_plans.pop(result.request_id, None)
+        self._plan_admission_deferred_since.pop(result.request_id, None)
         # The attempt's evidence reached its terminal disposition: a
         # late re-delivery of the same (generation, evidence) is a
         # duplicate of an outcome already known -- absorbed, never
@@ -6874,6 +6920,7 @@ class Scheduler(SchedulerInterface):
         # verification anymore).
         self._req_transfer_attestations.pop(result.request_id, None)
         self._req_pending_async_reports.pop(result.request_id, None)
+        self._req_async_report_deferred_since.pop(result.request_id, None)
         if request is None:
             # The request object is already gone (it finished before the
             # verdict arrived) -- nothing to restore or truncate.
@@ -6985,6 +7032,7 @@ class Scheduler(SchedulerInterface):
                         conflicted_plan = self.recovery_plans.pop(req_id, None)
                         if conflicted_plan is not None:
                             self._remember_consumed_evidence(conflicted_plan)
+                            self._plan_admission_deferred_since.pop(req_id, None)
                             logger.warning(
                                 "Repair plan dissolved: req=%s conflicted "
                                 "with the flat failed_recving channel -> "
@@ -7144,6 +7192,7 @@ class Scheduler(SchedulerInterface):
                 if invalid_block_ids.intersection(req_block_ids):
                     plan = self.recovery_plans.pop(req_id)
                     self._remember_consumed_evidence(plan)
+                    self._plan_admission_deferred_since.pop(req_id, None)
                     logger.warning(
                         "Repair plan dissolved: req=%s conflicted with "
                         "the flat invalid-blocks channel (the flat "

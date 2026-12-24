@@ -200,13 +200,15 @@ def test_a4_consumer_of_published_claim_rewound_on_late_failure():
     assert scheduler.kv_cache_manager.block_pool.blocks[corrupt].block_hash is None
 
 
-def test_a5_async_deferral_bound_fails_closed():
+def test_a5_async_deferral_bound_fails_closed(monkeypatch):
     """A-5: an async attempt whose report stays deferred beyond the
     liveness bound fails the request closed and releases the claim."""
     from tests.v1.core.test_scheduler_repair_budget import (
         admit_async_external_hit,
     )
+    from vllm.v1.core.sched.scheduler import Scheduler
 
+    monkeypatch.setattr(Scheduler, "ASYNC_REPORT_MAX_DEFERRAL_SECONDS", 0.0)
     scheduler = make_scheduler(kv_load_failure_policy="repair")
     r1 = create_request(num_tokens=3328)
     scheduler.add_request(r1)

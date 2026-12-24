@@ -35,6 +35,7 @@ from tests.v1.core.test_scheduler_repair_budget import (
     _structured_report,
     admit_async_external_hit,
     admit_sync_external_hit,
+    fail_and_truncate,
     install_plan,
     make_scheduler,
 )
@@ -375,3 +376,109 @@ def test_waiting_queue_plan_admits_repair():
     assert plan.state == "ADMITTED"
     assert out2.repair_works is not None
     assert out2.num_scheduled_tokens[r1.request_id] == N_EFF
+
+
+def test_admission_step_burst_does_not_dissolve_before_wall_clock(monkeypatch):
+    """A fast async loop can defer a DETECTED plan more than
+    REPAIR_MAX_ADMISSION_DEFERRALS steps inside a second. Both the step
+    count and the 30 s wall-clock floor must pass before the plan
+    dissolves to the recompute fallback."""
+    import time as _time
+    from types import SimpleNamespace
+
+    import vllm.v1.core.sched.scheduler as sched_mod
+
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(
+        sched_mod,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock.now, time=_time.time),
+    )
+    scheduler = make_scheduler(
+        kv_load_failure_policy="repair", max_num_batched_tokens=8192
+    )
+    r1 = create_request(num_tokens=3328)
+    scheduler.add_request(r1)
+    admit_async_external_hit(scheduler, r1, 3072)
+    scheduler.schedule()
+    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    plan = install_plan(scheduler, r1, E, failed_block_ids=[block_ids[96]])
+
+    scheduler.schedule()
+    if hasattr(scheduler, "_plan_admission_deferred_since"):
+        assert scheduler._plan_admission_deferred_since[r1.request_id] == 1000.0
+
+    # Burst >BOUND steps in ~2 s: inside the floor, plan stays DETECTED.
+    clock.now = 1002.0
+    for _ in range(Scheduler.REPAIR_MAX_ADMISSION_DEFERRALS + 20):
+        scheduler.schedule()
+    assert scheduler.recovery_plans.get(r1.request_id) is plan
+    assert plan.state == "DETECTED"
+
+    floor = getattr(Scheduler, "REPAIR_MAX_ADMISSION_DEFERRAL_SECONDS", 0.0)
+    # Just before the floor: still alive.
+    clock.now = 1000.0 + floor - 0.1
+    scheduler.schedule()
+    assert scheduler.recovery_plans.get(r1.request_id) is plan
+
+    # At the deadline (step bound already passed), it dissolves and the
+    # timestamp is cleared.
+    clock.now = 1000.0 + floor
+    scheduler.schedule()
+    assert scheduler.recovery_plans == {}
+    if hasattr(scheduler, "_plan_admission_deferred_since"):
+        assert scheduler._plan_admission_deferred_since == {}
+
+
+def test_admission_clears_plan_deferral_timestamp():
+    """Admitting the plan consumes the deferral epoch's timestamp."""
+    scheduler = make_scheduler(
+        kv_load_failure_policy="repair", max_num_batched_tokens=8192
+    )
+    r1 = create_request(num_tokens=3328)
+    scheduler.add_request(r1)
+    admit_async_external_hit(scheduler, r1, 3072)
+    scheduler.schedule()
+    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    r1.num_computed_tokens = 96 * BS
+    scheduler.finished_recving_kv_req_ids.add(r1.request_id)
+    plan = install_plan(scheduler, r1, E, failed_block_ids=[block_ids[96]])
+    scheduler._plan_admission_deferred_since[r1.request_id] = 1.0
+    scheduler.schedule()
+    assert plan.state == "ADMITTED"
+    assert r1.request_id not in scheduler._plan_admission_deferred_since
+
+
+def test_preemption_clears_plan_and_async_report_timestamps():
+    """Preemption voids the pending plan and drops the deferral epochs of
+    both the admission and async-report bounds."""
+    scheduler = make_scheduler()
+    r1 = create_request(num_tokens=3072)
+    scheduler.add_request(r1)
+    admit_async_external_hit(scheduler, r1, 3072)
+    out1 = scheduler.schedule()
+    fail_and_truncate(scheduler, r1, out1, failed_block_idx=96)
+    install_plan(scheduler, r1, E)
+    scheduler._plan_admission_deferred_since[r1.request_id] = 1.0
+    scheduler._req_async_report_deferred_since[r1.request_id] = 1.0
+    r1.status = RequestStatus.RUNNING
+    scheduler.running.append(r1)
+    scheduler._preempt_request(r1, timestamp=0.0)
+    assert scheduler.recovery_plans == {}
+    assert r1.request_id not in scheduler._plan_admission_deferred_since
+    assert r1.request_id not in scheduler._req_async_report_deferred_since
+
+
+def test_request_finish_clears_deferral_timestamps():
+    """Finishing a request drops both deferral-epoch timestamps."""
+    scheduler = make_scheduler(kv_load_failure_policy="repair")
+    r1 = create_request(num_tokens=64)
+    scheduler.add_request(r1)
+    out = scheduler.schedule()
+    scheduler._req_async_report_deferred_since[r1.request_id] = 1.0
+    scheduler._plan_admission_deferred_since[r1.request_id] = 1.0
+    output = create_model_runner_output(reqs=[r1], use_eos=True)
+    scheduler.update_from_output(out, output)
+    assert r1.is_finished()
+    assert r1.request_id not in scheduler._req_async_report_deferred_since
+    assert r1.request_id not in scheduler._plan_admission_deferred_since
