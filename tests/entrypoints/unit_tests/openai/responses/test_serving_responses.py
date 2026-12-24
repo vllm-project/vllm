@@ -2708,3 +2708,140 @@ async def test_streaming_parallel_tool_calls(
         if event.type == "response.output_item.done"
     ] == args[:num_calls]
     assert [item.arguments for item in events[-1].response.output] == args[:num_calls]
+
+
+def test_harmony_render_uses_configuration_update_reasoning_effort():
+    from openai_harmony import ReasoningEffort as HarmonyReasoningEffort
+
+    online_renderer = _new_online_renderer()
+    online_renderer.model_config = MagicMock(max_model_len=100)
+    online_renderer.renderer.chat_template_config = ChatTemplateConfig()
+    online_renderer.adjust_harmony_request = MagicMock()
+    online_renderer.render_responses_harmony_messages = MagicMock(
+        return_value=tokens_input([1, 2])
+    )
+    request = ResponsesRequest.model_validate(
+        {
+            "reasoning": {"effort": "low"},
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                {"type": "message", "role": "user", "content": "solve"},
+            ],
+        }
+    )
+
+    result = online_renderer._render_responses_with_harmony(
+        request,
+        previous_messages=None,
+        previous_response_outputs=None,
+        tool_server=None,
+    )
+    assert not isinstance(result, ErrorResponse)
+    assert result.messages[0].content[0].reasoning_effort == HarmonyReasoningEffort.HIGH
+
+
+@pytest.mark.asyncio
+async def test_previous_response_id_inherits_configuration_update():
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"],
+    }
+    serving = _make_serving_instance()
+    serving.enable_store = True
+    serving._check_model = AsyncMock(return_value=None)
+    serving._preflight = MagicMock()
+    serving._maybe_get_adapters = MagicMock(return_value=None)
+    serving._validate_generator_input = MagicMock(return_value=None)
+    serving._make_response_parser = MagicMock(return_value=None)
+    serving._get_trace_headers = AsyncMock(return_value=None)
+    serving.models.model_name.return_value = "test-model"
+    serving.online_renderer.validate_chat_template = MagicMock(return_value=None)
+    serving.override_max_tokens = None
+    serving.tool_server = None
+
+    observed_efforts: list[str | None] = []
+    observed_structured: list[dict | None] = []
+
+    async def fake_render(request, prev_response, **kwargs):
+        observed_efforts.append(request.build_chat_params().reasoning_effort)
+        return SimpleNamespace(messages=[], engine_input=tokens_input([1, 2]))
+
+    serving._render_resolved_response_inputs = AsyncMock(side_effect=fake_render)
+
+    async def generate(prompt, sampling_params, *args, **kwargs):
+        observed_structured.append(
+            sampling_params.structured_outputs.json
+            if sampling_params.structured_outputs is not None
+            else None
+        )
+        yield _make_request_output('{"answer": 42}', [10, 20])
+
+    engine_generate = serving.engine_client.generate
+    assert isinstance(engine_generate, MagicMock)
+    engine_generate.side_effect = generate
+
+    turn1 = ResponsesRequest.model_validate(
+        {
+            "model": "test-model",
+            "store": True,
+            "reasoning": {"effort": "low"},
+            "input": [
+                {
+                    "type": "configuration_update",
+                    "reasoning": {"effort": "high"},
+                    "text": {
+                        "format": {
+                            "type": "json_schema",
+                            "name": "ans",
+                            "schema": schema,
+                        }
+                    },
+                },
+                {"type": "message", "role": "user", "content": "turn 1"},
+            ],
+        }
+    )
+    resp1 = await serving._create_responses(turn1)
+    assert isinstance(resp1, ResponsesResponse)
+    assert resp1.reasoning is not None
+    assert resp1.reasoning.effort == "low"
+    assert resp1.text is None
+
+    # Turn 2 keeps original request-level reasoning/text and omits
+    # configuration_update; both prior overrides must stay in effect.
+    turn2 = ResponsesRequest.model_validate(
+        {
+            "model": "test-model",
+            "store": True,
+            "previous_response_id": resp1.id,
+            "reasoning": {"effort": "low"},
+            "input": [{"type": "message", "role": "user", "content": "turn 2"}],
+        }
+    )
+    resp2 = await serving._create_responses(turn2)
+    assert isinstance(resp2, ResponsesResponse)
+    assert resp2.reasoning is not None
+    assert resp2.reasoning.effort == "low"
+
+    # Turn 3 resets text.format back to plain text while preserving effort.
+    turn3 = ResponsesRequest.model_validate(
+        {
+            "model": "test-model",
+            "store": True,
+            "previous_response_id": resp2.id,
+            "reasoning": {"effort": "low"},
+            "input": [
+                {
+                    "type": "configuration_update",
+                    "text": {"format": {"type": "text"}},
+                },
+                {"type": "message", "role": "user", "content": "turn 3"},
+            ],
+        }
+    )
+    resp3 = await serving._create_responses(turn3)
+    assert isinstance(resp3, ResponsesResponse)
+
+    assert observed_efforts == ["high", "high", "high"]
+    assert observed_structured == [schema, schema, None]

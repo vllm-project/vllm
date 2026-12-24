@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import jsonschema
 import pytest
+from openai.types.responses import ResponseTextConfig
 from openai.types.responses.response_output_message import ResponseOutputMessage
+from openai.types.shared import Reasoning
 from openai_harmony import (
     Message,
 )
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from vllm.entrypoints.openai.responses.protocol import (
     ResponsesRequest,
@@ -745,3 +747,196 @@ def test_loaded_tools_never_shadow_declared_names() -> None:
         ("function", "jira_search"),
         ("function", "gh__open_pr"),
     ]
+
+
+_CRATE_SCHEMA = {
+    "type": "object",
+    "properties": {"total_crates": {"type": "integer"}},
+    "required": ["total_crates"],
+    "additionalProperties": False,
+}
+
+
+def test_configuration_update_reasoning_effort_overrides_effective_not_echo() -> None:
+    original_input = [
+        {"type": "message", "role": "user", "content": "hi"},
+        {"type": "configuration_update", "reasoning": {"effort": "high"}},
+        {"type": "message", "role": "user", "content": "hard task"},
+    ]
+    payload = {
+        "input": original_input,
+        "reasoning": {"effort": "low"},
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    assert len(original_input) == 3
+    assert payload["input"] is original_input
+    assert len(request.input) == 2
+    assert request.effective_reasoning_effort() == "high"
+    assert request.build_chat_params().reasoning_effort == "high"
+    assert request.reasoning is not None
+    assert request.reasoning.effort == "low"
+
+    response = ResponsesResponse.from_request(
+        request, SamplingParams(), "model", 0, [], "completed"
+    )
+    assert response.reasoning is not None
+    assert response.reasoning.effort == "low"
+
+    messages = construct_input_messages(
+        request_instructions=None, request_input=request.input
+    )
+    assert [m["content"] for m in messages] == ["hi", "hard task"]
+
+
+def test_configuration_update_text_format_and_plain_text_reset() -> None:
+    request = ResponsesRequest.model_validate(
+        {
+            "input": [
+                {
+                    "type": "configuration_update",
+                    "text": {
+                        "format": {
+                            "type": "json_schema",
+                            "name": "crates",
+                            "schema": _CRATE_SCHEMA,
+                            "strict": True,
+                        }
+                    },
+                },
+                {"type": "message", "role": "user", "content": "count"},
+            ]
+        }
+    )
+    structured = request.extract_structured_outputs()
+    assert structured is not None
+    assert structured.json == _CRATE_SCHEMA
+    assert request.to_sampling_params(16).structured_outputs == structured
+    assert request.text is None
+    response = ResponsesResponse.from_request(
+        request, SamplingParams(), "model", 0, [], "completed"
+    )
+    assert response.text is None
+
+    reset_request = ResponsesRequest.model_validate(
+        {
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "crates",
+                    "schema": _CRATE_SCHEMA,
+                    "strict": True,
+                }
+            },
+            "input": [
+                {
+                    "type": "configuration_update",
+                    "text": {"format": {"type": "text"}},
+                },
+                {"type": "message", "role": "user", "content": "plain reply"},
+            ],
+        }
+    )
+    assert reset_request.extract_structured_outputs() is None
+    assert reset_request.text is not None
+    assert reset_request.text.format is not None
+    assert reset_request.text.format.type == "json_schema"
+
+    conflict_request = ResponsesRequest.model_validate(
+        {
+            "structured_outputs": {"json": _CRATE_SCHEMA},
+            "input": [
+                {
+                    "type": "configuration_update",
+                    "text": {"format": {"type": "json_object"}},
+                },
+                {"type": "message", "role": "user", "content": "conflict"},
+            ],
+        }
+    )
+    with pytest.raises(VLLMValidationError) as exc_info:
+        conflict_request.extract_structured_outputs()
+    assert exc_info.value.parameter == "structured_outputs"
+
+
+def test_configuration_update_multiple_items_merge_independently() -> None:
+    request = ResponsesRequest.model_validate(
+        {
+            "reasoning": {"effort": "low"},
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "medium"}},
+                {
+                    "type": "configuration_update",
+                    "text": {
+                        "format": {
+                            "type": "json_schema",
+                            "name": "crates",
+                            "schema": _CRATE_SCHEMA,
+                        }
+                    },
+                },
+                {"type": "configuration_update", "reasoning": {"effort": "xhigh"}},
+                {"type": "configuration_update", "reasoning": {"effort": None}},
+                {"type": "message", "role": "user", "content": "solve"},
+            ],
+        }
+    )
+    assert request.effective_reasoning_effort() == "xhigh"
+    effective_format = request.effective_text_format()
+    assert effective_format is not None
+    assert effective_format.type == "json_schema"
+    structured = request.extract_structured_outputs()
+    assert structured is not None
+    assert structured.json == _CRATE_SCHEMA
+
+
+def test_configuration_update_with_additional_tools_and_model_item() -> None:
+    class _ConfigUpdateItem(BaseModel):
+        type: str = "configuration_update"
+        reasoning: Reasoning | None = None
+        text: ResponseTextConfig | None = None
+
+    sdk_item = _ConfigUpdateItem(
+        reasoning=Reasoning(effort="high"),
+        text=ResponseTextConfig.model_validate(
+            {
+                "format": {
+                    "type": "json_schema",
+                    "name": "crates",
+                    "schema": _CRATE_SCHEMA,
+                }
+            }
+        ),
+    )
+    request = ResponsesRequest.model_validate(
+        {
+            "input": [
+                {"type": "additional_tools", "role": "developer", "tools": [_JIRA]},
+                sdk_item,
+                {"type": "message", "role": "user", "content": "hi"},
+            ]
+        }
+    )
+    assert [tool.name for tool in request.tools] == ["jira_search"]
+    assert request.effective_reasoning_effort() == "high"
+    structured = request.extract_structured_outputs()
+    assert structured is not None
+    assert structured.json == _CRATE_SCHEMA
+    assert len(request.input) == 1
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "configuration_update", "reasoning": "high"},
+        {"type": "configuration_update", "reasoning": {"effort": "invalid"}},
+        {"type": "configuration_update", "text": "json"},
+        {"type": "configuration_update", "text": {"format": {"type": "xml"}}},
+    ],
+)
+def test_invalid_configuration_update_rejected(item: dict) -> None:
+    with pytest.raises(VLLMValidationError) as exc_info:
+        ResponsesRequest.model_validate(
+            {"input": [item, {"type": "message", "role": "user", "content": "hi"}]}
+        )
+    assert exc_info.value.parameter == "input"

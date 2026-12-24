@@ -528,7 +528,7 @@ class OnlineRenderer:
                 tool_server,
             )
             reasoning_effort = self.chat_template_config.resolve_reasoning_effort(
-                request.reasoning.effort if request.reasoning else None
+                request.effective_reasoning_effort()
             )
             messages.extend(
                 build_harmony_preamble(

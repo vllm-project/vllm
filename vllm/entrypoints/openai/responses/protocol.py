@@ -4,7 +4,7 @@
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
 import time
-from typing import Annotated, Any, ClassVar, Literal, TypeAlias
+from typing import Annotated, Any, ClassVar, Literal, TypeAlias, TypeVar
 
 from openai.types.responses import (
     ResponseCodeInterpreterCallCodeDeltaEvent,
@@ -16,6 +16,7 @@ from openai.types.responses import (
     ResponseContentPartDoneEvent,
     ResponseCustomToolCallInputDeltaEvent,
     ResponseCustomToolCallInputDoneEvent,
+    ResponseFormatTextConfig,
     ResponseFunctionToolCall,
     ResponseInputItemParam,
     ResponseMcpCallArgumentsDeltaEvent,
@@ -50,7 +51,7 @@ from openai.types.responses import (
 )
 from openai.types.responses.response import IncompleteDetails, ToolChoice
 from openai.types.responses.tool import Tool
-from openai.types.shared import Metadata, Reasoning
+from openai.types.shared import Metadata, Reasoning, ReasoningEffort
 from openai_harmony import Message as OpenAIHarmonyMessage
 from pydantic import (
     BaseModel,
@@ -304,6 +305,81 @@ def _as_dict(value: Any) -> Any:
     if isinstance(value, BaseModel):
         return value.model_dump(exclude_none=True)
     return value
+
+
+_ConfigSectionT = TypeVar("_ConfigSectionT", bound=BaseModel)
+
+
+def _validate_configuration_update_section(
+    item_dict: dict[str, Any],
+    field: Literal["reasoning", "text"],
+    model_cls: type[_ConfigSectionT],
+) -> _ConfigSectionT | None:
+    raw = item_dict.get(field)
+    if raw is None:
+        return None
+    if isinstance(raw, BaseModel):
+        raw = raw.model_dump(by_alias=True, exclude_none=True)
+    if not isinstance(raw, dict):
+        raise VLLMValidationError(
+            f"`configuration_update` item `{field}` must be an object.",
+            parameter="input",
+        )
+    try:
+        return model_cls.model_validate(raw)
+    except ValidationError as e:
+        error = e.errors()[0]
+        location = ".".join(str(part) for part in error["loc"])
+        detail = f" at '{field}.{location}'" if location else ""
+        raise VLLMValidationError(
+            f"Invalid configuration_update input item{detail}: {error['msg']}",
+            parameter="input",
+        ) from e
+
+
+def _hoist_configuration_update_items(
+    data: dict[str, Any],
+) -> tuple[dict[str, Any], ReasoningEffort, ResponseFormatTextConfig | None]:
+    """Extract `configuration_update` items from `input` without mutating `data`."""
+    input_data = data.get("input")
+    if not isinstance(input_data, list):
+        return data, None, None
+
+    remaining_input = []
+    reasoning_effort: ReasoningEffort = None
+    text_format: ResponseFormatTextConfig | None = None
+    found = False
+    for item in input_data:
+        item_type = (
+            item.get("type")
+            if isinstance(item, dict)
+            else getattr(item, "type", None)
+            if isinstance(item, BaseModel)
+            else None
+        )
+        if item_type != "configuration_update":
+            remaining_input.append(item)
+            continue
+        found = True
+        item_dict = (
+            item.model_dump(by_alias=True, exclude_none=True)
+            if isinstance(item, BaseModel)
+            else item
+        )
+        parsed_reasoning = _validate_configuration_update_section(
+            item_dict, "reasoning", Reasoning
+        )
+        if parsed_reasoning is not None and parsed_reasoning.effort is not None:
+            reasoning_effort = parsed_reasoning.effort
+        parsed_text = _validate_configuration_update_section(
+            item_dict, "text", ResponseTextConfig
+        )
+        if parsed_text is not None and parsed_text.format is not None:
+            text_format = parsed_text.format
+
+    if not found:
+        return data, None, None
+    return {**data, "input": remaining_input}, reasoning_effort, text_format
 
 
 def _tool_keys(tools: list[Any]) -> set[tuple]:
@@ -745,7 +821,6 @@ class ResponsesRequest(OpenAIBaseModel):
         # This enables Anthropic-style partial message completion where the
         # user provides an incomplete assistant message to continue from.
         continue_final = should_continue_final_message(self.input)
-        reasoning = self.reasoning
 
         extra_kwargs: dict[str, Any] = dict(
             add_generation_prompt=not continue_final,
@@ -758,7 +833,7 @@ class ResponsesRequest(OpenAIBaseModel):
                 extra_kwargs,
             ),
             media_io_kwargs=self.media_io_kwargs,
-            reasoning_effort=reasoning.effort if reasoning is not None else None,
+            reasoning_effort=self.effective_reasoning_effort(),
             tool_choice=self.tool_choice if self.tools else None,
             parallel_tool_calls=self.parallel_tool_calls is not False,
         )
@@ -788,6 +863,51 @@ class ResponsesRequest(OpenAIBaseModel):
     `template_tools`). The model sees their schemas in the tool messages.
     """
 
+    _config_update_reasoning_effort: ReasoningEffort = PrivateAttr(default=None)
+    """Effective `reasoning.effort` from `configuration_update` items or prior turns."""
+
+    _config_update_text_format: ResponseFormatTextConfig | None = PrivateAttr(
+        default=None
+    )
+    """Effective `text.format` from `configuration_update` items or prior turns."""
+
+    def effective_reasoning_effort(self) -> ReasoningEffort:
+        """Return the effective reasoning effort for rendering this request."""
+        if self._config_update_reasoning_effort is not None:
+            return self._config_update_reasoning_effort
+        return self.reasoning.effort if self.reasoning is not None else None
+
+    def effective_text_format(self) -> ResponseFormatTextConfig | None:
+        """Return the effective text format for structured output constraints."""
+        if self._config_update_text_format is not None:
+            return self._config_update_text_format
+        return self.text.format if self.text is not None else None
+
+    def active_configuration_update(
+        self,
+    ) -> tuple[ReasoningEffort, ResponseFormatTextConfig | None] | None:
+        """Return active `configuration_update` overrides for persistence, if any."""
+        if (
+            self._config_update_reasoning_effort is None
+            and self._config_update_text_format is None
+        ):
+            return None
+        return (
+            self._config_update_reasoning_effort,
+            self._config_update_text_format,
+        )
+
+    def inherit_configuration_update(
+        self,
+        reasoning_effort: ReasoningEffort,
+        text_format: ResponseFormatTextConfig | None,
+    ) -> None:
+        """Inherit prior `configuration_update` overrides not replaced by this turn."""
+        if self._config_update_reasoning_effort is None:
+            self._config_update_reasoning_effort = reasoning_effort
+        if self._config_update_text_format is None:
+            self._config_update_text_format = text_format
+
     def template_tools(self) -> list[Tool]:
         """`tools` as the chat template should list them.
 
@@ -807,7 +927,8 @@ class ResponsesRequest(OpenAIBaseModel):
         """Normalize request constraints into `StructuredOutputsParams`."""
         if self._parser_structured_outputs is not None:
             return self._parser_structured_outputs
-        if self.text is None or self.text.format is None:
+        response_format = self.effective_text_format()
+        if response_format is None:
             return self.structured_outputs
 
         if self.structured_outputs is not None:
@@ -816,7 +937,6 @@ class ResponsesRequest(OpenAIBaseModel):
                 parameter="structured_outputs",
             )
 
-        response_format = self.text.format
         if response_format.type == "json_object":
             return StructuredOutputsParams(json_object=True)
         if (
@@ -1298,6 +1418,31 @@ class ResponsesRequest(OpenAIBaseModel):
         request = handler(data)
         if added:
             request._tool_search_tools = added
+        return request
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def hoist_configuration_update_items(cls, data, handler):
+        """Extract `configuration_update` input items into effective overrides.
+
+        Clients such as Codex send inline `configuration_update` items in
+        `input` to adjust `reasoning.effort` or `text.format` mid-conversation
+        while leaving top-level request fields unchanged for prompt caching.
+        Strip these control items before SDK input validation and store the
+        resolved overrides in private attributes so `ResponsesResponse` still
+        echoes the request-level `reasoning` and `text` fields.
+        """
+        reasoning_effort: ReasoningEffort = None
+        text_format: ResponseFormatTextConfig | None = None
+        if isinstance(data, dict):
+            data, reasoning_effort, text_format = _hoist_configuration_update_items(
+                data
+            )
+        request = handler(data)
+        if reasoning_effort is not None:
+            request._config_update_reasoning_effort = reasoning_effort
+        if text_format is not None:
+            request._config_update_text_format = text_format
         return request
 
     @model_validator(mode="before")
