@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import contextmanager
+
 import pytest
+import torch
 
 from vllm.device_allocator import alloc_conf
+from vllm.device_allocator.cumem import CuMemAllocator
 
 pytestmark = pytest.mark.cpu_test
 
@@ -145,3 +149,25 @@ def test_non_expandable_allocations(monkeypatch):
             pass
         raise RuntimeError("capture failed")
     assert writes == ["max_split_size_mb:512,expandable_segments:False", conf]
+
+
+def test_custom_pool_does_not_access_cuda_config(monkeypatch):
+    class CustomPool:
+        def snapshot(self):
+            return []
+
+    class CustomAllocator(CuMemAllocator):
+        @contextmanager
+        def _use_memory_pool_with_allocator(self):
+            yield CustomPool(), None
+
+    def unexpected_access(*args, **kwargs):
+        pytest.fail("A custom pool should not read or write CUDA allocator settings")
+
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    monkeypatch.setattr(torch.cuda.memory, "_snapshot", unexpected_access)
+    monkeypatch.setattr(alloc_conf, "set_alloc_conf", unexpected_access)
+    allocator = CustomAllocator()
+    with allocator.use_memory_pool("weights"):
+        assert allocator.current_tag == "weights"
+    assert allocator.current_tag == allocator.default_tag

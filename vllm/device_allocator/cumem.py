@@ -25,7 +25,6 @@ from vllm.device_allocator import (
     HandleType,
     discardable_allocations,
 )
-from vllm.device_allocator.alloc_conf import non_expandable_allocations
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.system_utils import find_loaded_library
@@ -206,12 +205,12 @@ class CuMemAllocator:
     ) -> Generator[
         tuple[torch.cuda.memory.MemPool, torch.cuda.memory.CUDAPluggableAllocator]
     ]:
-        # CUDA pluggable pools require non-expandable segments (pytorch/pytorch#147851).
-        with non_expandable_allocations():
-            new_alloc = self._get_pluggable_allocator()
-            mem_pool = torch.cuda.memory.MemPool(new_alloc._allocator)
-            with torch.cuda.memory.use_mem_pool(mem_pool):
-                yield mem_pool, new_alloc
+        """Overrides are responsible for backend-specific allocator settings."""
+        # PyTorch skips expandable segments for pools with a custom allocator.
+        new_alloc = self._get_pluggable_allocator()
+        mem_pool = torch.cuda.memory.MemPool(new_alloc._allocator)
+        with torch.cuda.memory.use_mem_pool(mem_pool):
+            yield mem_pool, new_alloc
 
     def release_pools(self) -> None:
         """Drop Python references to MemPool/pluggable allocators eagerly.
