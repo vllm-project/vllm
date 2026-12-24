@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 import torch
 from transformers import PreTrainedConfig
 
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -80,6 +81,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kNvfp4Dynamic,
     kNvfp4Static,
+)
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
 )
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
@@ -188,7 +193,11 @@ class QuarkConfig(QuantizationConfig):
         along its input dimension, and the layer carries an `input_rotation`
         tensor (a +-1 int8 Hadamard matrix of size `rotation_size`) that the
         activation must be multiplied by first.
+
+        Also resolves the wildcard layer patterns, see
+        `_expand_layer_patterns`.
         """
+        self._expand_layer_patterns(model_name, revision)
         algo_configs = self.quant_config.get("algo_config") or []
         # Older Quark exports store a single algorithm as a dict, not a list.
         if isinstance(algo_configs, dict):
@@ -208,6 +217,36 @@ class QuarkConfig(QuantizationConfig):
                     "Trained rotations are not supported."
                 )
             self.input_rotation_sizes[name.removesuffix(suffix)] = shape[0]
+
+    def _expand_layer_patterns(self, model_name: str, revision: str | None) -> None:
+        """Add the checkpoint layers matched by each wildcard pattern by name.
+
+        Quark writes patterns against the HF module names, for example
+        `*language_model.layers.*.mlp.*`. `WeightsMapper` renames full names
+        and cannot rename such a pattern, so models whose vLLM names differ would
+        silently fall back to the global config. The patterns themselves are kept
+        after the resolved names.
+        """
+        patterns = self.quant_config.get("layer_quant_config") or {}
+        if not any("*" in pattern for pattern in patterns):
+            return
+        suffix = ".weight"
+        metadata = get_safetensors_params_metadata(model_name, revision=revision)
+        layers = [n.removesuffix(suffix) for n in metadata if n.endswith(suffix)]
+        resolved: dict[str, Any] = {}
+        for layer in layers:
+            for pattern, config in patterns.items():
+                if (
+                    fnmatch.fnmatch(layer, pattern)
+                    if "*" in pattern
+                    else (layer in pattern)
+                ):
+                    resolved[layer] = config
+                    break
+        self.quant_config = {
+            **self.quant_config,
+            "layer_quant_config": {**resolved, **patterns},
+        }
 
     def _input_rotation_size(self, prefix: str) -> int | None:
         if not self.input_rotation_sizes:
@@ -241,6 +280,9 @@ class QuarkConfig(QuantizationConfig):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
+        if isinstance(layer, VocabParallelEmbedding):
+            return self._get_vocab_method(layer, prefix)
+
         weight_quant_key, activation_quant_key, method_cls = (
             self.get_quant_method_target(prefix, type(layer))
         )
@@ -293,6 +335,57 @@ class QuarkConfig(QuantizationConfig):
             )
 
         return None
+
+    def _get_vocab_method(
+        self, layer: VocabParallelEmbedding, prefix: str
+    ) -> "QuantizeMethodBase | None":
+        """MXFP4 token embedding or LM head, or None to keep it unquantized."""
+        from .embedding import MXFP4_EMBEDDING_TIED, QuarkMxfp4EmbeddingMethod
+
+        if should_ignore_layer(
+            prefix,
+            ignore=cast(list[str], self.quant_config.get("exclude")),
+            fused_mapping=self.packed_modules_mapping,
+        ):
+            return None
+        is_lm_head = isinstance(layer, ParallelLMHead)
+        # Quark exports that leave the embedding unquantized do not exclude it, so
+        # it only counts as quantized when a layer pattern names it.
+        config = (
+            self._find_matched_config(prefix, type(layer))
+            if is_lm_head
+            else self.get_layer_quant_config_from_name(prefix)
+        )
+        weight = self._unwrap_single_quant_config((config or {}).get("weight"))
+        if config is None or not weight or weight.get("dtype") != "fp4":
+            return None
+        weight_key, activation_key, scheme_cls = self._get_scheme_cls_from_config(
+            config
+        )
+        if weight_key != kMxfp4Static or activation_key is not None:
+            raise NotImplementedError(
+                f"{prefix}: Quark embeddings and LM heads only support MXFP4 weights "
+                f"with unquantized activations, got weight={weight_key}, "
+                f"activation={activation_key}."
+            )
+        if not is_lm_head:
+            model_config = getattr(
+                get_current_vllm_config_or_none(), "model_config", None
+            )
+            # The language model ties according to its own (text) config.
+            if model_config is not None and getattr(
+                model_config.hf_text_config, "tie_word_embeddings", False
+            ):
+                raise ValueError(MXFP4_EMBEDDING_TIED)
+        layer.scheme = self.init_scheme(
+            scheme_cls,
+            weight_quant_key=weight_key,
+            activation_quant_key=None,
+            weight_config=weight,
+        )
+        if is_lm_head:
+            return QuarkLinearMethod(self)
+        return QuarkMxfp4EmbeddingMethod(self)
 
     def get_quant_method_target(
         self, prefix: str, layer_type: type[torch.nn.Module]
