@@ -358,6 +358,8 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         self.lookups = []
         self.completions = KVConnectorTransferResults()
         self.seen_sends: list[set[str]] = []
+        self.parked_sends: set[str] = set()
+        self.deferred_sends: set[str] = set()
 
     @property
     def supports_load_range(self):
@@ -405,18 +407,27 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
 
     def update_connector_output(self, connector_output):
         self.seen_sends.append(set(connector_output.finished_sending or ()))
+        out = set(connector_output.finished_sending or ())
         if self.options.get("rewrite_sends"):
             own = set(self.options.get("own_sends", ()))
             hold = set(self.options.get("hold_sends", ()))
-            connector_output.finished_sending = {
-                req_id
-                for req_id in connector_output.finished_sending or ()
-                if req_id in own and req_id not in hold
-            } or None
+            self.parked_sends.update(
+                req_id for req_id in out if req_id in own and req_id in hold
+            )
+            ready: set[str] = self.parked_sends - hold
+            self.parked_sends -= ready
+            out = (
+                {req_id for req_id in out if req_id in own and req_id not in hold}
+                | ready
+            )
+        if self.deferred_sends:
+            hold = set(self.options.get("hold_sends", ()))
+            ready = self.deferred_sends - hold
+            self.deferred_sends.difference_update(ready)
+            out.update(ready)
         if release := self.options.get("release_sends"):
-            connector_output.finished_sending = (
-                set(connector_output.finished_sending or ()) | set(release)
-            ) or None
+            out.update(release)
+        connector_output.finished_sending = out or None
 
     def get_block_ids_with_load_errors(self):
         return set(self.options.get("load_errors", []))
@@ -437,6 +448,9 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         pass
 
     def request_finished_all_groups(self, request, block_ids):
+        if self.options.get("defer_sends"):
+            self.deferred_sends.add(request.request_id)
+            return True, None
         return False, None
 
 
@@ -1519,6 +1533,40 @@ def test_timeout_release_does_not_bypass_other_connector_deferral():
     output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=metadata)
     scheduler.update_connector_output(output)
     assert output.finished_sending == {"shared-req"}
+
+
+@pytest.mark.cpu_test
+def test_timeout_release_before_worker_ack_waits_for_sibling_save():
+    options = [
+        {"defer_sends": True},
+        {"defer_sends": True, "hold_sends": ["shared-req"]},
+    ]
+    config = _range_config(options, policy=None)
+    scheduler = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
+    delay_free, _ = scheduler.request_finished_all_groups(
+        MagicMock(request_id="shared-req"), ([],)
+    )
+    assert delay_free
+    first_connector, deferred_connector = scheduler.sub_connectors
+    assert isinstance(first_connector, RangeTransport)
+    assert isinstance(deferred_connector, RangeTransport)
+
+    # The first connector times out before any worker ACK arrives.
+    output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=None)
+    scheduler.update_connector_output(output)
+    assert output.finished_sending is None
+
+    # The sibling has not finished its save yet.
+    output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=None)
+    scheduler.update_connector_output(output)
+    assert output.finished_sending is None
+
+    deferred_connector.options["hold_sends"] = []
+    output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=None)
+    scheduler.update_connector_output(output)
+    assert output.finished_sending == {"shared-req"}
+    assert first_connector.seen_sends == [set(), set(), set()]
+    assert deferred_connector.seen_sends == [set(), set(), set()]
 
 
 @pytest.mark.cpu_test
