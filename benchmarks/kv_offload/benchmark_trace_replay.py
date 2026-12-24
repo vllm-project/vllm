@@ -59,14 +59,15 @@ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 def block_keys(
     req: dict[str, Any], block_size: int, chunk_hash_size: int
 ) -> list[OffloadKey]:
-    """Return a key for each block of the prompt; the last block may not be full.
+    """Return a key for each full block of the prompt; a partial one is never cached.
 
     A key covers the prefix before the block, because the hash IDs of some traces
     cover only their own tokens.
     """
     keys = []
     prefix = b""
-    for start in range(0, req["input_length"], block_size):
+    full_tokens = req["input_length"] // block_size * block_size
+    for start in range(0, full_tokens, block_size):
         first, offset = divmod(start, chunk_hash_size)
         ids = req["hash_ids"][first : math.ceil((start + block_size) / chunk_hash_size)]
         prefix = hashlib.sha256(prefix + str((offset, ids)).encode()).digest()
@@ -115,8 +116,7 @@ def replay(
     for i, (req, store) in enumerate(zip(requests, stores)):
         ctx = ReqContext(req_id=str(i))
         manager.on_new_request(ctx)
-        full_blocks = req["input_length"] // block_size
-        keys = block_keys(req, block_size, chunk_hash_size)[:full_blocks]
+        keys = block_keys(req, block_size, chunk_hash_size)
         positions = {key: (i + 1) * block_size for i, key in enumerate(keys)}
 
         # The last prompt token is always computed.

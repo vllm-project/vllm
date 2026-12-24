@@ -5,7 +5,11 @@ import math
 
 import pytest
 
-from benchmarks.kv_offload.benchmark_trace_replay import main
+from benchmarks.kv_offload.benchmark_trace_replay import (
+    block_keys,
+    main,
+    oracle_labels,
+)
 
 
 @pytest.mark.parametrize("ids_per_block", [1, 32], ids=["mooncake", "qwen"])
@@ -72,3 +76,14 @@ def test_trace_replay_compares_store_policies(tmp_path, capsys, ids_per_block):
         "| store_threshold 2 | 14.1% | 1,024 | 1,536 |",
         "| by label | 35.2% | 2,560 | 512 |",
     )
+
+
+def test_oracle_label_skips_partial_blocks():
+    """The second turn completes the first one's last block, and the third reuses it.
+
+    A partial block is never cached, so it is the second turn that brings the block.
+    """
+    turns = [(600, [1, 2]), (1100, [1, 2, 3]), (1100, [1, 2, 4])]
+    requests = [{"input_length": n, "hash_ids": ids} for n, ids in turns]
+    keys = [block_keys(request, 512, 512) for request in requests]
+    assert oracle_labels(keys) == [True, True, False]
