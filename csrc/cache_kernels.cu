@@ -413,41 +413,14 @@ __global__ void reshape_and_cache_flash_kernel(
 template <typename OutT, typename InT, Fp8KVCacheDataType kv_dt,
           bool skip_scale = false>
 struct MlaCopyScalarOp {
-  // On CUDA FP8: reciprocal scale (1.0f / scale); on ROCm FP8: scale.
-  float scale_param;
+  float inv_scale;
 
   __device__ __forceinline__ void operator()(OutT& dst, const InT src) const {
     if constexpr (kv_dt == Fp8KVCacheDataType::kAuto) {
       dst = static_cast<OutT>(src);
     } else {
-#if !defined(USE_ROCM) && defined(ENABLE_FP8)
-      constexpr __nv_fp8_interpretation_t fp8_interp =
-          (kv_dt == Fp8KVCacheDataType::kFp8E4M3) ? __NV_E4M3 : __NV_E5M2;
-      float val;
-      if constexpr (std::is_same_v<InT, __nv_bfloat16>) {
-  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-        assert(false);
-        val = 0.0f;
-  #else
-        val = __bfloat162float(src);
-  #endif
-      } else if constexpr (std::is_same_v<InT, uint16_t>) {
-        val = __half2float(*reinterpret_cast<const __half*>(&src));
-      } else {
-        val = static_cast<float>(src);
-      }
-      if constexpr (!skip_scale) {
-        val *= scale_param;
-      }
-      dst = static_cast<OutT>(
-          __nv_cvt_float_to_fp8(val, __NV_SATFINITE, fp8_interp));
-#else
-      if constexpr (skip_scale) {
-        dst = fp8::scaled_convert<OutT, InT, kv_dt>(src, 1.0f);
-      } else {
-        dst = fp8::scaled_convert<OutT, InT, kv_dt>(src, scale_param);
-      }
-#endif
+      const float val = skip_scale ? to_float(src) : to_float(src) * inv_scale;
+      dst = fp8::scaled_convert<OutT, float, kv_dt>(val, 1.0f);
     }
   }
 };
@@ -455,7 +428,7 @@ struct MlaCopyScalarOp {
 template <int VEC_SIZE, typename OutT, typename InT, Fp8KVCacheDataType kv_dt,
           bool skip_scale = false>
 struct MlaCopyVecOp {
-  float scale_param;
+  float inv_scale;
 
   __device__ __forceinline__ void operator()(
       vec_n_t<OutT, VEC_SIZE>& dst, const vec_n_t<InT, VEC_SIZE>& src) const {
@@ -463,50 +436,17 @@ struct MlaCopyVecOp {
       static_assert(std::is_same_v<OutT, InT>);
       dst = src;
     } else {
-#if !defined(USE_ROCM) && defined(ENABLE_FP8)
       static_assert(VEC_SIZE % 2 == 0);
-      constexpr __nv_fp8_interpretation_t fp8_interp =
-          (kv_dt == Fp8KVCacheDataType::kFp8E4M3) ? __NV_E4M3 : __NV_E5M2;
-  #pragma unroll
+      auto* out_x2 = reinterpret_cast<uint16_t*>(&dst);
+#pragma unroll
       for (int i = 0; i < VEC_SIZE; i += 2) {
-        float v0, v1;
-        if constexpr (std::is_same_v<InT, __nv_bfloat16>) {
-  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-          assert(false);
-          v0 = 0.0f;
-          v1 = 0.0f;
-  #else
-          const __nv_bfloat162 b2 =
-              *reinterpret_cast<const __nv_bfloat162*>(&src.val[i]);
-          const float2 f2 = __bfloat1622float2(b2);
-          v0 = f2.x;
-          v1 = f2.y;
-  #endif
-        } else if constexpr (std::is_same_v<InT, uint16_t>) {
-          const __half2 h2 = *reinterpret_cast<const __half2*>(&src.val[i]);
-          const float2 f2 = __half22float2(h2);
-          v0 = f2.x;
-          v1 = f2.y;
-        } else {
-          v0 = static_cast<float>(src.val[i]);
-          v1 = static_cast<float>(src.val[i + 1]);
-        }
-        if constexpr (!skip_scale) {
-          v0 *= scale_param;
-          v1 *= scale_param;
-        }
-        const __nv_fp8x2_storage_t packed = __nv_cvt_float2_to_fp8x2(
-            make_float2(v0, v1), __NV_SATFINITE, fp8_interp);
-        dst.val[i] = static_cast<OutT>(packed & 0xFFu);
-        dst.val[i + 1] = static_cast<OutT>(packed >> 8);
+        const float2 x =
+            skip_scale
+                ? make_float2(to_float(src.val[i]), to_float(src.val[i + 1]))
+                : make_float2(to_float(src.val[i]) * inv_scale,
+                              to_float(src.val[i + 1]) * inv_scale);
+        out_x2[i / 2] = fp8::scaled_convert<uint16_t, float2, kv_dt>(x, 1.0f);
       }
-#else
-      MlaCopyScalarOp<OutT, InT, kv_dt, skip_scale> scalar_op{scale_param};
-  #pragma unroll
-      for (int i = 0; i < VEC_SIZE; ++i) {
-        scalar_op(dst.val[i], src.val[i]);
-      }
-#endif
     }
   }
 };
@@ -521,17 +461,14 @@ __device__ __forceinline__ void mla_copy_row(
   constexpr int IN_WIDTH = VEC_SIZE * sizeof(scalar_t);
   constexpr int OUT_WIDTH = VEC_SIZE * sizeof(cache_t);
 
-  float op_scale = 0.0f;
+  float inv_scale = 1.0f;
   if constexpr (kv_dt != Fp8KVCacheDataType::kAuto && !skip_scale) {
-#if !defined(USE_ROCM) && defined(ENABLE_FP8)
-    op_scale = 1.0f / scale_arg;
-#else
-    op_scale = scale_arg;
-#endif
+    inv_scale = fp8_reciprocal_scale(scale_arg);
   }
 
-  MlaCopyVecOp<VEC_SIZE, cache_t, scalar_t, kv_dt, skip_scale> vec_op{op_scale};
-  MlaCopyScalarOp<cache_t, scalar_t, kv_dt, skip_scale> scalar_op{op_scale};
+  MlaCopyVecOp<VEC_SIZE, cache_t, scalar_t, kv_dt, skip_scale> vec_op{
+      inv_scale};
+  MlaCopyScalarOp<cache_t, scalar_t, kv_dt, skip_scale> scalar_op{inv_scale};
 
   const bool can_vec_unified =
       ((reinterpret_cast<uintptr_t>(kv_c_src) & (IN_WIDTH - 1)) == 0) &&

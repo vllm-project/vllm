@@ -1247,8 +1247,9 @@ def test_concat_and_cache_mla_edge_cases(
     slot_mapping[0] = -1
     slot_mapping[-1] = -1
 
-    scale_val = 1.0 if skip_scale else 0.25
-    scale = torch.tensor(scale_val, dtype=torch.float32)
+    # Pass a non-1.0 scale even when skip_scale=True so ignoring scale is tested.
+    scale = torch.tensor(0.25, dtype=torch.float32)
+    ref_scale = 1.0 if skip_scale else 0.25
 
     cache_dtype = dtype if kv_cache_dtype == "auto" else torch.uint8
     kv_cache = torch.zeros(
@@ -1271,7 +1272,7 @@ def test_concat_and_cache_mla_edge_cases(
 
     if kv_cache_dtype == "fp8_e5m2":
         ref_fp8 = (
-            (ref_temp.float() / scale_val)
+            (ref_temp.float() / ref_scale)
             .clamp(-57344.0, 57344.0)
             .to(torch.float8_e5m2)
         )
@@ -1283,13 +1284,13 @@ def test_concat_and_cache_mla_edge_cases(
         )
     elif kv_cache_dtype != "auto":
         ref_kv_cache = torch.empty_like(kv_cache)
-        ops.convert_fp8(ref_kv_cache, ref_temp, scale_val, kv_dtype=kv_cache_dtype)
+        ops.convert_fp8(ref_kv_cache, ref_temp, ref_scale, kv_dtype=kv_cache_dtype)
         result_f16 = torch.empty_like(kv_cache, dtype=torch.float16)
         expected_f16 = torch.empty_like(ref_kv_cache, dtype=torch.float16)
         ops.convert_fp8(
-            result_f16, kv_cache.contiguous(), scale_val, kv_dtype=kv_cache_dtype
+            result_f16, kv_cache.contiguous(), ref_scale, kv_dtype=kv_cache_dtype
         )
-        ops.convert_fp8(expected_f16, ref_kv_cache, scale_val, kv_dtype=kv_cache_dtype)
+        ops.convert_fp8(expected_f16, ref_kv_cache, ref_scale, kv_dtype=kv_cache_dtype)
         torch.testing.assert_close(result_f16, expected_f16, atol=0.001, rtol=0.1)
     else:
         torch.testing.assert_close(kv_cache, ref_temp, rtol=0, atol=0)
