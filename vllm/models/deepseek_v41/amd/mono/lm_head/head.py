@@ -129,13 +129,13 @@ class MonoLmHead:
         self.synthetic = (
             rejection.synthetic_conditional_rates if rejection is not None else None
         )
-        # Temperature rows need vLLM's rejection sampler with probabilistic
-        # drafts or block verification.
+        # Temperature rows need the generic verifier for DICE's shared draws,
+        # probability-ratio sampling with a draft distribution, or block verification.
         self.sample_ok = (
             spec is None
             or self.synthetic is not None
             or (
-                spec.draft_sample_method != "probabilistic"
+                spec.draft_sample_method == "greedy"
                 and spec.rejection_sample_method != "block"
             )
         )
@@ -270,7 +270,7 @@ class MonoLmHead:
             return "logprobs"
         states = self.sampler.sampling_states
         if not self.sample_ok and (states.temperature.np[idx] != 0.0).any():
-            return "temperature rows with a probabilistic draft"
+            return "temperature rows requiring the generic verifier"
         return None
 
     def eligible(self) -> tuple[bool, bool, bool]:

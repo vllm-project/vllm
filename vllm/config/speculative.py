@@ -127,7 +127,7 @@ SpeculativeMethod = Literal[
     "double_forward",
 ]
 RejectionSampleMethod = Literal["standard", "synthetic", "block", "fly"]
-DraftSampleMethod = Literal["greedy", "probabilistic"]
+DraftSampleMethod = Literal["greedy", "probabilistic", "dice"]
 
 _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 # See `SpeculatorConfig.supported_options`.
@@ -622,9 +622,9 @@ class SpeculativeConfig:
     config from the target model."""
 
     rejection_sample_method: RejectionSampleMethod = "standard"
-    """The rejection sampling method to use. 'standard' uses probabilistic
-    rejection sampling (with or without cached draft logits, controlled by
-    draft_sample_method). 'synthetic' accepts draft tokens with a decaying
+    """The rejection sampling method to use. 'standard' uses sample-and-match
+    for DICE and probabilistic rejection sampling for other draft methods.
+    'synthetic' accepts draft tokens with a decaying
     probability calibrated to synthetic_acceptance_rate. 'block' uses block
     verification (Sun et al.), which jointly verifies the draft tokens as a
     block instead of one at a time. 'fly' applies FLy's lossy, entropy-gated
@@ -727,16 +727,17 @@ class SpeculativeConfig:
     sampling. 'probabilistic' samples stochastically from the draft
     distribution and uses the full draft logits for the probability ratio test
     during rejection sampling. This comes at the cost of additional GPU memory
-    usage."""
+    usage. 'dice' shares target Gumbel draws with DFlash or DSpark and verifies
+    by matching target samples, without retaining draft logits."""
 
     draft_temperature_scale: float | None = Field(
         default=None, ge=0, allow_inf_nan=False
     )
     """Scale each request's target temperature for draft proposals:
     `T_draft = draft_temperature_scale * T_target`. Unset preserves existing
-    behavior: greedy drafts use argmax and probabilistic drafts inherit the
-    target temperature. Positive scales require draft_sample_method='probabilistic';
-    zero selects greedy drafting without caching draft logits. Positive resolved
+    behavior: greedy drafts use argmax and stochastic drafts inherit the
+    target temperature. Positive scales require 'probabilistic' or 'dice'.
+    Zero selects greedy drafting without caching draft logits. Positive resolved
     draft temperatures have a minimum of 0.01, matching regular temperatures.
     Only valid for model-based speculators. Target sampling parameters are
     unchanged."""
@@ -1530,19 +1531,20 @@ class SpeculativeConfig:
 
     def __post_init__(self):
         if self.draft_temperature_scale == 0.0:
-            if self.draft_sample_method == "probabilistic":
+            if self.draft_sample_method != "greedy":
                 logger.info(
                     "draft_temperature_scale=0 selects greedy drafting; "
-                    "overriding draft_sample_method='probabilistic'."
+                    "overriding draft_sample_method=%r.",
+                    self.draft_sample_method,
                 )
             self.draft_sample_method = "greedy"
         elif (
             self.draft_temperature_scale is not None
-            and self.draft_sample_method != "probabilistic"
+            and self.draft_sample_method == "greedy"
         ):
             raise ValueError(
                 "A positive draft_temperature_scale requires "
-                "draft_sample_method='probabilistic'."
+                "draft_sample_method='probabilistic' or 'dice'."
             )
 
         # Note: "method" is a new parameter that helps to extend the
@@ -1597,6 +1599,23 @@ class SpeculativeConfig:
         config_cls.configure(self)
         # The draft checkpoint may have determined the speculator.
         config_cls = get_speculator_config_class(self)
+
+        if self.draft_sample_method == "dice":
+            from vllm.v1.worker.gpu.spec_decode.dflash.config import (
+                DFlashSpeculatorConfig,
+            )
+            from vllm.v1.worker.gpu.spec_decode.dspark.config import (
+                DSparkSpeculatorConfig,
+            )
+
+            # Other drafters (e.g. DFlash2) can share the same method name
+            # but implement their own candidate sampling.
+            if config_cls not in (DFlashSpeculatorConfig, DSparkSpeculatorConfig):
+                raise ValueError("DICE requires a DFlash or DSpark speculator.")
+            if self.rejection_sample_method != "standard":
+                raise ValueError("DICE requires rejection_sample_method='standard'.")
+            if self.use_local_argmax_reduction:
+                raise ValueError("DICE does not support use_local_argmax_reduction.")
 
         for option in _METHOD_SPECIFIC_OPTIONS:
             if (

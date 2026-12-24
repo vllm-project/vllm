@@ -44,6 +44,7 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
+from vllm.v1.worker.gpu.spec_decode.dice import sample_dice_draft
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -167,6 +168,7 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+    use_dice: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -265,6 +267,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.use_draft_logits = (
             self.speculative_config.draft_sample_method == "probabilistic"
         )
+        self.use_dice = self.speculative_config.draft_sample_method == "dice"
 
         self.draft_watermarker: DraftWatermarker | None = None
         watermark_config = getattr(vllm_config, "watermark_config", None)
@@ -660,6 +663,15 @@ class DraftModelSpeculator(BaseSpeculator):
                 logits_cache_col=draft_step,
                 use_fp64=self.use_fp64_gumbel,
                 logits_cache_row_mapping=draft_logits.row_mapping,
+            )
+        elif self.use_dice:
+            sampled = sample_dice_draft(
+                logits,
+                idx_mapping,
+                temperature,
+                seeds,
+                sample_src_positions,
+                use_fp64=self.use_fp64_gumbel,
             )
         else:
             sampled = greedy_argmax(logits)

@@ -14,6 +14,28 @@ from vllm.sampling_params import StructuredOutputsParams
 from .utils import compute_acceptance_rate
 
 
+@pytest.mark.parametrize(
+    ("method", "draft_model"),
+    [
+        ("dflash", "z-lab/Qwen3-4B-DFlash-b16"),
+        ("dspark", "deepseek-ai/dspark_qwen3_4b_block7"),
+    ],
+)
+@single_gpu_only
+def test_dice_sampling_distribution(method, draft_model, vllm_runner):
+    _check_distribution(
+        {
+            "method": method,
+            "model": draft_model,
+            "num_speculative_tokens": 7 if method == "dspark" else 3,
+            "draft_sample_method": "dice",
+            "draft_temperature_scale": 0.5,
+        },
+        True,
+        vllm_runner,
+    )
+
+
 @pytest.mark.parametrize("rejection_sample_method", ["standard", "block"])
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
 @single_gpu_only
@@ -27,6 +49,10 @@ def test_structured_output_preserves_sampling_distribution(
         "draft_sample_method": "probabilistic",
         "rejection_sample_method": rejection_sample_method,
     }
+    _check_distribution(spec_config, async_scheduling, vllm_runner)
+
+
+def _check_distribution(spec_config, async_scheduling, vllm_runner):
     regex = r'\{"city": "(Paris|Berlin|Madrid)"\}'
     num_samples = 4000
     cities_counts = []

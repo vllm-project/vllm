@@ -316,6 +316,7 @@ def _gumbel_sample_kernel(
     USE_FP64: tl.constexpr,
     PER_TOKEN_COL: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    noise_token_ids_ptr=None,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -332,9 +333,14 @@ def _gumbel_sample_kernel(
         logits = (logits.to(tl.float32) + bias.to(tl.float32)).to(logits.dtype)
     logits = logits.to(tl.float32)
 
+    # A reduced draft vocabulary shares draws by target ID. The returned
+    # index still addresses the local row. This path never writes a cache.
+    keys = block
+    if noise_token_ids_ptr is not None:
+        keys = tl.load(noise_token_ids_ptr + block, mask=mask, other=0).to(tl.int32)
     value, idx = gumbel_block_argmax(
         logits,
-        block,
+        keys,
         mask,
         token_idx,
         expanded_idx_mapping_ptr,
@@ -404,6 +410,7 @@ def gumbel_sample(
     logits_cache_source: torch.Tensor | None = None,
     logits_cache_row_mapping: torch.Tensor | None = None,  # [max_num_reqs]
     bias: torch.Tensor | None = None,  # [num_tokens, vocab_size]
+    noise_token_ids: torch.Tensor | None = None,  # [vocab_size]
 ) -> torch.Tensor:
     # Enforce contiguity on non-strided input tensors
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
@@ -411,6 +418,10 @@ def gumbel_sample(
     if logits_cache_col is not None:
         logits_cache_col = logits_cache_col.contiguous()
     num_tokens, vocab_size = logits.shape
+    if noise_token_ids is not None:
+        assert logits_cache is None
+        assert noise_token_ids.shape == (vocab_size,)
+        assert noise_token_ids.is_contiguous()
     # With a bias, the kernel caches the biased logits it samples from.
     assert bias is None or logits_cache_source is None
     if logits_cache is not None:
@@ -475,6 +486,7 @@ def gumbel_sample(
         USE_FP64=use_fp64,
         PER_TOKEN_COL=per_token_col,
         HAS_BIAS=bias is not None,
+        noise_token_ids_ptr=noise_token_ids,
     )
     sampled = logits.new_empty(num_tokens, dtype=torch.int64)
     _gumbel_combine_kernel[(num_tokens,)](

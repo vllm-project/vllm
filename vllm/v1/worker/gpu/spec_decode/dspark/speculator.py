@@ -46,6 +46,7 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dice import sample_dice_draft
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 
 logger = init_logger(__name__)
@@ -75,7 +76,7 @@ class DSparkSpeculator(DFlashSpeculator):
             * self.num_query_per_req
         )
 
-        # Reduced-vocab probabilistic drafting only; set in load_draft_model.
+        # Draft-to-target columns for reduced vocabularies.
         self._d2t_scatter_index: torch.Tensor | None = None
         self._draft_scatter_buf: torch.Tensor | None = None
         self._draft_topk: int | None = getattr(
@@ -99,8 +100,10 @@ class DSparkSpeculator(DFlashSpeculator):
             self._try_enable_sharded_sequential_sampling()
 
         self._fuse_markov_bias = (
-            self.draft_logits is not None
-            and self._d2t_scatter_index is None
+            (
+                self.use_dice
+                or (self.draft_logits is not None and self._d2t_scatter_index is None)
+            )
             and self.draft_watermarker is None
             and self.acceptance_estimator is None
             and not hasattr(self.model, "apply_output_logit_transform")
@@ -149,14 +152,15 @@ class DSparkSpeculator(DFlashSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = load_dspark_model(target_model, self.vllm_config)
-        # Reduced draft vocab: probabilistic rejection sampling indexes draft
-        # logits by target id, so precompute the draft->target column map and a
-        # scratch buffer to scatter logits into target vocab before sampling.
-        if self.use_draft_logits and model.draft_id_to_target_id is not None:
+        # DICE needs the same target IDs as the verifier but never needs
+        # the dense scatter buffer used for probability-ratio verification.
+        if self.use_draft_logits or self.use_dice:
             d2t = model.draft_id_to_target_id
-            self._d2t_scatter_index = (
-                torch.arange(d2t.shape[0], device=d2t.device) + d2t
-            )
+            if d2t is not None:
+                self._d2t_scatter_index = (
+                    torch.arange(d2t.shape[0], device=d2t.device) + d2t
+                )
+        if self.use_draft_logits and self._d2t_scatter_index is not None:
             # -inf once; the per-step scatter overwrites the draft->target
             # columns. Kept separate from draft_logits to avoid aliasing.
             self._draft_scatter_buf = torch.full(
@@ -201,6 +205,18 @@ class DSparkSpeculator(DFlashSpeculator):
         """Sample draft ids from the logits. If `bias` is provided, the Gumbel
         kernel adds it."""
         self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
+        if self.use_dice:
+            draft_ids = sample_dice_draft(
+                logits,
+                idx_map,
+                self.temperature,
+                self.seeds,
+                sample_pos - 1,
+                use_fp64=self.use_fp64_gumbel,
+                noise_token_ids=self._d2t_scatter_index,
+                bias=bias,
+            )
+            return self.model.map_draft_to_target(draft_ids)
         if self.draft_logits is None:
             draft_ids = greedy_argmax(logits)
             return self.model.map_draft_to_target(draft_ids)
@@ -266,6 +282,9 @@ class DSparkSpeculator(DFlashSpeculator):
         `_model_sampler_honors_row_mapping` accepts). It returns False, having
         done nothing, for a step that the stock loop of the active layout must
         run."""
+        # Model-specific samplers may use independent or inverse-CDF draws.
+        if self.use_dice:
+            return False
         sample_sequential = getattr(self.model, "sample_sequential", None)
         return sample_sequential is not None and sample_sequential(
             self, num_reqs, head_hidden
@@ -322,7 +341,7 @@ class DSparkSpeculator(DFlashSpeculator):
 
         """
         fused_chain = getattr(self.model, "sample_markov_chain", None)
-        if fused_chain is not None:
+        if fused_chain is not None and not self.use_dice:
             # The per-step Markov embeddings, or None where it does not apply.
             fused_embeds = fused_chain(
                 self,

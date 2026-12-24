@@ -19,7 +19,9 @@ from vllm.v1.watermarking.spec_decode import (
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.states import SamplingStates
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_sample
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.fly import compute_fly_entropy
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
@@ -1148,6 +1150,102 @@ def test_skip_masked_vocab_blocks_is_bitwise_identical(
     torch.testing.assert_close(num_sampled, ref_num_sampled, rtol=0, atol=0)
     valid = torch.arange(K + 1, device=device) < num_sampled.unsqueeze(1)
     torch.testing.assert_close(sampled[valid], ref_sampled[valid], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("use_fp64", [False, True])
+def test_dice_reduced_vocab_draws_match_dense_target(use_fp64: bool):
+    """Proposal noise follows the target ID even across vocabulary blocks."""
+    torch.manual_seed(7)
+    device = DEVICE
+    rows, vocab = 64, 4099
+    ids = torch.randperm(vocab, device=device)[:1027]
+    logits = torch.randn(rows, len(ids), device=device)
+    bias = torch.randn_like(logits)
+    dense = logits.new_full((rows, vocab), -torch.inf)
+    dense[:, ids] = logits + bias
+    mapping = torch.randperm(rows, device=device)
+    pos = torch.arange(rows, device=device) + 15
+    temp = torch.tensor([0.0, 0.5, 1.0, 1.5], device=device).repeat(rows // 4)
+    seeds = torch.arange(rows, device=device)
+    # Exercise DSpark's prediction-to-source shift and target-ID remapping.
+    drafter = object.__new__(DSparkSpeculator)
+    drafter.use_dice = True
+    drafter.use_fp64_gumbel = use_fp64
+    drafter.draft_logits = None
+    drafter.acceptance_estimator = None
+    drafter._step_cols = torch.arange(1, device=device)
+    drafter._d2t_scatter_index = ids
+    drafter.model = SimpleNamespace(map_draft_to_target=lambda x: ids[x])
+    drafter.temperature = temp
+    drafter.seeds = seeds
+    actual = drafter._sample_logits(logits, mapping, pos + 1, 0, bias)
+    expected = gumbel_sample(
+        dense, mapping, temp, seeds, pos, True, False, use_fp64=use_fp64
+    )
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("use_fp64", [False, True])
+def test_dice_verifies_ragged_chains_against_target_draws(use_fp64: bool):
+    """Cover full acceptance, a mismatch, a placeholder and a target-only row."""
+    torch.manual_seed(0)
+    k = 4
+    cu = torch.tensor([0, 5, 9, 12, 13], dtype=torch.int32, device=DEVICE)
+    requests = torch.tensor([2, 0, 3, 1], device=DEVICE)
+    lengths = cu.diff().long()
+    mapping = requests.repeat_interleave(lengths)
+    local = torch.arange(13, device=DEVICE) - cu[:-1].repeat_interleave(lengths)
+    pos = 19 + local
+    temp = torch.tensor([0.5, 1.0, 1.0, 0.0], device=DEVICE)
+    seeds = torch.tensor([3, 42, 987, 109], device=DEVICE)
+    logits = torch.randn(13, 2051, device=DEVICE)
+    logits[:, 100:1500] = -torch.inf
+    ref = gumbel_sample(
+        logits, mapping, temp, seeds, pos, False, False, use_fp64=use_fp64
+    )
+    # Choose raw proposals that recover the same processed scores at T/2.
+    # A salted draw, a position shift or a second temperature pass breaks this.
+    draft_temp = temp * 0.5
+    scale = torch.where(draft_temp == 0, 1.0, draft_temp)
+    drafter = object.__new__(DFlashSpeculator)
+    drafter.use_dice = True
+    drafter.use_fp64_gumbel = use_fp64
+    drafter.use_local_argmax_reduction = False
+    drafter.acceptance_estimator = None
+    drafter.shared_head_dtype = None
+    drafter.model = SimpleNamespace(compute_logits=lambda x: x)
+    proposals = drafter.sample_draft(
+        logits * scale[mapping, None],
+        pos,
+        mapping,
+        draft_temp,
+        seeds,
+        draft_step=local,
+        draft_logits=None,
+    )
+    assert torch.equal(proposals, ref)
+    draft = proposals.roll(1)
+    draft[7] = (ref[6] + 1) % logits.shape[1]
+    draft[10] = -1
+    sampled, counts = rejection_sample(
+        target_logits=logits,
+        draft_logits_cache=None,
+        draft_sampled=draft,
+        cu_num_logits=cu,
+        pos=pos,
+        idx_mapping=requests,
+        expanded_idx_mapping=mapping,
+        expanded_local_pos=local,
+        temperature=temp,
+        seed=seeds,
+        num_speculative_steps=k,
+        use_fp64=use_fp64,
+        use_dice=True,
+    )
+    assert counts.tolist() == [5, 2, 1, 1]
+    for row, (start, count) in enumerate([(0, 5), (5, 2), (9, 1), (12, 1)]):
+        assert torch.equal(sampled[row, :count], ref[start : start + count])
+        assert (sampled[row, count:] == -1).all()
 
 
 def test_placeholder_draft_token_rejected():

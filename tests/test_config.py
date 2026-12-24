@@ -6040,6 +6040,13 @@ def test_gemma4_assistant_needs_no_hash_lookahead(model_type):
     assert speculative_config.speculator_config.num_hash_lookahead_tokens == 0
 
 
+def test_dice_rejects_non_model_drafts():
+    with pytest.raises(ValueError, match="DICE requires a DFlash or DSpark"):
+        SpeculativeConfig(
+            method="ngram", num_speculative_tokens=3, draft_sample_method="dice"
+        )
+
+
 def test_draft_sample_method_gumbel_is_rejected():
     with pytest.raises(ValidationError):
         SpeculativeConfig(
