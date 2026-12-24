@@ -666,19 +666,19 @@ where
     UtilityResultEnvelope::without_type_info(rmpv::ext::to_value(value).unwrap())
 }
 
-/// A request may reach any engine, so prompt logprobs are supported only when
-/// every engine reports them.
+/// A request may reach any engine, so every engine must support the feature.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prompt_logprobs_support_requires_every_engine() {
+async fn sampling_capabilities_require_every_engine() {
     init_tracing();
     let ipc = IpcNamespace::new().unwrap();
     let mut engines = Vec::new();
-    for (engine_id, supports_prompt_logprobs) in [([0x00, 0x00], true), ([0x01, 0x00], false)] {
+    for (engine_id, supported) in [([0x00, 0x00], true), ([0x01, 0x00], false)] {
         engines.push(spawn_mock_engine_task_with_ready(
             ipc.handshake_endpoint(),
             engine_id.to_vec(),
             EngineCoreReadyResponse {
-                supports_prompt_logprobs,
+                supports_prompt_logprobs: supported,
+                enable_trace_replay: supported,
                 ..default_ready_response()
             },
             |_, _| Box::pin(async {}),
@@ -699,6 +699,8 @@ async fn prompt_logprobs_support_requires_every_engine() {
     .await;
     assert!(client.ready_response().supports_prompt_logprobs);
     assert!(!client.supports_prompt_logprobs());
+    assert!(client.ready_response().enable_trace_replay);
+    assert!(!client.trace_replay_enabled());
 
     for (shutdown_tx, engine_task) in engines {
         let _ = shutdown_tx.send(());
@@ -4150,6 +4152,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             skip_reading_prefix_cache: None,
             extra_args: None,
             routed_experts_prompt_start: 0,
+            trace_decode_token_ids: None,
             stream_interval: None,
         },
     );
@@ -4593,6 +4596,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let mut legacy_ready = serde_json::to_value(&ready_response).unwrap();
     legacy_ready.as_object_mut().unwrap().remove("effective_attention_block_size");
     legacy_ready.as_object_mut().unwrap().remove("supports_prompt_logprobs");
+    legacy_ready.as_object_mut().unwrap().remove("enable_trace_replay");
     legacy_ready.as_object_mut().unwrap().remove("allow_missing_mm_embeddings");
     legacy_ready.as_object_mut().unwrap().remove("is_kv_consumer");
     legacy_ready.as_object_mut().unwrap().remove("writes_aux_objects");
@@ -4606,6 +4610,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
     assert!(legacy_ready.supports_prompt_logprobs);
+    assert!(!legacy_ready.enable_trace_replay);
     assert!(!legacy_ready.allow_missing_mm_embeddings);
     assert!(!legacy_ready.is_kv_consumer);
     assert!(!legacy_ready.writes_aux_objects);
@@ -4628,6 +4633,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert_eq!(ready_response.config_hash.as_deref(), Some("0123456789"));
     assert!(ready_response.enable_expert_parallel);
     assert!(!ready_response.supports_prompt_logprobs);
+    assert!(ready_response.enable_trace_replay);
     assert!(ready_response.allow_missing_mm_embeddings);
     assert!(ready_response.is_kv_consumer);
     assert!(ready_response.writes_aux_objects);

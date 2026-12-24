@@ -18,6 +18,12 @@ pub enum SamplingParamsError {
     },
     #[error("max_tokens must be at least 1, got 0")]
     InvalidMaxTokens,
+    #[error("trace_decode_token_ids must be a non-empty list.")]
+    EmptyTrace,
+    #[error("trace_decode_token_ids requires n=1.")]
+    TraceRequiresSingleSample,
+    #[error("trace_decode_token_ids is not supported with {parameter}.")]
+    IncompatibleWithTrace { parameter: &'static str },
     #[error(
         "routed_experts_prompt_start must be between 0 and the prompt length \
          ({prompt_len}), inclusive, got {value}"
@@ -30,10 +36,51 @@ impl SamplingParamsError {
     pub fn param(&self) -> &'static str {
         match self {
             Self::NotFinite { parameter, .. } | Self::OutOfRange { parameter, .. } => parameter,
+            Self::EmptyTrace
+            | Self::TraceRequiresSingleSample
+            | Self::IncompatibleWithTrace { .. } => "trace_decode_token_ids",
             Self::InvalidMaxTokens => "max_tokens",
             Self::RoutedExpertsPromptStartOutOfRange { .. } => "routed_experts_prompt_start",
         }
     }
+}
+
+pub(super) fn validate_trace_replay(params: &SamplingParams) -> Result<(), SamplingParamsError> {
+    let Some(trace) = &params.trace_decode_token_ids else {
+        return Ok(());
+    };
+    if trace.is_empty() {
+        return Err(SamplingParamsError::EmptyTrace);
+    }
+    for (parameter, present) in [
+        ("prompt_logprobs", params.prompt_logprobs.is_some()),
+        (
+            "prompt_logprob_token_ids",
+            params.prompt_logprob_token_ids.is_some(),
+        ),
+        ("structured_outputs", params.structured_outputs.is_some()),
+        (
+            "repetition_detection",
+            params.repetition_detection.is_some(),
+        ),
+        (
+            "thinking_token_budget",
+            params.thinking_token_budget.is_some_and(|n| n != -1),
+        ),
+        (
+            "bad_words",
+            params.bad_words.as_ref().is_some_and(|words| !words.is_empty()),
+        ),
+        (
+            "bad_words_token_ids",
+            params.bad_words_token_ids.as_ref().is_some_and(|ids| !ids.is_empty()),
+        ),
+    ] {
+        if present {
+            return Err(SamplingParamsError::IncompatibleWithTrace { parameter });
+        }
+    }
+    Ok(())
 }
 
 fn validate_frequency_penalty(value: f32) -> Result<(), SamplingParamsError> {

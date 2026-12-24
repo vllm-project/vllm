@@ -391,6 +391,7 @@ pub fn validate_beam_search_request(
         min_tokens,
         thinking_token_budget,
         prompt_logprobs,
+        trace_decode_token_ids,
         prompt_logprob_token_ids,
         prompt_logprob_start,
         min_p,
@@ -418,6 +419,7 @@ pub fn validate_beam_search_request(
             "thinking_token_budget",
             thinking_token_budget.is_some_and(|value| value != -1),
         ),
+        ("trace_decode_token_ids", trace_decode_token_ids.is_some()),
         ("prompt_logprobs", prompt_logprobs.is_some()),
         (
             "prompt_logprob_token_ids",

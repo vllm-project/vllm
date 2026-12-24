@@ -97,10 +97,6 @@ pub async fn generate(
         .flatten();
 
     let prepared = prepare_generate_request(body, &lora_resolution, request_context, mm_features)?;
-    validate::reject_stop_strings_with_aux_objects(
-        &prepared.text_request.decode_options,
-        state.llm().info(),
-    )?;
     let request_span = tracing::info_span!(
         "generate",
         request_id = %prepared.request_id,
@@ -127,12 +123,19 @@ pub async fn generate(
     // and submit directly rather than through `TextLlm::generate`.
     let text = state.chat.text();
     let text_streams = async {
-        let text_request = text.request_processor().prepare(prepared.text_request)?;
-        text.generate_prepared_n(text_request, prepared.n).await
+        let submit_error =
+            |error| text_request_error("failed to submit raw generate request", error);
+        let request =
+            text.request_processor().prepare(prepared.text_request).map_err(submit_error)?;
+        // Trace replay clears stop strings during preparation.
+        validate::reject_stop_strings_with_aux_objects(
+            &request.text_request.decode_options,
+            state.llm().info(),
+        )?;
+        text.generate_prepared_n(request, prepared.n).await.map_err(submit_error)
     }
     .instrument(request_span.clone())
-    .await
-    .map_err(|error| text_request_error("failed to submit raw generate request", error))?;
+    .await?;
     drop(mm_cache);
 
     if stream {

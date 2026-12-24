@@ -7,8 +7,7 @@ use vllm_text::TextDecodeOptions;
 use super::types::{GenerateOutputMode, GenerateRequest};
 use crate::error::{ApiError, bail_invalid_request};
 
-/// Validate raw token-generate protocol invariants and reject unimplemented
-/// request fields.
+/// Validate raw token-generate protocol invariants.
 ///
 /// Cross-route domain rules (sampling bounds, `max_tokens`, logprobs, token
 /// IDs, `cache_salt`, prompt length/truncation) belong in `vllm-text`, not
@@ -43,8 +42,6 @@ pub(crate) fn validate_request(request: &GenerateRequest) -> Result<(), ApiError
             "`prompt_logprob_token_ids` are not available when `stream=true`."
         );
     }
-
-    reject_unsupported_fields(request)?;
 
     Ok(())
 }
@@ -98,19 +95,6 @@ pub(crate) fn reject_stop_strings_with_aux_objects(
             "An engine with AuxOutputConfig.object_key_prefix set does not support stop strings; use stop_token_ids."
         );
     }
-    Ok(())
-}
-
-/// Reject request fields that are accepted for deserialization but not yet
-/// implemented in the Rust frontend.
-fn reject_unsupported_fields(request: &GenerateRequest) -> Result<(), ApiError> {
-    if request.sampling_params.trace_decode_token_ids.is_some() {
-        bail_invalid_request!(
-            param = "trace_decode_token_ids",
-            "trace_decode_token_ids is not supported."
-        );
-    }
-
     Ok(())
 }
 
@@ -174,22 +158,6 @@ mod tests {
                 validate_request(&request).is_ok(),
                 accepted,
                 "{output_mode} {detokenize}"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_request_rejects_trace_decode_token_ids() {
-        for (trace_decode_token_ids, accepted) in [(json!(null), true), (json!([7, 8]), false)] {
-            let request: GenerateRequest = serde_json::from_value(json!({
-                "token_ids": [11, 22],
-                "sampling_params": {"trace_decode_token_ids": trace_decode_token_ids},
-            }))
-            .expect("parse request");
-            assert_eq!(
-                validate_request(&request).is_ok(),
-                accepted,
-                "{trace_decode_token_ids}"
             );
         }
     }

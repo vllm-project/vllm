@@ -23,10 +23,6 @@ use crate::routes::openai::utils::types::{ChatLogProbs, StreamOptions, StringOrA
 /// Wraps [`SamplingParams`] to additionally capture `n`, which the shared
 /// northbound type intentionally omits (parallel sampling is handled by
 /// higher layers).
-///
-/// It also captures Python sampling fields that the route does not support
-/// yet, so validation can reject their non-default values instead of
-/// dropping them.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GenerateSamplingParams {
@@ -45,9 +41,6 @@ pub struct GenerateSamplingParams {
     /// Whether special tokens are left out of the text matched against
     /// `stop`.
     pub skip_special_tokens: Option<bool>,
-    /// Decode token IDs to replay instead of sampling, gated by
-    /// `--enable-trace-replay` in Python. Not supported.
-    pub trace_decode_token_ids: Option<Vec<u32>>,
     /// The supported sampling parameters, lowered to the engine.
     #[serde(flatten)]
     pub inner: SamplingParams,

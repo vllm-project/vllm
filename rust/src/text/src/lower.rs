@@ -80,6 +80,10 @@ pub fn lower_text_request(
     let skip_special_tokens = &mut request.decode_options.skip_special_tokens;
     *skip_special_tokens = skip_special_tokens.or(sampling_hints.default_skip_special_tokens);
 
+    if request.sampling_params.trace_decode_token_ids.is_some() {
+        request.decode_options.stop_strings = None;
+        request.decode_options.min_tokens = 0;
+    }
     let generate_request = GenerateRequest {
         request_id: request.request_id.clone(),
         prompt_token_ids,
@@ -89,7 +93,8 @@ pub fn lower_text_request(
         mm_features: request.mm_features.take(),
         sampling_params: lower_sampling_params(
             SamplingParams {
-                // Move the candidate table rather than cloning it; only lowering reads it.
+                // Move large inputs that only lowering reads.
+                trace_decode_token_ids: request.sampling_params.trace_decode_token_ids.take(),
                 prompt_logprob_token_ids: request.sampling_params.prompt_logprob_token_ids.take(),
                 ..request.sampling_params.clone()
             },
@@ -149,7 +154,9 @@ pub fn lower_sampling_params(
     prompt_len: u32,
     tokenizer: &dyn Tokenizer,
 ) -> Result<EngineCoreSamplingParams> {
+    sampling::validate_trace_replay(&sampling_params)?;
     let SamplingParams {
+        trace_decode_token_ids,
         temperature,
         watermarking,
         top_p,
@@ -251,7 +258,8 @@ pub fn lower_sampling_params(
         bad_words_token_ids.extend(tokenized);
     }
 
-    let params = EngineCoreSamplingParams {
+    let mut params = EngineCoreSamplingParams {
+        trace_decode_token_ids,
         temperature,
         watermarking: watermarking.unwrap_or(true),
         top_p,
@@ -297,6 +305,17 @@ pub fn lower_sampling_params(
     };
     validate_resolved_sampling_params(&params)?;
     validate_vocab_range(&params, &sampling_limits, raw_bad_words_count)?;
+    // Validate the entire trace before truncation. Model defaults, including
+    // extra EOS tokens, must not terminate replay early.
+    if let Some(trace) = &mut params.trace_decode_token_ids {
+        trace.truncate((sampling_limits.max_model_len - prompt_len) as usize);
+        params.max_tokens = params.max_tokens.min(trace.len() as u32);
+        params.min_tokens = 0;
+        params.eos_token_id = None;
+        params.stop_token_ids.clear();
+        params.all_stop_token_ids.clear();
+        params.watermarking = false;
+    }
     Ok(params)
 }
 
@@ -539,6 +558,79 @@ mod tests {
             3,
             &stub_tokenizer(),
         )
+    }
+
+    #[test]
+    fn trace_replay_limits_generation_without_disabling_logprobs() {
+        for (max_tokens, expected) in [(None, 3), (Some(2), 2)] {
+            let params = lower_sampling_params_with_limits(
+                SamplingParams {
+                    trace_decode_token_ids: Some(vec![7, 8, 9]),
+                    max_tokens,
+                    logprobs: Some(3),
+                    ..Default::default()
+                },
+                sample_sampling_limits(),
+            )
+            .unwrap();
+            assert_eq!(params.max_tokens, expected);
+            assert_eq!(params.logprobs, Some(3));
+        }
+    }
+
+    #[test]
+    fn trace_replay_rejects_incompatible_parameters() {
+        use serde_json::json;
+
+        for (parameter, value) in [
+            ("prompt_logprobs", json!(0)),
+            ("prompt_logprob_token_ids", json!([[7]])),
+            ("structured_outputs", json!({"regex": "a+"})),
+            (
+                "repetition_detection",
+                json!({"min_pattern_size": 2, "max_pattern_size": 4, "min_count": 2}),
+            ),
+            ("thinking_token_budget", json!(1)),
+            ("bad_words", json!(["bad"])),
+            ("bad_words_token_ids", json!([[7]])),
+        ] {
+            let params = serde_json::from_value(json!({
+                "trace_decode_token_ids": [7],
+                (parameter): value,
+            }))
+            .unwrap();
+            let error =
+                lower_sampling_params_with_limits(params, sample_sampling_limits()).unwrap_err();
+            let Error::SamplingParams(error) = error else {
+                panic!("unexpected error for {parameter}: {error}");
+            };
+            assert_eq!(
+                error,
+                SamplingParamsError::IncompatibleWithTrace { parameter }
+            );
+        }
+    }
+
+    #[test]
+    fn trace_replay_validates_the_full_trace_before_truncation() {
+        let limits = SamplingLimits {
+            max_model_len: 4,
+            ..sample_sampling_limits()
+        };
+        for trace in [vec![], vec![7, 1000]] {
+            let error = lower_sampling_params_with_limits(
+                SamplingParams {
+                    trace_decode_token_ids: Some(trace),
+                    ..Default::default()
+                },
+                limits,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                crate::ErrorKind::invalid_param("trace_decode_token_ids")
+            );
+        }
     }
 
     #[test]
@@ -890,6 +982,7 @@ mod tests {
                 skip_reading_prefix_cache: None,
                 extra_args: None,
                 routed_experts_prompt_start: 0,
+                trace_decode_token_ids: None,
                 stream_interval: None,
             }
         "#]]
@@ -945,6 +1038,7 @@ mod tests {
                 skip_reading_prefix_cache: None,
                 extra_args: None,
                 routed_experts_prompt_start: 0,
+                trace_decode_token_ids: None,
                 stream_interval: None,
             }
         "#]]
@@ -1141,6 +1235,7 @@ mod tests {
                 skip_reading_prefix_cache: None,
                 extra_args: None,
                 routed_experts_prompt_start: 0,
+                trace_decode_token_ids: None,
                 stream_interval: None,
             }
         "#]]
@@ -1217,6 +1312,7 @@ mod tests {
                 skip_reading_prefix_cache: None,
                 extra_args: None,
                 routed_experts_prompt_start: 0,
+                trace_decode_token_ids: None,
                 stream_interval: None,
             }
         "#]]
@@ -1288,6 +1384,7 @@ mod tests {
                 skip_reading_prefix_cache: None,
                 extra_args: None,
                 routed_experts_prompt_start: 0,
+                trace_decode_token_ids: None,
                 stream_interval: None,
             }
         "#]]
@@ -1841,6 +1938,7 @@ mod tests {
                 skip_reading_prefix_cache: None,
                 extra_args: None,
                 routed_experts_prompt_start: 0,
+                trace_decode_token_ids: None,
                 stream_interval: None,
             }
         "#]]

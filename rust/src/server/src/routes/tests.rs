@@ -7892,7 +7892,7 @@ fn render_image_feature(features: &serde_json::Value, index: usize) -> serde_jso
     })
 }
 
-fn multimodal_generate_app(chat: ChatLlm) -> axum::Router {
+fn scale_out_generate_app(chat: ChatLlm) -> axum::Router {
     build_router_with_gates(
         Arc::new(AppState::new(vec!["render-model".to_string()], chat)),
         RouteGates {
@@ -7938,7 +7938,7 @@ async fn generate_expands_content_parts_after_features() {
     )
     .await;
     let (status, json) = post_json(
-        &mut multimodal_generate_app(chat),
+        &mut scale_out_generate_app(chat),
         "/inference/v1/generate",
         json!({
             "token_ids": token_ids,
@@ -8044,7 +8044,7 @@ async fn generate_rejects_content_parts_before_features() {
     .await;
 
     let (status, json) = post_json(
-        &mut multimodal_generate_app(chat),
+        &mut scale_out_generate_app(chat),
         "/inference/v1/generate",
         json!({
             "token_ids": rendered["token_ids"],
@@ -8089,7 +8089,7 @@ async fn generate_limits_features_and_content_parts_together() {
     .await;
 
     let (status, json) = post_json(
-        &mut multimodal_generate_app(chat),
+        &mut scale_out_generate_app(chat),
         "/inference/v1/generate",
         json!({
             "token_ids": rendered["token_ids"],
@@ -8177,7 +8177,7 @@ async fn generate_rejects_metadata_only_features_without_transfer_params() {
         )),
     )
     .await;
-    let mut app = multimodal_generate_app(chat);
+    let mut app = scale_out_generate_app(chat);
 
     // Like Python, only a JSON `true` requests remote prefill.
     for (rendered, kv_transfer_params) in [&rendered, &as_kwargs].into_iter().flat_map(|rendered| {
@@ -8239,7 +8239,7 @@ async fn generate_rejects_remote_prefill_metadata_only_features_without_a_multim
         .await;
 
         let (status, json) = post_json(
-            &mut multimodal_generate_app(chat),
+            &mut scale_out_generate_app(chat),
             "/inference/v1/generate",
             rendered.clone(),
         )
@@ -8293,7 +8293,7 @@ async fn generate_accepts_metadata_only_features_with_remote_prefill_on_a_kv_con
     .await;
 
     let (status, json) = post_json(
-        &mut multimodal_generate_app(chat),
+        &mut scale_out_generate_app(chat),
         "/inference/v1/generate",
         rendered,
     )
@@ -8345,7 +8345,7 @@ async fn generate_accepts_metadata_only_features_with_ec_transfer_params() {
     .await;
 
     let (status, json) = post_json(
-        &mut multimodal_generate_app(chat),
+        &mut scale_out_generate_app(chat),
         "/inference/v1/generate",
         rendered,
     )
@@ -8382,7 +8382,7 @@ async fn generate_accepts_remote_prefill_metadata_only_features_without_a_proces
     .await;
 
     let (status, json) = post_json(
-        &mut multimodal_generate_app(chat),
+        &mut scale_out_generate_app(chat),
         "/inference/v1/generate",
         rendered,
     )
@@ -8409,7 +8409,7 @@ async fn generate_rejects_metadata_only_features_without_a_processor_or_consumer
     .await;
 
     let (status, json) = post_json(
-        &mut multimodal_generate_app(chat),
+        &mut scale_out_generate_app(chat),
         "/inference/v1/generate",
         rendered,
     )
@@ -13133,11 +13133,77 @@ async fn raw_generate_rejects_empty_token_ids() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn raw_generate_requires_trace_replay_enabled() {
+    let (mut app, _engine_task) = test_app().await;
+    let (status, json) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({"token_ids": [11, 22], "sampling_params": {"trace_decode_token_ids": [7, 8]}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "trace_decode_token_ids");
+    assert!(json["error"]["message"].as_str().unwrap().contains("--enable-trace-replay"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn raw_generate_trace_replay_respects_context_and_ignores_stops() {
+    let mut ready = default_ready_response();
+    ready.enable_trace_replay = true;
+    ready.writes_aux_objects = true;
+    ready.max_model_len = 5;
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-trace-replay",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |request| {
+            let params = request.sampling_params.as_ref().unwrap();
+            assert_eq!(
+                params.trace_decode_token_ids.as_deref(),
+                Some(&[104, 105, 33][..])
+            );
+            assert_eq!(params.max_tokens, 3);
+            assert_eq!(params.min_tokens, 0);
+            assert!(params.stop_token_ids.is_empty());
+            assert!(params.all_stop_token_ids.is_empty());
+            assert_eq!(params.eos_token_id, None);
+            assert!(!params.watermarking);
+        },
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let mut app = scale_out_generate_app(chat);
+    let (status, json) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({
+            "token_ids": [11, 22],
+            "sampling_params": {
+                "trace_decode_token_ids": [104, 105, 33, 42],
+                "stop": "i",
+                "stop_token_ids": [105],
+                "min_tokens": 1
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["choices"][0]["token_ids"], json!([104, 105, 33]));
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn raw_generate_rejects_invalid_parallel_sampling() {
     let (mut app, _engine_task) = test_app().await;
 
     for (sampling_params, message) in [
         (json!({"n": 0}), "n must be at least 1"),
+        (
+            json!({"n": 2, "trace_decode_token_ids": [7]}),
+            "requires n=1",
+        ),
         (
             json!({"n": 2, "temperature": 0.0}),
             "n must be 1 when using greedy sampling",
