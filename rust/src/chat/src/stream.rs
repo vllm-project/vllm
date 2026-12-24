@@ -14,7 +14,7 @@ use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs, EffectiveSampling};
 
 use crate::FinishReason;
 use crate::error::{Error, Result};
-use crate::event::{AssistantContentBlock, AssistantMessage, ChatEvent, ChatTokenUsage};
+use crate::event::{AssistantMessage, ChatEvent, ChatTokenUsage};
 
 /// Final structured assistant message plus terminal stream metadata.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,9 +76,9 @@ impl ChatEventStream {
     }
 
     /// Return the prompt text rendered from the chat template, when requested
-    /// with [`ChatRequest::return_prompt_text`](crate::ChatRequest::return_prompt_text)
-    /// and the renderer produced text rather than token IDs. With multimodal
-    /// content, placeholders are not expanded yet.
+    /// with [`ChatRequest::return_prompt_text`](crate::ChatRequest::return_prompt_text).
+    /// It is decoded from the token IDs when the renderer produced those. With
+    /// multimodal content, placeholders are not expanded yet.
     pub fn prompt_text(&self) -> Option<&str> {
         self.prompt_text.as_deref()
     }
@@ -100,7 +100,6 @@ impl ChatEventStream {
     pub async fn collect_message(mut self) -> Result<CollectedAssistantMessage> {
         use futures::StreamExt as _;
 
-        let mut message = AssistantMessage::default();
         let mut prompt_logprobs = None;
         let mut prompt_token_ids: Arc<[u32]> = Arc::from([]);
         let prompt_text = self.prompt_text.take();
@@ -117,7 +116,6 @@ impl ChatEventStream {
                     prompt_logprobs = start_prompt_logprobs;
                     prompt_token_ids = start_prompt_token_ids;
                 }
-                ChatEvent::BlockEnd { block, .. } => message.push_block(block),
                 ChatEvent::LogprobsDelta {
                     logprobs,
                     token_ids: delta_ids,
@@ -159,13 +157,13 @@ impl ChatEventStream {
                         routed_experts: routed_experts.map(|rows| *rows),
                     });
                 }
-                ChatEvent::ToolCallEnd { call, .. } => {
-                    message.push_block(AssistantContentBlock::ToolCall(call));
-                }
+                // The final message arrives assembled in `Done`.
                 ChatEvent::BlockStart { .. }
                 | ChatEvent::BlockDelta { .. }
+                | ChatEvent::BlockEnd { .. }
                 | ChatEvent::ToolCallStart { .. }
-                | ChatEvent::ToolCallArgumentsDelta { .. } => {}
+                | ChatEvent::ToolCallArgumentsDelta { .. }
+                | ChatEvent::ToolCallEnd { .. } => {}
             }
         }
 

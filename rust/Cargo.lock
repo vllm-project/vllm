@@ -4999,6 +4999,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tonic-types"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73ab1b02061f83d519bba3caa167f88f261ef05720ab8ebc954ade70de3348e8"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5453,11 +5464,14 @@ dependencies = [
  "easy-ext",
  "enum-as-inner",
  "expect-test",
+ "foreign-types",
  "futures",
  "half",
  "hex",
  "itertools 0.14.0",
  "libc",
+ "openssl",
+ "openssl-sys",
  "parking_lot",
  "rmp-serde",
  "rmpv",
@@ -5467,7 +5481,6 @@ dependencies = [
  "serde_repr",
  "serde_tuple",
  "serde_with",
- "sha2",
  "socket2",
  "task-local",
  "tempfile",
@@ -5621,6 +5634,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-health",
+ "tonic-types",
  "tracing",
  "uuid",
  "vllm-engine-core-client",
@@ -5643,6 +5657,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "clap",
+ "criterion",
  "easy-ext",
  "educe",
  "expect-test",
@@ -5662,6 +5677,7 @@ dependencies = [
  "pin-project-lite",
  "prost",
  "prost-types",
+ "regex",
  "rmp-serde",
  "rmpv",
  "serde",

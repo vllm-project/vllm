@@ -37,6 +37,7 @@ from vllm.v1.kv_offload.base import (
     Medium,
     OffloadKey,
     ReqContext,
+    ScheduleEndContext,
     make_offload_key,
 )
 from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
@@ -209,6 +210,13 @@ def _store_job(
         chunk_ids=chunk_ids,
         positions={key: position} if position is not None else {},
     )
+
+
+def _deliver_raises(
+    blocks: Mapping[BlockKey, list[MemoryRef]],
+    request_id: str | None = None,
+) -> OpHandle:
+    raise RuntimeError("deliver rejected")
 
 
 def _make_tier(
@@ -626,6 +634,17 @@ def test_kvcr_tier_serves_primary_pin_request(
     assert list(tier.get_finished_jobs()) == [JobResult(11, True)]
 
 
+def test_kvcr_enable_telemetry_rejects_a_string(monkeypatch):
+    with pytest.raises(ValueError, match="enable_telemetry must be a boolean"):
+        KVCRSecondaryTierManager.build_metric_definitions({"enable_telemetry": "false"})
+    with pytest.raises(ValueError, match="enable_telemetry must be a boolean"):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            enable_telemetry="false",  # type: ignore[arg-type]
+        )
+
+
 @pytest.mark.parametrize(
     ("metric_name", "labelnames", "labels", "value"),
     [
@@ -766,6 +785,74 @@ def test_kvcr_tier_reports_failed_store_when_deposit_raises(monkeypatch):
     tier.submit_store(_store_job(11, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
 
     assert list(tier.get_finished_jobs()) == [JobResult(11, False)]
+
+
+def test_kvcr_tier_reports_failed_load_when_deliver_raises(monkeypatch):
+    """A deliver failure is reported as a failed JobResult."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+
+    monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+    tier.submit_load(_job(12, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
+
+    assert list(tier.get_finished_jobs()) == [JobResult(12, False)]
+
+
+def test_kvcr_tier_skips_lookups_after_failed_delivery(monkeypatch):
+    """A failed delivery suppresses only that request until it finishes."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="req")
+    other_ctx = ReqContext(req_id="other")
+    key = OffloadKey(b"k0")
+
+    monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+    assert tier.lookup(key, ctx) is LookupResult.HIT
+    assert tier.lookup(key, other_ctx) is LookupResult.HIT
+
+    tier.submit_load(_job(12, ctx, key, 2))
+    assert tier.lookup(key, ctx) is LookupResult.MISS
+    assert tier.lookup(key, other_ctx) is LookupResult.HIT
+
+    tier.on_request_finished(ctx)
+    assert tier.lookup(key, ctx) is LookupResult.HIT
+
+
+def test_kvcr_tier_clears_failed_delivery_for_preempted_request(monkeypatch):
+    """Preemption clears only the failed request so it can be re-admitted."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="req")
+    other_ctx = ReqContext(req_id="other")
+    key = OffloadKey(b"k0")
+
+    monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+    tier.submit_load(_job(12, ctx, key, 2))
+    tier.submit_load(_job(13, other_ctx, key, 3))
+    assert tier.lookup(key, ctx) is LookupResult.MISS
+    assert tier.lookup(key, other_ctx) is LookupResult.MISS
+
+    tier.on_schedule_end(ScheduleEndContext((), ("req",), ()))
+    assert tier.lookup(key, ctx) is LookupResult.HIT
+    assert tier.lookup(key, other_ctx) is LookupResult.MISS
+
+
+def test_kvcr_tier_clears_failed_delivery_on_drain(monkeypatch):
+    """A cache reset can retry a request after drain_jobs returns."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="req")
+    key = OffloadKey(b"k0")
+
+    monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+    tier.submit_load(_job(12, ctx, key, 2))
+    assert tier.lookup(key, ctx) is LookupResult.MISS
+
+    tier.drain_jobs()
+    assert tier.lookup(key, ctx) is LookupResult.HIT
 
 
 @pytest.mark.parametrize(
