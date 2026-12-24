@@ -140,7 +140,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
             ):
                 continue
             keys = [
-                req_status.register_boundary_key(group.group_idx, boundary)
+                req_status.register_boundary_key(group, boundary)
                 for group in self._config.kv_group_configs
             ]
             block_ids = [
@@ -155,7 +155,9 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 # The scheduler zeroed a source block after it was reused.
                 continue
 
-            store_output = sink.prepare_store(keys, req_status.make_req_context())
+            store_output = sink.prepare_store(
+                keys, [boundary] * len(keys), req_status.make_req_context()
+            )
             if store_output is None:
                 # A hand-off is not offered again.
                 sink.record_allocation_failure()
@@ -187,7 +189,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
 
             sink.add_job(
                 req_id,
-                store_output.keys_to_store,
+                dict.fromkeys(store_output.keys_to_store, boundary),
                 GPULoadStoreSpec(
                     source_blocks,
                     group_sizes=group_sizes,

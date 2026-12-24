@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
 import shutil
+from collections.abc import Mapping
 from typing import Any
 
 from typing_extensions import override
@@ -26,7 +27,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.endpoints.local import (
     LocalCPUEndpoint,
@@ -86,6 +87,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         "max_tracker_size",
         "store_threshold",
     }
+
+    @staticmethod
+    def _store_threshold(extra_config: Mapping[str, Any]) -> int:
+        """Read the `store_threshold` option."""
+        return int(extra_config.get("store_threshold", 0))
 
     @classmethod
     def build_metric_definitions(
@@ -190,8 +196,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 )
             ),
         }
-        store_threshold = int(extra_config.get("store_threshold", 0))
-        if store_threshold >= 2:
+        if cls._store_threshold(extra_config) >= 2:
             definitions[CPUOffloadingMetrics.STORES_SKIPPED] = (
                 OffloadingCounterMetadata(
                     documentation=(
@@ -208,7 +213,7 @@ class CPUOffloadingSpec(OffloadingSpec):
 
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
-        self.async_init = bool(self.extra_config.get("async_init", False))
+        self.async_init = get_bool_option(self.extra_config, "async_init", False)
         if self.async_init and not self._runtime.capabilities.async_init:
             # Pinning would race graph capture without a capture-mode guard.
             logger.warning(
@@ -224,6 +229,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             raise ValueError("async_init_pin_pace must be a finite number >= 0")
 
         cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use") or 0)
+        if cpu_bytes_to_use < 0:
+            raise ValueError(f"cpu_bytes_to_use must be >= 0, got {cpu_bytes_to_use}")
         if not cpu_bytes_to_use and config.default_num_blocks is None:
             raise Exception(
                 "cpu_bytes_to_use must be specified in kv_connector_extra_config"
@@ -265,6 +272,16 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.cache_policy_module_path: str | None = self.extra_config.get(
             "cache_policy_module_path"
         )
+        # How many times a chunk must be offered before it is eligible
+        # for offloading. Values < 2 disable filtering (0 is the default).
+        self.store_threshold = self._store_threshold(self.extra_config)
+        # Maximum entries in the internal tracker's LRU table.
+        self.max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
+        if self.store_threshold >= 2 and self.max_tracker_size < 1:
+            raise ValueError(
+                f"max_tracker_size must be >= 1 when store_threshold >= 2, "
+                f"got {self.max_tracker_size}"
+            )
 
     def _size_cpu_tier(self, cpu_bytes_to_use: int) -> tuple[int, int]:
         """Size the CPU tier for the current buffer kind, shared region or
@@ -332,11 +349,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             "cache_policy": self.eviction_policy,
             "cache_policy_module_path": self.cache_policy_module_path,
             "enable_events": self.kv_events_config.enable_kv_cache_events,
-            # How many times a chunk must be offered before it is eligible
-            # for offloading. Values < 2 disable filtering (0 is the default).
-            "store_threshold": int(self.extra_config.get("store_threshold", 0)),
-            # Maximum entries in the internal tracker's LRU table.
-            "max_tracker_size": int(self.extra_config.get("max_tracker_size", 64_000)),
+            "store_threshold": self.store_threshold,
+            "max_tracker_size": self.max_tracker_size,
             "info": self.cpu_info,
         }
 

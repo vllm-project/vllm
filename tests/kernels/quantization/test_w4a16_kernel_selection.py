@@ -10,8 +10,11 @@ import pytest
 import torch
 from compressed_tensors.quantization import QuantizationArgs
 
+from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
+    TorchInt4W4A16LinearKernel,
+    XPUwNa16LinearKernel,
     choose_mp_linear_kernel,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
@@ -152,3 +155,143 @@ def test_xpu_rejects_8bit_weights_with_activation_quant(
             params_dtype=torch.bfloat16,
             weight_loader=lambda *args, **kwargs: None,
         )
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
+@pytest.mark.parametrize("act_type", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    ("weight_type", "zero_points"),
+    [(scalar_types.uint4b8, False), (scalar_types.uint4, True)],
+)
+@pytest.mark.parametrize("group_size", [128, -1])
+def test_xpu_int4_w4a16_torch_backend_selection(
+    act_type,
+    weight_type,
+    zero_points,
+    group_size,
+):
+    """XPU selects TorchInt4W4A16LinearKernel with --linear-backend=torch and
+    keeps XPUwNa16LinearKernel as the default under --linear-backend=auto."""
+    K, N = 512, 512
+    mp_config = MPLinearLayerConfig(
+        full_weight_shape=(K, N),
+        partition_weight_shape=(K, N),
+        weight_type=weight_type,
+        act_type=act_type,
+        group_size=group_size,
+        zero_points=zero_points,
+    )
+
+    auto_cfg = VllmConfig(kernel_config=KernelConfig(linear_backend="auto"))
+    with set_current_vllm_config(auto_cfg):
+        assert choose_mp_linear_kernel(mp_config) is XPUwNa16LinearKernel
+
+    torch_cfg = VllmConfig(kernel_config=KernelConfig(linear_backend="torch"))
+    with set_current_vllm_config(torch_cfg):
+        assert choose_mp_linear_kernel(mp_config) is TorchInt4W4A16LinearKernel
+
+
+def _pack_u4_to_int32(t_u4: torch.Tensor) -> torch.Tensor:
+    shape = list(t_u4.shape[:-1]) + [t_u4.shape[-1] // 8, 8]
+    v = t_u4.to(torch.int32).view(*shape)
+    out = torch.zeros(shape[:-1], dtype=torch.int32, device=t_u4.device)
+    for i in range(8):
+        out |= v[..., i] << (4 * i)
+    return out
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
+@pytest.mark.parametrize("act_type", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    ("weight_type", "zero_points"),
+    [(scalar_types.uint4b8, False), (scalar_types.uint4, True)],
+)
+@pytest.mark.parametrize("group_size", [128, -1])
+@pytest.mark.parametrize("use_bias", [False, True])
+@pytest.mark.parametrize("layout", ["compressed_tensors", "gptq"])
+def test_xpu_torch_int4_w4a16_numerics(
+    act_type, weight_type, zero_points, group_size, use_bias, layout
+):
+    """Verify TorchInt4W4A16LinearKernel against dequantized FP32 reference."""
+    torch.manual_seed(0)
+    device = torch.device("xpu")
+    M, K, N = 16, 512, 256
+    eff_gs = K if group_size == -1 else group_size
+    num_groups = K // eff_gs
+
+    w_u4 = torch.randint(0, 16, (N, K), dtype=torch.int32, device=device)
+    scales_gn = (
+        torch.rand(num_groups, N, dtype=act_type, device=device) * 0.04 + 0.01
+    ).contiguous()
+    if zero_points:
+        zp_gn = torch.randint(0, 16, (num_groups, N), dtype=torch.int32, device=device)
+    else:
+        zp_gn = torch.full(
+            (num_groups, N), weight_type.bias, dtype=torch.int32, device=device
+        )
+
+    bias = torch.randn(N, dtype=act_type, device=device) * 0.1 if use_bias else None
+    x = torch.randn(2, M // 2, K, dtype=act_type, device=device) * 0.5
+
+    # Reference dequantized matmul
+    sc_nk = scales_gn.t().repeat_interleave(eff_gs, dim=1).float()
+    zp_nk = zp_gn.t().repeat_interleave(eff_gs, dim=1).float()
+    w_ref = (w_u4.float() - zp_nk) * sc_nk
+    ref = x.reshape(-1, K).float() @ w_ref.t()
+    if bias is not None:
+        ref = ref + bias.float()
+    ref = ref.to(act_type).reshape(x.shape[:-1] + (N,))
+
+    # Build layer matching checkpoint layout
+    w_q_nk8 = _pack_u4_to_int32(w_u4)  # [N, K//8]
+    layer = torch.nn.Module()
+    if layout == "compressed_tensors":
+        layer.register_parameter(
+            "w_q", torch.nn.Parameter(w_q_nk8, requires_grad=False)
+        )
+        layer.register_parameter(
+            "w_s", torch.nn.Parameter(scales_gn.t().contiguous(), requires_grad=False)
+        )
+        if zero_points:
+            zp_gn8 = _pack_u4_to_int32(zp_gn)  # [G, N//8]
+            layer.register_parameter(
+                "w_zp",
+                torch.nn.Parameter(zp_gn8.t().contiguous(), requires_grad=False),
+            )
+    else:
+        layer.register_parameter(
+            "w_q", torch.nn.Parameter(w_q_nk8.t().contiguous(), requires_grad=False)
+        )
+        layer.register_parameter(
+            "w_s", torch.nn.Parameter(scales_gn, requires_grad=False)
+        )
+        if zero_points:
+            zp_gn8 = _pack_u4_to_int32(zp_gn)  # [G, N//8]
+            layer.register_parameter(
+                "w_zp", torch.nn.Parameter(zp_gn8, requires_grad=False)
+            )
+
+    cfg = MPLinearLayerConfig(
+        full_weight_shape=(K, N),
+        partition_weight_shape=(K, N),
+        weight_type=weight_type,
+        act_type=act_type,
+        group_size=group_size,
+        zero_points=zero_points,
+    )
+    kernel = TorchInt4W4A16LinearKernel(
+        cfg,
+        w_q_param_name="w_q",
+        w_s_param_name="w_s",
+        w_zp_param_name="w_zp" if zero_points else None,
+    )
+    kernel.process_weights_after_loading(layer)
+    out = kernel.apply_weights(layer, x, bias)
+
+    assert out.shape == ref.shape
+    assert out.dtype == act_type
+    cos = torch.nn.functional.cosine_similarity(
+        out.float().flatten(), ref.float().flatten(), dim=0
+    ).item()
+    assert cos > 0.9999
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=0.15)
