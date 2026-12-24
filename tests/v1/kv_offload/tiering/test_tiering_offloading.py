@@ -4943,6 +4943,34 @@ def test_store_threshold_applies_to_stores_and_not_to_promotions():
     assert list(job.keys) == [promoted]
 
 
+@pytest.mark.parametrize("trigger", [StoreTrigger.ON_COMPUTE, StoreTrigger.ON_HANDOFF])
+def test_store_threshold_admits_a_request_level_store(monkeypatch, trigger):
+    """A request-level tier gets the resident and the new chunks."""
+    mgr, sec = _make_hint_tiering(4, store_threshold=2)
+    keys = to_keys([1, 2])
+    ctx = ReqContext("resident")
+    mgr.on_new_request(ctx)
+    spill = StoreTrigger.ON_PREEMPTION
+    assert mgr.prepare_store(keys[:1], [16], ctx, trigger=spill) is not None
+    mgr.complete_store(keys[:1], [16], ctx, trigger=spill, success=True)
+    sec.submitted_stores.clear()
+
+    monkeypatch.setattr(
+        sec,
+        "on_new_request",
+        lambda req_context: SecondaryTierRequestContext(
+            policy=OffloadPolicy.REQUEST_LEVEL
+        ),
+    )
+    ctx = ReqContext("producer")
+    mgr.on_new_request(ctx)
+    output = mgr.prepare_store(keys, [16, 32], ctx, trigger=trigger)
+    assert output is not None
+    assert output.keys_to_store == keys[1:]
+    mgr.complete_store(keys[1:], [32], ctx, trigger=trigger, success=True)
+    assert [list(job.keys) for job in sec.submitted_stores] == [keys[:1], keys[1:]]
+
+
 def test_shrinking_plan_drops_cancelled_promotion_positions():
     mgr, sec = _make_hint_tiering(2)
     head, tail = to_keys([1, 2])

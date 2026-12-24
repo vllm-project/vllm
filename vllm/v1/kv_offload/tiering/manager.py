@@ -1783,8 +1783,17 @@ class TieringOffloadingManager(OffloadingManager):
                 and tier.access_mode.can_write
                 for tier_idx, tier in enumerate(self.secondary_tiers)
             )
+        request_level_tiers = state.request_level_tiers
         primary_result = self.primary_tier.prepare_store(
-            keys, positions, req_context, trigger=trigger, drain=drain
+            keys,
+            positions,
+            req_context,
+            trigger=trigger,
+            drain=drain,
+            request_level=any(
+                self.secondary_tiers[tier_idx].access_mode.can_write
+                for tier_idx in request_level_tiers or ()
+            ),
         )
 
         if primary_result is None:
@@ -1799,7 +1808,6 @@ class TieringOffloadingManager(OffloadingManager):
             )
 
         # Step 3: For request-level tiers, cascade chunks already in primary
-        request_level_tiers = state.request_level_tiers
         if request_level_tiers:
             # Keys to store cascade once stored, and keys to retry when offered
             # again.

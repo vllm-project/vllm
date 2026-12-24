@@ -481,9 +481,10 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         trigger: StoreTrigger,
         drain: bool = False,
+        request_level: bool = False,
     ) -> PrepareStoreOutput | None:
         return self._prepare_store(
-            self._admit_stores(keys, req_context, trigger),
+            self._admit_stores(keys, req_context, trigger, request_level),
             key_positions(keys, positions),
             req_context,
             allow_partial=True,
@@ -496,12 +497,14 @@ class CPUOffloadingManager(OffloadingManager):
         keys: Sequence[OffloadKey],
         req_context: ReqContext,
         trigger: StoreTrigger,
+        request_level: bool,
     ) -> Sequence[OffloadKey]:
         """The offered keys that may be stored.
 
         A resident chunk is a request reuse even if its tracker entry was aged
         out, so the threshold applies only to new store candidates. A
-        preemption spill passes it: the request loads its own KV on resume.
+        preemption spill passes it: the request loads its own KV on resume. A
+        request-level store passes it: its tier needs every chunk.
         """
         if self.counts is None:
             return keys
@@ -511,6 +514,7 @@ class CPUOffloadingManager(OffloadingManager):
         for key in keys:
             if (
                 trigger is StoreTrigger.ON_PREEMPTION
+                or request_level
                 or self.counts.get(key, 0) >= self.store_threshold
                 or self._policy.get(key) is not None
             ):
