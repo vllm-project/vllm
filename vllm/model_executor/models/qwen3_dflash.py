@@ -30,7 +30,10 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMxFp8Config,
+    ModelOptNvFp4Config,
+)
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -77,14 +80,27 @@ logger = init_logger(__name__)
 _SLIDING_ATTENTION = "sliding_attention"
 
 
-def _is_mxfp8_linear(layer: nn.Module) -> bool:
+def _is_mxfp8_linear(layer: nn.Module | None) -> bool:
     return isinstance(
         getattr(layer, "quant_config", None), ModelOptMxFp8Config
-    ) and not isinstance(layer.quant_method, UnquantizedLinearMethod)
+    ) and not isinstance(getattr(layer, "quant_method", None), UnquantizedLinearMethod)
+
+
+def _is_nvfp4_context_kv_linear(layer: nn.Module | None) -> bool:
+    quant_config = getattr(layer, "quant_config", None)
+    return (
+        isinstance(quant_config, ModelOptNvFp4Config)
+        and getattr(quant_config, "is_checkpoint_nvfp4_serialized", False)
+        and getattr(quant_config, "weight_scale_encoding", None) is None
+        and not isinstance(
+            getattr(layer, "quant_method", None), UnquantizedLinearMethod
+        )
+    )
 
 
 _QKV_PARAM = re.compile(
-    r"^layers\.(\d+)\.self_attn\.qkv_proj\.(weight|weight_scale|bias)$"
+    r"^layers\.(\d+)\.self_attn\.qkv_proj\."
+    r"(weight|weight_scale|weight_scale_2|input_scale|bias)$"
 )
 
 
@@ -694,8 +710,19 @@ class DFlashQwen3Model(nn.Module):
         )
         layers_attn = [getattr(layer, "self_attn", None) for layer in self.layers]
         self._context_kv_proj: ReplicatedLinear | None = None
-        if all(_is_mxfp8_linear(getattr(a, "qkv_proj", None)) for a in layers_attn):
-            self._context_kv_proj = self._make_mxfp8_context_kv_proj(layers_attn)
+        self._context_kv_is_nvfp4: bool = False
+        self._context_kv_ws2: dict[tuple[int, str], float] = {}
+        self._context_kv_input_scale: torch.Tensor | None = None
+        if layers_attn and all(
+            _is_mxfp8_linear(getattr(a, "qkv_proj", None)) for a in layers_attn
+        ):
+            self._context_kv_proj = self._make_context_kv_proj(layers_attn)
+        elif layers_attn and all(
+            _is_nvfp4_context_kv_linear(getattr(a, "qkv_proj", None))
+            for a in layers_attn
+        ):
+            self._context_kv_proj = self._make_context_kv_proj(layers_attn)
+            self._context_kv_is_nvfp4 = True
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         # A shared target embedding may be wider (Ergo embeds in fp32).
@@ -735,15 +762,13 @@ class DFlashQwen3Model(nn.Module):
         k_norm = torch.stack([a.k_norm.weight.data for a in layers_attn], dim=0)
         refill_derived(self, "_k_norm_weights", k_norm.contiguous())
 
-    def _make_mxfp8_context_kv_proj(
-        self, layers_attn: list[nn.Module]
-    ) -> ReplicatedLinear:
-        """One MXFP8 GEMM over the K/V rows of every layer's QKV projection.
+    def _make_context_kv_proj(self, layers_attn: list[nn.Module]) -> ReplicatedLinear:
+        """One quantized GEMM over the K/V rows of every layer's QKV projection.
 
-        MXFP8 block scales are per output row, so it holds the K/V rows of the
-        checkpoint's weights and scales as-is. They are loaded from the
-        checkpoint's K/V tensors (`load_weights`), so the projection goes
-        through post-load processing and weight reloads like any other layer.
+        MXFP8 and NVFP4 block scales are per output row, so the fused layer
+        holds every draft layer's K/V rows directly. For NVFP4, per-shard
+        `weight_scale_2` differences are folded into `weight_scale` at the end
+        of `load_weights` before `process_weights_after_loading`.
         """
         first = layers_attn[0].qkv_proj
         proj = ReplicatedLinear(
@@ -756,8 +781,9 @@ class DFlashQwen3Model(nn.Module):
             return_bias=False,
             disable_tp=True,  # holds this rank's K/V rows
         )
-        for param in proj.parameters():
-            param.weight_loader = _load_context_kv_rows
+        for name, param in proj.named_parameters():
+            if name not in ("weight_scale_2", "input_scale"):
+                param.weight_loader = _load_context_kv_rows
         offsets = [0]
         for a in layers_attn:
             offsets.append(offsets[-1] + 2 * a.kv_size)
@@ -768,8 +794,26 @@ class DFlashQwen3Model(nn.Module):
         self, layer_idx: int, shard_id: str, param_name: str, weight: torch.Tensor
     ) -> None:
         """Load this rank's rows of a layer's K or V checkpoint tensor into the
-        MXFP8 context projection, sharded as the layer's QKV projection does."""
+        fused context projection, sharded as the layer's QKV projection does."""
         assert self._context_kv_proj is not None
+        if param_name == "weight_scale_2":
+            if getattr(self, "_context_kv_is_nvfp4", False):
+                self._context_kv_ws2[(layer_idx, shard_id)] = float(
+                    weight.reshape(-1)[0].item()
+                )
+            return
+        if param_name == "input_scale":
+            if getattr(self, "_context_kv_is_nvfp4", False) and (
+                getattr(self._context_kv_proj, "input_scale", None) is not None
+            ):
+                val = weight.reshape(-1)[:1].float()
+                if self._context_kv_input_scale is None:
+                    self._context_kv_input_scale = val.clone()
+                else:
+                    self._context_kv_input_scale = torch.maximum(
+                        self._context_kv_input_scale, val
+                    )
+            return
         attn = self.layers[layer_idx].self_attn
         qkv = attn.qkv_proj
         rank = qkv.tp_rank // qkv.num_kv_head_replicas
@@ -779,6 +823,36 @@ class DFlashQwen3Model(nn.Module):
             offset += attn.kv_size
         param = getattr(self._context_kv_proj, param_name)
         param.weight_loader(param, rows, offset)
+
+    def _finalize_nvfp4_context_kv_scales(self) -> None:
+        """Fold per-shard NVFP4 `weight_scale_2` values into block scales so all
+        layers share one `weight_scale_2 = max(ws2)` in `_context_kv_proj`."""
+        proj = self._context_kv_proj
+        assert proj is not None
+        if self._context_kv_ws2:
+            ws2_max = max(self._context_kv_ws2.values())
+            if ws2_max > 0.0:
+                ws_param = proj.weight_scale.data
+                for (layer_idx, shard_id), ws2_val in self._context_kv_ws2.items():
+                    attn = self.layers[layer_idx].self_attn
+                    offset = self._context_kv_offsets[layer_idx]
+                    if shard_id == "v":
+                        offset += attn.kv_size
+                    ratio = ws2_val / ws2_max
+                    if ratio != 1.0:
+                        shard_scales = ws_param.narrow(0, offset, attn.kv_size)
+                        shard_scales.copy_(
+                            (shard_scales.float() * ratio).to(ws_param.dtype)
+                        )
+            proj.weight_scale_2.data.fill_(ws2_max)
+        if self._context_kv_input_scale is not None:
+            input_scale = getattr(proj, "input_scale", None)
+            if input_scale is not None:
+                input_scale.data.copy_(
+                    self._context_kv_input_scale.to(
+                        dtype=input_scale.dtype, device=input_scale.device
+                    ).view_as(input_scale.data)
+                )
 
     def _build_fused_kv_buffers(self) -> None:
         """Build fused weight buffers for precompute_and_store_context_kv.
@@ -1050,10 +1124,14 @@ class DFlashQwen3Model(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         proj = self._context_kv_proj
         if proj is not None:
+            self._context_kv_ws2.clear()
+            self._context_kv_input_scale = None
             weights = self._tee_context_kv(weights)
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
         if proj is not None:
+            if self._context_kv_is_nvfp4:
+                self._finalize_nvfp4_context_kv_scales()
             loaded |= {
                 f"_context_kv_proj.{name}" for name, _ in proj.named_parameters()
             }
