@@ -23,6 +23,7 @@ from vllm.model_executor.layers.activation import _ACTIVATION_REGISTRY
 from vllm.model_executor.layers.attention.mm_encoder_attention import (
     MMEncoderAttention,
 )
+from vllm.model_executor.layers.layernorm import LayerNorm as FusedLayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -443,23 +444,28 @@ class EncoderLayer(nn.Module):
         super().__init__()
         self.self_attn = self_attn
         self.feed_forward = feed_forward
-        self.norm1 = LayerNorm(size)
-        self.norm2 = LayerNorm(size)
+        self.norm1 = FusedLayerNorm(size, eps=1e-12, enforce_enable=True)
+        self.norm2 = FusedLayerNorm(size, eps=1e-12, enforce_enable=True)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: torch.Tensor | None = None,
-    ):
-        residual = hidden_states
-        hidden_states = self.norm1(hidden_states)
-        hidden_states = residual + self.self_attn(hidden_states, cu_seqlens, max_seqlen)
-        residual = hidden_states
-        hidden_states = self.norm2(hidden_states)
-        hidden_states = residual + self.feed_forward(hidden_states)
-
-        return hidden_states
+        sequence_lengths: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.norm1(hidden_states)
+        else:
+            hidden_states, residual = self.norm1(hidden_states, residual=residual)
+        hidden_states = self.self_attn(
+            hidden_states, cu_seqlens, max_seqlen, sequence_lengths
+        )
+        hidden_states, residual = self.norm2(hidden_states, residual=residual)
+        hidden_states = self.feed_forward(hidden_states)
+        return hidden_states, residual
 
 
 class FunASRAudioAttention(nn.Module):
@@ -509,8 +515,9 @@ class FunASRAudioAttention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cu_seqlens: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
         max_seqlen: torch.Tensor | None,
+        sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bs, seq_length, _ = hidden_states.size()
         qkv, _ = self.qkv(hidden_states)
@@ -525,6 +532,7 @@ class FunASRAudioAttention(nn.Module):
             value=v,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
         )
 
         attn_output = attn_output.view(bs, seq_length, -1)
@@ -584,8 +592,11 @@ class Transformer(nn.Module):
         olens = (ilens - 1) // self.k + 1
 
         if self.blocks is not None:
+            residual: torch.Tensor | None = None
             for block in self.blocks:
-                hidden_states = block(hidden_states)
+                hidden_states, residual = block(hidden_states, residual=residual)
+            assert residual is not None
+            hidden_states = hidden_states + residual
         return hidden_states, olens
 
     def downsample(self, hidden_states: torch.Tensor) -> torch.Tensor:

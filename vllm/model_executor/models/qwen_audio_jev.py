@@ -17,7 +17,7 @@ are read; the reference's streaming decisions are not supported.
 from collections.abc import Iterable, Mapping, Sequence
 from functools import cached_property
 from io import BytesIO
-from typing import Any, Literal, TypedDict, cast
+from typing import Annotated, Any, Literal, cast
 
 import numpy as np
 import torch
@@ -27,9 +27,20 @@ from transformers import BatchFeature
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.attention.mm_encoder_attention import (
+    MMEncoderAttention,
+)
+from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    ReplicatedLinear,
+)
 from vllm.model_executor.layers.pooler import DispatchPooler
+from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -51,6 +62,7 @@ from vllm.multimodal.processing import (
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.qwen_audio_jev import QwenAudioJevConfig
 from vllm.transformers_utils.repo_utils import get_hf_file_bytes
+from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from .funasr import Transformer as FunASRAdaptor
@@ -105,11 +117,17 @@ def jev_log_mel(waveform: torch.Tensor, filters: torch.Tensor) -> torch.Tensor:
     return ((log_spec + 4.0) / 4.0).transpose(0, 1).contiguous()
 
 
-class JevAudioInputs(TypedDict):
-    """`input_features` holds one `[frames, 128]` mel tensor per audio."""
+class JevAudioInputs(TensorSchema):
+    """Dimensions:
+    - b: Number of audio clips
+    - t: Number of mel frames
+    """
 
-    type: Literal["audio_features"]
-    input_features: torch.Tensor | list[torch.Tensor]
+    type: Literal["audio_features"] = "audio_features"
+    input_features: Annotated[
+        torch.Tensor | list[torch.Tensor],
+        TensorShape("b", "t", N_MELS, dynamic_dims={"t"}),
+    ]
 
 
 # ---------------------------------------------------------------- processing
@@ -236,8 +254,38 @@ class JevMultiModalProcessor(BaseMultiModalProcessor[JevProcessingInfo]):
 # ------------------------------------------------------------ audio encoders
 
 
-def _valid_mask(lengths: torch.Tensor, size: int) -> torch.Tensor:
-    return torch.arange(size, device=lengths.device)[None, :] < lengths[:, None]
+def _add_zero_key_bias(
+    weights: Iterable[tuple[str, torch.Tensor]],
+) -> Iterable[tuple[str, torch.Tensor]]:
+    """Provide a zero K bias for `.attn.key.weight` when packing into QKV."""
+    for name, weight in weights:
+        yield name, weight
+        if name.endswith(".attn.key.weight"):
+            yield (
+                name.removesuffix(".weight") + ".bias",
+                weight.new_zeros(weight.size(0)),
+            )
+
+
+def _packed_positions(lengths: Sequence[int], device: torch.device) -> torch.Tensor:
+    pos_np = np.concatenate([np.arange(n, dtype=np.int64) for n in lengths])
+    return async_tensor_h2d(torch.from_numpy(pos_np), device=device)
+
+
+def _build_fsmn_separator(
+    lengths: Sequence[int], pad: int, device: torch.device
+) -> tuple[int, torch.Tensor] | None:
+    """For variable-length batches, separate clips by `pad` zero-frames in 1D so
+    one Conv1d matches independent per-clip convs without batch padding."""
+    if pad <= 0 or len(lengths) <= 1 or all(n == lengths[0] for n in lengths):
+        return None
+    offsets: list[np.ndarray] = []
+    cursor = 0
+    for n in lengths:
+        offsets.append(np.arange(cursor, cursor + n, dtype=np.int64))
+        cursor += n + pad
+    index = async_tensor_h2d(torch.from_numpy(np.concatenate(offsets)), device=device)
+    return cursor - pad, index
 
 
 class JevConv1d(nn.Module):
@@ -250,227 +298,407 @@ class JevConv1d(nn.Module):
 
 
 def _subsample(
-    conv1: JevConv1d, conv2: JevConv1d, speech: torch.Tensor, lengths: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`[batch, frames, mels]` to a quarter of the frames, and their lengths."""
-    x = F.gelu(conv1(speech.transpose(1, 2)))
-    lengths = (lengths + 1) // 2
-    # conv2 would read the padding's activations into the last valid frame.
-    x = x.masked_fill(~_valid_mask(lengths, x.shape[2])[:, None], 0)
-    return F.gelu(conv2(x)).transpose(1, 2), (lengths + 1) // 2
+    conv1: JevConv1d, conv2: JevConv1d, chunks: Sequence[torch.Tensor]
+) -> tuple[torch.Tensor, list[int]]:
+    """Subsample unpadded `[frames_i, mels]` chunks 4x into packed `[n_valid, D]`."""
+    lengths = [((c.shape[0] + 1) // 2 + 1) // 2 for c in chunks]
+    if len(chunks) == 1 or all(c.shape[0] == chunks[0].shape[0] for c in chunks):
+        x = torch.stack(list(chunks)).transpose(1, 2)
+        x = F.gelu(conv2(F.gelu(conv1(x)))).transpose(1, 2)
+        return x.reshape(-1, x.shape[-1]).contiguous(), lengths
+    parts = [
+        F.gelu(conv2(F.gelu(conv1(c.transpose(0, 1).unsqueeze(0)))))[0].transpose(0, 1)
+        for c in chunks
+    ]
+    return torch.cat(parts, dim=0).contiguous(), lengths
 
 
 class JevFsmnAttention(nn.Module):
     """Self-attention with rotary positions plus an FSMN memory of the values."""
 
-    def __init__(self, size: int, heads: int, kernel_size: int, rope_theta: float):
+    def __init__(
+        self,
+        size: int,
+        heads: int,
+        kernel_size: int,
+        rope_theta: float,
+        max_position: int,
+        prefix: str = "",
+    ):
         super().__init__()
-        self.heads, self.rope_theta = heads, rope_theta
-        self.query = nn.Linear(size, size)
-        self.key = nn.Linear(size, size, bias=False)
-        self.value = nn.Linear(size, size)
+        self.size = size
+        self.heads = heads
+        self.head_dim = size // heads
+        self.qkv = QKVParallelLinear(
+            hidden_size=size,
+            head_size=self.head_dim,
+            total_num_heads=heads,
+            total_num_kv_heads=heads,
+            bias=True,
+            return_bias=False,
+            disable_tp=True,
+            prefix=maybe_prefix(prefix, "qkv"),
+        )
         self.out = nn.Linear(size, size)
-        self.fsmn_block = nn.Conv1d(size, size, kernel_size, groups=size, bias=False)
-        self.padding = (kernel_size - 1) // 2
+        self.fsmn_block = nn.Conv1d(
+            size,
+            size,
+            kernel_size,
+            padding=(kernel_size - 1) // 2,
+            groups=size,
+            bias=False,
+        )
+        self.rotary_emb = get_rope(
+            head_size=self.head_dim,
+            max_position=max_position,
+            is_neox_style=True,
+            rope_parameters={"rope_theta": rope_theta},
+        )
+        self.attn = MMEncoderAttention(
+            num_heads=heads,
+            head_size=self.head_dim,
+            scale=self.head_dim**-0.5,
+            prefix=maybe_prefix(prefix, "attn"),
+        )
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        batch, time, size = x.shape
-        head_dim = size // self.heads
-        q, k, v = self.query(x), self.key(x), self.value(x)
-        memory = v * mask[..., None]
-        memory = self.fsmn_block(
-            F.pad(memory.transpose(1, 2), (self.padding, self.padding))
-        )
-        memory = (memory.transpose(1, 2) + v * mask[..., None]) * mask[..., None]
-        q, k, v = (
-            t.reshape(batch, time, self.heads, head_dim).transpose(1, 2)
-            for t in (q, k, v)
-        )
-        # The angles are computed in FP32, then rounded to the activations'
-        # dtype, as in the reference encoder.
-        frequency = 1.0 / (
-            self.rope_theta
-            ** (torch.arange(0, head_dim, 2, device=x.device).float() / head_dim)
-        )
-        angle = torch.outer(torch.arange(time, device=x.device).float(), frequency)
-        angle = torch.cat((angle, angle), dim=-1)
-        cos = angle.cos().to(x.dtype)[None, None]
-        sin = angle.sin().to(x.dtype)[None, None]
+    def _forward_fsmn(
+        self,
+        v: torch.Tensor,
+        lengths: Sequence[int],
+        fsmn_sep: tuple[int, torch.Tensor] | None,
+    ) -> torch.Tensor:
+        if fsmn_sep is not None:
+            total_len, index = fsmn_sep
+            buf = v.new_zeros(total_len, self.size)
+            buf.index_copy_(0, index, v)
+            conv_out = self.fsmn_block(buf.transpose(0, 1).unsqueeze(0))[0].transpose(
+                0, 1
+            )
+            return conv_out.index_select(0, index) + v
+        if self.fsmn_block.padding == (0,):
+            memory = self.fsmn_block(v.transpose(0, 1).unsqueeze(0))[0].transpose(0, 1)
+            return memory + v
+        v_3d = v.view(len(lengths), lengths[0], self.size)
+        memory = self.fsmn_block(v_3d.transpose(1, 2)).transpose(1, 2)
+        return memory.reshape(v.shape) + v
 
-        def rotate(t: torch.Tensor) -> torch.Tensor:
-            left, right = t.chunk(2, dim=-1)
-            return t * cos + torch.cat((-right, left), dim=-1) * sin
+    def forward(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        lengths: Sequence[int],
+        cu_seqlens: torch.Tensor,
+        max_seqlen: torch.Tensor,
+        sequence_lengths: torch.Tensor | None,
+        fsmn_sep: tuple[int, torch.Tensor] | None,
+    ) -> torch.Tensor:
+        n_valid = x.shape[0]
+        qkv = self.qkv(x)
+        q, k, v = qkv.split([self.size, self.size, self.size], dim=-1)
+        memory = self._forward_fsmn(v, lengths, fsmn_sep)
 
-        result = F.scaled_dot_product_attention(
-            rotate(q), rotate(k), v, attn_mask=mask[:, None, None, :]
+        q, k = self.rotary_emb(positions, q, k)
+        result = self.attn(
+            query=q.view(1, n_valid, self.heads, self.head_dim),
+            key=k.view(1, n_valid, self.heads, self.head_dim),
+            value=v.view(1, n_valid, self.heads, self.head_dim),
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
         )
-        result = result.masked_fill(~mask[:, None, :, None], 0)
-        out = self.out(result.transpose(1, 2).reshape(batch, time, size))
-        return out + memory
+        return self.out(result.reshape(n_valid, self.size)) + memory
 
 
 class JevFsmnEncoderLayer(nn.Module):
-    def __init__(self, config: Mapping[str, Any]):
+    def __init__(self, config: Mapping[str, Any], prefix: str = ""):
         super().__init__()
         size = config["encoder_dim"]
+        max_position = ((config.get("window_size", 6000) + 1) // 2 + 1) // 2
         self.attn = JevFsmnAttention(
-            size, config["attention_heads"], config["kernel_size"], config["rope_theta"]
+            size,
+            config["attention_heads"],
+            config["kernel_size"],
+            config["rope_theta"],
+            max_position,
+            prefix=maybe_prefix(prefix, "attn"),
         )
-        self.attn_ln = nn.LayerNorm(size)
+        self.attn_ln = LayerNorm(size, enforce_enable=True)
         self.mlp = nn.Sequential(
             nn.Linear(size, size * 4), nn.GELU(), nn.Linear(size * 4, size)
         )
-        self.mlp_ln = nn.LayerNorm(size)
+        self.mlp_ln = LayerNorm(size, enforce_enable=True)
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.attn_ln(x), mask)
-        return x + self.mlp(self.mlp_ln(x))
+    def forward(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        lengths: Sequence[int],
+        cu_seqlens: torch.Tensor,
+        max_seqlen: torch.Tensor,
+        sequence_lengths: torch.Tensor | None,
+        fsmn_sep: tuple[int, torch.Tensor] | None,
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = x
+            x = self.attn_ln(x)
+        else:
+            x, residual = self.attn_ln(x, residual=residual)
+        x = self.attn(
+            x, positions, lengths, cu_seqlens, max_seqlen, sequence_lengths, fsmn_sep
+        )
+        x, residual = self.mlp_ln(x, residual=residual)
+        x = self.mlp(x)
+        return x, residual
 
 
 class JevAudioEncoder(nn.Module):
     """The base variant's encoder: bidirectional FSMN-attention blocks."""
 
-    def __init__(self, config: Mapping[str, Any]):
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_stacked={
+            ".attn.query.": (".attn.qkv.", "q"),
+            ".attn.key.": (".attn.qkv.", "k"),
+            ".attn.value.": (".attn.qkv.", "v"),
+        },
+        weights_transforms=[_add_zero_key_bias],
+    )
+
+    def __init__(self, config: Mapping[str, Any], prefix: str = ""):
         super().__init__()
-        size = config["encoder_dim"]
-        self.conv1 = JevConv1d(config["input_size"], size)
-        self.conv2 = JevConv1d(size, size)
+        self.size = config["encoder_dim"]
+        self.head_dim = self.size // config["attention_heads"]
+        self.fsmn_pad = (config["kernel_size"] - 1) // 2
+        self.conv1 = JevConv1d(config["input_size"], self.size)
+        self.conv2 = JevConv1d(self.size, self.size)
         self.blocks = nn.ModuleList(
-            [JevFsmnEncoderLayer(config) for _ in range(config["num_blocks"])]
+            [
+                JevFsmnEncoderLayer(config, prefix=maybe_prefix(prefix, f"blocks.{i}"))
+                for i in range(config["num_blocks"])
+            ]
         )
-        self.ln_post = nn.LayerNorm(size)
+        self.ln_post = LayerNorm(self.size, enforce_enable=True)
 
     def forward(
-        self, speech: torch.Tensor, lengths: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        x, lengths = _subsample(self.conv1, self.conv2, speech, lengths)
-        mask = _valid_mask(lengths, x.shape[1])
+        self,
+        chunks: Sequence[torch.Tensor],
+    ) -> tuple[torch.Tensor, list[int]]:
+        hidden, lengths = _subsample(self.conv1, self.conv2, chunks)
+        positions = _packed_positions(lengths, hidden.device)
+        attn_backend = self.blocks[0].attn.attn.attn_backend
+        cu_seqlens_np = np.cumsum([0, *lengths], dtype=np.int32)
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
+            attn_backend, cu_seqlens_np, hidden.device
+        )
+        max_seqlen = torch.tensor(
+            MMEncoderAttention.compute_max_seqlen(attn_backend, cu_seqlens_np),
+            dtype=torch.int32,
+        )
+        cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
+            attn_backend, cu_seqlens_np, self.size, 1, hidden.device
+        )
+        fsmn_sep = _build_fsmn_separator(lengths, self.fsmn_pad, hidden.device)
+        residual: torch.Tensor | None = None
         for block in self.blocks:
-            x = block(x, mask)
-        return self.ln_post(x).masked_fill(~mask[..., None], 0), lengths
+            hidden, residual = block(
+                hidden,
+                positions,
+                lengths,
+                cu_seqlens,
+                max_seqlen,
+                sequence_lengths,
+                fsmn_sep,
+                residual,
+            )
+        assert residual is not None
+        hidden, _ = self.ln_post(hidden, residual=residual)
+        return hidden, lengths
 
-
-class JevRMSNorm(nn.Module):
-    """RMSNorm computed in FP32, scaled after rounding (Qwen3)."""
-
-    def __init__(self, size: int, eps: float):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(size))
-        self.eps = eps
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        value = x.float()
-        value = value * torch.rsqrt(value.square().mean(-1, keepdim=True) + self.eps)
-        return self.weight * value.to(x.dtype)
-
-
-def _rotate_half(x: torch.Tensor) -> torch.Tensor:
-    left, right = x.chunk(2, dim=-1)
-    return torch.cat((-right, left), dim=-1)
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
 class JevQwen3Attention(nn.Module):
-    def __init__(self, config: Mapping[str, Any]):
+    def __init__(self, config: Mapping[str, Any], prefix: str = ""):
         super().__init__()
         size, self.head_dim = config["encoder_dim"], config["head_dim"]
         self.heads, self.kv_heads = config["attention_heads"], config["kv_heads"]
+        self.q_size = self.heads * self.head_dim
+        self.kv_size = self.kv_heads * self.head_dim
         eps = config["rms_norm_eps"]
-        self.q_proj = nn.Linear(size, self.heads * self.head_dim, bias=False)
-        self.k_proj = nn.Linear(size, self.kv_heads * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(size, self.kv_heads * self.head_dim, bias=False)
-        self.o_proj = nn.Linear(self.heads * self.head_dim, size, bias=False)
-        self.q_norm = JevRMSNorm(self.head_dim, eps)
-        self.k_norm = JevRMSNorm(self.head_dim, eps)
+        max_position = ((config.get("window_size", 6000) + 1) // 2 + 1) // 2
+        self.qkv_proj = QKVParallelLinear(
+            hidden_size=size,
+            head_size=self.head_dim,
+            total_num_heads=self.heads,
+            total_num_kv_heads=self.kv_heads,
+            bias=False,
+            return_bias=False,
+            disable_tp=True,
+            prefix=maybe_prefix(prefix, "qkv_proj"),
+        )
+        self.o_proj = nn.Linear(self.q_size, size, bias=False)
+        self.q_norm = RMSNorm(self.head_dim, eps=eps, enforce_enable=True)
+        self.k_norm = RMSNorm(self.head_dim, eps=eps, enforce_enable=True)
+        self.rotary_emb = get_rope(
+            head_size=self.head_dim,
+            max_position=max_position,
+            is_neox_style=True,
+            rope_parameters={"rope_theta": config["rope_theta"]},
+        )
 
     def forward(
         self,
         x: torch.Tensor,
+        positions: torch.Tensor,
+        lengths: Sequence[int],
         mask: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
     ) -> torch.Tensor:
-        batch, time, _ = x.shape
-        q = self.q_norm(self.q_proj(x).view(batch, time, -1, self.head_dim))
-        k = self.k_norm(self.k_proj(x).view(batch, time, -1, self.head_dim))
-        v = self.v_proj(x).view(batch, time, -1, self.head_dim)
-        q, k, v = (t.transpose(1, 2) for t in (q, k, v))
-        q = q * cos + _rotate_half(q) * sin
-        k = k * cos + _rotate_half(k) * sin
-        groups = self.heads // self.kv_heads
-        k = k.repeat_interleave(groups, dim=1)
-        v = v.repeat_interleave(groups, dim=1)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-        return self.o_proj(out.transpose(1, 2).reshape(batch, time, -1))
+        n_valid = x.shape[0]
+        qkv = self.qkv_proj(x)
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q = self.q_norm(q.view(n_valid, self.heads, self.head_dim)).view(
+            n_valid, self.q_size
+        )
+        k = self.k_norm(k.view(n_valid, self.kv_heads, self.head_dim)).view(
+            n_valid, self.kv_size
+        )
+        q, k = self.rotary_emb(positions, q, k)
+        q = q.view(n_valid, self.heads, self.head_dim)
+        k = k.view(n_valid, self.kv_heads, self.head_dim)
+        v = v.view(n_valid, self.kv_heads, self.head_dim)
+        enable_gqa = self.heads != self.kv_heads
+        if len(lengths) == 1 or all(n == lengths[0] for n in lengths):
+            t = lengths[0]
+            out = F.scaled_dot_product_attention(
+                q.view(len(lengths), t, self.heads, self.head_dim).transpose(1, 2),
+                k.view(len(lengths), t, self.kv_heads, self.head_dim).transpose(1, 2),
+                v.view(len(lengths), t, self.kv_heads, self.head_dim).transpose(1, 2),
+                attn_mask=mask,
+                enable_gqa=enable_gqa,
+            ).transpose(1, 2)
+            return self.o_proj(out.reshape(n_valid, self.q_size))
+        parts = [
+            F.scaled_dot_product_attention(
+                qi.transpose(0, 1).unsqueeze(0),
+                ki.transpose(0, 1).unsqueeze(0),
+                vi.transpose(0, 1).unsqueeze(0),
+                attn_mask=mask[:n, :n],
+                enable_gqa=enable_gqa,
+            )[0]
+            .transpose(0, 1)
+            .reshape(n, self.q_size)
+            for qi, ki, vi, n in zip(
+                q.split(lengths),
+                k.split(lengths),
+                v.split(lengths),
+                lengths,
+            )
+        ]
+        return self.o_proj(torch.cat(parts, dim=0))
 
 
 class JevQwen3MLP(nn.Module):
-    def __init__(self, size: int, intermediate: int):
+    def __init__(self, size: int, intermediate: int, prefix: str = ""):
         super().__init__()
-        self.gate_proj = nn.Linear(size, intermediate, bias=False)
-        self.up_proj = nn.Linear(size, intermediate, bias=False)
+        self.gate_up_proj = MergedColumnParallelLinear(
+            size,
+            [intermediate] * 2,
+            bias=False,
+            return_bias=False,
+            disable_tp=True,
+            prefix=maybe_prefix(prefix, "gate_up_proj"),
+        )
+        self.act_fn = SiluAndMul(enforce_enable=True)
         self.down_proj = nn.Linear(intermediate, size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        return self.down_proj(self.act_fn(self.gate_up_proj(x)))
 
 
 class JevQwen3EncoderLayer(nn.Module):
-    def __init__(self, config: Mapping[str, Any]):
+    def __init__(self, config: Mapping[str, Any], prefix: str = ""):
         super().__init__()
         size, eps = config["encoder_dim"], config["rms_norm_eps"]
-        self.self_attn = JevQwen3Attention(config)
-        self.mlp = JevQwen3MLP(size, config["intermediate_size"])
-        self.input_layernorm = JevRMSNorm(size, eps)
-        self.post_attention_layernorm = JevRMSNorm(size, eps)
+        self.self_attn = JevQwen3Attention(
+            config, prefix=maybe_prefix(prefix, "self_attn")
+        )
+        self.mlp = JevQwen3MLP(
+            size, config["intermediate_size"], prefix=maybe_prefix(prefix, "mlp")
+        )
+        self.input_layernorm = RMSNorm(size, eps=eps, enforce_enable=True)
+        self.post_attention_layernorm = RMSNorm(size, eps=eps, enforce_enable=True)
 
-    def forward(self, x, mask, cos, sin):
-        x = x + self.self_attn(self.input_layernorm(x), mask, cos, sin)
-        return x + self.mlp(self.post_attention_layernorm(x))
+    def forward(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        lengths: Sequence[int],
+        mask: torch.Tensor,
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = x
+            x = self.input_layernorm(x)
+        else:
+            x, residual = self.input_layernorm(x, residual)
+        x = self.self_attn(x, positions, lengths, mask)
+        x, residual = self.post_attention_layernorm(x, residual)
+        x = self.mlp(x)
+        return x, residual
 
 
 class JevTinyAudioEncoder(nn.Module):
     """The tiny variant's encoder: Qwen3 blocks, bidirectional within each
     block of `block_causal_size` frames and causal across blocks."""
 
-    def __init__(self, config: Mapping[str, Any]):
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_stacked={
+            ".self_attn.q_proj.": (".self_attn.qkv_proj.", "q"),
+            ".self_attn.k_proj.": (".self_attn.qkv_proj.", "k"),
+            ".self_attn.v_proj.": (".self_attn.qkv_proj.", "v"),
+            ".mlp.gate_proj.": (".mlp.gate_up_proj.", 0),
+            ".mlp.up_proj.": (".mlp.gate_up_proj.", 1),
+        }
+    )
+
+    def __init__(self, config: Mapping[str, Any], prefix: str = ""):
         super().__init__()
-        size = config["encoder_dim"]
-        self.conv1 = JevConv1d(config["input_size"], config["conv_dim"])
-        self.conv2 = JevConv1d(config["conv_dim"], size)
+        self.size = config["encoder_dim"]
         self.block_size = config["block_causal_size"]
-        self.head_dim = config["head_dim"]
-        self.rope_theta = config["rope_theta"]
+        self.conv1 = JevConv1d(config["input_size"], config["conv_dim"])
+        self.conv2 = JevConv1d(config["conv_dim"], self.size)
         self.layers = nn.ModuleList(
-            [JevQwen3EncoderLayer(config) for _ in range(config["num_blocks"])]
+            [
+                JevQwen3EncoderLayer(config, prefix=maybe_prefix(prefix, f"layers.{i}"))
+                for i in range(config["num_blocks"])
+            ]
         )
-        self.norm = JevRMSNorm(size, config["rms_norm_eps"])
+        self.norm = RMSNorm(self.size, eps=config["rms_norm_eps"], enforce_enable=True)
 
     def forward(
-        self, speech: torch.Tensor, lengths: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        x, lengths = _subsample(self.conv1, self.conv2, speech, lengths)
-        valid = _valid_mask(lengths, x.shape[1])
-        positions = torch.arange(x.shape[1], device=x.device)
-        blocks = positions // self.block_size
-        mask = valid[:, None, None, :] & (blocks[None, :] <= blocks[:, None])
-        inv_freq = 1.0 / (
-            self.rope_theta
-            ** (
-                torch.arange(0, self.head_dim, 2, device=x.device).float()
-                / self.head_dim
-            )
-        )
-        angle = torch.outer(positions.float(), inv_freq)
-        angle = torch.cat((angle, angle), dim=-1)
-        cos = angle.cos().to(x.dtype)[None, None]
-        sin = angle.sin().to(x.dtype)[None, None]
+        self,
+        chunks: Sequence[torch.Tensor],
+    ) -> tuple[torch.Tensor, list[int]]:
+        hidden, lengths = _subsample(self.conv1, self.conv2, chunks)
+        positions = _packed_positions(lengths, hidden.device)
+        blocks = torch.arange(max(lengths), device=hidden.device) // self.block_size
+        mask = blocks[None, :] <= blocks[:, None]
+        residual: torch.Tensor | None = None
         for layer in self.layers:
-            x = layer(x, mask, cos, sin)
-        return self.norm(x).masked_fill(~valid[..., None], 0), lengths
+            hidden, residual = layer(hidden, positions, lengths, mask, residual)
+        assert residual is not None
+        hidden, _ = self.norm(hidden, residual)
+        return hidden, lengths
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
 class JevAudioAdaptor(FunASRAdaptor):
-    """FunASR's adaptor, attending over each window's valid frames only."""
+    """FunASR's adaptor, operating directly on packed varlen encoder frames."""
 
     def __init__(self, config: Mapping[str, Any], hidden_size: int, prefix: str = ""):
         super().__init__(
@@ -484,19 +712,45 @@ class JevAudioAdaptor(FunASRAdaptor):
         )
 
     def adapt(self, x: torch.Tensor, lengths: list[int]) -> list[torch.Tensor]:
-        """Each window's embeddings, given its valid encoder frames."""
-        x = self.downsample(x)
-        lengths = [-(-n // self.k) for n in lengths]
+        """Each window's embeddings, given packed `[n_valid, D]` encoder frames."""
+        dim = x.shape[-1]
+        stacked_parts: list[torch.Tensor] = []
+        out_lengths: list[int] = []
+        for seg, n in zip(x.split(lengths), lengths):
+            chunks = (n - 1) // self.k + 1
+            pad = chunks * self.k - n
+            if pad:
+                seg = F.pad(seg, (0, 0, 0, pad), value=0.0)
+            stacked_parts.append(seg.reshape(chunks, dim * self.k))
+            out_lengths.append(chunks)
+        packed = torch.cat(stacked_parts, dim=0)
+        packed, _ = self.linear1(packed)
+        packed = self.relu(packed)
+        packed, _ = self.linear2(packed)
         if self.blocks is None:
-            return [x[i, :n] for i, n in enumerate(lengths)]
-        packed = torch.cat([x[i, :n] for i, n in enumerate(lengths)])[None]
-        cu_seqlens = async_tensor_h2d(
-            np.cumsum([0, *lengths]), device=x.device, dtype=torch.int32
+            return list(packed.split(out_lengths))
+        packed = packed.unsqueeze(0)
+        attn_backend = self.blocks[0].self_attn.attn.attn_backend
+        tp_size = get_tensor_model_parallel_world_size()
+        cu_seqlens_np = np.cumsum([0, *out_lengths], dtype=np.int32)
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
+            attn_backend, cu_seqlens_np, packed.device
         )
-        max_seqlen = torch.tensor(max(lengths), dtype=torch.int32)
+        max_seqlen = torch.tensor(
+            MMEncoderAttention.compute_max_seqlen(attn_backend, cu_seqlens_np),
+            dtype=torch.int32,
+        )
+        cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
+            attn_backend, cu_seqlens_np, self.llm_dim, tp_size, packed.device
+        )
+        residual: torch.Tensor | None = None
         for block in self.blocks:
-            packed = block(packed, cu_seqlens, max_seqlen)
-        return list(packed[0].split(lengths))
+            packed, residual = block(
+                packed, cu_seqlens, max_seqlen, sequence_lengths, residual
+            )
+        assert residual is not None
+        packed = packed + residual
+        return list(packed[0].split(out_lengths))
 
 
 # --------------------------------------------------------------------- model
@@ -549,13 +803,15 @@ class JevForAudioDecision(
         audio_config = config.audio_config
         self.window_size = audio_config["window_size"]
         self.max_windows_per_batch = audio_config["max_windows_per_batch"]
-        self.bin_threshold = audio_config["bin_threshold"]
 
         with self._mark_tower_model(vllm_config, "audio"):
             encoder_cls = (
                 JevTinyAudioEncoder if config.variant == "tiny" else JevAudioEncoder
             )
-            self.audio_encoder = encoder_cls(audio_config)
+            self.audio_encoder = encoder_cls(
+                audio_config,
+                prefix=maybe_prefix(prefix, "audio_encoder"),
+            )
             self.audio_adaptor = JevAudioAdaptor(
                 audio_config,
                 config.hidden_size,
@@ -599,44 +855,32 @@ class JevForAudioDecision(
 
     def _encode_audio(self, speech: Sequence[torch.Tensor]) -> list[torch.Tensor]:
         """Each audio's embeddings. Long audios are encoded in independent
-        windows, batched by length as in the reference implementation."""
+        windows, batched as unpadded varlen sequences."""
         param = self.audio_encoder.conv1.conv.weight
-        chunks = [
-            (i, start, value[start : start + self.window_size])
-            for i, value in enumerate(speech)
-            for start in range(0, len(value), self.window_size)
-        ]
-        chunks.sort(key=lambda item: len(item[2]))
-        bins: list[list[tuple[int, int, torch.Tensor]]] = []
-        current: list[tuple[int, int, torch.Tensor]] = []
-        for chunk in chunks:
-            if current and (
-                len(current) >= self.max_windows_per_batch
-                or len(chunk[2]) > len(current[-1][2]) + self.bin_threshold
-            ):
-                bins.append(current)
-                current = []
-            current.append(chunk)
-        bins.append(current)
+        window_counts: list[int] = []
+        chunks: list[torch.Tensor] = []
+        for value in speech:
+            starts = range(0, len(value), self.window_size)
+            window_counts.append(len(starts))
+            for start in starts:
+                chunks.append(
+                    value[start : start + self.window_size].to(
+                        param.device, param.dtype
+                    )
+                )
 
-        outputs: dict[tuple[int, int], torch.Tensor] = {}
-        for group in bins:
-            features = nn.utils.rnn.pad_sequence(
-                [item[2].to(param.device, param.dtype) for item in group],
-                batch_first=True,
-            )
-            frames = [len(item[2]) for item in group]
-            lengths = async_tensor_h2d(frames, device=param.device, dtype=torch.long)
-            encoded, _ = self.audio_encoder(features, lengths)
-            # Two stride-2 convolutions; kept on the host to avoid a sync.
-            encoded_frames = [((n + 1) // 2 + 1) // 2 for n in frames]
-            adapted = self.audio_adaptor.adapt(encoded, encoded_frames)
-            for item, value in zip(group, adapted):
-                outputs[(item[0], item[1])] = value
-        return [
-            torch.cat([outputs[key] for key in sorted(outputs) if key[0] == index])
-            for index in range(len(speech))
-        ]
+        adapted_chunks: list[torch.Tensor] = []
+        for start in range(0, len(chunks), self.max_windows_per_batch):
+            group = chunks[start : start + self.max_windows_per_batch]
+            encoded, encoded_lengths = self.audio_encoder(group)
+            adapted_chunks.extend(self.audio_adaptor.adapt(encoded, encoded_lengths))
+
+        result: list[torch.Tensor] = []
+        cursor = 0
+        for count in window_counts:
+            result.append(torch.cat(adapted_chunks[cursor : cursor + count]))
+            cursor += count
+        return result
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         audio_input = self._parse_audio_input(**kwargs)
