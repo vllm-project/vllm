@@ -175,9 +175,7 @@ class StoreLoadScheduler:
                 for identifier in shared
             )
         ):
-            releases = (
-                reserve(set(expected)) if set(new) | shared == set(expected) else None
-            )
+            releases = reserve(set(new) | shared)
             if releases is None:
                 for identifier in new:
                     del self._entries[identifier]
