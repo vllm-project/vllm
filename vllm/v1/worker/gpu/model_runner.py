@@ -41,6 +41,7 @@ from vllm.compilation.wrapper import (
 )
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 from vllm.distributed.aux_output_connector.fields import FieldCaptureContext
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
@@ -235,6 +236,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
+        self.dp_draft_schedule = None
+        if (
+            vllm_config.parallel_config.data_parallel_size > 1
+            and vllm_config.model_config.is_moe
+            and self.speculative_config is not None
+            and self.speculative_config.uses_dynamic_speculative_decoding()
+        ):
+            self.dp_draft_schedule = build_dynamic_sd_schedule_lookup(
+                self.speculative_config.num_speculative_tokens_per_batch_size,
+                vllm_max_batch_size=vllm_config.scheduler_config.max_num_seqs,
+                vllm_num_speculative_tokens=vllm_config.num_scheduled_spec_tokens,
+            )
         self._draft_workspace_lane = int(
             self.speculative_config is not None
             and self.speculative_config.uses_separate_workspace_lane
@@ -2376,12 +2389,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             output_intermediate_tensors = model_output
 
         finished_req_ids = scheduler_output.finished_req_ids
-        # Propose no drafts (K=0) when no DP rank's scheduled requests can use them.
-        skip_drafts = (
-            dp_sync_state.skip_drafts
-            if dp_sync_state is not None
-            else scheduler_output.skip_drafts
-        )
+        draft_width = scheduler_output.num_spec_tokens_to_schedule
+        if dp_sync_state is not None:
+            draft_width = dp_sync_state.get_num_spec_tokens(
+                draft_width, self.dp_draft_schedule
+            )
+        elif scheduler_output.skip_drafts:
+            draft_width = 0
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,
             attn_metadata=attn_metadata,
@@ -2392,9 +2406,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             finished_req_ids=finished_req_ids,
             ec_connector_output=ec_connector_output,
             cudagraph_stats=cudagraph_stats,
-            num_spec_tokens_to_schedule=(
-                0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
-            ),
+            num_spec_tokens_to_schedule=draft_width,
         )
 
         if not self.is_last_pp_rank:

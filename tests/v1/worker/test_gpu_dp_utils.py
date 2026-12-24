@@ -11,7 +11,12 @@ from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 
-def _run_sync(local_allow_skip: bool, other_allow_skip: bool) -> bool:
+def _run_sync(
+    local_allow_skip: bool,
+    other_allow_skip: bool,
+    local_reqs: int = 2,
+    padded_reqs: int = 2,
+) -> dp_utils.DPSyncState:
     """Run sync_cudagraph_and_dp_padding as dp rank 0 of 2, with rank 1's
     all_reduce contribution simulated."""
 
@@ -25,7 +30,7 @@ def _run_sync(local_allow_skip: bool, other_allow_skip: bool) -> bool:
         tensor[6][1] = int(other_allow_skip)
 
     desc = BatchExecutionDescriptor(
-        cg_mode=CUDAGraphMode.NONE, num_tokens=4, num_reqs=2
+        cg_mode=CUDAGraphMode.NONE, num_tokens=4, num_reqs=padded_reqs
     )
     with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
         mock_group.return_value.cpu_all_reduce_ = fake_all_reduce
@@ -33,21 +38,30 @@ def _run_sync(local_allow_skip: bool, other_allow_skip: bool) -> bool:
             cudagraph_manager=None,
             desired_batch_desc=desc,
             num_tokens=4,
-            num_reqs=2,
+            num_reqs=local_reqs,
             uniform_token_count=None,
             dp_size=2,
             dp_rank=0,
             allow_skip_drafts=local_allow_skip,
         )
     assert sync is not None
-    return sync.skip_drafts
+    return sync
 
 
 def test_skip_drafts_requires_all_ranks():
-    assert _run_sync(True, True)
-    assert not _run_sync(True, False)
-    assert not _run_sync(False, True)
-    assert not _run_sync(False, False)
+    assert _run_sync(True, True).skip_drafts
+    assert not _run_sync(True, False).skip_drafts
+    assert not _run_sync(False, True).skip_drafts
+    assert not _run_sync(False, False).skip_drafts
+
+
+def test_dynamic_draft_width_uses_max_unpadded_requests():
+    # The local graph descriptor has four slots even for one real request.
+    schedule = [0, 3, 1, 0, 0]
+    sync = _run_sync(True, False, local_reqs=1, padded_reqs=4)
+    assert sync.get_num_spec_tokens(3, schedule) == 1
+    assert sync.get_num_spec_tokens(3, None) == 3
+    assert _run_sync(True, True).get_num_spec_tokens(3, schedule) == 0
 
 
 def test_dispatch_dp1_returns_no_sync():

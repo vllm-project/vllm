@@ -72,4 +72,4 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 ## Limitations
 
 * Tested with Eagle, Eagle-3, and DFlash. Other SD methods may or may not work out of the box
-* Not compatible with data parallelism (`--data-parallel-size > 1`) for MoE models. Their DP ranks step together, but each schedules independently, so ranks can pick different K values, causing DP collective divergence and deadlocks. For MoE models with DP, vLLM automatically disables `num_speculative_tokens_per_batch_size` and falls back to the static `num_speculative_tokens` value. Dense models run each DP rank as an independent engine, so each rank uses its own schedule.
+* For MoE models with data parallelism, synchronous MTP, EAGLE, EAGLE-3 and DSpark on CUDA and ROCm use the largest scheduled request count on any rank before graph padding. Other MoE DP configurations, including pipeline parallelism and asynchronous scheduling, fall back to a static draft length. Dense DP engines continue to select their own tiers independently.

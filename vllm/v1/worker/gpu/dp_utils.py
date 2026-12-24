@@ -45,6 +45,12 @@ class DPSyncState:
     # step's drafts, so all ranks skip drafting together.
     skip_drafts: bool = False
 
+    def get_num_spec_tokens(self, local_k: int, schedule: list[int] | None) -> int:
+        """Select the shared draft width before graph padding."""
+        if self.skip_drafts:
+            return 0
+        return local_k if schedule is None else schedule[self.num_reqs]
+
 
 def sync_cudagraph_and_dp_padding(
     cudagraph_manager: CudaGraphManager | None,
