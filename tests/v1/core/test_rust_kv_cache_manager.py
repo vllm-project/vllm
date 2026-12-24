@@ -2412,6 +2412,151 @@ def test_rust_unmaterialized_partial_hit_and_mamba_parity():
     assert rs_cb[6] == [False, False]
 
 
+def test_rust_connector_encapsulation_helpers_parity():
+    """Parity for #75614: get_cached_block_id, is_block_unmaterialized,
+    get_block_hash_info (including secondary aliases), iter_free_block_hashes,
+    and deprioritize_block_ids."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.kv_cache_manager import BlockHashInfo
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    def make_mgr(mgr_cls):
+        full_spec = AttentionSpec(
+            block_size=32, num_kv_heads=1, head_size=16, dtype=torch.float32
+        )
+        mamba_spec = MambaSpec(shapes=((1, 1),), dtypes=(torch.float32,), block_size=32)
+        cfg = KVCacheConfig(
+            num_blocks=16,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(["full"], full_spec),
+                new_kv_cache_group(
+                    ["mamba"],
+                    mamba_spec,
+                    MambaManager.config(
+                        enable_prefix_caching=True,
+                        num_prefill_checkpoint_blocks=1,
+                        prefill_checkpoint_alignment=16,
+                    ),
+                ),
+            ],
+            prefix_cache_retention_interval=0,
+        )
+        return mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=512,
+            scheduler_block_size=32,
+            hash_block_size=16,
+            enable_caching=True,
+        )
+
+    def normalize(info: BlockHashInfo):
+        return (
+            info.block_id,
+            info.block_hash,
+            frozenset(info.secondary_hashes),
+            info.num_tokens,
+        )
+
+    def run(mgr_cls):
+        mgr = make_mgr(mgr_cls)
+        tokens_64 = list(range(64))
+        r1 = make_request("r1", tokens_64, 16, sha256)
+        assert mgr.allocate_slots(r1, 64) is not None
+        _, ckpt1 = mgr.take_mamba_prefill_checkpoints()
+        mgr.free_blocks(ckpt1)
+
+        fa_blk0 = mgr.get_cached_block_id(r1.block_hashes[1], 0)
+        fa_blk1 = mgr.get_cached_block_id(r1.block_hashes[3], 0)
+        miss_blk = mgr.get_cached_block_id(b"missing-hash", 0)
+        assert fa_blk0 is not None and fa_blk1 is not None
+        unmat_same_step = (
+            mgr.is_block_unmaterialized(0),
+            mgr.is_block_unmaterialized(fa_blk0),
+            mgr.is_block_unmaterialized(fa_blk1),
+        )
+        mgr.new_step_starts()
+        unmat_next_step = (
+            mgr.is_block_unmaterialized(fa_blk0),
+            mgr.is_block_unmaterialized(fa_blk1),
+        )
+
+        # Free r1 so its cached blocks sit in the free queue, then allocate r2
+        # with a 48-token prefix that shares fa_blk0 and attaches a partial
+        # secondary hash at token 48 onto fa_blk1 (already hashed at 64).
+        mgr.free(r1)
+        r2 = make_request("r2", tokens_64[:48] + [999], 16, sha256)
+        cb2, nc2, _ = mgr.get_computed_blocks(r2)
+        assert mgr.allocate_slots(r2, len(r2.all_token_ids) - nc2, nc2, cb2) is not None
+        _, ckpt2 = mgr.take_mamba_prefill_checkpoints()
+        mgr.free_blocks(ckpt2)
+        mgr.new_step_starts()
+        mgr.free(r2)
+
+        # Also leave one unhashed block in-use and one unhashed block freed.
+        r_active = make_request("r_active", list(range(200, 210)), 16, sha256)
+        assert mgr.allocate_slots(r_active, 10) is not None
+        active_bid = mgr.get_block_ids(r_active.request_id)[0][0]
+
+        r_unhashed = make_request("r_unhashed", list(range(300, 310)), 16, sha256)
+        assert mgr.allocate_slots(r_unhashed, 10) is not None
+        unhashed_bid = mgr.get_block_ids(r_unhashed.request_id)[0][0]
+        mgr.free(r_unhashed)
+
+        alias_bid = mgr.get_cached_block_id(r2.block_hashes[2], 0)
+        assert alias_bid == fa_blk1
+
+        null_info = normalize(mgr.get_block_hash_info(0))
+        unhashed_info = normalize(mgr.get_block_hash_info(unhashed_bid))
+        primary_info = normalize(mgr.get_block_hash_info(fa_blk0))
+        alias_info = normalize(mgr.get_block_hash_info(fa_blk1))
+
+        empty_iter = list(mgr.iter_free_block_hashes(0))
+        neg_iter = list(mgr.iter_free_block_hashes(-2))
+        partial_iter = [normalize(x) for x in mgr.iter_free_block_hashes(3)]
+        full_before = [normalize(x) for x in mgr.iter_free_block_hashes(100)]
+
+        # Deprioritize a mixed iterable: null, unhashed free, in-use, and
+        # the later cached free block. Only the cached free block should move.
+        mgr.deprioritize_block_ids(
+            bid for bid in (0, unhashed_bid, active_bid, fa_blk0)
+        )
+        full_after = [normalize(x) for x in mgr.iter_free_block_hashes(100)]
+        mgr.free(r_active)
+        return (
+            fa_blk0,
+            fa_blk1,
+            miss_blk,
+            mgr.has_cached_block(r1.block_hashes[1], 0),
+            mgr.has_cached_block(b"missing-hash", 0),
+            unmat_same_step,
+            unmat_next_step,
+            null_info,
+            unhashed_info,
+            primary_info,
+            alias_info,
+            empty_iter,
+            neg_iter,
+            partial_iter,
+            full_before,
+            full_after,
+        )
+
+    py_out = run(KVCacheManager)
+    rs_out = run(RustKVCacheManager)
+    assert rs_out == py_out
+    assert rs_out[2] is None and rs_out[3] is True and rs_out[4] is False
+    assert rs_out[5] == (False, True, True) and rs_out[6] == (False, False)
+    assert rs_out[7] == (0, None, frozenset(), None)
+    assert rs_out[8][1] is None and rs_out[8][2] == frozenset() and rs_out[8][3] is None
+    assert len(rs_out[10][2]) >= 1  # secondary alias recorded
+    assert rs_out[11] == [] and rs_out[12] == []
+    assert len(rs_out[13]) == 3 and rs_out[13] == rs_out[14][:3]
+    assert rs_out[15] != rs_out[14]  # cached block moved in free queue
+    # Unhashed free block stays at the same front index.
+    assert rs_out[15][0][0] == rs_out[14][0][0]
+
+
 @pytest.mark.parametrize("chunks", [(100,), (13, 51, 36), (64, 36)])
 def test_rust_sparse_sliding_window_parity(chunks: tuple[int, ...]):
     """Parity for #74292: SparseSlidingWindowManager chunked prefill,

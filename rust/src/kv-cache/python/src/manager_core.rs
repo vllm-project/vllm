@@ -23,7 +23,24 @@ use vllm_kv_cache::managers::{ManagerConfig, PendingCheckpointGroup, StepOutputs
 
 use crate::error::Result;
 
-type BlockMetadata = (u32, Option<(usize, Py<PyBytes>)>, usize);
+type CacheKeyPy = (usize, Py<PyBytes>);
+type BlockMetadata = (u32, Option<CacheKeyPy>, usize);
+type BlockHashInfoPy = (Option<CacheKeyPy>, Vec<CacheKeyPy>, usize);
+type FreeBlockHashInfoPy = (u32, Option<CacheKeyPy>, Vec<CacheKeyPy>, usize);
+
+fn block_hash_info_to_py(
+    py: Python<'_>,
+    pool: &BlockPool,
+    block_id: u32,
+) -> Result<BlockHashInfoPy> {
+    let (primary, secondaries, num_tokens) = pool.block_hash_info(block_id)?;
+    let primary_py = primary.map(|k| (k.group_id, PyBytes::new(py, &k.block_hash).unbind()));
+    let secondaries_py = secondaries
+        .iter()
+        .map(|k| (k.group_id, PyBytes::new(py, &k.block_hash).unbind()))
+        .collect();
+    Ok((primary_py, secondaries_py, num_tokens))
+}
 
 /// Zero-copy adapter implementing `BlockHashSource` over a Python sequence of
 /// `bytes`. Casts to `PyList` once at entry instead of per-block inside loops.
@@ -761,8 +778,17 @@ impl KVCacheManagerCore {
         Ok(self.coordinator.pool.unpin(&block_ids)?)
     }
 
-    fn deprioritize_block_ids(&mut self, block_ids: Vec<u32>) -> Result<()> {
-        Ok(self.coordinator.pool.deprioritize(&block_ids)?)
+    #[pyo3(signature = (block_ids, cached_only=false))]
+    fn deprioritize_block_ids(&mut self, block_ids: Vec<u32>, cached_only: bool) -> Result<()> {
+        if cached_only {
+            Ok(self.coordinator.pool.deprioritize_cached(&block_ids)?)
+        } else {
+            Ok(self.coordinator.pool.deprioritize(&block_ids)?)
+        }
+    }
+
+    fn get_cached_block_id(&self, block_hash: &[u8], group_id: usize) -> Option<u32> {
+        self.coordinator.pool.find_cached(block_hash, group_id)
     }
 
     fn get_cached_block(&self, block_hash: &[u8], group_ids: Vec<usize>) -> Option<Vec<u32>> {
@@ -961,6 +987,24 @@ impl KVCacheManagerCore {
     #[pyo3(signature = (cursor=None))]
     fn next_free_block_id(&self, cursor: Option<u32>) -> Option<u32> {
         self.coordinator.pool.next_free_block_id(cursor)
+    }
+
+    fn get_block_hash_info(&self, py: Python<'_>, block_id: u32) -> Result<BlockHashInfoPy> {
+        block_hash_info_to_py(py, &self.coordinator.pool, block_id)
+    }
+
+    #[pyo3(signature = (cursor=None))]
+    fn next_free_block_hash_info(
+        &self,
+        py: Python<'_>,
+        cursor: Option<u32>,
+    ) -> Result<Option<FreeBlockHashInfoPy>> {
+        let Some(block_id) = self.coordinator.pool.next_free_block_id(cursor) else {
+            return Ok(None);
+        };
+        let (primary, secondaries, num_tokens) =
+            block_hash_info_to_py(py, &self.coordinator.pool, block_id)?;
+        Ok(Some((block_id, primary, secondaries, num_tokens)))
     }
 
     #[getter]

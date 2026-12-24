@@ -462,13 +462,24 @@ impl BlockPool {
     }
 
     pub fn deprioritize(&mut self, block_ids: &[u32]) -> Result<()> {
+        self.deprioritize_impl(block_ids, false)
+    }
+
+    pub fn deprioritize_cached(&mut self, block_ids: &[u32]) -> Result<()> {
+        self.deprioritize_impl(block_ids, true)
+    }
+
+    fn deprioritize_impl(&mut self, block_ids: &[u32], cached_only: bool) -> Result<()> {
         let mut moved = Vec::new();
         for &block_id in block_ids {
             if block_id == 0 {
                 continue;
             }
             let state = self.state(block_id)?;
-            if state.ref_count == 0 && state.in_free_queue {
+            if state.ref_count == 0
+                && state.in_free_queue
+                && (!cached_only || state.cache_key.is_some())
+            {
                 self.remove_free(block_id)?;
                 moved.push(block_id);
             }
@@ -617,6 +628,18 @@ impl BlockPool {
 
     pub fn secondary_cache_keys(&self, block_id: u32) -> &[CacheKey] {
         self.secondary_cache_keys.get(&block_id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn block_hash_info(
+        &self,
+        block_id: u32,
+    ) -> Result<(Option<&CacheKey>, &[CacheKey], usize)> {
+        let state = self.state(block_id)?;
+        Ok((
+            state.cache_key.as_ref(),
+            self.secondary_cache_keys(block_id),
+            state.block_hash_num_tokens,
+        ))
     }
 
     pub(crate) fn hash_clear_epoch(&self, block_id: u32) -> u32 {
@@ -801,5 +824,30 @@ mod tests {
             pool.take_triggered_reuse_ids(),
             vec![blocks[0], blocks[3], blocks[1], blocks[2]]
         );
+    }
+
+    #[test]
+    fn deprioritize_cached_skips_unhashed_blocks() {
+        let mut pool = pool(5);
+        let blocks = pool.allocate_n(4).unwrap();
+        let (u1, u2, c1, c2) = (blocks[0], blocks[1], blocks[2], blocks[3]);
+        pool.cache(c1, CacheKey::new(0, b"h1".as_slice().into()), 16, false).unwrap();
+        pool.cache(c2, CacheKey::new(0, b"h2".as_slice().into()), 16, false).unwrap();
+        pool.cache_partial(c2, CacheKey::new(0, b"h2_alias".as_slice().into()), 8)
+            .unwrap();
+        pool.release([u1, u2, c1, c2].into_iter()).unwrap();
+        assert_eq!(pool.free_queue_block_ids(), vec![u1, u2, c1, c2]);
+
+        // Unhashed block u1 stays at the front; cached block c2 moves before c1.
+        pool.deprioritize_cached(&[0, u1, c2]).unwrap();
+        assert_eq!(pool.free_queue_block_ids(), vec![u1, u2, c2, c1]);
+
+        let (null_primary, null_sec, null_tok) = pool.block_hash_info(0).unwrap();
+        assert!(null_primary.is_none() && null_sec.is_empty() && null_tok == 0);
+        let (primary, secondaries, num_tokens) = pool.block_hash_info(c2).unwrap();
+        assert_eq!(primary.unwrap().block_hash.as_ref(), b"h2");
+        assert_eq!(secondaries.len(), 1);
+        assert_eq!(secondaries[0].block_hash.as_ref(), b"h2_alias");
+        assert_eq!(num_tokens, 16);
     }
 }
