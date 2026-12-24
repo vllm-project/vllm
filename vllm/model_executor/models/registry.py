@@ -77,7 +77,6 @@ _TEXT_GENERATION_MODELS = {
     "AfmoeForCausalLM": ("afmoe", "AfmoeForCausalLM"),
     "AliceAIForCausalLM": ("alice_ai", "AliceAIForCausalLM"),
     "ApertusForCausalLM": ("apertus", "ApertusForCausalLM"),
-    "BailingMoeForCausalLM": ("bailing_moe", "BailingMoeForCausalLM"),
     "BailingMoeV2ForCausalLM": ("bailing_moe", "BailingMoeV2ForCausalLM"),
     "BailingMoeV2_5ForCausalLM": ("bailing_moe_linear", "BailingMoeV25ForCausalLM"),
     "BailingMoeV3ForCausalLM": ("vllm.models.bailing_v3", "BailingMoeV3ForCausalLM"),
@@ -148,6 +147,7 @@ _TEXT_GENERATION_MODELS = {
     "Lfm2MoeForCausalLM": ("lfm2_moe", "Lfm2MoeForCausalLM"),
     "Lfm3ForCausalLM": ("lfm3", "Lfm3ForCausalLM"),
     "LagunaForCausalLM": ("laguna", "LagunaForCausalLM"),
+    "LaraMiniForCausalLM": ("lara_mini", "LaraMiniForCausalLM"),
     "Llama4ForCausalLM": ("llama4", "Llama4ForCausalLM"),
     "LongcatFlashForCausalLM": ("longcat_flash", "LongcatFlashForCausalLM"),
     "LongcatFlashNgramForCausalLM": (
@@ -202,7 +202,7 @@ _TEXT_GENERATION_MODELS = {
         "nemotron_dllm",
         "NemotronLabsDiffusionForBlockDiffusion",
     ),
-    "MuseGlimmerForCausalLM": ("muse_glimmer", "MuseGlimmerForCausalLM"),
+    "MuseGlimmerForCausalLM": ("vllm.models.muse_glimmer", "MuseGlimmerForCausalLM"),
     "OlmoHybridForCausalLM": ("olmo_hybrid", "OlmoHybridForCausalLM"),
     "OPTForCausalLM": ("opt", "OPTForCausalLM"),
     "OrionForCausalLM": ("orion", "OrionForCausalLM"),
@@ -348,6 +348,7 @@ _SEQUENCE_CLASSIFICATION_MODELS = {
     ),
     # [Multimodal]
     "D3ForSequenceClassification": ("d3", "D3ForSequenceClassification"),
+    "JevForAudioDecision": ("qwen_audio_jev", "JevForAudioDecision"),
     "JinaVLForRanking": ("jina_vl", "JinaVLForSequenceClassification"),
     "LlamaNemotronVLForSequenceClassification": (
         "nemotron_vl",
@@ -604,7 +605,10 @@ _MULTIMODAL_MODELS = {
         "NemotronShortcutForConditionalGeneration",
     ),
     "NVLM_D": ("nvlm_d", "NVLM_D_Model"),
-    "MuseGlimmerForConditionalGeneration": ("muse_glimmer", "MuseGlimmerForCausalLM"),
+    "MuseGlimmerForConditionalGeneration": (
+        "vllm.models.muse_glimmer",
+        "MuseGlimmerForCausalLM",
+    ),
     "MuseSparkForConditionalGeneration": (
         "vllm.models.muse_spark",
         "MuseSparkForConditionalGeneration",
@@ -1026,6 +1030,7 @@ _PREVIOUSLY_SUPPORTED_MODELS = {
     "MambaForCausalLM": "0.34.0",
     "TeleFLMForCausalLM": "0.34.0",
     "DbrxForCausalLM": "0.34.0",
+    "BailingMoeForCausalLM": "0.36.0",
 }
 
 _OOT_SUPPORTED_MODELS = {

@@ -11,6 +11,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
+from math import inf
 from typing import Generic, NamedTuple, TypeVar
 
 from vllm.logger import init_logger
@@ -38,8 +39,9 @@ class FinishedJob(NamedTuple, Generic[_JobIdT]):
 class JobState(Generic[_JobIdT]):
     """Thread-safe completion tracker for a set of per-block I/O tasks.
 
-    Each task calls task_done(success) when it finishes. The errno of the
-    first failing task, if any, is kept for the job's result.
+    Each task calls task_done(success, start_time, finish_time) when it
+    finishes. The errno of the first failing task, if any, is kept for the
+    job's result.
     """
 
     __slots__ = (
@@ -48,7 +50,8 @@ class JobState(Generic[_JobIdT]):
         "_completed",
         "_success",
         "_error_errno",
-        "_transfer_time",
+        "_start_time",
+        "_finish_time",
         "_lock",
     )
 
@@ -58,32 +61,46 @@ class JobState(Generic[_JobIdT]):
         self._completed = 0
         self._success = True
         self._error_errno: int | None = None
-        self._transfer_time = 0.0
+        self._start_time = inf
+        self._finish_time = -inf
         self._lock = threading.Lock()
 
     @property
     def job_id(self) -> _JobIdT:
         return self._job_id
 
+    def _is_job_completed(self) -> bool:
+        return self._completed == self._n_tasks
+
     def task_done(
-        self, success: bool, transfer_time: float, error_errno: int | None = None
-    ) -> tuple[bool, bool, float, int | None]:
-        """Returns if job completed, success flag, total transfer time and the
-        errno of the first failed task (None if none failed).
-        """
+        self,
+        success: bool,
+        start_time: float,
+        finish_time: float,
+        error_errno: int | None = None,
+    ) -> bool:
+        """Returns if job completed. `error_errno` is the failed task's errno
+        (UNKNOWN_ERRNO if it had none); only the first failure's is kept."""
+        assert finish_time >= start_time
         with self._lock:
             self._completed += 1
-            self._transfer_time += transfer_time
-            if not success:
-                if self._success:
-                    self._error_errno = error_errno
-                self._success = False
-            return (
-                self._completed == self._n_tasks,
-                self._success,
-                self._transfer_time,
-                self._error_errno,
-            )
+            if not success and self._success:
+                self._error_errno = error_errno
+            self._success = self._success and success
+            self._start_time = min(self._start_time, start_time)
+            self._finish_time = max(self._finish_time, finish_time)
+            return self._is_job_completed()
+
+    def as_finished_job(self) -> FinishedJob[_JobIdT]:
+        assert self._is_job_completed()
+        transfer_time = self._finish_time - self._start_time
+        return FinishedJob(
+            self.job_id,
+            self._success,
+            transfer_time,
+            self._finish_time,
+            self._error_errno,
+        )
 
 
 class DualQueueThreadPool(Generic[_JobIdT]):
@@ -207,35 +224,27 @@ class DualQueueThreadPool(Generic[_JobIdT]):
             try:
                 start_time = time.monotonic()
                 task()
-                transfer_time = time.monotonic() - start_time
-                job_finished, success, total_time, error_errno = state.task_done(
-                    True, transfer_time
-                )
+                task_success = True
+                task_errno = None
+                finish_time = time.monotonic()
             except Exception as exc:
-                transfer_time = time.monotonic() - start_time
+                task_success = False
+                finish_time = time.monotonic()
                 logger.error(
                     "Job %s block I/O failed: %s",
                     state.job_id,
                     exc,
                 )
-                job_finished, success, total_time, error_errno = state.task_done(
-                    False,
-                    transfer_time,
+                task_errno = (
                     exc.errno
                     if isinstance(exc, OSError) and exc.errno is not None
-                    else UNKNOWN_ERRNO,
+                    else UNKNOWN_ERRNO
                 )
 
-            if job_finished:
-                finished = FinishedJob(
-                    state.job_id,
-                    success,
-                    total_time,
-                    start_time + transfer_time,
-                    error_errno,
-                )
+            if state.task_done(task_success, start_time, finish_time, task_errno):
+                finished_job = state.as_finished_job()
                 with self._condition:
-                    self._finished_q.append(finished)
+                    self._finished_q.append(finished_job)
                     self._inflight_jobs -= 1
                     if self._inflight_jobs == 0:
                         self._idle.notify_all()
