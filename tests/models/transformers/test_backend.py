@@ -10,6 +10,7 @@ from collections import Counter
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -25,6 +26,7 @@ from transformers import (
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.utils.generic import is_flash_attention_requested
 
 from vllm.config import (
     ModelConfig,
@@ -56,8 +58,14 @@ from vllm.model_executor.models.transformers.causal import (
     stub_base_model,
     to_output_head,
 )
-from vllm.model_executor.models.transformers.fusers import AttentionFuser
-from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
+from vllm.model_executor.models.transformers.fusers import (
+    AttentionFuser,
+    MMEncoderAttentionFuser,
+)
+from vllm.model_executor.models.transformers.fusers.attention import (
+    VLLM_ATTN_IMPL,
+    VLLM_MM_ENCODER_ATTN_IMPL,
+)
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -330,6 +338,13 @@ def test_infer_dynamic_arg_dims():
     dynamic = ("pixel_values", "position_ids", "mask")
     assert infer_dynamic_arg_dims(Encoder) == dict.fromkeys(dynamic, 0)
     assert infer_dynamic_arg_dims(Encoder, dim=1) == dict.fromkeys(dynamic, 1)
+
+
+def test_mm_encoder_attn_impl_flash():
+    """Transformers only takes the `cu_seqlens` branch if it thinks flash is used."""
+    assert is_flash_attention_requested(
+        requested_attention_implementation=VLLM_MM_ENCODER_ATTN_IMPL
+    )
 
 
 def test_hybrid_attention(vllm_runner: type[VllmRunner]) -> None:
@@ -863,6 +878,19 @@ def test_missing_encoders_are_skipped():
     assert MarkingStub()._find_encoder_classes(Model()) == {"image": nn.Identity}
 
 
+def test_remote_code_attention_is_left_as_is():
+    """Remote code attention which requires `cu_seqlens` may not follow the in-tree
+    pattern (e.g. have no `config`), so it keeps its own implementation."""
+
+    class RemoteAttention(nn.Module):
+        num_heads, head_dim = 2, 8
+
+        def forward(self, hidden_states, cu_seqlens):
+            return hidden_states
+
+    assert MMEncoderAttentionFuser.match(None, RemoteAttention()) is None
+
+
 NUM_LAYERS = 4
 
 
@@ -967,6 +995,27 @@ def test_attention_dispatch_is_required():
         match="Layer 0 does not dispatch through the Transformers attention interface",
     ):
         Base._create_attention_instances(model)
+
+
+@pytest.mark.parametrize(
+    ("layer_type", "limit"),
+    [("indexed_attention", 32), ("chunked_attention", 64), ("hybrid", 0)],
+)
+def test_unsupported_layer_type_is_rejected(layer_type: str, limit: int, caplog_vllm):
+    """Such a layer is only accepted up to the length where it equals full attention."""
+    model = MagicMock(attention_fusers={0: ("self_attn", MagicMock())})
+    model._pp_indices.return_value = (0, 1)
+    model.text_config = SimpleNamespace(
+        layer_types=[layer_type], index_topk=32, attention_chunk_size=64
+    )
+    model.model_config.max_model_len = limit
+    Base._create_attention_instances(model)
+
+    model.model_config.max_model_len += 1
+    hint = f"--max-model-len {limit}" if limit else "support.$"
+    with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`.*{hint}"):
+        Base._create_attention_instances(model)
+    assert f"`{layer_type}` layers as full attention" in caplog_vllm.text
 
 
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)
@@ -1189,6 +1238,8 @@ def test_output_head_calling_base_model_submodule():
 @pytest.mark.parametrize(
     ("model_type", "arch", "overrides"),
     [
+        # A plain head with a bias registered during checkpoint loading
+        ("phi", "PhiForCausalLM", {}),
         # A kept head whose checkpoint names its output embeddings `decoder`
         ("modernbert-decoder", "ModernBertDecoderForCausalLM", {}),
         # The checkpoint only holds `lm_head.bias`, the source of a tie to `decoder`
@@ -1225,6 +1276,11 @@ def test_output_head_loads_checkpoint(model_type, arch, overrides, tmp_path, tp_
     with torch.no_grad():
         logits = vllm_model.compute_logits(hidden_states.to(device))
     torch.testing.assert_close(logits.cpu(), expected)
+    if model_type == "phi":
+        top = vllm_model.get_top_tokens(hidden_states.to(device))
+        torch.testing.assert_close(top.cpu(), expected.argmax(-1))
+    else:
+        assert not hasattr(vllm_model, "get_top_tokens")
 
 
 # The smallest sizes the fused MoE kernels accept
@@ -1362,6 +1418,16 @@ def test_mtp_draft_for_multimodal_model(tmp_path, tp_init):
     with set_current_vllm_config(vllm_config):
         model = model_loader.get_model(vllm_config=vllm_config, model_config=draft)
     assert len(model.model.layers) == num_mtp_layers
+    with torch.no_grad():
+        # The proposer normally shares the target's LM head with the draft.
+        head = model.lm_head.weight
+        head.normal_()
+        hidden_states = torch.randn(
+            2, head.shape[1], dtype=head.dtype, device=head.device
+        )
+        logits = model.compute_logits(hidden_states, spec_step_idx=1)
+        top = model.get_top_tokens(hidden_states, spec_step_idx=1)
+    torch.testing.assert_close(top, logits.argmax(-1))
 
 
 @pytest.mark.parametrize(
