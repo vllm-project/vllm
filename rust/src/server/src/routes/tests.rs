@@ -6108,12 +6108,23 @@ async fn system_fingerprint_is_reported_on_the_last_message_like_python() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn chat_return_prompt_text_reports_the_rendered_prompt() {
-    for stream in [false, true] {
-        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
-            Arc::new(FakeChatBackend::new()),
-            |_| {},
-        )
-        .await;
+    for (stream, renders_token_ids) in itertools::iproduct!([false, true], [false, true]) {
+        let (backend, expected) = if renders_token_ids {
+            let renderer = vllm_chat::KimiK3ChatRenderer::new(
+                Arc::new(fake_chat_tokenizer()),
+                [("thinking".to_string(), json!(false))].into(),
+                vllm_chat::KimiK3Variant::K3,
+            );
+            (
+                FakeChatBackend::with_chat_renderer(Arc::new(renderer)),
+                "<|open|>message role=\"user\"<|sep|>hello<|close|>message<|sep|><|end_of_msg|>\
+                 <|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>",
+            )
+        } else {
+            (FakeChatBackend::new(), "user: hello\nassistant:")
+        };
+        let (mut app, engine_task) =
+            test_app_with_backend_and_engine_request_check(Arc::new(backend), |_| {}).await;
         let response = app
             .call(
                 Request::builder()
@@ -6150,8 +6161,8 @@ async fn chat_return_prompt_text_reports_the_rendered_prompt() {
         let (first, rest) = prompt_texts.split_first().expect("response");
         assert_eq!(
             first,
-            &Some(json!("user: hello\nassistant:")),
-            "stream={stream}"
+            &Some(json!(expected)),
+            "stream={stream} renders_token_ids={renders_token_ids}"
         );
         assert!(
             rest.iter().all(Option::is_none),
