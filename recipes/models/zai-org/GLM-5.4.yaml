@@ -70,15 +70,15 @@ features:
               - '{"method":"mtp","num_speculative_tokens":3,"use_local_argmax_reduction":false}'
       dflash:
         label: "DFlash2"
-        description: "External DFlash2 drafter (Inferact/GLM-5.4-DFlash2-NVFP4) with 5 draft tokens, replicated on every TP rank. Drafts are sampled and verified with lossless block verification."
+        description: "External DFlash2 drafter (Inferact/GLM-5.4-DFlash2) with 5 draft tokens, replicated on every TP rank. Drafts are sampled and verified with lossless block verification."
         args:
           - "--speculative-config"
-          - '{"method":"dflash","model":"Inferact/GLM-5.4-DFlash2-NVFP4","num_speculative_tokens":5,"draft_tensor_parallel_size":1,"attention_backend":"FLASH_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+          - '{"method":"dflash","model":"Inferact/GLM-5.4-DFlash2","num_speculative_tokens":5,"draft_tensor_parallel_size":1,"attention_backend":"FLASH_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
         hardware_overrides:
           amd:
             args:
               - "--speculative-config"
-              - '{"method":"dflash","model":"Inferact/GLM-5.4-DFlash2-NVFP4","num_speculative_tokens":7,"draft_tensor_parallel_size":1,"attention_backend":"TRITON_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+              - '{"method":"dflash","model":"Inferact/GLM-5.4-DFlash2","num_speculative_tokens":7,"draft_tensor_parallel_size":1,"attention_backend":"TRITON_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
   text_only:
     description: "Skip the vision encoder for text-only workloads; frees its memory for KV cache."
     args:
