@@ -40,16 +40,17 @@ class LRUCachePolicy(CachePolicy):
     Each evictable chunk is indexed exactly once, under its current retention
     class and rank. Updates avoid full rebuilds of the eviction order.
 
-    Optionally supports "touch keep-alive": when touch() is called for a
-    chunk that is already resident (a real hit), the chunk is pinned against
-    eviction for `touch_keepalive_s` seconds. This protects an idle but
-    recently-hit prefix from being evicted solely because other requests
-    keep re-ranking their own histories above it. The total number of pins
-    is capped at `touch_keepalive_max_fraction` of the cache capacity
-    (oldest pins released first), and eviction never stalls: when fewer
-    than the requested number of unpinned victims exist, evict() falls
-    back to the plain order. Rank refresh (move-to-MRU on touch) is
-    unchanged by this feature.
+    Optionally supports "touch keep-alive": when the manager reports a
+    load of a chunk that is already resident (a real hit), the chunk is
+    pinned against eviction for `touch_keepalive_s` seconds. This protects
+    an idle but recently-hit prefix from being evicted solely because other
+    requests keep re-ranking their own histories above it. The total number
+    of pins is capped at `touch_keepalive_max_fraction` of the cache
+    capacity (oldest pins released first), and eviction never stalls: when
+    fewer than the requested number of unpinned victims exist, evict()
+    falls back to the plain order. Recency accounting is unchanged by this
+    feature: a hit's recency is recorded by on_request_access and
+    on_request_finished, with or without keep-alive.
     """
 
     def __init__(
@@ -157,22 +158,23 @@ class LRUCachePolicy(CachePolicy):
 
     @override
     def touch(self, keys: Iterable[OffloadKey]) -> None:
-        """Observe a policy-level hit on resident keys.
+        """Observe a hit on resident keys: (re)arm their keep-alive pins.
 
-        With keep-alive enabled, a real hit on an already-resident chunk
-        (re)arms its keep-alive pin; re-pinning refreshes the expiry and
-        moves the pin to the newest position (released last under the cap).
-        The rank refresh below is unchanged by the keep-alive feature.
+        Called by the manager when a request loads chunks that are already
+        resident. With keep-alive enabled, re-pinning refreshes the expiry
+        and moves the pin to the newest position (released last under the
+        cap). With keep-alive disabled this is a no-op. Recency is not
+        changed here; the manager records a hit's recency through
+        on_request_access / on_request_finished either way.
         """
-        keys = list(keys)
-        if self._touch_keepalive_s is not None:
-            now = _now()
-            for key in reversed(keys):
-                if key in self.chunks:
-                    self._pins[key] = now + self._touch_keepalive_s
-                    self._pins.move_to_end(key)
-            self._enforce_pin_cap(now)
-        self._update_recency(reversed(keys))
+        if self._touch_keepalive_s is None:
+            return
+        now = _now()
+        for key in reversed(list(keys)):
+            if key in self.chunks:
+                self._pins[key] = now + self._touch_keepalive_s
+                self._pins.move_to_end(key)
+        self._enforce_pin_cap(now)
 
     @override
     def on_request_access(

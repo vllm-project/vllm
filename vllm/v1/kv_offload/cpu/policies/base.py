@@ -94,11 +94,12 @@ class CachePolicy(ABC):
         return
 
     def touch(self, keys: Iterable[OffloadKey]) -> None:
-        """Observe a policy-level hit on already-resident keys.
+        """Observe a hit on already-resident keys.
 
-        Optional hook: an overriding policy may keep the hit keys resident
-        for a grace period (touch keep-alive). Policies that do not
-        implement it ignore the observation.
+        Called by the manager when a request loads chunks that are already
+        resident. Optional hook: an overriding policy may keep the hit
+        keys resident for a grace period (touch keep-alive). Policies that
+        do not implement it ignore the observation.
         """
         return
 

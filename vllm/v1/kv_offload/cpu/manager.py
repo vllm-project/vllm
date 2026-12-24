@@ -162,7 +162,8 @@ class CPUOffloadingManager(OffloadingManager):
     def num_pinned_blocks(self) -> int:
         """Number of chunks currently protected by a touch keep-alive pin.
 
-        Only meaningful for the LRU policy; other policies report 0.
+        Armed by the load path when a request hits resident chunks. Only
+        meaningful for the LRU policy with keep-alive enabled; otherwise 0.
         """
         return getattr(self._policy, "num_pinned", 0)
 
@@ -470,22 +471,15 @@ class CPUOffloadingManager(OffloadingManager):
             self._record_request_cache_access(
                 keys, positions, req_context, reused_keys=keys
             )
+            # A real hit on resident chunks. A policy with touch keep-alive
+            # pins them against eviction for a while; the others ignore it.
+            self._policy.touch(keys)
         return self._get_load_store_spec(keys, chunks)
 
     def complete_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
         self._drop_refs(keys)
-
-    def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
-        """Observe a hit on already-resident keys.
-
-        With touch keep-alive enabled (LRU only), resident keys are pinned
-        against eviction for touch_keepalive_s seconds; the policy's rank
-        refresh is applied regardless, exactly as without the feature.
-        """
-        del req_context
-        self._policy.touch(keys)
 
     def _drop_refs(self, keys: Iterable[OffloadKey]) -> None:
         """Drop one reference per chunk; a chunk left with none is evictable,

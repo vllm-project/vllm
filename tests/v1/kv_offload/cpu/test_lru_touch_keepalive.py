@@ -15,9 +15,10 @@ CPUOffloadingManager / LRUCachePolicy code is still exercised.
 Semantics under test:
   - With touch_keepalive_s unset/0 (default), behavior is bit-for-bit the
     current LRU behavior.
-  - With touch_keepalive_s > 0, manager.touch() on an already-resident
-    chunk (a real hit) pins the chunk against eviction for that many
-    seconds.
+  - With touch_keepalive_s > 0, a request that loads chunks already
+    resident in the CPU tier (a real hit, through prepare_load) pins them
+    against eviction for that many seconds. Nothing else pins: a store
+    does not, and the manager has no public touch() to call by hand.
   - Total pins are capped at touch_keepalive_max_fraction * cache_capacity;
     the oldest pins are released first.
   - Eviction never stalls: when fewer than n unpinned victims exist, plain
@@ -162,22 +163,34 @@ def _store(manager: CPUOffloadingManager, int_hashes, ctx) -> list:
     return out.evicted_keys
 
 
+def _hit(manager: CPUOffloadingManager, int_hashes) -> None:
+    """One in-flight request re-reads resident chunks the way a served
+    request does: lookup, prepare_load, complete_load. No touch call."""
+    ctx = _fresh_ctx()
+    keys = to_keys(int_hashes)
+    assert all(manager.lookup(key, ctx) == LookupResult.HIT for key in keys)
+    manager.prepare_load(keys, [0] * len(keys), ctx)
+    manager.complete_load(keys, ctx)
+
+
 # ---------------------------------------------------------------------------
 # 1. Default (off): behavior identical to plain LRU
 # ---------------------------------------------------------------------------
 
 
-def test_default_off_policy_eviction_order_unchanged():
-    """No keep-alive configured: plain-LRU eviction order, zero pins."""
+def test_default_off_policy_touch_is_a_noop():
+    """No keep-alive configured: touch pins nothing and re-ranks nothing."""
     with fake_clock():
         policy = LRUCachePolicy(cache_capacity=100)
         assert policy._touch_keepalive_s is None
         assert policy.num_pinned == 0
         _insert(policy, [1, 2, 3, 4])
-        policy.touch(to_keys([1]))  # makes 2 the LRU victim
+        ranks_before = dict(policy._ranks)
+        policy.touch(to_keys([3, 1]))
         assert policy.num_pinned == 0
+        assert policy._ranks == ranks_before
         victims = policy.evict(1, set())
-        assert victims is not None and to_keys([2]) == [v[0] for v in victims]
+        assert victims is not None and to_keys([1]) == [v[0] for v in victims]
 
         # explicit "off" values behave the same
         for off_value in (None, 0.0):
@@ -187,7 +200,7 @@ def test_default_off_policy_eviction_order_unchanged():
             assert policy.num_pinned == 0
             victims = policy.evict(2, set())
             assert victims is not None
-            assert to_keys([2, 3]) == [v[0] for v in victims]
+            assert to_keys([1, 2]) == [v[0] for v in victims]
 
 
 def test_default_off_manager_eviction_order_unchanged():
@@ -197,7 +210,7 @@ def test_default_off_manager_eviction_order_unchanged():
 
     assert _store(manager, [1, 2], ctx) == []
 
-    manager.touch(to_keys([2]), ctx)  # rank refresh only, no pins
+    _hit(manager, [2])  # a hit; no pins
     assert manager.num_pinned_blocks == 0
 
     assert _store(manager, [3, 4, 5], ctx) == to_keys([1])  # evicts LRU chunk 1
@@ -205,9 +218,8 @@ def test_default_off_manager_eviction_order_unchanged():
     assert manager.lookup(to_key(2), ctx) == LookupResult.HIT
     assert manager.lookup(to_key(3), ctx) == LookupResult.HIT
 
-    # a pinned-equivalent scenario without pins: re-touch does not
-    # protect chunk 3 from eviction
-    manager.touch(to_keys([2]), ctx)
+    # re-hitting chunk 2 does not protect chunk 3 from eviction
+    _hit(manager, [2])
     assert _store(manager, [4, 5, 6], ctx) == to_keys([3])  # plain LRU victim
 
 
@@ -221,11 +233,11 @@ def _run_borrower_workload(keepalive_s, keepalive_max_fraction, post_hit_churn):
     """Synthetic agent-like workload against a fixed-capacity CPU tier.
 
     Tier: capacity 1000 chunks. Two background borrowers each hold a
-    275-chunk history and repeatedly (a) hit their own history via
-    manager.touch (the production hit path also does lookup /
-    prepare_load / complete_load, done here for the probe) and (b) store
-    one fresh chunk per iteration. A 25-chunk probe prefix is stored, then
-    hit exactly once, then left idle while the borrowers keep churning.
+    275-chunk history and repeatedly (a) hit their own history through
+    the production load path (lookup / prepare_load / complete_load,
+    no touch call) and (b) store one fresh chunk per iteration. A 25-chunk
+    probe prefix is stored, then hit exactly once, then left idle while the
+    borrowers keep churning.
 
     Layout (tier full at probe-hit time, 225 gap stores fill the last free
     space): filler 175 | probe 25 | gap 225 | borrowers 550. With keep-alive
@@ -271,23 +283,19 @@ def _run_borrower_workload(keepalive_s, keepalive_max_fraction, post_hit_churn):
         # borrowers hit their own history + store new chunks (gap phase,
         # fills the remaining 225 free chunks; no eviction yet)
         for _ in range(225):
-            manager.touch(to_keys(borrower1), ctx)
-            manager.touch(to_keys(borrower2), ctx)
+            _hit(manager, borrower1)
+            _hit(manager, borrower2)
             store([next(churn_counter)])
             clock.advance(1.0)
         assert manager.lookup(to_key(probe[0]), ctx) == LookupResult.HIT
 
-        # probe hit exactly once, through the production hit path
-        assert all(manager.lookup(to_key(i), ctx) == LookupResult.HIT for i in probe)
-        probe_keys = to_keys(probe)
-        manager.prepare_load(probe_keys, [0] * len(probe_keys), ctx)
-        manager.complete_load(probe_keys, ctx)
-        manager.touch(probe_keys, ctx)
+        # probe hit exactly once, through the production load path
+        _hit(manager, probe)
 
         # post-hit churn
         for i in range(post_hit_churn):
-            manager.touch(to_keys(borrower1), ctx)
-            manager.touch(to_keys(borrower2), ctx)
+            _hit(manager, borrower1)
+            _hit(manager, borrower2)
             evicted = store([next(churn_counter)])
             clock.advance(1.0)
             if first_probe_eviction_at is None and probe_set & set(evicted):
@@ -337,8 +345,8 @@ def test_keepalive_on_pin_expiry_ends_protection():
     with fake_clock() as clock:
         clock.now = 2225.0  # resume the workload's clock (hit at 1225, +1000)
         for _ in range(300):
-            manager.touch(to_keys(range(1, 276)), ctx)
-            manager.touch(to_keys(range(1000, 1275)), ctx)
+            _hit(manager, range(1, 276))
+            _hit(manager, range(1000, 1275))
             _store(manager, [next(counter)], ctx)
             clock.advance(1.0)
     assert all(manager.lookup(to_key(i), ctx) == LookupResult.MISS for i in probe)
@@ -373,8 +381,8 @@ def test_pin_cap_never_exceeded_and_oldest_released_first():
         # released pins are evictable again; pinned ones are skipped
         victims = policy.evict(15, set())
         assert victims is not None
-        assert [v[0] for v in victims] == to_keys(range(24, 9, -1))  # k24..k10
-        assert policy.num_pinned == 25  # k9..k0 and k25..k39 still pinned
+        assert [v[0] for v in victims] == to_keys(range(10, 25))  # k10..k24
+        assert policy.num_pinned == 25  # k0..k9 and k25..k39 still pinned
         for h in list(range(10)) + list(range(25, 40)):
             assert policy.get(to_key(h)) is not None
         for h in range(10, 25):
@@ -413,12 +421,12 @@ def test_all_pinned_fallback_at_policy_level():
         assert policy.num_pinned == 2
 
         # 7 victims requested, only 6 unpinned evictable -> plain-order
-        # fallback returns 7 victims including pinned chunk 7. (touch()
-        # iterates keys in reverse, so chunk 6 sits above chunk 7.)
+        # fallback returns 7 victims including pinned chunk 6 (the older
+        # one: touch does not re-rank, so plain order is insertion order)
         victims = policy.evict(7, set())
         assert victims is not None
-        assert [v[0] for v in victims] == to_keys([0, 1, 2, 3, 4, 5, 7])
-        assert policy.num_pinned == 1  # only chunk 6's pin remains
+        assert [v[0] for v in victims] == to_keys([0, 1, 2, 3, 4, 5, 6])
+        assert policy.num_pinned == 1  # only chunk 7's pin remains
 
 
 def test_all_pinned_fallback_at_manager_level():
@@ -430,7 +438,7 @@ def test_all_pinned_fallback_at_manager_level():
         ctx = _EMPTY_REQ_CTX
 
         assert _store(manager, range(8), ctx) == []
-        manager.touch(to_keys([6, 7]), ctx)
+        _hit(manager, [6, 7])
         assert manager.num_pinned_blocks == 2
 
         # 7 new chunks with 2 free: 5 evictions, all from unpinned chunks
@@ -440,8 +448,9 @@ def test_all_pinned_fallback_at_manager_level():
         assert manager.lookup(to_key(6), ctx) == LookupResult.HIT
         assert manager.lookup(to_key(7), ctx) == LookupResult.HIT
 
-        # 9 new chunks: needs 9 evictions but only 8 chunks are unpinned
-        # -> fallback evicts in plain order, including the pinned chunks
+        # 9 new chunks with none free: 9 evictions but only 8 resident
+        # chunks are unpinned -> fallback evicts in plain order, including
+        # the pinned chunks
         evicted = _store(manager, range(200, 209), ctx)
         assert to_key(6) in evicted
         assert to_key(7) in evicted
@@ -463,9 +472,8 @@ def test_expired_pin_no_longer_protects():
         clock.advance(11.0)
         victims = policy.evict(1, set())
         assert victims is not None
-        # LRU order after the reversed touch: the last key in the touch
-        # list (k4) is the oldest chunk
-        assert [v[0] for v in victims] == to_keys([4])
+        # touch does not re-rank: k0 is still the LRU chunk
+        assert [v[0] for v in victims] == to_keys([0])
         assert policy.num_pinned == 0  # expired pins pruned
 
 
@@ -482,16 +490,17 @@ def test_remove_and_clear_drop_pins():
         assert len(policy.chunks) == 0
 
 
-def test_manager_wiring_and_validation():
+def test_load_path_hit_pins_and_config_validation():
     with fake_clock() as clock:
         manager = CPUOffloadingManager(
             num_chunks=10, cache_policy="lru", touch_keepalive_s=5.0
         )
         _store(manager, [1, 2], _EMPTY_REQ_CTX)
-        manager.touch(to_keys([1]), _EMPTY_REQ_CTX)
+        assert manager.num_pinned_blocks == 0  # a store pins nothing
+        _hit(manager, [1])  # a load of a resident chunk arms its pin
         assert manager.num_pinned_blocks == 1
         clock.advance(6.0)
-        manager.touch(to_keys([2]), _EMPTY_REQ_CTX)  # prunes expired pin
+        _hit(manager, [2])  # prunes the expired pin, arms chunk 2's
         assert manager.num_pinned_blocks == 1
 
         # pin budget defaults to max_fraction * capacity
@@ -514,7 +523,7 @@ def test_manager_wiring_and_validation():
             num_chunks=10, cache_policy="lru", touch_keepalive_s=off
         )
         _store(manager, [1], _EMPTY_REQ_CTX)
-        manager.touch(to_keys([1]), _EMPTY_REQ_CTX)
+        _hit(manager, [1])
         assert manager.num_pinned_blocks == 0
 
     # keep-alive is LRU-only
@@ -536,7 +545,7 @@ def test_reset_cache_drops_pins():
             num_chunks=10, cache_policy="lru", touch_keepalive_s=5.0
         )
         _store(manager, [1, 2], _EMPTY_REQ_CTX)
-        manager.touch(to_keys([1, 2]), _EMPTY_REQ_CTX)
+        _hit(manager, [1, 2])
         assert manager.num_pinned_blocks == 2
         manager.reset_cache()
         assert manager.num_pinned_blocks == 0
