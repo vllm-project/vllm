@@ -855,6 +855,7 @@ def test_engine_core_checks_and_salts_object_requests(
         ),
         lora_config=None,
         watermark_config=None,
+        diffusion_config=None,
     )
     core.mm_receiver_cache = None
     core.request_block_hasher = get_request_block_hasher(_BLOCK, sha256)

@@ -40,6 +40,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -593,10 +594,8 @@ class BasilDecodeStates:
         self.block[slots] = block
         self.end[slots] = end
         self.canvas[slots] = self.start_tokens(slots, block)
-        self.frozen[slots] = False
-        self.is_commit[slots] = False
-        self.num_guessed[slots] = 0
-        self.loophole[slots] = 0
+        for state in (self.frozen, self.is_commit, self.num_guessed, self.loophole):
+            state.index_fill_(0, slots, 0)
         return slots
 
 
@@ -806,6 +805,10 @@ def block_ranges(
 
 _NO_PENALTIES_STATE = SimpleNamespace(output_bin_counts=None)
 
+# Rows projected to the vocabulary at once. The logits of a large batch take GiBs
+# and change size with it, which fragments the memory left beside the KV cache.
+_MAX_LOGITS_ROWS = 2048
+
 
 class BasilSampler:
     """Freezes the most likely open canvas position each denoising pass, as
@@ -907,9 +910,18 @@ class BasilSampler:
             index = starts[:, None] + torch.arange(width, device=device)
             latents = latents[index.clamp_max(latents.shape[0] - 1).flatten()]
         latents = latents.view(len(rows_np), states.num_canvases, cl, -1)
-        sigma = states.sigma_table[states.canvas_step[slots]].repeat_interleave(cl, 1)
-        logits = self.compute_logits(latents.flatten(0, 2), sigma.flatten())
-        self._advance(logits, latents, rows, slots, num_logits, sampled, num_sampled)
+        num_chunks = cdiv(len(rows_np) * width, _MAX_LOGITS_ROWS)
+        batch = (latents, rows, slots, num_logits)
+        for latents, rows, slots, num_logits in zip(
+            *(t.tensor_split(num_chunks) for t in batch)
+        ):
+            step = states.canvas_step[slots]
+            sigma = states.sigma_table[step].repeat_interleave(cl, 1)
+            logits = self.compute_logits(latents.flatten(0, 2), sigma.flatten())
+            self._advance(
+                logits, latents, rows, slots, num_logits, sampled, num_sampled
+            )
+            del logits  # Before the next chunk's are allocated.
         return sampled, num_sampled
 
     @torch.compile(dynamic=True)
@@ -993,8 +1005,11 @@ class BasilSampler:
         states.publish(slots, self.draft_tokens)
 
     def profile_run(self, hidden_states: torch.Tensor) -> None:
-        """Run a denoising pass over every slot to profile its peak memory."""
+        """Run a denoising pass over every slot to profile its peak memory, then
+        one over a few: torch.compile ties a batch size to any equal dimension,
+        and 3 equals none, so this compiles `_advance` for every size."""
         max_num_reqs = self.states.canvas.shape[0]
         width = self.states.num_canvases * self.states.canvas_length
         latents = hidden_states.new_zeros(max_num_reqs * width, hidden_states.shape[-1])
-        self.step(latents, np.arange(max_num_reqs), np.full(max_num_reqs, width))
+        for n in (max_num_reqs, min(3, max_num_reqs)):
+            self.step(latents[: n * width], np.arange(n), np.full(n, width))

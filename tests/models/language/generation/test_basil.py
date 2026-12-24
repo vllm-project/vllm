@@ -146,6 +146,46 @@ def test_stepwise_sampler_freezes_one_token_per_pass(
     assert torch.equal(draft_tokens[1], states.canvas[1])
 
 
+def test_large_batches_project_few_rows_at_once(eager_sampler):
+    """A pass over many requests projects at most 2048 rows to the vocabulary
+    at once, whose logits fit beside a KV cache that fills the GPU, and
+    advances each request as it does alone."""
+    cl, dim, num_reqs = 32, 16, 129
+    config = BasilConfig(vocab_size=dim, dim=dim, block_size=cl)
+    latents = torch.randn(num_reqs, cl, dim, generator=torch.Generator().manual_seed(0))
+    num_rows = []
+
+    def compute_logits(latents, sigma):
+        num_rows.append(latents.shape[0])
+        return latents + sigma[:, None]
+
+    def decode(batches):
+        states = BasilDecodeStates(
+            num_reqs, config, 1, 64, torch.float32, torch.device("cpu")
+        )
+        draft_tokens = torch.zeros(num_reqs, cl, dtype=torch.int64)
+        norm = nn.LayerNorm(dim, bias=False)
+        sampler = BasilSampler(compute_logits, norm, states, draft_tokens)
+        slots = np.arange(num_reqs)
+        for slot in slots:
+            states.noise.add_request(slot, int(slot), [int(slot)], 0)
+        states.noise.add_seeds(slots)
+        sampler.step(torch.empty(0, dim), slots, np.zeros(num_reqs))
+        for _ in range(2):
+            for batch in batches:
+                sampler.step(
+                    latents[batch].flatten(0, 1), batch, np.full(len(batch), cl)
+                )
+        return draft_tokens, states.loophole
+
+    tokens, loophole = decode([np.arange(num_reqs)])
+    assert sum(num_rows) == 2 * num_reqs * cl
+    assert max(num_rows) <= 2048
+    alone_tokens, alone_loophole = decode(np.arange(num_reqs)[:, None])
+    assert torch.equal(tokens, alone_tokens)
+    assert torch.equal(loophole, alone_loophole)
+
+
 def test_seeded_noise_follows_the_request_not_the_batch(eager_sampler):
     """A request's starting tokens and loop noise come from its seed and
     prompt, whatever slot it takes and whatever else decodes beside it;
