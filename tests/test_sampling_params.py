@@ -90,6 +90,12 @@ def test_spec_decode_accepts_min_p_and_logit_bias(kwargs: dict):
     params.verify(MockModelConfig(), object(), None, None)
 
 
+@pytest.mark.parametrize("top_k", ["bad", None, 1.5])
+def test_top_k_rejects_non_integers(top_k):
+    with pytest.raises(VLLMValidationError, match="top_k must be an integer"):
+        SamplingParams(top_k=top_k)
+
+
 @pytest.mark.parametrize("stop", ["END", ["END", "STOP"]])
 def test_stop_strings_require_tokenizer(stop):
     with pytest.raises(VLLMValidationError, match="stop strings require") as exc:
