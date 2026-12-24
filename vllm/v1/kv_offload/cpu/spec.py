@@ -229,7 +229,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         parallel = config.parallel
         cpu_bytes = int(config.extra_config.get("cpu_bytes_to_use") or 0)
         if (
-            not runtime.capabilities.replicated_shared_region
+            runtime.capabilities.shared_region
             or not config.replicated_layout
             # The topology and the limits below are this node's.
             or parallel.local_world_size < parallel.world_size

@@ -40,10 +40,14 @@ def _kfd_system_mem_limit() -> int | None:
 
 
 def _socket_cpus(numa_node: int) -> frozenset[int]:
-    """The CPUs of the socket that holds a NUMA node, which can hold several."""
-    node = Path(f"/sys/devices/system/node/node{numa_node}")
-    cpu_list = next(node.glob("cpu[0-9]*/topology/package_cpus_list")).read_text()
-    bounds = (part.partition("-") for part in cpu_list.strip().split(","))
+    """The CPUs of the socket that holds a NUMA node, which can hold several.
+    Single-socket hosts can report node -1."""
+    root = f"node/node{numa_node}" if numa_node >= 0 else "cpu"
+    files = Path(f"/sys/devices/system/{root}").glob(
+        "cpu[0-9]*/topology/package_cpus_list"
+    )
+    (cpu_list,) = {file.read_text().strip() for file in files}
+    bounds = (part.partition("-") for part in cpu_list.split(","))
     return frozenset(
         cpu for lo, _, hi in bounds for cpu in range(int(lo), int(hi or lo) + 1)
     )
@@ -53,7 +57,7 @@ class RocmRuntime(CudaRuntime):
     """Platform services for ROCm GPUs."""
 
     # Deferred host setup, the only caller of capture relaxation, is off.
-    capabilities = RuntimeCapabilities(cpu_offload=True, replicated_shared_region=True)
+    capabilities = RuntimeCapabilities(cpu_offload=True)
 
     def host_registration_budget(self, num_workers: int) -> int | None:
         # amdkfd charges every registration, per process, against one node-wide
@@ -69,7 +73,7 @@ class RocmRuntime(CudaRuntime):
             return None
         try:
             return [_socket_cpus(node) for node in nodes]
-        except (OSError, StopIteration):
+        except (OSError, ValueError):
             return None
 
     def _select_copy_fn(

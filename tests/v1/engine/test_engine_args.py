@@ -588,6 +588,7 @@ def test_lmcache_mp_connector_without_hook_uses_legacy_ipc(
 def _nixl_config_for_extensible_kv_cache(
     monkeypatch, *, rocm, requested, imex_channel, transfer=None, xpu=False
 ):
+
     import vllm.platforms
 
     if transfer is None:

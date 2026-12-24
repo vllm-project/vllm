@@ -24,10 +24,6 @@ class RuntimeCapabilities:
     cpu_offload: bool = False
     # Whether the worker may use the shared mmap region for host memory.
     shared_region: bool = False
-    # Whether replicated KV may use that region when it fits
-    # `DeviceRuntime.host_registration_budget`; for platforms without
-    # `shared_region`.
-    replicated_shared_region: bool = False
     # Whether host setup may be deferred and run while the engine serves.
     async_init: bool = False
 
@@ -68,6 +64,7 @@ class DeviceRuntime(ABC):
         return None
 
     def device_socket_cpus(self) -> list[frozenset[int]] | None:
-        """The CPUs of the socket each visible device is attached to, or None
-        when unknown."""
+        """The CPUs of the socket each visible device is attached to, to share
+        replicated KV per socket on a platform without `shared_region`. None when
+        unknown."""
         return None

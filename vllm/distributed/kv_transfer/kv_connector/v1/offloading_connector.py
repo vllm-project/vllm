@@ -273,6 +273,9 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def plan_shared_host_kv_groups(
         cls, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
     ) -> tuple[int, ...] | None:
+        if vllm_config.parallel_config.assigned_physical_gpu_ids is not None:
+            # Workers number their devices differently from this process.
+            return None
         config = build_offloading_config(vllm_config, kv_cache_config)
         spec_cls = OffloadingSpecFactory.get_spec_cls(config.extra_config)
         return spec_cls.plan_shared_host_kv_groups(config)

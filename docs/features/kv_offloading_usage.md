@@ -175,7 +175,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 
 ## ROCm Host Memory Limit
 
-KV that is replicated across TP ranks (MLA models) would be stored once per rank in the CPU tier. On ROCm, `CPUOffloadingSpec` instead keeps one shared copy per CPU socket, next to the GPUs that read it: with TP8 on two sockets, the same `cpu_bytes_to_use` holds four times the tokens. This needs the multiprocessing executor with all of an engine's workers on one node, and `cpu_bytes_to_use` has to fit both of these limits, for all DP engines together:
+KV that is replicated across TP ranks (MLA models) would be stored once per rank in the CPU tier. On ROCm, `CPUOffloadingSpec` instead keeps one shared copy per CPU socket, next to the GPUs that read it: with TP8 on two sockets, the same `cpu_bytes_to_use` holds four times the tokens. This needs the multiprocessing executor with all of an engine's workers on one node, no `--device-ids`, and a known GPU-to-socket topology. `cpu_bytes_to_use` also has to fit both of these limits, for all DP engines together:
 
 - The free space in `/dev/shm`, which holds the copies. Give containers a large enough `--shm-size`.
 - The amdgpu driver's limit on host memory registered by GPU processes, about `RAM - RAM/64 - 1.5 GiB` per node. Every worker registers the whole copy it uses, so TP8 on two sockets is charged four times `cpu_bytes_to_use`. 10 GiB per worker is left for its other registrations. Booting with `amdgpu.no_system_mem_limit=1` lifts this limit for every process on the node.

@@ -1700,6 +1700,9 @@ def test_connector_roles_follow_the_engine_host_kv_decision(monkeypatch, fits):
     usage = MagicMock(free=cpu_bytes if fits else cpu_bytes - 1)
     monkeypatch.setattr(cpu_spec.shutil, "disk_usage", lambda path: usage)
 
+    vllm_config.parallel_config.assigned_physical_gpu_ids = [2, 3, 4, 5]
+    assert plan_shared_host_kv_groups(vllm_config, kv_cache_config) is None
+    vllm_config.parallel_config.assigned_physical_gpu_ids = None
     plan = plan_shared_host_kv_groups(vllm_config, kv_cache_config)
     assert plan == ((0, 0, 1, 1) if fits else None)
     kv_cache_config.shared_host_kv_groups = plan
