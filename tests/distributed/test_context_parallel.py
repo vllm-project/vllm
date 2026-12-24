@@ -426,6 +426,73 @@ def _compare_cp_outputs(
         )
 
 
+def _natural_cp_prompts(model_id: str, lengths: tuple[int, ...]) -> list[TokensPrompt]:
+    """Build exact-length natural-text prompts so BF16 logits stay peaked."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+
+    def encode(text: str) -> list[int]:
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    places = (
+        "Willow Park",
+        "River Street",
+        "Holly Hill",
+        "Cedar Lane",
+        "Oak Meadow",
+        "Spring Garden",
+        "North Point",
+        "Mill Road",
+    )
+    times = (
+        "Monday morning",
+        "Tuesday evening",
+        "Wednesday afternoon",
+        "Thursday morning",
+        "Friday afternoon",
+        "Saturday evening",
+    )
+    specs = (
+        (
+            "Once a harbor lamp guided ships home.",
+            "the visibility of the harbor lamp",
+            1,
+            "…\n\nOnce a harbor",
+        ),
+        (
+            "Long ago, the library opened early.",
+            "the use of the reading room",
+            2,
+            "…\n\nLong ago, the",
+        ),
+        (
+            "The water department checks well water monthly.",
+            "the quality of drinking water",
+            3,
+            "…\n\nThe water department",
+        ),
+    )
+    prompts = []
+    for num_tokens, (intro, subject, start, ending) in zip(lengths, specs, strict=True):
+        parts = [intro, " "]
+        for i in range(48):
+            location = places[(start + i) % len(places)]
+            when = times[(i // len(places) + i) % len(times)]
+            parts.append(
+                f"On {when}, our team visited {location} to study {subject}. "
+                f"We took notes at {i + 2} locations and compared the results "
+                "with the observations made during our previous visit. "
+            )
+        body = encode("".join(parts))
+        tail = encode(ending)
+        use_tail = tail if len(encode(intro)) + len(tail) <= num_tokens else []
+        ids = body[: num_tokens - len(use_tail)] + use_tail
+        assert len(ids) == num_tokens
+        prompts.append(TokensPrompt(prompt_token_ids=ids))
+    return prompts
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda() or not current_platform.is_device_capability(90),
     reason="Four-GPU GQA and MLA comparison on Hopper",
@@ -446,7 +513,11 @@ def _compare_cp_outputs(
 )
 @multi_gpu_test(num_gpus=4)
 def test_cuda_cp_generation_short(
-    vllm_runner, model_id: str, setup: ParallelSetup, options: CPTestOptions
+    vllm_runner,
+    monkeypatch,
+    model_id: str,
+    setup: ParallelSetup,
+    options: CPTestOptions,
 ):
     """Compare CUDA backends with the same TP layout and DCP off."""
     if (
@@ -454,11 +525,11 @@ def test_cuda_cp_generation_short(
         and not has_flashinfer_dcp_a2a_lse_reduce()
     ):
         pytest.skip("Needs FlashInfer >= 0.7.6.")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     interleave = setup.cp_kv_cache_interleave_size
-    rng = np.random.default_rng(42)
-    prompts = [
-        _random_prompt(rng, n) for n in (max(1, interleave - 1), interleave + 1, 513)
-    ]
+    prompts = _natural_cp_prompts(
+        model_id, (max(1, interleave - 1), interleave + 1, 513)
+    )
     outputs = []
     for dcp_size in (1, setup.dcp_size):
         with vllm_runner(
@@ -469,6 +540,7 @@ def test_cuda_cp_generation_short(
             cp_kv_cache_interleave_size=interleave,
             block_size=64 if options.attn_backend == "FLASHMLA" else 16,
             attention_config={"backend": options.attn_backend},
+            enable_flashinfer_autotune=False,
             dcp_comm_backend=options.dcp_comm_backend,
             distributed_executor_backend="mp",
             enforce_eager=True,
