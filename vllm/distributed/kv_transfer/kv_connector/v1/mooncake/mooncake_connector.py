@@ -1802,6 +1802,8 @@ class MooncakeConnectorWorker:
         # Expired transfers in expiry order, so a late pull fails at once
         # instead of waiting for a prefill that already happened.
         self._expired_transfer_ids: OrderedDict[TransferId, float] = OrderedDict()
+        # Orphan-expired transfers whose late registration must not reactivate.
+        self._orphan_expired_transfers: set[TransferId] = set()
 
         # For kv_both, we will act both prefiller and decoder.
         if not self.is_kv_consumer:
@@ -2269,7 +2271,71 @@ class MooncakeConnectorWorker:
                 await sock.send_multipart((identity, self._encoder.encode(response)))
                 return
         expired_reqs: list[ReqId] = []
-        for d_req_id, (transfer_id, _) in meta.req_blocks.items():
+        release_only_reqs: list[tuple[ReqId, SendBlockMeta | None]] = []
+        for d_req_id, (transfer_id, blocks) in meta.req_blocks.items():
+            if not any(blocks):
+                send_meta = self.reqs_need_send.get(transfer_id)
+                # A release-only pull carries no destination blocks. D only
+                # asks P to free the blocks of a request that never reached
+                # D's scheduler (see AsyncLLM.notify_kv_transfer_request_rejected).
+                # Never wait for ready: P may never see the request. Count the
+                # peer as served and keep a bounded marker so a late P request
+                # still releases its blocks once ready.
+                if send_meta is None:
+                    if transfer_id not in self._expired_transfer_ids:
+                        send_meta = SendBlockMeta(
+                            p_req_id="",
+                            transfer_id=transfer_id,
+                            local_block_ids=[],
+                            ready=asyncio.Event(),
+                            expire_time=time.perf_counter()
+                            + self.worker_config.abort_request_timeout,
+                        )
+                        self.reqs_need_send[transfer_id] = send_meta
+                elif not send_meta.p_req_id:
+                    # Tighten an anonymous placeholder created by an earlier
+                    # data pull so it cannot live forever.
+                    send_meta.expire_time = min(
+                        send_meta.expire_time,
+                        time.perf_counter() + self.worker_config.abort_request_timeout,
+                    )
+                if send_meta is not None:
+                    if not send_meta.need_send:
+                        self.resolve_need_send(
+                            send_meta,
+                            remote_tp_ranks,
+                            meta.remote_pp_size,
+                            meta.remote_pcp_size,
+                        )
+                    peer = (
+                        meta.remote_hostname,
+                        meta.remote_port,
+                        meta.remote_tp_rank,
+                        meta.remote_pp_rank,
+                        meta.remote_pcp_rank,
+                    )
+                    if peer not in send_meta.claimed_peers:
+                        send_meta.claimed_peers.add(peer)
+                        # A release-only peer is served without a data transfer.
+                        send_meta.sent += 1
+                    if (
+                        send_meta.p_req_id
+                        and send_meta.ready.is_set()
+                        and not send_meta.awaiting_commit
+                        and send_meta.need_send
+                        and send_meta.sent >= send_meta.need_send
+                        and self._drop_transfer(transfer_id) is not None
+                    ):
+                        self.finished_sending_reqs.add(send_meta.p_req_id)
+                logger.debug(
+                    "Acknowledging release-only pull for %s (transfer_id=%s, "
+                    "p_req_id=%s).",
+                    d_req_id,
+                    transfer_id,
+                    send_meta.p_req_id if send_meta is not None else "unregistered",
+                )
+                release_only_reqs.append((d_req_id, send_meta))
+                continue
             if transfer_id not in self.reqs_need_send:
                 if transfer_id in self._expired_transfer_ids:
                     expired_reqs.append(d_req_id)
@@ -2284,18 +2350,31 @@ class MooncakeConnectorWorker:
             send_meta = self.reqs_need_send[transfer_id]
             pending_reqs[d_req_id] = send_meta
 
-        if expired_reqs:
-            logger.warning(
-                "Requests %s were pulled after their KV expired on P side.",
-                expired_reqs,
-            )
+        if release_only_reqs or expired_reqs:
+            if expired_reqs:
+                logger.warning(
+                    "Requests %s were pulled after their KV expired on P side.",
+                    [
+                        (d_req_id, meta.req_blocks[d_req_id][0])
+                        for d_req_id in expired_reqs
+                    ],
+                )
             response = MooncakeXferResponse(
                 status=MooncakeXferResponseStatus.CONTINUE
                 if pending_reqs
                 else MooncakeXferResponseStatus.FINISH,
-                err_reqs=expired_reqs,
-                err_msg="KV expired on P side before the pull.",
+                ok_reqs=[d_req_id for d_req_id, _ in release_only_reqs] or None,
+                err_reqs=expired_reqs or None,
+                err_msg=(
+                    "KV expired on P side before the pull." if expired_reqs else None
+                ),
                 layout_id=meta.layout_id,
+                kv_checksums={
+                    d_req_id: send_meta.kv_checksums
+                    for d_req_id, send_meta in release_only_reqs
+                    if send_meta is not None and send_meta.kv_checksums is not None
+                }
+                or None,
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
@@ -2321,7 +2400,12 @@ class MooncakeConnectorWorker:
                 if not done:
                     # Timeout, abort all pending requests.
                     logger.warning(
-                        "Timeout waiting for P side ready: %s", list(pending_reqs)
+                        "Timeout waiting for P side ready: %s",
+                        [
+                            f"{d_req_id} (transfer_id={send_meta.transfer_id}, "
+                            f"p_req_id={send_meta.p_req_id or 'unregistered'})"
+                            for d_req_id, send_meta in pending_reqs.items()
+                        ],
                     )
                     response = MooncakeXferResponse(
                         status=MooncakeXferResponseStatus.FINISH,
@@ -2411,8 +2495,11 @@ class MooncakeConnectorWorker:
                             else:
                                 # Otherwise (expired, very unlikely), just forget it.
                                 logger.warning(
-                                    "Request %s expired before sending on P side.",
+                                    "Request %s (transfer_id=%s, p_req_id=%s) "
+                                    "expired before sending on P side.",
                                     d_req_id,
+                                    send_meta.transfer_id,
+                                    send_meta.p_req_id or "unregistered",
                                 )
 
                         (
@@ -2856,16 +2943,18 @@ class MooncakeConnectorWorker:
                 continue
             if self._kv_lease_duration is None:
                 logger.warning(
-                    "Request %s timed out after %d seconds without "
-                    "being sent. Freeing its blocks on the producer side.",
+                    "Request %s (transfer_id=%s) timed out after %d seconds "
+                    "without being sent. Freeing its blocks on the producer side.",
                     send_meta.p_req_id,
+                    send_meta.transfer_id,
                     self.worker_config.abort_request_timeout,
                 )
             else:
                 logger.warning(
-                    "KV lease of request %s expired before the decoder "
-                    "pulled it. Freeing its blocks on the producer side.",
+                    "KV lease of request %s (transfer_id=%s) expired before the "
+                    "decoder pulled it. Freeing its blocks on the producer side.",
                     send_meta.p_req_id,
+                    send_meta.transfer_id,
                 )
             self.xfer_stats.record_kv_expired_req()
             self.finished_sending_reqs.add(send_meta.p_req_id)
@@ -2873,6 +2962,8 @@ class MooncakeConnectorWorker:
 
         for transfer_id in orphan_transfer_ids:
             self._drop_transfer(transfer_id, abort=True)
+            self._expired_transfer_ids[transfer_id] = now
+            self._orphan_expired_transfers.add(transfer_id)
         for transfer_id in expired_transfer_ids:
             self._drop_transfer(transfer_id, abort=True)
             self._expired_transfer_ids[transfer_id] = now
@@ -2883,6 +2974,7 @@ class MooncakeConnectorWorker:
             if expired_at >= horizon:
                 break
             del self._expired_transfer_ids[transfer_id]
+            self._orphan_expired_transfers.discard(transfer_id)
 
     def _send_idle(self, transfer_id: TransferId) -> bool:
         """Whether a transfer's blocks are free to be released."""
@@ -3058,7 +3150,8 @@ class MooncakeConnectorWorker:
         reason: str,
     ) -> None:
         """Report a failed remote KV load so the scheduler can fail or recompute it."""
-        failed: list[ReqId] = []
+        failed: list[tuple[ReqId, TransferId]] = []
+        release_only_failed: list[tuple[ReqId, TransferId]] = []
         for req_id in req_ids:
             pull_meta = pull_metas.pop(req_id, None)
             if pull_meta is None:
@@ -3067,8 +3160,6 @@ class MooncakeConnectorWorker:
                 self._complete_pull_task(pull_meta)
                 continue
             pull_meta.failed = True
-            failed.append(req_id)
-            self.xfer_stats.record_failed_recv()
 
             invalid = {b for group in pull_meta.local_block_ids for b in group}
             if not invalid:
@@ -3078,16 +3169,37 @@ class MooncakeConnectorWorker:
                 # abort_immediately request just to run request_finished). No D
                 # request is waiting on a load, and reporting one here would trip
                 # the scheduler's `assert req_id in self.requests`.
+                # It is not a KV transfer failure either, so it must not count
+                # in num_failed_recvs.
+                release_only_failed.append((req_id, pull_meta.transfer_id))
                 self._complete_pull_task(pull_meta)
                 continue
+            failed.append((req_id, pull_meta.transfer_id))
+            self.xfer_stats.record_failed_recv()
             if self._is_hma_required:
                 self._failed_recv_reqs.put(pull_meta.d_req_id)
             else:
                 self._invalid_block_ids.put(invalid)
             self._complete_pull_task(pull_meta)
 
+        if release_only_failed:
+            logger.debug(
+                "Release-only KV pull for %s failed without a load: %s",
+                [
+                    f"{req_id} (transfer_id={transfer_id})"
+                    for req_id, transfer_id in release_only_failed
+                ],
+                reason,
+            )
         if failed:
-            logger.error("pulling kv_caches for %s failed: %s", failed, reason)
+            logger.error(
+                "pulling kv_caches for %s failed: %s",
+                [
+                    f"{req_id} (transfer_id={transfer_id})"
+                    for req_id, transfer_id in failed
+                ],
+                reason,
+            )
 
     def _complete_pull_task(self, pull_meta: PullReqMeta) -> None:
         # Bootstrap failures have no peer tasks to settle.
@@ -3341,7 +3453,15 @@ class MooncakeConnectorWorker:
                 self.receive_kv(remote_engine_id, pull_metas)
 
     async def record_send_reqs(self, metadata: MooncakeConnectorMetadata):
+        expired = getattr(self, "_expired_transfer_ids", None)
         for p_req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items():
+            if expired is not None and transfer_id in expired:
+                if block_ids:
+                    # The decoder already gave up on this transfer; free the
+                    # prefiller blocks instead of reactivating it.
+                    self._drop_transfer(transfer_id)
+                    self.finished_sending_reqs.add(p_req_id)
+                continue
             if block_ids:
                 # Already gone through request_finished()
                 send_meta = self.reqs_need_send.get(transfer_id)
@@ -3360,6 +3480,14 @@ class MooncakeConnectorWorker:
                     self.worker_config.kv_retention_timeout
                 )
                 send_meta.ready.set()
+                if (
+                    not send_meta.awaiting_commit
+                    and send_meta.need_send
+                    and send_meta.sent >= send_meta.need_send
+                    and self._drop_transfer(transfer_id) is not None
+                ):
+                    # Every expected consumer already acked release-only.
+                    self.finished_sending_reqs.add(p_req_id)
             else:
                 # From update_state_after_alloc(),
                 # but not reach request_finished() yet
@@ -3378,7 +3506,6 @@ class MooncakeConnectorWorker:
                     # created before this request reached request_finished().
                     existing.p_req_id = p_req_id
                     existing.expire_time = float("inf")
-        expired = getattr(self, "_expired_transfer_ids", None)
         for transfer_id in metadata.reqs_to_commit:
             send_meta = self.reqs_need_send[transfer_id]
             send_meta.awaiting_commit = False
@@ -3419,6 +3546,17 @@ class MooncakeConnectorWorker:
     ):
         armed = []
         for p_req_id, (transfer_id, block_ids) in reqs_to_arm.items():
+            if transfer_id in self._orphan_expired_transfers:
+                # D already released this transfer; complete it on commit.
+                self.reqs_need_send[transfer_id] = SendBlockMeta(
+                    p_req_id=p_req_id,
+                    transfer_id=transfer_id,
+                    local_block_ids=block_ids,
+                    ready=asyncio.Event(),
+                    cancelled=True,
+                    awaiting_commit=True,
+                )
+                continue
             send_meta = self.reqs_need_send.setdefault(
                 transfer_id,
                 SendBlockMeta(p_req_id, transfer_id, [], asyncio.Event()),

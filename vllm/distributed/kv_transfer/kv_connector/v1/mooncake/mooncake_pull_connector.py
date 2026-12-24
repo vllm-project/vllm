@@ -1061,16 +1061,39 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         reason: str,
     ) -> None:
         """Mark requests failed without reporting them to the scheduler yet."""
-        failed: list[ReqId] = []
+        failed: list[tuple[ReqId, TransferId]] = []
+        release_only: list[tuple[ReqId, TransferId]] = []
         for req_id in req_ids:
             pull_meta = pull_metas.get(req_id)
             if pull_meta is None or pull_meta.failed:
                 continue
             pull_meta.failed = True
-            failed.append(req_id)
+            if not any(pull_meta.local_block_ids):
+                # An empty pull only releases the prefiller's blocks; this
+                # decoder never entered WAITING_FOR_REMOTE_KVS, so it is not a
+                # KV transfer failure.
+                release_only.append((req_id, pull_meta.transfer_id))
+                continue
+            failed.append((req_id, pull_meta.transfer_id))
             self.xfer_stats.record_failed_recv()
+        if release_only:
+            logger.debug(
+                "Release-only KV pull for %s failed without a load: %s",
+                [
+                    f"{req_id} (transfer_id={transfer_id})"
+                    for req_id, transfer_id in release_only
+                ],
+                reason,
+            )
         if failed:
-            logger.error("pulling kv_caches for %s failed: %s", failed, reason)
+            logger.error(
+                "pulling kv_caches for %s failed: %s",
+                [
+                    f"{req_id} (transfer_id={transfer_id})"
+                    for req_id, transfer_id in failed
+                ],
+                reason,
+            )
 
     def _finish_reader_task(self, pull_meta: PullReqMeta) -> None:
         """Credit one peer's read and report the request once all peers are done."""
