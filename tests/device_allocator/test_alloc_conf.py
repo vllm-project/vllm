@@ -166,7 +166,9 @@ def test_custom_pool_does_not_access_cuda_config(monkeypatch):
 
     monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
     monkeypatch.setattr(torch.cuda.memory, "_snapshot", unexpected_access)
-    monkeypatch.setattr(alloc_conf, "set_alloc_conf", unexpected_access)
+    monkeypatch.setattr(
+        torch._C, "_accelerator_setAllocatorSettings", unexpected_access
+    )
     allocator = CustomAllocator()
     with allocator.use_memory_pool("weights"):
         assert allocator.current_tag == "weights"

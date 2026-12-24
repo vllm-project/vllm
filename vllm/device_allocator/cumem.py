@@ -205,8 +205,6 @@ class CuMemAllocator:
     ) -> Generator[
         tuple[torch.cuda.memory.MemPool, torch.cuda.memory.CUDAPluggableAllocator]
     ]:
-        """Overrides are responsible for backend-specific allocator settings."""
-        # PyTorch skips expandable segments for pools with a custom allocator.
         new_alloc = self._get_pluggable_allocator()
         mem_pool = torch.cuda.memory.MemPool(new_alloc._allocator)
         with torch.cuda.memory.use_mem_pool(mem_pool):
