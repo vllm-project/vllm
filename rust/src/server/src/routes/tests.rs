@@ -14384,6 +14384,62 @@ async fn tool_calls_are_mapped_to_tool_call_sse_chunks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn whole_tool_call_in_one_update_is_one_sse_tool_call_delta() {
+    let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        vec![(
+            bytes_to_token_ids(
+                b"<tool_call>\n{\"name\":\"get_weather\", \"arguments\":{\"city\":\"Paris\"}}\n</tool_call>",
+            ),
+            Some(EngineCoreFinishReason::Stop),
+        )],
+    )
+    .await;
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "Qwen/Qwen1.5-0.5B-Chat",
+                        "stream": true,
+                        "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "tools": [{"type": "function", "function": {"name": "get_weather"}}]
+                    })
+                    .to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    engine_task.await.expect("mock engine task");
+    let tool_call_deltas: Vec<serde_json::Value> = std::str::from_utf8(&body)
+        .expect("utf8 body")
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .map(|chunk| chunk["choices"][0]["delta"]["tool_calls"].clone())
+        .filter(|tool_calls| !tool_calls.is_null())
+        .collect();
+
+    assert_eq!(tool_call_deltas.len(), 1, "{tool_call_deltas:?}");
+    let tool_calls = tool_call_deltas[0].as_array().expect("tool calls");
+    assert_eq!(tool_calls.len(), 1, "{tool_calls:?}");
+    assert_eq!(
+        tool_calls[0]["function"],
+        json!({"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn named_tool_choice_uses_stop_finish_reason() {
     for stream in [false, true] {
         let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
