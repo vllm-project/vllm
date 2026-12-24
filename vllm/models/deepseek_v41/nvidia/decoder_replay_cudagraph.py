@@ -13,6 +13,7 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
@@ -77,8 +78,10 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
         self,
         prepare: Callable[[BatchExecutionDescriptor], None],
         stream: torch.cuda.Stream | None = None,
+        *,
+        row_counts: set[int] | None = None,
     ) -> None:
-        """Capture each size on the replay batch `prepare` sets on the layers.
+        """Capture all sizes, or just the graphs serving `row_counts` in a fresh pool.
 
         On the model graphs' `stream` they share its free blocks of the graph
         pool: a replay graph runs in a model graph's eager break, after it has
@@ -104,8 +107,31 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
-        self.capture(create_forward_fn, "Capturing decoder replay CUDA graphs", stream)
-        self.layers.replay_batch = None
+        previous_pool = self.pool
+        subset = None
+        if row_counts is not None:
+            selected = set()
+            for rows in row_counts:
+                selected.update(self._candidates.get((rows, 0), ()))
+            if not selected:
+                return
+            descs = sorted(selected, key=lambda d: d.num_tokens, reverse=True)
+            subset = {CUDAGraphMode.PIECEWISE: descs}
+            self.pool = current_platform.graph_pool_handle()
+
+        try:
+            self.capture(
+                create_forward_fn,
+                "Capturing decoder replay CUDA graphs",
+                stream,
+                capture_descs=subset,
+            )
+            if subset is not None:
+                assert self.capture_stream is not None
+                torch.cuda.current_stream().wait_stream(self.capture_stream)
+        finally:
+            self.pool = previous_pool
+            self.layers.replay_batch = None
 
     def run(self, rows: torch.Tensor, inputs: tuple) -> tuple[torch.Tensor, ...]:
         """Replay the forward context's graph on `rows` of `inputs`."""

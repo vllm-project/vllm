@@ -1273,7 +1273,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.cudagraph_manager.needs_capture()
         )
 
-    def capture_decoder_graphs(self, manager: ModelCudaGraphManager) -> InputBuffers:
+    def capture_decoder_graphs(
+        self, manager: ModelCudaGraphManager, *, for_tuning: bool = False
+    ) -> None:
         input_buffers = self.input_buffers
         if self.pcp_manager is not None:
             input_buffers = self.pcp_manager.input_buffers
@@ -1290,7 +1292,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             lora_capture_hook=create_lora_capture_hook(self.lora_config, self),
             pp_handler=self.pp_handler,
         )
-        return input_buffers
+        if for_tuning:
+            assert manager.capture_stream is not None
+            torch.cuda.current_stream().wait_stream(manager.capture_stream)
+        self.model_state.capture_inner_cudagraphs(
+            input_buffers,
+            self.block_tables,
+            self.attn_groups,
+            self.kv_cache_config,
+            manager.capture_stream,
+            for_tuning=for_tuning,
+        )
 
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
@@ -1326,14 +1338,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.model_state.encoder_runner.capture()
 
                 if capture_decoder:
-                    input_buffers = self.capture_decoder_graphs(self.cudagraph_manager)
-                    self.model_state.capture_inner_cudagraphs(
-                        input_buffers,
-                        self.block_tables,
-                        self.attn_groups,
-                        self.kv_cache_config,
-                        self.cudagraph_manager.capture_stream,
-                    )
+                    self.capture_decoder_graphs(self.cudagraph_manager)
                     if self.speculator is not None:
                         with self.draft_context():
                             self.speculator.capture()
@@ -1402,9 +1407,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         previous_pool = pynccl_allocator._graph_pool_id
         try:
             with capture_outside_cumem_pool():
-                self.capture_decoder_graphs(manager)
-            assert manager.capture_stream is not None
-            torch.cuda.current_stream().wait_stream(manager.capture_stream)
+                self.capture_decoder_graphs(manager, for_tuning=True)
             with cudagraph_tuning_batches(self, steps_per_size=5) as make_step:
                 if make_step is None:
                     logger.info_once("Skipping CUDA graph tuning: insufficient KV")
@@ -1415,8 +1418,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.cudagraph_manager = original
             pynccl_allocator.set_graph_pool_id(previous_pool)
             torch.accelerator.synchronize()
-            if manager.breakable_cg_runner is not None:
-                manager.breakable_cg_runner.clear_graphs()
+            manager.release_graphs()
+            self.model_state.release_inner_cudagraphs()
 
     def _profile_execution_modes(
         self, make_step: Callable[[int], SchedulerOutput]

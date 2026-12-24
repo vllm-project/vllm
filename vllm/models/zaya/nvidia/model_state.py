@@ -46,7 +46,11 @@ class ZayaModelState(MambaHybridModelState):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         stream: torch.cuda.Stream | None = None,
+        *,
+        for_tuning: bool = False,
     ) -> None:
+        if for_tuning:
+            return
         super().capture_inner_cudagraphs(
             input_buffers, block_tables, attn_groups, kv_cache_config, stream
         )

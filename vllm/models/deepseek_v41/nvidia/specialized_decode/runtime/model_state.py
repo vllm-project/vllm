@@ -202,11 +202,12 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         stream: torch.cuda.Stream | None = None,
+        *,
+        for_tuning: bool = False,
     ) -> None:
-        # Record the metadata build of every decode step the FULL decode graphs
-        # serve, on dummy batches of that step's shape.
+        # Only FULL decode steps use the metadata graphs.
         self.graphs.release()
-        if self.graphs.can_record(attn_groups):
+        if not for_tuning and self.graphs.can_record(attn_groups):
             for key in self.graphs.capture_keys():
                 self._recording = key
                 try:
@@ -221,7 +222,12 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
                 finally:
                     self._recording = None
         super().capture_inner_cudagraphs(
-            input_buffers, block_tables, attn_groups, kv_cache_config, stream
+            input_buffers,
+            block_tables,
+            attn_groups,
+            kv_cache_config,
+            stream,
+            for_tuning=for_tuning,
         )
 
 

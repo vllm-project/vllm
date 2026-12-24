@@ -659,7 +659,6 @@ class CudaGraphManager:
                 runtime_mode=CUDAGraphMode.PIECEWISE,
                 key_fn=key_fn,
             )
-            self.breakable_cg_runner.graph_pool = self.pool
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         if not self.use_breakable_cg:

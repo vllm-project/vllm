@@ -558,6 +558,7 @@ def test_capture_model_locks_workspace_after_capture(monkeypatch):
         runner.attn_groups,
         runner.kv_cache_config,
         runner.cudagraph_manager.capture_stream,
+        for_tuning=False,
     )
 
 

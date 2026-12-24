@@ -155,9 +155,13 @@ class ModelState(ABC):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         stream: torch.cuda.Stream | None = None,
+        *,
+        for_tuning: bool = False,
     ) -> None:
-        """Capture the CUDA graphs this state runs inside the model's forward,
-        on `stream`: the model graphs' capture stream."""
+        """Capture graphs used inside the model forward on the model capture stream.
+
+        During tuning, capture only the graphs used by the mixed warmup steps.
+        """
         return None
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
