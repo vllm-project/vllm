@@ -1262,6 +1262,7 @@ class BaseRenderer(ABC, Generic[_T]):
         to the shared thread pool in the async variant.
         """
         prompt_token_ids = prompt["prompt_token_ids"]
+        self.validate_token_ids(prompt_token_ids)
 
         engine_input: TokensInput | MultiModalInput
         if multi_modal_data := prompt.get("multi_modal_data"):
@@ -1319,6 +1320,7 @@ class BaseRenderer(ABC, Generic[_T]):
         skip_mm_cache: bool = False,
     ) -> TokensInput | MultiModalInput:
         prompt_token_ids = prompt["prompt_token_ids"]
+        self.validate_token_ids(prompt_token_ids)
 
         engine_input: TokensInput | MultiModalInput
         if multi_modal_data := prompt.get("multi_modal_data"):
