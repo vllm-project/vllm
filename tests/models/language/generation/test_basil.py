@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Basil block diffusion: block-causal prompts, the stepwise and lossless
-samplers, and generation with the released weights."""
+"""Basil block diffusion: block-causal prompts, the stepwise, lossless and
+entropy-bounded samplers, and generation with the released weights."""
 
 import numpy as np
 import pytest
@@ -267,16 +267,21 @@ def test_noise_matches_a_cuda_generator():
         torch.testing.assert_close(rows[block], expected, rtol=2**-7, atol=2**-24)
 
 
-@pytest.mark.parametrize("num_canvases", [1, 8])
-def test_seeds_are_ready_for_the_fastest_decode(eager_sampler, num_canvases):
+@pytest.mark.parametrize("num_canvases,entropy_bound", [(1, None), (8, None), (1, 0.3)])
+def test_seeds_are_ready_for_the_fastest_decode(
+    eager_sampler, num_canvases, entropy_bound
+):
     """A block's seeds are on the device before a pass reads them, even when
-    every guess is right and blocks finish in as few passes as they can."""
+    every guess is right or every position confident and blocks finish in as
+    few passes as they can."""
     config = BasilConfig(vocab_size=64, dim=8)
     cl, width = config.block_size, num_canvases * config.block_size
     cpu = torch.device("cpu")
-    states = BasilDecodeStates(1, config, num_canvases, 256, torch.float32, cpu)
+    states = BasilDecodeStates(
+        1, config, num_canvases, 256, torch.float32, cpu, entropy_bound
+    )
     draft_tokens = torch.zeros(1, width, dtype=torch.int64)
-    logits = torch.diag(1.0 + torch.arange(64))[:cl].repeat(num_canvases, 1)
+    logits = torch.diag(8 + 0.2 * torch.arange(64))[:cl].repeat(num_canvases, 1)
     norm = nn.LayerNorm(8, bias=False)
     sampler = BasilSampler(lambda *_: logits, norm, states, draft_tokens)
     states.noise.add_request(0, 0, [5] * cl, 0)
@@ -361,10 +366,43 @@ def test_lossless_sampler_matches_stepwise(eager_sampler, num_logits, max_tokens
         assert lossless_passes == stepwise_passes
 
 
+def test_entropy_bound_freezes_confident_positions(eager_sampler):
+    """Each pass freezes its most likely open position and, among the eight most
+    likely, every other whose entropy is within the bound, as the reference's
+    eb_t030 does; the next pass runs at the noise level of what is frozen."""
+    cl = 12
+    config = BasilConfig(vocab_size=2, dim=2, block_size=cl)
+    states = BasilDecodeStates(
+        1, config, 1, 64, torch.float32, torch.device("cpu"), 0.3
+    )
+    # Two-token entropies: 0.325 at 0.90, 0.279 at 0.92, at most 0.11 at 0.98.
+    prob = torch.tensor(
+        [0.6, 0.999, 0.90, 0.998, 0.997, 0.92, 0.996, 0.995, 0.994, 0.99, 0.98, 0.985]
+    )
+    logits = torch.stack([(1 - prob).log(), prob.log()], dim=1)
+    norm = nn.LayerNorm(2, bias=False)
+    draft_tokens = torch.zeros(1, cl, dtype=torch.int64)
+    sampler = BasilSampler(lambda *_: logits, norm, states, draft_tokens)
+    states.noise.add_request(0, 0, [0] * cl, 0)
+    slot = np.array([0])
+    states.noise.add_seeds(slot)
+    sampler.step(torch.empty(0, 2), slot, np.array([0]))
+    frozen: list[int] = []
+    for newly_frozen in ([1, 3, 4, 6, 7, 8, 9, 11], [5, 10], [2], [0]):
+        assert states.canvas_step[0].item() == len(frozen)
+        _, num_sampled = sampler.step(torch.zeros(cl, 2), slot, np.array([cl]))
+        frozen += newly_frozen
+        assert states.frozen[0].nonzero().flatten().tolist() == sorted(frozen)
+        assert num_sampled.tolist() == [0]
+    sampled, num_sampled = sampler.step(torch.zeros(cl, 2), slot, np.array([cl]))
+    assert num_sampled.tolist() == [cl] and sampled[0].tolist() == [1] * cl
+
+
 @pytest.mark.parametrize(
     "mode,backend,max_num_seqs",
     [
         ("stepwise", "TRITON_ATTN", None),
+        ("eb_t030", "TRITON_ATTN", None),
         ("lossless", None, None),
         ("lossless", "FLASH_ATTN", 8),
         ("lossless", "FLASHINFER", 16),
@@ -373,8 +411,8 @@ def test_lossless_sampler_matches_stepwise(eager_sampler, num_logits, max_tokens
 def test_lossless_mode_config(mode, backend, max_num_seqs):
     """Lossless runs eight 32-token canvases per pass on TRITON_ATTN, whatever
     backend was asked for, and runs at most the requests whose canvases fit in
-    one step: fewer by default, an error if more were asked for. Stepwise also
-    compiles for exactly one request's pass."""
+    one step: fewer by default, an error if more were asked for. The one-canvas
+    modes also compile for exactly one request's pass."""
     from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
     from vllm.config.attention import AttentionConfig
     from vllm.config.diffusion import DiffusionConfig
@@ -406,7 +444,7 @@ def test_lossless_mode_config(mode, backend, max_num_seqs):
     assert config.attention_config.backend == AttentionBackendEnum.TRITON_ATTN
     assert config.scheduler_config.max_num_seqs == (max_num_seqs or 2048 // width)
     compile_sizes = config.compilation_config.compile_sizes or []
-    assert compile_sizes == ([32] if mode == "stepwise" else [])
+    assert compile_sizes == ([] if mode == "lossless" else [32])
 
 
 def _preprocess(prompt_token_ids, **params):
@@ -552,11 +590,12 @@ def test_attention_backend_choice(backend, fa_version):
         ("FLASH_ATTN", "stepwise"),
         ("FLASHINFER", "stepwise"),
         ("TRITON_ATTN", "lossless"),
+        ("TRITON_ATTN", "eb_t030"),
     ],
 )
 def test_generation(vllm_runner, monkeypatch, backend, mode):
     """Answers come through the diffusion runtime on each attention backend
-    and in lossless mode, from a prompt within one block and one spanning
+    and in each mode, from a prompt within one block and one spanning
     several; a seeded request gives the same answer again, and logprob
     requests are rejected."""
     from vllm.utils.flashinfer import has_flashinfer, supports_trtllm_attention

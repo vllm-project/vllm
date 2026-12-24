@@ -1056,11 +1056,13 @@ class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
 class BasilDiffusionOptions(DiffusionModelOptions):
     """Basil `DiffusionConfig.model_options`."""
 
-    mode: Literal["stepwise", "lossless"] = "stepwise"
-    """Decoding mode, named as in the reference's `--mode`. `stepwise` freezes
-    one position per denoising pass. `lossless` also guesses the next four and
-    checks them in the same pass on seven more canvases, keeping the guesses
-    the pass confirms; it runs on TRITON_ATTN."""
+    mode: Literal["stepwise", "lossless", "eb_t030"] = "stepwise"
+    """Decoding mode, named as in the reference's `--mode` and `--batched-mode`.
+    `stepwise` freezes one position per denoising pass. `lossless` also guesses
+    the next four and checks them in the same pass on seven more canvases,
+    keeping the guesses the pass confirms; it runs on TRITON_ATTN. `eb_t030`
+    freezes up to eight positions per pass, all but the most likely one only if
+    their entropy is at most 0.30: about half the passes, but other answers."""
 
     supports_seed: ClassVar[bool] = True
 

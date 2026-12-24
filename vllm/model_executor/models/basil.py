@@ -39,6 +39,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.models.config import BasilDiffusionOptions
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -480,8 +481,11 @@ class BasilDecodeStates:
     some of the slot's guesses at its next frozen positions filled in: canvas
     j fills the first j, and canvas guesses + 1 + j fills the first j and
     guess j + 1 in place of guess j. Stepwise decoding guesses nothing and
-    runs one canvas.
+    runs one canvas; with an `entropy_bound` it also freezes, in each pass, the
+    positions within the bound among the `MAX_FROZEN` most likely.
     """
+
+    MAX_FROZEN = 8
 
     def __init__(
         self,
@@ -491,10 +495,12 @@ class BasilDecodeStates:
         max_model_len: int,
         dtype: torch.dtype,
         device: torch.device,
+        entropy_bound: float | None = None,
     ) -> None:
         cl = config.block_size
         k = num_canvases // 2
         assert num_canvases in (1, 2 * k) and k < cl
+        self.entropy_bound = entropy_bound
         self.canvas_length = cl
         self.num_canvases = num_canvases
         self.num_guesses = k
@@ -520,9 +526,10 @@ class BasilDecodeStates:
         self.end_np = np.full(max_num_reqs, max_model_len, dtype=np.int64)
         self.end = torch.zeros_like(self.block)
         self.pad_token_id = config.pad_token_id
-        # A block freezes one position in its first pass, then at most k + 1 in
-        # each, and ends with a clean pass.
-        min_passes = 2 + -(-(cl - 1) // (k + 1))
+        # A block freezes at most `first` positions in its first pass, then at
+        # most `most` in each, and ends with a clean pass.
+        first, most = (1, k + 1) if entropy_bound is None else (self.MAX_FROZEN,) * 2
+        min_passes = 2 + -(-(cl - first) // most)
         self.noise = BasilNoise(
             max_num_reqs, config, min_passes, max_model_len, dtype, device
         )
@@ -604,10 +611,10 @@ class BasilModelState(ModelState):
 
     The prefill writes the prompt's KV and seeds a canvas of uniform noise.
     Each denoising pass reruns the canvas at its noise level and freezes its
-    most confident open position to the argmax token, and in lossless mode
-    checks guesses at the next ones on more canvases (BasilDecodeStates);
-    once every position is frozen, a clean pass writes the block's KV and
-    emits it.
+    most confident open position to the argmax token, in eb_t030 mode along with
+    other confident ones, and in lossless mode checks guesses at the next ones
+    on more canvases (BasilDecodeStates); once every position is frozen, a clean
+    pass writes the block's KV and emits it.
     """
 
     num_new_sampled_tokens_per_step: int = 0
@@ -624,6 +631,8 @@ class BasilModelState(ModelState):
         self.canvas_length = config.block_size
         assert vllm_config.diffusion_config is not None
         num_canvases = vllm_config.diffusion_config.canvas_length // config.block_size
+        options = vllm_config.diffusion_config.model_options
+        assert isinstance(options, BasilDiffusionOptions)
         self.states = BasilDecodeStates(
             self.max_num_reqs,
             config,
@@ -631,6 +640,7 @@ class BasilModelState(ModelState):
             self.max_model_len,
             self.dtype,
             device,
+            entropy_bound=0.3 if options.mode == "eb_t030" else None,
         )
         # Persistent so that CUDA graphs read each step's values.
         shape = (self.max_num_tokens, config.dim)
@@ -812,7 +822,8 @@ _MAX_LOGITS_ROWS = 2048
 
 class BasilSampler:
     """Freezes the most likely open canvas position each denoising pass, as
-    Basil's reference stepwise sampler does, and in lossless mode also keeps
+    Basil's reference stepwise sampler does, in eb_t030 mode along with other
+    confident ones, as its batched sampler does, and in lossless mode also keeps
     the guesses at the next ones that the pass confirms, as its self-speculative
     sampler does. Emits the block after its clean pass."""
 
@@ -947,7 +958,8 @@ class BasilSampler:
         is_commit = states.is_commit[slots]
         logits = logits.float()
         top, token = logits.max(dim=-1)
-        score = top - logits.logsumexp(dim=-1)
+        log_z = logits.logsumexp(dim=-1)
+        score = top - log_z
         token = token.view(-1, states.num_canvases, cl)
         canvases, filled = states.canvases(slots)
         frozen = states.frozen[slots, None] | filled
@@ -979,10 +991,15 @@ class BasilSampler:
         token, latents = token[r, cont], latents[r, cont]
         order = score[r, cont].argsort(dim=-1, descending=True, stable=True)
         num_open = is_open.sum(dim=-1)
-        picked = (pos == order[:, :1]) & is_open
+        picked = pos == order[:, :1]
+        if states.entropy_bound is not None:
+            entropy = log_z - (logits.softmax(dim=-1) * logits).sum(dim=-1)
+            confident = entropy.view_as(picked) <= states.entropy_bound
+            picked |= confident & (order.argsort(dim=-1) < states.MAX_FROZEN)
+        picked &= is_open
         canvas = torch.where(picked, token, canvas)
         frozen |= picked
-        converged = ~is_commit & (num_open <= 1)
+        converged = ~is_commit & (num_open == picked.sum(dim=-1))
         states.guess_pos[slots] = order[:, 1 : k + 1]
         states.guess_token[slots] = token.gather(1, order[:, 1 : k + 1])
         # Near max_model_len a pass has room for one canvas only.
