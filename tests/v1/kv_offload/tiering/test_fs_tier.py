@@ -835,6 +835,11 @@ def test_wait_idle_blocks_until_tasks_complete(monkeypatch):
 def test_transfer_time_is_job_wall_time(
     task_times: list[tuple[float, float]], transfer_time: float, finished_at: float
 ) -> None:
+    """Test that JobState used by the fs-tier measures the job transfer-time as the
+    time between the earliest task start to the latest task end. finished_at must be
+    the latest task end time.
+    Wall span keeps overlapping tasks from being double-counted.
+    """
     job = JobState(job_id=1, n_tasks=len(task_times))
     for start, end in task_times:
         job.task_done(True, start, end)
