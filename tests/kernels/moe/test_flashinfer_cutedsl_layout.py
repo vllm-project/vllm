@@ -9,6 +9,10 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+    NvFp4MoeBackend,
+    make_nvfp4_moe_quant_config,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     nvfp4_swizzled_scale_to_cutedsl_mma_view,
     reorder_w13_to_w31_for_flashinfer_cutedsl,
@@ -67,13 +71,17 @@ def test_interleave_w13_up_gate_for_flashinfer_cutedsl_sm90():
 
 
 class _ScaleLayer(torch.nn.Module):
+    """NVFP4 MoE block-scale Parameters carrying the layer's bound weight loader,
+    as `RoutedExperts` parameters do."""
+
     def __init__(self):
         super().__init__()
-        self.w13_weight_scale = torch.nn.Parameter(
-            torch.zeros(2, 128, 4, dtype=torch.uint8), requires_grad=False
-        )
-        self.w13_weight_scale.weight_loader = self.weight_loader
-        self.mma_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(self.w13_weight_scale)
+        for name in ("w13_weight_scale", "w2_weight_scale"):
+            scale = torch.nn.Parameter(
+                torch.zeros(2, 128, 4, dtype=torch.uint8), requires_grad=False
+            )
+            scale.weight_loader = self.weight_loader
+            setattr(self, name, scale)
 
     def weight_loader(self, *args):
         pass
@@ -84,6 +92,7 @@ def test_cutedsl_mma_scale_view_does_not_leak_layer():
     whose parameters hold bound weight loaders, alive after it is dropped."""
     pytest.importorskip("flashinfer.cute_dsl.utils")
     layer = _ScaleLayer()
+    layer.mma_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(layer.w13_weight_scale)
     layer.w13_weight_scale.fill_(7)
     assert torch.all(layer.mma_scale == 7)
 
@@ -91,3 +100,27 @@ def test_cutedsl_mma_scale_view_does_not_leak_layer():
     del layer
     gc.collect()
     assert layer_ref() is None
+
+
+def test_cutedsl_nvfp4_quant_config_scales_alias_parameters():
+    """The CuTeDSL quant config's scales share the scale Parameters' memory
+    without being views of the Parameters themselves."""
+    pytest.importorskip("flashinfer.cute_dsl.utils")
+    layer = _ScaleLayer()
+    ones = torch.ones(2)
+    qc = make_nvfp4_moe_quant_config(
+        backend=NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+        w13_scale=layer.w13_weight_scale,
+        w2_scale=layer.w2_weight_scale,
+        w13_scale_2=ones,
+        w2_scale_2=ones,
+        a13_scale=ones,
+        a2_scale=ones,
+        layer=layer,
+    )
+    for scale, param in (
+        (qc.w1_scale, layer.w13_weight_scale),
+        (qc.w2_scale, layer.w2_weight_scale),
+    ):
+        assert scale.data_ptr() == param.data_ptr()
+        assert not isinstance(scale._base, torch.nn.Parameter)
