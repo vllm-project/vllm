@@ -243,6 +243,7 @@ mod tests {
                     prompt_logprobs: Some(DecodedPromptLogprobs {
                         first_token_id: 0,
                         first_token: "o".to_string(),
+                        detokenized: true,
                         scored_positions: vec![DecodedPositionLogprobs {
                             entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                         }],
@@ -291,6 +292,7 @@ mod tests {
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: 0,
                     first_token: "o".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
                         entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                     }],
