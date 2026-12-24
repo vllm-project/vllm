@@ -659,6 +659,7 @@ def test_mtp_num_speculative_tokens_default_from_n_predict(model_param: str | No
         hf_config=draft_hf_config,
         architectures=draft_hf_config.architectures,
         max_model_len=128,
+        speculator_config_class=None,
     )
     target_model_config = MagicMock(
         model="target_model",
@@ -704,6 +705,7 @@ def test_mtp_num_speculative_tokens_warning_when_defaulted_above_one(caplog):
         hf_config=draft_hf_config,
         architectures=draft_hf_config.architectures,
         max_model_len=128,
+        speculator_config_class=None,
     )
     target_model_config = MagicMock(
         model="target_model",
@@ -753,6 +755,7 @@ def test_mtp_num_speculative_tokens_missing_n_predict_raises_value_error():
         hf_config=draft_hf_config,
         architectures=draft_hf_config.architectures,
         max_model_len=128,
+        speculator_config_class=None,
     )
     target_model_config = MagicMock(
         model="target_model",
@@ -799,6 +802,9 @@ def test_dspark_num_speculative_tokens_default_from_block_size(
         hf_config=draft_hf_config,
         architectures=draft_hf_config.architectures,
         max_model_len=128,
+        speculator_config_class=_SELF_CONTAINED_DRAFT_SPECULATORS.get(
+            draft_hf_config.architectures[0]
+        ),
     )
     target_model_config = MagicMock(
         model="target_model",
