@@ -35,12 +35,10 @@ class _Clock:
     def monotonic(self) -> float:
         return self.now
 
-    def __getattr__(self, name):
-        return getattr(time, name)
-
 
 class _Decode:
-    """The real scheduler and connector of a TP 2 decode instance."""
+    """The real scheduler and scheduler-side connector of a decode instance,
+    fed the aggregated outputs of TP_SIZE simulated workers."""
 
     def __init__(self, monkeypatch, *, multi: bool = False, policy: str = "fail"):
         self.clock = _Clock()
@@ -75,13 +73,16 @@ class _Decode:
         self.aggregator = KVOutputAggregator(TP_SIZE)
         self.pool = self.scheduler.kv_cache_manager.block_pool
 
-    def step(self, write_done=frozenset(), ranks=range(TP_SIZE)):
-        """One engine step, in which `write_done` reaches the TP `ranks`."""
+    def step(self, write_done=frozenset(), ranks=range(TP_SIZE), saved=None):
+        """One engine step, in which `write_done` reaches the TP `ranks` and
+        another connector reports the end of its saves for `saved`."""
         out = self.scheduler.schedule()
         scheduled = [self.scheduler.requests[i] for i in out.num_scheduled_tokens]
         outputs = [
             create_model_runner_output(
-                scheduled, finished_recving=set(write_done) if rank in ranks else None
+                scheduled,
+                finished_sending=saved,
+                finished_recving=set(write_done) if rank in ranks else None,
             )
             for rank in range(TP_SIZE)
         ]
@@ -109,8 +110,8 @@ def consumer_role():
 @pytest.mark.parametrize("policy", ["fail", "recompute"])
 @pytest.mark.parametrize("multi", [False, True])
 def test_dead_prefill_fails_its_request(monkeypatch, multi, policy):
-    """#59114: without the timeout the request waits forever. One rank's write
-    lands before it and the other's after it, so the blocks must be held."""
+    """One rank's write lands before the timeout and the other's after it, so
+    the blocks must be held."""
     decode = _Decode(monkeypatch, multi=multi, policy=policy)
     free_before = decode.pool.get_num_free_blocks()
     request = decode.add_waiting_request()
@@ -129,6 +130,26 @@ def test_dead_prefill_fails_its_request(monkeypatch, multi, policy):
     assert decode.pool.get_num_free_blocks() == held
 
     decode.step(write_done, ranks=[1])
+    assert request.request_id not in decode.scheduler.requests
+    assert decode.pool.get_num_free_blocks() == free_before
+
+
+@pytest.mark.parametrize("same_step", [False, True])
+def test_finished_save_does_not_free_a_pending_receive(monkeypatch, same_step):
+    """Another MultiConnector child can report `finished_sending` for the
+    timed-out request while the prefill may still write its blocks."""
+    decode = _Decode(monkeypatch)
+    free_before = decode.pool.get_num_free_blocks()
+    request = decode.add_waiting_request()
+    held = decode.pool.get_num_free_blocks()
+    req_ids = {request.request_id}
+    decode.clock.now += TIMEOUT_S
+    decode.step()
+
+    if not same_step:
+        decode.step(saved=req_ids)
+        assert decode.pool.get_num_free_blocks() == held
+    decode.step(req_ids, saved=req_ids if same_step else None)
     assert request.request_id not in decode.scheduler.requests
     assert decode.pool.get_num_free_blocks() == free_before
 

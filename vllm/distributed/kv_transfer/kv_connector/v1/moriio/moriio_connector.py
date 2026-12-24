@@ -567,6 +567,10 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
 
+    def take_unavailable_requests(self) -> set[str]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.take_unavailable_requests()
+
     ############################################################
     # Worker Side Methods
     ############################################################
@@ -639,10 +643,6 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             "Connector metadata not initialized yet"
         )
         self.connector_worker.wait_for_save(self._connector_metadata)
-
-    def take_unavailable_requests(self) -> set[str]:
-        assert self.connector_scheduler is not None
-        return self.connector_scheduler.take_unavailable_requests()
 
     def has_pending_push_work(self) -> bool:
         return (

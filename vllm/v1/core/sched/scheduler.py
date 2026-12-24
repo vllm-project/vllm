@@ -4257,6 +4257,12 @@ class Scheduler(SchedulerInterface):
             self.connector.update_connector_output(kv_connector_output)
 
         # KV Connector:: update recv and send status from last step.
+        for req_id in kv_connector_output.finished_sending or ():
+            logger.debug("Finished sending KV transfer for request %s", req_id)
+            assert req_id in self.requests
+            if req_id in self._aborted_kv_loads:
+                continue  # A load still writes the blocks: finished_recving frees.
+            self._free_blocks(self.requests[req_id])
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
             assert req_id in self.requests
@@ -4269,10 +4275,6 @@ class Scheduler(SchedulerInterface):
                 assert RequestStatus.is_finished(req.status)
                 self._aborted_kv_loads.discard(req_id)
                 self._free_blocks(self.requests[req_id])
-        for req_id in kv_connector_output.finished_sending or ():
-            logger.debug("Finished sending KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._free_blocks(self.requests[req_id])
 
     def _update_requests_with_invalid_blocks(
         self,
