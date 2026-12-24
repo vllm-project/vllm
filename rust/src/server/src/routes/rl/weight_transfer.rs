@@ -27,6 +27,24 @@ pub(crate) struct UpdateWeightsRequest {
     update_info: Option<JsonValue>,
 }
 
+impl UpdateWeightsRequest {
+    /// The backend-specific update info: one JSON object for every worker, or
+    /// a list of per-worker objects.
+    fn into_update_info(self) -> Result<JsonValue, ApiError> {
+        self.update_info
+            .filter(|info| {
+                info.is_object()
+                    || info.as_array().is_some_and(|items| items.iter().all(JsonValue::is_object))
+            })
+            .ok_or_else(|| {
+                invalid_request!(
+                    param = Some("update_info"),
+                    "'update_info' must be a JSON object or a list of per-worker JSON objects",
+                )
+            })
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub(crate) struct FinishWeightUpdateRequest {
     weight_version: Option<String>,
@@ -105,6 +123,25 @@ pub async fn shutdown_weight_transfer_engine(
     }))
 }
 
+/// Stage the next weight version while the engines keep serving.
+pub async fn stage_weights(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<UpdateWeightsRequest>,
+) -> Result<Json<MessageResponse>, ApiError> {
+    let update_info = body.into_update_info()?;
+
+    let _recorder = METRICS.api_server.record_weight_operation("stage");
+    state
+        .engine_core_client()
+        .stage_weights(update_info)
+        .await
+        .map_err(|error| utility_call_error("stage_weights", error))?;
+
+    Ok(Json(MessageResponse {
+        message: "Weights staged",
+    }))
+}
+
 /// Start a weight update transaction.
 pub async fn start_weight_update(
     State(state): State<Arc<AppState>>,
@@ -142,18 +179,7 @@ pub async fn update_weights(
     State(state): State<Arc<AppState>>,
     Json(body): Json<UpdateWeightsRequest>,
 ) -> Result<Json<MessageResponse>, ApiError> {
-    let update_info = body
-        .update_info
-        .filter(|info| {
-            info.is_object()
-                || info.as_array().is_some_and(|items| items.iter().all(JsonValue::is_object))
-        })
-        .ok_or_else(|| {
-            invalid_request!(
-                param = Some("update_info"),
-                "'update_info' must be a JSON object or a list of per-worker JSON objects",
-            )
-        })?;
+    let update_info = body.into_update_info()?;
 
     let _recorder = METRICS.api_server.record_weight_operation("update");
     state

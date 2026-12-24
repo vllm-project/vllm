@@ -264,6 +264,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
                 "/shutdown_weight_transfer_engine",
                 post(weight_transfer::shutdown_weight_transfer_engine),
             )
+            .route("/stage_weights", post(weight_transfer::stage_weights))
             .route(
                 "/start_weight_update",
                 post(weight_transfer::start_weight_update),
