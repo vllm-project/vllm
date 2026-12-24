@@ -87,6 +87,22 @@ of falling back to sparse MQA and labeling its timing as the requested backend.
 FP8 output comparisons also require an MHA prefill route; an automatic sparse
 MQA route reports an error instead of silently omitting output quantization.
 
+## Host-buffer KV copy benchmark
+
+Run this benchmark from the repository root to compare grouped and coalesced
+copies between host memory and a CUDA device at a fixed transfer size.
+
+```bash
+python3 benchmarks/kernels/benchmark_host_buffer_kv_copy.py \
+  --num-layers 1 --num-blocks 64 --blocks-per-request 61 --groups 1 3 6 --op-counts
+```
+
+Each row splits all 61 blocks as evenly as possible. Six groups receive
+10, 10, 10, 10, 10 and 11 blocks. Set `--blocks-per-request` between 1 and
+`--num-blocks`. Each group needs at least one block, so for requests smaller
+than six blocks, override the default `--groups 1 2 3 6`. For example, use
+`--blocks-per-request 2 --groups 1 2`.
+
 ## Dataset Overview
 
 <style>
