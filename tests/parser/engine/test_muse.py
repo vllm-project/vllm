@@ -210,3 +210,49 @@ def test_parallel_tool_calls_survive_detokenizer_holdback():
         ("get_weather", {"city": "Paris"}),
         ("get_weather", {"city": "Rome"}),
     ]
+
+
+def test_parallel_tool_calls_survive_handoff_cut_in_next_header():
+    tools = [_tool("get_weather", {"city": {"type": "string"}})]
+    first = _call("get_weather", city="Paris") + EOM
+    next_header = f"{H} to=get_weather"
+    raw = first + next_header + _call("get_weather", city="Rome").removeprefix(
+        " to=get_weather"
+    ) + EOT
+    tokens = _tokens(raw)
+    request = ChatCompletionRequest(
+        model="muse",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=tools,
+        tool_choice="auto",
+        stream=True,
+    )
+    prompt_ids: list[int] = []
+    start_cut = len(_tokens(first))
+    end_cut = len(_tokens(first + next_header))
+
+    for cut in range(start_cut, end_cut + 1):
+        parser = _muse_parser(tokens, tools)
+        content = ""
+        args_by_index: dict[int, str] = {}
+        pieces = [tokens[:cut], tokens[cut:]]
+        for idx, piece in enumerate(pieces):
+            delta = parser.parse_delta(
+                delta_text="".join(text for _, text in piece),
+                delta_token_ids=[tid for tid, _ in piece],
+                request=request,
+                prompt_token_ids=prompt_ids,
+                finished=idx == len(pieces) - 1,
+            )
+            if delta is None:
+                continue
+            content += delta.content or ""
+            for call in delta.tool_calls or []:
+                if call.function and call.function.arguments:
+                    args_by_index[call.index] = (
+                        args_by_index.get(call.index, "") + call.function.arguments
+                    )
+        assert content == "", f"cut={cut}: leaked content {content!r}"
+        assert [
+            json.loads(args)["city"] for _, args in sorted(args_by_index.items())
+        ] == ["Paris", "Rome"], f"cut={cut}: got {args_by_index!r}"
