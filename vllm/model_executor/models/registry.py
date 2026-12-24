@@ -147,6 +147,7 @@ _TEXT_GENERATION_MODELS = {
     "Lfm2MoeForCausalLM": ("lfm2_moe", "Lfm2MoeForCausalLM"),
     "Lfm3ForCausalLM": ("lfm3", "Lfm3ForCausalLM"),
     "LagunaForCausalLM": ("laguna", "LagunaForCausalLM"),
+    "LaraMiniForCausalLM": ("lara_mini", "LaraMiniForCausalLM"),
     "Llama4ForCausalLM": ("llama4", "Llama4ForCausalLM"),
     "LongcatFlashForCausalLM": ("longcat_flash", "LongcatFlashForCausalLM"),
     "LongcatFlashNgramForCausalLM": (
@@ -201,7 +202,7 @@ _TEXT_GENERATION_MODELS = {
         "nemotron_dllm",
         "NemotronLabsDiffusionForBlockDiffusion",
     ),
-    "MuseGlimmerForCausalLM": ("muse_glimmer", "MuseGlimmerForCausalLM"),
+    "MuseGlimmerForCausalLM": ("vllm.models.muse_glimmer", "MuseGlimmerForCausalLM"),
     "OlmoHybridForCausalLM": ("olmo_hybrid", "OlmoHybridForCausalLM"),
     "OPTForCausalLM": ("opt", "OPTForCausalLM"),
     "OrionForCausalLM": ("orion", "OrionForCausalLM"),
@@ -603,7 +604,10 @@ _MULTIMODAL_MODELS = {
         "NemotronShortcutForConditionalGeneration",
     ),
     "NVLM_D": ("nvlm_d", "NVLM_D_Model"),
-    "MuseGlimmerForConditionalGeneration": ("muse_glimmer", "MuseGlimmerForCausalLM"),
+    "MuseGlimmerForConditionalGeneration": (
+        "vllm.models.muse_glimmer",
+        "MuseGlimmerForCausalLM",
+    ),
     "MuseSparkForConditionalGeneration": (
         "vllm.models.muse_spark",
         "MuseSparkForConditionalGeneration",
