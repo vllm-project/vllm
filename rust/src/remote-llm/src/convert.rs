@@ -7,11 +7,13 @@ use std::num::NonZeroU32;
 
 use serde_json::Value;
 use uuid::Uuid;
+use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
 use vllm_llm::{Error as LlmError, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob};
 use vllm_proto as pb;
 use vllm_proto::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson;
 use vllm_proto::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson;
+use vllm_proto::kv_hint_action::PayloadEncoding::PayloadJson;
 
 /// Encode an already lowered token request for a remote generation RPC.
 pub(crate) fn to_grpc_request(
@@ -120,6 +122,7 @@ pub(crate) fn to_grpc_request(
         stream_interval: sampling_params.stream_interval.map(NonZeroU32::get),
         watermarking: Some(sampling_params.watermarking),
         kv: Some(kv),
+        kv_hints: request.kv_hints.map(kv_hints_to_proto),
         engine_reasoning_gate: (request.reasoning_ended.is_some() || kwargs.is_some()).then_some(
             pb::EngineReasoningGate {
                 reasoning_ended: request.reasoning_ended,
@@ -128,6 +131,27 @@ pub(crate) fn to_grpc_request(
         ),
         ..Default::default()
     })
+}
+
+/// Encode a hint envelope. JSON payloads keep 64-bit integers, such as block
+/// hashes, exact.
+fn kv_hints_to_proto(hints: KvHintsEnvelope) -> pb::KvHintsEnvelope {
+    pb::KvHintsEnvelope {
+        protocol_version: hints.protocol_version,
+        message_id: hints.message_id,
+        actions: hints
+            .actions
+            .into_iter()
+            .map(|action| pb::KvHintAction {
+                action_id: action.action_id,
+                action_type: action.action_type,
+                action_version: action.action_version,
+                payload_encoding: Some(PayloadJson(
+                    Value::Object(action.payload.into_iter().collect()).to_string(),
+                )),
+            })
+            .collect(),
+    }
 }
 
 /// Select the candidates to return besides the sampled or prompt token. Token

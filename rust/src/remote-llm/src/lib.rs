@@ -221,9 +221,6 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
             field: "lora_request",
         });
     }
-    if request.kv_hints.is_some() {
-        return Err(Error::Unsupported { field: "kv_hints" });
-    }
 
     let sampling_params = &request.sampling_params;
     if sampling_params.prompt_logprob_token_ids.is_some() {
