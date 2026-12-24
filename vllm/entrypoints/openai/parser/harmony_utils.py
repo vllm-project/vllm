@@ -365,17 +365,17 @@ def parse_chat_input_to_harmony_message(
     tool_calls = chat_msg.get("tool_calls", [])
 
     if role == "assistant" and tool_calls:
-        content = flatten_input_text_content(chat_msg.get("content"))
-        if content:
-            commentary_msg = Message.from_role_and_content(Role.ASSISTANT, content)
-            commentary_msg = commentary_msg.with_channel("commentary")
-            msgs.append(commentary_msg)
-
         reasoning = chat_msg.get("reasoning")
         if reasoning:
             analysis_msg = Message.from_role_and_content(Role.ASSISTANT, reasoning)
             analysis_msg = analysis_msg.with_channel("analysis")
             msgs.append(analysis_msg)
+
+        content = flatten_input_text_content(chat_msg.get("content"))
+        if content:
+            commentary_msg = Message.from_role_and_content(Role.ASSISTANT, content)
+            commentary_msg = commentary_msg.with_channel("commentary")
+            msgs.append(commentary_msg)
 
         for call in tool_calls:
             func = call.get("function", {})

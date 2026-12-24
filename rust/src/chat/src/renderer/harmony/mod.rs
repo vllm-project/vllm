@@ -521,9 +521,9 @@ fn peel_leading_instructions<'a>(
 /// with JSON content, and consecutive other blocks of one channel (see
 /// [`block_channel`]) become one message.
 ///
-/// Python instead always writes commentary, reasoning, calls, then the answer,
-/// since its input has no order between them. The model writes reasoning before
-/// the commentary of a call, so Python's order rewrites its turn in the history.
+/// Python instead always writes reasoning, commentary, calls, then the answer,
+/// since its input has no order between them. This is the order the model uses,
+/// but it does not keep blocks that are interleaved with calls.
 fn write_assistant(
     out: &mut HarmonyWriter<'_>,
     content: &[AssistantContentBlock],

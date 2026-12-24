@@ -685,13 +685,13 @@ class TestParseChatInputToHarmonyMessage:
             [
                 {
                     "role": "assistant",
-                    "channel": "commentary",
-                    "content": "I'll call the tool.",
+                    "channel": "analysis",
+                    "content": "I should use the get_weather tool.",
                 },
                 {
                     "role": "assistant",
-                    "channel": "analysis",
-                    "content": "I should use the get_weather tool.",
+                    "channel": "commentary",
+                    "content": "I'll call the tool.",
                 },
                 {
                     "role": "assistant",
