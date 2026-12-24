@@ -67,12 +67,9 @@ def parse_args():
     parser.add_argument("--eagle-dir", type=str, default=None)
     parser.add_argument("--draft-model", type=str, default=None)
     parser.add_argument("--custom-mm-prompts", action="store_true")
-    parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
-    parser.add_argument("--disable-padded-drafter-batch", action="store_true")
+    parser.add_argument("--gpu-memory-utilization", type=float, default=None)
     parser.add_argument("--max-num-seqs", type=int, default=None)
-    parser.add_argument("--parallel-drafting", action="store_true")
     parser.add_argument("--allowed-local-media-path", type=str, default="")
-    parser.add_argument("--use-heterogeneous-vocab", action="store_true")
     return parser.parse_args()
 
 
@@ -117,8 +114,6 @@ def main(args):
             "method": args.method,
             "model": eagle_dir,
             "num_speculative_tokens": args.num_spec_tokens,
-            "disable_padded_drafter_batch": args.disable_padded_drafter_batch,
-            "parallel_drafting": args.parallel_drafting,
         }
     elif args.method == "ngram":
         speculative_config = {
@@ -135,8 +130,6 @@ def main(args):
             "num_speculative_tokens": args.num_spec_tokens,
             "enforce_eager": args.enforce_eager,
             "max_model_len": args.max_model_len,
-            "parallel_drafting": args.parallel_drafting,
-            "use_heterogeneous_vocab": args.use_heterogeneous_vocab,
         }
     elif args.method == "mtp":
         speculative_config = {
@@ -148,7 +141,6 @@ def main(args):
 
     llm = LLM(
         model=model_dir,
-        trust_remote_code=True,
         tensor_parallel_size=args.tp,
         enable_chunked_prefill=args.enable_chunked_prefill,
         enforce_eager=args.enforce_eager,
@@ -191,6 +183,7 @@ def main(args):
     num_draft_tokens = 0
     num_accepted_tokens = 0
     acceptance_counts = [0] * args.num_spec_tokens
+    draft_counts = [0] * args.num_spec_tokens
     for metric in metrics:
         if metric.name == "vllm:spec_decode_num_drafts":
             assert isinstance(metric, Counter)
@@ -205,6 +198,10 @@ def main(args):
             assert isinstance(metric, Vector)
             for pos in range(len(metric.values)):
                 acceptance_counts[pos] += metric.values[pos]
+        elif metric.name == "vllm:spec_decode_num_draft_tokens_per_pos":
+            assert isinstance(metric, Vector)
+            for pos in range(len(metric.values)):
+                draft_counts[pos] += metric.values[pos]
 
     print("-" * 50)
     print(f"total_num_output_tokens: {total_num_output_tokens}")
@@ -215,9 +212,12 @@ def main(args):
     print(f"mean acceptance length: {acceptance_length:.2f}")
     print("-" * 50)
 
-    # print acceptance at each token position
+    # print acceptance at each token position, over the drafts that reached it
     for i in range(len(acceptance_counts)):
-        acceptance_rate = acceptance_counts[i] / num_drafts if num_drafts > 0 else 0
+        drafted = draft_counts[i]
+        acceptance_rate = (
+            acceptance_counts[i] / drafted if drafted > 0 else float("nan")
+        )
         print(f"acceptance at token {i}: {acceptance_rate:.2f}")
 
     return acceptance_length

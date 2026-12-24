@@ -16,6 +16,7 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.rl.online.metrics import weight_operation_metrics
 from vllm.logger import init_logger
+from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 from vllm.v1.engine import PauseMode
 
 logger = init_logger(__name__)
@@ -36,18 +37,20 @@ async def pause_generation(
 ) -> JSONResponse:
     """Pause generation requests to allow weight updates.
 
-    In ``abort`` and ``wait`` modes new requests are rejected with HTTP 503
-    until /resume; ``keep`` continues to accept and queue them.
+    In `abort` and `wait` modes new requests are rejected with HTTP 503
+    until /resume; `keep` continues to accept and queue them.
 
     Args:
         raw_request: The incoming FastAPI request, used to reach the engine
             client on the app state.
         mode: How to handle in-flight requests:
-            - ``"abort"``: Abort all in-flight requests immediately (default).
-            - ``"wait"``: Wait for in-flight requests to complete.
-            - ``"keep"``: Freeze requests in queue; they resume on /resume.
+            - `"abort"`: Abort all in-flight requests immediately (default).
+            - `"wait"`: Wait for in-flight requests to complete.
+            - `"keep"`: Freeze requests in queue; they resume on /resume.
         clear_cache: DEPRECATED. Whether to clear KV/prefix caches after
-            draining. Ignored when mode="keep".
+            draining. With `mode="keep"`, `clear_cache=True` preempts the
+            running requests, which are recomputed on resume, and
+            `clear_cache=False` leaves them in place.
 
     """
     engine = engine_client(raw_request)
@@ -98,7 +101,7 @@ async def resume_generation(raw_request: Request) -> JSONResponse:
 async def abort_requests(raw_request: Request) -> JSONResponse:
     """Abort in-flight requests without pausing the scheduler.
 
-    Empty/missing ``request_ids`` aborts all in-flight requests.
+    Empty/missing `request_ids` aborts all in-flight requests.
     """
     engine = engine_client(raw_request)
 
@@ -178,6 +181,18 @@ async def shutdown_weight_transfer_engine(raw_request: Request):
     return JSONResponse(content={"message": "Weight transfer shut down"})
 
 
+@router.post("/stage_weights")
+async def stage_weights(
+    raw_request: Request,
+    update_info: Annotated[WeightTransferUpdatePayload, Body(embed=True)],
+):
+    with weight_operation_metrics().record("stage"):
+        await engine_client(raw_request).stage_weights(
+            request=WeightTransferUpdateRequest(update_info=update_info)
+        )
+    return JSONResponse(content={"message": "Weights staged"})
+
+
 @router.post("/start_weight_update")
 async def start_weight_update(raw_request: Request):
     with weight_operation_metrics().record("start"):
@@ -208,10 +223,19 @@ async def update_weights(
 async def finish_weight_update(
     raw_request: Request,
     weight_version: Annotated[str | None, Body(embed=True)] = None,
+    baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
+    model: Annotated[WeightCheckerModel, Body(embed=True)] = "target",
 ):
+    """Finish the weight update; with a baseline, also compare the weights."""
+    client = engine_client(raw_request)
+    if baseline is not None:
+        await _check_weight_checker_conflict(client, model)
     with weight_operation_metrics().record("finish"):
-        await engine_client(raw_request).finish_weight_update(weight_version)
-    return JSONResponse(content={"message": "Weight update finished"})
+        await client.finish_weight_update(weight_version)
+    content: dict[str, Any] = {"message": "Weight update finished"}
+    if baseline is not None:
+        content |= _compare(await _weight_checksums(client, model), baseline)
+    return JSONResponse(content=content)
 
 
 @router.post("/update_weight_version")
@@ -234,36 +258,61 @@ async def weight_checker(
     raw_request: Request,
     action: Annotated[Literal["checksum", "reset", "compare"], Body(embed=True)],
     baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
+    model: Annotated[WeightCheckerModel, Body(embed=True)] = "target",
 ) -> JSONResponse:
     """Checksum, reset, or compare model weights against a baseline."""
     client = engine_client(raw_request)
-    if action == "reset":
-        await client.collective_rpc("reset_weights")
-        return JSONResponse(content={"status": "reset"})
     if action == "compare" and baseline is None:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail="action='compare' requires a 'baseline' object",
         )
+    await _check_weight_checker_conflict(client, model, reset=action == "reset")
+    if action == "reset":
+        await client.collective_rpc("reset_weights", args=(model,))
+        return JSONResponse(content={"status": "reset"})
 
+    checksums = await _weight_checksums(client, model)
+    if action == "checksum":
+        return JSONResponse(content={"checksums": checksums})
+    assert baseline is not None
+    return JSONResponse(content=_compare(checksums, baseline))
+
+
+async def _check_weight_checker_conflict(
+    client: EngineClient, model: WeightCheckerModel, *, reset: bool = False
+) -> None:
+    if model == "target":
+        return
+    # Check every worker before any of them changes its weights.
+    conflicts = await client.collective_rpc(
+        "weight_checker_conflict", args=(model, reset)
+    )
+    if conflict := next(filter(None, conflicts), None):
+        raise HTTPException(status_code=HTTPStatus.CONFLICT.value, detail=conflict)
+
+
+async def _weight_checksums(
+    client: EngineClient, model: WeightCheckerModel = "target"
+) -> dict[str, str]:
     checksums: dict[str, str] = {}
-    for worker_checksums in await client.compute_weight_checksums():
+    for worker_checksums in await client.compute_weight_checksums(model):
         if duplicates := checksums.keys() & worker_checksums.keys():
             raise HTTPException(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
                 detail=f"Duplicate weight checksum keys: {sorted(duplicates)}",
             )
         checksums.update(worker_checksums)
-    if action == "checksum":
-        return JSONResponse(content={"checksums": checksums})
+    return checksums
 
-    assert baseline is not None
+
+def _compare(checksums: dict[str, str], baseline: dict[str, str]) -> dict[str, Any]:
     mismatches = sorted(
         key
         for key in checksums.keys() | baseline.keys()
         if checksums.get(key) != baseline.get(key)
     )
-    return JSONResponse(content={"match": not mismatches, "mismatches": mismatches})
+    return {"match": not mismatches, "mismatches": mismatches}
 
 
 @router.get("/get_world_size")

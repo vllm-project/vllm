@@ -28,14 +28,13 @@ pub enum StructuredOutputBackend {
     Xgrammar,
     Guidance,
     Outlines,
-    LmFormatEnforcer,
 }
 
 impl StructuredOutputBackend {
     /// Reject a constraint this backend cannot compile, or would accept but
     /// enforce only in part, as Python's request validation for the backend
     /// does.
-    fn check_supported(self, constraint: &StructuredOutputConstraint) -> Result<()> {
+    pub fn check_supported(self, constraint: &StructuredOutputConstraint) -> Result<()> {
         use StructuredOutputBackend::*;
         use StructuredOutputConstraint::*;
 
@@ -72,14 +71,6 @@ impl StructuredOutputBackend {
             ),
             (Outlines, StructuralTag(_)) => unsupported(
                 "Outlines structured outputs backend does not support structural_tag \
-                 specifications",
-            ),
-            (LmFormatEnforcer, Grammar(_)) => unsupported(
-                "LM Format Enforcer structured outputs backend does not support grammar \
-                 specifications",
-            ),
-            (LmFormatEnforcer, StructuralTag(_)) => unsupported(
-                "LM Format Enforcer structured outputs backend does not support structural_tag \
                  specifications",
             ),
             _ => Ok(()),
@@ -527,7 +518,7 @@ mod tests {
                 StructuredOutputsParams::json_object(),
                 Some("does not support json_object"),
             ),
-            (Outlines, grammar.clone(), Some("does not support grammar")),
+            (Outlines, grammar, Some("does not support grammar")),
             (
                 Outlines,
                 StructuredOutputsParams::structural_tag(&legacy_tag),
@@ -536,17 +527,6 @@ mod tests {
             (
                 Outlines,
                 StructuredOutputsParams::choice(vec!["a".into()]),
-                None,
-            ),
-            (LmFormatEnforcer, grammar, Some("does not support grammar")),
-            (
-                LmFormatEnforcer,
-                StructuredOutputsParams::structural_tag(&legacy_tag),
-                Some("does not support structural_tag"),
-            ),
-            (
-                LmFormatEnforcer,
-                StructuredOutputsParams::json_object(),
                 None,
             ),
         ];

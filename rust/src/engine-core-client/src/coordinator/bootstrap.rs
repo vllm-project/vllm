@@ -8,6 +8,7 @@ use zeromq::prelude::{Socket, SocketRecv, SocketSend};
 use zeromq::{PullSocket, XPubSocket, ZmqMessage};
 
 use crate::error::{Error, Result, bail_unexpected_handshake_message};
+use crate::transport::{NamedSocketExt as _, within_ready_timeout};
 
 /// Sockets owned by the in-process coordinator: the engine-facing broadcast
 /// and control sockets, and the frontend-facing state publish socket.
@@ -25,16 +26,19 @@ pub(crate) struct CoordinatorBootstrap {
 impl CoordinatorBootstrap {
     /// Bind the coordinator sockets on the given host.
     pub(crate) async fn bind(local_host: &str) -> Result<Self> {
+        let endpoint = format!("tcp://{local_host}:0");
+
         let mut input_socket = XPubSocket::new();
-        let input_address = input_socket.bind(&format!("tcp://{local_host}:0")).await?.to_string();
+        let input_address =
+            input_socket.bind_named("coordinator input", &endpoint).await?.to_string();
 
         let mut output_socket = PullSocket::new();
         let output_address =
-            output_socket.bind(&format!("tcp://{local_host}:0")).await?.to_string();
+            output_socket.bind_named("coordinator output", &endpoint).await?.to_string();
 
         let mut frontend_publish_socket = XPubSocket::new();
         let frontend_publish_address = frontend_publish_socket
-            .bind(&format!("tcp://{local_host}:0"))
+            .bind_named("coordinator frontend publish", &endpoint)
             .await?
             .to_string();
 
@@ -53,7 +57,7 @@ impl CoordinatorBootstrap {
     pub(crate) async fn wait_for_startup_gate(
         &mut self,
         engine_count: usize,
-        ready_timeout: Duration,
+        ready_timeout: Option<Duration>,
     ) -> Result<()> {
         wait_for_engine_subscriptions(&mut self.input_socket, engine_count, ready_timeout).await?;
         send_ready_to_engines(&mut self.input_socket).await?;
@@ -65,17 +69,17 @@ impl CoordinatorBootstrap {
 async fn wait_for_engine_subscriptions(
     input_socket: &mut XPubSocket,
     engine_count: usize,
-    ready_timeout: Duration,
+    ready_timeout: Option<Duration>,
 ) -> Result<()> {
     let mut received = 0;
     while received < engine_count {
-        let message =
-            tokio::time::timeout(ready_timeout, input_socket.recv()).await.map_err(|_| {
-                Error::HandshakeTimeout {
-                    stage: "coordinator engine subscriptions",
-                    timeout: ready_timeout,
-                }
-            })??;
+        let message = within_ready_timeout(ready_timeout, input_socket.recv(), |timeout| {
+            Error::HandshakeTimeout {
+                stage: "coordinator engine subscriptions".into(),
+                timeout,
+            }
+        })
+        .await??;
         if !is_subscribe_all(&message) {
             bail_unexpected_handshake_message!(
                 "expected coordinator subscription [0x01], got {message:?}"

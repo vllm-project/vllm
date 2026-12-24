@@ -15,10 +15,34 @@
 //! - `sha256` and `sha256_cbor`:
 //!   <https://github.com/vllm-project/vllm/blob/main/vllm/utils/hashing.py>
 
-use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::ptr;
+
+use foreign_types::ForeignType;
+use openssl::error::ErrorStack;
+use openssl::md::Md;
+use openssl::md_ctx::MdCtx;
 
 use crate::protocol::handshake::PrefixHashConfig;
-use crate::protocol::request::{BlockHash, EngineCoreRequest};
+use crate::protocol::request::BlockHash;
+
+/// The adapter identity that participates in each block hash.
+#[derive(Debug, Clone, Copy)]
+pub struct LoraKey<'a> {
+    pub name: &'a str,
+    pub path: &'a str,
+}
+
+/// Inputs to prefix hashing.
+pub struct HashRequest<'a> {
+    pub token_ids: Cow<'a, [u32]>,
+    pub cache_salt: Option<&'a str>,
+    pub lora: Option<LoraKey<'a>>,
+    pub has_mm_features: bool,
+    pub has_prompt_embeds: bool,
+    pub is_mixed_prompt: bool,
+}
 
 /// Python's C pickler starts a new frame once one reaches 64 KiB, which this
 /// encoder doesn't reproduce, so longer keys are left to the engine.
@@ -72,7 +96,7 @@ impl<'a> RequestExtraKeys<'a> {
 
 /// Computes the hashes of a prompt's full blocks the way the engine would.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PromptBlockHasher {
+pub struct PromptBlockHasher {
     encoding: KeyEncoding,
     block_size: usize,
     none_hash: Vec<u8>,
@@ -82,7 +106,7 @@ pub(crate) struct PromptBlockHasher {
 impl PromptBlockHasher {
     /// Return a hasher for the engine's config, or `None` when this frontend
     /// can't reproduce its hashes, in which case the engine hashes prompts.
-    pub(crate) fn new(config: &PrefixHashConfig) -> Option<Self> {
+    pub fn new(config: &PrefixHashConfig) -> Option<Self> {
         // TODO: support `xxhash` and `xxhash_cbor` (XXH3-128 over the same
         // encodings).
         let encoding = match config.hash_algo.as_str() {
@@ -104,23 +128,20 @@ impl PromptBlockHasher {
     }
 
     /// Return the request's prompt block hashes, or `None` if the engine has to
-    /// compute them because they need inputs this frontend doesn't encode.
-    pub(crate) fn hash_request(&self, request: &EngineCoreRequest) -> Option<Vec<BlockHash>> {
+    /// compute them because this frontend cannot encode or hash the keys.
+    pub fn hash(&self, request: HashRequest<'_>) -> Option<Vec<BlockHash>> {
         // TODO: encode multimodal extra keys, `("mm", identifier, offset)` per
         // item overlapping the block, and the prompt-embeds keys of mixed-mode
         // requests once this frontend supports prompt embeds.
-        let unsupported = request.mm_features.as_ref().is_some_and(|features| !features.is_empty())
-            || request.prompt_embeds.is_some()
-            || request.prompt_is_token_ids.is_some();
+        let unsupported =
+            request.has_mm_features || request.has_prompt_embeds || request.is_mixed_prompt;
         if unsupported {
             return None;
         }
-        let lora = request.lora_request.as_ref();
+        let lora = request.lora;
         // Python adds no cache-salt key for an empty salt.
-        let cache_salt = request.cache_salt.as_deref().filter(|salt| !salt.is_empty());
-        let strings = (lora.into_iter())
-            .flat_map(|lora| [lora.lora_name.as_str(), lora.lora_path.as_str()])
-            .chain(cache_salt);
+        let cache_salt = request.cache_salt.filter(|salt| !salt.is_empty());
+        let strings = (lora.into_iter()).flat_map(|lora| [lora.name, lora.path]).chain(cache_salt);
         if self.encoding == KeyEncoding::Pickle && may_share_pickled_objects(strings) {
             return None;
         }
@@ -128,18 +149,18 @@ impl PromptBlockHasher {
             lora: lora.map(|lora| {
                 ExtraKey::Tuple(vec![
                     ExtraKey::Str("lora"),
-                    ExtraKey::Str(&lora.lora_name),
-                    ExtraKey::Str(&lora.lora_path),
+                    ExtraKey::Str(lora.name),
+                    ExtraKey::Str(lora.path),
                 ])
             }),
             cache_salt,
         };
-        self.hash_prompt(request.prompt_token_ids.as_deref()?, &keys)
+        self.hash_prompt(&request.token_ids, &keys)
     }
 
     /// Hash each full block of `token_ids` whose lookahead tokens are also in
     /// the prompt, chained from the engine's `NONE_HASH`. Returns `None` for a
-    /// key this frontend can't encode exactly.
+    /// key this frontend cannot encode or hash exactly.
     fn hash_prompt(
         &self,
         token_ids: &[u32],
@@ -169,11 +190,45 @@ impl PromptBlockHasher {
                         encode_cbor_key(&mut key, &parent, &token_ids[start..end], &extra_keys)
                     }
                 }
-                parent = Sha256::digest(&key).to_vec();
+                parent = sha256(&key).ok()?.to_vec();
                 Some(BlockHash(parent.clone()))
             })
             .collect()
     }
+}
+
+/// Hash `data` with OpenSSL's SHA-256.
+///
+/// OpenSSL 3 looks up the provider implementation whenever a context is set up,
+/// which contends across threads, so each thread reuses one context.
+fn sha256(data: &[u8]) -> Result<[u8; 32], ErrorStack> {
+    thread_local! {
+        static CONTEXT: Cell<Option<MdCtx>> = const { Cell::new(None) };
+    }
+    let mut ctx = match CONTEXT.take() {
+        Some(ctx) => ctx,
+        None => {
+            let mut ctx = MdCtx::new()?;
+            ctx.digest_init(Md::sha256())?;
+            ctx
+        }
+    };
+    ctx.digest_update(data)?;
+    let mut digest = [0; 32];
+    // `MdCtx::digest_final` would reset the context, so call EVP directly.
+    //
+    // SAFETY: `ctx` is set up for SHA-256, whose digest fits in `digest`. A null
+    // digest type restarts the same algorithm.
+    unsafe {
+        if openssl_sys::EVP_DigestFinal_ex(ctx.as_ptr(), digest.as_mut_ptr(), ptr::null_mut()) != 1
+            || openssl_sys::EVP_DigestInit_ex(ctx.as_ptr(), ptr::null(), ptr::null_mut()) != 1
+        {
+            return Err(ErrorStack::get());
+        }
+    }
+    // An error above drops the context instead of putting it back.
+    CONTEXT.set(Some(ctx));
+    Ok(digest)
 }
 
 /// Whether pickle may write one of these strings as a reference to an
@@ -349,18 +404,48 @@ fn write_cbor_head(out: &mut Vec<u8>, major: u8, value: u64) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use serde::Deserialize;
-
+pub(crate) mod tests {
     use super::*;
-    use crate::protocol::lora::LoraRequest;
 
-    const SHA256_NONE_HASH: &str =
+    /// Hex-encoded first parent for `sha256` without `PYTHONHASHSEED`.
+    pub(crate) const SHA256_NONE_HASH: &str =
         "066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d71198";
-    const SHA256_CBOR_NONE_HASH: &str =
+    /// Hex-encoded first parent for `sha256_cbor` without `PYTHONHASHSEED`.
+    pub(crate) const SHA256_CBOR_NONE_HASH: &str =
         "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0";
+
+    #[test]
+    fn unavailable_sha256_leaves_hashing_to_the_engine() {
+        if openssl::version::number() < 0x3000_0000 {
+            return; // Provider properties require OpenSSL 3.
+        }
+        const CHILD: &str = "VLLM_TEST_UNAVAILABLE_SHA256";
+        if std::env::var_os(CHILD).is_some() {
+            for algo in ["sha256", "sha256_cbor"] {
+                assert_eq!(hasher(algo, 2, 0).hash(request(&[1, 2, 3, 4])), None);
+            }
+            return;
+        }
+
+        // OpenSSL reads its provider configuration once per process.
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config.path(),
+            "openssl_conf = init\n[init]\nalg_section = alg\n[alg]\ndefault_properties = provider=missing\n",
+        )
+        .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "prompt_block_hasher::tests::unavailable_sha256_leaves_hashing_to_the_engine",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OPENSSL_CONF", config.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 
     fn hasher(hash_algo: &str, block_size: u64, lookahead: u64) -> PromptBlockHasher {
         let none_hash = match hash_algo {
@@ -376,90 +461,26 @@ mod tests {
         .unwrap()
     }
 
-    fn request(prompt_token_ids: Vec<u32>) -> EngineCoreRequest {
-        EngineCoreRequest {
-            prompt_token_ids: Some(prompt_token_ids),
-            ..EngineCoreRequest::default()
-        }
-    }
-
-    fn lora_request(lora_name: &str, lora_path: &str) -> LoraRequest {
-        LoraRequest {
-            lora_name: lora_name.to_string(),
-            lora_int_id: 1,
-            lora_path: lora_path.to_string(),
-            base_model_name: None,
-            load_inplace: false,
-            is_3d_lora_weight: false,
-        }
-    }
-
-    /// Prompt block hashes from the Python engine, kept current by
-    /// `tests/v1/core/test_prompt_block_hash_vectors.py` in the repo root, which
-    /// fails if the engine's hashing changes.
-    const PYTHON_VECTORS: &str = include_str!("tests/prompt_block_hash_vectors.json");
-
-    #[derive(Deserialize)]
-    struct Vectors {
-        none_hashes: HashMap<String, String>,
-        cases: Vec<VectorCase>,
-    }
-
-    #[derive(Deserialize)]
-    struct VectorCase {
-        name: String,
-        hash_algo: String,
-        block_size: u64,
-        num_lookahead_tokens: u64,
-        lora: Option<VectorLora>,
-        cache_salt: Option<String>,
-        prompt_token_ids: Vec<u32>,
-        block_hashes: Vec<String>,
-    }
-
-    #[derive(Deserialize)]
-    struct VectorLora {
-        name: String,
-        path: String,
-    }
-
-    /// Plain, LoRA, cache-salt and lookahead requests at several block sizes,
-    /// against `Request.block_hashes` from the real `get_request_block_hasher`
-    /// with `sha256` and `sha256_cbor`.
-    #[test]
-    fn prompt_block_hashes_match_python_engine() {
-        let vectors: Vectors = serde_json::from_str(PYTHON_VECTORS).unwrap();
-        // The vectors chain from the engine's default-seed `NONE_HASH`.
-        assert_eq!(vectors.none_hashes["sha256"], SHA256_NONE_HASH);
-        assert_eq!(vectors.none_hashes["sha256_cbor"], SHA256_CBOR_NONE_HASH);
-        assert!(!vectors.cases.is_empty());
-        for case in vectors.cases {
-            let request = EngineCoreRequest {
-                lora_request: case.lora.map(|lora| lora_request(&lora.name, &lora.path)),
-                cache_salt: case.cache_salt,
-                ..request(case.prompt_token_ids)
-            };
-            let hashes = hasher(&case.hash_algo, case.block_size, case.num_lookahead_tokens)
-                .hash_request(&request)
-                .unwrap_or_else(|| panic!("{} {}: not hashed", case.hash_algo, case.name));
-            let hashes: Vec<_> = hashes.iter().map(|hash| hex::encode(&hash.0)).collect();
-            assert_eq!(
-                hashes, case.block_hashes,
-                "{} {}",
-                case.hash_algo, case.name
-            );
+    fn request(ids: &[u32]) -> HashRequest<'_> {
+        HashRequest {
+            token_ids: ids.into(),
+            cache_salt: None,
+            lora: None,
+            has_mm_features: false,
+            has_prompt_embeds: false,
+            is_mixed_prompt: false,
         }
     }
 
     #[test]
     fn prompt_without_a_full_block_has_no_hashes() {
         assert_eq!(
-            hasher("sha256", 16, 0).hash_request(&request(vec![1; 15])),
+            hasher("sha256", 16, 0).hash(request(&[1; 15])),
             Some(vec![])
         );
         // The lookahead tokens of the only full block are missing.
         assert_eq!(
-            hasher("sha256", 16, 2).hash_request(&request(vec![1; 17])),
+            hasher("sha256", 16, 2).hash(request(&[1; 17])),
             Some(vec![])
         );
     }
@@ -467,22 +488,16 @@ mod tests {
     #[test]
     fn token_id_beyond_i32_is_left_to_the_engine() {
         let tokens = vec![1, 0x8000_0000];
-        assert_eq!(
-            hasher("sha256", 2, 0).hash_request(&request(tokens.clone())),
-            None
-        );
+        assert_eq!(hasher("sha256", 2, 0).hash(request(&tokens)), None);
         // CBOR encodes every u32 directly.
-        assert!(hasher("sha256_cbor", 2, 0).hash_request(&request(tokens)).is_some());
+        assert!(hasher("sha256_cbor", 2, 0).hash(request(&tokens)).is_some());
     }
 
     #[test]
     fn key_longer_than_a_pickle_frame_is_left_to_the_engine() {
         let tokens = vec![70_000; 16 * 1024];
-        assert_eq!(
-            hasher("sha256", 16 * 1024, 0).hash_request(&request(tokens.clone())),
-            None
-        );
-        assert!(hasher("sha256_cbor", 16 * 1024, 0).hash_request(&request(tokens)).is_some());
+        assert_eq!(hasher("sha256", 16 * 1024, 0).hash(request(&tokens)), None);
+        assert!(hasher("sha256_cbor", 16 * 1024, 0).hash(request(&tokens)).is_some());
     }
 
     #[test]
@@ -500,24 +515,29 @@ mod tests {
     #[test]
     fn unsupported_requests_are_left_to_the_engine() {
         let pickle = hasher("sha256", 2, 0);
-        let base = request(vec![1, 2, 3, 4]);
+        let ids = [1, 2, 3, 4];
         // Python adds no cache-salt key for an empty salt.
-        let empty_salt = EngineCoreRequest {
-            cache_salt: Some(String::new()),
-            ..base.clone()
+        let empty_salt = HashRequest {
+            cache_salt: Some(""),
+            ..request(&ids)
         };
-        assert_eq!(pickle.hash_request(&empty_salt), pickle.hash_request(&base));
-        let mixed = EngineCoreRequest {
-            prompt_is_token_ids: Some(vec![true; 4]),
-            ..base.clone()
+        assert_eq!(pickle.hash(empty_salt), pickle.hash(request(&ids)));
+        let multimodal = HashRequest {
+            has_mm_features: true,
+            ..request(&ids)
         };
-        assert_eq!(pickle.hash_request(&mixed), None);
+        assert_eq!(pickle.hash(multimodal), None);
+        let embeds = HashRequest {
+            has_prompt_embeds: true,
+            ..request(&ids)
+        };
+        assert_eq!(pickle.hash(embeds), None);
         // Pickle might write these strings as references to an earlier object:
         // repeated shared strings, or one that could be a key literal.
-        let lora = |lora_name: &str, lora_path: &str, cache_salt: Option<&str>| EngineCoreRequest {
-            lora_request: Some(lora_request(lora_name, lora_path)),
-            cache_salt: cache_salt.map(str::to_string),
-            ..base.clone()
+        let lora = |name, path, cache_salt| HashRequest {
+            lora: Some(LoraKey { name, path }),
+            cache_salt,
+            ..request(&ids)
         };
         for request in [
             lora("a", "a", None),
@@ -526,13 +546,14 @@ mod tests {
             lora("lora", "/p", None),
             lora("adapter", "/p", Some("cache_salt")),
         ] {
-            assert_eq!(pickle.hash_request(&request), None, "{request:?}");
+            let keys = (request.lora, request.cache_salt);
+            assert_eq!(pickle.hash(request), None, "{keys:?}");
         }
         // Equal strings that CPython doesn't share are distinct objects.
-        assert!(pickle.hash_request(&lora("adapter", "/p", Some("adapter"))).is_some());
-        assert!(pickle.hash_request(&lora("a", "b", None)).is_some());
+        assert!(pickle.hash(lora("adapter", "/p", Some("adapter"))).is_some());
+        assert!(pickle.hash(lora("a", "b", None)).is_some());
         // CBOR has no memo.
         let cbor = hasher("sha256_cbor", 2, 0);
-        assert!(cbor.hash_request(&lora("a", "a", None)).is_some());
+        assert!(cbor.hash(lora("a", "a", None)).is_some());
     }
 }
