@@ -239,38 +239,17 @@ def test_git_common_dir_resolves_when_dot_git_is_a_file():
         assert common != git_path
 
 
-def test_revision_launch_imports_baseline_tree_from_head_cwd(tmp_path: Path):
-    baseline = tmp_path / "baseline"
-    package = baseline / "vllm"
-    package.mkdir(parents=True)
-    (package / "__init__.py").write_text('MARKER = "baseline"\n')
-    env = utils.revision_launch_env(baseline, tmp_path / "launch")
-    imported = subprocess.check_output(
-        [sys.executable, "-c", "import vllm; print(vllm.MARKER)"],
-        cwd=benchmark.REPO_ROOT,
-        env=env,
+def test_installed_commit_reads_wheel_version_suffix(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(benchmark.REPO_ROOT)
+    python = Path(sys.executable)
+    version = subprocess.check_output(
+        [str(python), "-c", "import vllm; print(vllm.__version__)"],
+        cwd=utils.venv_root(python),
         text=True,
     ).strip()
-    assert imported == "baseline"
-
-
-def test_assert_native_module_rejects_missing_cuda_extension(tmp_path: Path):
-    package = tmp_path / "vllm"
-    platforms = package / "platforms"
-    platforms.mkdir(parents=True)
-    (platforms / "cuda.py").write_text("import vllm._C_stable_libtorch  # noqa\n")
-    with pytest.raises(RuntimeError, match="vllm._C_stable_libtorch"):
-        utils.assert_native_module(tmp_path)
-
-
-def test_link_native_artifacts_symlinks_missing_extension(tmp_path: Path):
-    donor = tmp_path / "donor" / "vllm"
-    target = tmp_path / "target"
-    donor.mkdir(parents=True)
-    (target / "vllm").mkdir(parents=True)
-    extension = donor / "_C.abi3.so"
-    extension.write_bytes(b"native")
-    utils.link_native_artifacts(target, donor)
-    linked = target / "vllm" / "_C.abi3.so"
-    assert linked.is_symlink()
-    assert linked.resolve() == extension.resolve()
+    commit = utils.installed_commit(python)
+    assert commit is not None
+    assert version.endswith(commit)
+    assert utils.WHEEL_INDEX.format(sha=commit) == (f"https://wheels.vllm.ai/{commit}")

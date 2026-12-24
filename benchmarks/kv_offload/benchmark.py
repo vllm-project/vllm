@@ -15,6 +15,8 @@ Default comparison against origin/main:
     python benchmarks/kv_offload/benchmark.py --model MODEL
         --gpu-gib PER_GPU_KV --cpu-gib CPU_KV --request-rate 1
         --baseline origin/main bench
+    The baseline ref must have an official wheel at
+    https://wheels.vllm.ai/<commit>.
 
 Run selected scenarios:
     python benchmarks/kv_offload/benchmark.py --model MODEL
@@ -46,7 +48,15 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
-from utils import METRICS, GuideLLM, KVCacheCalibration, VLLMServer, compare
+from utils import (
+    METRICS,
+    WHEEL_INDEX,
+    GuideLLM,
+    KVCacheCalibration,
+    VLLMServer,
+    compare,
+    installed_commit,
+)
 
 FS_SCRATCH = "bench-scratch"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -491,7 +501,7 @@ class BenchmarkRun:
         max_seconds: int,
         model: str,
         tensor_parallel_size: int,
-        pythonpath: Path,
+        python: Path,
         fs_options: FsOptions | None = None,
     ) -> None:
         self.fs_options = fs_options
@@ -501,7 +511,7 @@ class BenchmarkRun:
         self.mode = mode
         self.model = model
         self.tensor_parallel_size = tensor_parallel_size
-        self.pythonpath = pythonpath
+        self.python = python
         self.shm_engine_id = f"benchmark_{os.getpid()}"
         self.run_dir = session_dir / spec.name
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -528,7 +538,7 @@ class BenchmarkRun:
             self.port,
             self.run_dir / "vllm.log",
             shm_engine_id=self.shm_engine_id if config_path is not None else None,
-            pythonpath=self.pythonpath,
+            python=self.python,
         ) as server:
             print("  [4/5] Running guidellm benchmark...")
             status, guidellm_result, vllm_metrics = self.guidellm.run(
@@ -593,7 +603,7 @@ class BenchmarkSession:
         max_seconds: int,
         model: str,
         tensor_parallel_size: int,
-        pythonpath: Path,
+        python: Path,
         session_dir: Path,
         fs_options: FsOptions | None = None,
         run_config: dict | None = None,
@@ -605,7 +615,7 @@ class BenchmarkSession:
         self.mode = mode
         self.model = model
         self.tensor_parallel_size = tensor_parallel_size
-        self.pythonpath = pythonpath
+        self.python = python
         self.session_dir = session_dir
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self.run_config = run_config or {}
@@ -634,7 +644,7 @@ class BenchmarkSession:
                     self.max_seconds,
                     self.model,
                     self.tensor_parallel_size,
-                    self.pythonpath,
+                    self.python,
                     self.fs_options,
                 ).execute()
             except Exception as exc:
@@ -729,34 +739,54 @@ def git_common_dir(repo: Path) -> Path:
     return common.resolve()
 
 
-def prepare_baseline_worktree(repo: Path, ref: str) -> tuple[Path, str]:
-    """Create or reuse a detached worktree for the baseline revision."""
+def prepare_baseline_python(repo: Path, ref: str) -> tuple[Path, str]:
+    """Install the official wheel for `ref` into a cached virtualenv."""
     sha = git_output(repo, "rev-parse", ref)
-    worktree = git_common_dir(repo) / "kv-offload-bench-worktrees" / sha[:12]
-    subprocess.check_call(["git", "-C", str(repo), "worktree", "prune"])
-    if worktree.exists():
-        current = git_output(worktree, "rev-parse", "HEAD")
-        if current == sha:
-            return worktree, sha
+    venv = git_common_dir(repo) / "kv-offload-bench-venvs" / sha
+    python = venv / "bin" / "python"
+    installed = installed_commit(python) if python.exists() else None
+    if installed and sha.startswith(installed):
+        return python, sha
+    uv = shutil.which("uv")
+    if uv is None:
+        raise RuntimeError("uv is required to install the baseline wheel")
+    if not python.exists():
+        subprocess.check_call([uv, "venv", "--python", sys.executable, str(venv)])
+    print(f"Installing official vLLM wheel for {sha}...")
+    try:
         subprocess.check_call(
-            ["git", "-C", str(repo), "worktree", "remove", "--force", str(worktree)]
+            [
+                uv,
+                "pip",
+                "install",
+                "--python",
+                str(python),
+                "vllm",
+                "--torch-backend=auto",
+                "--extra-index-url",
+                WHEEL_INDEX.format(sha=sha),
+            ]
         )
-    worktree.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.check_call(
-        ["git", "-C", str(repo), "worktree", "add", "--detach", str(worktree), sha]
-    )
-    return worktree, sha
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"no official vLLM wheel for {ref} ({sha}); "
+            f"see {WHEEL_INDEX.format(sha=sha)}"
+        ) from exc
+    installed = installed_commit(python)
+    if not installed or not sha.startswith(installed):
+        raise RuntimeError(f"baseline vLLM commit {installed!r} does not match {sha}")
+    return python, sha
 
 
 def run_session(
     args: argparse.Namespace,
     specs: list[Scenario],
     fs_options: FsOptions | None,
-    pythonpath: Path,
+    python: Path,
     session_dir: Path,
     label: str,
 ) -> Path:
-    print(f"===== {label}: {pythonpath} =====")
+    print(f"===== {label}: {python} =====")
     BenchmarkSession(
         args.mode,
         specs,
@@ -764,7 +794,7 @@ def run_session(
         args.bench_seconds,
         args.model,
         args.tensor_parallel_size,
-        pythonpath,
+        python,
         session_dir,
         fs_options,
         run_config={
@@ -772,7 +802,7 @@ def run_session(
             "model": args.model,
             "tensor_parallel_size": args.tensor_parallel_size,
             "mode": args.mode,
-            "pythonpath": str(pythonpath),
+            "python": str(python),
             "scenarios": [spec.name for spec in specs],
         },
     ).run()
@@ -842,7 +872,8 @@ def add_runtime_args(parser: argparse.ArgumentParser) -> None:
         "--baseline",
         default=DEFAULT_BASELINE,
         help="baseline git ref for A/B compare (default: %(default)s); "
-        "pass none to run only the current tree",
+        "installs that commit's official wheel; pass none to run only "
+        "the current tree",
     )
 
 
@@ -1019,19 +1050,19 @@ def _main() -> None:
             args,
             specs,
             fs_options,
-            REPO_ROOT,
+            Path(sys.executable),
             Path(f"benchmark_session_{stamp}"),
             "head",
         )
         return
 
-    worktree, sha = prepare_baseline_worktree(REPO_ROOT, baseline)
+    baseline_python, sha = prepare_baseline_python(REPO_ROOT, baseline)
     root = Path(f"benchmark_compare_{stamp}")
     baseline_dir = run_session(
         args,
         [clone_scenario(spec) for spec in specs],
         fs_options,
-        worktree,
+        baseline_python,
         root / f"baseline_{sha[:12]}",
         f"baseline {baseline}",
     )
@@ -1039,7 +1070,7 @@ def _main() -> None:
         args,
         specs,
         fs_options,
-        REPO_ROOT,
+        Path(sys.executable),
         root / "head",
         "head",
     )
