@@ -130,7 +130,7 @@ impl HfChatRenderer {
     }
 
     /// Compile `template` with this renderer's content format, limiting each
-    /// render to `fuel` template instructions.
+    /// render to `fuel` units of MiniJinja fuel.
     fn compile_template(
         &self,
         template: String,
