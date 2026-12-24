@@ -363,12 +363,12 @@ impl RequestMetricsTracker {
         let prefill_kv_computed_tokens =
             self.prompt_len.saturating_sub(self.latest_num_cached_tokens);
         let e2e_latency_seconds = received_at - self.arrival_time;
-        let decode_time_seconds = diff_or_zero(self.last_token_ts, self.first_token_ts);
-        let time_per_output_token_seconds = if self.num_generation_tokens > 1 {
-            diff_or_zero(self.last_token_ts, self.first_token_ts)
-                / (self.num_generation_tokens - 1) as f64
-        } else {
-            0.0
+        let decode_time_seconds = duration(self.last_token_ts, self.first_token_ts);
+        let time_per_output_token_seconds = match decode_time_seconds {
+            Some(seconds) if self.num_generation_tokens > 1 => {
+                seconds / (self.num_generation_tokens - 1) as f64
+            }
+            _ => 0.0,
         };
 
         self.handles.request_success.get(&finish_reason).inc();
@@ -401,24 +401,32 @@ impl RequestMetricsTracker {
         if let Some((_, n)) = request_level {
             self.handles.request_params_n.observe(n as f64);
         }
-        self.handles
-            .request_prefill_kv_computed_tokens
-            .observe(prefill_kv_computed_tokens as f64);
+        // Only a request that completed prefill computed these tokens.
+        if !self.is_prefilling {
+            self.handles
+                .request_prefill_kv_computed_tokens
+                .observe(prefill_kv_computed_tokens as f64);
+        }
         self.handles.e2e_request_latency_seconds.observe(e2e_latency_seconds);
-        self.handles.request_decode_time_seconds.observe(decode_time_seconds);
+        // Phases the request never reached have no duration to observe.
+        if let Some(decode_time_seconds) = decode_time_seconds {
+            self.handles.request_decode_time_seconds.observe(decode_time_seconds);
+        }
         self.handles
             .request_time_per_output_token_seconds
             .observe(time_per_output_token_seconds);
 
         if let Some(events) = &self.handles.events {
-            let queue_time_seconds = diff_or_zero(self.scheduled_ts, self.queued_ts);
-            let prefill_time_seconds = diff_or_zero(self.first_token_ts, self.scheduled_ts);
-            let inference_time_seconds = diff_or_zero(self.last_token_ts, self.scheduled_ts);
-
             events.request_num_preemptions.observe(self.num_preemptions as f64);
-            events.request_queue_time_seconds.observe(queue_time_seconds);
-            events.request_prefill_time_seconds.observe(prefill_time_seconds);
-            events.request_inference_time_seconds.observe(inference_time_seconds);
+            if let Some(queue_time_seconds) = duration(self.scheduled_ts, self.queued_ts) {
+                events.request_queue_time_seconds.observe(queue_time_seconds);
+            }
+            if let Some(prefill_time_seconds) = duration(self.first_token_ts, self.scheduled_ts) {
+                events.request_prefill_time_seconds.observe(prefill_time_seconds);
+            }
+            if let Some(inference_time_seconds) = duration(self.last_token_ts, self.scheduled_ts) {
+                events.request_inference_time_seconds.observe(inference_time_seconds);
+            }
         }
     }
 
@@ -551,12 +559,10 @@ fn prompt_token_source_labels(
     }
 }
 
-fn diff_or_zero(end: f64, start: f64) -> f64 {
-    if end > 0.0 && start > 0.0 && end >= start {
-        end - start
-    } else {
-        0.0
-    }
+/// Time between two engine lifecycle timestamps, or `None` if the request
+/// finished before reaching either of them.
+fn duration(end: f64, start: f64) -> Option<f64> {
+    (end > 0.0 && start > 0.0 && end >= start).then_some(end - start)
 }
 
 /// Return the current wall-clock time in seconds since the Unix epoch.
@@ -583,7 +589,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        RequestMetricsTracker, RequestTimestamps, diff_or_zero, resolve_request_metric_handles,
+        RequestMetricsTracker, RequestTimestamps, duration, resolve_request_metric_handles,
     };
 
     #[test]
@@ -652,8 +658,8 @@ mod tests {
         );
         assert!((tracker.first_token_latency - 0.2).abs() < 1e-9);
         assert_eq!(
-            diff_or_zero(tracker.last_token_ts, tracker.first_token_ts),
-            1.5
+            duration(tracker.last_token_ts, tracker.first_token_ts),
+            Some(1.5)
         );
     }
 }

@@ -1744,6 +1744,67 @@ async fn dropping_stream_records_abort_terminal_request_metrics() {
     assert!(rendered.contains(&format!(
         "vllm:request_num_preemptions_count{{model_name=\"{model_name}\",engine=\"5\"}} 1"
     )));
+    // An aborted request still reports the phases it reached.
+    assert!(rendered.contains(&format!(
+        "vllm:request_queue_time_seconds_sum{{model_name=\"{model_name}\",engine=\"5\"}} 1.0"
+    )));
+    assert!(rendered.contains(&format!(
+        "vllm:request_prefill_time_seconds_sum{{model_name=\"{model_name}\",engine=\"5\"}} 1.0"
+    )));
+
+    llm.shutdown().await.unwrap();
+}
+
+/// A request dropped while it is still queued never reached the scheduled or
+/// first-token phases, so it has no phase durations to report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_stream_before_first_output_records_no_phase_durations() {
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_id = EngineId::from_engine_index(7);
+    let model_name = request_metrics_model_name("metrics-drop-queued-model");
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        engine_id.clone(),
+        |dealer, _push| {
+            Box::pin(async move {
+                let add = recv_engine_message(dealer).await;
+                assert_eq!(add[0].as_ref(), &[0x00]);
+                // The engine sends no output before the abort.
+                let abort =
+                    timeout(Duration::from_secs(1), recv_engine_message(dealer)).await.unwrap();
+                assert_eq!(abort[0].as_ref(), &[0x01]);
+            })
+        },
+    );
+
+    let llm = connect_async_llm_with_ipc(handshake_address, 0, &model_name, &ipc).await;
+    let stream = llm.generate(sample_generate_request("req-drop-queued", 8)).await.unwrap();
+    drop(stream);
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    let rendered = METRICS.render().unwrap();
+    let mut series: Vec<_> = rendered
+        .lines()
+        .filter(|line| line.contains(&model_name))
+        .filter(|line| {
+            line.contains("_time_seconds_count{")
+                || line.starts_with("vllm:request_prefill_kv_computed_tokens_count")
+                || line.contains("finished_reason=\"abort\"")
+        })
+        .map(|line| line.replace(&model_name, "<model>"))
+        .collect();
+    series.sort();
+    expect_test::expect![[r#"
+        vllm:request_decode_time_seconds_count{model_name="<model>",engine="7"} 0
+        vllm:request_inference_time_seconds_count{model_name="<model>",engine="7"} 0
+        vllm:request_prefill_kv_computed_tokens_count{model_name="<model>",engine="7"} 0
+        vllm:request_prefill_time_seconds_count{model_name="<model>",engine="7"} 0
+        vllm:request_queue_time_seconds_count{model_name="<model>",engine="7"} 0
+        vllm:request_success_total{model_name="<model>",engine="7",finished_reason="abort"} 1"#]]
+    .assert_eq(&series.join("\n"));
 
     llm.shutdown().await.unwrap();
 }
