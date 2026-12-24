@@ -36,6 +36,7 @@ from vllm.v1.kv_offload.cpu.common import (
     CPUOffloadingMetrics,
 )
 from vllm.v1.kv_offload.cpu.hints import (
+    DEFAULT_RETENTION_TTL_S,
     INVALIDATE_ACTION_TYPE,
     RETAIN_ACTION_TYPE,
 )
@@ -97,6 +98,7 @@ class CPUOffloadingManager(OffloadingManager):
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
         info: CPUOffloadingInfo | None = None,
+        default_retention_ttl_s: float = DEFAULT_RETENTION_TTL_S,
     ):
         self.medium: Medium = Medium.CPU
         self._num_chunks: int = num_chunks
@@ -134,7 +136,7 @@ class CPUOffloadingManager(OffloadingManager):
         self._commit_pins: dict[str, set[OffloadKey]] = {}
         self._chunk_stats = OffloadingConnectorStats()
 
-        self._retention = RetentionLeases(self._policy)
+        self._retention = RetentionLeases(self._policy, default_retention_ttl_s)
 
         # Number of chunk references. It is ordered so can evict the LRU entry in O(1).
         self.counts: OrderedDict[OffloadKey, int] | None = (
