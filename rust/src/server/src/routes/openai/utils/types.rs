@@ -154,7 +154,6 @@ impl StringOrArray {
         }
     }
 
-    #[allow(unused)]
     pub fn into_vec(self) -> Vec<String> {
         match self {
             StringOrArray::String(s) => vec![s],
@@ -1027,7 +1026,8 @@ pub struct LogProbs {
 pub struct PromptLogprob {
     pub logprob: f64,
     pub rank: u32,
-    pub decoded_token: String,
+    /// `None` when the request's tokens are not decoded.
+    pub decoded_token: Option<String>,
 }
 
 /// Each scored position's candidates in the engine's order (the prompt token
