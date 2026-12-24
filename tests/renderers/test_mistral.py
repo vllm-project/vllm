@@ -50,6 +50,7 @@ class MockModelConfig:
     is_encoder_decoder: bool = False
     is_multimodal_model: bool = False
     supports_multimodal_inputs: bool = False
+    multimodal_config: Any = None
     renderer_num_workers: int = 1
 
 
@@ -152,6 +153,57 @@ def test_renderer_passes_response_format_to_tokenizer(
 
     kwargs = mock_tokenizer.apply_chat_template.call_args.kwargs
     assert kwargs.get("response_format") == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_args", "expected_conv_args"),
+    [
+        ('{"city": "Paris"}', {"city": "Paris"}),
+        ('{"broken":', {}),
+        ("[1, 2]", {}),
+    ],
+)
+def test_mistral_renderer_preserves_caller_tool_call_arguments(
+    raw_args: str,
+    expected_conv_args: dict[str, Any],
+) -> None:
+    mock_tokenizer = Mock(spec=MistralTokenizer)
+    mock_tokenizer.apply_chat_template = Mock(return_value=[1, 2, 3])
+    renderer = MistralRenderer(
+        MockVllmConfig(
+            MockModelConfig(skip_tokenizer_init=True),
+            parallel_config=MockParallelConfig(),
+        ),
+        tokenizer=mock_tokenizer,
+    )
+    messages: list[Any] = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "wd7bVISaP",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": raw_args},
+                }
+            ],
+        }
+    ]
+
+    conversation, _ = renderer.render_messages(messages, ChatParams())
+
+    caller_arg = messages[0]["tool_calls"][0]["function"]["arguments"]
+    assert caller_arg == raw_args
+    assert isinstance(caller_arg, str)
+
+    forwarded_messages = mock_tokenizer.apply_chat_template.call_args.args[0]
+    forwarded_arg = forwarded_messages[0]["tool_calls"][0]["function"]["arguments"]
+    assert forwarded_arg == raw_args
+    assert isinstance(forwarded_arg, str)
+
+    conv_tool_calls = conversation[0]["tool_calls"]
+    assert conv_tool_calls is not None
+    assert conv_tool_calls[0]["function"]["arguments"] == expected_conv_args
 
 
 def test_apply_mistral_chat_template_thinking_chunk():

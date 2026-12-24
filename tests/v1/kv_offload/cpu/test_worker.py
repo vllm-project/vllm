@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.distributed import parallel_state
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import set_random_seed
@@ -28,7 +29,12 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu import spec as cpu_spec
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
-from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
+from vllm.v1.kv_offload.cpu.engines.base import (
+    CopyBatch,
+    CopyEngine,
+    CopyShutdownError,
+    CopyStream,
+)
 from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
@@ -66,6 +72,7 @@ class FakeCopyStream(CopyStream):
         self.aborted = 0
         self.abort_error: Exception | None = None
         self.synchronize_error: Exception | None = None
+        self.make_compute_wait_error: Exception | None = None
         self.submitted: list[tuple[CopyBatch, int]] = []
 
     def wait_for_compute(self) -> None:
@@ -73,6 +80,8 @@ class FakeCopyStream(CopyStream):
 
     def make_compute_wait(self) -> None:
         self.compute_waited += 1
+        if self.make_compute_wait_error is not None:
+            raise self.make_compute_wait_error
 
     def wait_for(self, previous: CopyStream) -> None:
         assert isinstance(previous, FakeCopyStream)
@@ -185,33 +194,63 @@ def test_autotuned_min_n_replaces_the_default_cutoff() -> None:
     assert len(asked) == 1
 
 
+class _FakeGroup:
+    """One rank's side of a broadcast group; src has to run first."""
+
+    world_size = 2
+
+    def __init__(self, rank: int, sent: list[object]):
+        self.rank_in_group = rank
+        self._sent = sent
+
+    def broadcast_object(self, obj=None, src=0):
+        if self.rank_in_group == src:
+            self._sent.append(obj)
+            return obj
+        assert self._sent, "rank 0 never entered the broadcast"
+        return self._sent[0]
+
+
 def test_autotune_runs_on_rank0_only(monkeypatch: pytest.MonkeyPatch) -> None:
     """Rank 0 measures while the others wait, so ranks sharing a PCIe link
     don't measure at the same time, and every rank gets rank 0's result."""
     sent: list[object] = []
-
-    class FakeGroup:
-        def __init__(self, rank: int):
-            self.rank_in_group = rank
-
-        def broadcast_object(self, obj=None, src=0):
-            if self.rank_in_group == src:
-                sent.append(obj)
-                return obj
-            return sent[0]
-
     measured_on: list[int] = []
 
-    def measure(rank: int) -> int | None:
+    def measure(rank: int) -> int:
         measured_on.append(rank)
         return 128
 
     for rank in (0, 1):
-        group = FakeGroup(rank)
-        monkeypatch.setattr(cpu_spec, "_all_workers_group", lambda g=group: g)
+        groups = [_FakeGroup(rank, sent)]
+        monkeypatch.setattr(cpu_spec, "_startup_groups", lambda g=groups: g)
         assert cpu_spec.run_on_rank0(functools.partial(measure, rank)) == 128
 
     assert measured_on == [0]
+
+
+def test_autotune_stays_within_a_joining_elastic_replica(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Serving replicas don't enter a joining replica's collectives, so its
+    TP and PCP groups carry the result instead of the world group."""
+    monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", "1")
+    tp_sent: list[list[object]] = [[], []]
+    pcp_sent: list[list[object]] = [[], []]
+    measured_on: list[tuple[int, int]] = []
+
+    def measure(rank: tuple[int, int]) -> int:
+        measured_on.append(rank)
+        return 128
+
+    for pcp, tp in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        tp_group = _FakeGroup(tp, tp_sent[pcp])
+        pcp_group = _FakeGroup(pcp, pcp_sent[tp])
+        monkeypatch.setattr(parallel_state, "get_tp_group", lambda g=tp_group: g)
+        monkeypatch.setattr(parallel_state, "get_pcp_group", lambda g=pcp_group: g)
+        assert cpu_spec.run_on_rank0(functools.partial(measure, (pcp, tp))) == 128
+
+    assert measured_on == [(0, 0)]
 
 
 def _single_page_kv_caches(page: int) -> CanonicalKVCaches:
@@ -280,6 +319,7 @@ def test_autotune_is_entered_when_host_registration_fails(rank: int) -> None:
         engine_id=str(uuid.uuid4()),
         num_chunks=512,
         rank=0,
+        unlink_owner=True,
         kv_bytes_per_chunk=cpu_page_size,
         cpu_page_size=cpu_page_size,
         registrar=registrar,
@@ -496,7 +536,7 @@ def test_worker_logs_handler_error_and_cleans_region(
     assert calls[-2:] == ["sync", "region"]
 
 
-def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
+def test_handler_shutdown_keeps_transfers_when_it_cannot_quiesce() -> None:
     handler = SingleDirectionOffloadingHandler.__new__(SingleDirectionOffloadingHandler)
     failed_stream = MagicMock()
     failed_stream.synchronize.side_effect = RuntimeError("device lost")
@@ -512,14 +552,15 @@ def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
     handler._buffer_pool = [MagicMock()]
     handler._fatal = None
 
-    with pytest.raises(RuntimeError, match="device lost"):
+    with pytest.raises(CopyShutdownError, match="could not be quiesced"):
         handler.shutdown()
     failed_stream.synchronize.assert_called_once_with()
     skipped_stream.synchronize.assert_not_called()
-    assert not handler._transfers
-    assert not handler._job_transfers
-    assert not handler._stream_pool
-    assert not handler._buffer_pool
+    # The second transfer may still touch the rows; keep everything alive.
+    assert len(handler._transfers) == 2
+    assert handler._job_transfers
+    assert handler._stream_pool
+    assert handler._buffer_pool
 
 
 def _bare_handler(device_to_cpu: bool = True):
@@ -653,6 +694,51 @@ def test_wait_does_not_raise_a_fatal_store() -> None:
 
     assert transfer.failed
     assert transfer.num_bytes == 0
+
+
+@pytest.mark.parametrize("device_to_cpu", [True, False])
+def test_make_compute_wait_contains_a_failed_transfer(device_to_cpu: bool) -> None:
+    handler = _submittable_handler(device_to_cpu=device_to_cpu)
+    assert _submit(handler, 1) and _submit(handler, 2)
+    older, newest = (transfer.stream for transfer in handler._transfers)
+    newest.make_compute_wait_error = RuntimeError("failed")
+    newest.synchronize_error = RuntimeError("failed")
+
+    handler.make_compute_wait({1, 2})
+
+    assert older.synchronized == newest.synchronized == 1
+    assert handler.get_finished() == []
+    older.ready = newest.ready = True
+    results = {r.job_id: (r.success, r.fatal) for r in handler.get_finished()}
+    assert results == {1: (True, False), 2: (False, False)}
+
+
+def test_make_compute_wait_contains_a_fatal_store() -> None:
+    handler = _submittable_handler()
+    assert _submit(handler, 1) and _submit(handler, 2)
+    newest = handler._transfers[-1].stream
+    newest.make_compute_wait_error = TimeoutError("stalled")
+    newest.synchronize_error = TimeoutError("stalled")
+
+    handler.make_compute_wait({1, 2})
+
+    assert newest.synchronized == 1
+    results = {r.job_id: (r.success, r.fatal) for r in handler.get_finished()}
+    assert results == {1: (False, True), 2: (False, True)}
+
+
+def test_make_compute_wait_raises_a_fatal_load() -> None:
+    handler = _submittable_handler(device_to_cpu=False)
+    assert _submit(handler, 1)
+    stream = handler._transfers[0].stream
+    stream.make_compute_wait_error = TimeoutError("stalled")
+    stream.synchronize_error = TimeoutError("stalled")
+
+    with pytest.raises(TimeoutError, match="stalled"):
+        handler.make_compute_wait({1})
+    assert not _submit(handler, 2)
+    with pytest.raises(TimeoutError, match="stalled"):
+        handler.shutdown()
 
 
 def test_wait_ignores_a_fatal_for_other_handlers_jobs() -> None:
@@ -1005,6 +1091,7 @@ def test_transfer(
             engine_id=str(uuid.uuid4()),
             num_chunks=num_cpu_chunks,
             rank=0,
+            unlink_owner=True,
             kv_bytes_per_chunk=kv_bytes_per_chunk,
             cpu_page_size=cpu_page_size,
             registrar=get_device_runtime(),
