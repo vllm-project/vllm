@@ -1596,13 +1596,21 @@ def test_throttled_step_prefix_lookup(num_tokens: int, one_token_left: bool):
     scheduler.add_request(waiting)
 
     manager = scheduler.kv_cache_manager
-    with patch.object(
-        manager, "get_computed_blocks", wraps=manager.get_computed_blocks
-    ) as lookup:
+    # Its max_cache_hit walks the cached prefix too.
+    connector = scheduler.aux_output_connector = _aux_output_connector(scheduler)
+    with (
+        patch.object(
+            manager, "get_computed_blocks", wraps=manager.get_computed_blocks
+        ) as lookup,
+        patch.object(
+            connector, "max_cache_hit", wraps=connector.max_cache_hit
+        ) as aux_lookup,
+    ):
         output = scheduler.schedule(throttle_prefills=True)
 
     assert ("waiting" in output.num_scheduled_tokens) == one_token_left
     assert lookup.called == one_token_left
+    assert aux_lookup.called == one_token_left
 
 
 def _setup_cache_aware(num_tokens: int = 48, **kwargs):

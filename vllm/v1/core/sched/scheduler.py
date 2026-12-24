@@ -1281,6 +1281,13 @@ class Scheduler(SchedulerInterface):
                         # hash. Recomputing KV must use the current token sequence.
                         request.block_hashes.clear()
                         request.update_block_hashes()
+                    if (
+                        skip_deferred_lookups
+                        and (request.num_tokens - 1) % self.hash_block_size
+                    ):
+                        # Hits end on hash block boundaries, so none leaves a
+                        # single token: the prefill is deferred below anyway.
+                        break
                     did_prefix_cache_lookup = True
                     max_cache_hit_length = (
                         self.aux_output_connector.max_cache_hit(request)
@@ -1293,13 +1300,6 @@ class Scheduler(SchedulerInterface):
                             max_cache_hit_length
                         )
                         max_cache_hit_length = max(0, max_cache_hit_length - 1)
-                    if (
-                        skip_deferred_lookups
-                        and (request.num_tokens - 1) % self.hash_block_size
-                    ):
-                        # Hits end on hash block boundaries, so none leaves a
-                        # single token: the prefill is deferred below anyway.
-                        break
                     (
                         new_computed_blocks,
                         num_new_local_computed_tokens,
