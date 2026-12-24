@@ -133,6 +133,13 @@ def test_kv_cache_dtype_recipe_rejects_sliding_window_skip_layers():
         )
 
 
+@pytest.mark.parametrize("entry", ["0,1", "00", "-1", "layer0", "sliding-window", ""])
+def test_kv_cache_dtype_skip_layers_rejects_unmatchable_entries(entry):
+    """An entry no layer can match would be silently ignored."""
+    with pytest.raises(ValueError, match="Invalid entry in kv_cache_dtype_skip_layers"):
+        CacheConfig(cache_dtype="fp8", kv_cache_dtype_skip_layers=["0", entry])
+
+
 def test_sliding_window_cache_dtype_is_only_set_by_recipes():
     assert CacheConfig(cache_dtype="nvfp4").sliding_window_cache_dtype is None
     with pytest.raises(ValueError, match="sliding_window_cache_dtype"):

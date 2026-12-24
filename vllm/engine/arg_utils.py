@@ -2813,6 +2813,16 @@ class EngineArgs:
             target_model_config=model_config,
             target_parallel_config=parallel_config,
         )
+        # Draft and multimodal models can have layers numbered past num_layers.
+        if speculative_config is None and not model_config.is_multimodal_model:
+            num_layers = model_config.get_total_num_hidden_layers()
+            indices = filter(str.isdecimal, self.kv_cache_dtype_skip_layers)
+            if bad := [i for i in indices if int(i) >= num_layers]:
+                raise ValueError(
+                    f"kv_cache_dtype_skip_layers layer indices {bad} are out of range "
+                    f"for a model with {num_layers} layers."
+                )
+
         diffusion_config = self.create_diffusion_config()
         watermark_config = self.create_watermark_config()
 

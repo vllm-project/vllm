@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 
 import pytest
 from pydantic import Field
+from transformers import WhisperConfig
 
 from vllm.config import (
     AttentionConfig,
@@ -33,6 +34,8 @@ from vllm.engine.arg_utils import (
     parse_type,
 )
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+from ..config_utils import create_test_model_config
 
 
 @pytest.mark.parametrize(
@@ -1286,3 +1289,41 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
     tokens, seqs = EngineArgs.get_batch_defaults(1)
     assert tokens[UsageContext.OPENAI_API_SERVER] == expected_api_tokens
     assert seqs[UsageContext.OPENAI_API_SERVER] == expected_api_seqs
+
+
+def test_kv_cache_dtype_skip_layers_rejects_out_of_range_index():
+    """An index past the last layer would be silently ignored."""
+    model = create_test_model_config().model  # two layers
+
+    def cache_config(*skip_layers):
+        return (
+            EngineArgs(
+                model=model,
+                skip_tokenizer_init=True,
+                kv_cache_dtype="fp8",
+                kv_cache_dtype_skip_layers=list(skip_layers),
+            )
+            .create_engine_config()
+            .cache_config
+        )
+
+    assert cache_config("0", "1").kv_cache_dtype_skip_layers == ["0", "1"]
+    with pytest.raises(ValueError, match=r"\['2'\] are out of range"):
+        cache_config("0", "2")
+
+
+def test_kv_cache_dtype_skip_layers_allows_index_past_encoder_layers():
+    """Whisper reports its encoder's layer count, but its decoder can be deeper."""
+    hf_config = WhisperConfig(
+        architectures=["WhisperForConditionalGeneration"],
+        encoder_layers=1,
+        decoder_layers=2,
+    )
+    engine_config = EngineArgs(
+        model=create_test_model_config(hf_config).model,
+        skip_tokenizer_init=True,
+        kv_cache_dtype="fp8",
+        kv_cache_dtype_skip_layers=["1"],
+    ).create_engine_config()
+    assert engine_config.model_config.get_total_num_hidden_layers() == 1
+    assert engine_config.cache_config.kv_cache_dtype_skip_layers == ["1"]
