@@ -19,11 +19,11 @@ pub fn attributed_chunks(
     text: &str,
     chunk_chars: usize,
 ) -> Vec<DecodedText> {
-    let mut decoder = tokenizer.create_decode_stream(&[], false, 0);
+    let mut decoder = tokenizer.create_decode_stream(&[], false);
     for token_id in tokenizer.encode(text, false).expect("fixture should encode") {
         decoder.push_token(token_id).expect("fixture token should decode");
     }
-    let mut rest = decoder.flush(None).expect("decoder should flush").1;
+    let mut rest = decoder.flush().expect("decoder should flush").1;
     assert_eq!(
         rest.text, text,
         "fixture should round-trip through the tokenizer"

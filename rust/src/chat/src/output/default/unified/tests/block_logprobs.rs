@@ -475,7 +475,7 @@ async fn an_inserted_separator_carries_no_row() {
 /// and the Qwen3 parsers.
 fn queued_rows_per_update(text: &str) -> Vec<usize> {
     let tokenizer = tokenizer();
-    let mut decoder = tokenizer.create_decode_stream(&[THINK_ID], false, 0);
+    let mut decoder = tokenizer.create_decode_stream(&[THINK_ID], false);
     let mut state = super::super::UnifiedParserState::new(qwen3_parser(&tokenizer), true, false);
     let mut queued = Vec::new();
     for (position, token_id) in encode(text).into_iter().enumerate() {

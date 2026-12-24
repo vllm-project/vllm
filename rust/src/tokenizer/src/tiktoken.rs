@@ -522,13 +522,11 @@ impl Tokenizer for TiktokenTokenizer {
         &self,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
-        min_bytes_to_buffer: usize,
     ) -> Box<dyn IncrementalDecoder + '_> {
         Box::new(ByteDecodeStream::new(
             self,
             prompt_token_ids,
             skip_special_tokens,
-            min_bytes_to_buffer,
         ))
     }
 
@@ -999,7 +997,7 @@ mod tests {
             let text = "你好世界"; // 4 CJK characters
             let ids = backend.encode(text, false).unwrap();
 
-            let mut decoder = backend.create_decode_stream(&[], false, 0);
+            let mut decoder = backend.create_decode_stream(&[], false);
             let mut output = String::new();
             for &id in &ids {
                 decoder.push_token(id).unwrap();
@@ -1007,7 +1005,7 @@ mod tests {
                     output.push_str(&chunk.text);
                 }
             }
-            let (last_chunk, full) = decoder.flush(None).unwrap();
+            let (last_chunk, full) = decoder.flush().unwrap();
             if let Some(chunk) = last_chunk {
                 output.push_str(&chunk.text);
             }
@@ -1026,7 +1024,7 @@ mod tests {
             let text = "Hello 你好 World 🌍";
             let ids = backend.encode(text, false).unwrap();
 
-            let mut decoder = backend.create_decode_stream(&[], false, 0);
+            let mut decoder = backend.create_decode_stream(&[], false);
             let mut output = String::new();
             for &id in &ids {
                 decoder.push_token(id).unwrap();
@@ -1034,7 +1032,7 @@ mod tests {
                     output.push_str(&chunk.text);
                 }
             }
-            let (last_chunk, full) = decoder.flush(None).unwrap();
+            let (last_chunk, full) = decoder.flush().unwrap();
             if let Some(chunk) = last_chunk {
                 output.push_str(&chunk.text);
             }

@@ -16,9 +16,8 @@ pub(crate) use generic::DecodeStream;
 
 /// Stateful incremental decoder that emits text chunks one token at a time.
 pub trait IncrementalDecoder: Send {
-    /// Push one generated token and return how many new string bytes were
-    /// added.
-    fn push_token(&mut self, token_id: u32) -> Result<usize>;
+    /// Push one generated token.
+    fn push_token(&mut self, token_id: u32) -> Result<()>;
 
     /// Return the text that pushing `token_id` now would release, without
     /// pushing it. A special token the output skips gives its spelling
@@ -36,11 +35,5 @@ pub trait IncrementalDecoder: Send {
     ///
     /// Called after the final generated token to force out buffered/incomplete
     /// fragments.
-    fn flush(
-        &mut self,
-        truncate_output_to: Option<usize>,
-    ) -> Result<(Option<DecodedText>, DecodedText)>;
-
-    /// Return cumulative decoded text so far.
-    fn output(&self) -> &str;
+    fn flush(&mut self) -> Result<(Option<DecodedText>, DecodedText)>;
 }

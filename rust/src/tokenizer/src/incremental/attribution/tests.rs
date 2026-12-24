@@ -381,8 +381,6 @@ struct AttributionCase<'a> {
     prompt_token_ids: Vec<u32>,
     token_ids: Vec<u32>,
     skip_special_tokens: bool,
-    min_bytes_to_buffer: usize,
-    truncate_output_to: Option<usize>,
     expected_chunks: Vec<DecodedText>,
     expected_full: DecodedText,
 }
@@ -392,7 +390,6 @@ fn run_attribution_case(case: AttributionCase<'_>) {
         case.tokenizer,
         &case.prompt_token_ids,
         case.skip_special_tokens,
-        case.min_bytes_to_buffer,
     ) {
         check_attribution(&case, &mut *decoder);
     }
@@ -407,7 +404,7 @@ fn check_attribution(case: &AttributionCase<'_>, decoder: &mut dyn IncrementalDe
             chunks.push(chunk);
         }
     }
-    let (remaining, full) = decoder.flush(case.truncate_output_to).unwrap();
+    let (remaining, full) = decoder.flush().unwrap();
     if let Some(remaining) = remaining {
         chunks.push(remaining);
     }
@@ -473,8 +470,6 @@ fn attribution_ascii_tokens_have_one_visible_anchor_each() {
         prompt_token_ids: vec![],
         token_ids: vec![b'o' as u32, b'k' as u32],
         skip_special_tokens: false,
-        min_bytes_to_buffer: 0,
-        truncate_output_to: None,
         expected_chunks: vec![
             decoded("o", &[b'o' as u32], &[visible(0)]),
             decoded("k", &[b'k' as u32], &[visible(0)]),
@@ -491,8 +486,6 @@ fn attribution_byte_fallback_tokens_share_one_visible_anchor() {
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, 0xbd, 0xa0],
         skip_special_tokens: false,
-        min_bytes_to_buffer: 0,
-        truncate_output_to: None,
         expected_chunks: vec![decoded(
             "你",
             &[0xe4, 0xbd, 0xa0],
@@ -507,20 +500,6 @@ fn attribution_byte_fallback_tokens_share_one_visible_anchor() {
 }
 
 #[test]
-fn attribution_holdback_splits_text_without_repeating_token() {
-    run_attribution_case(AttributionCase {
-        tokenizer: &PieceBackend,
-        prompt_token_ids: vec![],
-        token_ids: vec![1],
-        skip_special_tokens: false,
-        min_bytes_to_buffer: 2,
-        truncate_output_to: None,
-        expected_chunks: vec![decoded("ab", &[1], &[visible(0)]), decoded("cd", &[], &[])],
-        expected_full: decoded("abcd", &[1], &[visible(0)]),
-    });
-}
-
-#[test]
 fn attribution_filtered_special_token_is_zero_width_at_its_byte_boundary() {
     let tokenizer = tokenizer_with_special_token();
     run_attribution_case(AttributionCase {
@@ -528,8 +507,6 @@ fn attribution_filtered_special_token_is_zero_width_at_its_byte_boundary() {
         prompt_token_ids: vec![],
         token_ids: vec![b'a' as u32, SPECIAL_TOKEN_ID, b'b' as u32],
         skip_special_tokens: true,
-        min_bytes_to_buffer: 0,
-        truncate_output_to: None,
         expected_chunks: vec![
             decoded("a", &[b'a' as u32], &[visible(0)]),
             decoded("", &[SPECIAL_TOKEN_ID], &[zero_width(0)]),
@@ -550,8 +527,6 @@ fn attribution_zero_width_preserves_order_inside_byte_fallback_group() {
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, SPECIAL_TOKEN_ID, 0xbd, 0xa0],
         skip_special_tokens: true,
-        min_bytes_to_buffer: 0,
-        truncate_output_to: None,
         expected_chunks: vec![decoded(
             "你",
             &[0xe4, SPECIAL_TOKEN_ID, 0xbd, 0xa0],
@@ -572,8 +547,6 @@ fn attribution_retained_special_token_has_visible_anchor() {
         prompt_token_ids: vec![],
         token_ids: vec![SPECIAL_TOKEN_ID],
         skip_special_tokens: false,
-        min_bytes_to_buffer: 0,
-        truncate_output_to: None,
         expected_chunks: vec![decoded("<special>", &[SPECIAL_TOKEN_ID], &[visible(0)])],
         expected_full: decoded("<special>", &[SPECIAL_TOKEN_ID], &[visible(0)]),
     });
@@ -586,8 +559,6 @@ fn attribution_empty_decode_resolves_to_zero_width_on_flush() {
         prompt_token_ids: vec![],
         token_ids: vec![4],
         skip_special_tokens: false,
-        min_bytes_to_buffer: 0,
-        truncate_output_to: None,
         expected_chunks: vec![decoded("", &[4], &[zero_width(0)])],
         expected_full: decoded("", &[4], &[zero_width(0)]),
     });
@@ -601,8 +572,6 @@ fn attribution_incomplete_utf8_tokens_share_replacement_anchor_on_flush() {
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, 0xbd],
         skip_special_tokens: false,
-        min_bytes_to_buffer: 0,
-        truncate_output_to: None,
         expected_chunks: vec![decoded("�", &[0xe4, 0xbd], &[visible(0), visible(0)])],
         expected_full: decoded("�", &[0xe4, 0xbd], &[visible(0), visible(0)]),
     });
@@ -619,8 +588,6 @@ fn attribution_special_token_after_incomplete_utf8_anchors_at_its_own_spelling()
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, SPECIAL_TOKEN_ID],
         skip_special_tokens: false,
-        min_bytes_to_buffer: 0,
-        truncate_output_to: None,
         expected_chunks: vec![decoded(
             "�<special>",
             &[0xe4, SPECIAL_TOKEN_ID],
@@ -644,8 +611,6 @@ fn attribution_ascii_token_after_incomplete_utf8_anchors_at_its_own_byte() {
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, b'a' as u32],
         skip_special_tokens: false,
-        min_bytes_to_buffer: 0,
-        truncate_output_to: None,
         expected_chunks: vec![decoded(
             "�a",
             &[0xe4, b'a' as u32],
@@ -665,8 +630,6 @@ fn attribution_byte_fallback_completion_keeps_shared_anchor_before_special_token
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, 0xbd, 0xa0, SPECIAL_TOKEN_ID],
         skip_special_tokens: false,
-        min_bytes_to_buffer: 0,
-        truncate_output_to: None,
         expected_chunks: vec![
             decoded(
                 "你",
@@ -693,8 +656,6 @@ fn attribution_filtered_special_between_incomplete_utf8_and_independent_token() 
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, SPECIAL_TOKEN_ID, b'a' as u32],
         skip_special_tokens: true,
-        min_bytes_to_buffer: 0,
-        truncate_output_to: None,
         expected_chunks: vec![decoded(
             "�a",
             &[0xe4, SPECIAL_TOKEN_ID, b'a' as u32],
@@ -709,34 +670,6 @@ fn attribution_filtered_special_between_incomplete_utf8_and_independent_token() 
 }
 
 #[test]
-fn attribution_truncation_converts_fully_removed_token_to_zero_width() {
-    run_attribution_case(AttributionCase {
-        tokenizer: &PieceBackend,
-        prompt_token_ids: vec![],
-        token_ids: vec![2, 3],
-        skip_special_tokens: false,
-        min_bytes_to_buffer: 32,
-        truncate_output_to: Some(2),
-        expected_chunks: vec![decoded("ab", &[2, 3], &[visible(0), zero_width(2)])],
-        expected_full: decoded("ab", &[2, 3], &[visible(0), zero_width(2)]),
-    });
-}
-
-#[test]
-fn attribution_truncation_inside_token_retains_first_byte_anchor() {
-    run_attribution_case(AttributionCase {
-        tokenizer: &PieceBackend,
-        prompt_token_ids: vec![],
-        token_ids: vec![1],
-        skip_special_tokens: false,
-        min_bytes_to_buffer: 32,
-        truncate_output_to: Some(2),
-        expected_chunks: vec![decoded("ab", &[1], &[visible(0)])],
-        expected_full: decoded("ab", &[1], &[visible(0)]),
-    });
-}
-
-#[test]
 fn attribution_excludes_prompt_context() {
     let tokenizer = TestTokenizer::new();
     run_attribution_case(AttributionCase {
@@ -744,8 +677,6 @@ fn attribution_excludes_prompt_context() {
         prompt_token_ids: vec![b'H' as u32, b'i' as u32],
         token_ids: vec![b'!' as u32],
         skip_special_tokens: false,
-        min_bytes_to_buffer: 0,
-        truncate_output_to: None,
         expected_chunks: vec![decoded("!", &[b'!' as u32], &[visible(0)])],
         expected_full: decoded("!", &[b'!' as u32], &[visible(0)]),
     });

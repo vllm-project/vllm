@@ -99,6 +99,18 @@ impl DecodedText {
         self.attributions.clear();
     }
 
+    /// Truncate text and collapse removed anchors to the new boundary, so every
+    /// token keeps its record.
+    pub fn truncate(&mut self, len: usize) {
+        self.text.truncate(len);
+        let byte_offset = offset_as_u32(len);
+        for attribution in &mut self.attributions {
+            if attribution.anchor.byte_offset() >= byte_offset {
+                attribution.anchor = TokenAnchor::ZeroWidth { byte_offset };
+            }
+        }
+    }
+
     /// Split off and return the prefix `[0, len)`; the suffix stays in `self`,
     /// with its token anchors rebased by `-len`.
     ///
@@ -231,16 +243,6 @@ pub(super) struct AttributedTextBuffer {
 }
 
 impl AttributedTextBuffer {
-    /// Return all decoded text accumulated so far.
-    pub(super) fn text(&self) -> &str {
-        &self.text
-    }
-
-    /// Return the decoded text length in bytes.
-    pub(super) fn len(&self) -> usize {
-        self.text.len()
-    }
-
     /// Record a token awaiting visible decoded output.
     pub(super) fn record_pending_token(&mut self, token_id: u32) {
         self.pending_start.get_or_insert(self.attributions.len());
@@ -288,41 +290,16 @@ impl AttributedTextBuffer {
         }
     }
 
-    /// Truncate text and collapse removed anchors to the new boundary.
-    pub(super) fn truncate(&mut self, byte_offset: usize) {
-        self.text.truncate(byte_offset);
-        let byte_offset = offset_as_u32(byte_offset);
-        for attribution in &mut self.attributions {
-            let PendingAnchor::Resolved(anchor) = &mut attribution.anchor else {
-                continue;
-            };
-            if anchor.byte_offset() >= byte_offset {
-                *anchor = TokenAnchor::ZeroWidth { byte_offset };
-            }
-        }
-    }
-
-    /// Emit decoded text and attributions ready through `cutoff`.
-    pub(super) fn take_ready(&mut self, cutoff: usize) -> Option<DecodedText> {
+    /// Emit the decoded text and resolved attributions not emitted yet.
+    pub(super) fn take_ready(&mut self) -> Option<DecodedText> {
         let chunk_start = self.emitted_byte_offset;
-        let cutoff_u32 = offset_as_u32(cutoff);
-        let mut attribution_end = self.emitted_attribution_count;
+        let attribution_end = self.emitted_attribution_count
+            + self.attributions[self.emitted_attribution_count..]
+                .iter()
+                .take_while(|attribution| matches!(attribution.anchor, PendingAnchor::Resolved(_)))
+                .count();
 
-        for attribution in &self.attributions[self.emitted_attribution_count..] {
-            let PendingAnchor::Resolved(anchor) = attribution.anchor else {
-                break;
-            };
-            let ready = match anchor {
-                TokenAnchor::Visible { byte_offset } => byte_offset < cutoff_u32,
-                TokenAnchor::ZeroWidth { byte_offset } => byte_offset <= cutoff_u32,
-            };
-            if !ready {
-                break;
-            }
-            attribution_end += 1;
-        }
-
-        if cutoff == chunk_start && attribution_end == self.emitted_attribution_count {
+        if self.text.len() == chunk_start && attribution_end == self.emitted_attribution_count {
             return None;
         }
 
@@ -341,16 +318,16 @@ impl AttributedTextBuffer {
                 }
             })
             .collect();
-        let text = self.text[chunk_start..cutoff].to_string();
+        let text = self.text[chunk_start..].to_string();
 
-        self.emitted_byte_offset = cutoff;
+        self.emitted_byte_offset = self.text.len();
         self.emitted_attribution_count = attribution_end;
         Some(DecodedText { text, attributions })
     }
 
     /// Emit the final chunk and take the complete decoded output.
     pub(super) fn finish(&mut self) -> (Option<DecodedText>, DecodedText) {
-        let last_chunk = self.take_ready(self.text.len());
+        let last_chunk = self.take_ready();
         let attributions = take(&mut self.attributions)
             .into_iter()
             .zip(0..)
