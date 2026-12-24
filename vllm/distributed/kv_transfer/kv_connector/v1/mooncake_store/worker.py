@@ -102,6 +102,7 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -117,6 +118,7 @@ from .metrics import MooncakeStoreConnectorStats
 logger = init_logger(__name__)
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
+_FAST_LOOKUP_FALLBACK = object()
 _T = TypeVar("_T")
 
 
@@ -1658,6 +1660,9 @@ def _component_views(
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
+    _lookup_one_namespace: bool = False
+    _fast_hybrid_lookup_enabled: bool = False
+
     # Bare workers built with __new__ in tests read this default.
     _reuse_pd_transfer_engine: bool = False
 
@@ -1775,7 +1780,18 @@ class MooncakeStoreWorker:
         self.store_service = MooncakeStoreService(self.store)
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
+        local_preferred_segment = bool(
+            extra_config.get("local_preferred_segment", False)
+        )
+        if preferred_segment is None and local_preferred_segment:
+            preferred_segment = self.store.get_hostname()
         self.preferred_segment = preferred_segment
+        self._lookup_one_namespace = bool(
+            extra_config.get("lookup_one_namespace", False)
+        )
+        self._fast_hybrid_lookup_enabled = bool(
+            extra_config.get("fast_hybrid_lookup", False)
+        )
         self.store_replicate_config = ReplicateConfig()
         self.enable_group_semantics = (
             str(extra_config.get("enable_group_semantics", "False")).strip().lower()
@@ -1810,7 +1826,7 @@ class MooncakeStoreWorker:
                     "preferred_segment; SSD tier will only see puts that "
                     "happen to land on the owner segment."
                 )
-            if preferred_segment is not None:
+            if preferred_segment is not None and not local_preferred_segment:
                 logger.warning(
                     "preferred_segment=%s with mode=embedded: rank-"
                     "contributed segments will be idle.",
@@ -2389,6 +2405,8 @@ class MooncakeStoreWorker:
                     if group.dcp_sharded
                     else ((0, 0, 0),)
                 )
+            if self._lookup_one_namespace and self.dcp_size == 1 and self.pcp_size == 1:
+                return ((0, 0, 0),)
             if self.dcp_size > 1:
                 # Match initialize_model_parallel: chunk TP x PCP, then sort.
                 rank_order = [
@@ -2461,7 +2479,11 @@ class MooncakeStoreWorker:
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
         for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
-            num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
+            if group.host_resident:
+                pool_id = getattr(self._kv_cache_config, "host_pool_id", 1)
+            else:
+                pool_id = getattr(group, "pool_id", 0)
+            num_blocks = self._kv_cache_config.pool_num_blocks(pool_id)
             layer_names: list[str] = []
             group_tensors: list[torch.Tensor] = []
             for name in group.layer_names:
@@ -2733,8 +2755,227 @@ class MooncakeStoreWorker:
             return None
         return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
 
+    def _fast_hybrid_lookup(
+        self,
+        num_tokens: int,
+        block_hashes: Sequence[BlockHash],
+        min_hit_tokens: int,
+        exists_fn: Callable[[list[str]], list[int]],
+    ) -> MooncakeLookupResult | None | object:
+        """Two-stage prefix lookup: 1-block probe after local hit, then FA + tail.
+
+        Returns `_FAST_LOOKUP_FALLBACK` when the group layout is not eligible
+        (caller falls back to generic `lookup`), `None` on store RPC error, or
+        a `MooncakeLookupResult`.
+        """
+        if any(
+            self.token_dbs[g_idx].chunk_size != g.block_size
+            for g_idx, g in enumerate(self._kv_cache_groups)
+            if g.prefix_cacheable
+        ):
+            return _FAST_LOOKUP_FALLBACK
+
+        fa_groups = [
+            g_idx
+            for g_idx, g in enumerate(self._kv_cache_groups)
+            if g.prefix_cacheable and issubclass(g.manager_cls, FullAttentionManager)
+        ]
+        if not fa_groups:
+            return _FAST_LOOKUP_FALLBACK
+
+        # Selective lease re-leases from token 0; do not skip probing [0..min_hit).
+        effective_min_hit = 0 if self._selective_lease is not None else min_hit_tokens
+        usable_len = self.coord.align_lookup_length(num_tokens - 1)
+        if usable_len <= 0 or effective_min_hit >= usable_len:
+            return MooncakeLookupResult(0)
+
+        def _probe(keys: list[str]) -> list[int] | None:
+            start = time.perf_counter()
+            try:
+                res = self.store_service.lookup_exists(keys, exists_fn)
+            except Exception as e:
+                self._record_kv_connector_operation(
+                    "lookup_exists",
+                    time.perf_counter() - start,
+                    len(keys),
+                    status="error",
+                    num_failed_keys=len(keys),
+                )
+                logger.error("Remote connection failed in lookup: %s", e)
+                return None
+            failed = sum(v < 0 for v in res)
+            status = "ok"
+            if failed:
+                status = "error" if failed == len(keys) else "partial_failure"
+            self._record_kv_connector_operation(
+                "lookup_exists",
+                time.perf_counter() - start,
+                len(keys),
+                status=status,
+                num_failed_keys=failed,
+            )
+            return None if failed else res
+
+        fa_g = fa_groups[0]
+        fa_groups_set = set(fa_groups)
+        fa_bs = self._kv_cache_groups[fa_g].block_size
+        fa_prefixes = self._lookup_key_prefixes[fa_g]
+        max_blocks = min(usable_len, len(block_hashes) * self.hash_block_size) // fa_bs
+        first_block = effective_min_hit // fa_bs
+        if first_block >= max_blocks:
+            return MooncakeLookupResult(0)
+
+        # Stage 1: 1-block probe immediately after the local HBM prefix hit.
+        h0_hex = block_hashes[
+            (first_block + 1) * fa_bs // self.hash_block_size - 1
+        ].hex()
+        res0 = _probe([PoolKey.build_key_string(p, h0_hex) for p in fa_prefixes])
+        if res0 is None:
+            return None
+        if not all(v == 1 for v in res0):
+            return MooncakeLookupResult(0)
+
+        # Stage 2a: scan remaining primary FullAttention blocks.
+        fa_hit_blocks = first_block + 1
+        if fa_hit_blocks < max_blocks:
+            fa_keys = [
+                PoolKey.build_key_string(
+                    p,
+                    block_hashes[(b + 1) * fa_bs // self.hash_block_size - 1].hex(),
+                )
+                for b in range(fa_hit_blocks, max_blocks)
+                for p in fa_prefixes
+            ]
+            res_fa = _probe(fa_keys)
+            if res_fa is None:
+                return None
+            p_cnt = len(fa_prefixes)
+            pos = 0
+            for b in range(fa_hit_blocks, max_blocks):
+                if all(res_fa[pos + j] == 1 for j in range(p_cnt)):
+                    fa_hit_blocks = b + 1
+                else:
+                    break
+                pos += p_cnt
+
+        fa_hit_tokens = self.coord.align_lookup_length(fa_hit_blocks * fa_bs)
+        if fa_hit_tokens <= effective_min_hit:
+            return MooncakeLookupResult(0)
+
+        exists_set: set[tuple[int, bytes]] = {
+            (
+                fa_g,
+                bytes(block_hashes[(b + 1) * fa_bs // self.hash_block_size - 1]),
+            )
+            for b in range(fa_hit_tokens // fa_bs)
+        }
+
+        # Stage 2b: probe all other prefix-cacheable groups at the exact load
+        # mask required for `fa_hit_tokens` (e.g. SWA tail window, Mamba tail).
+        other_groups = [
+            g_idx
+            for g_idx, g in enumerate(self._kv_cache_groups)
+            if g.prefix_cacheable and g_idx != fa_g
+        ]
+        if other_groups:
+            tail_masks = self.coord.load_mask(block_hashes, fa_hit_tokens)
+            tail_keys: list[str] = []
+            tail_meta: list[tuple[int, bytes, int]] = []
+            probed_blocks: set[tuple[int, int]] = set()
+            for g_idx in other_groups:
+                g_bs = self._kv_cache_groups[g_idx].block_size
+                g_prefixes = self._lookup_key_prefixes[g_idx]
+                mask = tail_masks[g_idx]
+                is_fa = g_idx in fa_groups_set
+                for b, needed in enumerate(mask):
+                    if not needed:
+                        continue
+                    h = block_hashes[(b + 1) * g_bs // self.hash_block_size - 1]
+                    if is_fa and (b + 1) * g_bs <= effective_min_hit:
+                        exists_set.add((g_idx, bytes(h)))
+                        probed_blocks.add((g_idx, b))
+                        continue
+                    h_hex = h.hex()
+                    for p in g_prefixes:
+                        tail_keys.append(PoolKey.build_key_string(p, h_hex))
+                    tail_meta.append((g_idx, bytes(h), len(g_prefixes)))
+                    probed_blocks.add((g_idx, b))
+
+            all_tail_present = True
+            if tail_keys:
+                res_tail = _probe(tail_keys)
+                if res_tail is None:
+                    return None
+                pos = 0
+                for g_idx, h_bytes, p_cnt in tail_meta:
+                    if all(res_tail[pos + j] == 1 for j in range(p_cnt)):
+                        exists_set.add((g_idx, h_bytes))
+                    else:
+                        all_tail_present = False
+                    pos += p_cnt
+
+            # Rare fallback: if any tail block at `fa_hit_tokens` was missing,
+            # probe remaining reachable blocks down to the earliest hit boundary
+            # strictly longer than `effective_min_hit`.
+            min_candidate_len = (
+                self.coord.align_lookup_length(effective_min_hit)
+                + self.coord.lcm_block_size
+            )
+            if not all_tail_present and min_candidate_len < fa_hit_tokens:
+                min_masks = self.coord.load_mask(block_hashes, min_candidate_len)
+                lookup_masks = self.coord.lookup_mask(fa_hit_tokens)
+                extra_keys: list[str] = []
+                extra_meta: list[tuple[int, bytes, int]] = []
+                for g_idx in other_groups:
+                    g_bs = self._kv_cache_groups[g_idx].block_size
+                    g_prefixes = self._lookup_key_prefixes[g_idx]
+                    min_mask = min_masks[g_idx]
+                    min_start = min_mask.index(True) if True in min_mask else 0
+                    if g_idx in fa_groups_set:
+                        min_start = max(min_start, effective_min_hit // g_bs)
+                    lmask = lookup_masks[g_idx]
+                    for b in range(min_start, fa_hit_tokens // g_bs):
+                        if (g_idx, b) in probed_blocks:
+                            continue
+                        if lmask is not None and (b >= len(lmask) or not lmask[b]):
+                            continue
+                        h = block_hashes[(b + 1) * g_bs // self.hash_block_size - 1]
+                        h_hex = h.hex()
+                        for p in g_prefixes:
+                            extra_keys.append(PoolKey.build_key_string(p, h_hex))
+                        extra_meta.append((g_idx, bytes(h), len(g_prefixes)))
+                if extra_keys:
+                    res_ex = _probe(extra_keys)
+                    if res_ex is None:
+                        return None
+                    pos = 0
+                    for g_idx, h_bytes, p_cnt in extra_meta:
+                        if all(res_ex[pos + j] == 1 for j in range(p_cnt)):
+                            exists_set.add((g_idx, h_bytes))
+                        pos += p_cnt
+
+        hit, load_masks = self._longest_hit(
+            num_tokens, fa_hit_tokens, block_hashes, exists_set
+        )
+        if effective_min_hit > 0 and hit.hit_length <= effective_min_hit:
+            return MooncakeLookupResult(0)
+        if self._selective_lease is None:
+            return hit
+        return self._selective_lease.lease_hit(
+            block_hashes,
+            hit,
+            load_masks,
+            exists_set,
+            functools.partial(
+                self._longest_hit, num_tokens, fa_hit_tokens, block_hashes
+            ),
+        )
+
     def lookup(
-        self, num_tokens: int, block_hashes: Sequence[BlockHash]
+        self,
+        num_tokens: int,
+        block_hashes: Sequence[BlockHash],
+        min_hit_tokens: int = 0,
     ) -> MooncakeLookupResult | None:
         """Check how many prefix tokens exist in the store.
 
@@ -2748,6 +2989,18 @@ class MooncakeStoreWorker:
         token_len = self.coord.align_lookup_length(num_tokens)
         if not block_hashes or token_len <= 0:
             return MooncakeLookupResult(0)
+
+        if self._fast_hybrid_lookup_enabled and not self.coord.enable_partial_hash_hits:
+            exists_fn_fast = (
+                self.store.batch_is_exist
+                if self._selective_lease is None
+                else self._selective_lease.probe
+            )
+            fast_res = self._fast_hybrid_lookup(
+                num_tokens, block_hashes, min_hit_tokens, exists_fn_fast
+            )
+            if fast_res is not _FAST_LOOKUP_FALLBACK:
+                return cast(MooncakeLookupResult | None, fast_res)
 
         # Build per-(group, hash) candidate keys expanded across rank namespaces.
         # candidate_meta stores (group, hash_bytes, end_token) for each key slice.
@@ -3024,9 +3277,21 @@ class LookupKeyServer:
                     num_tokens = int.from_bytes(all_frames[1], byteorder="big")
                     hash_len = int.from_bytes(all_frames[2], byteorder="big")
                     blob = all_frames[3].buffer
+                    min_hit_tokens = (
+                        int.from_bytes(all_frames[4], byteorder="big")
+                        if len(all_frames) >= 5
+                        else 0
+                    )
                     block_hashes = BlobBlockHashes(blob, hash_len)
                     try:
-                        result = self.store_worker.lookup(num_tokens, block_hashes)
+                        if min_hit_tokens > 0:
+                            result = self.store_worker.lookup(
+                                num_tokens,
+                                block_hashes,
+                                min_hit_tokens=min_hit_tokens,
+                            )
+                        else:
+                            result = self.store_worker.lookup(num_tokens, block_hashes)
                         self.socket.send(
                             RESP_ERR
                             if result is None
@@ -3082,7 +3347,7 @@ RESET_TIMEOUT_S = 60.0
 @dataclasses.dataclass(slots=True)
 class LookupState:
     future: Future[MooncakeLookupResult]
-    signature: tuple[int, int, bytes]
+    signature: tuple[int, int, bytes, int]
     deadline: float
     # Freshness runs from when the RPC returned, not when it was queued.
     completed_at: float | None = None
@@ -3097,13 +3362,14 @@ class LookupState:
 
 
 def _lookup_signature(
-    num_tokens: int, block_hashes: list[BlockHash]
-) -> tuple[int, int, bytes]:
+    num_tokens: int, block_hashes: list[BlockHash], min_hit_tokens: int = 0
+) -> tuple[int, int, bytes, int]:
     # Block hashes form a cumulative chain; its last hash identifies it.
     return (
         num_tokens,
         len(block_hashes),
         bytes(block_hashes[-1]) if block_hashes else b"",
+        min_hit_tokens,
     )
 
 
@@ -3171,17 +3437,30 @@ class LookupKeyClient:
                 continue
 
     def _lookup(
-        self, num_tokens: int, block_hashes: list[BlockHash], deadline: float
+        self,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        deadline: float,
+        min_hit_tokens: int = 0,
     ) -> MooncakeLookupResult:
         if time.monotonic() >= deadline:
             raise self._LookupExpired("Mooncake lookup expired while queued")
         hash_len = len(block_hashes[0]) if block_hashes else 0
-        all_frames = (
-            LOOKUP_MSG,
-            num_tokens.to_bytes(4, byteorder="big"),
-            hash_len.to_bytes(2, byteorder="big"),
-            b"".join(block_hashes),
-        )
+        if min_hit_tokens > 0:
+            all_frames: tuple[bytes, ...] = (
+                LOOKUP_MSG,
+                num_tokens.to_bytes(4, byteorder="big"),
+                hash_len.to_bytes(2, byteorder="big"),
+                b"".join(block_hashes),
+                min_hit_tokens.to_bytes(4, byteorder="big"),
+            )
+        else:
+            all_frames = (
+                LOOKUP_MSG,
+                num_tokens.to_bytes(4, byteorder="big"),
+                hash_len.to_bytes(2, byteorder="big"),
+                b"".join(block_hashes),
+            )
         return decode_lookup_response(self._request(all_frames, deadline))
 
     def lookup(
@@ -3190,11 +3469,12 @@ class LookupKeyClient:
         num_tokens: int,
         block_hashes: list[BlockHash],
         non_block: bool = False,
+        min_hit_tokens: int = 0,
     ) -> MooncakeLookupResult | None:
         """If non_block is True, will return None until the result is ready,
         then cache it until expiry or discard()."""
         now = time.monotonic()
-        signature = _lookup_signature(num_tokens, block_hashes)
+        signature = _lookup_signature(num_tokens, block_hashes, min_hit_tokens)
         state = self._lookups.get(req_id)
         if state is not None and (
             state.signature != signature
@@ -3212,7 +3492,11 @@ class LookupKeyClient:
             deadline = now + self._lookup_timeout_s
             state = LookupState(
                 future=self.executor.submit(
-                    self._lookup, num_tokens, list(block_hashes), deadline
+                    self._lookup,
+                    num_tokens,
+                    list(block_hashes),
+                    deadline,
+                    min_hit_tokens,
                 ),
                 signature=signature,
                 deadline=deadline,
