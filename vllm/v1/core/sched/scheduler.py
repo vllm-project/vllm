@@ -1213,9 +1213,10 @@ class Scheduler(SchedulerInterface):
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
             # Remaining blocks per running prefill, for this step's admissions.
-            # Exact for the whole step: only the running loop above allocates
-            # for them, and a request admitted below is counted only once its
-            # first chunk is allocated.
+            # Only the running loop above allocates for them, and a request
+            # admitted below is counted only once its first chunk is allocated.
+            # A hit that shares a prefill's sliding-window blocks raises its
+            # estimate (num_recyclable_hit_blocks); that is seen next step.
             running_prefill_memo: dict[Request, int] = {}
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
