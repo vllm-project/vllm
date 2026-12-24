@@ -19,6 +19,7 @@ import argparse
 import gzip
 import json
 import statistics
+import time
 from collections import defaultdict
 from typing import Any
 
@@ -29,6 +30,7 @@ from vllm.platforms import current_platform
 from vllm.profiler.wrapper import get_default_torch_profiler_activities
 
 _GPU_CATEGORIES = ("kernel", "gpu_memcpy", "gpu_memset")
+_GRAPH_LAUNCHES = ("cudaGraphLaunch", "hipGraphLaunch")
 # Kernels named after a generic launcher are identified by their first
 # template argument instead.
 _GENERIC = re.compile(r"(^|::)(device_kernel|Kernel|kernel|KernelWrapper)$")
@@ -78,6 +80,31 @@ def short_name(name: str) -> str:
     return base
 
 
+def _split_replays(
+    acts: list[dict], events: list[dict], replays: int
+) -> list[list[dict]]:
+    """Group time-ordered GPU activities by replay. With one graph launch per
+    replay, take the activities it issued, which drops eager work between
+    replays; otherwise split evenly."""
+    by_launch: dict[int, list[dict]] = {
+        e["args"]["correlation"]: [] for e in events if e.get("name") in _GRAPH_LAUNCHES
+    }
+    if len(by_launch) == replays:
+        for act in acts:
+            if (launch := act["args"].get("correlation")) in by_launch:
+                by_launch[launch].append(act)
+        chunks = list(by_launch.values())
+    else:
+        size = -(-len(acts) // replays)
+        chunks = [acts[i : i + size] for i in range(0, len(acts), size)]
+    counts = [len(chunk) for chunk in chunks]
+    if len(counts) != replays or len(set(counts)) != 1:
+        raise ValueError(
+            f"Expected {replays} replays of equal GPU activity counts, got {counts}"
+        )
+    return chunks
+
+
 def summarize(events: list[dict], replays: int, skip: int) -> dict[str, Any]:
     """Per-forward kernel times from the GPU activities of `replays` replays.
 
@@ -94,19 +121,15 @@ def summarize(events: list[dict], replays: int, skip: int) -> dict[str, Any]:
             "No GPU activity recorded. Another profiler (e.g. nsys) may hold "
             "CUPTI; don't combine --profile-dir with it."
         )
-    if len(acts) % replays:
-        raise ValueError(
-            f"{len(acts)} GPU activities don't split into {replays} replays"
-        )
-    per_replay = len(acts) // replays
+    chunks = _split_replays(acts, events, replays)
+    per_replay = len(chunks[0])
     if per_replay <= skip:
         raise ValueError(f"{per_replay} activities per replay, {skip} to skip")
     kernels: dict[str, dict[str, Any]] = defaultdict(
         lambda: {"total_us": 0.0, "calls": 0, "example": ""}
     )
     spans, busy, pre = [], [], []
-    for r in range(replays):
-        chunk = acts[r * per_replay : (r + 1) * per_replay]
+    for chunk in chunks:
         pre.append(sum(e["dur"] for e in chunk[:skip]))
         forward = chunk[skip:]
         spans.append(
@@ -178,6 +201,9 @@ def profile_graph(
     activities = get_default_torch_profiler_activities()
     with torch.profiler.profile(activities=activities) as prof:
         run()
+        # The profiler drops records that arrive after it stops, which can be
+        # after the replays complete.
+        time.sleep(0.05)
     trace = f"{prefix}.trace.json.gz"
     prof.export_chrome_trace(trace)
     with gzip.open(trace, "rt") as f:

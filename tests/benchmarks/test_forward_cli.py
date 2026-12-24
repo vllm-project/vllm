@@ -708,6 +708,30 @@ def test_profile_summary():
         summarize(events[:-1], replays=2, skip=1)
 
 
+@pytest.mark.parametrize("launch", ["cudaGraphLaunch", "hipGraphLaunch"])
+def test_profile_summary_groups_by_graph_launch(launch):
+    """Eager work between replays is left out, and a replay that lost records
+    fails even when the total divides by the replay count."""
+
+    def event(name, corr, ts, cat="kernel"):
+        args = {"correlation": corr}
+        return {"cat": cat, "name": name, "ts": ts, "dur": 10, "args": args}
+
+    events = []
+    for r in range(3):
+        ts = 1000 * r
+        events += [
+            event("fill", 100 + r, ts),
+            event(launch, r, ts + 1, "cuda_runtime"),
+            event("restore", r, ts + 20),
+            *(event("gemm", r, ts + 100 + 20 * i) for i in range(3)),
+        ]
+    summary = summarize(events, replays=3, skip=1)
+    assert [(k["name"], k["calls"]) for k in summary["kernels"]] == [("gemm", 3)]
+    with pytest.raises(ValueError, match=r"\[4, 4, 1\]"):
+        summarize(events[:-3], replays=3, skip=1)
+
+
 @pytest.mark.benchmark
 # TODO(woosuk): Support ROCm and re-enable this test there.
 @pytest.mark.skipif(
