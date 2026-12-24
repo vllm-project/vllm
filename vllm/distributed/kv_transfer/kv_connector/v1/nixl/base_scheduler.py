@@ -341,14 +341,7 @@ class NixlBaseConnectorScheduler:
         clipped = []
         for i, blocks in enumerate(block_ids):
             if n_sw := self.blocks_per_sw[i]:
-                blocks = blocks[-n_sw:]
-                first_valid = 0
-                while (
-                    first_valid < len(blocks) and blocks[first_valid] == NULL_BLOCK_ID
-                ):
-                    first_valid += 1
-                if first_valid:
-                    blocks = blocks[first_valid:]
+                blocks = [b for b in blocks[-n_sw:] if b != NULL_BLOCK_ID]
             elif (
                 clip_ssm
                 and blocks

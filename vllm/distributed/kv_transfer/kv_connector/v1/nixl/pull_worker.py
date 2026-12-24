@@ -334,9 +334,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # Only DCP-sharded groups interleave blocks from the first
                 # token; unsharded groups (e.g. replicated MLA or head-sharded
                 # GQA sliding-window drafts) pair from the last token.
-                counts_from_first_token = (
-                    dcp_active and not replicated and self._group_dcp_sharded[group]
-                )
+                counts_from_first_token = dcp_active and self._group_dcp_sharded[group]
                 local, remote, covered[group] = self._pair_blocks(
                     engine_id,
                     rank,
