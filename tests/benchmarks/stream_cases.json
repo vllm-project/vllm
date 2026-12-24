@@ -1391,6 +1391,31 @@
   }
  },
  {
+  "name": "openai-responses/cancelled",
+  "backend": "openai-responses",
+  "chunks": [
+   "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n",
+   "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n",
+   "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"cancelled\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n"
+  ],
+  "expect": {
+   "success": false,
+   "error_contains": "cancelled"
+  },
+  "known_gap": {
+   "python": {
+    "pr": "#77130",
+    "got": {
+     "success": true,
+     "itl": 0,
+     "text": "a",
+     "output_tokens": 1,
+     "prompt_len": 7
+    }
+   }
+  }
+ },
+ {
   "name": "openai-responses/incomplete",
   "backend": "openai-responses",
   "chunks": [

@@ -21,6 +21,7 @@ struct ResponsesEvent {
 
 #[derive(serde::Deserialize)]
 struct ResponsesEventResponse {
+    status: Option<String>,
     usage: Option<ResponsesUsage>,
 }
 
@@ -197,7 +198,15 @@ impl ResponsesStream {
             // with `status: "incomplete"`; the spec also has `response.incomplete`.
             Some("response.completed" | "response.incomplete") => {
                 self.saw_terminal_event = true;
-                if let Some(usage) = event.response.and_then(|r| r.usage) {
+                let Some(response) = event.response else {
+                    return;
+                };
+                // An aborted request also ends with `response.completed`; only
+                // the status tells it apart.
+                if response.status.as_deref() == Some("cancelled") {
+                    self.stream_error.get_or_insert_with(|| "Response was cancelled.".to_string());
+                }
+                if let Some(usage) = response.usage {
                     if let Some(n) = usage.output_tokens {
                         self.output.output_tokens = n as usize;
                     }
