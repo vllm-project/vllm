@@ -220,6 +220,8 @@ class SyntheticDecode:
             out = -out
         if self.mutation == "truncated_width":
             out[-1] = out[0]
+        if self.mutation == "wrong_at_max_width" and inputs.x.shape[0] == MAX_WIDTH:
+            out = out * 2.0
         return out
 
     def route(self, inputs: _Weights) -> N.Routing | None:
@@ -302,7 +304,7 @@ def test_a_flipped_route_is_caught_by_equality_not_absorbed_by_a_tolerance():
     _rejects(
         spec,
         "test_the_routing_matches_the_reference_exactly",
-        "chose different experts",
+        "cannot be the top-k",
     )
 
 
@@ -316,7 +318,7 @@ def test_a_mutation_before_the_router_is_caught_by_the_routing_test():
     _rejects(
         spec,
         "test_the_routing_matches_the_reference_exactly",
-        "chose different experts",
+        "cannot be the top-k",
     )
 
 
@@ -547,6 +549,59 @@ def test_a_wider_bound_further_down_the_order_leaves_the_route_undetermined():
         topk=1,
     )
     assert not flat.undetermined().any()
+
+
+def test_a_tie_between_two_experts_does_not_excuse_a_third():
+    """A row is undetermined when *some* pair straddles the top-k boundary,
+    which says nothing about the pair the kernel actually picked.
+
+    Excusing the whole row was the hole: with exact scores `[10, 10, -10]`
+    and top-1, experts 0 and 1 tie, so the row is undetermined, and a kernel
+    routing to expert 2 used to be accepted."""
+    value = torch.tensor([[10.0, 10.0, -10.0]]).double()
+    scores = B.Bounded(value, torch.full_like(value, 1e-6))
+
+    tied = N.Routing(chosen=torch.tensor([[0]]), scores=scores, topk=1)
+    assert tied.undetermined().all(), "experts 0 and 1 are within their bounds"
+    assert tied.admissible().all(), "either tied expert is a legitimate choice"
+
+    other = N.Routing(chosen=torch.tensor([[1]]), scores=scores, topk=1)
+    assert other.admissible().all(), "and so is the other one"
+
+    wrong = N.Routing(chosen=torch.tensor([[2]]), scores=scores, topk=1)
+    assert wrong.undetermined().all(), "the row is undetermined either way"
+    assert not wrong.admissible().any(), (
+        "expert 2 is 20 below the tie and cannot reach the top-1"
+    )
+
+
+def test_the_sweep_reaches_the_largest_supported_width():
+    """`supports(max_width)` being true is not the same claim as the
+    numerics being right there.
+
+    A decode whose largest merge width is below its largest supported width
+    would otherwise never be compared at the top of its own range, so a
+    kernel wrong only there would pass."""
+    swept = N.sweep_widths(WIDTHS, MAX_WIDTH)
+    assert MAX_WIDTH in swept, "the largest supported width is compared at"
+    assert MAX_WIDTH - 1 in swept, "and so is its lower neighbour"
+    assert MAX_WIDTH + 1 not in swept, "but one past it is refused, not compared"
+
+    # The gap between the largest declared width and max_width is covered.
+    assert N.sweep_widths((1, 2), 5) == (1, 2, 3, 4, 5)
+
+
+def test_a_kernel_wrong_only_at_the_largest_supported_width_is_caught():
+    """The end-to-end form of the same point: the synthetic decode merges to
+    6 but supports 8, and a mutation that fires only at 8 has to fail."""
+    spec = SyntheticDecode(mutation="wrong_at_max_width")
+    assert MAX_WIDTH not in spec.widths, "the mutation fires at an undeclared width"
+    _rejects(
+        spec,
+        "test_the_decode_lands_within_its_declared_bound",
+        "outside the declared bound",
+        width=MAX_WIDTH,
+    )
 
 
 def test_routing_to_every_expert_is_refused_rather_than_indexing_off_the_end():
@@ -820,11 +875,15 @@ def test_the_sweep_covers_each_declared_width_and_its_neighbours():
 
 
 def test_the_sweep_tracks_the_declared_widths_rather_than_a_written_list():
-    """Adding a width must change the sweep without anybody editing it."""
-    before = N.sweep_widths(WIDTHS, MAX_WIDTH)
-    after = N.sweep_widths((*WIDTHS, MAX_WIDTH), MAX_WIDTH)
+    """Adding a width must change the sweep without anybody editing it.
+
+    Written against a wider range than the synthetic decode's own, whose
+    eight supported widths are now swept exhaustively and so cannot grow."""
+    before = N.sweep_widths((2, 4), 20)
+    after = N.sweep_widths((2, 4, 10), 20)
     assert set(before) < set(after)
-    assert MAX_WIDTH in after and MAX_WIDTH not in before
+    assert {9, 10, 11}.isdisjoint(before), "the new width was not already swept"
+    assert {9, 10, 11} <= set(after), "and it brings its neighbours with it"
 
 
 def test_the_sweep_refuses_a_maximum_below_a_declared_width():

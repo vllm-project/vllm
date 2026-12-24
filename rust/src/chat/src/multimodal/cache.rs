@@ -172,7 +172,7 @@ pub(super) mod tests {
     }
 
     fn test_replacement() -> PromptReplacement {
-        PromptReplacement::repeated(Modality::Image, "<|image_pad|>", 151_655, 2)
+        PromptReplacement::sequence(Modality::Image, "<|image_pad|>", vec![151_655; 2])
     }
 
     fn test_item(value: i64) -> MmKwargsItem {
@@ -427,6 +427,7 @@ pub(super) mod tests {
     fn vid_url(url: impl Into<String>, uuid: Option<&str>, fps: Option<f64>) -> MediaContentPart {
         MediaContentPart::VideoUrl {
             url: Arc::new(url.into()),
+            detail: None,
             uuid: uuid.map(str::to_owned),
             fps,
             max_long_side_pixel: None,
@@ -446,7 +447,7 @@ pub(super) mod tests {
             Modality::ImageEmbeds => unreachable!(),
         };
         let ph = info.placeholder_token(m).unwrap();
-        let repl = Arc::new(PromptReplacement::repeated(m, ph, tok as i32, 2));
+        let repl = Arc::new(PromptReplacement::sequence(m, ph, vec![tok as i32; 2]));
         let sent = cache.pins().put_or_inline(key, entry(test_item(1), repl)).data;
         assert!(is_address_item(&sent));
         (sent, tok)

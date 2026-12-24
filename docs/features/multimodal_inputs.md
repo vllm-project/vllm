@@ -298,7 +298,9 @@ print("caption:", caption_out)
 You can pass a list of NumPy arrays directly to the `'video'` field of the multi-modal dictionary
 instead of using multi-image input.
 
-Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown in this example using Qwen2.5-VL:
+Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown in this example using Qwen2.5-VL.
+When `mm_device_do_normalize` is enabled (the default for models that support it), the arrays and tensors must be `uint8`.
+`qwen_vl_utils` returns `float32` frames, so the example turns it off:
 
 ??? code
 
@@ -314,6 +316,7 @@ Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown 
         model=model_path,
         enforce_eager=True,
         limit_mm_per_prompt={"video": 1},
+        mm_device_do_normalize=False,
     )
 
     sampling_params = SamplingParams(max_tokens=1024)
@@ -345,7 +348,9 @@ Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown 
         add_generation_prompt=True,
     )
 
-    image_inputs, video_inputs = process_vision_info(messages)
+    image_inputs, video_inputs = process_vision_info(
+        messages, return_video_metadata=True
+    )
     mm_data = {}
     if video_inputs is not None:
         mm_data["video"] = video_inputs
@@ -813,7 +818,7 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     export VLLM_IMAGE_FETCH_TIMEOUT=<timeout>
     ```
 
-    For synchronous media fetching, vLLM limits response-body streaming and
+    For synchronous media fetching, the Python frontend limits response-body streaming and
     retries to twice the configured per-read timeout. This prevents a server
     that continuously sends a few response-body bytes from occupying a
     renderer worker indefinitely. The same limit applies to audio and video
@@ -823,9 +828,16 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
 
 !!! note
     If an image, video or audio URL cannot be fetched, the request fails with HTTP 422 (`UnprocessableEntityError`).
-    This covers 4xx responses from the media host, malformed URLs, and DNS failures, connection errors, timeouts
-    and 5xx responses that persist after `VLLM_MEDIA_FETCH_MAX_RETRIES` attempts (default `3`).
-    The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) returns the same status after a single fetch attempt.
+    `VLLM_MEDIA_FETCH_MAX_RETRIES` counts the initial attempt. Python defaults to three attempts
+    and retries connection errors (including DNS failures), timeouts, response-body transfer failures and HTTP 5xx responses.
+
+    The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) defaults to one attempt. When retries are enabled,
+    it retries fetch timeouts, transport errors after a connection is established (such as an interrupted response body),
+    and HTTP 408, 429, 500, 502, 503 and 504.
+    DNS failures, refused connections and TLS handshake failures fail on the first attempt.
+
+    Each Rust attempt has its own timeout. A request holds a media processing slot across all attempts and backoff delays.
+    If all slots are busy (four by default), other requests that need media processing wait, including those with inline images.
 
 ### Video Inputs
 
@@ -933,12 +945,13 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
 
 **PyNvVideoCodec-specific parameters:**
 
-- `hw_decoders`: Maximum number of concurrent hardware decoder slots retained
-  by each API server process. It must be a positive integer and defaults to `2`,
-  which is the recommended starting point for concurrent video workloads.
-  Because vLLM reserves GPU memory for these slots at startup, this value cannot
-  be overridden per request. Benchmark before increasing it because each
-  additional slot increases the GPU memory reservation.
+- `hw_decoders`: Maximum number of concurrent hardware decoders retained by
+  each API server process. By default, vLLM queries the GPU's NVDEC engine
+  count at startup and divides it among the API servers, rounded up and at
+  least 1 per server; for example, 4 per server on an H100 (7 engines) with 2
+  API servers. Set a positive integer to override it. Because vLLM reserves GPU
+  memory for these decoders at startup, this value cannot be overridden per
+  request.
 - `keyframe_sampling`: Unset by default, which keeps uniform sampling. Set it
   to `"nearest"` to replace each uniform frame position with the closest
   keyframe, keeping distinct frames in chronological order; if a video has too
@@ -953,10 +966,15 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
   1.1 GiB at 3840×2160.
 
 ```bash
-# Example: explicitly use the recommended 2 hardware decoders
+# Example: use 4 hardware decoders in each API server
 vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
-  --media-io-kwargs '{"video": {"backend": "pynvvideocodec", "hw_decoders": 2}}'
+  --media-io-kwargs '{"video": {"backend": "pynvvideocodec", "hw_decoders": 4}}'
 ```
+
+Each API server also preprocesses its decoded videos (for example, resizing
+frames), one request at a time with `OMP_NUM_THREADS` PyTorch threads (1 if
+unset). If preprocessing rather than decoding limits throughput, increase
+`--api-server-count` or `OMP_NUM_THREADS`.
 
 To sample the keyframes nearest to the uniform frame positions:
 

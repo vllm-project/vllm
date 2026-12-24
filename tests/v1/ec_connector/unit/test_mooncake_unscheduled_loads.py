@@ -7,16 +7,21 @@ manager and receive buffer on CPU (transport faked) and check that a request
 finishing before it is scheduled gives its receive-buffer slots back, without
 dropping anything a live request needs.
 
-The buffer holds exactly two embeddings, so a third successful push means an
+The default buffer holds exactly two embeddings, so a third successful push means an
 earlier slot was reclaimed.
 """
 
+import ctypes
+import time
 import types
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+from vllm import SamplingParams
 from vllm.distributed.ec_transfer.ec_connector.mooncake import (
     config as config_mod,
 )
@@ -26,11 +31,19 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_mod,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
+    ECMooncakeConnectorMetadata,
+    ECMooncakeLoadSpec,
+    ECMooncakePushSpec,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferState,
 )
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.utils.network_utils import get_open_port
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
+from vllm.v1.request import Request
 
 pytestmark = pytest.mark.cpu_test
 
@@ -52,6 +65,16 @@ class _FakeTransfer:
     def ensure_ready(self):
         pass
 
+    def local_session(self):
+        return "session"
+
+    def write(self, session, sources, destinations, lengths):
+        for source, destination, length in zip(sources, destinations, lengths):
+            ctypes.memmove(destination, source, length)
+
+    def release_sources(self, addresses):
+        pass
+
     def close(self):
         pass
 
@@ -64,6 +87,12 @@ class _NoEvents:
 
     def close(self):
         pass
+
+
+def mock_mooncake_transfer(monkeypatch):
+    for mod in (scheduler_mod, worker_mod):
+        monkeypatch.setattr(mod, "ensure_mooncake_available", lambda: None)
+    monkeypatch.setattr(worker_mod, "MooncakeTransfer", _FakeTransfer)
 
 
 @pytest.fixture
@@ -83,9 +112,7 @@ def ec(monkeypatch):
     monkeypatch.setattr(
         config_mod.MooncakeECConfig, "from_vllm_config", classmethod(lambda c, v: cfg)
     )
-    for mod in (scheduler_mod, worker_mod):
-        monkeypatch.setattr(mod, "ensure_mooncake_available", lambda: None)
-    monkeypatch.setattr(worker_mod, "MooncakeTransfer", _FakeTransfer)
+    mock_mooncake_transfer(monkeypatch)
     monkeypatch.setattr(worker_mod, "get_ip", lambda: "127.0.0.1")
     vllm_config = SimpleNamespace(model_config=None)
 
@@ -166,9 +193,11 @@ def _request(request_id, *items):
     return SimpleNamespace(
         request_id=request_id,
         mm_features=[
-            SimpleNamespace(
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
                 identifier=mm_hash,
-                mm_position=SimpleNamespace(offset=10 * i, length=10),
+                mm_position=PlaceholderRange(offset=10 * i, length=10),
             )
             for i, (mm_hash, _) in enumerate(items)
         ],
@@ -179,6 +208,91 @@ def _request(request_id, *items):
             ]
         },
     )
+
+
+def _prompt_first_request(params):
+    return Request(
+        request_id="r",
+        prompt_token_ids=[1] * 13,
+        sampling_params=SamplingParams(extra_args={"ec_transfer_params": params}),
+        pooling_params=None,
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=None,
+                modality="prompt_embeds",
+                identifier="local",
+                mm_position=PlaceholderRange(offset=0, length=3),
+            ),
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
+                identifier="h",
+                mm_position=PlaceholderRange(offset=3, length=10),
+            ),
+        ],
+    )
+
+
+@pytest.mark.parametrize("abort", [True, False])
+def test_prompt_first_cancels_pending_image(ec, abort):
+    req = _prompt_first_request({"ec_items": [{"transfer_id": "t"}]})
+    assert not ec.sched.ensure_cache_available(req, 0)
+    record = ec.sched._transfers.get("t")
+    assert record is not None and record.state is SchedulerTransferState.WAITING_EVENT
+
+    if abort:
+        ec.sched.request_finished(req)
+    else:
+        ec.sched.update_state_after_free(req, 1)
+    assert record.state is SchedulerTransferState.CANCELLED
+
+
+@pytest.mark.parametrize("use_prefix", [True, False])
+def test_prompt_first_pushes_only_image(monkeypatch, use_prefix):
+    mock_mooncake_transfer(monkeypatch)
+    config = create_ec_vllm_config(ec_role="ec_producer")
+    params = (
+        {"transfer_id_prefix": "p"}
+        if use_prefix
+        else {"ec_items": [{"transfer_id": "t"}]}
+    )
+    req = _prompt_first_request({"consumer_zmq": "tcp://127.0.0.1:1234", **params})
+    sched = scheduler_mod.ECMooncakeScheduler(config)
+    try:
+        assert sched.ensure_cache_available(req, 0)
+        for index in range(len(req.mm_features)):
+            sched.update_state_after_alloc(req, index)
+        meta = sched.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(meta, ECMooncakeConnectorMetadata)
+        [push] = meta.pushes
+        assert push.mm_hash == "h"
+        assert push.transfer_id == ("p:1" if use_prefix else "t")
+        _, items = sched.request_finished(req)
+        assert items is not None and items["h"]["transfer_id"] == push.transfer_id
+        assert "transfer_id" not in items.get("local", {})
+    finally:
+        sched.close()
+
+
+def test_mixed_prompt_embeds_only_wait_for_image(ec):
+    req = _request("r", ("h", "t"))
+    req.mm_features.append(
+        MultiModalFeatureSpec(
+            data=None,
+            modality="prompt_embeds",
+            identifier="local",
+            mm_position=PlaceholderRange(offset=10, length=3),
+        )
+    )
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.push("t", "h")
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.step()
+    assert ec.sched.ensure_cache_available(req, 0)
+
+    # If cancelled before allocation, only the image needs to be dropped.
+    ec.sched.request_finished(req)
+    assert ec.step().dropped == ["h"]
 
 
 def test_request_failing_before_scheduling_frees_its_slots(ec):
@@ -391,3 +505,93 @@ def test_late_report_does_not_settle_a_newer_load_of_the_same_image(ec):
     ec.report()
     assert record.state is SchedulerTransferState.FAILED
     assert not ec.sched.ensure_cache_available(second, 0)
+
+
+@pytest.mark.parametrize("shard_count", [1, 2])
+@pytest.mark.parametrize("encoded_first", [True, False])
+def test_image_without_a_slot_does_not_fail_the_rest_of_its_batch(
+    ec, monkeypatch, request, encoded_first, shard_count
+):
+    cfg = config_mod.MooncakeECConfig.from_vllm_config(None)
+    consumers = [ec]
+    if shard_count == 2:
+        # Only the second shard runs out of space for h3.
+        larger = replace(cfg, pool_size=3 * SLOT)
+        monkeypatch.setattr(
+            config_mod.MooncakeECConfig,
+            "from_vllm_config",
+            classmethod(lambda c, v: larger),
+        )
+        worker = worker_mod.ECMooncakeWorker(SimpleNamespace(model_config=None))
+        request.addfinalizer(worker.close)
+        consumers.insert(0, _Env(None, worker))
+        destinations = {}
+        reserve = worker._reserve_push_destination
+
+        def track_destination(payload):
+            reply = reserve(payload)
+            destinations[payload["transfer_id"]] = reply["dst_ptr"]
+            return reply
+
+        monkeypatch.setattr(worker, "_reserve_push_destination", track_destination)
+
+    for consumer in consumers:
+        consumer.worker._control_port = get_open_port()
+        consumer.worker.start_services()
+    first = consumers[0].worker
+    first._control_server.peer_ports = [c.worker._control_port for c in consumers]
+    addr = f"tcp://127.0.0.1:{first._control_port}"
+    cfg = replace(
+        cfg,
+        is_producer=True,
+        is_consumer=False,
+        control_timeout_ms=10_000,
+    )
+    monkeypatch.setattr(
+        config_mod.MooncakeECConfig, "from_vllm_config", classmethod(lambda c, v: cfg)
+    )
+    encoder = worker_mod.ECMooncakeWorker(SimpleNamespace(model_config=None))
+    request.addfinalizer(encoder.close)
+    images = {f"h{i}": torch.full(SHAPE, i, dtype=torch.bfloat16) for i in (1, 2, 3)}
+    items = [("h1", "t1"), ("h1", "t2"), ("h2", "t3"), ("h3", "t4")]
+    metadata = ECMooncakeConnectorMetadata(
+        pushes=[
+            ECMooncakePushSpec(
+                mm_hash, NBYTES, SHAPE, "bfloat16", addr, tid, request_id=f"req-{tid}"
+            )
+            for mm_hash, tid in items
+        ]
+    )
+    if encoded_first:
+        with ec.worker._consumer_memory.lock:
+            encoder.start_save_caches(metadata, images)
+    else:
+        encoder.start_save_caches(metadata, {})
+        encoder._control_executor.shutdown()
+        for mm_hash in images:
+            encoder.save_caches(images, mm_hash)
+    deadline = time.monotonic() + 10
+    while encoder.build_connector_worker_meta().pending_saves:
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+
+    if shard_count == 2:
+        # Before loading h1 and h2, the only available slot must be the
+        # one released after the other shard rejected h3.
+        assert first._reservations.status("t4") is None
+        probe = consumers[0].reserve("probe", "new-image")
+        assert probe is not None and probe.allocation is not None
+        assert probe.allocation.tensor.data_ptr() == destinations["t4"]
+        first._reservations.cancel("probe", probe.reservation_id, abandon=True)
+
+    loads = ECMooncakeConnectorMetadata(
+        loads=[
+            ECMooncakeLoadSpec(mm_hash, NBYTES, SHAPE, "bfloat16", tid)
+            for mm_hash, tid in items[1:]
+        ]
+    )
+    for consumer in consumers:
+        consumer.load(loads)
+        assert consumer.encoder_cache.keys() == {"h1", "h2"}
+        for mm_hash, tensor in consumer.encoder_cache.items():
+            assert torch.equal(tensor, images[mm_hash])
