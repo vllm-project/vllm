@@ -56,7 +56,7 @@ def test_embedding_byte_limit(graph, mib, size):
 
 
 @pytest.mark.parametrize("rows", [0, 1])
-@pytest.mark.parametrize("graph,mib", [(False, 64), (True, 16)])
+@pytest.mark.parametrize("graph,mib", [(False, 64), (True, 15)])
 @pytest.mark.parametrize("size,dp", [(4, 2), (8, 2), (8, 4), (16, 2), (16, 8), (32, 4)])
 def test_lm_head_gathered_byte_limit(rows, graph, mib, size, dp):
     trace = []

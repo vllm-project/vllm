@@ -121,7 +121,7 @@ is separate.
 | Layer | Single collective | Bytes measured per rank | Eager limit | Graph limit |
 | --- | --- | --- | --- | --- |
 | Embedding | All-reduce | Padded input | 48 MiB | 2 MiB |
-| LM head | All-gather | Full gathered output including all padded DP replicas | 64 MiB | 16 MiB |
+| LM head | All-gather | Full gathered output including all padded DP replicas | 64 MiB | 15 MiB |
 
 Above these limits, embedding uses reduce-scatter followed by TP all-reduce.
 The LM head uses DP all-to-all followed by PCP × TP all-gather.

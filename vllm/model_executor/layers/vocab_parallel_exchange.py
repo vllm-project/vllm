@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 _EMBED_ALL_REDUCE_BYTES = 48 << 20
 _GRAPH_EMBED_ALL_REDUCE_BYTES = 2 << 20
 _LM_HEAD_ALL_GATHER_BYTES = 64 << 20
-_GRAPH_LM_HEAD_ALL_GATHER_BYTES = 16 << 20
+_GRAPH_LM_HEAD_ALL_GATHER_BYTES = 15 << 20
 # Minimum per-destination block worth padding on the two-stage eager path.
 _LM_HEAD_DP_ALIGN_BYTES = 8 << 20
 
