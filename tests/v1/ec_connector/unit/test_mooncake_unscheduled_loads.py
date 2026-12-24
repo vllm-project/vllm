@@ -480,7 +480,7 @@ def test_waiting_requests_do_not_take_back_the_slots_new_images_need(engine, ste
 
 
 @pytest.mark.parametrize("arrives", ["before_use", "after_use", "after_eviction_pass"])
-def test_slot_is_kept_for_the_request_its_push_was_for(engine, arrives):
+def test_waiting_request_keeps_its_pushed_image(engine, arrives):
     def add_waiting():
         return engine.add("r1", ("h1", "t11"), ("h2", "t12"))
 
