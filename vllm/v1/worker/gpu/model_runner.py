@@ -2137,6 +2137,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # Only PCP memory profiling without MoE token gathering needs
                 # fresh prefills so each rank profiles its own token shard.
                 is_prefill=partition_profile,
+                num_reqs_after_padding=batch_desc.num_reqs,
             )
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
