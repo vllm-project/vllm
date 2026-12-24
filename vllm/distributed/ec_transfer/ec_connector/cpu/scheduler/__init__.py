@@ -347,8 +347,44 @@ class ECCPUScheduler:
     ) -> None:
         self._encoder_cache_query = query
 
+    def _bind_early_peers(self, request: "Request") -> None:
+        # The proxy knows the target E replica but not the processor's
+        # final hash or row count. Resolve those on P, by image position.
+        params = request.ec_transfer_params
+        if not params or params.get("partial_prefill") is not True:
+            return
+        peers = params.get("image_peers")
+        if not isinstance(peers, list) or len(peers) != len(request.mm_features):
+            return
+        for feature, peer in zip(request.mm_features, peers):
+            if feature.modality != "image" or not isinstance(peer, dict):
+                continue
+            host, port, width = (peer.get(k) for k in ("host", "port", "width"))
+            if not (
+                isinstance(host, str)
+                and host
+                and isinstance(port, int)
+                and 0 < port <= 65535
+                and isinstance(width, int)
+                and width > 0
+            ):
+                continue
+            shape = (feature.mm_position.get_num_embeds(), width)
+            params.setdefault(
+                feature.identifier,
+                dict(
+                    peer_host=host,
+                    peer_port=port,
+                    shape=shape,
+                    size_bytes=self._num_blocks(shape) * self._region.block_size_bytes,
+                    early_read=True,
+                ),
+            )
+
     def on_new_request(self, request: "Request") -> None:
-        """Supply local backup input for repeated metadata-only occurrences."""
+        """Bind early routes and supply backup input for repeated occurrences."""
+        if self._nixl_enabled and self._is_consumer:
+            self._bind_early_peers(request)
         if not (
             self._nixl_enabled
             and self._is_consumer
@@ -432,6 +468,13 @@ class ECCPUScheduler:
         request: "Request",
         num_computed_tokens: int,
     ) -> bool:
+        return self.get_prefill_ready_end(request, num_computed_tokens) is None
+
+    def get_prefill_ready_end(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+    ) -> int | None:
         if self._is_producer and self._encoder_cache_query is not None:
             candidates = [
                 i
@@ -445,35 +488,25 @@ class ECCPUScheduler:
                 self._republish_candidates[request] = candidates
 
         if not self._nixl_enabled:
-            return True  # CPU offload never blocks.
+            return None  # CPU offload never blocks.
         first = self._first_in_batch
         self._first_in_batch = False
         if not self._is_consumer:
-            return True
+            return None
         if first:
             self._poll_step()
         return self._nixl_consumer_admit(request, num_computed_tokens)
 
     def _nixl_consumer_admit(
-        self,
-        request: "Request",
-        num_computed_tokens: int,
-    ) -> bool:
-        """Admit a request once its required remote encodings are ready.
-
-        Each item has a per-request wait budget that survives transfer retries.
-        Unavailable items fall back to local input; without it, the request is
-        reported by take_unavailable_requests() for the scheduler to abort.
-
-        Returns:
-            True if no item needs to wait for a remote encoding. False if any
-            item is pending or the request must be aborted.
-
+        self, request: "Request", num_computed_tokens: int
+    ) -> int | None:
+        """Reserve before admitting any prefix. Start all reads, even beyond
+        the first pending image, so later reads can overlap earlier chunks.
         """
         if not request.ec_transfer_params:
             self._capacity_fallbacks.pop(request, None)
             self._release_admission(request)
-            return True
+            return None
         fallbacks = self._capacity_fallbacks.get(request)
         if fallbacks is not None:
             for mm_hash, (start, end) in tuple(fallbacks.items()):
@@ -484,26 +517,27 @@ class ECCPUScheduler:
         if self._enable_admission_reservations and not self._reserve_request(
             request, num_computed_tokens
         ):
-            return False
+            return num_computed_tokens
 
         fallbacks = self._capacity_fallbacks.get(request)
         now = time.monotonic()
-        pending = False
+        ready_end = None
         for input_id, feature in enumerate(request.mm_features):
             if fallbacks is not None and feature.identifier in fallbacks:
                 continue
             try:
-                if not self._admit_item(request, input_id, num_computed_tokens, now):
-                    pending = True
+                ready = self._admit_item(request, input_id, num_computed_tokens, now)
+                if not ready and ready_end is None:
+                    ready_end = feature.mm_position.offset
             except _RemoteUnavailable as error:
                 if not self._fail_or_fallback(request, feature, str(error)):
                     self._release_admission(request)
-                    return False
+                    return num_computed_tokens
                 claims = self._admission_claims.get(request)
                 if claims is not None and feature.identifier in claims:
                     claims.remove(feature.identifier)
                     self._cache.release_reservation(feature.identifier)
-        return not pending
+        return ready_end
 
     def _reserve_request(self, request: "Request", num_computed_tokens: int) -> bool:
         """Resolve failed reads and size the remaining inputs before reserving."""
@@ -1014,7 +1048,13 @@ class ECCPUScheduler:
                     compat_hash=self._compat_hash,
                 )
             deadline = time.monotonic() + self._ack_timeout_s
-            self._sessions[addr].start_xfer(mm_hash, list(entry.block_ids), deadline)
+            session = self._sessions[addr]
+            if info.get("early_read"):
+                session.start_xfer(
+                    mm_hash, list(entry.block_ids), deadline, expected_shape=shape
+                )
+            else:
+                session.start_xfer(mm_hash, list(entry.block_ids), deadline)
         except Exception:
             self._cache.discard(mm_hash)
             raise

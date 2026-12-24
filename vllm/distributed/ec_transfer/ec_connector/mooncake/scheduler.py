@@ -376,6 +376,11 @@ class ECMooncakeScheduler:
         return None
 
     def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
+        return self.get_prefill_ready_end(request, num_computed_tokens) is None
+
+    def get_prefill_ready_end(
+        self, request: Any, num_computed_tokens: int
+    ) -> int | None:
         if self._is_producer:
             for index, feature in enumerate(request.mm_features):
                 if (
@@ -384,13 +389,13 @@ class ECMooncakeScheduler:
                 ):
                     self._prepare_push_spec(request, index)
         if not self._is_consumer:
-            return True
+            return None
 
         self._drain_push_notifications()
         # One timestamp for the whole decision, so the deadlines it hands out
         # cannot disagree between features.
         now = time.monotonic()
-        all_ready = True
+        ready_end = None
         for index, feature in enumerate(request.mm_features):
             if (
                 feature.mm_position.offset + feature.mm_position.length
@@ -410,7 +415,8 @@ class ECMooncakeScheduler:
             if self._transfers.has_state(mm_hash, (SchedulerTransferState.READY,)):
                 continue
             if self._transfers.has_state(mm_hash, (SchedulerTransferState.LOADING,)):
-                all_ready = False
+                if ready_end is None:
+                    ready_end = feature.mm_position.offset
                 continue
             record = self._transfers.begin_load(
                 mm_hash,
@@ -420,13 +426,15 @@ class ECMooncakeScheduler:
             )
             if record is not None:
                 self._scheduler_pending_work = True
-                all_ready = False
             elif getattr(request, "ec_transfer_params", None):
                 # Only requests with EC params expect a push.
                 waiting_id = transfer_id or f"{request.request_id}:{index}"
                 self._note_awaiting_push(mm_hash, waiting_id, request.request_id, now)
-                all_ready = False
-        return all_ready
+            else:
+                continue
+            if ready_end is None:
+                ready_end = feature.mm_position.offset
+        return ready_end
 
     def _prepare_push_spec(self, request: Any, index: int) -> None:
         params = getattr(request, "ec_transfer_params", None) or {}
@@ -534,6 +542,8 @@ class ECMooncakeScheduler:
         meta = connector_output.ec_connector_worker_meta
         if not isinstance(meta, ECMooncakeWorkerMetadata):
             return
+        if meta.loaded:
+            logger.debug("EC Mooncake completed %d embedding loads", len(meta.loaded))
         for transfer_id in meta.loaded:
             self._transfers.complete_load(transfer_id)
         for transfer_id in meta.failed_loads:

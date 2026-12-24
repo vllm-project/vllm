@@ -145,6 +145,20 @@ def test_producer_session_grant_pins_ready_entry_and_returns_blocks():
     assert list(ack.src_block_indices) == list(entry.block_ids)
 
 
+def test_partial_prefill_early_read_checks_shape_before_grant():
+    cache = EmbeddingCache(num_blocks=8)
+    s = _make_producer_session(cache)
+    req = _xfer_req()
+    req.expected_shape = (2, 32)
+    assert s._grant_or_nack(req).status == XferStatus.NACK_NOT_READY
+    entry = cache.alloc("h1", 2, (2, 16))
+    cache.mark_ready("h1")
+    assert s._grant_or_nack(req).status == XferStatus.NACK_INCOMPAT
+    assert entry is not None and entry.evictable
+    req.expected_shape = (2, 16)
+    assert s._grant_or_nack(req).status == XferStatus.OK
+
+
 def test_producer_session_grant_nacks_missing_entry():
     s = _make_producer_session()
     ack = s._grant_or_nack(_xfer_req(mm_hash="nope"))

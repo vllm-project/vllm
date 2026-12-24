@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
 
@@ -44,6 +45,9 @@ if TYPE_CHECKING:
     )
     from vllm.distributed.ec_transfer.ec_events import ECCacheEvent
     from vllm.v1.request import Request
+
+
+logger = init_logger(__name__)
 
 
 class ECConnectorRole(enum.Enum):
@@ -333,6 +337,49 @@ class ECConnectorBase(ABC):
 
         """
         return True
+
+    def get_token_budget(
+        self, request: "Request", cursor: int, budget: int, *, load_kv_async: bool
+    ) -> int:
+        """Restrict this step to the prefix with available encoder inputs."""
+        config = self._vllm_config
+        if not (
+            request.ec_transfer_params
+            and request.ec_transfer_params.get("partial_prefill") is True
+            and config.scheduler_config.enable_chunked_prefill
+            and not config.model_config.is_encoder_decoder
+            and not config.is_mm_encoder_only
+        ):
+            return budget if self.ensure_cache_available(request, cursor) else 0
+
+        end = self.get_prefill_ready_end(request, cursor)
+        # Async KV loads run no model tokens and can overlap embedding transfers.
+        if end is None or load_kv_async:
+            return budget
+        # The drafter may read beyond the last scheduled position.
+        limit = max(0, end - cursor - config.num_prefill_lookahead_tokens)
+        if limit:
+            logger.debug(
+                "EC partial prefill req=%s cursor=%d pending_at=%d limit=%d",
+                request.request_id,
+                cursor,
+                end,
+                limit,
+            )
+        return min(budget, limit)
+
+    def get_prefill_ready_end(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int | None:
+        """Start transfers and return the exclusive safe prompt boundary.
+
+        None permits the full prompt. Connectors without per-item readiness
+        retain all-or-nothing admission. A boundary at or before the cursor
+        defers the request, including a KV hit ending inside a pending item.
+        """
+        if self.ensure_cache_available(request, num_computed_tokens):
+            return None
+        return num_computed_tokens
 
     def requires_encoder_cache_readmission(
         self, request: "Request", input_id: int

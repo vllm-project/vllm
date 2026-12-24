@@ -62,6 +62,105 @@ def _create_ec_scheduler(monkeypatch, session, **kwargs):
     )
 
 
+def _install_encoder_cache(scheduler):
+    # The lightweight text model used for scheduler tests has no MM budget.
+    connector = scheduler.get_ec_connector()
+    assert connector is not None
+    manager = EncoderCacheManager(cache_size=8)
+    scheduler.encoder_cache_manager = manager
+    scheduler.max_num_encoder_input_tokens = 8
+    connector.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+    return connector, manager
+
+
+def test_partial_prefill_starts_kv_and_embedding_loads_together(monkeypatch):
+    session = _FakeSession()
+    scheduler = _create_ec_scheduler(
+        monkeypatch,
+        session,
+        use_kv_connector=mock_kv(16, True),
+    )
+    (req,) = create_requests(
+        num_requests=1,
+        num_tokens=32,
+        mm_hashes_list=[["a"]],
+        mm_positions=[[PlaceholderRange(offset=16, length=4)]],
+    )
+    req.ec_transfer_params = _params("a", 4) | {"partial_prefill": True}
+    try:
+        scheduler.add_request(req)
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert session.started == ["a"]
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("chunked,opt_in", [(False, True), (True, False)])
+def test_partial_prefill_requires_chunking_and_opt_in(monkeypatch, chunked, opt_in):
+    session = _FakeSession()
+    scheduler = _create_ec_scheduler(
+        monkeypatch, session, enable_chunked_prefill=chunked
+    )
+    (req,) = create_requests(
+        num_requests=1,
+        num_tokens=16,
+        mm_hashes_list=[["a"]],
+        mm_positions=[[PlaceholderRange(offset=4, length=2)]],
+    )
+    req.ec_transfer_params = _params("a", 2)
+    if opt_in:
+        req.ec_transfer_params["partial_prefill"] = True
+    try:
+        scheduler.add_request(req)
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert session.started == ["a"]
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_partial_prefill_stops_at_each_pending_image(monkeypatch, early):
+    session = _FakeSession()
+    scheduler = _create_ec_scheduler(monkeypatch, session, max_num_seqs=1)
+    _install_encoder_cache(scheduler)
+    (req,) = create_requests(
+        num_requests=1,
+        num_tokens=16,
+        mm_hashes_list=[["a", "b"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=4, length=2),
+                PlaceholderRange(offset=10, length=2),
+            ]
+        ],
+    )
+    if early:
+        req.ec_transfer_params = {
+            "partial_prefill": True,
+            "image_peers": [{"host": "h", "port": 1, "width": _HID}] * 2,
+        }
+    else:
+        req.ec_transfer_params = _params("a", 2) | _params("b", 2)
+        req.ec_transfer_params["partial_prefill"] = True
+    try:
+        scheduler.add_request(req)
+        assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 4}
+        assert session.started == ["a", "b"]
+        assert not scheduler.schedule().num_scheduled_tokens
+        session._results.completed.add("a")
+        first = scheduler.schedule()
+        assert first.num_scheduled_tokens == {req.request_id: 6}
+        assert set(first.ec_connector_metadata.loads) == {"a"}
+        assert not scheduler.schedule().num_scheduled_tokens
+        session._results.completed.add("b")
+        last = scheduler.schedule()
+        assert last.num_scheduled_tokens == {req.request_id: 6}
+        assert set(last.ec_connector_metadata.loads) == {"b"}
+    finally:
+        scheduler.shutdown()
+
+
 def test_ec_connector_running_readmission_with_one_scheduler_slot(monkeypatch):
     """A waiting READ owner must not block the only running request."""
     session = _FakeSession()
@@ -71,12 +170,7 @@ def test_ec_connector_running_readmission_with_one_scheduler_slot(monkeypatch):
         max_num_seqs=1,
         max_num_batched_tokens=4,
     )
-    connector = scheduler.get_ec_connector()
-    assert connector is not None
-    manager = EncoderCacheManager(cache_size=8)
-    scheduler.encoder_cache_manager = manager
-    scheduler.max_num_encoder_input_tokens = 8
-    connector.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+    connector, manager = _install_encoder_cache(scheduler)
     waiting, running = create_requests(
         num_requests=2,
         num_tokens=16,
@@ -356,7 +450,7 @@ class _FakeSession:
         self.started = []
         self._results = _FakeResults()
 
-    def start_xfer(self, mm_hash, block_indices, deadline):
+    def start_xfer(self, mm_hash, block_indices, deadline, *, expected_shape=None):
         self.started.append(mm_hash)
 
     def poll(self, messages, now):

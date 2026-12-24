@@ -895,9 +895,10 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            if self._ec_transfer_pending(
+            ec_budget = self._ec_token_budget(
                 request, request.num_computed_tokens - request.num_output_placeholders
-            ):
+            )
+            if ec_budget == 0:
                 req_index += 1
                 continue
 
@@ -909,7 +910,7 @@ class Scheduler(SchedulerInterface):
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(
-                num_new_tokens, token_budget, input_budget - draft_slots
+                num_new_tokens, token_budget, input_budget - draft_slots, ec_budget
             )
 
             # Make sure the input position does not exceed the max model len.
@@ -1431,7 +1432,10 @@ class Scheduler(SchedulerInterface):
                     ):
                         skip_request(request_queue)
                         continue
-                    if self._ec_transfer_pending(request, effective_computed_tokens):
+                    ec_budget = self._ec_token_budget(
+                        request, effective_computed_tokens, load_kv_async=load_kv_async
+                    )
+                    if ec_budget == 0:
                         skip_request(request_queue)
                         continue
 
@@ -1456,7 +1460,10 @@ class Scheduler(SchedulerInterface):
                     num_computed_tokens = request.num_computed_tokens
                     effective_computed_tokens = num_computed_tokens
 
-                    if self._ec_transfer_pending(request, effective_computed_tokens):
+                    ec_budget = self._ec_token_budget(
+                        request, effective_computed_tokens
+                    )
+                    if ec_budget == 0:
                         skip_request(request_queue)
                         continue
 
@@ -1550,7 +1557,9 @@ class Scheduler(SchedulerInterface):
                         # we can stop the scheduling here.
                         break
 
-                    num_new_tokens = min(num_new_tokens, request_token_budget)
+                    num_new_tokens = min(
+                        num_new_tokens, request_token_budget, ec_budget
+                    )
                     assert num_new_tokens > 0
 
                     # Apply Mamba alignment before encoder caps.
@@ -3197,14 +3206,13 @@ class Scheduler(SchedulerInterface):
             batch = ECEventBatch(ts=time.time(), events=ec_events)
             self.ec_event_publisher.publish(batch)
 
-    def _ec_transfer_pending(self, request: Request, num_computed_tokens: int) -> bool:
-        """Whether an encoder input this request needs is still in transit."""
-        return (
-            self.ec_connector is not None
-            and bool(request.mm_features)
-            and not self.ec_connector.ensure_cache_available(
-                request, num_computed_tokens
-            )
+    def _ec_token_budget(
+        self, request: Request, cursor: int, *, load_kv_async: bool = False
+    ) -> int:
+        if self.ec_connector is None or not request.mm_features:
+            return self.max_num_scheduled_tokens
+        return self.ec_connector.get_token_budget(
+            request, cursor, self.max_num_scheduled_tokens, load_kv_async=load_kv_async
         )
 
     @staticmethod

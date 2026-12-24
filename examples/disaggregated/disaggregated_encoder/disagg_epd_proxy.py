@@ -488,6 +488,9 @@ if ENCODER_MAX_BATCH_SIZE < 0:
 # e.g. an encoder embedding the connector could not deliver). Re-issuing runs
 # the encode again, which produces a fresh transfer.
 DECODE_RETRIES = 1
+PARTIAL_PREFILL = False
+# Encoder HTTP URL -> fixed NIXL control endpoint and measured vision width.
+IMAGE_PEERS: dict[str, dict] = {}
 
 
 # Grid metadata reported by the encoder instance, keyed by item index.
@@ -680,6 +683,13 @@ def _video_positions(req_data: dict) -> tuple[dict[int, int], int]:
 
 
 def _validate_proxy_request(req_data: dict, enable_slicing: bool) -> None:
+    # Early routes come from the proxy's deployment config, never the client.
+    for source in (req_data, req_data.get("vllm_xargs")):
+        params = source.get("ec_transfer_params") if isinstance(source, dict) else None
+        if isinstance(params, dict) and (
+            "partial_prefill" in params or "image_peers" in params
+        ):
+            raise HTTPException(400, "Partial prefill routing is reserved by EPD")
     mm_kwargs = req_data.get("mm_processor_kwargs")
     if isinstance(mm_kwargs, dict) and EPD_VIDEO_PARTITION_KEY in mm_kwargs:
         raise HTTPException(400, f"{EPD_VIDEO_PARTITION_KEY} is reserved by EPD")
@@ -692,6 +702,58 @@ def _validate_proxy_request(req_data: dict, enable_slicing: bool) -> None:
 EncoderResult = tuple[dict[int, list[dict]], dict[str, Any]]
 
 
+@dataclass
+class _ImagePlan:
+    groups: list[tuple[str, list[int]]]
+    transfer_ids: list[str]
+    prefill_body: dict
+
+
+async def _plan_partial_prefill(
+    req: dict, e_urls: list[str], consumer_zmq: str | None
+) -> _ImagePlan | None:
+    """Plan both stages once. P processes original images to determine positions."""
+    if req.get("ec_transfer_params") or (
+        not consumer_zmq and not all(url in IMAGE_PEERS for url in e_urls)
+    ):
+        return None
+
+    images = []
+    messages = []
+    for msg in req.get("messages", []):
+        content = msg.get("content")
+        if not isinstance(content, list):
+            messages.append(msg)
+            continue
+        items = []
+        for item in content:
+            if item.get("type") == "image_url":
+                # Match E's UUIDs without changing the body used by retries.
+                if not NO_REWRITE:
+                    item = {**item, "uuid": item.get("uuid") or content_uuid(item)}
+                images.append(item)
+            elif item.get("type") != "text":
+                # Other inputs can expand into a different number of features.
+                return None
+            items.append(item)
+        messages.append({**msg, "content": items})
+    if not images:
+        return None
+
+    groups = await _encoder_groups(images, e_urls)
+    ids = [uuid.uuid4().hex for _ in images]
+    params: dict[str, Any] = {"partial_prefill": True}
+    if consumer_zmq:
+        # Match by position: the proxy cannot derive processor-specific hashes.
+        params["ec_items"] = [{"transfer_id": tid} for tid in ids]
+    else:
+        peers = {i: IMAGE_PEERS[url] for url, indices in groups for i in indices}
+        params["image_peers"] = [peers[i] for i in range(len(images))]
+    return _ImagePlan(
+        groups, ids, {**req, "messages": messages, "ec_transfer_params": params}
+    )
+
+
 async def fanout_encoder_primer(
     orig_request: dict,
     e_urls: list[str],
@@ -699,6 +761,7 @@ async def fanout_encoder_primer(
     consumer_zmq: str | None = None,
     *,
     enable_per_video_kwargs_slicing: bool = False,
+    plan: _ImagePlan | None = None,
 ) -> EncoderResult:
     """1. Group images by encoder, retaining per-item round-robin assignment.
     2. Send them concurrently to the encode cluster.
@@ -741,7 +804,7 @@ async def fanout_encoder_primer(
     # Round-robin over encode servers to distribute load a bit. The cursor
     # persists across requests so fan-out doesn't restart at e_urls[0] every
     # time (which would hot-spot the first encoder for single-item requests).
-    groups = await _encoder_groups(mm_items, e_urls)
+    groups = plan.groups if plan else await _encoder_groups(mm_items, e_urls)
 
     for target_url, indices in groups:
         # Derive a *child* request id:  <parent>:<index>:<random-short>
@@ -759,7 +822,11 @@ async def fanout_encoder_primer(
             if item_uuid is not None:
                 item_uuids[idx] = item_uuid
             num_features = 1 + int(item["type"] == "video_url" and load_audio)
-            item_transfer_ids[idx] = [uuid.uuid4().hex for _ in range(num_features)]
+            item_transfer_ids[idx] = (
+                [plan.transfer_ids[idx]]
+                if plan
+                else [uuid.uuid4().hex for _ in range(num_features)]
+            )
             content.append(item if item_uuid is None else {**item, "uuid": item_uuid})
 
         encoder_req = {
@@ -1128,14 +1195,40 @@ async def prepare_for_decode(
     rather than from a body whose images are already metadata references.
     """
     _t0 = time.perf_counter()
-    item_meta, ec_params = await fanout_encoder_primer(
-        req_data,
-        e_urls,
-        req_id,
-        consumer_zmq,
-        enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
-    )
-    encode_s = time.perf_counter() - _t0
+    plan = None
+    if PARTIAL_PREFILL and p_url:
+        plan = await _plan_partial_prefill(req_data, e_urls, consumer_zmq)
+    kv_params = None
+    if plan is None:
+        item_meta, ec_params = await fanout_encoder_primer(
+            req_data,
+            e_urls,
+            req_id,
+            consumer_zmq,
+            enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+        )
+        encode_s = time.perf_counter() - _t0
+    else:
+        # Wait for both outcomes before handing off to D. Cancel the sibling
+        # on errors or disconnects, including requests still waiting for E.
+        async def encode() -> tuple[EncoderResult, float]:
+            result = await fanout_encoder_primer(
+                plan.prefill_body, e_urls, req_id, consumer_zmq, plan=plan
+            )
+            return result, time.perf_counter() - _t0
+
+        encoder = asyncio.create_task(encode())
+        prefill = asyncio.create_task(
+            process_prefill_stage(plan.prefill_body, p_url, req_id, prefill_dp_rank)
+        )
+        try:
+            encoded, kv_params = await asyncio.gather(encoder, prefill)
+            (item_meta, ec_params), encode_s = encoded
+        except BaseException:
+            encoder.cancel()
+            prefill.cancel()
+            await asyncio.gather(encoder, prefill, return_exceptions=True)
+            raise
     _t1 = time.perf_counter()
     prepared = req_data if NO_REWRITE else rewrite_for_decode(req_data, item_meta)
     if ec_params:
@@ -1146,7 +1239,10 @@ async def prepare_for_decode(
         handles.update(ec_params)
         prepared = {**prepared, "ec_transfer_params": handles}
     _t2 = time.perf_counter()
-    prepared = await maybe_prefill(prepared, p_url, req_id, prefill_dp_rank)
+    if plan is None:
+        prepared = await maybe_prefill(prepared, p_url, req_id, prefill_dp_rank)
+    elif kv_params:
+        prepared = {**prepared, "kv_transfer_params": kv_params}
     return prepared, encode_s, _t2 - _t1
 
 
@@ -1412,6 +1508,10 @@ async def _read_generate_body(request: Request) -> dict:
         raise HTTPException(400, "Invalid Generate JSON") from err
     if not isinstance(body, dict):
         raise HTTPException(400, "Expected a Generate request object")
+    _validate_proxy_request(body, False)
+    sampling = body.get("sampling_params")
+    if isinstance(sampling, dict) and isinstance(sampling.get("extra_args"), dict):
+        _validate_proxy_request(sampling["extra_args"], False)
     parts = body.get("content_parts")
     if parts is not None and (
         not isinstance(parts, list)
@@ -1435,13 +1535,71 @@ async def _read_generate_body(request: Request) -> dict:
     return body
 
 
+@dataclass
+class _GenerateHandoff:
+    """Own early encoder streams for one attempt, including fragment fallback."""
+
+    stack: AsyncExitStack
+    pending: dict[aiohttp.ClientResponse, dict] = field(default_factory=dict)
+    peers: dict[str, dict] = field(default_factory=dict)
+
+    async def read(self, response: aiohttp.ClientResponse, url: str) -> dict:
+        # A legacy encoder still returns one ordinary JSON response.
+        if response.content_type != "text/event-stream":
+            return await response.json()
+        line = await response.content.readline()
+        if not line.startswith(b"data: ") or await response.content.readline() != b"\n":
+            raise HTTPException(502, "Missing encoder handoff")
+        try:
+            data = msgspec.json.decode(line[6:])
+            keys = data["features"]["mm_hashes"]["image"]
+            if not keys or not all(isinstance(key, str) for key in keys):
+                raise ValueError("Invalid image hashes")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise HTTPException(502, "Invalid encoder handoff") from exc
+        self.pending[response] = data
+        if url in IMAGE_PEERS:
+            for key in keys:
+                self.peers.setdefault(key, IMAGE_PEERS[url])
+        return data
+
+    async def confirm(self, response: aiohttp.ClientResponse) -> None:
+        if (await response.read()).strip() != b"data: [DONE]":
+            raise HTTPException(502, "Encoder failed after metadata handoff")
+
+    async def prefill(self, work: Awaitable[dict | None]) -> dict | None:
+        if not self.pending:
+            return await work
+        # On either failure, cancel the other stage before the next attempt.
+        tasks: list[asyncio.Future] = [asyncio.ensure_future(work)]
+        tasks.extend(asyncio.create_task(self.confirm(r)) for r in self.pending)
+        try:
+            return (await asyncio.gather(*tasks))[0]
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def _generate_stage(
     session: aiohttp.ClientSession,
     url: str,
     body: dict,
     headers: dict[str, str],
+    early: _GenerateHandoff | None = None,
 ) -> dict | None:
-    async with session.post(url + GENERATE_PATH, json=body, headers=headers) as resp:
+    async with AsyncExitStack() as stack:
+        if early is not None:
+            headers = {**headers, "X-vLLM-EC-Handoff": "early"}
+        # Expanded token IDs may exceed aiohttp's default line length.
+        resp = await (early.stack if early else stack).enter_async_context(
+            session.post(
+                url + GENERATE_PATH,
+                json=body,
+                headers=headers,
+                **({"read_bufsize": 4 << 20} if early else {}),
+            )
+        )
         if resp.status == 501 and body.get("encode_media_fragment"):
             error = (await resp.json()).get("error", {})
             if error.get("type") == "MediaFragmentUnsupported":
@@ -1450,7 +1608,7 @@ async def _generate_stage(
             if 400 <= resp.status < 500:
                 raise HTTPException(resp.status, (await resp.text())[:512])
             raise HTTPException(502, "A Generate worker failed")
-        result = await resp.json()
+        result = await early.read(resp, url) if early else await resp.json()
         if (
             body.get("encode_media_fragment")
             and result.get("media_fragment") is not True
@@ -1572,7 +1730,11 @@ def _generate_transfer_ids(prefix: str | None, response: dict) -> list[str]:
 
 
 async def _encode_generate(
-    body: dict, route: _Route, markers: dict[str, int], request_id: str
+    body: dict,
+    route: _Route,
+    markers: dict[str, int],
+    request_id: str,
+    early: _GenerateHandoff | None = None,
 ) -> dict:
     parts = body["content_parts"]
     token_ids = body["token_ids"]
@@ -1610,6 +1772,7 @@ async def _encode_generate(
             url,
             encoder_body,
             {"X-Request-Id": f"{request_id}:e:{uuid.uuid4().hex}"},
+            early,
         )
         return indices, transfer_prefix, response
 
@@ -1651,6 +1814,11 @@ async def _encode_generate(
                             "Could not cancel unused EC pushes", exc_info=True
                         )
     if stitched is None:
+        if early:
+            for resp in early.pending:
+                resp.close()
+            early.pending.clear()
+            early.peers.clear()
         indices, prefix, response = await encode(
             groups[0][0], list(range(len(parts))), False
         )
@@ -1664,6 +1832,8 @@ async def _encode_generate(
     params: dict[str, Any] = {}
     for _, _, response in successful:
         reported = response.get("ec_transfer_params") or {}
+        if early and any(response is event for event in early.pending.values()):
+            continue
         if not reported:
             raise HTTPException(
                 502, "The encoder did not return EC transfer parameters"
@@ -1678,6 +1848,12 @@ async def _encode_generate(
                 params[mm_hash] = value
     if route.consumer_zmq:
         params["ec_items"] = [{"transfer_id": tid} for tid in transfer_ids]
+    if early and early.pending:
+        params["partial_prefill"] = True
+        if not route.consumer_zmq:
+            params["image_peers"] = [
+                early.peers.get(key) for key in features["mm_hashes"]["image"]
+            ]
     prepared = {**body, "token_ids": token_ids, "features": features}
     prepared.pop("content_parts")
     for key in GENERATE_MEDIA_OPTIONS:
@@ -1691,12 +1867,13 @@ async def _prepare_generate(
     markers: dict[str, int],
     request_id: str,
     consumer_headers: dict[str, str],
+    early: _GenerateHandoff | None = None,
 ) -> dict:
     consumer_body = body
     if body.get("content_parts"):
         if body.get("features") is not None:
             raise HTTPException(400, "EPD proxy requires raw content_parts or features")
-        handoff = await _encode_generate(body, route, markers, request_id)
+        handoff = await _encode_generate(body, route, markers, request_id, early)
         ec_params = handoff["ec_transfer_params"]
         needs_raw_media = any(
             isinstance(item, dict) and item.get("unavailable")
@@ -1709,7 +1886,7 @@ async def _prepare_generate(
         )
         body = handoff
     if route.prefill:
-        response = await _generate_stage(
+        work = _generate_stage(
             prefill_session,
             route.prefill.url,
             {
@@ -1725,6 +1902,8 @@ async def _prepare_generate(
             },
             consumer_headers,
         )
+        response = await early.prefill(work) if early else await work
+        assert response is not None
         kv_params = response.get("kv_transfer_params")
         if (kv_params or {}).get("do_remote_prefill") is not True:
             raise HTTPException(502, "The prefill worker did not return KV parameters")
@@ -1755,9 +1934,24 @@ async def _generate_upstream(
     )
     retries = 0 if external_handoff else DECODE_RETRIES
     for attempt in range(retries + 1):
-        prepared = await _prepare_generate(
-            body, route, markers, request_id, consumer_headers
-        )
+        async with AsyncExitStack() as attempt_stack:
+            early = None
+            if (
+                PARTIAL_PREFILL
+                and route.prefill
+                and not NO_REWRITE
+                and not external_handoff
+                and body.get("content_parts")
+                and all(part["type"] == "image_url" for part in body["content_parts"])
+                and (
+                    route.consumer_zmq
+                    or all(url in IMAGE_PEERS for url in route.encoder_urls)
+                )
+            ):
+                early = _GenerateHandoff(attempt_stack)
+            prepared = await _prepare_generate(
+                body, route, markers, request_id, consumer_headers, early
+            )
         upstream = await decode_session.post(
             route.decode.url + GENERATE_PATH,
             json=prepared,
@@ -2247,7 +2441,32 @@ if __name__ == "__main__":
         ),
     )
 
+    parser.add_argument(
+        "--partial-prefill",
+        action="store_true",
+        help="Overlap image encoding and prefill for Chat and Generate.",
+    )
+    parser.add_argument(
+        "--ec-encoder-peers",
+        type=json.loads,
+        default={},
+        help="NIXL JSON map from encoder URLs to host, port and image output width.",
+    )
     args = parser.parse_args()
+    PARTIAL_PREFILL = args.partial_prefill
+    IMAGE_PEERS = args.ec_encoder_peers
+    if not isinstance(IMAGE_PEERS, dict) or any(
+        not isinstance(peer, dict)
+        or not isinstance(peer.get("host"), str)
+        or not peer["host"]
+        or not isinstance(peer.get("port"), int)
+        or not 0 < peer["port"] <= 65535
+        or not isinstance(peer.get("width"), int)
+        or peer["width"] <= 0
+        for peer in IMAGE_PEERS.values()
+    ):
+        parser.error("--ec-encoder-peers requires host, port and width per encoder")
+
     media_fanout_token_ids = {
         modality: marker
         for modality in ("image", "audio", "video")

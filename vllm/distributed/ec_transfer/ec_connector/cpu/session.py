@@ -433,7 +433,9 @@ class ProducerSession:
         entry = self._cache.pin_if_ready(req.mm_hash)
         if entry is None or not entry.ready:
             status = (
-                XferStatus.NACK_MISSING if entry is None else XferStatus.NACK_NOT_READY
+                XferStatus.NACK_MISSING
+                if entry is None and req.expected_shape is None
+                else XferStatus.NACK_NOT_READY
             )
             logger.log(
                 logging.INFO if status in EXPECTED_NACKS else logging.WARNING,
@@ -444,6 +446,14 @@ class ProducerSession:
             return XferAck(
                 mm_hash=req.mm_hash,
                 status=status,
+                session_id=req.session_id,
+                request_id=req.request_id,
+            )
+        if req.expected_shape is not None and req.expected_shape != entry.shape:
+            self._cache.unpin(req.mm_hash)
+            return XferAck(
+                mm_hash=req.mm_hash,
+                status=XferStatus.NACK_INCOMPAT,
                 session_id=req.session_id,
                 request_id=req.request_id,
             )
@@ -586,7 +596,12 @@ class ConsumerSession:
         return self._addr
 
     def start_xfer(
-        self, mm_hash: str, block_indices: list[int], deadline: float
+        self,
+        mm_hash: str,
+        block_indices: list[int],
+        deadline: float,
+        *,
+        expected_shape: tuple[int, int] | None = None,
     ) -> None:
         """Create a ConsumerXfer and send the XferReq over the connection."""
         self._next_request_id += 1
@@ -609,6 +624,7 @@ class ConsumerSession:
                     compatibility_hash=self._compat_hash,
                     session_id=self._session_id,
                     request_id=request_id,
+                    expected_shape=expected_shape,
                 )
             )
         )
