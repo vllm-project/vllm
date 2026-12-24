@@ -94,29 +94,29 @@ def _bf16_mla_sparse_kernel(
 
         mask_kv = (indices >= 0) & (indices < seq_kv)
         if tl.max(mask_kv.to(tl.int32), axis=0) > 0:
-            # Load the shared nope/v latent once with coalesced [BLOCK_N, BLOCK_DV]
-            # accesses and reuse tl.trans(v) for q_nope @ k_nope.
-            offs_v = (
-                indices[:, None].to(tl.int64) * stride_kv_token
-                + kv_head_off
-                + offs_dv[None, :]
-            )
-            v = tl.load(kv_buffer + offs_v, mask=mask_kv[:, None], other=0.0)
-            qk = tl.dot(q, tl.trans(v).to(q.dtype))
-
+            kv_off = indices.to(tl.int64) * stride_kv_token + kv_head_off
             if BLOCK_DPE > 0:
-                # q_rope @ k_rope
-                offs_kpe = (
-                    indices[:, None].to(tl.int64) * stride_kv_token
-                    + kv_head_off
-                    + offs_dpe[None, :]
-                )
-                kpe = tl.load(
-                    kv_buffer + offs_kpe,
-                    mask=(mask_kv[:, None]) & (mask_dpe[None, :]),
+                # Load v after the softmax to keep it out of the qk live range.
+                k = tl.load(
+                    kv_buffer + kv_off[None, :] + offs_dv[:, None],
+                    mask=mask_kv[None, :],
                     other=0.0,
                 )
-                qk += tl.dot(qpe, tl.trans(kpe).to(q.dtype))
+                qk = tl.dot(q, k.to(q.dtype))
+                kpe = tl.load(
+                    kv_buffer + kv_off[None, :] + offs_dpe[:, None],
+                    mask=mask_kv[None, :],
+                    other=0.0,
+                )
+                qk += tl.dot(qpe, kpe.to(q.dtype))
+            else:
+                # k_nope and v share the latent: load it once, reuse tl.trans(v).
+                v = tl.load(
+                    kv_buffer + kv_off[:, None] + offs_dv[None, :],
+                    mask=mask_kv[:, None],
+                    other=0.0,
+                )
+                qk = tl.dot(q, tl.trans(v).to(q.dtype))
 
             # apply scaling
             qk *= sm_scale
@@ -129,6 +129,12 @@ def _bf16_mla_sparse_kernel(
             acc *= re_scale[:, None]
 
             # score @ v
+            if BLOCK_DPE > 0:
+                v = tl.load(
+                    kv_buffer + kv_off[:, None] + offs_dv[None, :],
+                    mask=mask_kv[:, None],
+                    other=0.0,
+                )
             acc += tl.dot(p.to(v.dtype), v)
 
             # update global sum and max
