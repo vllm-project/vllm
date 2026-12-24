@@ -145,10 +145,14 @@ class BlockRemoved(KVCacheEvent):
 
 
 class AllBlocksCleared(KVCacheEvent):
+    """No medium clears all blocks. Otherwise match the exact store scope."""
+
     medium: str | None = None
+    locality: str | None = None
+    ownership: str | None = None
 
     def __hash__(self) -> int:
-        return hash((AllBlocksCleared, self.medium))
+        return hash((AllBlocksCleared, self.medium, self.locality, self.ownership))
 
 
 class KVEventBatch(EventBatch):

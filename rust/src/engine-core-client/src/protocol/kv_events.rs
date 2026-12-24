@@ -164,6 +164,10 @@ pub struct BlockRemoved {
 pub struct AllBlocksCleared {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub medium: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<String>,
 }
 
 /// A published block hash (`ExternalBlockHash`), in the form it was published:
@@ -252,6 +256,12 @@ mod tests {
             KvCacheEvent::BlockRemoved(removed),
             KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
                 medium: Some("GPU".to_string()),
+                ..Default::default()
+            }),
+            KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
+                medium: Some("CPU".to_string()),
+                locality: Some("LOCAL".to_string()),
+                ownership: Some("kvcr".to_string()),
             }),
             KvCacheEvent::AllBlocksCleared(AllBlocksCleared::default()),
         ];
@@ -274,6 +284,7 @@ mod tests {
             rmp_serde::from_slice::<KvCacheEvent>(&cleared).unwrap(),
             KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
                 medium: Some("CPU".to_string()),
+                ..Default::default()
             })
         );
 

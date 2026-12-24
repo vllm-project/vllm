@@ -15,7 +15,13 @@ from itertools import islice
 from typing import Any, cast
 
 from vllm.config import VllmConfig
-from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
+from vllm.distributed.kv_events import (
+    MEDIUM_CPU,
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+    KVCacheEvent,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
@@ -2202,6 +2208,11 @@ class UMBPStoreConnectorScheduler:
         self._lazy_prefix_chains_by_block.clear()
         cleared = True if self.runtime is None else self.runtime.clear()
         if cleared:
+            self._kv_events.clear()
+            if self.enable_kv_cache_events and self.runtime is not None:
+                self._kv_events.append(
+                    AllBlocksCleared(medium=MEDIUM_CPU, locality="LOCAL")
+                )
             self._event_objects.clear()
             self._pending_event_objects.clear()
             if self._event_lookup is not None:

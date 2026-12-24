@@ -14,11 +14,14 @@ from tests.v1.kv_connector.umbp_test_utils import (
     _vllm_config,
     _WorkerHandle,
     complete_store,
+    install_memory_runtime,
     make_kv_cache_manager,
     make_request,
     make_scheduler_output,
 )
-from vllm.distributed.kv_events import BlockRemoved, BlockStored
+from vllm.config import KVEventsConfig
+from vllm.distributed.kv_events import AllBlocksCleared, BlockRemoved, BlockStored
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.connector import (
     UMBPStoreConnector,
     UMBPStoreKVEvents,
@@ -99,6 +102,35 @@ def _schedule_store(scheduler, block_hash=b"a"):
     return scheduler.build_connector_meta(
         make_scheduler_output(new_reqs=[request], scheduled_tokens={request.req_id: 16})
     )
+
+
+@pytest.mark.parametrize(
+    "enabled, success", [(True, True), (True, False), (False, True)]
+)
+def test_reset_cache_publishes_local_clear_once(monkeypatch, enabled, success):
+    install_memory_runtime(monkeypatch)
+    config = _vllm_config({"mode": "embedded", "key_namespace": "reset-test"})
+    config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=enabled, publisher="null"
+    )
+    connector = UMBPStoreConnector(
+        config, KVConnectorRole.SCHEDULER, _kv_cache_config()
+    )
+    try:
+        if not success:
+            monkeypatch.setattr(
+                connector.connector_scheduler.runtime, "clear", lambda: False
+            )
+        assert connector.reset_cache() is success
+        expected = (
+            [AllBlocksCleared(medium="CPU", locality="LOCAL")]
+            if enabled and success
+            else []
+        )
+        assert list(connector.take_events()) == expected
+        assert list(connector.take_events()) == []
+    finally:
+        connector.shutdown()
 
 
 def test_worker_events_publish_removal_from_any_rank_once():
@@ -306,7 +338,7 @@ def test_old_residency_result_cannot_invalidate_a_new_store(monkeypatch):
 def test_failed_or_reset_residency_check_cannot_publish_block_stored(
     failure, ranks, monkeypatch
 ):
-    """A failed residency check or one outliving reset_store() emits nothing."""
+    """A late residency check must not re-announce a wiped block."""
     scheduler, _ = _event_scheduler(ranks=ranks)
     try:
         futures = []
@@ -335,7 +367,12 @@ def test_failed_or_reset_residency_check_cannot_publish_block_stored(
             assert scheduler.reset_store()
             future.set_result([True] * ranks)
 
-        assert scheduler.take_events() == []
+        expected = (
+            [AllBlocksCleared(medium="CPU", locality="LOCAL")]
+            if failure == "reset"
+            else []
+        )
+        assert scheduler.take_events() == expected
         assert scheduler._event_lookup is None
         assert scheduler._event_objects == {}
         assert scheduler._pending_event_objects == {}

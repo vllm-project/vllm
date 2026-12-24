@@ -412,6 +412,10 @@ CachePolicyFactory.register_cache_policy("my_policy", "my_package.my_module", "M
 
 Then set `"eviction_policy": "my_policy"` in `kv_connector_extra_config`, the same as `"lru"`/`"arc"`. This only takes effect within the process that ran the `register_cache_policy` call — it does not help when the server is launched as a separate process (e.g. via the `vllm serve` CLI), where the out-of-tree `cache_policy_module_path` config above is the only option.
 
+## Interpreting reset events
+
+For `AllBlocksCleared` events with a `medium`, remove only entries from the same publisher whose `medium`, `locality`, and `ownership` match the event. Treat missing fields as `None` and compare medium names case-sensitively. For example, a primary `CPU` reset with no owner leaves `CPU` copies with `ownership="kvcr"` available. A GPU reset leaves offloaded copies available. An event without a `medium` retains the legacy behavior and clears every tier for that publisher.
+
 ## Secondary Tiers
 
 Each entry in `secondary_tiers` is a dict with a required `type` field plus tier-specific fields.

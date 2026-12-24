@@ -2599,8 +2599,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.reset()
 
-        # The manager pool is empty; pending event payloads and announced
-        # reference counts are stale.
         self._events_tracker.reset()
 
         # Note: _current_batch_jobs_to_flush is intentionally NOT cleared.

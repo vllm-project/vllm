@@ -1851,12 +1851,42 @@ def test_events_preserve_lookahead_tokens(partial):
     ]
 
 
+def test_primary_reset_preserves_kvcr_cpu_removal_hashes():
+    tracker = _tracker()
+    group = _group_config(block_size=4, blocks_per_chunk=2)
+    req = _request(block_hashes=[_hash(0), _hash(1)], token_count=8)
+    [key] = _record_chunks(tracker, req, group, num_chunks=1)
+    [stored] = tracker.take_events(
+        [_stored_event([key], ownership="kvcr", removal_expected=True)]
+    )
+    tracker.reset()
+    cleared, removed = tracker.take_events(
+        [
+            OffloadingEvent(keys=[], medium=Medium.CPU, removed=True, cleared=True),
+            _removed_event([key], ownership="kvcr"),
+        ]
+    )
+    assert cleared == AllBlocksCleared(medium=MEDIUM_CPU)
+    assert removed.ownership == "kvcr"
+    assert (
+        removed.block_hashes
+        == stored.block_hashes
+        == [_wire_hash(_hash(0)), _wire_hash(_hash(1))]
+    )
+
+
 def test_tracker_cleared_event_drops_only_matching_residency():
     tracker = _tracker()
     group = _group_config()
     req = _request(block_hashes=[_hash(0)], token_count=4)
     key = _record_chunks(tracker, req, group, num_chunks=1)[0]
-    secondary_store = _stored_event([key], medium=Medium.STORAGE, removal_expected=True)
+    secondary_store = _stored_event(
+        [key],
+        medium=Medium.STORAGE,
+        locality=Locality.REMOTE,
+        ownership="fs",
+        removal_expected=True,
+    )
     list(
         tracker.take_events([_stored_event([key], medium=Medium.CPU), secondary_store])
     )
@@ -1868,14 +1898,30 @@ def test_tracker_cleared_event_drops_only_matching_residency():
     assert list(tracker.take_events([cleared_cpu])) == [
         AllBlocksCleared(medium=MEDIUM_CPU)
     ]
-    # Secondary STORAGE residency keeps the metadata entry alive.
+    # A different location with the same medium and owner must survive.
+    cleared_local = OffloadingEvent(
+        keys=[],
+        medium=Medium.STORAGE,
+        removed=True,
+        cleared=True,
+        locality=Locality.LOCAL,
+        ownership="fs",
+    )
+    assert list(tracker.take_events([cleared_local])) == [
+        AllBlocksCleared(medium=MEDIUM_STORAGE, locality="LOCAL", ownership="fs")
+    ]
     assert key in tracker._pending_event_metadata
 
     cleared_storage = OffloadingEvent(
-        keys=[], medium=Medium.STORAGE, removed=True, cleared=True
+        keys=[],
+        medium=Medium.STORAGE,
+        removed=True,
+        cleared=True,
+        locality=Locality.REMOTE,
+        ownership="fs",
     )
     assert list(tracker.take_events([cleared_storage])) == [
-        AllBlocksCleared(medium=MEDIUM_STORAGE)
+        AllBlocksCleared(medium=MEDIUM_STORAGE, locality="REMOTE", ownership="fs")
     ]
     assert not tracker._pending_event_metadata
 

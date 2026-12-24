@@ -125,6 +125,8 @@ fn event_to_proto(event: KvCacheEvent) -> pb::KvCacheEvent {
         KvCacheEvent::BlockRemoved(removed) => Event::BlockRemoved(removed_to_proto(removed)),
         KvCacheEvent::AllBlocksCleared(cleared) => Event::AllBlocksCleared(pb::AllBlocksCleared {
             medium: cleared.medium,
+            locality: cleared.locality,
+            ownership: cleared.ownership,
         }),
     };
     pb::KvCacheEvent { event: Some(event) }

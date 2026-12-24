@@ -4490,6 +4490,8 @@ fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
         }),
         KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
             medium: Some("CPU".to_string()),
+            locality: Some("LOCAL".to_string()),
+            ownership: Some("kvcr".to_string()),
         }),
     ]);
 
@@ -4537,6 +4539,8 @@ fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
         }),
         Event::AllBlocksCleared(pb::AllBlocksCleared {
             medium: Some("CPU".to_string()),
+            locality: Some("LOCAL".to_string()),
+            ownership: Some("kvcr".to_string()),
         }),
     ];
     let streamed = pb::KvEventBatch {

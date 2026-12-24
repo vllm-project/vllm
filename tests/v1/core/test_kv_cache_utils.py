@@ -1397,7 +1397,7 @@ def test_kv_event_fields_are_the_ones_the_rust_frontend_forwards():
             "locality",
             "ownership",
         ],
-        "AllBlocksCleared": ["medium"],
+        "AllBlocksCleared": ["medium", "locality", "ownership"],
     }, (
         "KV cache events changed: update the decoder in "
         "rust/src/engine-core-client/src/protocol/kv_events.rs and the messages "
@@ -1432,6 +1432,7 @@ def test_kv_event_batch_matches_rust_frontend_vector():
             ),
             BlockRemoved([7], "GPU"),
             AllBlocksCleared(MEDIUM_GPU),
+            AllBlocksCleared(MEDIUM_CPU, locality="LOCAL", ownership="kvcr"),
             AllBlocksCleared(),
         ],
         0,
@@ -1455,7 +1456,13 @@ def test_all_blocks_cleared_medium_wire_shape_and_aggregation():
 
     agg = KVEventAggregator(num_workers=2)
     agg.add_events([AllBlocksCleared(MEDIUM_GPU), AllBlocksCleared(MEDIUM_CPU)])
-    agg.add_events([AllBlocksCleared(MEDIUM_GPU)])
+    agg.add_events(
+        [
+            AllBlocksCleared(MEDIUM_GPU),
+            AllBlocksCleared(MEDIUM_CPU, ownership="kvcr"),
+            AllBlocksCleared(MEDIUM_CPU, locality="LOCAL"),
+        ]
+    )
     assert agg.get_common_events() == [AllBlocksCleared(MEDIUM_GPU)]
 
 

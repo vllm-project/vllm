@@ -52,6 +52,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.kv_offload.base import (
+    Locality,
     Medium,
     OffloadingEvent,
     OffloadingKVEventsConfig,
@@ -198,7 +199,7 @@ class OffloadingEventsTracker:
     The store trigger handlers call `record_store` and the scheduler calls
     `record_lookup` for allocated primary-tier hits while the `Request` is
     available. Unallocated and missing lookups add no state. Entries remain until
-    the final observed residency removal or `reset`.
+    the final observed residency is removed or cleared.
     """
 
     def __init__(
@@ -216,16 +217,16 @@ class OffloadingEventsTracker:
             config.enable_kv_cache_events and config.self_describing_kv_events
         )
 
-        # OffloadKey -> payload snapshot, kept until final removal or reset.
+        # OffloadKey -> payload snapshot, kept until the last copy is gone.
         self._pending_event_metadata: dict[OffloadKey, _OffloadEventMetadata] = {}
         # Active and recently-removed request data, by req_id.
         self._request_contexts: dict[str, _RequestEventContext] = {}
         # Removed req_ids whose contexts are kept for later events, oldest first.
         self._retired_request_contexts: OrderedDict[str, None] = OrderedDict()
         self._max_retired_request_contexts = max_retired_request_contexts
-        # (medium, ownership) -> its bit in active_residencies.
-        self._residency_bits: dict[tuple[Medium, str | None], int] = {
-            (Medium.CPU, None): _PRIMARY_RESIDENCY_BIT
+        # Each distinct published store scope has its own residency bit.
+        self._residency_bits: dict[tuple[Medium, Locality | None, str | None], int] = {
+            (Medium.CPU, None, None): _PRIMARY_RESIDENCY_BIT
         }
 
     def on_new_request(
@@ -449,13 +450,15 @@ class OffloadingEventsTracker:
         for event in events:
             if event.cleared:
                 residency_mask = ~self._residency_bits.get(
-                    (event.medium, event.ownership), 0
+                    (event.medium, event.locality, event.ownership), 0
                 )
-                for key, meta in self._pending_event_metadata.items():
-                    meta.active_residencies &= residency_mask
-                    if self.self_describing_enabled and not meta.active_residencies:
-                        removed_keys.add(key)
-                yield AllBlocksCleared(medium=_MEDIUM_TO_EVENT_STR[event.medium])
+                removed_keys.update(self._clear_residency(residency_mask))
+                locality = event.locality.value if event.locality is not None else None
+                yield AllBlocksCleared(
+                    medium=_MEDIUM_TO_EVENT_STR[event.medium],
+                    locality=locality,
+                    ownership=event.ownership,
+                )
             elif event.removed:
                 if self.self_describing_enabled:
                     removed_keys.update(event.keys)
@@ -476,10 +479,18 @@ class OffloadingEventsTracker:
             oldest_req_id, _ = self._retired_request_contexts.popitem(last=False)
             self._request_contexts.pop(oldest_req_id, None)
 
+    def _clear_residency(self, mask: int) -> list[OffloadKey]:
+        dropped = []
+        for key, meta in self._pending_event_metadata.items():
+            meta.active_residencies &= mask
+            if not meta.active_residencies:
+                dropped.append(key)
+        return dropped
+
     def reset(self) -> None:
-        """Drop pending key snapshots; keep request contexts for active
-        requests and events drained during cache reset."""
-        self._pending_event_metadata.clear()
+        """Drop primary snapshots but keep hashes for surviving secondary copies."""
+        for key in self._clear_residency(~_PRIMARY_RESIDENCY_BIT):
+            del self._pending_event_metadata[key]
         for state in self._request_contexts.values():
             state.pending_stores.clear()
 
@@ -613,7 +624,8 @@ class OffloadingEventsTracker:
         residency_bit = 0
         if event.removal_expected:
             residency_bit = self._residency_bits.setdefault(
-                (event.medium, event.ownership), 1 << len(self._residency_bits)
+                (event.medium, event.locality, event.ownership),
+                1 << len(self._residency_bits),
             )
         req_state = (
             self._request_contexts.get(event.req_id)
@@ -695,7 +707,9 @@ class OffloadingEventsTracker:
         # Keep group_idx unambiguous if a manager batch spans groups.
         locality = event.locality.value if event.locality is not None else None
         by_group: dict[int, list] = {}
-        residency_mask = ~self._residency_bits.get((event.medium, event.ownership), 0)
+        residency_mask = ~self._residency_bits.get(
+            (event.medium, event.locality, event.ownership), 0
+        )
         for key in event.keys:
             meta = self._pending_event_metadata.get(key)
             if meta is not None:

@@ -22,6 +22,7 @@ import torch
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_events import (
+    AllBlocksCleared,
     BlockStored,
     KVCacheEvent,
     KVConnectorKVEvents,
@@ -229,6 +230,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._validate_kv_cache_config(vllm_config, kv_cache_config)
         self._kv_cache_config = kv_cache_config
         self._kv_cache_events: MooncakeStoreKVEvents | None = None
+        self._pending_store_clear = False
 
         self.connector_scheduler: MooncakeStoreScheduler | None = None
         self.connector_worker: MooncakeStoreWorker | None = None
@@ -348,8 +350,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             assert self.connector_scheduler is not None
             # Clear local references to keys we're about to wipe.
             self.connector_scheduler.load_specs.clear()
-            self._kv_cache_events = None
-            return self.connector_scheduler.reset_store()
+            cleared = self.connector_scheduler.reset_store()
+            if cleared:
+                self._kv_cache_events = None
+                self._pending_store_clear = self.connector_scheduler.enable_kv_events
+            return cleared
         return None
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
@@ -368,6 +373,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._kv_cache_events.add_events(kv_cache_events.get_all_events())
 
     def take_events(self) -> Iterable[KVCacheEvent]:
+        # A store-wide reset is independent of the worker quorum for new puts.
+        if self._pending_store_clear:
+            self._pending_store_clear = False
+            yield AllBlocksCleared(medium="cpu")
         if self._kv_cache_events is not None:
             events = self._kv_cache_events.pop_common_events()
             if not self._kv_cache_events.has_events():
