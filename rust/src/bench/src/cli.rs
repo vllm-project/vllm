@@ -155,6 +155,7 @@ impl fmt::Display for SpeedBenchConfig {
 
 /// High-performance benchmark client for vLLM serving endpoints.
 #[derive(clap::Args, Debug, Clone)]
+#[command(infer_long_args = true)]
 pub struct BenchServeArgs {
     /// The type of backend or endpoint to use for the benchmark.
     #[arg(long, default_value = "openai")]
@@ -796,5 +797,129 @@ impl BenchServeArgs {
         } else {
             self.resolved_random_input_len()
         }
+    }
+}
+
+/// If `err` is an `UnknownArgument` for a `--<prefix>` that matches two or
+/// more long flags on `cmd`, rewrite it into an explicit ambiguity error
+/// listing all matching flags. Otherwise return `err` unchanged.
+pub fn enrich_ambiguous_long_arg_error(cmd: &clap::Command, err: clap::Error) -> clap::Error {
+    if err.kind() != clap::error::ErrorKind::UnknownArgument {
+        return err;
+    }
+
+    let Some(clap::error::ContextValue::String(invalid_arg)) =
+        err.get(clap::error::ContextKind::InvalidArg)
+    else {
+        return err;
+    };
+
+    let Some(rest) = invalid_arg.strip_prefix("--") else {
+        return err;
+    };
+    let prefix = rest.split_once('=').map_or(rest, |(name, _)| name);
+    if prefix.is_empty() {
+        return err;
+    }
+
+    let mut built_cmd = cmd.clone();
+    built_cmd.build();
+
+    let mut matches = Vec::new();
+    let mut matching_args = 0usize;
+    for arg in built_cmd.get_arguments() {
+        let mut arg_matched = false;
+        if let Some(names) = arg.get_long_and_visible_aliases() {
+            for name in names {
+                if name.starts_with(prefix) {
+                    matches.push(format!("--{name}"));
+                    arg_matched = true;
+                }
+            }
+        }
+        if arg_matched {
+            matching_args += 1;
+        }
+    }
+
+    if matching_args < 2 {
+        return err;
+    }
+
+    built_cmd.error(
+        clap::error::ErrorKind::UnknownArgument,
+        format!(
+            "ambiguous option: --{prefix} could match {}",
+            matches.join(", ")
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::*;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: BenchServeArgs,
+    }
+
+    #[test]
+    fn expands_unambiguous_long_flag_prefixes() {
+        let cli = TestCli::try_parse_from(["vllm-bench", "--num-promp", "5"]).unwrap();
+        assert_eq!(cli.args.num_prompts, 5);
+
+        let cli = TestCli::try_parse_from(["vllm-bench", "--num-promp=5"]).unwrap();
+        assert_eq!(cli.args.num_prompts, 5);
+    }
+
+    #[test]
+    fn exact_match_wins_over_longer_prefixes() {
+        let cli = TestCli::try_parse_from([
+            "vllm-bench",
+            "--profile",
+            "--multi-turn",
+            "--tokenizer",
+            "foo",
+        ])
+        .unwrap();
+        assert!(cli.args.profile);
+        assert!(cli.args.multi_turn);
+        assert_eq!(cli.args.tokenizer.as_deref(), Some("foo"));
+    }
+
+    #[test]
+    fn ambiguous_prefix_reports_matching_flags() {
+        let err = TestCli::try_parse_from(["vllm-bench", "--random-"]).unwrap_err();
+        let err = enrich_ambiguous_long_arg_error(&TestCli::command(), err);
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("ambiguous option: --random- could match"),
+            "unexpected error message: {msg}"
+        );
+        assert!(
+            msg.contains("--random-input-len"),
+            "missing candidate: {msg}"
+        );
+        assert!(
+            msg.contains("--random-output-len"),
+            "missing candidate: {msg}"
+        );
+    }
+
+    #[test]
+    fn unknown_non_matching_flag_is_unchanged() {
+        let err = TestCli::try_parse_from(["vllm-bench", "--does-not-exist"]).unwrap_err();
+        let err = enrich_ambiguous_long_arg_error(&TestCli::command(), err);
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("ambiguous option"),
+            "unexpected ambiguity error for non-matching flag: {msg}"
+        );
     }
 }
