@@ -219,6 +219,20 @@ def test_resent_prompt_larger_than_the_cpu_tier_loads_what_fits(prompt_chunks):
     _run("full", prompt_chunks, CAPACITY_CHUNKS * BS, resend=True)
 
 
+def test_oversized_hit_is_looked_up_only_to_the_cpu_tier_capacity():
+    """The walk stops at what one load can read, so its hit commits as is."""
+    commit_hits = TieringOffloadingManager.commit_hits
+    committed = []
+
+    def record_commit_hits(self, keys, *args, **kwargs):
+        committed.append(len(keys))
+        return commit_hits(self, keys, *args, **kwargs)
+
+    with patch.object(TieringOffloadingManager, "commit_hits", record_commit_hits):
+        _run("full", 16, CAPACITY_CHUNKS * BS)
+    assert max(committed) == CAPACITY_CHUNKS
+
+
 def test_promoted_hit_reports_its_secondary_tier():
     """Chunks promoted while the request waits count as secondary-tier hits."""
     get_hit_sources = OffloadingConnectorScheduler.get_external_cache_hit_sources

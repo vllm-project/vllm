@@ -182,6 +182,8 @@ class OffloadPolicy(Enum):
 @dataclass(slots=True)
 class RequestOffloadingContext:
     policy: OffloadPolicy = OffloadPolicy.CHUNK_LEVEL
+    # The most keys one load of the request may read, if the manager has a limit.
+    max_load_keys: int | None = None
 
 
 class ScheduleEndContext(NamedTuple):

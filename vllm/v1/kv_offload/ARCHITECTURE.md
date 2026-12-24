@@ -79,8 +79,8 @@ Native offload core
    commit or store that first passes them, and the tiering manager forwards
    them to its tiers.
    `RequestOffloadingContext` is the manager's `on_new_request` return: the
-   offload policy it applies to that request, not stored state. Managers and
-   tiers key their own per-request state by `req_id`.
+   offload policy and load limit it applies to that request, not stored state.
+   Managers and tiers key their own per-request state by `req_id`.
    Each layer uses the other's public accessors, never its private fields. Hit
    and admission policy live in the manager; per-tier policy is enforced by the
    tiering manager. Splitting one admitted store into independent jobs requires

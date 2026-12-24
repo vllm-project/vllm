@@ -1049,7 +1049,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 if sliding_window_size_in_chunks is None:
                     looked_up_full_attention = True
                     num_hit_chunks = self._maximal_prefix_lookup(
-                        scan.keys,
+                        scan.keys[: req_status.offloading_context.max_load_keys],
                         req_context,
                         req_status.req,
                         group_config,
