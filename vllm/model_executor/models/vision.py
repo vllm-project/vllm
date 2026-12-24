@@ -4,7 +4,7 @@
 import itertools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
 
 import torch
@@ -117,21 +117,6 @@ class BasePatchMultiModalProcessor(BaseMultiModalProcessor[_I]):
             return data
         size = getattr(self.info.get_hf_config(), "force_image_size", None)
         return patchify_inputs(data, config, image_size=size)
-
-
-def iter_vision_weights(
-    weights: Iterable[tuple[str, torch.Tensor]], layer_count: int | None = None
-) -> Iterator[tuple[str, torch.Tensor]]:
-    for name, weight in weights:
-        if (
-            layer_count is not None
-            and name.startswith("encoder.layers.")
-            and int(name.split(".")[2]) >= layer_count
-        ):
-            continue
-        if name == "embeddings.patch_embedding.weight":
-            weight = weight.flatten(1)
-        yield name, weight
 
 
 def normalize_patch_pixels(

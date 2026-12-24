@@ -3,7 +3,12 @@
 
 import pytest
 import torch
-from transformers import CLIPModel
+from transformers import CLIPModel, CLIPVisionConfig, SiglipVisionConfig
+
+from vllm.model_executor.models.clip import CLIPVisionEmbeddings
+from vllm.model_executor.models.siglip import SiglipVisionEmbeddings
+from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.transformers_utils.processors.patch_embedding import patchify_pixels
 
 from ....conftest import IMAGE_ASSETS, HfRunner, PromptImageInput, VllmRunner
 from ...utils import check_embeddings_close
@@ -21,6 +26,37 @@ HF_IMAGE_PROMPTS = IMAGE_ASSETS.prompts(
 )
 
 MODELS = ["openai/clip-vit-base-patch32"]
+
+
+@pytest.mark.parametrize("flat_weight", [False, True])
+@pytest.mark.parametrize(
+    ("config_cls", "embeddings_cls", "size"),
+    [
+        (CLIPVisionConfig, CLIPVisionEmbeddings, 4),
+        (SiglipVisionConfig, SiglipVisionEmbeddings, 5),
+    ],
+)
+def test_patch_projection_matches_conv2d(config_cls, embeddings_cls, size, flat_weight):
+    config = config_cls(image_size=size, patch_size=2, hidden_size=12)
+    embeddings = embeddings_cls(config)
+    # An identity kernel exposes every channel and spatial offset in each patch.
+    kernel = torch.eye(12).reshape(12, 3, 2, 2)
+    weights = {"patch_embedding.weight": kernel.flatten(1) if flat_weight else kernel}
+    bias = None
+    if config_cls is SiglipVisionConfig:
+        bias = torch.arange(12, dtype=torch.float32)
+        weights["patch_embedding.bias"] = bias
+    AutoWeightsLoader(embeddings).load_weights(weights.items())
+
+    pixels = torch.arange(6 * size**2, dtype=torch.float32).reshape(2, 3, size, size)
+    expected = torch.nn.functional.conv2d(pixels, kernel, bias, stride=2)
+    expected = expected.flatten(2).transpose(1, 2)
+    if config_cls is CLIPVisionConfig:
+        cls = embeddings.class_embedding.expand(len(pixels), 1, -1)
+        expected = torch.cat([cls, expected], dim=1)
+    expected = expected + embeddings.position_embedding.weight
+    for inputs in (pixels, patchify_pixels(pixels, config.patch_size)):
+        torch.testing.assert_close(embeddings(inputs), expected, rtol=0, atol=0)
 
 
 def _run_test(

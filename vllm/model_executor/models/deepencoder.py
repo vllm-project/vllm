@@ -30,7 +30,7 @@ from vllm.triton_utils import LOG2E, tl, triton
 
 from .clip import CLIPEncoder, CLIPVisionEmbeddings
 from .utils import AutoWeightsLoader
-from .vision import interpolate_cls_abs_pos, iter_vision_weights
+from .vision import interpolate_cls_abs_pos
 
 LOG2E = tl.constexpr(LOG2E)
 
@@ -984,4 +984,4 @@ class DeepCLIPVisionTransformer(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(iter_vision_weights(weights))
+        return loader.load_weights(weights)

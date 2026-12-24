@@ -33,6 +33,8 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -73,7 +75,6 @@ from .vision import (
     VisionFeatureSelectStrategyStr,
     get_num_selected_vision_tokens,
     is_vit_use_data_parallel,
-    iter_vision_weights,
     normalize_patch_pixels,
     resolve_visual_encoder_outputs,
 )
@@ -271,6 +272,11 @@ class SiglipVisionEmbeddings(nn.Module):
 
         self.patch_embedding = nn.Linear(
             config.num_channels * self.patch_size**2, self.embed_dim, bias=True
+        )
+        # Flatten Conv2d kernels in CHW order. Linear weights are already flat.
+        set_weight_attrs(
+            self.patch_embedding.weight,
+            {"weight_loader": lambda p, w: default_weight_loader(p, w.flatten(1))},
         )
 
         self.num_patches = (self.image_size // self.patch_size) ** 2
@@ -792,8 +798,18 @@ class SiglipVisionTransformer(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
 
-        weights = iter_vision_weights(weights, len(self.encoder.layers))
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        layer_count = len(self.encoder.layers)
+
+        def _filter(ws):
+            for name, w in ws:
+                # omit layers when num_hidden_layers_override is set
+                if name.startswith("encoder.layers.") and (
+                    int(name.split(".")[2]) >= layer_count
+                ):
+                    continue
+                yield name, w
+
+        return loader.load_weights(_filter(weights), mapper=self.hf_to_vllm_mapper)
 
 
 class SiglipVisionModel(nn.Module):

@@ -16,8 +16,9 @@ def patchify_pixels(
     if image_size is not None and pixels.shape[-2:] != (image_size, image_size):
         raise ValueError(f"Expected {image_size}x{image_size}, got {pixels.shape[-2:]}")
     p = patch_size
-    # (..., C, grid_h, grid_w, p, p) -> (..., grid_h, grid_w, C, p, p)
+    # Like a stride-p Conv2d without padding, unfold drops partial edge patches.
     patches = pixels.unfold(-2, p, p).unfold(-2, p, p)
+    # (..., C, grid_h, grid_w, p, p) -> (..., grid_h, grid_w, C, p, p)
     return patches.movedim(-5, -3).contiguous().flatten(-3).flatten(-3, -2)
 
 
