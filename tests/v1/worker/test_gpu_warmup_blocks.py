@@ -9,6 +9,8 @@ hand-builds its `SchedulerOutput`s, so it has to reserve the same blocks.
 """
 
 import contextlib
+import weakref
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +22,7 @@ from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     MambaManager,
@@ -168,6 +170,19 @@ class _StepRecorder:
         return None
 
 
+def _stub_warmup_sync(
+    monkeypatch,
+    *,
+    on_stream_sync: Callable[[], None] | None = None,
+    on_device_sync: Callable[[], None] | None = None,
+) -> None:
+    stream = SimpleNamespace(synchronize=on_stream_sync or (lambda: None))
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
+    monkeypatch.setattr(
+        torch.accelerator, "synchronize", on_device_sync or (lambda: None)
+    )
+
+
 def _assert_covers_lookahead(
     steps: list[tuple[list[int], int, int]], num_lookahead_tokens: int
 ) -> None:
@@ -240,7 +255,7 @@ def test_warmup_kernels_reserves_drafting_slots(monkeypatch):
     runner.scheduler_config.max_num_seqs = 1000
     runner.kv_cache_config.num_blocks = 100_000
     outputs: list[SchedulerOutput] = []
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    _stub_warmup_sync(monkeypatch)
 
     warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
 
@@ -662,22 +677,150 @@ def test_sizing_warmup_requests_prompt_logprobs_on_its_prefill(
     assert max(n for n, _ in steps) == min(budget, max_num_reqs * (MAX_MODEL_LEN - 1))
 
 
+class _AsyncStepOutput:
+    """Minimal weakref-able stand-in for AsyncOutput / AsyncPoolingOutput."""
+
+
+class _WarmupSyncRecorder:
+    """Tracks step/sync ordering and enforces output liveness across syncs."""
+
+    def __init__(self, *, allow_final_device_sync: bool) -> None:
+        self.events: list[str] = []
+        self.all_refs: list[weakref.ReferenceType] = []
+        self._pending_refs: list[weakref.ReferenceType] = []
+        self._expect_output = False
+        self._allow_final_device_sync = allow_final_device_sync
+
+    def track_output(self) -> _AsyncStepOutput:
+        assert all(ref() is None for ref in self.all_refs), (
+            "previous step outputs were not released before the next step"
+        )
+        out = _AsyncStepOutput()
+        ref = weakref.ref(out)
+        self._pending_refs.append(ref)
+        self.all_refs.append(ref)
+        self._expect_output = True
+        return out
+
+    def on_stream_sync(self) -> None:
+        if self._expect_output:
+            assert self._pending_refs, "expected live output before stream sync"
+            assert all(ref() is not None for ref in self._pending_refs), (
+                "step output freed before current_stream().synchronize()"
+            )
+        self.events.append("stream_sync")
+
+    def on_copy_sync(self) -> None:
+        if self._expect_output:
+            assert self._pending_refs, "expected live output before copy sync"
+            assert all(ref() is not None for ref in self._pending_refs), (
+                "step output freed before output_copy_stream.synchronize()"
+            )
+        self._pending_refs.clear()
+        self._expect_output = False
+        self.events.append("copy_sync")
+
+    def on_device_sync(self) -> None:
+        assert self._allow_final_device_sync, (
+            "per-step warmup must not call full device sync"
+        )
+        assert self.events and self.events[-1] == "cleanup", (
+            "full device sync must not run between prefill/decode warmup steps"
+        )
+        assert self._pending_refs and all(
+            ref() is not None for ref in self._pending_refs
+        ), "cleanup_result freed before final synchronize()"
+        self._pending_refs.clear()
+        self._expect_output = False
+        self.events.append("device_sync")
+
+
 def test_sizing_warmup_waits_for_each_step(monkeypatch):
-    """UvaBufferPool reuses a staging slot two writes later. Warmup discards
-    step outputs, so it must wait for each step before running the next."""
+    """Warmup must retire main-stream readers and output_copy_stream D2H copies
+    while each step's async output stays alive, without full-device sync."""
     runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
     runner.model_config = SimpleNamespace(
         get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
     )
-    events: list[str] = []
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: events.append("sync"))
+    rec = _WarmupSyncRecorder(allow_final_device_sync=False)
+    sample_count = 0
 
-    warmup.run_kv_cache_sizing_warmup(
-        runner, lambda output: events.append("step"), lambda grammar_output: None
+    def _exec(_scheduler_output):
+        rec.events.append("step")
+        return None
+
+    def _sample(_grammar_output):
+        nonlocal sample_count
+        sample_count += 1
+        return rec.track_output()
+
+    runner.output_copy_stream = SimpleNamespace(synchronize=rec.on_copy_sync)
+    _stub_warmup_sync(
+        monkeypatch,
+        on_stream_sync=rec.on_stream_sync,
+        on_device_sync=rec.on_device_sync,
     )
 
-    assert events
-    assert events == ["step", "sync"] * (len(events) // 2)
+    warmup.run_kv_cache_sizing_warmup(runner, _exec, _sample)
+
+    assert sample_count > 0
+    assert rec.events == ["step", "stream_sync", "copy_sync"] * (len(rec.events) // 3)
+    assert all(ref() is None for ref in rec.all_refs)
+
+
+@pytest.mark.parametrize("is_pooling_model", [False, True])
+def test_kernel_warmup_synchronizes_async_outputs_each_step(
+    monkeypatch, is_pooling_model
+):
+    """warmup_kernels must synchronize current_stream and output_copy_stream
+    on every prefill and decode step while outputs stay alive, forward
+    grammar_output on prefill only, and avoid mid-warmup full device sync."""
+    runner = _make_runner(
+        [_attention_group()], num_lookahead_tokens=0, num_spec_steps=0
+    )
+    runner.is_pooling_model = is_pooling_model
+    if is_pooling_model:
+        runner.model_config.get_pooling_task = lambda _tasks: "embed"
+        runner.get_supported_tasks = lambda: ("embed",)
+        runner.model_config.pooler_config = None
+        runner.model_config.verify_pooling_params = lambda _params: None
+
+    rec = _WarmupSyncRecorder(allow_final_device_sync=True)
+    seen_grammar_outputs: list[GrammarOutput | None] = []
+
+    def _exec(scheduler_output):
+        if scheduler_output.finished_req_ids:
+            rec.events.append("cleanup")
+            return rec.track_output()
+        rec.events.append("exec")
+        return rec.track_output() if is_pooling_model else None
+
+    def _sample(grammar_output):
+        assert not is_pooling_model, "pooling warmup must not sample tokens"
+        seen_grammar_outputs.append(grammar_output)
+        rec.events.append("sample")
+        return rec.track_output()
+
+    runner.output_copy_stream = SimpleNamespace(synchronize=rec.on_copy_sync)
+    _stub_warmup_sync(
+        monkeypatch,
+        on_stream_sync=rec.on_stream_sync,
+        on_device_sync=rec.on_device_sync,
+    )
+
+    warmup_kernels(runner, _exec, _sample)
+
+    if is_pooling_model:
+        assert rec.events[:3] == ["exec", "stream_sync", "copy_sync"]
+        assert "cleanup" in rec.events
+        assert seen_grammar_outputs == []
+    else:
+        per_step = ["exec", "sample", "stream_sync", "copy_sync"]
+        assert rec.events[: len(per_step) * 4] == per_step * 4
+        assert "cleanup" in rec.events
+        assert isinstance(seen_grammar_outputs[0], GrammarOutput)
+        assert seen_grammar_outputs[1:] == [None, None, None]
+    assert all(ref() is None for ref in rec.all_refs)
 
 
 @pytest.mark.parametrize(
@@ -867,7 +1010,7 @@ def test_warmup_block_ids_stay_in_their_pool(
     runner = _make_runner([_attention_group(), _host_group()], num_lookahead_tokens=0)
     runner.kv_cache_config.hisparse_host_num_blocks = num_pool1_blocks
     outputs: list[SchedulerOutput] = []
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    _stub_warmup_sync(monkeypatch)
 
     entry_point(runner, outputs.append)
 
@@ -891,7 +1034,7 @@ def test_kernel_warmup_never_shares_a_block_between_groups_of_a_pool(
     )
     runner.extensible_kv_cache = _StubExtensibleCache(num_committable_blocks)
     outputs: list[SchedulerOutput] = []
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    _stub_warmup_sync(monkeypatch)
 
     warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
 
@@ -910,7 +1053,7 @@ def test_kernel_warmup_uses_the_null_block_while_writes_go_there(monkeypatch):
     cache = _StubExtensibleCache(2)
     runner.extensible_kv_cache = cache
     outputs: list[SchedulerOutput] = []
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    _stub_warmup_sync(monkeypatch)
 
     warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
 
