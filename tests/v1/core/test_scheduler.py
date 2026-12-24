@@ -11601,3 +11601,369 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+def _run_prefill_to_first_token(
+    scheduler: Scheduler, requests: list[Request], max_steps: int = 100
+) -> dict[str, list[tuple[int, int]]]:
+    """Advance scheduler until every request finishes prefill and record each
+    request's prefill chunk (start, end) ranges."""
+    for req in requests:
+        scheduler.add_request(req)
+    chunks: dict[str, list[tuple[int, int]]] = {req.request_id: [] for req in requests}
+    for _ in range(max_steps):
+        if all(req.num_output_tokens > 0 for req in requests):
+            return chunks
+        out = scheduler.schedule()
+        assert out.total_num_scheduled_tokens > 0, (
+            f"Scheduler stalled before prefills finished: {chunks}"
+        )
+        req_ids = list(out.num_scheduled_tokens)
+        sampled_token_ids = []
+        for req_id, num_tokens in out.num_scheduled_tokens.items():
+            req = scheduler.requests[req_id]
+            end = req.num_computed_tokens
+            if req.num_output_tokens == 0:
+                chunks[req_id].append((end - num_tokens, end))
+            sampled_token_ids.append([0] if end >= req.num_tokens else [])
+        scheduler.update_from_output(
+            out,
+            ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled_token_ids),
+        )
+    raise AssertionError(f"Prefills did not finish within {max_steps} steps: {chunks}")
+
+
+@pytest.mark.parametrize("block_size", [16, 128])
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
+def test_bi_chunked_prefill_aligns_intermediate_chunks_with_active_decodes(
+    monkeypatch, block_size: int, enable_prefix_caching: bool
+):
+    """Under VLLM_BATCH_INVARIANT=1, active decode tokens reduce the remaining
+    token budget; intermediate prefill chunks must still end on block_size
+    multiples while final prefill chunks and decode steps stay untouched."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    budget = block_size * 4
+    scheduler = create_scheduler(
+        block_size=block_size,
+        max_num_batched_tokens=budget,
+        max_model_len=block_size * 16,
+        max_num_seqs=8,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=enable_prefix_caching,
+    )
+
+    # Start 3 active decoding requests so remaining budget per step is
+    # `budget - 3` (not divisible by block_size).
+    decoders = create_requests(
+        num_requests=3,
+        num_tokens=block_size // 2,
+        max_tokens=16,
+        block_size=block_size,
+        req_ids=["dec0", "dec1", "dec2"],
+    )
+    _run_prefill_to_first_token(scheduler, decoders)
+
+    # Admit two long prefills alongside the active decodes; their intermediate
+    # chunks would otherwise cut at `budget - 3`, `2 * (budget - 3)`, etc.
+    prompt_len = block_size * 7 + 37
+    prefills = create_requests(
+        num_requests=2,
+        num_tokens=prompt_len,
+        max_tokens=4,
+        block_size=block_size,
+        req_ids=["pref0", "pref1"],
+    )
+    chunks = _run_prefill_to_first_token(scheduler, prefills)
+
+    for req_id in ("pref0", "pref1"):
+        req_chunks = chunks[req_id]
+        assert len(req_chunks) >= 2, req_chunks
+        # Every intermediate chunk end must be strictly aligned to block_size.
+        for _, end in req_chunks[:-1]:
+            assert end % block_size == 0, f"{req_id} misaligned chunk: {req_chunks}"
+        # Final chunk reaches exact prompt_len without truncation.
+        assert req_chunks[-1][1] == prompt_len
+
+
+def test_bi_chunked_prefill_disabled_when_env_off(monkeypatch):
+    """When VLLM_BATCH_INVARIANT=0, scheduler preserves unaligned chunking."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    block_size = 128
+    scheduler = create_scheduler(
+        block_size=block_size,
+        max_num_batched_tokens=512,
+        max_model_len=2048,
+        max_num_seqs=8,
+        enable_chunked_prefill=True,
+    )
+    decoders = create_requests(
+        num_requests=3,
+        num_tokens=32,
+        max_tokens=16,
+        block_size=block_size,
+        req_ids=["d0", "d1", "d2"],
+    )
+    _run_prefill_to_first_token(scheduler, decoders)
+
+    (long_req,) = create_requests(
+        num_requests=1,
+        num_tokens=900,
+        max_tokens=4,
+        block_size=block_size,
+        req_ids=["long"],
+    )
+    chunks = _run_prefill_to_first_token(scheduler, [long_req])
+    # First chunk consumes the full remaining budget (512 - 3 = 509).
+    assert chunks["long"][0] == (0, 509)
+
+
+def test_bi_chunked_prefill_prefix_caching_and_unaligned_tail(monkeypatch):
+    """Cached prefix hit + chunked suffix keeps intermediate cuts block-aligned
+    and schedules the unaligned final suffix intact."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    block_size = 128
+    scheduler = create_scheduler(
+        block_size=block_size,
+        max_num_batched_tokens=300,
+        max_model_len=2048,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+    )
+    # Warm the prefix cache with 256 tokens (2 full blocks).
+    (warm,) = create_requests(
+        num_requests=1,
+        num_tokens=300,
+        max_tokens=1,
+        block_size=block_size,
+        same_prompt=True,
+        req_ids=["warm"],
+    )
+    _run_prefill_to_first_token(scheduler, [warm])
+
+    # New request shares the first 256 tokens and extends to 700 tokens.
+    (child,) = create_requests(
+        num_requests=1,
+        num_tokens=700,
+        max_tokens=2,
+        block_size=block_size,
+        same_prompt=True,
+        req_ids=["child"],
+    )
+    chunks = _run_prefill_to_first_token(scheduler, [child])["child"]
+    assert chunks[0][0] == 256
+    for _, end in chunks[:-1]:
+        assert end % block_size == 0, chunks
+    assert chunks[-1][1] == 700
+
+
+def test_bi_chunked_prefill_no_livelock_when_budget_smaller_than_block_size(
+    monkeypatch,
+):
+    """Degenerate configs where max_num_batched_tokens < block_size or
+    long_prefill_token_threshold < block_size must not livelock."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    block_size = 128
+
+    # Case 1: max_num_batched_tokens < block_size.
+    sched_small_budget = create_scheduler(
+        block_size=block_size,
+        max_num_batched_tokens=64,
+        max_model_len=512,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+    )
+    (req1,) = create_requests(
+        num_requests=1, num_tokens=200, max_tokens=2, block_size=block_size
+    )
+    chunks1 = _run_prefill_to_first_token(sched_small_budget, [req1])[req1.request_id]
+    assert chunks1[-1][1] == 200
+
+    # Case 2: long_prefill_token_threshold < block_size with 2 concurrent requests.
+    sched_small_thresh = create_scheduler(
+        block_size=block_size,
+        max_num_batched_tokens=512,
+        long_prefill_token_threshold=64,
+        max_model_len=1024,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+    )
+    reqs2 = create_requests(
+        num_requests=2,
+        num_tokens=200,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["t0", "t1"],
+    )
+    chunks2 = _run_prefill_to_first_token(sched_small_thresh, reqs2)
+    assert chunks2["t0"][-1][1] == 200
+    assert chunks2["t1"][-1][1] == 200
+
+
+def test_bi_chunked_prefill_defers_until_budget_allows_aligned_chunk(monkeypatch):
+    """When remaining budget < block_size (e.g. consumed by decodes), a waiting
+    long prefill defers rather than scheduling a misaligned chunk, then advances
+    on block boundaries once budget frees up."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    block_size = 128
+    scheduler = create_scheduler(
+        block_size=block_size,
+        max_num_batched_tokens=128,
+        max_model_len=1024,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+    )
+    (dec,) = create_requests(
+        num_requests=1,
+        num_tokens=32,
+        max_tokens=3,
+        block_size=block_size,
+        req_ids=["dec"],
+    )
+    _run_prefill_to_first_token(scheduler, [dec])
+
+    # While dec is running, remaining budget is 127 < block_size (128).
+    (long_req,) = create_requests(
+        num_requests=1,
+        num_tokens=300,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["long"],
+    )
+    chunks = _run_prefill_to_first_token(scheduler, [long_req])["long"]
+    assert chunks == [(0, 128), (128, 256), (256, 300)]
+
+
+def test_bi_chunked_prefill_with_spec_decode_and_pp_microbatch(monkeypatch):
+    """Speculative decode steps stay intact, and PPMicrobatchCap is disabled
+    when BI block-aligned chunked prefill is active."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    block_size = 64
+    scheduler = create_scheduler(
+        block_size=block_size,
+        max_num_batched_tokens=256,
+        max_model_len=1024,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+        num_speculative_tokens=3,
+        pipeline_parallel_size=2,
+    )
+    assert scheduler.pp_microbatch_cap is None
+
+    (dec,) = create_requests(
+        num_requests=1,
+        num_tokens=32,
+        max_tokens=8,
+        block_size=block_size,
+        req_ids=["dec"],
+    )
+    _run_prefill_to_first_token(scheduler, [dec])
+
+    (pref,) = create_requests(
+        num_requests=1,
+        num_tokens=300,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["pref"],
+    )
+    chunks = _run_prefill_to_first_token(scheduler, [pref])["pref"]
+    for _, end in chunks[:-1]:
+        assert end % block_size == 0, chunks
+    assert chunks[-1][1] == 300
+
+
+def test_bi_chunked_prefill_preserves_alignment_after_encoder_cap(monkeypatch):
+    """Multimodal encoder budget caps must not produce misaligned intermediate
+    prefill chunks, and must not livelock when an encoder cap is smaller than
+    block_size."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    block_size = 64
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        block_size=block_size,
+        max_num_batched_tokens=1024,
+        max_model_len=2048,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+    )
+    scheduler.max_num_encoder_input_tokens = 100
+    reqs = create_requests(
+        num_requests=2,
+        num_tokens=400,
+        max_tokens=2,
+        block_size=block_size,
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=100)],
+            [PlaceholderRange(offset=100, length=100)],
+        ],
+        req_ids=["mm0", "mm1"],
+    )
+    chunks = _run_prefill_to_first_token(scheduler, reqs)["mm1"]
+    for _, end in chunks[:-1]:
+        assert end % block_size == 0, chunks
+    assert chunks[-1][1] == 400
+
+    # Encoder cap smaller than block_size (100 < 128) must not livelock.
+    scheduler_large_block = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        block_size=128,
+        max_num_batched_tokens=1024,
+        max_model_len=2048,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+    )
+    scheduler_large_block.max_num_encoder_input_tokens = 100
+    (req_mm,) = create_requests(
+        num_requests=1,
+        num_tokens=400,
+        max_tokens=2,
+        block_size=128,
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=100),
+                PlaceholderRange(offset=100, length=100),
+            ]
+        ],
+        req_ids=["mm_noloadlock"],
+    )
+    chunks_large = _run_prefill_to_first_token(scheduler_large_block, [req_mm])[
+        "mm_noloadlock"
+    ]
+    assert chunks_large[-1][1] == 400
+
+
+def test_bi_chunked_prefill_with_mamba_and_model_chunk_alignment(monkeypatch):
+    """Combining VLLM_BATCH_INVARIANT=1 with Mamba prefix caching and a model
+    prefill_chunk_alignment respects both constraints without livelock."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    block_size = 128
+    mamba_spec = MambaSpec(
+        block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)
+    )
+    scheduler = create_scheduler(
+        block_size=block_size,
+        max_num_batched_tokens=300,
+        max_model_len=2048,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        mamba_layer_config=MambaManager.layer_config(
+            mamba_spec,
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=64,
+            prefill_chunk_alignment=64,
+        ),
+    )
+    (req,) = create_requests(
+        num_requests=1,
+        num_tokens=400,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["mamba_bi"],
+    )
+    chunks = _run_prefill_to_first_token(scheduler, [req])["mamba_bi"]
+    assert len(chunks) >= 2, chunks
+    for _, end in chunks[:-1]:
+        assert end % block_size == 0 and end % 64 == 0, chunks
+    assert chunks[-1][1] == 400 and chunks[-1][1] - chunks[-1][0] > 1

@@ -32,6 +32,7 @@ class PPMicrobatchCap:
             or config.disable_chunked_mm_input
             or scheduler.need_mamba_block_aligned_split
             or scheduler.prefill_chunk_alignment > 1
+            or scheduler.need_bi_block_aligned_split
         ):
             return None
         return cls(scheduler, pp_size, config.pp_microbatch_min_tokens)

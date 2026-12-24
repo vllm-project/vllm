@@ -167,6 +167,7 @@ When batch invariance is enabled, vLLM:
 8. On CUDA, prefers a batch-invariant mixed-precision linear kernel (Humming) for weight-only quantized layers; when none is available, compressed-tensors WNA16 layers unpack the weight and use the batch-invariant matmul
 9. On CUDA, floating-point reduce-scatter routes through `reduce_scatter_batch_invariant` (all-to-all data movement followed by a fixed rank-order FP32 summation kernel), keeping the reduction independent of both destination rank and batch size.
 10. Computes logprobs returned by the autoregressive sampler, speculative decoding, and prompt logprobs (sampled, top-k, and prompt) from contiguous FP32 logits, so they equal `log_softmax(logits.float())` under the batch-invariant ops bit for bit (diffusion samplers such as DiffusionGemma and Nemotron dLLM compute logprobs on separate paths and are not covered). An RL trainer that recomputes logprobs this way, with the same forward kernels, gets zero sampler/trainer mismatch.
+11. When chunked prefill is enabled, aligns intermediate prefill chunk ends to KV cache `block_size` multiples (leaving final prefill chunks and decode steps unchanged) so paged batch-invariant attention kernels preserve bitwise invariance across chunk splits.
 
 For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,
