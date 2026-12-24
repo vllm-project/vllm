@@ -317,8 +317,6 @@ class ElasticEPScalingExecutor:
             target_world_group = get_standby_world_group()
             assert target_world_group is not None
             sync_flashinfer_autotune_cache(self.worker.model_runner, target_world_group)
-        if new_dp_size > old_dp_size:
-            self.worker.model_runner.eplb_state.prepare_policy_process()
 
     def _prepare_eplb_communicator(self, eplb_group) -> None:
         assert eplb_group is not None
