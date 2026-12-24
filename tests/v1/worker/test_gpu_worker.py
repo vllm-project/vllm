@@ -1216,18 +1216,24 @@ def test_discarding_the_kv_cache_releases_an_extensible_one(
     monkeypatch: pytest.MonkeyPatch,
 ):
     from vllm.v1.worker.gpu_worker import Worker
+    from vllm.v1.worker.utils import KVBlockCopyPlan
 
     log: list[str] = []
     monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: False)
     kv_cache = SimpleNamespace(release_physical=lambda: log.append("release"))
+    plan = KVBlockCopyPlan([torch.empty(2, 8)], num_blocks=2)
     worker = SimpleNamespace(
-        model_runner=SimpleNamespace(extensible_kv_cache=kv_cache),
+        model_runner=SimpleNamespace(
+            extensible_kv_cache=kv_cache, kv_block_copy_plan=plan
+        ),
         sleep_mode_backend=SimpleNamespace(discard=lambda tags: log.append("pool")),
     )
-    Worker.discard(worker, ("kv_cache",))
-    assert log == ["release", "pool"]
     Worker.discard(worker, ("weights",))
-    assert log == ["release", "pool", "pool"]
+    assert log == ["pool"]
+    assert worker.model_runner.kv_block_copy_plan is plan
+    Worker.discard(worker, ("kv_cache",))
+    assert log == ["pool", "release", "pool"]
+    assert worker.model_runner.kv_block_copy_plan is None
 
 
 def test_shutdown_frees_a_model_whose_loader_references_it():

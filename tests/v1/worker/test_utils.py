@@ -49,6 +49,9 @@ from vllm.v1.worker.replayssm_utils import (
     assign_replayssm_decode_planners,
 )
 from vllm.v1.worker.utils import (
+    KVBlockCopyPlan,
+    _block_copy_runs,
+    _plan_copy_runs,
     allocate_kv_cache,
     bind_kv_cache,
     bind_kv_cache_to_layers,
@@ -598,6 +601,74 @@ def test_hisparse_registration_chunks_end_between_host_blocks(page_size, split):
     )
 
     assert ranges == ((0, split), (split, 16 << 20))
+
+
+def test_copy_plan_switches_grid_without_changing_compact_runs():
+    # 512 short rows and a 9-tile row save 4096 programs per block pair.
+    short = torch.empty((16, 512, 4), dtype=torch.uint8)[:, :, :3]
+    long = torch.empty((16, 8 * 4096 + 3), dtype=torch.uint8)
+    runs = np.concatenate([_block_copy_runs(short), _block_copy_runs(long)])
+    original = runs.copy()
+    planned, tiles, split_at = _plan_copy_runs(runs, word_bytes=1, block=4096)
+
+    assert (tiles, split_at) == (9, 8)
+    np.testing.assert_array_equal(planned[:513], original)
+    assert planned[513:].tolist() == [
+        [long.data_ptr() + i * 4096, long.stride(0), 4096 if i < 8 else 3]
+        for i in range(1, 9)
+    ]
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_copy_plan_reuses_ragged_views_across_copy_counts(device):
+    # An odd block stride requires byte copies even if the first IDs are even.
+    rng = torch.Generator(device=device).manual_seed(0)
+    short = torch.randint(
+        256, (17, 512, 16), dtype=torch.uint8, generator=rng, device=device
+    )
+    long = torch.randint(
+        256, (17, 8 * 4096 + 9), dtype=torch.uint8, generator=rng, device=device
+    )
+    view = short[:16, :, :8]
+    plan = KVBlockCopyPlan([view, long[:16, :-1], view], 16)
+    expected = short.clone()
+    expected_long = long.clone()
+
+    # Cross the split threshold, then return to the original compact grid.
+    for step, count in enumerate((1, 7, 8, 1)):
+        pairs = [KVCacheBlockCopy((i + step) % 8, i + 8) for i in range(count)]
+        for src, dst in pairs:
+            expected[dst, :, :8] = expected[src, :, :8]
+            expected_long[dst, :-1] = expected_long[src, :-1]
+        plan.copy(pairs)
+        assert torch.equal(short, expected)
+        assert torch.equal(long, expected_long)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_copy_plan_spans_grid_z_limit():
+    # Split the IDs across launches, but reject chains across the boundary.
+    count = 65536
+    cache = torch.arange(count + 2, device="cuda").view(-1, 1)
+    plan = KVBlockCopyPlan([cache], count + 2)
+    pairs = [KVCacheBlockCopy(i % 2, i + 2) for i in range(count)]
+    plan.copy(pairs)
+    assert torch.equal(cache[2:], cache[:2].repeat(count // 2, 1))
+
+    pairs[-1] = KVCacheBlockCopy(2, count + 1)
+    with pytest.raises(AssertionError, match="Chained block copies"):
+        plan.copy(pairs)
 
 
 def test_copy_cpu_kv_cache_logical_blocks_ignores_storage_padding():

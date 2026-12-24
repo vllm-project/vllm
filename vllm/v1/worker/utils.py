@@ -984,15 +984,8 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
                 layer.impl._kv_view_cache = None
 
 
-def _block_copy_runs(blocks: torch.Tensor, block_ids: np.ndarray) -> np.ndarray:
-    """Split copies between the `[2, num_copies]` source and destination
-    `block_ids` of `blocks` into contiguous runs.
-
-    Returns:
-        An int64 array of shape `[3, num_runs]` holding source addresses,
-        destination addresses and sizes in bytes.
-
-    """
+def _block_copy_runs(blocks: torch.Tensor) -> np.ndarray:
+    """One `[base address, block stride, size]` row in bytes per contiguous run."""
     shape, strides = list(blocks.shape[1:]), list(blocks.stride()[1:])
     run_len = 1
     while shape and (shape[-1] == 1 or strides[-1] == run_len):
@@ -1001,61 +994,66 @@ def _block_copy_runs(blocks: torch.Tensor, block_ids: np.ndarray) -> np.ndarray:
     offsets = np.zeros(1, dtype=np.int64)
     for size, stride in zip(shape, strides):
         offsets = (offsets[:, None] + np.arange(size) * stride).ravel()
-    elements = (block_ids[:, :, None] * blocks.stride(0) + offsets).reshape(2, -1)
-    addresses = blocks.data_ptr() + elements * blocks.element_size()
-    sizes = np.full((1, addresses.shape[1]), run_len * blocks.element_size())
-    return np.concatenate([addresses, sizes])
+    itemsize = blocks.element_size()
+    runs = np.empty((len(offsets), 3), dtype=np.int64)
+    runs[:, 0] = blocks.data_ptr() + offsets * itemsize
+    runs[:, 1] = blocks.stride(0) * itemsize
+    runs[:, 2] = run_len * itemsize
+    return runs
 
 
 def _plan_copy_runs(
     runs: np.ndarray, word_bytes: int, block: int
-) -> tuple[np.ndarray, int]:
-    """Return copy descriptors and the number of tiles per grid row."""
-    num_runs = runs.shape[1]
-    tiles = triton.cdiv(int(runs[2].max()), block)
-    # Keep small grids compact. Splitting can save at most this many programs.
-    potential = num_runs * (tiles - 1)
-    if potential < 32768:
-        return runs, tiles
+) -> tuple[np.ndarray, int, int | None]:
+    """Build both grids from runs with byte addresses and lengths in words.
 
-    # Bound descriptor growth even for multi-GiB contiguous copies.
-    long_runs = np.flatnonzero(runs[2] > block)
-    extra = (runs[2, long_runs] - 1) // block
+    Return the shared table, compact tile count and the minimum number of
+    pairs for the split grid, or `None` if splitting never pays off.
+    """
+    sizes = runs[:, 2]
+    tiles = cdiv(int(sizes.max()), block)
+    if tiles == 1:
+        return runs, tiles, None
+
+    # Each copy has the same padding, so decide once how many block pairs
+    # it takes to save 32768 programs. Bound descriptor growth to 3x.
+    long_runs = np.flatnonzero(sizes > block)
+    extra = (sizes[long_runs] - 1) // block
     num_extra = int(extra.sum())
-    if potential - num_extra < 32768 or num_extra > 2 * num_runs:
-        return runs, tiles
+    saved = len(runs) * (tiles - 1) - num_extra
+    if saved <= 0 or num_extra > 2 * len(runs):
+        return runs, tiles, None
 
-    # Keep the first tile of each run in place and append the remaining tiles.
+    # The compact grid uses the original rows. A one-tile grid copies just
+    # their first tile and launches the appended rows for the remaining tiles.
     starts = extra.cumsum() - extra
     offsets = (np.arange(1, num_extra + 1) - np.repeat(starts, extra)) * block
-    tails = runs[:, np.repeat(long_runs, extra)]
-    tails[:2] += offsets * word_bytes
-    tails[2] = np.minimum(tails[2] - offsets, block)
-    runs[2, long_runs] = block
-    return np.concatenate([runs, tails], axis=1), 1
+    tails = runs[np.repeat(long_runs, extra)]
+    tails[:, 0] += offsets * word_bytes
+    tails[:, 2] = np.minimum(tails[:, 2] - offsets, block)
+    return np.concatenate([runs, tails]), tiles, cdiv(32768, saved)
 
 
-@triton.jit(do_not_specialize=["num_runs"])
-def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexpr):
-    # runs_ptr holds `[3, num_runs]` source addresses, destination addresses
-    # and sizes in words; program (i, j) copies the j-th BLOCK of run i.
-    run = tl.program_id(0)
+@triton.jit
+def _copy_runs_kernel(runs_ptr, block_ids_ptr, WORD: tl.constexpr, BLOCK: tl.constexpr):
+    # One program per (run, tile, block pair). All pairs share the run table.
+    run = tl.program_id(0) * 3
+    pair = tl.program_id(2)
+    base = tl.load(runs_ptr + run)
+    stride = tl.load(runs_ptr + run + 1)
+    size = tl.load(runs_ptr + run + 2)
+    src_id = tl.load(block_ids_ptr + pair)
+    dst_id = tl.load(block_ids_ptr + tl.num_programs(2) + pair)
+    src = (base + src_id * stride).to(tl.pointer_type(WORD))
+    dst = (base + dst_id * stride).to(tl.pointer_type(WORD))
     offsets = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < tl.load(runs_ptr + 2 * num_runs + run)
-    src = tl.load(runs_ptr + run).to(tl.pointer_type(WORD))
-    dst = tl.load(runs_ptr + num_runs + run).to(tl.pointer_type(WORD))
+    mask = offsets < size
     tl.store(dst + offsets, tl.load(src + offsets, mask=mask), mask=mask)
 
 
-def copy_kv_cache_blocks_inplace(
-    kv_caches: Iterable[torch.Tensor],
-    num_blocks: int,
-    kv_cache_block_copies: Sequence[KVCacheBlockCopy],
-) -> None:
-    if not kv_cache_block_copies:
-        return
-
-    indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
+def _kv_block_views(
+    kv_caches: Iterable[torch.Tensor], num_blocks: int
+) -> list[torch.Tensor]:
     block_views: list[torch.Tensor] = []
     seen: set[tuple[Any, ...]] = set()
     copied_storages: set[tuple[torch.device, int]] = set()
@@ -1099,36 +1097,68 @@ def copy_kv_cache_blocks_inplace(
             # scheduler blocks; unflatten of dim 0 is always a view.
             blocks = cache.unflatten(0, (num_blocks, kernel_blocks_per_block))
         block_views.append(blocks)
+    return block_views
 
-    if not block_views:
-        return
-    device = block_views[0].device
-    block_ids = indices_np.T
-    # Copy GPU blocks directly in one kernel: gathering the sources into a
-    # temporary can take GiBs. The kernel copies runs concurrently, which is
-    # safe because copy-on-write destinations are freshly allocated blocks.
-    if device.type == "cuda":
-        assert not np.intersect1d(*block_ids).size, "Chained block copies"
-        runs = np.concatenate(
-            [_block_copy_runs(blocks, block_ids) for blocks in block_views], axis=1
-        )
-        # Copy in the widest word that divides every address and size.
+
+class KVBlockCopyPlan:
+    """Reuse copy-on-write geometry until the scheduler block views change."""
+
+    BLOCK = 4096
+
+    def __init__(self, kv_caches: Iterable[torch.Tensor], num_blocks: int):
+        # Keep the storages underlying the absolute addresses alive.
+        self.views = _kv_block_views(kv_caches, num_blocks)
+        if not self.views or self.views[0].device.type != "cuda":
+            return
+
+        runs = np.concatenate([_block_copy_runs(blocks) for blocks in self.views])
+        # Include the stride so the word is aligned for every possible block ID.
         bits = int(np.bitwise_or.reduce(runs, axis=None))
         word_bytes = min(8, bits & -bits)
-        runs[2] //= word_bytes
-        block = 4096
-        runs, tiles = _plan_copy_runs(runs, word_bytes, block)
-        _copy_runs_kernel[(runs.shape[1], tiles)](
-            async_tensor_h2d(runs, device=device),
-            runs.shape[1],
-            WORD={8: tl.int64, 4: tl.int32, 2: tl.int16, 1: tl.int8}[word_bytes],
-            BLOCK=block,
-        )
-        return
+        self.word = {8: tl.int64, 4: tl.int32, 2: tl.int16, 1: tl.int8}[word_bytes]
+        runs[:, 2] //= word_bytes
+        self.num_runs = len(runs)
+        runs, self.tiles, self.split_at = _plan_copy_runs(runs, word_bytes, self.BLOCK)
+        self.runs = async_tensor_h2d(runs, device=self.views[0].device)
 
-    src, dst = async_tensor_h2d(indices_np, device=device).unbind(dim=1)
-    for blocks in block_views:
-        blocks[dst] = blocks[src]
+    def copy(self, copies: Sequence[KVCacheBlockCopy]) -> None:
+        if not copies or not self.views:
+            return
+        device = self.views[0].device
+        if device.type != "cuda":
+            indices = np.array(copies, dtype=np.int64)
+            src, dst = async_tensor_h2d(indices, device=device).unbind(dim=1)
+            for blocks in self.views:
+                blocks[dst] = blocks[src]
+            return
+
+        # Check the whole wave before splitting it across launches.
+        src_ids, dst_ids = zip(*copies)
+        assert set(src_ids).isdisjoint(dst_ids), "Chained block copies"
+        num_runs, tiles = self.num_runs, self.tiles
+        if self.split_at is not None and len(copies) >= self.split_at:
+            num_runs, tiles = len(self.runs), 1
+
+        # CUDA and HIP limit grid.z to 65535. Only transfer block IDs per step.
+        max_pairs = 65535
+        for start in range(0, len(copies), max_pairs):
+            end = start + max_pairs
+            ids = np.array((src_ids[start:end], dst_ids[start:end]), dtype=np.int64)
+            _copy_runs_kernel[(num_runs, tiles, ids.shape[1])](
+                self.runs,
+                async_tensor_h2d(ids, device=device),
+                WORD=self.word,
+                BLOCK=self.BLOCK,
+            )
+
+
+def copy_kv_cache_blocks_inplace(
+    kv_caches: Iterable[torch.Tensor],
+    num_blocks: int,
+    kv_cache_block_copies: Sequence[KVCacheBlockCopy],
+) -> None:
+    if kv_cache_block_copies:
+        KVBlockCopyPlan(kv_caches, num_blocks).copy(kv_cache_block_copies)
 
 
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:

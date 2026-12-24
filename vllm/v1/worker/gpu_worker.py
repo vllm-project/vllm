@@ -366,6 +366,7 @@ class Worker(WorkerBase):
 
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()
+        self.model_runner.kv_block_copy_plan = None
         # An extensible KV cache lives outside the allocator pool; keep its
         # reservation so views and graphs stay valid.
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
@@ -410,12 +411,14 @@ class Worker(WorkerBase):
             loader.on_wake_up(tags)
 
     def discard(self, tags: tuple[str, ...]) -> None:
-        if has_kv_transfer_group() and "kv_cache" in tags:
-            get_kv_transfer_group().unregister_kv_caches()
-        # Outside the allocator pool, like in sleep.
-        extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
-        if extensible_kv_cache is not None and "kv_cache" in tags:
-            extensible_kv_cache.release_physical()
+        if "kv_cache" in tags:
+            self.model_runner.kv_block_copy_plan = None
+            if has_kv_transfer_group():
+                get_kv_transfer_group().unregister_kv_caches()
+            # Outside the allocator pool, like in sleep.
+            kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
+            if kv_cache is not None:
+                kv_cache.release_physical()
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
