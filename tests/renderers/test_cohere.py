@@ -1283,6 +1283,7 @@ def test_v2_safety_mode_off_renders_with_cmd3():
             }
         )
         chat_request = CohereServingChatV2._convert_v2_to_chat_completion(request)
+        assert chat_request.chat_template_kwargs is not None
         kwargs = dict(chat_request.chat_template_kwargs, cohere_format="cmd3")
         _, config = _build_render_config([{"role": "user", "content": "hi"}], kwargs)
         return melody.render_cmd3(config)
