@@ -27,7 +27,7 @@ from vllm.config.kv_transfer import KVRole
 from vllm.distributed.aux_output_connector.connector import (
     InlineAuxOutputSchedulerConnector,
 )
-from vllm.distributed.kv_events import BlockStored
+from vllm.distributed.kv_events import BlockRemoved, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.sampling_params import SamplingParams
 from vllm.utils.collection_utils import chunk_list
@@ -1539,6 +1539,38 @@ def test_sparse_snapshot_events_describe_only_stored_ranges():
         assert event.parent_block_hash == hashes[start - 1]
         assert event.block_hashes == hashes[start:end]
         assert event.token_ids == list(range(start * BS, end * BS))
+
+
+@pytest.mark.parametrize("keep_evicted_keys", [False, True])
+def test_removed_events_wait_for_the_last_copy_and_count_all_copies(keep_evicted_keys):
+    scheduler = _scheduler([_fa_group()], num_blocks=16)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    pool.keep_evicted_keys = keep_evicted_keys
+    manager.enable_kv_cache_events = pool.enable_kv_cache_events = True
+    events = []
+    scheduler.kv_event_publisher.publish = lambda batch: events.extend(batch.events)
+    # An aligned prompt recomputes its last block, so each run caches a copy.
+    for _ in range(3):
+        _run(scheduler, _request(list(range(32))))
+    reader = _request(list(range(33)))
+    reader.kv_cache_report_mode = "full"
+    _run(scheduler, reader)
+    first, last = map(maybe_convert_block_hash, reader.block_hashes)
+    stored = Counter(
+        key for e in events if isinstance(e, BlockStored) for key in e.block_hashes
+    )
+    # A full report sends each reused key again, without another copy.
+    assert stored == {first: 1 + 1, last: 3 + 1}
+
+    pool.take_events()
+    removed = []
+    while pool.get_num_free_blocks():
+        pool.get_new_blocks(1)
+        if batch := pool.take_events():
+            assert all(isinstance(e, BlockRemoved) for e in batch)
+            removed.append([key for e in batch for key in e.block_hashes])
+    assert removed == [[last] * 3, [first]]
 
 
 def test_partial_snapshot_event_describes_the_checkpoint_prefix():
