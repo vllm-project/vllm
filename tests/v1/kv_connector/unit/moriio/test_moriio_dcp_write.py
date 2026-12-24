@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MoRIIO WRITE into a decode instance with decode context parallelism (DCP)."""
 
+import contextlib
 import queue
 import threading
 from collections import OrderedDict
@@ -12,7 +13,10 @@ import msgspec
 import pytest
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.v1.moriio import moriio_engine
+from vllm.distributed.kv_transfer.kv_connector.v1.moriio import (
+    moriio_connector,
+    moriio_engine,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
     HandshakeError,
@@ -658,6 +662,87 @@ def test_refused_write_handshake_fails_the_request_on_every_decode_rank(
     assert len(handshakes) == 4
     writer.mark_unconnected("t")
     assert not writer.is_unconnected("t")
+
+
+def test_fan_in_dropping_gqa_heads_is_refused_at_the_handshake(monkeypatch):
+    """Prefill TP4 -> decode TP2 of an MLA model whose drafter has 8 GQA KV
+    heads: one producer per decode rank writes, so half of the drafter's heads
+    would never arrive. The handshake refuses the decode, and the request's
+    first write tells it the transfer failed instead of the engine raising."""
+    peer = MoRIIOAgentMetadata(
+        engine_id="decode",
+        agent_metadata=b"",
+        kv_caches_base_addr=[],
+        num_blocks=NUM_BLOCKS,
+        block_len=0,
+        attn_backend_name="test",
+        tp_size=2,
+    )
+
+    @contextlib.contextmanager
+    def handshake_socket(_socket_type, _path):
+        frame = [b"", msgspec.msgpack.encode(peer)]
+        yield SimpleNamespace(send=lambda _m: None, recv_multipart=lambda: frame)
+
+    monkeypatch.setattr(moriio_connector, "zmq_ctx", handshake_socket)
+    worker = _handshake_worker(True, None)
+    del worker._moriio_handshake
+    handshake = worker._moriio_handshake
+    refusals = []
+
+    def recording_handshake(*args):
+        try:
+            return handshake(*args)
+        except Exception as e:
+            refusals.append(e)
+            raise
+
+    worker._moriio_handshake = recording_handshake  # type: ignore[method-assign]
+    worker.world_size = 4
+    worker.layer_to_spec["draft0"] = AttentionSpec(
+        block_size=BLOCK_SIZE, num_kv_heads=2, head_size=8, dtype=torch.uint8
+    )
+    worker._transfer_layer_names = set(worker.layer_to_spec)
+    worker.kv_caches = dict.fromkeys(worker.layer_to_spec)
+    worker.dcp_size, worker.cp_kv_cache_interleave_size = 1, 1
+    worker.block_size = BLOCK_SIZE
+    worker.sliding_window_reaches = []
+    wrapper = _wrapper()
+    sent = []
+
+    def send_notify(transfer_id, ip, port, message_type, message_fields=None):
+        sent.append((port, message_type))
+
+    wrapper.send_notify = send_notify  # type: ignore[method-assign]
+    worker.moriio_wrapper = wrapper
+    writer = worker._writer = make_moriio_writer(worker)
+    tasks = []
+
+    def write_blocks(req_id, meta, layer_name, kv_layer):
+        task = _write_task(layer_name, [5, 6], worker._write_tp_mapping(meta.tp_size))
+        task.dst_engine_id = meta.remote_engine_id
+        if writer.schedule_write(task):
+            tasks.append(task)
+
+    worker._write_blocks_for_req = write_blocks  # type: ignore[method-assign]
+    metadata = MoRIIOConnectorMetadata()
+    metadata.reqs_to_save["req"] = _req_meta("decode", tp_size=2)
+
+    for layer in worker.layer_to_spec:
+        worker.save_kv_layer(metadata, layer, kv_layer=None, attn_metadata=None)
+    worker._handshake_initiation_executor.shutdown()
+    (refusal,) = refusals
+    assert isinstance(refusal, HandshakeRefusedError)
+    assert "GQA layer draft0 of an MLA model has 8 KV heads" in str(refusal)
+    assert writer.is_unconnected("t")
+
+    wrapper.done_remote_allocate_req_dict["t"] = RemoteAllocInfo(
+        block_ids=[[7, 8]], decode_dp_rank=0
+    )
+    writer._execute_write_task(tasks[0])
+
+    assert sent == [(NOTIFY_PORT + get_port_offset(0, 0, 2), "write_failed")]
+    assert [ack.transfer_id for ack in wrapper.done_req_ids] == ["t"]
 
 
 def test_unconnected_fan_in_writer_tells_the_owning_rank_how_many_write():

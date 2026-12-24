@@ -123,6 +123,17 @@ def is_mla_cache_layer(
     return isinstance(spec, MLAAttentionSpec)
 
 
+def is_tp_replicated_layer(
+    layer_to_spec: Mapping[str, KVCacheSpec], layer_name: str
+) -> bool:
+    """Whether every TP rank holds the whole cache of a layer: an MLA latent,
+    or a cache declaring one TP shard (e.g. a sparse indexer's tail ring)."""
+    spec = layer_to_spec[layer_name]
+    return is_mla_cache_layer(layer_to_spec, layer_name) or (
+        isinstance(spec, AttentionSpec) and spec.max_tp_shards == 1
+    )
+
+
 def _spec_dim_matches(value: int, expected: int | None) -> bool:
     return expected is None or value == expected
 

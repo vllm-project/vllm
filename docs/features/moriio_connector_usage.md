@@ -185,7 +185,8 @@ In WRITE mode, the prefill and decode instances can use different tensor-paralle
 
 - With a larger decode TP size, MLA latents and replicated KV heads are copied to every decode rank that needs them, while split KV heads and Mamba/KDA state are sliced so that each decode rank receives its own part.
 - With a larger prefill TP size, the prefill ranks feeding a decode rank write their parts side by side into its blocks. Identical copies (MLA latents, replicated KV heads) are written once.
-- GQA layers of an MLA model (e.g. a GQA drafter) are sliced by head like in any GQA model. With a larger prefill TP size, such a layer must not have more KV heads than the decode TP size; otherwise the write fails with an error naming the layer.
+- Caches that every TP rank holds whole (MLA latents, and attention caches whose KV cache spec declares `max_tp_shards=1`, such as sparse indexer rings) are copied whole like MLA latents.
+- GQA layers of an MLA model (e.g. a GQA drafter) are sliced by head like in any GQA model. With a larger prefill TP size, such a layer must not have more KV heads than the decode TP size; otherwise the handshake refuses the decode instance, naming the layer, and its requests fail.
 
 The number of KV heads must be a multiple or a divisor of each TP size. Blocks are copied as units, so both instances must use the same number of tokens per attention block. Hybrid models size attention blocks to the per-rank recurrent state; with MLA attention (e.g. Kimi-Linear) that size changes with the TP size, so pass the same `--block-size`, at least the larger of the two automatic sizes, to both instances. Mismatched block sizes fail with an error naming the layer. Both instances must advertise their KV head and recurrent-state layouts in the MoRIIO handshake, so they must run a vLLM version with this support; otherwise a transfer between different TP sizes fails with an error naming the layer.
 

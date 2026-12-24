@@ -77,7 +77,8 @@ NVFP4_HEAD_SIZE = 32
 @dataclass(frozen=True, slots=True)
 class Layer:
     name: str
-    kind: str  # "full", "swa", "mla", "nvfp4", "nvfp4_by_head" or "mamba"
+    # "full", "swa", "mla", "replicated", "nvfp4", "nvfp4_by_head" or "mamba"
+    kind: str
     group: str  # transfer group the layer's blocks come from
     # KV heads of this layer when they differ from the model-wide count.
     heads: int | None = None
@@ -137,6 +138,17 @@ MODELS = {
         4,
         [Layer("attn0", "full", "full"), Layer("indexer0", "mla", "full")],
     ),
+    # GLM-5-Next: a sparse indexer's tail ring next to the MLA latents, a
+    # plain attention cache with two head slots that every TP rank holds whole.
+    "mla_tail": (
+        1,
+        [Layer("mla0", "mla", "full"), Layer("tail0", "replicated", "full")],
+    ),
+    # Step5 / Qwen4-Exp: such a ring in a GQA model.
+    "gqa_tail": (
+        4,
+        [Layer("attn0", "full", "full"), Layer("tail0", "replicated", "full")],
+    ),
     # MiniMax-M3 on ROCm with --kv-cache-dtype nvfp4.
     "nvfp4": (4, [Layer("attn0", "nvfp4", "full")]),
     # The same page laid out by KV head, as MiniMax-M3's MSA backend does.
@@ -189,6 +201,16 @@ def _spec(layer: Layer, num_heads: int, tp_size: int):
         return MLAAttentionSpec(
             block_size=BLOCK_SIZE, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
         )
+    if layer.kind == "replicated":
+        return AttentionSpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=2,
+            head_size=4,
+            head_size_v=0,
+            dtype=torch.bfloat16,
+            max_tp_shards=1,
+            dcp_sharded=False,
+        )
     if layer.kind.startswith("nvfp4"):
         spec = MiniMaxM3SparseRocmNvfp4Backend.customize_spec(
             AttentionSpec(
@@ -222,9 +244,7 @@ def _global_state(layers: list[Layer], heads: int) -> dict[str, torch.Tensor]:
             n = (2 * KEY_DIM + V_HEADS * V_DIM) * CONV_ROWS + V_HEADS * V_DIM * K_DIM
             shape: tuple[int, ...] = (NUM_BLOCKS, n)
         else:
-            spec = _spec(
-                layer, 1 if layer.kind == "mla" else _layer_heads(layer, heads), 1
-            )
+            spec = _spec(layer, _layer_heads(layer, heads), 1)
             shape = (
                 NUM_BLOCKS,
                 spec.num_heads,
@@ -315,7 +335,7 @@ def _build_rank(model, tp_rank, tp_size, layout, hma, state, is_producer) -> Ran
             if is_producer:
                 held = (
                     slice(None)
-                    if layer.kind == "mla"
+                    if layer.kind in ("mla", "replicated")
                     else _rank_heads(tp_rank, tp_size, _layer_heads(layer, heads))
                 )
                 cache.copy_(_shard(layer, state[layer.name], held))
@@ -478,7 +498,7 @@ def _expected(
         return expected
     held = (
         slice(None)
-        if layer.kind == "mla"
+        if layer.kind in ("mla", "replicated")
         else _rank_heads(tp_rank, tp_size, _layer_heads(layer, heads))
     )
     for src, dst in pairs:
@@ -495,7 +515,8 @@ SCENARIOS = [
     for hma in (True, False)
     # Recurrent state needs the hybrid KV cache manager.
     if hma or "hybrid" not in model
-    # Refused, see test_mla_model_with_gqa_layers_refuses_fan_in.
+    # Refused at the handshake, see
+    # test_fan_in_dropping_gqa_heads_is_refused_at_the_handshake.
     if model != "mla_gqa_draft" or producer_tp <= consumer_tp
 ] + [
     # More ranks than some layers have heads: those layers replicate.
@@ -506,6 +527,8 @@ SCENARIOS = [
         "draft_from_zero",
         "gqa_indexer",
         "mla_gqa_draft",
+        "mla_tail",
+        "gqa_tail",
     )
     for producer_tp, consumer_tp in [(4, 8), (8, 4)]
     for hma in (True, False)
@@ -570,21 +593,6 @@ def test_replicated_indexer_cache_is_copied_whole(producer_tp, consumer_tp):
         assert {t.tp_rank for t in writing} == set(
             worker._write_tp_mapping(consumer_tp).target_tp_ranks
         )
-
-
-@pytest.mark.parametrize(("producer_tp", "consumer_tp"), [(2, 1), (4, 2)])
-def test_mla_model_with_gqa_layers_refuses_fan_in(producer_tp, consumer_tp):
-    """Under the MLA mapping one producer per decode rank writes, so the
-    others' heads of a GQA drafter layer would never arrive. With no more
-    heads than decode ranks the producers hold the same heads: see the (8, 4)
-    scenario."""
-    heads, layers = MODELS["mla_gqa_draft"]
-    state = _global_state(layers, heads)
-    worker = _build_rank(
-        "mla_gqa_draft", 1, producer_tp, KVCacheLayout.LBHNC, True, state, True
-    ).worker
-    with pytest.raises(ValueError, match="cannot fan in"):
-        worker._write_tp_mapping(consumer_tp)
 
 
 def _check_write(monkeypatch, model, producer_tp, consumer_tp, hma, layouts):
@@ -679,15 +687,19 @@ def test_hybrid_write_into_dcp_splits_mla_tokens_but_not_the_state(
     """Prefill without DCP -> decode TP2 x DCP2 of an MLA + KDA model with an
     MLA DSpark draft in its own group, as Kimi-K3: each decode rank receives
     the MLA tokens of its DCP rank, target and draft, and the whole recurrent
-    state of its TP heads, and completes once each of its writers is done."""
+    state of its TP heads, and completes once each of its writers is done.
+    A GQA draft that the decode runs without DCP lands as whole blocks."""
     monkeypatch.setattr(
         ssm_conv_transfer_utils, "is_conv_state_dim_first", lambda: True
     )
     monkeypatch.setattr(moriio_engine, "get_role", lambda: ROLE.CONSUMER)
     draft = Layer("draft0", "mla", "draft")
-    monkeypatch.setitem(MODELS, "k3", (1, [*MODELS["mla_hybrid"][1], draft]))
+    gqa_draft = Layer("gqa_draft0", "full", "gqa_draft", draft=True)
+    monkeypatch.setitem(MODELS, "k3", (1, [*MODELS["mla_hybrid"][1], draft, gqa_draft]))
     monkeypatch.setitem(PREFILL_BLOCKS, "draft", [0, 5])
     monkeypatch.setitem(DECODE_BLOCKS, "draft", [4, 1])
+    monkeypatch.setitem(PREFILL_BLOCKS, "gqa_draft", [3, 0])
+    monkeypatch.setitem(DECODE_BLOCKS, "gqa_draft", [1, 5])
     heads, layers = MODELS["k3"]
     state = _global_state(layers, heads)
     groups = _groups("k3", True)
@@ -705,8 +717,6 @@ def test_hybrid_write_into_dcp_splits_mla_tokens_but_not_the_state(
         )
         producer.worker.dcp_size = 1
         producer.worker.model_config.get_head_size = lambda: 8  # type: ignore[method-assign]
-        old_peer = SimpleNamespace(dcp_replicated_layers=[])
-        assert producer.worker._non_mla_dcp_layer(old_peer) is None
         _connect(
             producer,
             consumers,
@@ -714,6 +724,7 @@ def test_hybrid_write_into_dcp_splits_mla_tokens_but_not_the_state(
             monkeypatch,
             dcp_size=2,
             cp_kv_cache_interleave_size=interleave,
+            dcp_replicated_layers=[gqa_draft.name],
         )
         info = RemoteAllocInfo(block_ids=[DECODE_BLOCKS[g] for g in groups])
         producer.wrapper.done_remote_allocate_req_dict["t"] = info
@@ -745,6 +756,9 @@ def test_hybrid_write_into_dcp_splits_mla_tokens_but_not_the_state(
     for d, consumer in enumerate(consumers):
         kda = consumer.caches["kda0"].view(NUM_BLOCKS, -1)
         assert torch.equal(kda, _expected(layers[1], "mamba", state, heads, d, 2, kda))
+        gqa = consumer.caches[gqa_draft.name]
+        expected = _expected(gqa_draft, "gqa_draft", state, heads, d, 2, gqa)
+        assert torch.equal(gqa, expected), d
         for name, group in (("mla0", "full"), ("draft0", "draft")):
             mla = torch.zeros_like(consumer.caches[name])
             for token in range(len(PREFILL_BLOCKS[group]) * BLOCK_SIZE):

@@ -176,6 +176,7 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
         spec = AttentionSpec(
             block_size=ring,
             num_kv_heads=2,
+            max_tp_shards=1,
             head_size=self.head_dim,
             head_size_v=0,
             dtype=torch.bfloat16,

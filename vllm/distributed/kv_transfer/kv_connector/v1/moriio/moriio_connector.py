@@ -97,6 +97,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
     get_nvfp4_page_split,
     get_token_run_table,
     is_mla_cache_layer,
+    is_tp_replicated_layer,
     iter_layer_registration_regions,
     kda_conv_ssm,
     validate_transfer_block_ids,
@@ -2980,6 +2981,10 @@ class MoRIIOConnectorWorker:
                         self.sliding_window_reaches, metadata.sliding_window_reaches
                     )
                 self._validate_peer_strides(metadata)
+                # The request's TP size, which the write mapping uses.
+                self._validate_write_fan_in(
+                    remote_tp_size or metadata.tp_size or self.world_size
+                )
             except ValueError as e:
                 raise HandshakeRefusedError(
                     f"Cannot transfer KV with {expected_engine_id}: {e}"
@@ -3132,6 +3137,9 @@ class MoRIIOConnectorWorker:
 
     def _is_mla_cache_layer(self, layer_name: str) -> bool:
         return is_mla_cache_layer(self.layer_to_spec, layer_name)
+
+    def _is_tp_replicated_layer(self, layer_name: str) -> bool:
+        return is_tp_replicated_layer(self.layer_to_spec, layer_name)
 
     def _is_mamba_layer(self, layer_name: str) -> bool:
         """True for a hybrid/KDA layer backed by a packed state page."""
@@ -4436,8 +4444,9 @@ class MoRIIOConnectorWorker:
         return max(
             (
                 (name, self._layer_total_num_kv_heads(name))
-                for name in self.layer_to_spec
-                if not self._is_mamba_layer(name) and not self._is_mla_cache_layer(name)
+                for name in self._transfer_layer_names
+                if not self._is_mamba_layer(name)
+                and not self._is_tp_replicated_layer(name)
             ),
             key=lambda layer: layer[1],
             default=None,
@@ -4447,34 +4456,41 @@ class MoRIIOConnectorWorker:
         self, remote_tp_size: int | None, layer_name: str | None = None
     ) -> MoRIIOWriteTPMapping:
         """Decode ranks this prefill rank writes, and what each receives."""
-        # An MLA-style cache in a non-MLA model (e.g. MiniMax-M3's indexer
-        # keys) has no KV heads: it is identical on every TP rank, so it is
-        # copied whole like an MLA latent rather than sliced by head.
+        # A cache identical on every TP rank (an MLA latent, or a cache with
+        # one TP shard such as MiniMax-M3's indexer keys or a sparse indexer's
+        # tail ring) is copied whole rather than sliced by head.
         # Per layer when known: an MLA model's drafter can have GQA layers
         # (Kimi-K3.1's DSpark), whose heads split over TP like any GQA cache.
         is_mla = (
-            self.use_mla if layer_name is None else self._is_mla_cache_layer(layer_name)
+            self.use_mla
+            if layer_name is None
+            else self._is_tp_replicated_layer(layer_name)
         )
-        consumer_tp_size = remote_tp_size or self.world_size
-        if is_mla and consumer_tp_size < self.world_size:
-            # The MLA mapping has one producer per decode rank write. A GQA
-            # layer with more heads than decode ranks holds different heads
-            # on those producers, and the others' would be dropped.
-            name, num_heads = self._widest_gqa_layer_in_mla or ("", 0)
-            if num_heads > consumer_tp_size:
-                raise ValueError(
-                    f"MoRIIO WRITE cannot fan in TP {self.world_size} -> "
-                    f"{consumer_tp_size}: GQA layer {name} of an MLA model has "
-                    f"{num_heads} KV heads, more than the decode ranks"
-                )
         return compute_write_tp_mapping(
             self.tp_rank,
             self.world_size,
-            consumer_tp_size,
+            remote_tp_size or self.world_size,
             1 if is_mla else self._layer_total_num_kv_heads(layer_name),
             is_mla,
             self._has_mamba,
         )
+
+    def _validate_write_fan_in(self, peer_tp_size: int) -> None:
+        """The MLA mapping has one producer per decode rank write. A GQA
+        layer with more heads than decode ranks holds different heads on
+        those producers, and the others' would be dropped."""
+        if (
+            not (self.is_producer and self.mode == MoRIIOMode.WRITE)
+            or peer_tp_size >= self.world_size
+        ):
+            return
+        name, num_heads = self._widest_gqa_layer_in_mla or ("", 0)
+        if num_heads > peer_tp_size:
+            raise ValueError(
+                f"MoRIIO WRITE cannot fan in TP {self.world_size} -> "
+                f"{peer_tp_size}: GQA layer {name} of an MLA model has "
+                f"{num_heads} KV heads, more than the decode ranks"
+            )
 
     def _write_blocks_for_req(self, req_id: ReqId, meta: ReqMeta, layer_name, kv_layer):
         if meta.transfer_state is not None and meta.transfer_state.cancelled:
@@ -4614,7 +4630,7 @@ class MoRIIOConnectorWorker:
                 else self.world_size
             ),
             total_num_kv_heads=self._layer_total_num_kv_heads(layer_name),
-            is_mla=self._is_mla_cache_layer(layer_name),
+            is_mla=self._is_tp_replicated_layer(layer_name),
         )
         local, remote, sizes = compute_block_transfer_offsets(
             layer_name=layer_name,
@@ -4877,6 +4893,12 @@ class MoRIIOConnectorWorker:
                 "layout on both sides; the cache layout of this layer cannot "
                 "be sliced by head, or the peer runs an older vLLM"
             )
+        # The mapping counts a replicated cache as one head: move all its slots.
+        num_heads = (
+            local_layout.num_heads
+            if self._is_tp_replicated_layer(layer_name)
+            else target.num_heads
+        )
         offsets = compute_head_slice_offsets(
             local_layout,
             HeadLayout.from_wire(remote_wire),
@@ -4884,7 +4906,7 @@ class MoRIIOConnectorWorker:
             remote_block_ids,
             target.local_head,
             target.remote_head,
-            target.num_heads,
+            num_heads,
             merge_fn=lambda local, remote, sizes: self.merge_contiguous_blocks(
                 local, remote, sizes, assume_sorted=False
             ),

@@ -148,6 +148,7 @@ class Step5SparseSummaryCacheLayer(nn.Module, AttentionLayerBase):
         spec = AttentionSpec(
             block_size=block_size,
             num_kv_heads=1,
+            max_tp_shards=1,
             head_size=256,
             head_size_v=0,
             dtype=torch.uint8,
