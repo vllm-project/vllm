@@ -873,6 +873,15 @@ class KVConnectorBase_V1(ABC):
         """
         return ()
 
+    def take_unavailable_requests(self) -> set[str]:
+        """Take the requests whose async load the scheduler side gave up on.
+
+        The scheduler ends them with an error under any kv_load_failure_policy,
+        but keeps their blocks until `finished_recving`: the transfer may still
+        be writing them.
+        """
+        return set()
+
     def has_pending_block_frees(self) -> bool:
         """Whether pending transfers can release blocks instead of preemption."""
         return False

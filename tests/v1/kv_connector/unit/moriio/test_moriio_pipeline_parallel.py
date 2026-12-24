@@ -27,7 +27,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
     MoRIIOConnectorScheduler,
     MoRIIOConnectorWorker,
-    _WriteRecvTimerScheduler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
     MoRIIOWrapper,
@@ -47,13 +46,12 @@ HANDSHAKE_PORT = 6301
 def _moriio_config(pp_rank, pp_size, tp_rank, tp_size, dp_rank=0, dp_size=1):
     vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(
-            kv_role="kv_producer",
             kv_connector_extra_config={
                 "host_ip": "127.0.0.1",
                 "http_port": 8000,
                 "handshake_port": HANDSHAKE_PORT,
                 "notify_port": NOTIFY_PORT,
-            },
+            }
         ),
         parallel_config=SimpleNamespace(
             data_parallel_rank=dp_rank,
@@ -124,10 +122,10 @@ def _decode_scheduler(*, send: bool = False) -> _DecodeScheduler:
     scheduler.transfer_id_to_request_id = {}
     scheduler.request_id_to_transfer_id = {}
     scheduler._write_recvs_in_flight = {}
+    scheduler._write_recv_timeout = 540.0
     scheduler.paths = {}
     scheduler.notified = []
     scheduler.released = []
-    scheduler._write_recv_timer = _WriteRecvTimerScheduler(None)
     if not send:
         scheduler.send_notify_block = (  # type: ignore[method-assign]
             lambda **kwargs: scheduler.notified.append(kwargs)

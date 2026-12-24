@@ -285,25 +285,6 @@ def get_moriio_mode(kv_transfer_config: KVTransferConfig) -> MoRIIOMode:
         return MoRIIOMode.WRITE
 
 
-def get_write_recv_timeout(kv_transfer_config: KVTransferConfig) -> float | None:
-    """`write_recv_timeout` of a WRITE-mode consumer, or None when the timer is
-    off: it runs only on a pure consumer (a kv_both worker runs as a producer),
-    under kv_load_failure_policy="fail"."""
-    timeout = _positive_finite_timeout(
-        "kv_connector_extra_config.write_recv_timeout",
-        kv_transfer_config.kv_connector_extra_config.get(
-            "write_recv_timeout", MoRIIOConstants.DEFAULT_WRITE_RECV_TIMEOUT
-        ),
-    )
-    if (
-        get_moriio_mode(kv_transfer_config) != MoRIIOMode.WRITE
-        or kv_transfer_config.kv_role != "kv_consumer"
-        or kv_transfer_config.kv_load_failure_policy != "fail"
-    ):
-        return None
-    return timeout
-
-
 def get_port_offset(
     dp_rank: int,
     tp_rank: int,
@@ -415,8 +396,6 @@ class MoRIIOConfig:
     post_batch_size: int = -1
     num_workers: int = 1
     backend: str = "rdma"
-    # WRITE consumer receive timeout (sec); None while the timer is off.
-    write_recv_timeout: float | None = None
 
     def later_stage_notify_ports(self) -> list[int]:
         """Notify ports of this worker's counterparts in the later pipeline
@@ -448,8 +427,6 @@ class MoRIIOConfig:
         #                     READ release notification (sec).
         # recv_abort_timeout -> Timeout before an in-flight recv whose RDMA
         #                     completion never arrived is aborted (sec).
-        # write_recv_timeout -> Timeout before a WRITE-mode consumer request
-        #                     still waiting for write_done is failed (sec).
 
         # Knobs for RDMA transfers, ignored if on xgmi backend
         # qp_per_transfer  -> Number of RDMA Queue Pairs per KV transfer.
@@ -541,7 +518,6 @@ class MoRIIOConfig:
             transfer_timeout=transfer_timeout,
             defer_timeout=defer_timeout,
             recv_abort_timeout=recv_abort_timeout,
-            write_recv_timeout=get_write_recv_timeout(kv_transfer_config),
         )
 
 
@@ -589,6 +565,7 @@ class MoRIIOConstants:
     # is aborted, so the decode worker does not hang on it forever.
     # Overridable via kv_connector_extra_config["recv_abort_timeout"].
     DEFAULT_RECV_ABORT_TIMEOUT = 120.0
+    # How long a WRITE decode waits for write_done before it fails the request.
     # Overridable via kv_connector_extra_config["write_recv_timeout"].
     DEFAULT_WRITE_RECV_TIMEOUT = 540.0
 
@@ -686,8 +663,6 @@ class ReqMeta:
 @dataclass
 class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     blocks_to_zero: set[int]
-    # The write_recv_timeout releases this worker put in finished_sending.
-    write_recv_released: set[ReqId] = field(default_factory=set)
     # WRITE producer: transfers whose decode blocks arrived, or that the decode
     # released without allocating (prefill_admission="after_decode_alloc").
     allocated_transfer_ids: set[TransferId] = field(default_factory=set)
@@ -698,7 +673,6 @@ class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
         assert isinstance(other, MoRIIOConnectorWorkerMetadata)
         return MoRIIOConnectorWorkerMetadata(
             self.blocks_to_zero | other.blocks_to_zero,
-            self.write_recv_released | other.write_recv_released,
             self.allocated_transfer_ids | other.allocated_transfer_ids,
         )
 
@@ -710,7 +684,6 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
         self.reqs_to_abort: dict[ReqId, ReqMeta] = {}
         self.reqs_to_send: dict[ReqId, float] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
-        self.write_recv_timed_out_req_ids: set[ReqId] = set()
         self.order_reads_after_compute_stream = False
         self.unzeroed_read_block_ids: set[int] = set()
 
