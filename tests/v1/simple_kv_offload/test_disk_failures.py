@@ -9,6 +9,7 @@ item; the worker turns the record into `invalid_block_ids` (loads) or a dropped
 transfer (stores).
 """
 
+import contextlib
 import queue
 from types import SimpleNamespace
 
@@ -137,3 +138,134 @@ def test_a_failed_slot_still_synchronises_queued_dma(monkeypatch):
     # The failure is the caller's to classify; the backend itself recorded
     # nothing, so a slot raise is never mistaken for a landed copy.
     assert backend.take_load_failures() == set()
+
+
+def test_a_raising_drain_still_synchronises_before_reporting(monkeypatch, no_device):
+    backend = make_backend()
+    backend._load_params = object()
+    backend._num_buffer_slots = 2
+    backend._total_block_bytes = 16
+
+    order: list[str] = []
+
+    class LoggingSet(set):
+        def update(self, *others):
+            order.append("report")
+            return super().update(*others)
+
+    class RaisingSync(_Event):
+        def synchronize(self):
+            order.append("event_sync")
+            raise RuntimeError("event synchronise failed")
+
+    class LoggingStream(_Stream):
+        def synchronize(self):
+            order.append("stream_sync")
+
+    backend._failures = SimpleNamespace(
+        lock=contextlib.nullcontext(),
+        loads=LoggingSet(),
+        load_events=LoggingSet(),
+    )
+    monkeypatch.setattr(db, "torch", SimpleNamespace(Event=RaisingSync))
+    monkeypatch.setattr(
+        db, "copy_blocks", lambda src, dst, params: order.append("copy")
+    )
+    monkeypatch.setattr(
+        backend, "_readv_slot", lambda buf_slot, offset: order.append("readv")
+    )
+
+    events: list[tuple[int, object]] = []
+    # Three blocks over two slots, so the third iteration drains slot 0 while
+    # slot 1 DMA is still in flight. The drain raising is outside _do_load's
+    # own cleanup, so only the loop can drain before reporting.
+    backend._load_queue.put(([0, 1, 2], [10, 11, 12], 7, events, None))
+    backend._load_queue.put(None)
+    backend._load_loop("cpu", LoggingStream())
+
+    assert order == [
+        "readv",
+        "copy",
+        "readv",
+        "copy",
+        "event_sync",
+        "stream_sync",
+        "report",
+    ]
+    assert order.index("stream_sync") < order.index("report")
+    assert backend.take_load_failures() == {10, 11, 12}
+    assert backend.take_failed_load_events() == {7}
+
+
+def test_a_raising_record_on_a_disk_load_synchronises_before_reporting(
+    monkeypatch, no_device
+):
+    backend = make_backend()
+    backend._load_params = object()
+    backend._num_buffer_slots = 1
+    backend._total_block_bytes = 16
+
+    order: list[str] = []
+
+    class LoggingSet(set):
+        def update(self, *others):
+            order.append("report")
+            return super().update(*others)
+
+    class FailingRecord(_Event):
+        def record(self, stream):
+            order.append("record")
+            raise RuntimeError("record failed")
+
+    class LoggingStream(_Stream):
+        def synchronize(self):
+            order.append("sync")
+
+    backend._failures = SimpleNamespace(
+        lock=contextlib.nullcontext(),
+        loads=LoggingSet(),
+        load_events=LoggingSet(),
+    )
+    monkeypatch.setattr(db, "torch", SimpleNamespace(Event=FailingRecord))
+    monkeypatch.setattr(
+        db, "copy_blocks", lambda src, dst, params: order.append("copy")
+    )
+    monkeypatch.setattr(
+        backend, "_readv_slot", lambda buf_slot, offset: order.append("readv")
+    )
+
+    events: list[tuple[int, object]] = []
+    backend._load_queue.put(([0], [7], 3, events, None))
+    backend._load_queue.put(None)
+    backend._load_loop("cpu", LoggingStream())
+
+    # _do_load drains on the way out and the loop drains again as the last
+    # resort, so two syncs land before the report.
+    assert order == ["readv", "copy", "record", "sync", "sync", "report"]
+    assert [idx for idx, _ in events] == [3]
+
+
+def test_a_raising_event_constructor_still_completes_the_item(monkeypatch, no_device):
+    backend = make_backend()
+    copied: list[int] = []
+
+    def no_event():
+        raise RuntimeError("no event")
+
+    monkeypatch.setattr(db, "torch", SimpleNamespace(Event=no_event))
+    monkeypatch.setattr(
+        backend, "_do_load", lambda src, dst, stream: copied.extend(dst)
+    )
+
+    events: list[tuple[int, db._CompletedEvent]] = []
+    backend._load_queue.put(([0], [7], 3, events, None))
+    backend._load_queue.put(([0], [9], 4, events, None))
+    backend._load_queue.put(None)
+    backend._load_loop("cpu", _Stream())
+
+    # The thread outlived the raise, so neither waiter is left hanging.
+    assert [idx for idx, _ in events] == [3, 4]
+    assert all(event.query() for _, event in events)
+    # Nothing was copied, so the blocks are recomputed rather than resumed.
+    assert copied == []
+    assert backend.take_load_failures() == {7, 9}

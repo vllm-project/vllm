@@ -308,7 +308,7 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         return results
 
     def get_block_ids_with_load_errors(self) -> set[int]:
-        """Return GPU blocks whose load copy failed, for the engine to reread."""
+        """Report no block ids: a failed load travels as failed_recving."""
         if self.worker_handler is not None:
             return self.worker_handler.get_block_ids_with_load_errors()
         return set()
