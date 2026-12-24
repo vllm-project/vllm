@@ -12436,9 +12436,15 @@ def test_chunk_keys_iter_range_matches_slice():
 
     hashes = [bytes([i]) * 32 for i in range(10)]
     keys = _ChunkKeys(hashes, group_idx=3, stride=2)
-    assert list(keys.iter_range(1, 4)) == list(keys[1:4])
-    assert list(keys.iter_range(0, 5)) == list(keys[0:5])
-    assert list(keys[1:5].iter_range(1, 3)) == list(keys[1:5][1:3])
+    expected = [make_offload_key(hashes[i], 3) for i in (3, 5, 7)]
+    assert list(keys.iter_range(1, 4)) == expected
+    assert list(keys[1:4]) == expected
+    assert list(keys.iter_range(0, 5)) == [
+        make_offload_key(hashes[i], 3) for i in (1, 3, 5, 7, 9)
+    ]
+    assert list(keys[1:5].iter_range(1, 3)) == [
+        make_offload_key(hashes[i], 3) for i in (5, 7)
+    ]
 
 
 def test_scheduler_misses_cpu_fast_paths():
@@ -12581,7 +12587,16 @@ def test_scheduler_misses_cpu_fast_paths():
     scheduler._set_load_sources(req_status, {})
     assert set(scheduler._live_plan_req_ids(output)) == {"req-sched"}
 
-    # 6. Read-only mode skips _update_req_states without populating block_ids.
+    # 6. Read-only mode skips _update_req_states even when req-1 is scheduled
+    #    with nonempty block IDs, whereas read-write mode records them.
+    scheduler._running_freed_groups = ()
+    scheduler._groups_sharing_offload_pool = set()
+    output.scheduled_cached_reqs.req_ids = ["req-1"]
+    output.scheduled_cached_reqs.new_block_ids = [([1, 2],)]
     scheduler._update_req_states(output)
     assert req_status.group_states[0].block_ids == []
     assert scheduler._current_batch_write_candidate_block_ids == set()
+
+    scheduler.access_mode = OffloadAccessMode.READWRITE
+    scheduler._update_req_states(output)
+    assert req_status.group_states[0].block_ids == [1, 2]
