@@ -898,6 +898,125 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
     assert sent_fetch_rounds() == [0]
 
 
+@pytest.mark.parametrize("submitted", [False, True])
+def test_shared_pd_promotion_keeps_originator_session_alive(manager_lock, submitted):
+    """A finished PD originator keeps its peer session and submit_load context
+    alive while a waiter without peer hints shares its queued or submitted
+    promotion, and finalizes once the fetch completes."""
+    from unittest.mock import patch
+
+    from tests.v1.kv_offload.tiering.p2p.test_sessions import (
+        FakeConnection,
+        FakeDataTransport,
+        _activate,
+    )
+    from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
+    from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
+        AbortFetchMsg,
+        FetchMsg,
+        TransferDoneMsg,
+    )
+
+    peer = "10.0.0.1:8000"
+    p2p_tier = _make_manager(manager_lock)
+    p2p_tier.locality = None
+    _attach_fake_transports(p2p_tier)
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=2, mmap_region=_mock_mmap_region(2)
+    )
+    tiering = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=primary,
+        secondary_tiers=[p2p_tier],
+        tier_poll_interval_s=0.0,
+    )
+    conn = FakeConnection(peer_id=peer)
+    session = P2PSession(
+        peer_id=peer,
+        local_id=p2p_tier._local_id,
+        transport=FakeDataTransport(),
+        local_block_len=4096,
+        local_hash_seed="0",
+        conn=conn,
+    )
+    _activate(session, conn, peer_id=peer)
+    p2p_tier._sessions[peer] = session
+
+    key = OffloadKey(b"shared-pd-block")
+    kv_params = _remote_prefiller_kv_params()
+    kv_req_id = kv_params["remote_prefiller"]["kv_request_id"]
+    originator = ReqContext(req_id="pd-originator", kv_transfer_params=kv_params)
+    waiter = ReqContext(req_id="waiter", kv_transfer_params=None)
+    tiering.on_new_request(originator)
+    tiering.on_new_request(waiter)
+
+    assert tiering.lookup(key, originator) is LookupResult.HIT_PENDING
+    assert tiering.commit_hits([key], [16], originator) is not None
+    if submitted:
+        tiering.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+            )
+        )
+    assert tiering.lookup(key, waiter) is LookupResult.HIT_PENDING
+    assert tiering.commit_hits([key], [16], waiter) is not None
+
+    with (
+        patch.object(
+            p2p_tier, "submit_load", wraps=p2p_tier.submit_load
+        ) as submit_load,
+        patch.object(
+            p2p_tier, "on_request_finished", wraps=p2p_tier.on_request_finished
+        ) as finish,
+    ):
+        tiering.on_request_finished(originator)
+        assert "pd-originator" in tiering._shared_sources
+        finish.assert_not_called()
+        assert not any(m[TYPE_KEY] == AbortFetchMsg.TYPE for m in conn._sent)
+
+        if not submitted:
+            tiering.on_schedule_end(
+                ScheduleEndContext(
+                    new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+                )
+            )
+            submit_load.assert_called_once()
+            submitted_job = submit_load.call_args.args[0]
+            assert submitted_job.req_context == originator
+            finish.assert_not_called()
+
+        fetches = [m for m in conn._sent if m[TYPE_KEY] == FetchMsg.TYPE]
+        assert len(fetches) == 1
+        assert fetches[0][FetchMsg.KV_REQUEST_ID] == kv_req_id
+        assert not any(m[TYPE_KEY] == AbortFetchMsg.TYPE for m in conn._sent)
+
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: kv_req_id,
+                TransferDoneMsg.SUCCESS: True,
+                TransferDoneMsg.ROUND_SEQ: fetches[0][FetchMsg.ROUND_SEQ],
+            }
+        )
+        tiering.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+            )
+        )
+        assert tiering.lookup(key, waiter) is LookupResult.HIT
+        assert "pd-originator" not in tiering._shared_sources
+        assert "pd-originator" not in tiering._req_state
+        assert "pd-originator" not in primary._request_accesses
+        assert "waiter" in primary._request_accesses
+        finish.assert_called_once_with(originator)
+
+    tiering.on_request_finished(waiter)
+    assert "waiter" not in primary._request_accesses
+    assert not tiering._inflight_promotion_keys
+    assert not tiering._jobs
+    tiering._metrics.assert_idle()
+
+
 def test_timed_out_load_holds_chunks_until_abort_ack(monkeypatch, manager_lock):
     """A timed-out P2P load fails at once but keeps its primary chunk out of
     the free pool: the peer may still be writing it. The AbortAck frees it."""
