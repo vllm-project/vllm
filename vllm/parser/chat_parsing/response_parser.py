@@ -47,7 +47,14 @@ def _schema_types(schema: Any) -> tuple[str, ...]:
 
 
 def _coerce(raw: str, types: tuple[str, ...]) -> Any:
+    string_seen = False
     for type_name in types:
+        if type_name == "string":
+            string_seen = True
+            continue
+        if string_seen and type_name not in ("object", "array"):
+            # `string` keeps text over scalar casts; object/array still decode JSON.
+            continue
         try:
             if type_name == "integer":
                 try:
