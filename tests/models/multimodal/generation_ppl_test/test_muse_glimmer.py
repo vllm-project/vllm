@@ -11,6 +11,10 @@ from .ppl_utils import vqa_ppl_test
 # hf_ppl is the Transformers run on the same inputs. The chat template already
 # starts with <|begin_of_text|>, so that run must not add a second one.
 # ~56 GiB of bf16 weights must fit in the harness's 0.7 memory budget.
+# Left to itself the template puts today's date in the prompt, which moves the
+# scores; pin it to the day hf_ppl was measured on.
+CHAT_TEMPLATE_KWARGS = {"current_date": "2026-12-22"}
+
 MODELS = [
     pytest.param(
         GenerateModelInfo(
@@ -47,5 +51,6 @@ def test_ppl(
         hf_runner,
         vllm_runner,
         model_info,
+        chat_template_kwargs=CHAT_TEMPLATE_KWARGS,
         vllm_extra_kwargs={"mm_device_do_normalize": mm_device_do_normalize},
     )

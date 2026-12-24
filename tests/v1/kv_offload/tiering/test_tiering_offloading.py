@@ -1294,11 +1294,15 @@ class TestTieringOffloadingManager:
         # Lookup only discovers.
         assert not self.manager._pending_load_submissions
 
-        assert self.manager.commit_hits(keys, positions_for(keys), _CTX) is None
+        with patch.object(
+            self.secondary_tier1, "lookup", wraps=self.secondary_tier1.lookup
+        ) as lookup:
+            assert self.manager.commit_hits(keys, positions_for(keys), _CTX) is None
+            lookup.assert_not_called()
         assert not self.manager._pending_load_submissions
+        fitting = keys[:5] + keys[:1]
         assert (
-            self.manager.commit_hits(keys[:5], positions_for(keys)[:5], _CTX)
-            is not None
+            self.manager.commit_hits(fitting, positions_for(fitting), _CTX) is not None
         )
 
         self._simulate_on_schedule_end()
