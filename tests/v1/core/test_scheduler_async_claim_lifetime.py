@@ -891,3 +891,109 @@ def test_quarantine_clears_the_deferral_epoch_timestamp():
     assert r1.request_id not in scheduler._req_pending_async_reports
     assert r1.request_id not in scheduler._req_async_report_deferrals
     assert r1.request_id not in scheduler._req_async_report_deferred_since
+
+
+class _ManagerApiOnly:
+    """A KVCacheManager facade that fails on the private ``block_pool``.
+
+    The scheduler owns a manager, not the pool behind it. Releasing parked
+    async-claim blocks must go through the manager's public API (the same
+    interface the Rust-backed manager exposes), not through its internals.
+    """
+
+    def __init__(self, manager) -> None:
+        self._manager = manager
+        self.free_block_calls: list[list[int]] = []
+
+    def free_blocks(self, blocks):
+        blocks = list(blocks)
+        self.free_block_calls.append([block.block_id for block in blocks])
+        return self._manager.free_blocks(blocks)
+
+    def __getattr__(self, name: str):
+        if name == "block_pool":
+            raise AssertionError(
+                "scheduler reached directly into KVCacheManager.block_pool"
+            )
+        return getattr(self._manager, name)
+
+
+def test_parked_claim_release_uses_only_the_manager_api():
+    scheduler = make_scheduler(kv_load_failure_policy="repair")
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    free0 = scheduler.kv_cache_manager.get_num_free_blocks()
+    admit_loads(scheduler, [r1])
+    scheduler.kv_cache_manager = _ManagerApiOnly(scheduler.kv_cache_manager)
+
+    claim = expire(scheduler, r1)
+    assert scheduler.kv_cache_manager.free_block_calls == []
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == free0 - PROMPT // BS
+    assert table(scheduler, r1) == set()
+
+    parked = scheduler._parked_async_claims[r1.request_id].blocks
+    parked_order = [block.block_id for block in parked]
+    retry = scheduler.schedule()
+    scheduler.update_from_output(retry, create_model_runner_output([r1], use_eos=False))
+    recomputed = table(scheduler, r1)
+    assert recomputed.isdisjoint(claim)
+
+    late_record(scheduler, r1)
+
+    assert r1.status == RequestStatus.RUNNING
+    assert recomputed <= table(scheduler, r1)
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == free0 - len(
+        table(scheduler, r1)
+    )
+    assert scheduler.kv_cache_manager.free_block_calls == [list(reversed(parked_order))]
+    assert not scheduler._parked_async_claims
+
+
+def test_released_partial_claim_uses_only_the_manager_api():
+    scheduler = make_scheduler(kv_load_failure_policy="recompute")
+    r0 = create_request(
+        request_id=0, num_tokens=1536, common_prefix_len=1536, max_tokens=1
+    )
+    hit_connector(scheduler, [])
+    scheduler.add_request(r0)
+    step_output(scheduler)  # r0's prefill is published to the prefix cache
+
+    r1 = create_request(request_id=1, num_tokens=3088, common_prefix_len=1536)
+    hit_connector(scheduler, [(r1, 1536)])
+    scheduler.add_request(r1)
+    step_output(scheduler)  # 1536 local + 1536 external tokens
+    assert r1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    generation = scheduler._req_transfer_generation[r1.request_id]
+
+    scheduler.kv_cache_manager = _ManagerApiOnly(scheduler.kv_cache_manager)
+    step_output(
+        scheduler,
+        aggregated(
+            rank_output(load_attestations=[non_terminal(r1, generation, 0, failed=1)]),
+            rank_output(),
+        ).kv_connector_output,
+    )
+
+    assert len(scheduler._parked_async_claims) == 1
+    assert scheduler._parked_async_claims[r1.request_id].permanent
+
+
+def test_parking_a_re_admitted_request_keeps_the_first_claim():
+    scheduler = make_scheduler(kv_load_failure_policy="repair")
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    admit_loads(scheduler, [r1])
+    claim = expire(scheduler, r1)
+    retry = scheduler.schedule()
+    scheduler.update_from_output(retry, create_model_runner_output([r1], use_eos=False))
+    recomputed = table(scheduler, r1)
+    assert recomputed.isdisjoint(claim)
+
+    scheduler.kv_cache_manager = _ManagerApiOnly(scheduler.kv_cache_manager)
+    free_before = scheduler.kv_cache_manager.get_num_free_blocks()
+    returned = scheduler._park_async_claim(r1)
+
+    assert {block.block_id for block in returned} == claim
+    parked = scheduler._parked_async_claims[r1.request_id].blocks
+    assert {block.block_id for block in parked} == claim
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == free_before + len(
+        recomputed
+    )

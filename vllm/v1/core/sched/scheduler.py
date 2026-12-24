@@ -5130,7 +5130,7 @@ class Scheduler(SchedulerInterface):
         if req_id in self._parked_async_claims:
             # Already parked: this table is not the claim the transport may
             # still write (the request was admitted again since).
-            self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
+            self.kv_cache_manager.free_blocks(reversed(blocks))
             return self._parked_async_claims[req_id].blocks
         start = end = None
         claim = self._req_transfer_claim.get(req_id)
@@ -5151,7 +5151,7 @@ class Scheduler(SchedulerInterface):
         parked = blocks[start:end]
         released = blocks[:start] + blocks[end:]
         if released:
-            self.kv_cache_manager.block_pool.free_blocks(reversed(released))
+            self.kv_cache_manager.free_blocks(reversed(released))
         if parked:
             self._parked_async_claims[req_id] = _ParkedClaim(
                 parked, self._req_transfer_generation.get(req_id), permanent
@@ -5192,7 +5192,7 @@ class Scheduler(SchedulerInterface):
             return True
         del self._parked_async_claims[req_id]
         # Free in reverse order so that the tail blocks are evicted first.
-        self.kv_cache_manager.block_pool.free_blocks(reversed(parked.blocks))
+        self.kv_cache_manager.free_blocks(reversed(parked.blocks))
         logger.info(
             "Released %d parked block(s) of req=%s: its transport reached a "
             "terminal record",
