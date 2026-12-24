@@ -23,6 +23,9 @@ from tests.v1.core.utils import (
 from tests.v1.kv_connector.unit import utils as pd_utils
 from vllm.config import KVTransferConfig
 from vllm.config.kv_transfer import KVRole
+from vllm.distributed.aux_output_connector.connector import (
+    InlineAuxOutputSchedulerConnector,
+)
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.sampling_params import SamplingParams
@@ -1223,6 +1226,29 @@ def _load_scheduler(
         ),
         **kwargs,
     )
+
+
+@pytest.mark.parametrize("mode", ["snapshot", "block"])
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("hit", [32, 40])
+def test_refused_load_keeps_the_local_hit(mode: str, is_async: bool, hit: int):
+    """The connector offers more than the local hit, but the auxiliary outputs of
+    the offer are missing. The request must resume from its local state, also if
+    that is inside a block, and not from the boundary below, which has none."""
+    scheduler = _load_scheduler(True, mode, prefix_match_unit=8)
+    request = partial(_request, hash_block_size=8)
+    _run(scheduler, request(list(range(hit + 2))))
+    scheduler.connector.get_num_new_matched_tokens = lambda *_: (32, is_async)
+    scheduler.aux_output_connector = InlineAuxOutputSchedulerConnector(
+        scheduler.kv_cache_manager, 1000
+    )
+    # It needs no auxiliary outputs for the part that it hits locally.
+    fork = request([*range(hit), *range(500, 540)], routed_experts_prompt_start=hit)
+    scheduler.add_request(fork)
+    (new,) = scheduler.schedule().scheduled_new_reqs
+    assert new.num_computed_tokens == hit
+    states = scheduler.kv_cache_manager.get_blocks(fork.request_id).blocks[1]
+    assert not states[(hit - 1) // BS].is_null
 
 
 @pytest.mark.parametrize("layout,first_end", [("mamba", 112), ("mamba32", 96)])

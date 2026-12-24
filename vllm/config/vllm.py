@@ -1561,10 +1561,9 @@ class VllmConfig:
 
     def _verify_prefix_caching_mode(self) -> None:
         """Resolve connector and parallelism support before the layout is known."""
-        mode = self.cache_config.prefix_caching_mode
-        if mode == "block" or not self.cache_config.enable_prefix_caching:
+        cache = self.cache_config
+        if cache.prefix_caching_mode == "block" or not cache.enable_prefix_caching:
             return
-        unsupported = None
         transfer = self.kv_transfer_config
         if self.parallel_config.prefill_context_parallel_size > 1:
             unsupported = "prefill context parallelism"
@@ -1580,17 +1579,17 @@ class VllmConfig:
             ):
                 return
             unsupported = f"KV connectors ({transfer.kv_connector})"
-        if unsupported is not None:
-            if mode == "auto":
-                logger.info_once("Using block prefix caching for %s.", unsupported)
-                self.cache_config.prefix_caching_mode = "block"
-                return
+        else:
+            return
+        if cache.prefix_caching_mode == "snapshot":
             raise ValueError(
                 f"--prefix-caching-mode snapshot does not support {unsupported}; "
                 "use --prefix-caching-mode block. Supported setups: "
                 "https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/"
                 "#supported-setups"
             )
+        logger.info_once("Using block prefix caching for %s.", unsupported)
+        cache.prefix_caching_mode = "block"
 
     def _verify_sampling_replay_config(self) -> None:
         model_config = self.model_config

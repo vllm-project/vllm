@@ -1293,7 +1293,6 @@ def test_connector_finish_registers_partial_tail_before_cleanup():
         status=RequestStatus.FINISHED_STOPPED,
         num_computed_tokens=12,
         num_in_flight_tokens=0,
-        num_processed_tokens=12,
         num_prompt_tokens=12,
     )
 
