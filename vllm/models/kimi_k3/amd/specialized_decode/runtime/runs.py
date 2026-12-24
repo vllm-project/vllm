@@ -25,7 +25,7 @@ K2 launch a layer (``layers.WholeLayer``).
 """
 
 from dataclasses import fields, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
@@ -199,6 +199,17 @@ class _Ptr:
         return self.strides[i]
 
 
+class PendingFinal(NamedTuple):
+    """A single consumer must drain this adjacent layer's sentinel region."""
+
+    slot: int
+    consumer: "KdaRun"
+
+    def validate(self, consumer):
+        if self.consumer is not consumer or self.slot + 1 != consumer.layer.layer_idx:
+            raise RuntimeError("Kimi FINAL consumer changed after the producer ran")
+
+
 class KdaRun:
     """A run's first layer: the launch of all its layers. ``key`` its
     ``RunBuild``; ``layers`` the layers' own kernels (the separate launches: a
@@ -304,6 +315,11 @@ class KdaRun:
     def launch(self, step: "Step", positions, prefix_sum, block_residual, prefix_delta):
         owner, runner = self.owner, self.runner
         why = self.step_reason(prefix_sum, prefix_delta)
+        pending = isinstance(prefix_delta, PendingFinal)
+        if pending:
+            prefix_delta.validate(self)
+            if why or not self.key.handoff or owner.stub:
+                raise RuntimeError("Kimi FINAL cannot fall back after the producer ran")
         if why is not None:
             # every rank reads the same metadata: the same branch on all
             self.issued = False
@@ -327,7 +343,9 @@ class KdaRun:
         if self.first:
             runner.step_begin()
         out = torch.empty_like(prefix_sum)
-        rows = self.rows(step, prefix_sum, block_residual, prefix_delta, out)
+        rows = self.rows(
+            step, prefix_sum, block_residual, None if pending else prefix_delta, out
+        )
         if torch.cuda.is_current_stream_capturing():
             table = owner.tables.take()
             owner.tables.defer(table, rows)
@@ -492,6 +510,8 @@ def run_key(run, kernel: "WholeLayer", width: int, over: dict, bw: bool = False)
         opt=k2_opt(),
         **({"bw": 1} if bw else {}),
     )
+    if over.get("handoff") and (width != 8 or runner.num_spec != 7 or runner.dcp != 1):
+        over = dict(over, handoff=0)
     # built with the overrides (not ``replace``d after): the fields derived in
     # ``__post_init__`` (lean, dbt, waits, xpad, xbn, inproj) follow an
     # overridden ``opt`` / ``tokens``-dependent knob as the served build does
@@ -549,6 +569,60 @@ class Runs:
             str(self.heads[width][0].key),
             scope="process",
         )
+
+
+def _link_handoffs(by, heads, aux, cpu):
+    """Defer fused DSA K2's last reduce to the adjacent run's first K1."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import DsaM1Layer
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import (
+        _k2_key,
+        compile_build,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
+
+    built = {}
+    linked = []
+    for head in heads:
+        first = head.layer.layer_idx
+        if not head.key.handoff or first in aux:
+            continue
+        dsa = by.get(first - 1)
+        eligible = (
+            type(dsa) is DsaM1Layer
+            and dsa.width == dsa.q == 8
+            and dsa.runner.dcp == 1
+            and dsa.key is not None
+            and not dsa.key.standalone
+            and dsa.pre
+            and dsa.front is None
+            and len(dsa.chunks) == 1
+        )
+        if not tp_agree(eligible, cpu):
+            continue
+        key = _k2_key(dsa.layer, dsa.runner, 8, False, True, dsa.key, uv_bf16=True)
+        key = replace(key, reduce=False)
+        if key not in built:
+            ready = False
+            if (
+                key.dsa == 2
+                and key.experts
+                and k2.k2_sent(key)
+                and key.opt & k2.OPT_SENT_FINAL
+                and key.opt & k2.OPT_FIN_ONE
+            ):
+                try:
+                    compile_build(key)
+                    ready = True
+                except Exception as err:  # noqa: BLE001 - default to ordinary K2
+                    logger.warning(
+                        "Kimi FINAL build failed at layer %d (%s)", first - 1, err
+                    )
+            built[key] = ready
+        if tp_agree(built[key], cpu):
+            dsa.next_run = head
+            linked.append(first - 1)
+    logger.info("Kimi FINAL handoff from DSA layers %s", linked)
 
 
 def install(decode, kinds: dict[int, str]) -> Runs | None:
@@ -655,6 +729,8 @@ def install(decode, kinds: dict[int, str]) -> Runs | None:
         inrun = sum(len(h.layers) for h in heads)
         left = tuple(sorted(i for i, k in by.items() if isinstance(k, WholeLayer)))
         runs.heads[w] = heads
+        if over.get("handoff") and not stub and w == 8:
+            _link_handoffs(by, heads, aux, cpu)
         runs.stats[w] = (len(heads), inrun, len(ref), left)
     if not runs.heads:
         logger.info("%s: no run of 2 .. %d KDA layers; separate launches", OFF, limit)

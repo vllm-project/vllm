@@ -179,6 +179,7 @@ def _k2(
     dsa=None,
     dsa_in=None,
     front=None,
+    defer_final=False,
 ):
     """K2 from ``core`` (o_proj's input): ``prefix`` updated in place (written,
     when ``reset``), the MoE output returned. ``m1b_in``: ``mla_post``'s inputs,
@@ -209,6 +210,13 @@ def _k2(
         front is None,
         uv_bf16,
     )
+    if defer_final:
+        from dataclasses import replace
+
+        assert key.tokens == 8 and key.dsa == 2 and key.experts
+        assert k2.k2_sent(key) and key.opt & k2.OPT_SENT_FINAL
+        assert key.opt & k2.OPT_FIN_ONE
+        key = replace(key, reduce=False)
     sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE | k2.K2_OPT_EXPERIMENTAL
     logger.info_once(
         "Kimi-K3 specialized decode: K2 opt %d (VLLM_KIMI_SD_K2_OPT_BITS: %d of %d)",

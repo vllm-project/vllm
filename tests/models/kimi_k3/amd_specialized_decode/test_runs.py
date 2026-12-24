@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 from vllm.models.kimi_k3.amd.specialized_decode.runtime import (
     FFN,
@@ -27,7 +28,6 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import (
     run_groups,
     run_limit,
 )
-from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 
 def _k31_kinds():
@@ -311,6 +311,7 @@ def _install(monkeypatch, limit, fail=(), reasons=(), stub=False, aux=(), restar
     ``restart``: the run kernel takes a block-write layer as a run's first."""
     pytest.importorskip("flydsl")
     import vllm.distributed as distributed
+
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run as run_mod
     from vllm.models.kimi_k3.amd.specialized_decode.runtime import layers as layers_mod
 
@@ -440,3 +441,52 @@ def test_an_aux_hidden_state_ends_a_run(monkeypatch):
     assert isinstance(by[4], KdaRun) and isinstance(by[5], RunMember)
     assert not isinstance(by[6], KdaRun | RunMember)
     assert runs is not None and runs.stats[8][:2] == (4, 10)
+
+
+def test_dsa_final_handoff_requires_matching_consumer(monkeypatch, capturing):
+    """Auxiliary capture, an uncompiled partner or a stale slot blocks handoff."""
+    pytest.importorskip("flydsl")
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import dsa, layers
+
+    head, _, _ = _run(monkeypatch, [], layers=(4, 5, 6))
+    head.key.handoff = 1
+    prev = object.__new__(dsa.DsaM1Layer)
+    prev.layer = SimpleNamespace(layer_idx=3)
+    prev.runner = SimpleNamespace(dcp=1)
+    prev.q = prev.width = 8
+    prev.pre = True
+    prev.key = SimpleNamespace(standalone=False)
+    prev.chunks = [(0, 8, 3)]
+    prev.front = prev.next_run = None
+    key = k2.K2Build(tokens=8, nblocks=4, dsa=2)
+    monkeypatch.setattr(layers, "_k2_key", lambda *args, **kwargs: key)
+    compiled: list = []
+    monkeypatch.setattr(layers, "compile_build", compiled.append)
+    runs_mod._link_handoffs({3: prev}, [head], {4}, None)
+    assert prev.next_run is None and not compiled
+    runs_mod._link_handoffs({3: prev}, [head], set(), None)
+    assert (
+        id(prev.next_run) == id(head) and len(compiled) == 1 and not compiled[0].reduce
+    )
+
+    seen = []
+    monkeypatch.setattr(
+        dsa, "_k2", lambda *args, **kwargs: seen.append(kwargs["defer_final"])
+    )
+    prefix, blocks = torch.zeros(8, 4), torch.zeros(8, 2, 4)
+    head.key.state_len = 9
+    assert prev.post(None, prefix, blocks, None, None) is None and seen == [False]
+    head.key.state_len = 10
+    marker = prev.post(None, prefix, blocks, None, None)
+    assert seen == [False, True] and marker == runs_mod.PendingFinal(3, head)
+    rows = head.rows
+
+    def record(step, prefix, blocks, delta, out):
+        assert delta is None and out is not None
+        return rows(step, prefix, blocks, delta, out)
+
+    monkeypatch.setattr(head, "rows", record)
+    assert head.launch(None, None, prefix, blocks, marker)[2].shape == prefix.shape
+    with pytest.raises(RuntimeError, match="consumer changed"):
+        head.launch(None, None, prefix, blocks, runs_mod.PendingFinal(2, head))

@@ -49,6 +49,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import (
     _k2_key,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
+from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import PendingFinal
 
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
@@ -969,6 +970,7 @@ class DsaM1Layer(MlaOpsLayer):
         super().__init__(layer, runner, width)
         self.wrapper = layer.self_attn.mla_attn
         self.q = runner.num_spec + 1
+        self.next_run = None
         dcp = runner.dcp > 1
         # DCP8: vLLM's sparse attention on the rank's shard (no attention build)
         self.key = None if dcp else dsa_key(runner, width)
@@ -1217,6 +1219,8 @@ class DsaM1Layer(MlaOpsLayer):
             w_v_scale=None,
             gate=gate,
         )
+        if self.next_run is not None:
+            assert step.kernels.get(layer.layer_idx + 1) is self.next_run
         out = self.post(core, prefix_sum, block_residual, m1b_in, dsa_in)
         if (
             verify_on()
@@ -1232,10 +1236,17 @@ class DsaM1Layer(MlaOpsLayer):
 
     def post(self, core, prefix_sum, block_residual, m1b_in, dsa_in):
         """K2 from the prologue's query and top-k: the MoE output."""
-        return _k2(
+        pending = None
+        if self.next_run is not None:
+            edge = PendingFinal(self.layer.layer_idx, self.next_run)
+            if self.next_run.step_reason(prefix_sum, edge) is None:
+                pending = edge
+        out = _k2(
             self.layer, self.runner, core, prefix_sum, block_residual,
             m1b_in=m1b_in, dsa=self.key, dsa_in=dsa_in,
+            defer_final=pending is not None,
         )  # fmt: skip
+        return pending if pending is not None else out
 
     def unserved(self, step, positions, prefix_sum, block_residual, prefix_delta):
         """A step the DSA path does not serve: vLLM's attention ops, then K2."""

@@ -452,6 +452,8 @@ class RunBuild:
     gx: int = 1
     # 1: a row's ``skip_k1`` word is read (one LDS read and a branch a layer)
     ent: int = 0
+    # 1: a null first delta consumes the preceding DSA layer's FINAL.
+    handoff: int = 0
     # K2's load steps (the architect's ``layer.OPT_LEAN``, m2a.md "Round 2"; the
     # same words into the same registers and LDS words). Bits: 1 the down
     # task's scale codes of steps 0 and 1 from one load, 2 INTER and its scale
@@ -1145,6 +1147,12 @@ def build(key: RunBuild):
     assert k2.k2_sent(kk2) and (key.opt & k2.OPT_SENT_FINAL)
     assert s <= 8 or (key.opt & k2.OPT_FIN_ONE)
     assert key.late in (0, 1, 2)
+    assert not key.handoff or (
+        s == L == 8
+        and key.handoff == 1
+        and key.opt & k2.OPT_FIN_ONE
+        and not (key.ent or key.late or key.dbg or key.timeline)
+    )
     # a block-write row: every source's slice in LDS (no block re-read behind
     # its store), the MLP seam on preloaded words (``back.stage_slice_pre``)
     assert not key.bw or (
@@ -1269,6 +1277,7 @@ def build(key: RunBuild):
         f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}_ug{key.ugp}_fw{key.fw}_nw{key.nwp}_sd{key.std}_gx{key.gx}"
         + (f"_kf{key.kfast}" if key.kfast else "")
         + (f"_en{key.ent}" if key.ent else "")
+        + (f"_hf{key.handoff}" if key.handoff else "")
         + (f"_ln{lean_of(key)}" if lean_of(key) else "")
         + (f"_db{dbt_of(key)}" if dbt_of(key) else "")
         + (f"_xp{key.xpad}" if key.xpad else "")
@@ -1312,6 +1321,8 @@ def build(key: RunBuild):
         # the layer before (its FINAL regions): row li - 1 (li > 0)
         p0 = fx.max(li - 1, 0) * ROW_WORDS
         pslot = ent32(env, p0 + _AT["slot"] // 8)
+        if const_expr(key.handoff):
+            pslot = (li == 0).select(slot - 1, pslot)
         on = key.timeline
         tl0 = env["tls"] + li * TL_POINTS
         # (a wait record's constant words too: + the opaque zero)
@@ -1537,6 +1548,11 @@ def build(key: RunBuild):
         if const_expr(key.ent):
             if ent32(env, r0 + _AT["skip_k1"] // 8) == 0:
                 k1_body(c1, ch, cp, key, li)
+        elif const_expr(key.handoff):
+            # Keep K1. Its li > 0 path consumes the previous FINAL directly,
+            # including row zero when its delta pointer is null.
+            pending = ent64(env, r0 + _AT["delta"] // 8) == fx.Int64(0)
+            k1_body(c1, ch, cp, key, li + pending.select(fx.Int32(1), fx.Int32(0)))
         else:
             k1_body(c1, ch, cp, key, li)
         k2_body(k2_ctx(mb2, 128 + slot, RowArgs(env, r0, _K2_NAMES), tl0 + TL_K2), key)
