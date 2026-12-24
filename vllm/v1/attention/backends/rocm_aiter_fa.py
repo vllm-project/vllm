@@ -46,6 +46,7 @@ from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
+    KVHeadSlotLayout,
     is_quantized_kv_cache,
 )
 
@@ -1165,6 +1166,7 @@ class AiterFlashAttentionBackend(AttentionBackend):
         return replace(
             spec,
             num_head_slots=2,
+            head_slot_layout=KVHeadSlotLayout.SLOT_MAJOR,
             state_content_bytes=spec.num_kv_heads
             * spec.head_size
             * get_dtype_size(spec.dtype),
