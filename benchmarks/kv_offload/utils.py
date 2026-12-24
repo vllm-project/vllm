@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Utilities for running KV tiering benchmark scenarios."""
+"""Utilities for running KV offload serving benchmark scenarios."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from urllib.request import urlopen
 from prometheus_client.parser import text_string_to_metric_families
 
 if TYPE_CHECKING:
-    from benchmark_tiering import Scenario
+    from benchmark import Scenario
 
 
 VLLM_GRACEFUL_SHUTDOWN_TIMEOUT_S = 45.0
@@ -31,15 +31,27 @@ GUIDELLM_TIMEOUT_BUFFER_S = 240
 
 METRICS = [
     "request_throughput",
+    "output_token_throughput",
+    "itl_p95",
+    "avg_load_time_s",
+    "load_bytes",
     "request_latency_mean",
     "request_latency_p99",
-    "output_token_throughput",
     "total_token_throughput",
     "ttft_mean",
     "ttft_p50",
     "ttft_p95",
     "ttft_p99",
+    "itl_mean",
+    "itl_p50",
+    "itl_p99",
+    "load_count",
+    "load_time_s",
 ]
+
+LOAD_TIME_COUNTER = "vllm:kv_offload_load_time_total"
+LOAD_BYTES_COUNTER = "vllm:kv_offload_load_bytes_total"
+LOAD_SIZE_COUNT = "vllm:kv_offload_load_size_count"
 
 
 class _SignalHandlers:
@@ -213,6 +225,7 @@ class VLLMServer:
         port: int,
         log_path: Path,
         shm_engine_id: str | None = None,
+        pythonpath: Path | None = None,
     ) -> None:
         self.model = model
         self.block_size = block_size
@@ -222,6 +235,7 @@ class VLLMServer:
         self.port = port
         self.log_path = log_path
         self.shm_engine_id = shm_engine_id
+        self.pythonpath = pythonpath
         self.proc: subprocess.Popen | None = None
         self.signal_handlers = _SignalHandlers(self._handle_termination)
         self.graceful_shutdown_timeout_s = VLLM_GRACEFUL_SHUTDOWN_TIMEOUT_S
@@ -239,8 +253,17 @@ class VLLMServer:
     def start(self) -> None:
         env = dict(os.environ, PYTHONHASHSEED="0")
         env.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "30")
+        if self.pythonpath is not None:
+            existing = env.get("PYTHONPATH")
+            env["PYTHONPATH"] = (
+                str(self.pythonpath)
+                if not existing
+                else f"{self.pythonpath}{os.pathsep}{existing}"
+            )
         cmd = [
-            "vllm",
+            sys.executable,
+            "-m",
+            "vllm.entrypoints.cli.main",
             "serve",
             self.model,
             "--tensor-parallel-size",
@@ -465,13 +488,7 @@ class BenchDriver:
     def _scrape_counters(self) -> dict:
         with urlopen(f"http://127.0.0.1:{self.port}/metrics", timeout=5) as response:
             body = response.read().decode()
-        return {
-            (sample.name, tuple(sorted(sample.labels.items()))): sample.value
-            for family in text_string_to_metric_families(body)
-            if family.type == "counter"
-            for sample in family.samples
-            if sample.name == f"{family.name}_total"
-        }
+        return parse_metric_samples(body)
 
     @contextlib.contextmanager
     def capture_metrics(self):
@@ -499,6 +516,7 @@ class BenchDriver:
                         }
                         for (name, labels), value in sorted(after.items())
                     ]
+                    metrics.update(derive_offload_metrics(before, after))
 
 
 class GuideLLM(BenchDriver):
@@ -508,23 +526,22 @@ class GuideLLM(BenchDriver):
         self,
         port: int,
         max_seconds: int,
-        phases: dict[str, int],
-        turns: int,
         random_seed: int,
     ) -> None:
         super().__init__(port)
         self.max_seconds = max_seconds
-        self.phases = phases
-        self.turns = turns
         self.random_seed = random_seed
 
     def run(self, spec: Scenario, log_path: Path) -> tuple[str, dict, dict]:
-        prefix_count = max(4 * spec.concurrency, 256)
+        prefix_count = spec.prefix_count
+        if prefix_count is None:
+            assert spec.concurrency is not None
+            prefix_count = max(4 * spec.concurrency, 256)
         data = {
             "kind": "synthetic_text",
             "prompt_tokens": spec.isl_tokens,
-            "output_tokens": self.phases[spec.phase],
-            "turns": self.turns,
+            "output_tokens": spec.output_tokens,
+            "turns": spec.turns,
             "prefix_buckets": [
                 {
                     "bucket_weight": 100,
@@ -533,6 +550,12 @@ class GuideLLM(BenchDriver):
                 }
             ],
         }
+        if spec.profile == "constant":
+            assert spec.request_rate is not None
+            profile = f"kind=constant,rate={spec.request_rate}"
+        else:
+            assert spec.concurrency is not None
+            profile = f"kind=concurrent,streams={spec.concurrency}"
         cmd = [
             "guidellm",
             "run",
@@ -543,7 +566,7 @@ class GuideLLM(BenchDriver):
                 "request_format=/v1/completions"
             ),
             "--profile",
-            f"kind=concurrent,streams={spec.concurrency}",
+            profile,
             "--constraint",
             f"kind=max_duration,seconds={self.max_seconds}",
             "--seed",
@@ -572,7 +595,7 @@ class GuideLLM(BenchDriver):
                 raise
         if return_code != 0:
             raise subprocess.CalledProcessError(return_code, cmd)
-        result = self._parse_report(log_path.with_name("guidellm.json"))
+        result = parse_guidellm_report(log_path.with_name("guidellm.json"))
         status = self.status_from_request_totals(result["request_totals"])
         return status, result, metrics
 
@@ -584,45 +607,88 @@ class GuideLLM(BenchDriver):
             return "partial"
         return "ok"
 
-    def _parse_report(self, json_path: Path) -> dict:
-        """Extract aggregate metrics from the guidellm JSON report.
 
-        guidellm also records per-request stats under `requests`; those are
-        dropped after extraction to keep the report file small.
-        """
-        report = json.loads(json_path.read_text())
-        benchmark = report["benchmarks"][0]
-        metrics = benchmark["metrics"]
-        request_totals = metrics.get("request_totals")
-        if not isinstance(request_totals, dict) or any(
-            type(request_totals.get(key)) is not int or request_totals[key] < 0
-            for key in ("successful", "errored", "incomplete", "total")
-        ):
-            raise RuntimeError(f"Invalid GuideLLM request totals in {json_path}")
+def parse_metric_samples(body: str) -> dict:
+    """Parse Prometheus text into labeled counter and histogram samples."""
+    samples = {}
+    for family in text_string_to_metric_families(body):
+        for sample in family.samples:
+            if sample.name.endswith("_total") or sample.name.endswith(
+                ("_count", "_sum")
+            ):
+                samples[(sample.name, tuple(sorted(sample.labels.items())))] = (
+                    sample.value
+                )
+    return samples
 
-        def successful(field: str) -> dict:
-            return metrics.get(field, {}).get("successful") or {}
 
-        def percentile(field: str, p: str) -> float | None:
-            return successful(field).get("percentiles", {}).get(p)
+def _sum_metric(samples: dict, name: str) -> float:
+    return sum(
+        value for (sample_name, _), value in samples.items() if sample_name == name
+    )
 
-        result = {
-            "request_totals": request_totals,
-            "request_throughput": successful("requests_per_second").get("mean"),
-            "request_latency_mean": successful("request_latency").get("mean"),
-            "request_latency_p99": percentile("request_latency", "p99"),
-            "output_token_throughput": successful("output_tokens_per_second").get(
-                "mean"
-            ),
-            "total_token_throughput": successful("tokens_per_second").get("mean"),
-            "ttft_mean": successful("time_to_first_token_ms").get("mean"),
-            "ttft_p50": percentile("time_to_first_token_ms", "p50"),
-            "ttft_p95": percentile("time_to_first_token_ms", "p95"),
-            "ttft_p99": percentile("time_to_first_token_ms", "p99"),
-        }
-        benchmark.pop("requests", None)
-        json_path.write_text(json.dumps(report, indent=2))
-        return {k: v for k, v in result.items() if v is not None}
+
+def derive_offload_metrics(before: dict, after: dict) -> dict[str, float | None]:
+    """Average load time and bytes from counter/histogram deltas."""
+    load_time = _sum_metric(after, LOAD_TIME_COUNTER) - _sum_metric(
+        before, LOAD_TIME_COUNTER
+    )
+    load_bytes = _sum_metric(after, LOAD_BYTES_COUNTER) - _sum_metric(
+        before, LOAD_BYTES_COUNTER
+    )
+    load_count = _sum_metric(after, LOAD_SIZE_COUNT) - _sum_metric(
+        before, LOAD_SIZE_COUNT
+    )
+    avg_load_time = load_time / load_count if load_count else None
+    return {
+        "load_time_s": load_time,
+        "load_bytes": load_bytes,
+        "load_count": load_count,
+        "avg_load_time_s": avg_load_time,
+    }
+
+
+def parse_guidellm_report(json_path: Path) -> dict:
+    """Extract aggregate metrics from the guidellm JSON report.
+
+    guidellm also records per-request stats under `requests`; those are
+    dropped after extraction to keep the report file small.
+    """
+    report = json.loads(json_path.read_text())
+    benchmark = report["benchmarks"][0]
+    metrics = benchmark["metrics"]
+    request_totals = metrics.get("request_totals")
+    if not isinstance(request_totals, dict) or any(
+        type(request_totals.get(key)) is not int or request_totals[key] < 0
+        for key in ("successful", "errored", "incomplete", "total")
+    ):
+        raise RuntimeError(f"Invalid GuideLLM request totals in {json_path}")
+
+    def successful(field: str) -> dict:
+        return metrics.get(field, {}).get("successful") or {}
+
+    def percentile(field: str, p: str) -> float | None:
+        return successful(field).get("percentiles", {}).get(p)
+
+    result = {
+        "request_totals": request_totals,
+        "request_throughput": successful("requests_per_second").get("mean"),
+        "request_latency_mean": successful("request_latency").get("mean"),
+        "request_latency_p99": percentile("request_latency", "p99"),
+        "output_token_throughput": successful("output_tokens_per_second").get("mean"),
+        "total_token_throughput": successful("tokens_per_second").get("mean"),
+        "ttft_mean": successful("time_to_first_token_ms").get("mean"),
+        "ttft_p50": percentile("time_to_first_token_ms", "p50"),
+        "ttft_p95": percentile("time_to_first_token_ms", "p95"),
+        "ttft_p99": percentile("time_to_first_token_ms", "p99"),
+        "itl_mean": successful("inter_token_latency_ms").get("mean"),
+        "itl_p50": percentile("inter_token_latency_ms", "p50"),
+        "itl_p95": percentile("inter_token_latency_ms", "p95"),
+        "itl_p99": percentile("inter_token_latency_ms", "p99"),
+    }
+    benchmark.pop("requests", None)
+    json_path.write_text(json.dumps(report, indent=2))
+    return {k: v for k, v in result.items() if v is not None}
 
 
 def compare(
@@ -673,9 +739,14 @@ def compare(
                 change = f"{delta:+.2f}%"
             display_a = "None" if baseline is None else f"{baseline:.2f}"
             display_b = "None" if candidate is None else f"{candidate:.2f}"
+            source = (
+                "vLLM"
+                if metric
+                in {"avg_load_time_s", "load_bytes", "load_count", "load_time_s"}
+                else "GuideLLM"
+            )
             print(
-                f"{'GuideLLM':<8}  "
-                f"{display_a:>14}  {display_b:>14}  {change:>9}  {metric}"
+                f"{source:<8}  {display_a:>14}  {display_b:>14}  {change:>9}  {metric}"
             )
         if not with_vllm_metrics:
             continue
