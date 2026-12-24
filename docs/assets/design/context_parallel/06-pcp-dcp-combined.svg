@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1244 858" width="1244" height="858">
+<rect x="0" y="0" width="1244" height="858" fill="#ffffff" />
+<g transform="translate(32.0, 32.0)">
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="22" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="middle"><tspan x="590.0" y="18.0">Combined PCP + DCP Architecture</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#495057" opacity="1" text-anchor="middle"><tspan x="590.0" y="42.7">Sparse MLA  ·  ag_rs Merge Path  ·  Shared Full-Plane TP Head Exchange &amp; Decode-Only DCP Merge</tspan></text>
+<rect x="24.0" y="68.0" width="1132.0" height="110.0" rx="12.0" ry="12.0" fill="#f8f9fa" stroke="#ced4da" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="start"><tspan x="40.0" y="92.3">1. Query Head Setup  (Shared Across All Sparse MQA Rows: Prefill + Decode)</tspan></text>
+<rect x="52.0" y="110.0" width="512.0" height="54.0" rx="12.0" ry="12.0" fill="#e6fcf5" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#0ca678" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="308.0" y="128.9">DCP = PCP  (Column Groups):  No TP Q Gather</tspan><tspan x="308.0" y="145.1">Ranks Share Same TP Head Slice  ·  No Head Slice Needed</tspan></text>
+<rect x="616.0" y="110.0" width="512.0" height="54.0" rx="12.0" ry="12.0" fill="#fff5f5" stroke="#e03131" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#e03131" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="872.0" y="128.9">DCP &gt; PCP  (Full Plane):  TP all_gather Q</tspan><tspan x="872.0" y="145.1">All Sparse MQA Rows: Prefill + Decode  (Even Pure Prefill)</tspan></text>
+<path d="M 298.0 180.0 L 298.0 201.5" fill="none" stroke="#1971c2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="298.0,208.0 292.5,199.0 303.5,199.0" fill="#1971c2" opacity="1" />
+<path d="M 882.0 180.0 L 882.0 201.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="882.0,208.0 876.5,199.0 887.5,199.0" fill="#6741d9" opacity="1" />
+<rect x="24.0" y="212.0" width="548.0" height="380.0" rx="12.0" ry="12.0" fill="#e7f5ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#1971c2" opacity="1" text-anchor="start"><tspan x="40.0" y="236.3">2a. Prefill Branch  (Head-Tail Virtual Batch)</tspan></text>
+<rect x="56.0" y="254.0" width="484.0" height="48.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="298.0" y="278.0">Head-Tail Split  (Replicate Across PCP if Empty Chunk)</tspan></text>
+<path d="M 298.0 304.0 L 298.0 319.5" fill="none" stroke="#1971c2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="298.0,326.0 292.5,317.0 303.5,317.0" fill="#1971c2" opacity="1" />
+<rect x="56.0" y="328.0" width="484.0" height="58.0" rx="12.0" ry="12.0" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="298.0" y="348.9">KV-Producing Layers Only: PCP KV Gather</tspan><tspan x="298.0" y="365.1">Latent KV + RoPE K  (+ Indexer K When Updated)</tspan></text>
+<path d="M 298.0 388.0 L 298.0 403.5" fill="none" stroke="#1971c2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="298.0,410.0 292.5,401.0 303.5,401.0" fill="#1971c2" opacity="1" />
+<rect x="56.0" y="412.0" width="484.0" height="58.0" rx="12.0" ry="12.0" fill="#ebfbee" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#2f9e44" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="298.0" y="432.9">PCP Mask ∩ DCP Owner Write  (1 Owner / DCP Group)</tspan><tspan x="298.0" y="449.1">Read-Only KV-Sharing Layers Skip Gather &amp; Write</tspan></text>
+<path d="M 298.0 472.0 L 298.0 487.5" fill="none" stroke="#1971c2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="298.0,494.0 292.5,485.0 303.5,485.0" fill="#1971c2" opacity="1" />
+<rect x="56.0" y="496.0" width="484.0" height="76.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12.5" font-weight="500" fill="#e8590c" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="298.0" y="518.4">Global-Plan DCP KV Gather  →  Local Sparse Attn</tspan><tspan x="298.0" y="534.0">Full Visible Sequence KV (Cached + Current)  ·  Uniform Size</tspan><tspan x="298.0" y="549.6">Prefill Rows Skip Decode DCP LSE Merge</tspan></text>
+<rect x="608.0" y="212.0" width="548.0" height="380.0" rx="12.0" ry="12.0" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#6741d9" opacity="1" text-anchor="start"><tspan x="624.0" y="236.3">2b. Decode Branch  (Replicated Across PCP)</tspan></text>
+<rect x="640.0" y="254.0" width="484.0" height="72.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="882.0" y="273.8">Replicated Decode Rows  (PCP Rank 0 Canonical)</tspan><tspan x="882.0" y="290.0">KV-Producing Layers: 1 Owner / DCP Group Writes KV</tspan><tspan x="882.0" y="306.3">Read-Only KV-Sharing Layers Skip KV Write</tspan></text>
+<path d="M 882.0 328.0 L 882.0 357.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="882.0,364.0 876.5,355.0 887.5,355.0" fill="#6741d9" opacity="1" />
+<rect x="640.0" y="366.0" width="484.0" height="72.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="882.0" y="393.9">Local Sharded Sparse Attn  →  (Oᵣ, LSEᵣ)</tspan><tspan x="882.0" y="410.1">Each Rank Attends Against Its Local KV Shard</tspan></text>
+<path d="M 882.0 440.0 L 882.0 469.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="882.0,476.0 876.5,467.0 887.5,467.0" fill="#6741d9" opacity="1" />
+<rect x="640.0" y="478.0" width="484.0" height="88.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#e8590c" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="882.0" y="505.8">Decode-Only DCP Merge  (ag_rs via all_reduce)</tspan><tspan x="882.0" y="522.0">AG LSE  →  Local Rescale  →  Weighted all_reduce</tspan><tspan x="882.0" y="538.3">Runs on Decode Rows Only</tspan></text>
+<path d="M 298.0 594.0 L 298.0 617.5" fill="none" stroke="#1971c2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="298.0,624.0 292.5,615.0 303.5,615.0" fill="#1971c2" opacity="1" />
+<path d="M 882.0 594.0 L 882.0 617.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="882.0,624.0 876.5,615.0 887.5,615.0" fill="#6741d9" opacity="1" />
+<rect x="24.0" y="628.0" width="1132.0" height="58.0" rx="12.0" ry="12.0" fill="#fff5f5" stroke="#e03131" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#e03131" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="590.0" y="648.9">3. Shared TP Head Slice  (When DCP &gt; PCP):  Slice Combined Prefill + Decode Output to TP-Local Heads</tspan><tspan x="590.0" y="665.1">Applies to All Sparse MQA Rows  ·  Skipped When DCP = PCP</tspan></text>
+<path d="M 590.0 688.0 L 590.0 709.5" fill="none" stroke="#2f9e44" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="590.0,716.0 584.5,707.0 595.5,707.0" fill="#2f9e44" opacity="1" />
+<rect x="24.0" y="720.0" width="1132.0" height="74.0" rx="12.0" ry="12.0" fill="#ebfbee" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<rect x="56.0" y="734.0" width="310.0" height="46.0" rx="11.5" ry="11.5" fill="#ffffff" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="211.0" y="757.0">Output Proj &amp; FFN / MoE</tspan></text>
+<path d="M 370.0 757.0 L 419.5 757.0" fill="none" stroke="#2f9e44" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="426.0,757.0 417.0,762.5 417.0,751.5" fill="#2f9e44" opacity="1" />
+<rect x="432.0" y="734.0" width="260.0" height="46.0" rx="11.5" ry="11.5" fill="#ffffff" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="562.0" y="757.0">Remaining Layers</tspan></text>
+<path d="M 696.0 757.0 L 745.5 757.0" fill="none" stroke="#2f9e44" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="752.0,757.0 743.0,762.5 743.0,751.5" fill="#2f9e44" opacity="1" />
+<rect x="758.0" y="734.0" width="366.0" height="46.0" rx="11.5" ry="11.5" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="941.0" y="757.0">Cross-PCP all_gather &amp; Restore</tspan></text>
+</g>
+</svg>

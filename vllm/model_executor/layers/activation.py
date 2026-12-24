@@ -125,8 +125,8 @@ class SiluAndMul(CustomOp):
 
     # --8<-- [end:silu_and_mul]
 
-    def __init__(self, *, compile_native: bool = True):
-        super().__init__(compile_native=compile_native)
+    def __init__(self, *, compile_native: bool = True, enforce_enable: bool = False):
+        super().__init__(enforce_enable=enforce_enable, compile_native=compile_native)
         if (
             current_platform.is_cuda_alike()
             or current_platform.is_xpu()
@@ -692,10 +692,10 @@ class XIELU(CustomOp):
         alpha_n_init: float = 0.8,
         beta: float = 0.5,
         eps: float = -1e-6,
-        dtype: torch.dtype = torch.bfloat16,
         with_vector_loads: bool = False,
     ):
         super().__init__()
+        dtype = torch.get_default_dtype()
         self.alpha_p = nn.Parameter(
             torch.log(torch.exp(torch.tensor(alpha_p_init, dtype=dtype)) - 1).unsqueeze(
                 0

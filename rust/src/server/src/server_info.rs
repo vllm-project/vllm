@@ -205,12 +205,13 @@ mod tests {
                 engine_start_index: 4,
                 engine_count: 2,
                 data_parallel_size: 8,
-                ready_timeout: Duration::from_secs(2),
+                ready_timeout: Some(Duration::from_secs(2)),
             },
             coordinator_mode: None,
             model_name: "test-model".to_string(),
             client_index: 0,
             engine_stats_enabled: true,
+            assign_kv_event_addresses: false,
         }));
         let mut engine_sockets = Vec::new();
         for (rank, max_model_len, num_gpu_blocks, attention_block_size) in

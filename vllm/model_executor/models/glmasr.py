@@ -49,14 +49,12 @@ from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.processor import cached_processor_from_config
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from .glmasr_utils import (
     DEFAULT_CONV_PARAMS,
     DEFAULT_MAX_AUDIO_LEN_S,
     DEFAULT_MERGE_FACTOR,
-    _flatten_audio_features_by_length,
-    _get_audio_output_lengths_for_tower,
-    _group_audio_embeddings,
     _normalize_chunk_counts,
 )
 from .interfaces import (
@@ -206,17 +204,21 @@ class GlmAsrEncoderAttention(nn.Module):
         hidden_states: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: torch.Tensor,
     ) -> torch.Tensor:
         """Args:
-            hidden_states: [batch_size, seq_len, hidden_size]
-            rotary_pos_emb_cos: [seq_len, rotary_dim/2] - cosine of rotary embeddings
-            rotary_pos_emb_sin: [seq_len, rotary_dim/2] - sine of rotary embeddings
+            hidden_states: [num_tokens, hidden_size]
+            rotary_pos_emb_cos: [num_tokens, rotary_dim/2] - cosine of rotary embeddings
+            rotary_pos_emb_sin: [num_tokens, rotary_dim/2] - sine of rotary embeddings
+            cu_seqlens: cumulative sequence lengths per audio chunk
+            max_seqlen: maximum chunk sequence length (CPU int32 scalar)
 
         Returns:
-            [batch_size, seq_len, hidden_size]
+            [num_tokens, hidden_size]
 
         """
-        batch_size, seq_len, _ = hidden_states.shape
+        num_tokens = hidden_states.size(0)
 
         # QKV projection - fused for efficiency
         qkv, _ = self.qkv_proj(hidden_states)
@@ -226,10 +228,10 @@ class GlmAsrEncoderAttention(nn.Module):
         kv_size = self.num_kv_heads_per_rank * self.head_dim
         q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
 
-        # Reshape to [batch, seq, num_heads, head_dim] for ApplyRotaryEmb
-        q = q.view(batch_size, seq_len, self.num_heads_per_rank, self.head_dim)
-        k = k.view(batch_size, seq_len, self.num_kv_heads_per_rank, self.head_dim)
-        v = v.view(batch_size, seq_len, self.num_kv_heads_per_rank, self.head_dim)
+        # Reshape to [1, num_tokens, num_heads, head_dim] for ApplyRotaryEmb
+        q = q.view(1, num_tokens, self.num_heads_per_rank, self.head_dim)
+        k = k.view(1, num_tokens, self.num_kv_heads_per_rank, self.head_dim)
+        v = v.view(1, num_tokens, self.num_kv_heads_per_rank, self.head_dim)
 
         # Apply rotary position embeddings using vLLM's ApplyRotaryEmb
         # ApplyRotaryEmb expects x: [batch, seq, heads, head_dim]
@@ -243,10 +245,16 @@ class GlmAsrEncoderAttention(nn.Module):
 
         # MMEncoderAttention expects [batch, seq, num_heads, head_dim]
         # It handles GQA internally via repeat_interleave
-        attn_output = self.attn(q, k, v)
+        attn_output = self.attn(
+            query=q,
+            key=k,
+            value=v,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+        )
 
-        # Reshape back to [batch, seq, hidden_size]
-        attn_output = attn_output.view(batch_size, seq_len, -1)
+        # Reshape back to [num_tokens, hidden_size]
+        attn_output = attn_output.reshape(num_tokens, -1)
 
         # Output projection
         output, _ = self.o_proj(attn_output)
@@ -331,14 +339,18 @@ class GlmAsrEncoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: torch.Tensor,
     ) -> torch.Tensor:
         """Args:
-            hidden_states: [batch_size, seq_len, hidden_size]
-            rotary_pos_emb_cos: [seq_len, rotary_dim/2] - cosine of rotary embeddings
-            rotary_pos_emb_sin: [seq_len, rotary_dim/2] - sine of rotary embeddings
+            hidden_states: [num_tokens, hidden_size]
+            rotary_pos_emb_cos: [num_tokens, rotary_dim/2] - cosine of rotary embeddings
+            rotary_pos_emb_sin: [num_tokens, rotary_dim/2] - sine of rotary embeddings
+            cu_seqlens: cumulative sequence lengths per audio chunk
+            max_seqlen: maximum chunk sequence length (CPU int32 scalar)
 
         Returns:
-            [batch_size, seq_len, hidden_size]
+            [num_tokens, hidden_size]
 
         """
         # Self-attention with residual
@@ -348,6 +360,8 @@ class GlmAsrEncoderLayer(nn.Module):
             hidden_states=hidden_states,
             rotary_pos_emb_cos=rotary_pos_emb_cos,
             rotary_pos_emb_sin=rotary_pos_emb_sin,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
         )
         hidden_states = residual + hidden_states
 
@@ -358,25 +372,6 @@ class GlmAsrEncoderLayer(nn.Module):
         hidden_states = residual + hidden_states
 
         return hidden_states
-
-
-class _GlmAsrEncoderOutput:
-    """Simple output container compatible with transformers' BaseModelOutput.
-
-    This lightweight container holds the encoder output and is compatible
-    with the transformers library's output format while being more efficient
-    than a full dataclass.
-
-    Attributes:
-        last_hidden_state: Final layer hidden states from the encoder.
-            Shape: [batch_size, seq_len, hidden_size]
-
-    """
-
-    __slots__ = ("last_hidden_state",)
-
-    def __init__(self, last_hidden_state: torch.Tensor):
-        self.last_hidden_state = last_hidden_state
 
 
 class GlmAsrEncoder(nn.Module):
@@ -467,42 +462,74 @@ class GlmAsrEncoder(nn.Module):
 
         return output_lengths_conv1, output_lengths_conv2
 
-    def forward(self, input_features: torch.Tensor) -> _GlmAsrEncoderOutput:
-        """Forward pass through the encoder.
+    def forward(
+        self,
+        input_features: torch.Tensor,
+        input_lengths: torch.Tensor,
+    ) -> tuple[torch.Tensor, list[int]]:
+        """Encode padded chunks as one packed sequence of valid conv tokens."""
+        _, output_lengths = self._get_feat_extract_output_lengths(input_lengths)
+        lengths: list[int] = output_lengths.tolist()
+        if not lengths or max(lengths) <= 0:
+            return input_features.new_empty((0, self.config.hidden_size)), lengths
 
-        Args:
-            input_features: [batch_size, num_mel_bins, seq_len]
-
-        Returns:
-            _GlmAsrEncoderOutput: Object with .last_hidden_state attribute \
-                containing [batch_size, seq_len', hidden_size] where seq_len' \
-                is the sequence length after convolutions
-
-        """
-        # Apply convolutional layers with GELU activation
-        hidden_states = torch.nn.functional.gelu(self.conv1(input_features))
+        # Crop to the batch's longest valid frame plus 2 extra frames so conv1
+        # (k=3, s=1, p=1) and conv2 (k=3, s=2, p=1) match uncropped valid tokens.
+        max_input_len = int(input_lengths.max().item())
+        hidden_states = torch.nn.functional.gelu(
+            self.conv1(input_features[:, :, : max_input_len + 2])
+        )
         hidden_states = torch.nn.functional.gelu(self.conv2(hidden_states))
-
-        # Transpose to [batch_size, seq_len, hidden_size]
         hidden_states = hidden_states.transpose(1, 2)
-        output_seq_len = hidden_states.shape[1]
 
-        # Compute rotary position embeddings on-demand
-        rotary_pos_emb = self.rotary_emb(output_seq_len)
-        rotary_pos_emb_cos = rotary_pos_emb.cos().to(dtype=hidden_states.dtype)
-        rotary_pos_emb_sin = rotary_pos_emb.sin().to(dtype=hidden_states.dtype)
-
-        # Apply transformer layers
-        for encoder_layer in self.layers:
-            hidden_states = encoder_layer(
-                hidden_states, rotary_pos_emb_cos, rotary_pos_emb_sin
+        time_extent = hidden_states.size(1)
+        device = hidden_states.device
+        valid: torch.Tensor | None = None
+        if hidden_states.size(0) == 1:
+            packed = hidden_states[0, : lengths[0]]
+        elif all(length == time_extent for length in lengths):
+            packed = hidden_states.reshape(-1, hidden_states.size(-1))
+        else:
+            valid = torch.arange(time_extent, device="cpu") < output_lengths.unsqueeze(
+                1
+            )
+            keep = async_tensor_h2d(valid.flatten().nonzero().squeeze(1), device=device)
+            packed = hidden_states.reshape(-1, hidden_states.size(-1)).index_select(
+                0, keep
             )
 
-        # Final layer norm
-        hidden_states = self.norm(hidden_states)
+        non_empty = [length for length in lengths if length > 0]
+        rotary = self.rotary_emb(max(non_empty))
+        rotary_cos = rotary.cos().to(dtype=packed.dtype)
+        rotary_sin = rotary.sin().to(dtype=packed.dtype)
+        if len(non_empty) > 1:
+            frame_ids = torch.arange(time_extent, device="cpu")
+            positions_cpu = (
+                frame_ids.expand_as(valid)[valid]
+                if valid is not None
+                else frame_ids.repeat(len(non_empty))
+            )
+            positions = async_tensor_h2d(positions_cpu, device=device)
+            rotary_cos = rotary_cos[positions]
+            rotary_sin = rotary_sin[positions]
 
-        # Return in a format compatible with transformers' BaseModelOutput
-        return _GlmAsrEncoderOutput(last_hidden_state=hidden_states)
+        cu_seqlens = async_tensor_h2d(
+            torch.tensor([0, *non_empty], dtype=torch.int32, device="cpu").cumsum(
+                0, dtype=torch.int32
+            ),
+            device=device,
+        )
+        max_seqlen = torch.tensor(max(non_empty), dtype=torch.int32, device="cpu")
+
+        for encoder_layer in self.layers:
+            packed = encoder_layer(
+                packed,
+                rotary_cos,
+                rotary_sin,
+                cu_seqlens,
+                max_seqlen,
+            )
+        return self.norm(packed), lengths
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         weights = _create_fake_bias_for_k_proj(weights, ".k_proj.weight")
@@ -616,14 +643,14 @@ def _glmasr_field_config(
                 "audio", chunk_counts, dim=0
             ),
             feature_attention_mask=MultiModalFieldConfig.flat_from_sizes(
-                "audio", chunk_counts, dim=0
+                "audio", chunk_counts, dim=0, keep_on_cpu=True
             ),
             chunk_counts=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         )
     return dict(
         audio_embeds=MultiModalFieldConfig.batched("audio"),
         input_features=MultiModalFieldConfig.batched("audio"),
-        feature_attention_mask=MultiModalFieldConfig.batched("audio"),
+        feature_attention_mask=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         chunk_counts=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
     )
 
@@ -996,8 +1023,17 @@ class GlmAsrForConditionalGeneration(
         # Convert input_features to model dtype (e.g., bfloat16) to match model weights
         input_features = input_features.to(dtype=self.audio_tower.conv1.weight.dtype)
 
-        # audio_tower returns [batch_size, seq_len, hidden_size] where hidden_size=1280
-        audio_hidden_states = self.audio_tower(input_features).last_hidden_state
+        if feature_attention_mask is None:
+            input_lengths = torch.full(
+                (num_chunks,),
+                input_features.shape[-1],
+                dtype=torch.long,
+                device="cpu",
+            )
+        else:
+            input_lengths = feature_attention_mask.sum(-1, dtype=torch.long)
+
+        packed, token_lengths = self.audio_tower(input_features, input_lengths)
 
         # GLM-ASR merges consecutive frames: 4 frames with hidden_size=1280
         # -> 1 frame with intermediate_size=5120
@@ -1005,39 +1041,43 @@ class GlmAsrForConditionalGeneration(
         intermediate_size = self.config.audio_config.intermediate_size
         merge_ratio = intermediate_size // hidden_size
 
-        # Truncate sequence length to be divisible by merge_ratio
-        seq_len = audio_hidden_states.shape[1]
-        seq_len_truncated = (seq_len // merge_ratio) * merge_ratio
-        if seq_len_truncated < seq_len:
-            audio_hidden_states = audio_hidden_states[:, :seq_len_truncated, :]
+        merged_counts = [length // merge_ratio for length in token_lengths]
+        total_merged = sum(merged_counts)
+        if total_merged == 0:
+            empty = packed.new_empty((0, self.config.text_config.hidden_size))
+            return tuple(empty for _ in chunk_counts)
 
-        # Reshape to merge consecutive frames
-        audio_hidden_states = audio_hidden_states.reshape(
-            num_chunks,
-            -1,
-            intermediate_size,
+        if total_merged * merge_ratio == packed.size(0):
+            even_packed = packed
+        elif len(token_lengths) == 1:
+            even_packed = packed[: total_merged * merge_ratio]
+        else:
+            keep_chunks: list[torch.Tensor] = []
+            offset = 0
+            for length, merged in zip(token_lengths, merged_counts):
+                if merged > 0:
+                    keep_chunks.append(
+                        torch.arange(
+                            offset,
+                            offset + merged * merge_ratio,
+                            dtype=torch.long,
+                            device="cpu",
+                        )
+                    )
+                offset += length
+            idx = async_tensor_h2d(torch.cat(keep_chunks), device=packed.device)
+            even_packed = packed.index_select(0, idx)
+
+        audio_features = self.multi_modal_projector(
+            even_packed.reshape(-1, intermediate_size)
         )
 
-        audio_features = self.multi_modal_projector(audio_hidden_states)
-
-        merge_factor = getattr(self.config, "merge_factor", DEFAULT_MERGE_FACTOR)
-        conv_params = getattr(self.config, "conv_params", DEFAULT_CONV_PARAMS)
-
-        audio_output_lengths = _get_audio_output_lengths_for_tower(
-            self.audio_tower,
-            feature_attention_mask.sum(-1),
-            merge_factor,
-            conv_params,
-        )
-
-        masked_audio_features = _flatten_audio_features_by_length(
-            audio_features, audio_output_lengths
-        )
-
-        chunk_embeddings = torch.split(
-            masked_audio_features, audio_output_lengths.flatten().tolist()
-        )
-        return _group_audio_embeddings(chunk_embeddings, chunk_counts)
+        audio_token_counts: list[int] = []
+        chunk_idx = 0
+        for count in chunk_counts:
+            audio_token_counts.append(sum(merged_counts[chunk_idx : chunk_idx + count]))
+            chunk_idx += count
+        return torch.split(audio_features, audio_token_counts)
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         audio_input = self._parse_and_validate_audio_input(**kwargs)

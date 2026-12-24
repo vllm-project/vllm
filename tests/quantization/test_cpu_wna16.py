@@ -53,7 +53,7 @@ def test_cpu_gemm_wna16_3d_input():
 
 
 MODELS = [
-    "vllm-project/TinyLlama-1.1B-Chat-v1.0-AWQ",
+    "vllm/TinyLlama-1.1B-Chat-v1.0-AWQ",
     "Qwen/Qwen1.5-0.5B-Chat-GPTQ-Int4",  # without g_idx
     "RedHatAI/Qwen3-1.7B-quantized.w4a16",  # with zp
     "OPEA/Qwen2.5-0.5B-Instruct-int4-sym-inc",
@@ -63,6 +63,9 @@ MODELS = [
     "QuixiAI/Qwen3-30B-A3B-AWQ",  # AWQ W4A16 MoE
     "Qwen/Qwen3-30B-A3B-GPTQ-Int4",  # GPTQ W4A16 MoE
     "RedHatAI/Qwen3-30B-A3B-quantized.w4a16",  # compressed-tensors W4A16 MoE
+    "nm-testing/TinyLlama-1.1B-Chat-v1.0-FP8A16_channel-e2e",  # CT FP8 W8A16
+    "nm-testing/TinyLlama-1.1B-Chat-v1.0-FP8A16_tensor-e2e",  # CT FP8 W8A16
+    "nm-testing/TinyLlama-1.1B-Chat-v1.0-MXFP4",  # CT MXFP4 linear
 ]
 DTYPE = ["bfloat16"]
 

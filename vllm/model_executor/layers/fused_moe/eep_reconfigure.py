@@ -53,6 +53,11 @@ def _make_eep_experts(
             source_experts, "activation_key", None
         )
         generic_arg_names.add("activation_key")
+    if "defer_finalize" in ctor_arg_names:
+        experts_kwargs["defer_finalize"] = getattr(
+            source_experts, "defer_finalize", False
+        )
+        generic_arg_names.add("defer_finalize")
     unsupported_args = ctor_arg_names - generic_arg_names
     missing_args = set(experts_kwargs) - ctor_arg_names
     if unsupported_args or missing_args:

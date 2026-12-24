@@ -13,6 +13,9 @@ from vllm.model_executor.custom_op import CustomOp
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_tilelang
 
+if current_platform.is_xpu():
+    from vllm._xpu_ops import MHC_FUSED_NORM_SUPPORTED, xpu_ops
+
 
 def _has_tilelang_mhc() -> bool:
     if not has_tilelang():
@@ -264,8 +267,9 @@ class MHCPreOp(CustomOp):
         n_splits: int = 1,
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
+        fn_split: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return torch.ops._xpu_C.mhc_pre(
+        post_mix, comb_mix, layer_input = xpu_ops.mhc_pre(
             residual,
             fn,
             hc_scale,
@@ -275,7 +279,13 @@ class MHCPreOp(CustomOp):
             hc_sinkhorn_eps,
             hc_post_mult_value,
             sinkhorn_repeat,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            fn_split=fn_split,
         )
+        if norm_weight is not None and not MHC_FUSED_NORM_SUPPORTED:
+            layer_input = _apply_mhc_norm(layer_input, norm_weight, norm_eps)
+        return post_mix, comb_mix, layer_input
 
     def forward_cpu(
         self,
@@ -648,12 +658,7 @@ class MHCPostOp(CustomOp):
         post_layer_mix: torch.Tensor,
         comb_res_mix: torch.Tensor,
     ) -> torch.Tensor:
-        return torch.ops._xpu_C.mhc_post(
-            x,
-            residual,
-            post_layer_mix,
-            comb_res_mix,
-        )
+        return xpu_ops.mhc_post(x, residual, post_layer_mix, comb_res_mix)
 
     def forward_cpu(
         self,
@@ -761,13 +766,9 @@ class HCHeadOp(CustomOp):
         hc_mult, hidden_size = hidden_states.shape[-2:]
         outer_shape = hidden_states.shape[:-2]
         hs_flat = hidden_states.view(-1, hc_mult, hidden_size)
-        num_tokens = hs_flat.shape[0]
 
-        out = torch.empty(
-            num_tokens, hidden_size, dtype=torch.bfloat16, device=hidden_states.device
-        )
-        torch.ops._xpu_C.hc_head_fused(
-            hs_flat, hc_fn, hc_scale, hc_base, out, rms_norm_eps, hc_eps
+        out = xpu_ops.hc_head_fused(
+            hs_flat, hc_fn, hc_scale, hc_base, rms_norm_eps, hc_eps
         )
         return out.view(*outer_shape, hidden_size)
 
@@ -983,8 +984,9 @@ class MHCFusedPostPreOp(CustomOp):
         tile_n: int = 1,
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
+        fn_split: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        return torch.ops._xpu_C.mhc_fused_post_pre(
+        residual_out, post_mix, comb_mix, layer_input = xpu_ops.mhc_fused_post_pre(
             x,
             residual,
             post_layer_mix,
@@ -997,7 +999,13 @@ class MHCFusedPostPreOp(CustomOp):
             hc_sinkhorn_eps,
             hc_post_mult_value,
             sinkhorn_repeat,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            fn_split=fn_split,
         )
+        if norm_weight is not None and not MHC_FUSED_NORM_SUPPORTED:
+            layer_input = _apply_mhc_norm(layer_input, norm_weight, norm_eps)
+        return residual_out, post_mix, comb_mix, layer_input
 
     def forward_cpu(
         self,

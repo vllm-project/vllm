@@ -9,7 +9,6 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonBackend,
     MLACommonDecodeMetadata,
@@ -33,8 +32,6 @@ from vllm.v1.attention.backends.fa_utils import (
     get_scheduler_metadata,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
-
-logger = init_logger(__name__)
 
 
 class FlashAttnMLABackend(MLACommonBackend):
@@ -276,8 +273,50 @@ class XPUFlashAttnMLAMetadataBuilder(FlashAttnMLAMetadataBuilder):
     _cudagraph_support: ClassVar[AttentionCGSupport] = (
         AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
-    query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.SINGLE_ONLY
+    query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.UNIFORM
     reorder_batch_threshold: int = 1
+
+    def _build_decode(
+        self,
+        block_table_tensor: torch.Tensor,
+        seq_lens_device: torch.Tensor,
+        max_seq_len: int,
+        query_start_loc_cpu: torch.Tensor,
+        query_start_loc_device: torch.Tensor,
+        num_decode_tokens: int,
+        max_query_len: int,
+        dcp_tot_seq_lens_device: torch.Tensor | None,
+    ) -> FlashAttnMLADecodeMetadata:
+        metadata = super()._build_decode(
+            block_table_tensor,
+            seq_lens_device,
+            max_seq_len,
+            query_start_loc_cpu,
+            query_start_loc_device,
+            num_decode_tokens,
+            max_query_len,
+            dcp_tot_seq_lens_device,
+        )
+        query_len = metadata.max_query_len
+        if query_len > 1:
+            # Flatten uniform queries into single-token rows with causal KV lengths.
+            offsets = torch.arange(
+                1 - query_len,
+                1,
+                dtype=seq_lens_device.dtype,
+                device=seq_lens_device.device,
+            )
+            metadata.seq_lens = (seq_lens_device.unsqueeze(1) + offsets).flatten()
+            metadata.block_table = block_table_tensor.repeat_interleave(
+                query_len, dim=0
+            )
+            metadata.query_start_loc = torch.arange(
+                num_decode_tokens + 1,
+                dtype=query_start_loc_device.dtype,
+                device=query_start_loc_device.device,
+            )
+            metadata.max_query_len = 1
+        return metadata
 
     def _schedule_decode(
         self,
@@ -452,8 +491,7 @@ class XPUFlashAttnMLAImpl(FlashAttnMLAImpl):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         assert kv_c_and_k_pe_cache.numel() > 0
         assert attn_metadata.decode is not None
-        num_decodes = attn_metadata.num_decodes
-        decode_cu_seqlens_q = attn_metadata.query_start_loc[: num_decodes + 1]
+        decode_cu_seqlens_q = attn_metadata.decode.query_start_loc
 
         cache = kv_c_and_k_pe_cache
         if cache.dim() == 3:
@@ -463,7 +501,7 @@ class XPUFlashAttnMLAImpl(FlashAttnMLAImpl):
             "(num_heads_kv=1)?, kv_lora_rank+qk_rope_head_dim]"
         )
 
-        if type(q) is tuple:  # noqa: SIM108
+        if isinstance(q, tuple):  # noqa: SIM108
             q_in = torch.cat(q, dim=-1)
         else:
             q_in = q

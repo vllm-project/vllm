@@ -10,12 +10,18 @@ from vllm.config.utils import config
 class MMTensorRefsConfig:
     """Configuration for `features.kwargs_refs` in `/inference/v1/generate`:
     processed multimodal tensors that clients upload to an S3-compatible store
-    and reference by URI. Passing this config enables them."""
+    or Azure Blob Storage and reference by URI. Passing this config enables
+    them."""
 
     s3_allowed_uri_prefix: str = ""
-    """The `s3://bucket/prefix` that every reference must be under. Required.
+    """The `s3://bucket/prefix` that every S3 reference must be under.
     Every caller of the endpoint can reference every object the server can
     read under it, so use one prefix per trust domain."""
+
+    azure_allowed_uri_prefix: str = ""
+    """The `az://container/prefix` that every Azure Blob reference must be
+    under. Every caller of the endpoint can reference every blob the server
+    can read under it, so use one prefix per trust domain."""
 
     max_object_bytes: int = Field(default=1 << 30, gt=0)
     """The largest object the server downloads. Default: 1 GiB."""
@@ -38,9 +44,23 @@ class MMTensorRefsConfig:
 
     @model_validator(mode="after")
     def _validate(self) -> "MMTensorRefsConfig":
-        if not self.s3_allowed_uri_prefix.startswith("s3://"):
+        if not self.s3_allowed_uri_prefix and not self.azure_allowed_uri_prefix:
+            raise ValueError(
+                "At least one of s3_allowed_uri_prefix or "
+                "azure_allowed_uri_prefix must be set"
+            )
+        if self.s3_allowed_uri_prefix and not self.s3_allowed_uri_prefix.startswith(
+            "s3://"
+        ):
             raise ValueError(
                 "s3_allowed_uri_prefix must be set to an s3://bucket/prefix"
+            )
+        if (
+            self.azure_allowed_uri_prefix
+            and not self.azure_allowed_uri_prefix.startswith("az://")
+        ):
+            raise ValueError(
+                "azure_allowed_uri_prefix must be set to an az://container/prefix"
             )
         if 2 * self.max_request_bytes > self.max_reserved_bytes:
             raise ValueError(
