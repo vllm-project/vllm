@@ -80,6 +80,7 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.utils import get_runtime_scratch_device
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     ImageItem,
@@ -1179,7 +1180,11 @@ class CohereCompassForConditionalGeneration(
             multimodal_config.is_multimodal_pruning_enabled()
         )
 
-        self.use_deepstack = bool(config.vision_config.deepstack_visual_indexes)
+        self.use_deepstack = (
+            bool(config.vision_config.deepstack_visual_indexes)
+            and get_pp_group().is_first_rank
+            and multimodal_config.accepts_any_modality("image")
+        )
         self.deepstack_num_level = len(config.vision_config.deepstack_visual_indexes)
         self.visual_dim = config.vision_config.out_hidden_size
         self.multiscale_dim = self.visual_dim * self.deepstack_num_level
@@ -1192,15 +1197,17 @@ class CohereCompassForConditionalGeneration(
                 input_norm=build_mm_input_norm(self.model_config),
                 prefix=maybe_prefix(prefix, "visual"),
             )
-            if self.use_deepstack:
-                self.deepstack_input_embeds = [
-                    torch.zeros(
-                        vllm_config.scheduler_config.max_num_batched_tokens,
-                        config.text_config.hidden_size,
-                    )
-                    for _ in range(self.deepstack_num_level)
-                ]
-                self.deepstack_input_embeds_num_tokens = 0
+
+        if self.use_deepstack:
+            self.deepstack_input_embeds = [
+                torch.zeros(
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    config.text_config.hidden_size,
+                    device=get_runtime_scratch_device(),
+                )
+                for _ in range(self.deepstack_num_level)
+            ]
+            self.deepstack_input_embeds_num_tokens = 0
 
         with self._mark_language_model(vllm_config):
             self.language_model = CohereCompassForCausalLM(
@@ -1208,7 +1215,7 @@ class CohereCompassForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "language_model"),
             )
 
-        if not get_pp_group().is_first_rank and self.use_deepstack:
+        if not get_pp_group().is_first_rank:
             assert self.language_model.model.start_layer >= self.deepstack_num_level
 
         self.make_empty_intermediate_tensors = (
@@ -1239,7 +1246,7 @@ class CohereCompassForConditionalGeneration(
         num_tokens: int,
     ) -> IntermediateTensors | None:
         if not getattr(self, "deepstack_input_embeds", None):
-            return None  # If vision tower is skipped
+            return None  # If DeepStack is disabled
         start = dbo_current_ubatch_token_offset()
         end = start + num_tokens
         if end > self.deepstack_input_embeds[0].size(0):

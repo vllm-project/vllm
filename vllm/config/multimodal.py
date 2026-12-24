@@ -765,6 +765,15 @@ class MultiModalConfig:
 
         return limit_data is None or limit_data.allow_embeds
 
+    def accepts_any_modality(self, *modalities: str) -> bool:
+        """Whether raw inputs or pre-computed embeddings are accepted for any of the
+        given modalities."""
+        return any(
+            self.get_limit_per_prompt(modality) > 0
+            or self.is_mm_embeds_enabled(modality)
+            for modality in modalities
+        )
+
     def merge_mm_processor_kwargs(
         self,
         inference_kwargs: Mapping[str, object],

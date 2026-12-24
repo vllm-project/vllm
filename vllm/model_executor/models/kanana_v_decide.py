@@ -22,6 +22,7 @@ from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import QKVParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.utils import get_runtime_scratch_device
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
@@ -37,7 +38,7 @@ from .qwen3_vl import (
     Qwen3VLMultiModalProcessor,
     Qwen3VLProcessingInfo,
 )
-from .utils import StageMissingLayer, WeightsMapper, maybe_prefix
+from .utils import WeightsMapper, maybe_prefix
 from .vision import is_vit_use_data_parallel
 
 
@@ -221,9 +222,11 @@ class _KananaVDecideBackbone(Qwen3VLForConditionalGeneration):
                 "Kanana-2-v-decide does not support the FLASHINFER vision attention"
             )
 
-        self.use_deepstack = hasattr(
-            config.vision_config, "deepstack_visual_indexes"
-        ) and not isinstance(self.visual, StageMissingLayer)
+        self.use_deepstack = (
+            hasattr(config.vision_config, "deepstack_visual_indexes")
+            and get_pp_group().is_first_rank
+            and multimodal_config.accepts_any_modality("image")
+        )
         self.deepstack_num_level = (
             len(config.vision_config.deepstack_visual_indexes)
             if self.use_deepstack
@@ -237,6 +240,7 @@ class _KananaVDecideBackbone(Qwen3VLForConditionalGeneration):
                 torch.zeros(
                     vllm_config.scheduler_config.max_num_batched_tokens,
                     config.text_config.hidden_size,
+                    device=get_runtime_scratch_device(),
                 )
                 for _ in range(self.deepstack_num_level)
             ]
