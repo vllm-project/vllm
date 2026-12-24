@@ -29,7 +29,7 @@ _SCALED_MM_OUT_MIN_ELEMENTS = 1 << 22
 
 
 @lru_cache
-def _can_import_peer_memory() -> bool:
+def _can_use_symm_mem() -> bool:
     """Whether symmetric memory can import peer allocations. It uses
     `pidfd_getfd`, which container seccomp profiles block without
     CAP_SYS_PTRACE."""
@@ -74,7 +74,7 @@ def _has_fused_all_gather_matmul() -> bool:
         return False
     return (
         hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
-        and _can_import_peer_memory()
+        and _can_use_symm_mem()
     )
 
 
@@ -86,7 +86,7 @@ def _has_pipelined_all_gather() -> bool:
         )
     except ImportError:
         return False
-    return _can_import_peer_memory()
+    return _can_use_symm_mem()
 
 
 class AgGemm:
