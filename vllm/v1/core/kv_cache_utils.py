@@ -560,11 +560,14 @@ class FreeKVCacheBlockQueue:
 
 
 class BlockHashSource(Protocol):
-    """Inputs needed to generate a block's extra hash keys."""
+    """Inputs for extra hash keys provided by `Request` and `_RequestEventContext`."""
 
     mm_features: list["MultiModalFeatureSpec"]
     lora_request: "LoRARequest | None"
     cache_salt: str | None
+
+    @property
+    def has_prompt_embeds(self) -> bool: ...
 
     def get_prompt_embeds_hash(self, start: int, end: int) -> bytes | None: ...
 
@@ -581,7 +584,7 @@ def _gen_mm_extra_hash_keys(
     in the block and its starting offset in the block tokens.
 
     Args:
-        request: The request object.
+        request: Source of the multimodal features.
         start_token_idx: The start token index of the block.
         end_token_idx: The end token index of the block.
         start_mm_idx: The start multi-modal index of the block.
@@ -647,7 +650,7 @@ def _gen_lora_extra_hash_keys(request: BlockHashSource) -> list[tuple[str, ...]]
     a different adapter does not reuse KV computed with the previous one.
 
     Args:
-        request: The request object.
+        request: Source of the LoRA adapter metadata.
 
     Returns:
         Return the LoRA name, path and version (if set) of the request if it is
@@ -674,7 +677,7 @@ def generate_block_hash_extra_keys(
     hashed data from prompt embeddings.
 
     Args:
-        request: The request object.
+        request: The live request or its offloading event context.
         start_token_idx: The start token index of the block.
         end_token_idx: The end token index of the block.
         start_mm_idx: The start multi-modal index of the block.

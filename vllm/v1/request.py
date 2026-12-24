@@ -308,6 +308,10 @@ class Request:
 
         self.update_block_hashes()
 
+    @property
+    def has_prompt_embeds(self) -> bool:
+        return self.prompt_embeds is not None
+
     def get_prompt_embeds_hash(self, start: int, end: int) -> bytes | None:
         """Cache the digest of each prompt embedding range used for hashing."""
         if self.prompt_embeds is None:

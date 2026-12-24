@@ -44,6 +44,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    BlockHashSource,
     generate_block_hash_extra_keys,
     generate_lookahead_block_hash_extra_keys,
     maybe_convert_block_hash,
@@ -139,13 +140,16 @@ class _RequestEventContext:
     mm_features: list[MultiModalFeatureSpec]
     num_prompt_embeds: int
     embed_hashes: dict[tuple[int, int], bytes] | None
-    resumable: bool
     kv_transfer_params: dict[str, Any] | None
     group_configs: dict[int, "GroupOffloadConfig"]
     # Captured stores that wait for their stored event.
     pending_stores: dict[OffloadKey, _OffloadEventMetadata] = field(
         default_factory=dict
     )
+
+    @property
+    def has_prompt_embeds(self) -> bool:
+        return self.embed_hashes is not None
 
     def get_prompt_embeds_hash(self, start: int, end: int) -> bytes | None:
         if self.embed_hashes is None:
@@ -171,6 +175,12 @@ def describes_group(group_config: "GroupOffloadConfig") -> bool:
 
 def _is_recurrent_group(group_config: "GroupOffloadConfig") -> bool:
     return issubclass(group_config.manager_cls, MambaManager)
+
+
+def _is_p_side_truncated(kv_transfer_params: dict[str, Any] | None) -> bool:
+    return kv_transfer_params is not None and bool(
+        kv_transfer_params.get("_p_side_truncated")
+    )
 
 
 def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
@@ -215,7 +225,7 @@ def _as_window_blocks(
 
 
 def _block_extra_keys(
-    req: Request | _RequestEventContext,
+    req: BlockHashSource,
     start: int,
     end: int,
     block_size: int,
@@ -223,12 +233,9 @@ def _block_extra_keys(
 ) -> tuple[tuple[Any, ...] | None, ...]:
     """Each block's hash extra keys, as the GPU block pool publishes them."""
     assert (end - start) % block_size == 0
-    has_embeds = (
-        req.embed_hashes is not None
-        if isinstance(req, _RequestEventContext)
-        else req.prompt_embeds is not None
-    )
-    if not (req.lora_request or req.mm_features or req.cache_salt or has_embeds):
+    if not (
+        req.lora_request or req.mm_features or req.cache_salt or req.has_prompt_embeds
+    ):
         return (None,) * ((end - start) // block_size)
     keys: list[tuple[Any, ...] | None] = []
     mm_idx = 0
@@ -296,14 +303,21 @@ class OffloadingEventsTracker:
         """Retain only the request fields needed for complete-chunk stores."""
         if not self.self_describing_enabled:
             return
+        # Captured stores still need a context even when no group can be
+        # described from the request alone.
+        groups = {}
+        if not request.resumable and not _is_p_side_truncated(
+            request.kv_transfer_params
+        ):
+            groups = {g.group_idx: g for g in group_configs if describes_group(g)}
         num_prompt_embeds = 0
         embed_hashes = None
-        if request.prompt_embeds is not None:
+        if groups and request.prompt_embeds is not None:
             # Event blocks can span multiple hash blocks. Include the last
             # partial slice in case decode tokens complete it later.
             num_prompt_embeds = len(request.prompt_embeds)
             embed_hashes = {}
-            sizes = {g.tokens_per_block for g in group_configs if describes_group(g)}
+            sizes = {g.tokens_per_block for g in groups.values()}
             for size in sizes:
                 for start in range(0, num_prompt_embeds, size):
                     end = start + size + self.num_hash_lookahead_tokens
@@ -317,13 +331,17 @@ class OffloadingEventsTracker:
             lora_request=request.lora_request,
             cache_salt=request.cache_salt,
             mm_features=[
-                replace(feature, data=None) for feature in request.mm_features
+                replace(
+                    feature,
+                    data=None,
+                    mm_position=replace(feature.mm_position, is_embed=None),
+                )
+                for feature in (request.mm_features if groups else ())
             ],
             num_prompt_embeds=num_prompt_embeds,
             embed_hashes=embed_hashes,
-            resumable=request.resumable,
             kv_transfer_params=request.kv_transfer_params,
-            group_configs={config.group_idx: config for config in group_configs},
+            group_configs=groups,
         )
 
     def on_request_removed(self, req_id: str) -> None:
@@ -348,13 +366,13 @@ class OffloadingEventsTracker:
         group_config = state.group_configs.get(get_offload_group_idx(key))
         if (
             group_config is None
-            or not describes_group(group_config)
             or boundary is None
             or boundary <= 0
             or boundary % group_config.tokens_per_chunk != 0
         ):
             return None
-        if state.resumable or (state.kv_transfer_params or {}).get("_p_side_truncated"):
+        # A connector may truncate the request after registration.
+        if _is_p_side_truncated(state.kv_transfer_params):
             return None
         chunk_idx = boundary // group_config.tokens_per_chunk - 1
         last_hash_idx = (chunk_idx + 1) * group_config.hashes_per_chunk

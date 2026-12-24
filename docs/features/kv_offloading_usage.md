@@ -220,8 +220,8 @@ Sliding-window and chunked-local stores report extra keys only for
 the blocks after the last null page. If the connector did not capture the
 windowed store, it emits a placeholder. Placeholder events carry no tokens,
 parent hash, or namespace metadata.
-Consumers that need salted namespaces must enable `self_describing_kv_events`
-and ignore placeholder stores.
+For salted namespaces, enable `self_describing_kv_events` in the vLLM deployment.
+Event consumers must ignore placeholder stores when matching salted prefixes.
 
 ## Canonical Layout
 

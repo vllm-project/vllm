@@ -462,7 +462,12 @@ def test_store_preserves_extra_keys_after_request_freed(
         lora_request=LoRARequest("adapter", 7, "/adapter") if with_lora else None,
         mm_features=[
             MultiModalFeatureSpec(
-                None, "image", identifier, PlaceholderRange(offset, length)
+                None,
+                "image",
+                identifier,
+                PlaceholderRange(
+                    offset, length, is_embed=torch.ones(length, dtype=torch.bool)
+                ),
             )
             for identifier, offset, length in [("img0", 1, 2), ("img1", 6, 8)]
         ]
@@ -470,9 +475,15 @@ def test_store_preserves_extra_keys_after_request_freed(
         else None,
         prompt_embeds=embeddings if source == "embeddings" else None,
     )
+    mask_refs = [
+        weakref.ref(feature.mm_position.is_embed)
+        for feature in request.mm_features
+        if feature.mm_position.is_embed is not None
+    ]
     group = _group_config(block_size=4, blocks_per_chunk=2)
     tracker = _tracker()
     tracker.on_new_request(request, (group,))
+    assert all(ref() is not None for ref in mask_refs)
     keys = [make_offload_key(block_hashes[i], 0) for i in (1, 3)]
     positions = [(chunk_idx + 1) * 8 for chunk_idx in range(len(keys))]
     for chunk_idx, key in enumerate(keys):
@@ -485,6 +496,7 @@ def test_store_preserves_extra_keys_after_request_freed(
     gc.collect()
     assert request_ref() is None
     assert embeddings_ref() is None
+    assert all(ref() is None for ref in mask_refs)
 
     stores = list(
         tracker.take_events(
@@ -504,6 +516,31 @@ def test_store_preserves_extra_keys_after_request_freed(
     assert [event.lora_id for event in stores] == [7 if with_lora else None] * 2
     [removed] = tracker.take_events([_removed_event(keys)])
     assert removed.block_hashes == [_wire_hash(h) for h in block_hashes]
+
+
+@pytest.mark.parametrize("resumable", [True, False], ids=["resumable", "truncated"])
+@pytest.mark.cpu_test
+def test_placeholder_store_skips_prompt_embedding_snapshot(resumable):
+    # A meta tensor has a shape but no data, so reading it to hash would fail.
+    request = Request(
+        "placeholder",
+        None,
+        SamplingParams(max_tokens=1),
+        None,
+        prompt_embeds=torch.empty(4, 2, device="meta"),
+        block_hashes=[_hash(0)],
+        resumable=resumable,
+    )
+    if not resumable:
+        request.kv_transfer_params = {"_p_side_truncated": True}
+    tracker = _tracker()
+    tracker.on_new_request(request, (_group_config(),))
+    key = make_offload_key(request.block_hashes[0], 0)
+    [stored] = tracker.take_events(
+        [_stored_event([key], req_id=request.request_id, positions=[4])]
+    )
+    assert stored.block_size == 0
+    assert stored.extra_keys is None
 
 
 @pytest.mark.cpu_test
