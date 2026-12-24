@@ -1083,6 +1083,45 @@ async fn duplicate_external_request_ids_are_randomized_before_reaching_engine_co
     llm.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn abort_by_external_id_during_generate_submission() {
+    let ipc = IpcNamespace::new().unwrap();
+    let (llm, (mut dealer, _push)) = tokio::join!(
+        connect_async_llm_with_ipc(ipc.handshake_endpoint(), 0, "test-model", &ipc),
+        vllm_engine_core_client::test_utils::setup_mock_engine(
+            ipc.handshake_endpoint(),
+            EngineId::from_engine_index(0),
+        ),
+    );
+
+    // Poll generate first, then abort without waiting for the stream to be returned.
+    let ids = ["req-window".to_string()];
+    let (stream, aborted) = tokio::join!(
+        biased;
+        llm.generate(sample_generate_request(&ids[0], 4)),
+        llm.abort(&ids),
+    );
+    aborted.unwrap();
+    let mut stream = stream.unwrap();
+
+    let add = recv_engine_message(&mut dealer).await;
+    assert_eq!(add[0].as_ref(), &[0x00]);
+    let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+    assert_eq!(request.external_req_id.as_deref(), Some("req-window"));
+    let abort = timeout(Duration::from_secs(1), recv_engine_message(&mut dealer))
+        .await
+        .expect("missing Abort after Add");
+    assert_eq!(abort[0].as_ref(), &[0x01]);
+    let aborted_ids: Vec<String> = rmp_serde::from_slice(&abort[1]).unwrap();
+    assert_eq!(aborted_ids, vec![request.request_id]);
+
+    let terminal = stream.next().await.unwrap().unwrap();
+    assert_eq!(terminal.finish_reason, Some(FinishReason::Abort));
+    assert!(terminal.token_ids.is_empty());
+    assert!(stream.next().await.is_none());
+    llm.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn abort_resolves_external_request_id_to_internal_before_reaching_engine() {
     let ipc = IpcNamespace::new().unwrap();

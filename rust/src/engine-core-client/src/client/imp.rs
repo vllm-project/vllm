@@ -12,7 +12,7 @@ use futures::future::join_all;
 use parking_lot::Mutex;
 use thiserror_ext::AsReport as _;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, trace, warn};
 use vllm_metrics::{LoraInfoExporter, METRICS};
 use zeromq::RouterSendHalf;
@@ -20,7 +20,7 @@ use zeromq::RouterSendHalf;
 use crate::client::health::HealthProbes;
 use crate::client::readiness::{Readiness, RecheckGuard};
 use crate::client::state::{
-    AbortableRequest, AddSendGuard, OutputReceiver, OutputSender, RequestObserver, RequestRegistry,
+    AbortCompletion, AbortIds, OutputReceiver, OutputSender, RequestObserver, RequestRegistry,
     UtilityReceiver, UtilityRegistry,
 };
 use crate::client::stream::{EngineCoreOutputStream, EngineCoreStreamOutput};
@@ -136,39 +136,29 @@ impl ClientInner {
         }
     }
 
-    /// Register a newly added request. Return the selected engine id and the
-    /// per-request output channel bound to its `request_id`.
-    ///
-    /// When `data_parallel_rank` is provided, the request is routed to that
-    /// specific engine rank, bypassing load balancing. `lora_name` is the
-    /// request's LoRA adapter, tracked for `vllm:lora_requests_info`.
+    /// Make both IDs visible to aborts before the Add send starts.
     pub fn register_request(
         &self,
-        request_id: String,
-        lora_name: Option<String>,
-        data_parallel_rank: Option<u32>,
+        request: &EngineCoreRequest,
         stream_interval: NonZeroU32,
         observer: Option<Box<dyn RequestObserver>>,
-    ) -> Result<(EngineId, OutputReceiver, AddSendGuard)> {
+    ) -> Result<(EngineId, OutputReceiver, oneshot::Receiver<AbortCompletion>)> {
         let mut registry = self.request_reg.lock();
         if registry.is_closed() {
             return Err(self.closed_error());
         }
-        let registered = registry.register(
-            request_id.clone(),
-            lora_name,
-            data_parallel_rank,
+        let (engine_id, output_rx) = registry.register(
+            request.request_id.clone(),
+            request.lora_request.as_ref().map(|lora| lora.lora_name.clone()),
+            request.data_parallel_rank,
             stream_interval,
         )?;
-        let add_send_guard = registry
-            .add_send_gate(&request_id)
-            .try_lock_owned()
-            .expect("new request Add-send gate must be unlocked");
-        if let Some(observer) = observer {
-            registry.observe(&request_id, observer);
-        }
-        let (engine_id, output_rx) = registered;
-        Ok((engine_id, output_rx, add_send_guard))
+        let abort_on_add = registry.start_add(
+            &request.request_id,
+            request.external_req_id.clone(),
+            observer,
+        );
+        Ok((engine_id, output_rx, abort_on_add))
     }
 
     /// Allocate the next utility `call_id` and register its waiting receiver.
@@ -197,20 +187,6 @@ impl ClientInner {
         let _ = self.request_reg.lock().remove(request_id);
     }
 
-    /// Filter the given request IDs to the subset that are still tracked as
-    /// active and can be aborted, grouped by the engine that originally
-    /// accepted them.
-    pub fn abortable_requests(
-        &self,
-        request_ids: &[String],
-    ) -> Result<BTreeMap<EngineId, Vec<AbortableRequest>>> {
-        let registry = self.request_reg.lock();
-        if registry.is_closed() {
-            return Err(self.closed_error());
-        }
-        Ok(registry.abortable_requests(request_ids))
-    }
-
     /// Send a whole engine output batch to the request streams with one
     /// registry lock acquisition. Returns the outputs whose requests are no
     /// longer tracked.
@@ -229,20 +205,6 @@ impl ClientInner {
         request_ids: impl IntoIterator<Item = &'a String>,
     ) -> Vec<OutputSender> {
         self.request_reg.lock().finish_many(request_ids)
-    }
-
-    /// Finalize client-initiated aborts by pushing a terminal `Abort` output
-    /// down each request's stream and removing it from the registry. Returns
-    /// the request ids that were still active. See [`RequestRegistry::abort_many`].
-    pub fn abort_requests_locally<'a>(
-        &self,
-        request_ids: impl IntoIterator<Item = &'a String>,
-    ) -> Vec<String> {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        self.request_reg.lock().abort_many(request_ids, timestamp)
     }
 
     /// Apply one scheduler stats update for the given engine to the local
@@ -422,29 +384,13 @@ impl ClientInner {
         }
     }
 
-    /// Send the given message to the engine. The request should be first
-    /// registered via `register_request()` to ensure the request stream is
-    /// tracked.
-    pub async fn send_to_engine<T>(
-        &self,
-        engine_id: &EngineId,
-        request_type: EngineCoreRequestType,
-        payload: &T,
-    ) -> Result<()>
-    where
-        T: serde::Serialize + std::fmt::Debug,
-    {
-        let payload = Bytes::from(encode_msgpack(payload)?);
-        self.send_encoded_to_engine(engine_id, request_type, payload, Vec::new()).await
-    }
-
     /// Send an add request, moving large tensor buffers into auxiliary frames.
     pub async fn send_request_to_engine(
         &self,
         engine_id: &EngineId,
         mut payload: EngineCoreRequest,
         stream: EngineCoreOutputStream,
-        add_send_guard: AddSendGuard,
+        mut abort_on_add: oneshot::Receiver<AbortCompletion>,
     ) -> Result<EngineCoreOutputStream> {
         let aux_frames = payload.extract_aux_frames(self.msgpack_zero_copy_threshold);
         let payload = Bytes::from(encode_msgpack(&payload)?);
@@ -455,72 +401,73 @@ impl ClientInner {
             .spawn(async move {
                 // If the caller cancels, dropping the stream must enqueue Abort
                 // after Add, not while this detached send is still pending.
-                transport::send_message(
+                let add = transport::send_message(
                     &mut input_send,
                     &engine_id,
                     EngineCoreRequestType::Add.to_frame(),
                     payload,
                     aux_frames,
                 )
-                .await?;
-                drop(add_send_guard);
+                .await;
+
+                // Close before draining: a racing abort either hands us its
+                // completion sender or sees the closed channel and sends directly.
+                abort_on_add.close();
+                if let Ok(done) = abort_on_add.try_recv() {
+                    if let Err(error) = add {
+                        let error = Arc::new(error);
+                        let _ = done.send(Err(Error::Shared(error.clone())));
+                        return Err(Error::Shared(error));
+                    }
+                    let ids = [stream.request_id().to_owned()];
+                    let _ = done.send(send_abort(&mut input_send, &engine_id, &ids).await);
+                } else {
+                    add?;
+                }
                 Ok(stream)
             })
             .await?
     }
 
-    async fn send_encoded_to_engine(
-        &self,
-        engine_id: &EngineId,
-        request_type: EngineCoreRequestType,
-        payload: Bytes,
-        aux_frames: Vec<Bytes>,
-    ) -> Result<()> {
-        let mut input_send = self.input_send.clone();
-        let engine_id = engine_id.clone();
-
-        self.handle
-            .spawn(async move {
-                transport::send_message(
-                    &mut input_send,
-                    &engine_id,
-                    request_type.to_frame(),
-                    payload,
-                    aux_frames,
-                )
-                .await
-            })
-            .await?
-    }
-
-    /// Handle an abort request by sending the abort message to the engine.
-    pub async fn do_abort_requests(
-        &self,
-        engine_id: &EngineId,
-        request_ids: &[String],
-    ) -> Result<()> {
-        self.send_to_engine(engine_id, EngineCoreRequestType::Abort, &request_ids).await
-    }
-
-    /// Submit Abort only after each request's Add send has completed. The work
-    /// continues if the caller stops waiting for it.
-    pub async fn abort_requests_after_add(
-        self: &Arc<Self>,
-        abortable: BTreeMap<EngineId, Vec<AbortableRequest>>,
-    ) -> Result<()> {
-        let inner = Arc::clone(self);
-        self.handle
-            .spawn(async move {
-                for (engine_id, requests) in abortable {
-                    let mut request_ids = Vec::with_capacity(requests.len());
-                    for request in requests {
-                        request_ids.push(request.wait_until_add_sent().await);
-                    }
-                    inner.do_abort_requests(&engine_id, &request_ids).await?;
+    /// Resolve and remove requests together so a reused ID cannot change
+    /// which request we abort between lookup and removal.
+    pub(super) async fn abort_requests(&self, ids: AbortIds<'_>) -> Result<()> {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let batch = {
+            let mut registry = self.request_reg.lock();
+            if registry.is_closed() {
+                return Err(self.closed_error());
+            }
+            match ids {
+                AbortIds::Internal(ids) => registry.abort_many(ids, timestamp),
+                AbortIds::External(ids) => {
+                    let internal = registry.resolve_external_ids(ids);
+                    registry.abort_many(&internal, timestamp)
                 }
-                Ok(())
-            })
-            .await?
+            }
+        };
+        trace!(?ids, ?batch.by_engine, pending = batch.pending.len(), "sending abort request ids");
+
+        // Finish every send even if the caller stops waiting for the result.
+        if !batch.by_engine.is_empty() {
+            let mut input_send = self.input_send.clone();
+            self.handle
+                .spawn(async move {
+                    for (engine_id, request_ids) in batch.by_engine {
+                        send_abort(&mut input_send, &engine_id, &request_ids).await?;
+                    }
+                    Ok::<_, Error>(())
+                })
+                .await??;
+        }
+        for done in batch.pending {
+            done.await
+                .map_err(|_| client_closed!("Add task ended before sending Abort"))??;
+        }
+        Ok(())
     }
 
     /// Shut down by closing all active request streams and utility calls with a
@@ -569,6 +516,22 @@ impl ClientInner {
     }
 }
 
+/// Send an Abort from a task on the client's runtime.
+async fn send_abort(
+    input_send: &mut RouterSendHalf,
+    engine_id: &EngineId,
+    request_ids: &[String],
+) -> Result<()> {
+    transport::send_message(
+        input_send,
+        engine_id,
+        EngineCoreRequestType::Abort.to_frame(),
+        Bytes::from(encode_msgpack(&request_ids)?),
+        Vec::new(),
+    )
+    .await
+}
+
 /// Background loop that listens for request IDs to abort and sends abort
 /// messages to the engine. This is used to implement the auto-abort behavior
 /// when a request stream is dropped without being properly terminated.
@@ -583,6 +546,7 @@ pub(crate) async fn run_abort_loop(
     // lone abort is still forwarded promptly.
     const MAX_DRAIN: usize = 1024;
     let mut batch: Vec<AbortRequest> = Vec::new();
+    let mut input_send = inner.input_send.clone();
 
     while abort_rx.recv_many(&mut batch, MAX_DRAIN).await > 0 {
         let mut by_engine: BTreeMap<EngineId, Vec<String>> = BTreeMap::new();
@@ -609,7 +573,7 @@ pub(crate) async fn run_abort_loop(
         }
 
         for (engine_id, request_ids) in by_engine {
-            if let Err(error) = inner.do_abort_requests(&engine_id, &request_ids).await {
+            if let Err(error) = send_abort(&mut input_send, &engine_id, &request_ids).await {
                 warn!(
                     ?engine_id,
                     ?request_ids,
@@ -748,7 +712,6 @@ mod tests {
     use zeromq::{DealerSocket, RouterSocket, Socket, SocketRecv, SocketSend};
 
     use super::*;
-    use crate::client::output_channel::output_channel;
     use crate::mock_engine::default_ready_response;
     use crate::protocol::sampling::EngineCoreSamplingParams;
     use crate::test_utils::{IpcNamespace, decode_add_request, setup_mock_engine};
@@ -796,18 +759,18 @@ mod tests {
                 }],
             );
             let (abort_tx, mut abort_rx) = mpsc::unbounded_channel();
-            let (_output_tx, output_rx) = output_channel(NonZeroU32::MIN);
-            let stream =
-                EngineCoreOutputStream::new("req-1".to_string(), 0, None, abort_tx, output_rx);
-            let add_send_guard = Arc::new(tokio::sync::Mutex::new(())).try_lock_owned().unwrap();
             let request = EngineCoreRequest {
                 request_id: "req-1".to_string(),
                 prompt_token_ids: Some(vec![1].into()),
                 sampling_params: Some(EngineCoreSamplingParams::for_test()),
                 ..Default::default()
             };
+            let (_, output_rx, abort_on_add) =
+                inner.register_request(&request, NonZeroU32::MIN, None).unwrap();
+            let stream =
+                EngineCoreOutputStream::new("req-1".to_string(), 0, None, abort_tx, output_rx);
             let mut send =
-                Box::pin(inner.send_request_to_engine(&engine_id, request, stream, add_send_guard));
+                Box::pin(inner.send_request_to_engine(&engine_id, request, stream, abort_on_add));
 
             // The send runtime is not running yet, so cancellation happens
             // after spawning the send but before Add can enter the socket queue.
@@ -856,10 +819,14 @@ mod tests {
 
         // Pause between registration and the Add send so abort sees a pending request.
         let request_id = "req-explicit-abort".to_string();
-        let (engine_id, output_rx, add_send_guard) = client
-            .inner
-            .register_request(request_id.clone(), None, None, NonZeroU32::MIN, None)
-            .unwrap();
+        let request = EngineCoreRequest {
+            request_id: request_id.clone(),
+            prompt_token_ids: Some(vec![1].into()),
+            sampling_params: Some(EngineCoreSamplingParams::for_test()),
+            ..Default::default()
+        };
+        let (engine_id, output_rx, abort_on_add) =
+            client.inner.register_request(&request, NonZeroU32::MIN, None).unwrap();
         let stream = EngineCoreOutputStream::new(
             request_id.clone(),
             0,
@@ -876,15 +843,9 @@ mod tests {
             "Abort reached the engine before Add"
         );
 
-        let request = EngineCoreRequest {
-            request_id: request_id.clone(),
-            prompt_token_ids: Some(vec![1].into()),
-            sampling_params: Some(EngineCoreSamplingParams::for_test()),
-            ..Default::default()
-        };
         let stream = client
             .inner
-            .send_request_to_engine(&engine_id, request, stream, add_send_guard)
+            .send_request_to_engine(&engine_id, request, stream, abort_on_add)
             .await
             .unwrap();
 
@@ -907,6 +868,29 @@ mod tests {
 
         drop(stream);
         client.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_add_reports_the_send_error_to_a_pending_abort() {
+        // This client has no connected peer, so the Add send will fail.
+        let inner = test_inner().await;
+        let request = EngineCoreRequest {
+            request_id: "req-failed-add".to_string(),
+            ..Default::default()
+        };
+        let (engine_id, output_rx, abort_on_add) =
+            inner.register_request(&request, NonZeroU32::MIN, None).unwrap();
+        let (abort_tx, _abort_rx) = mpsc::unbounded_channel();
+        let ids = [request.request_id.clone()];
+        let stream = EngineCoreOutputStream::new(ids[0].clone(), 0, None, abort_tx, output_rx);
+
+        let mut abort = Box::pin(inner.abort_requests(AbortIds::Internal(&ids)));
+        assert!(futures::poll!(abort.as_mut()).is_pending());
+        let add = inner.send_request_to_engine(&engine_id, request, stream, abort_on_add).await;
+        let (Err(Error::Shared(add)), Err(Error::Shared(abort))) = (add, abort.await) else {
+            panic!("both callers should receive the Add error");
+        };
+        assert!(Arc::ptr_eq(&add, &abort));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

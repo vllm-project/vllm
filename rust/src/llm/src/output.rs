@@ -23,7 +23,6 @@ use vllm_engine_core_client::{
 use crate::RequestTimestamps;
 use crate::aux_output::AuxOutputRows;
 use crate::error::Result;
-use crate::inflight::RequestGuard;
 use crate::request_metrics::{RequestMetricsTracker, current_unix_timestamp_secs};
 use crate::weight_versions::{WeightVersionSpan, WeightVersions};
 
@@ -348,9 +347,6 @@ pub struct GenerateOutputStream {
     remote_prefill_cached_tokens: Option<usize>,
     raw_stream: EngineCoreOutputStream,
     request_metrics: RequestMetricsTracker,
-    /// Removes this request's external→internal tracking edge on drop. Held for
-    /// its `Drop` side effect only; never read directly.
-    _request_guard: RequestGuard,
 }
 
 impl GenerateOutputStream {
@@ -361,7 +357,6 @@ impl GenerateOutputStream {
         remote_prefill_cached_tokens: Option<usize>,
         raw_stream: EngineCoreOutputStream,
         request_metrics: RequestMetricsTracker,
-        request_guard: RequestGuard,
     ) -> Self {
         Self {
             remote_prefill_cached_tokens,
@@ -372,7 +367,6 @@ impl GenerateOutputStream {
             })),
             raw_stream,
             request_metrics,
-            _request_guard: request_guard,
         }
     }
 
