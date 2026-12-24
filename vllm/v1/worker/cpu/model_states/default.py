@@ -5,7 +5,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -43,8 +44,38 @@ class DefaultModelState(ModelState):
         self.mm_pruner = maybe_create_mm_pruner(
             self.model_config, model, self.rope_state, encoder_cache
         )
+        self.mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = None
+        self.mm_prefix_clamp_sliding_window: bool | None = None
+        if (
+            self.model_config.supports_multimodal_inputs
+            and self.model_config.is_mm_prefix_lm
+        ):
+            self.mm_prefix_ranges = {}
+            self.mm_prefix_clamp_sliding_window = any(
+                layer.mm_prefix_clamp_sliding_window
+                for layer in get_layers_from_vllm_config(
+                    vllm_config, Attention
+                ).values()
+            )
+
+    def get_mm_prefix_ranges(
+        self, new_req_data: NewRequestData
+    ) -> list[tuple[int, int]]:
+        sliding_window = (
+            None
+            if self.mm_prefix_clamp_sliding_window
+            else self.model_config.get_sliding_window()
+        )
+        return compute_mm_prefix_ranges(
+            new_req_data.mm_features,
+            sliding_window=sliding_window,
+        )
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if self.mm_prefix_ranges is not None:
+            self.mm_prefix_ranges[new_req_data.req_id] = self.get_mm_prefix_ranges(
+                new_req_data
+            )
         if self.rope_state is not None:
             # `prompt_embeds` is a passthrough modality with no grid info, but
             # M-RoPE assumes per-feature grids. Filter it out.
@@ -57,6 +88,10 @@ class DefaultModelState(ModelState):
                 new_req_data.prefill_token_ids,
                 mm_features=mm_features,
             )
+
+    def remove_request(self, req_id: str) -> None:
+        if self.mm_prefix_ranges is not None:
+            self.mm_prefix_ranges.pop(req_id, None)
 
     def dummy_inputs_embeds(self, num_tokens: int) -> torch.Tensor:
         """Pre-allocated inputs_embeds buffer for dummy runs (contents unused)."""
@@ -125,22 +160,11 @@ class DefaultModelState(ModelState):
         max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
 
         req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
-        if (
-            self.supports_mm_inputs
-            and self.encoder_cache is not None
-            and self.model_config.is_mm_prefix_lm
-        ):
-            mm_features = self.encoder_cache.mm_features
-            hf_text_config = self.model_config.hf_text_config
-            req_doc_ranges = compute_mm_prefix_ranges(
-                [mm_features.get(req_id, ()) for req_id in input_batch.req_ids],
-                sliding_window=self.model_config.get_sliding_window(),
-                clamp_sliding_window=getattr(
-                    self.model, "mm_prefix_clamp_sliding_window", False
-                )
-                or getattr(hf_text_config, "mm_prefix_clamp_sliding_window", False),
-                span_pad=getattr(self.model, "mm_prefix_span_leading_pad_modulus", 0),
-            )
+        if self.mm_prefix_ranges is not None:
+            req_doc_ranges = {
+                i: self.mm_prefix_ranges.get(req_id, [])
+                for i, req_id in enumerate(input_batch.req_ids)
+            }
 
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
