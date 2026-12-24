@@ -41,6 +41,23 @@ Key points from the PyTorch security guide:
 - Messages are sent unencrypted
 - Connections are accepted from anywhere without checks
 
+### Peer L1 KV cache sharing
+
+[`PeerL1Connector`](../features/peer_l1_share.md) serves KV cache block
+requests from other DP ranks.
+
+Each DP rank binds a ZeroMQ IPC socket in a user-owned directory with mode
+`0700` under `/tmp`. The reader verifies the directory before connecting.
+DP rank 0 generates a random 32-byte credential and distributes it through
+the worker handshake. The owner checks it on each request before decoding
+block keys. All ranks must run as the same trusted Unix user and share the
+IPC directory.
+
+Each rank also publishes KV cache events on an unauthenticated TCP port
+(the configured base port plus the DP index). Restrict these ports to a
+trusted network. Anyone who can connect can read prompt content from the
+token IDs, extra keys and session IDs in `BlockStored` events.
+
 ## Security Recommendations
 
 ### 1. **Network Isolation:**
