@@ -30,9 +30,10 @@ _ESCAPE_CLOSE = "\ue001"
 # Message keys the encoder reads that no client may set.
 _ENCODER_KEYS = ("content_blocks", "updated_tools", "wo_eos", "_tool_references")
 
-# As in deepseek-recipe, the only special tokens that assistant content and
-# reasoning content can contain are the grounding tokens; every other added
-# token there is plain text.
+# The only special tokens that assistant content, reasoning content, and tool
+# call arguments can contain are the grounding tokens; every other added token
+# there is plain text. deepseek-recipe keeps them in content and reasoning only;
+# V4.1's reference encoding also keeps them in tool call arguments.
 _ASSISTANT_SPECIAL_TOKENS = frozenset(
     {
         "<｜ref｜>",
@@ -135,13 +136,14 @@ def _normalize_messages(
                 message["_tool_references"] = tool_references
         elif content is not None:
             message["content"] = text_escape(content)
-        # Tool call names and arguments are plain text for every token.
+        # Tool call names are plain text; arguments keep the grounding tokens
+        # like other assistant text.
         for tool_call in message.get("tool_calls") or []:
             function = tool_call["function"]
             function["name"] = escape(function.get("name"))
             # The same parsing as the encoder, so what it renders is escaped.
             function["arguments"] = _escape_deep(
-                parse_tool_call_arguments(function.get("arguments")), escape
+                parse_tool_call_arguments(function.get("arguments")), escape_assistant
             )
 
     return result

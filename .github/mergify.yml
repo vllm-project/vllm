@@ -451,8 +451,7 @@ pull_request_rules:
   conditions:
     - label != stale
     - or:
-      - files~=^vllm/v1/spec_decode/
-      # Model Runner V2 keeps its speculators in a separate subtree.
+      - files~=^vllm/v1/metrics/spec_decode\.py
       - files~=^vllm/v1/worker/gpu/spec_decode/
       - files~=^tests/v1/spec_decode/
       - files~=^tests/v1/e2e/spec_decode/
