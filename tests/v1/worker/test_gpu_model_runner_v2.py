@@ -30,6 +30,7 @@ from vllm.config import (
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -765,6 +766,29 @@ def test_dummy_inputs_embeds_holds_random_input_id_embeddings(multimodal):
     assert inputs_embeds.shape == (6, model_config.get_inputs_embeds_size())
     torch.testing.assert_close(inputs_embeds[:5], expected)
     torch.testing.assert_close(state.dummy_inputs_embeds(5), expected)
+
+
+def test_update_requests_reuses_kv_block_copy_plan(gpu_model_runner_for_requests):
+    runner = gpu_model_runner_for_requests
+    original = torch.arange(20, device=runner.device).view(5, 4)
+    cache = original.clone()
+    runner.kv_caches = [cache]
+    runner.kv_cache_config = KVCacheConfig(5, [], [])
+
+    step = SchedulerOutput.make_empty()
+    runner.update_requests(step)
+    assert runner.kv_block_copy_plan is None
+
+    step.kv_cache_block_copies = [KVCacheBlockCopy(0, 2)]
+    runner.update_requests(step)
+    plan = runner.kv_block_copy_plan
+    assert plan is not None
+    assert torch.equal(cache, original[[0, 1, 0, 3, 4]])
+
+    step.kv_cache_block_copies = [KVCacheBlockCopy(1, 3), KVCacheBlockCopy(0, 4)]
+    runner.update_requests(step)
+    assert runner.kv_block_copy_plan is plan
+    assert torch.equal(cache, original[[0, 1, 0, 1, 0]])
 
 
 def test_speculator_request_hooks(gpu_model_runner_for_requests):
