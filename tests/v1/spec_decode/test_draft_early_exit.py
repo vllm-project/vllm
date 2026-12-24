@@ -7,10 +7,14 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.config.compilation import CUDAGraphMode
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.draft_early_exit import (
+    DraftEarlyExit,
     _draft_early_exit_kernel,
     rejections_of_drafted,
 )
+from vllm.v1.worker.gpu.spec_decode.gemma4.speculator import Gemma4Speculator
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
 
 
@@ -131,6 +135,58 @@ def test_draft_early_exit_kernel_matches_reference(num_steps, seed):
                     conf_gpu, idx_mapping, num_reqs, current, threshold, budget, True
                 )
             assert int(current) == expected
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA graph WHILE")
+def test_gemma4_draft_early_exit_graph():
+    """Fixed-position metadata is prepared once even when no decode step runs."""
+    device = torch.device("cuda")
+    num_steps = 7
+    early_exit = DraftEarlyExit(1, num_steps, device)
+    # Count executions on replay, not Python calls during capture.
+    metadata_updates = torch.zeros((), dtype=torch.int32, device=device)
+    decode_steps = torch.zeros_like(metadata_updates)
+
+    class CountingSpeculator(Gemma4Speculator):
+        def __init__(self):
+            self.early_exit = early_exit
+            self.current_draft_step = torch.tensor(1, device=device)
+            self.idx_mapping = torch.tensor([0], device=device)
+            self.draft_tokens = torch.ones(
+                (1, num_steps), dtype=torch.long, device=device
+            )
+            self.draft_token_confidence_probs = torch.ones_like(
+                self.draft_tokens, dtype=torch.float32
+            )
+
+        def _prepare_decode_metadata(self, *args, **kwargs):
+            metadata_updates.add_(1)
+
+        def _decode(self, *args, **kwargs):
+            decode_steps.add_(1)
+
+    speculator = CountingSpeculator()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        speculator._fused_multi_step_decode(
+            num_reqs=1,
+            num_tokens_padded=1,
+            attn_metadata={},
+            slot_mappings=None,
+            num_tokens_across_dp=None,
+            cudagraph_runtime_mode=CUDAGraphMode.FULL,
+            num_speculative_steps=num_steps,
+        )
+
+    # Prefill already produced the first draft token.
+    for budget, expected_steps in [(num_steps, num_steps - 1), (0, 0)]:
+        early_exit.set_stop_params(threshold=0.0, budget=budget)
+        metadata_updates.zero_()
+        decode_steps.zero_()
+        graph.replay()
+        assert metadata_updates.item() == 1
+        assert decode_steps.item() == expected_steps
+        assert early_exit.num_drafted.item() == expected_steps + 1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
