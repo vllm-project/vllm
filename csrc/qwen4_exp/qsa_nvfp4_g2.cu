@@ -151,9 +151,10 @@ __global__ void __launch_bounds__(128, 8) qsa_union_g2_kernel(
     int32_t* __restrict__ group_len, int32_t* __restrict__ group_req,
     int32_t* __restrict__ union_counts, int64_t stride_blocks_row, int rows,
     int num_requests, int block_topk, int num_pairs) {
+  constexpr int kNumWarps = 128 / 32;
   const int p = blockIdx.x, tid = threadIdx.x;
   __shared__ uint32_t ht[kHashSize];
-  __shared__ uint32_t s_total;
+  __shared__ uint32_t s_warp_miss[kNumWarps];
 
   auto ht_insert = [&](int32_t blk, int32_t out_idx) -> bool {
     uint32_t key_hi = static_cast<uint32_t>(blk) << 10;
@@ -235,9 +236,7 @@ __global__ void __launch_bounds__(128, 8) qsa_union_g2_kernel(
     group_len[ov_slot] = 0;
     group_req[ov_slot] = -1;
     union_counts[ov_slot] = 0;
-    s_total = static_cast<uint32_t>(n0_tot);
   }
-  __syncthreads();
 
   int32_t seq1 =
       (positions[r1] + 1 > 0) ? static_cast<int32_t>(positions[r1] + 1) : 0;
@@ -246,8 +245,14 @@ __global__ void __launch_bounds__(128, 8) qsa_union_g2_kernel(
   int32_t tail1 = ((seq1 & 3) > 0) ? vis1 : -1;
   const int32_t* b1 = block_ids + static_cast<int64_t>(r1) * stride_blocks_row;
   uint32_t* out_row = union_entries + static_cast<int64_t>(p) * kMaxUnionG2;
-  const int lane = tid & 31, n1_tot = n1 + (tail1 >= 0 ? 1 : 0);
+  const int lane = tid & 31, warp = tid >> 5;
+  const int n1_tot = n1 + (tail1 >= 0 ? 1 : 0);
 
+  // Second-token-only blocks are appended in candidate order: each warp's
+  // base is the miss count of the warps (and iterations) before it, not an
+  // atomicAdd, so the tile order and the output are run-to-run deterministic.
+  // `total` is block-uniform.
+  uint32_t total = static_cast<uint32_t>(n0_tot);
   for (int base = 0; base < ((n1_tot + 127) & ~127); base += 128) {
     int c = base + tid;
     int32_t blk = -1;
@@ -278,24 +283,28 @@ __global__ void __launch_bounds__(128, 8) qsa_union_g2_kernel(
       }
     }
     uint32_t ballot = __ballot_sync(0xFFFFFFFFu, is_miss);
-    int cnt = __popc(ballot);
-    if (cnt > 0) {
-      uint32_t wbase =
-          (lane == 0) ? atomicAdd(&s_total, static_cast<uint32_t>(cnt)) : 0u;
-      wbase = __shfl_sync(0xFFFFFFFFu, wbase, 0);
-      if (is_miss) {
-        uint32_t dst =
-            wbase + static_cast<uint32_t>(__popc(ballot & ((1u << lane) - 1u)));
-        if (dst < static_cast<uint32_t>(kMaxUnionG2)) {
-          out_row[dst] = (static_cast<uint32_t>(blk) << 2) | 2u;
-        }
+    if (lane == 0) s_warp_miss[warp] = static_cast<uint32_t>(__popc(ballot));
+    __syncthreads();
+    uint32_t wbase = total;
+#pragma unroll
+    for (int w = 0; w < kNumWarps; ++w) {
+      uint32_t warp_miss = s_warp_miss[w];
+      wbase += (w < warp) ? warp_miss : 0u;
+      total += warp_miss;
+    }
+    if (is_miss) {
+      uint32_t dst =
+          wbase + static_cast<uint32_t>(__popc(ballot & ((1u << lane) - 1u)));
+      if (dst < static_cast<uint32_t>(kMaxUnionG2)) {
+        out_row[dst] = (static_cast<uint32_t>(blk) << 2) | 2u;
       }
     }
+    // s_warp_miss is rewritten next iteration; this also orders iterations.
+    __syncthreads();
   }
-  __syncthreads();
   if (tid == 0) {
     union_counts[p] = static_cast<int32_t>(
-        s_total < static_cast<uint32_t>(kMaxUnionG2) ? s_total : kMaxUnionG2);
+        total < static_cast<uint32_t>(kMaxUnionG2) ? total : kMaxUnionG2);
   }
 }
 

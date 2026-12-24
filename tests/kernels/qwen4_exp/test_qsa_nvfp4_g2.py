@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GPU parity, NaN-safety, and CUDA-graph tests for SM89+ NVFP4 G<=2 QSA kernel."""
+"""GPU parity, NaN-safety, determinism, and CUDA-graph tests for the SM89+
+NVFP4 G<=2 QSA kernel."""
 
 import pytest
 import torch
@@ -156,6 +157,27 @@ def _make_inputs(rows: int, disjoint: bool, dense_prefix: bool, device: torch.de
     return q, k, v, block_ids, table, token_to_req, positions, gate
 
 
+def _make_overlapping_inputs(rows: int, device: torch.device):
+    """Paired tokens share 80% of their 512 selected blocks, as in real prefill.
+
+    The second token's own blocks are scattered over all candidate slots, so its
+    misses span every warp and every 128-candidate iteration of the union.
+    """
+    q, k, v, _, table, token_to_req, positions, gate = _make_inputs(
+        rows, True, False, device
+    )
+    gen = torch.Generator().manual_seed(1)
+    vis = 4096 // 4
+    block_ids = torch.empty((rows, 512), dtype=torch.int32)
+    for p in range(0, rows, 2):
+        perm = torch.randperm(vis, generator=gen)
+        first, extra = perm[:512], perm[512:614]
+        second = torch.cat((first[: 512 - extra.numel()], extra))
+        block_ids[p] = first[torch.randperm(512, generator=gen)]
+        block_ids[p + 1] = second[torch.randperm(512, generator=gen)]
+    return q, k, v, block_ids.to(device), table, token_to_req, positions, gate
+
+
 _SKIP = pytest.mark.skipif(
     not _has_qsa_nvfp4_g2_op(),
     reason="Requires SM89+ GPU with qwen4_exp_qsa_nvfp4_g2 compiled",
@@ -217,6 +239,36 @@ def test_qsa_nvfp4_g2_parity(
     assert used is (rows >= 64)
     if used:
         torch.testing.assert_close(out_disp, out_g2, atol=0.0, rtol=0.0)
+
+
+@_SKIP
+@pytest.mark.parametrize("rows", [72, 600])
+def test_qsa_nvfp4_g2_partial_overlap_deterministic(rows: int):
+    """Pairs selecting different blocks match the reference, bitwise every run."""
+    device = torch.device("cuda")
+    q, k, v, block_ids, table, token_to_req, positions, gate = _make_overlapping_inputs(
+        rows, device
+    )
+    first = torch.empty_like(q)
+    qsa_nvfp4_g2(q, k, v, block_ids, table, token_to_req, positions, first, gate)
+
+    sample = [*range(4), *range(rows - 4, rows)]
+    ref_pt = _ref_qsa_nvfp4_attention(
+        q[sample],
+        k,
+        v,
+        block_ids[sample],
+        table,
+        token_to_req[sample],
+        positions[sample],
+        gate[sample],
+    )
+    torch.testing.assert_close(first[sample], ref_pt, atol=5e-2, rtol=5e-2)
+
+    for _ in range(10):
+        out = torch.empty_like(q)
+        qsa_nvfp4_g2(q, k, v, block_ids, table, token_to_req, positions, out, gate)
+        assert torch.equal(out.view(torch.int16), first.view(torch.int16))
 
 
 @_SKIP
