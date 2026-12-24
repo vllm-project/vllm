@@ -334,7 +334,7 @@ def test_request_audio_hop_length_matches_engine(hop_length: int) -> None:
     )
 
 
-@pytest.mark.parametrize("max_length", [16000, 32000])
+@pytest.mark.parametrize("max_length", [16000, 16050])
 @pytest.mark.parametrize("num_audios", [1, 2])
 def test_truncated_audio_lengths_match_features(
     max_length: int, num_audios: int
@@ -346,9 +346,7 @@ def test_truncated_audio_lengths_match_features(
     )
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     rng = np.random.RandomState(0)
-    audios = [
-        rng.randn(48000 + i * 16000).astype(np.float32) for i in range(num_audios)
-    ]
+    audios = [rng.randn(n).astype(np.float32) for n in (48000, 8000)[:num_audios]]
     prompt = "<|audio_start|><|audio_pad|><|audio_end|>" * num_audios
     kwargs = {"truncation": True, "max_length": max_length}
     actual = processor(
@@ -367,3 +365,4 @@ def test_truncated_audio_lengths_match_features(
     assert isinstance(features, torch.Tensor)
     assert int(lengths.sum()) == features.shape[-1]
     torch.testing.assert_close(lengths, expected["feature_attention_mask"].sum(-1))
+    assert [len(mask) for mask in data["feature_attention_mask"]] == lengths.tolist()
