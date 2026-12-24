@@ -20,11 +20,12 @@ SYSTEM_PROMPT = (
 )
 MODEL_NAME = "qwen-audio-jev"
 DECIDE = "<decide>"
+DECIDE_STREAMING = "<decide_streaming>"
 AUDIO_START, AUDIO_PAD, AUDIO_END = "<|audio_start|>", "<|audio_pad|>", "<|audio_end|>"
 #: Tokens that would change the prompt's structure if a request carried them.
 RESERVED = (
     DECIDE,
-    "<decide_streaming>",
+    DECIDE_STREAMING,
     AUDIO_START,
     AUDIO_PAD,
     AUDIO_END,
