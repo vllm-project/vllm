@@ -110,6 +110,7 @@ fn historical_developer_stays_as_user_content() {
             },
             AssistantContentBlock::Text {
                 text: "old answer".to_string(),
+                phase: None,
             },
         ]),
         ChatMessage::user("next question"),
@@ -484,6 +485,7 @@ fn system_to_assistant_transitions_in_chat_and_thinking_modes() {
                     },
                     AssistantContentBlock::Text {
                         text: "answer".to_string(),
+                        phase: None,
                     },
                 ]),
             ],
@@ -696,9 +698,11 @@ fn content_parts_are_joined_by_a_blank_line_for_every_role() {
             ChatMessage::assistant_blocks(vec![
                 AssistantContentBlock::Text {
                     text: "answer one".to_string(),
+                    phase: None,
                 },
                 AssistantContentBlock::Text {
                     text: "answer two".to_string(),
+                    phase: None,
                 },
                 AssistantContentBlock::ToolCall(AssistantToolCall {
                     id: "call_1".to_string(),
@@ -800,6 +804,7 @@ fn drop_thinking_false_keeps_prior_assistant_reasoning() {
                 },
                 AssistantContentBlock::Text {
                     text: "old answer".to_string(),
+                    phase: None,
                 },
             ]),
             ChatMessage::user("next"),
@@ -1016,6 +1021,7 @@ fn client_special_token_spellings_encode_as_plain_text() {
             },
             AssistantContentBlock::Text {
                 text: SPELLED.into(),
+                phase: None,
             },
             AssistantContentBlock::ToolCall(AssistantToolCall {
                 id: "call_1".into(),
