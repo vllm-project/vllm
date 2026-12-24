@@ -25,6 +25,9 @@ from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
+if HAS_TRITON:
+    from vllm.v1.worker.gpu.sample import topk_topp_triton
+
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
@@ -33,7 +36,6 @@ _GROUPS_PER_SG = 16
 _SG_SIZE = _GROUP_SIZE * _GROUPS_PER_SG  # 512
 _LEVELS_BLOCK = 4096
 _MAX_SPLITS = 32
-_MAX_VOCAB_SIZE = 1 << 20  # 1,048,576 (SG_BLOCK <= 2048)
 MAX_TOPK = 128
 _MIN_K_PAD = 16
 
@@ -364,7 +366,7 @@ def get_topk_first_n_keep(
     ):
         return 0
     if (
-        logits.device.type not in ("cuda", "xpu")
+        not logits.is_cuda
         or logits.ndim != 2
         or logits.stride(-1) != 1
         or logits.shape[0] == 0
@@ -402,7 +404,7 @@ def get_topk_first_n_keep(
     if np.any((non_greedy_k < 1) | (non_greedy_k > MAX_TOPK)):
         return 0
     vocab_size = logits.shape[1]
-    if vocab_size > _MAX_VOCAB_SIZE:
+    if not topk_topp_triton.is_supported(vocab_size):
         return 0
     return min(int(non_greedy_k.max()), vocab_size)
 
