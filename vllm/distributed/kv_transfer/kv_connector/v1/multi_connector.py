@@ -14,6 +14,7 @@ from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    AdmissionLimits,
     CopyBlocksOp,
     KVConnectorBase_V1,
     KVConnectorHandshakeMetadata,
@@ -412,6 +413,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         for connector in self._connectors:
             connector.bind_kv_cache_manager(kv_cache_manager)
+
+    def bind_admission_limits(
+        self, get_admission_limits: Callable[["Request", bool], AdmissionLimits]
+    ) -> None:
+        for connector in self._connectors:
+            connector.bind_admission_limits(get_admission_limits)
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         for c in self._connectors:
