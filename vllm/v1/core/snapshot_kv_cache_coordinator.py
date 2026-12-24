@@ -166,7 +166,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             )
             if layout.composable:
                 checked = self._checked_windows.pop(rid, 0)
-                # On free, retained or borrowed windows can appear behind it.
+                # On free, windows borrowed from a sibling can appear behind it.
                 if final_length is None:
                     start = max(start, round_down(min(checked, end), layout.alignment))
                     self._checked_windows[rid] = end
@@ -248,34 +248,6 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             return
         self._commit_snapshots(request)
 
-    def _cache_windows_on_free(
-        self, request: Request, tables: Sequence[list[KVCacheBlock]], boundary: int
-    ) -> None:
-        """Hash the windows ending at the same boundary as the decode state."""
-        if not boundary:
-            return
-        for gid, group in self.layout.state_groups.items():
-            if gid in self.layout.pending_group_ids:
-                continue
-            bs = self.group_block_sizes[gid]
-            start, end = group.get_required_context_block_range(boundary, boundary)
-            blocks = tables[gid]
-            if end > len(blocks):
-                continue
-            missing = [b.block_hash is None for b in blocks[start:end]]
-            if not any(missing):
-                continue
-            self.block_pool.cache_full_blocks(
-                request=request,
-                blocks=blocks,
-                num_cached_blocks=start,
-                num_full_blocks=end,
-                block_size=bs,
-                kv_cache_group_id=gid,
-                block_mask=missing,
-                materialized=True,
-            )
-
     def _completed_turn(self, request: Request) -> bool:
         return bool(self.layout.pending_group_ids) and request.status in (
             RequestStatus.FINISHED_STOPPED,
@@ -306,9 +278,9 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             len(request.block_hashes) * self.layout.hash_block_size,
         )
         completed_turn_hashes = None
-        boundary = round_down(processed, self.scheduler_block_size)
         if self._keep_kv_only(request):
             # The connector can reuse only a scheduler-aligned prefix.
+            boundary = round_down(processed, self.scheduler_block_size)
             if boundary > cache.committed_length(request.request_id):
                 released = cache.commit(
                     request.request_id,
@@ -321,7 +293,6 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         else:
             for manager in self.single_type_managers:
                 manager.cache_blocks_on_free(request)
-            self._cache_windows_on_free(request, tables, boundary)
             self._commit_snapshots(request, tables, final_length=processed)
             if self._completed_turn(request):
                 completed_turn_hashes = request.block_hashes

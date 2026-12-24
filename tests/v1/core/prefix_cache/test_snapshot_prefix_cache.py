@@ -307,12 +307,33 @@ def test_conv_hit_waits_for_writer(layout: str):
     assert _step(scheduler).num_scheduled_tokens == {repeat.request_id: 5}
 
 
-@pytest.mark.parametrize("layout", ["swa", "conv", "swa+mamba"])
-def test_window_layout_keeps_the_decode_crossed_window(layout: str):
-    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=400)
-    prompt = list(range(40))
-    _run(scheduler, _request(prompt, max_tokens=60))
-    assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == 96
+@pytest.mark.parametrize("preempt", [False, True])
+@pytest.mark.parametrize("layout", ["swa", "conv", "sparse-swa", "swa+mamba", "mamba"])
+def test_answers_are_kept_as_in_block_mode(layout: str, preempt: bool):
+    hits = []
+    for mode in ("block", "snapshot"):
+        scheduler = _scheduler(LAYOUTS[layout](), num_blocks=400, mode=mode)
+        request = _request(list(range(40)), max_tokens=60)
+        scheduler.add_request(request)
+        for _ in range(59):
+            _step(scheduler)
+        if preempt:
+            scheduler.running.remove(request)
+            scheduler._preempt_request(request, 0.0)
+        else:
+            _run(scheduler)
+        hits.append(_hit(scheduler, list(request.all_token_ids)))
+    assert hits[0] == hits[1] == (96 if layout == "mamba" else 32)
+
+
+def test_unused_answers_do_not_evict_prompts():
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=56)
+    idle = list(range(65))
+    _run(scheduler, _request(idle))
+    for i in range(1, 5):
+        prompt = list(range(1000 * i, 1000 * i + 33))
+        _run(scheduler, _request(prompt, max_tokens=100))
+    assert _hit(scheduler, idle) == 64
 
 
 def _pop_uncached(scheduler: Scheduler) -> list:
