@@ -50,7 +50,7 @@ from vllm.v1.core.encoder_cache_manager import (
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId, KVCacheBlock
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -115,9 +115,9 @@ class _KVLoad:
     fail_fast: bool
     # Only retained until the synchronous load's own output arrives.
     blocks: tuple[list[int], ...] = ()
-    # Prefix-cache hashes snapshotted when blocks return to the pool before
-    # the load's output arrives, so reused physical blocks are skipped.
-    detached_hashes: tuple[list[BlockHashWithGroupId | None], ...] | None = None
+    # Physical block allocation generations snapshotted when blocks detach
+    # before the load's output arrives, so reallocated blocks are skipped.
+    detached_gens: tuple[list[int], ...] | None = None
 
 
 class Scheduler(SchedulerInterface):
@@ -2146,12 +2146,9 @@ class Scheduler(SchedulerInterface):
         )
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
-        detached_load = (
-            self._detach_kv_load(request) if self.connector is not None else None
-        )
+        if self.connector is not None:
+            self._detach_kv_load(request)
         self._free_request_blocks(request)
-        if detached_load is not None and self._request_blocks_can_be_freed(request):
-            self._snapshot_detached_hashes(detached_load)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
@@ -2873,7 +2870,7 @@ class Scheduler(SchedulerInterface):
         if sync_loads:
             for load in sync_loads.values():
                 load.blocks = ()
-                load.detached_hashes = None
+                load.detached_gens = None
                 if load.request.status == RequestStatus.PREEMPTED:
                     self._kv_load_policies.pop(load.request, None)
         if kv_connector_output and kv_connector_output.mrope_position_deltas:
@@ -3799,9 +3796,8 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
-        detached_load = (
-            self._detach_kv_load(request) if self.connector is not None else None
-        )
+        if self.connector is not None:
+            self._detach_kv_load(request)
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
@@ -3831,8 +3827,6 @@ class Scheduler(SchedulerInterface):
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
             self._free_blocks(request)
-            if detached_load is not None and self._request_blocks_can_be_freed(request):
-                self._snapshot_detached_hashes(detached_load)
 
         return kv_xfer_params, ec_xfer_params
 
@@ -3857,45 +3851,52 @@ class Scheduler(SchedulerInterface):
             request.last_sched_seq <= self.processed_step_seq
         )
 
-    def _detach_kv_load(self, request: Request) -> _KVLoad | None:
+    def _detach_kv_load(self, request: Request) -> None:
         load = self._kv_load_policies.get(request)
         if load is None:
-            return None
-        if load.blocks and request.num_computed_tokens:
-            # A later chunk can already be cached. Capture it before detaching
-            # the block table, even when the connector defers the actual free.
+            return
+        if load.blocks and load.detached_gens is None and request.num_computed_tokens:
+            # A later chunk can already be cached. Capture its blocks and
+            # allocation generations before detaching the block table, even
+            # when the connector defers the actual free.
             load.blocks = self.kv_cache_manager.get_block_ids_from_token(
                 request.request_id, load.start_token
             )
+            managers = self.kv_cache_manager.coordinator.single_type_managers
+            load.detached_gens = tuple(
+                [managers[group].block_pool.blocks[bid].alloc_gen for bid in ids]
+                for group, ids in enumerate(load.blocks)
+            )
             if not request.is_finished() and not request.has_failed_kv_load:
-                return load
-            self._kv_load_policies.pop(request)
-            return load
+                return
         self._kv_load_policies.pop(request)
-        return None
-
-    def _snapshot_detached_hashes(self, load: _KVLoad) -> None:
-        managers = self.kv_cache_manager.coordinator.single_type_managers
-        load.detached_hashes = tuple(
-            [managers[group].block_pool.blocks[bid].block_hash for bid in ids]
-            for group, ids in enumerate(load.blocks)
-        )
 
     def _live_load_blocks(self, load: _KVLoad) -> tuple[list[int], ...]:
-        if load.detached_hashes is None:
+        if load.detached_gens is None:
             return load.blocks
         managers = self.kv_cache_manager.coordinator.single_type_managers
         return tuple(
             [
                 bid
-                for bid, expected in zip(ids, hashes)
-                if expected is not None
-                and managers[group].block_pool.blocks[bid].block_hash == expected
+                for bid, expected in zip(ids, gens)
+                if managers[group].block_pool.blocks[bid].alloc_gen == expected
             ]
-            for group, (ids, hashes) in enumerate(
-                zip(load.blocks, load.detached_hashes)
-            )
+            for group, (ids, gens) in enumerate(zip(load.blocks, load.detached_gens))
         )
+
+    @staticmethod
+    def _dead_sync_blocks(
+        sync_loads: dict[str, _KVLoad] | None,
+        live_sync_blocks: dict[str, tuple[list[int], ...]] | None,
+    ) -> set[int]:
+        """Single-group detached sync block IDs already reallocated."""
+        if not sync_loads or not live_sync_blocks:
+            return set()
+        dead: set[int] = set()
+        for rid, load in sync_loads.items():
+            if load.detached_gens is not None and load.blocks:
+                dead.update(set(load.blocks[0]) - set(live_sync_blocks[rid][0]))
+        return dead
 
     def _free_request_blocks(self, request: Request):
         """Free the request's KV blocks, deferring the return to the block
@@ -4592,7 +4593,10 @@ class Scheduler(SchedulerInterface):
                         rid, prior.start_token
                     )
                     optional[0].update(invalid.intersection(ids))
-            required[0].update(invalid - optional[0])
+            sync_invalid = invalid - self._dead_sync_blocks(
+                sync_loads, live_sync_blocks
+            )
+            required[0].update(sync_invalid - optional[0])
 
         if not any(optional):
             return set()
@@ -4781,9 +4785,12 @@ class Scheduler(SchedulerInterface):
         )
 
         # handle sync loads (may be cached, collect blocks for eviction)
+        sync_invalid = invalid_block_ids - self._dead_sync_blocks(
+            sync_loads, live_sync_blocks
+        )
         sync_failed_req_ids, sync_failed_tokens, sync_blocks_to_evict = (
             self._update_requests_with_invalid_blocks(
-                self.running, invalid_block_ids, evict_blocks=True
+                self.running, sync_invalid, evict_blocks=True
             )
         )
 

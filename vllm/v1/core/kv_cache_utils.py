@@ -163,6 +163,8 @@ class KVCacheBlock:
     block_id: int
     # Reference count.
     ref_cnt: int = 0
+    # Monotonic count incremented on each fresh allocation in get_new_blocks.
+    alloc_gen: int = field(default=0, repr=False, compare=False, kw_only=True)
     # Deferred frees may contain blocks from multiple pools. Weak to avoid ref cycles.
     pool: "weakref.ref[BlockPool] | None" = field(
         default=None, repr=False, compare=False, kw_only=True

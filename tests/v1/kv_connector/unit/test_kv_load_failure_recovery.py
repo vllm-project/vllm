@@ -967,6 +967,154 @@ def test_aborted_load_failure_ignores_reused_physical_blocks(
     assert_scheduler_empty(scheduler)
 
 
+@pytest.mark.parametrize("by_block", [False, True])
+@pytest.mark.parametrize("policy", ["fail", "recompute", None])
+@pytest.mark.parametrize("enable_prefix_caching", [True, False])
+def test_aborted_load_failure_ignores_same_prefix_reallocation(
+    by_block, policy, enable_prefix_caching
+):
+    """Recomputing the same prefix with skip_reading_prefix_cache=True into a
+    reallocated physical block produces an identical block_hash on that block
+    ID. Allocation generations must still distinguish the new allocation from
+    the aborted load."""
+    config = create_vllm_config(
+        kv_role="kv_producer",
+        kv_load_failure_policy="fail",
+        max_num_batched_tokens=32,
+    )
+    config.scheduler_config.async_scheduling = True
+    config.scheduler_config.async_scheduling_depth = 4
+    config.scheduler_config.scheduler_reserve_full_isl = False
+    config.cache_config.enable_prefix_caching = enable_prefix_caching
+    # 6 blocks total (0=null, 1..5 usable): A takes [1, 2, 3], aborts and frees
+    # [3, 2, 1] behind [4, 5]. With prefix caching enabled, chunked B allocates
+    # [4, 5] then [3] -> [4, 5, 3], colliding on (block_id=3, block_hash=h3).
+    scheduler = create_scheduler(config, num_blocks=6)
+    assert not scheduler.defer_block_free
+    scheduler.connector = connector = create_mock_connector()
+    connector.take_events.return_value = ()
+    connector.request_finished.return_value = (False, None)
+    connector.get_kv_load_failure_policy.return_value = policy
+
+    req_a = create_request(num_tokens=48, common_prefix_len=48)
+    req_b = create_request(num_tokens=48, common_prefix_len=48)
+    req_b.sampling_params.skip_reading_prefix_cache = True
+    req_b.prefix_cache_hit_limit = req_b.get_prefix_cache_hit_limit()
+    assert req_b.prefix_cache_hit_limit == 0
+    matches = {req_a.request_id: (16, False)}
+    connector.get_num_new_matched_tokens.side_effect = lambda req, _: matches.pop(
+        req.request_id, (0, False)
+    )
+
+    scheduler.max_num_scheduled_tokens = 16
+    scheduler.add_request(req_a)
+    step1 = scheduler.schedule()
+    a_step1_blocks = list(scheduler.kv_cache_manager.get_block_ids(req_a.request_id)[0])
+    step2 = scheduler.schedule()
+    a_step2_blocks = list(scheduler.kv_cache_manager.get_block_ids(req_a.request_id)[0])
+    assert a_step2_blocks == [1, 2, 3]
+    old_block3_hash = scheduler.kv_cache_manager.block_pool.blocks[3].block_hash
+
+    scheduler.finish_requests([req_a.request_id], RequestStatus.FINISHED_ABORTED)
+    scheduler.max_num_scheduled_tokens = 32
+    scheduler.add_request(req_b)
+    step3 = scheduler.schedule()
+    step4 = scheduler.schedule()
+    b_blocks = list(scheduler.kv_cache_manager.get_block_ids(req_b.request_id)[0])
+    if enable_prefix_caching:
+        assert b_blocks == [4, 5, 3]
+        assert old_block3_hash is not None
+        assert (
+            scheduler.kv_cache_manager.block_pool.blocks[3].block_hash
+            == old_block3_hash
+        )
+    else:
+        assert set(b_blocks) & set(a_step2_blocks)
+
+    failure = (
+        {"invalid_block_ids": {a_step1_blocks[0]}}
+        if by_block
+        else {"failed_sync_recving": {req_a.request_id}}
+    )
+    out1 = create_model_runner_output([req_a], **failure)
+    out1.sampled_token_ids = [[]]
+    scheduler.update_from_output(step1, out1)
+
+    assert req_b.status == RequestStatus.RUNNING
+    if enable_prefix_caching:
+        assert all(_cached(scheduler, ([bid],)) for bid in b_blocks)
+        assert not _cached(scheduler, ([1, 2],))
+    out2 = create_model_runner_output([req_a])
+    out2.sampled_token_ids = [[]]
+    scheduler.update_from_output(step2, out2)
+    scheduler.finish_requests([req_b.request_id], RequestStatus.FINISHED_ABORTED)
+    out3 = create_model_runner_output([req_b])
+    out3.sampled_token_ids = [[]]
+    scheduler.update_from_output(step3, out3)
+    scheduler.update_from_output(step4, create_model_runner_output([req_b]))
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
+def test_invalid_block_id_reused_directly_after_abort_leaves_new_request_intact():
+    """When a connector reports invalid_block_ids={b0} for an aborted sync load
+    whose physical block b0 was already reallocated to a new running request,
+    the new request must not be failed, preempted, or have b0 evicted."""
+    config = create_vllm_config(
+        kv_role="kv_producer",
+        kv_load_failure_policy="fail",
+        max_num_batched_tokens=48,
+    )
+    config.scheduler_config.async_scheduling = True
+    config.scheduler_config.async_scheduling_depth = 3
+    config.scheduler_config.scheduler_reserve_full_isl = False
+    # 4 blocks total (1..3 usable): A takes [1, 2, 3], aborts, B takes all 3
+    # (including block 1 itself!) with skip_reading_prefix_cache=True.
+    scheduler = create_scheduler(config, num_blocks=4)
+    assert not scheduler.defer_block_free
+    scheduler.connector = connector = create_mock_connector()
+    connector.take_events.return_value = ()
+    connector.request_finished.return_value = (False, None)
+    connector.get_kv_load_failure_policy.return_value = "fail"
+
+    req_a = create_request(num_tokens=48, common_prefix_len=48)
+    req_b = create_request(num_tokens=48, common_prefix_len=48)
+    req_b.sampling_params.skip_reading_prefix_cache = True
+    req_b.prefix_cache_hit_limit = req_b.get_prefix_cache_hit_limit()
+    assert req_b.prefix_cache_hit_limit == 0
+    matches = {req_a.request_id: (16, False)}
+    connector.get_num_new_matched_tokens.side_effect = lambda req, _: matches.pop(
+        req.request_id, (0, False)
+    )
+
+    scheduler.max_num_scheduled_tokens = 16
+    scheduler.add_request(req_a)
+    step1 = scheduler.schedule()
+    a_step1_blocks = list(scheduler.kv_cache_manager.get_block_ids(req_a.request_id)[0])
+    step2 = scheduler.schedule()
+
+    scheduler.finish_requests([req_a.request_id], RequestStatus.FINISHED_ABORTED)
+    scheduler.max_num_scheduled_tokens = 48
+    scheduler.add_request(req_b)
+    step3 = scheduler.schedule()
+    b_blocks = list(scheduler.kv_cache_manager.get_block_ids(req_b.request_id)[0])
+    assert a_step1_blocks[0] in b_blocks
+
+    out1 = create_model_runner_output([req_a], invalid_block_ids={a_step1_blocks[0]})
+    out1.sampled_token_ids = [[]]
+    scheduler.update_from_output(step1, out1)
+
+    assert req_b.status == RequestStatus.RUNNING
+    assert all(_cached(scheduler, ([bid],)) for bid in b_blocks)
+    out2 = create_model_runner_output([req_a])
+    out2.sampled_token_ids = [[]]
+    scheduler.update_from_output(step2, out2)
+    scheduler.finish_requests([req_b.request_id], RequestStatus.FINISHED_ABORTED)
+    scheduler.update_from_output(step3, create_model_runner_output([req_b]))
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
 @pytest.mark.parametrize("detach", ["abort", "preempt"])
 @pytest.mark.parametrize("by_block", [False, True])
 @pytest.mark.parametrize("policy", ["fail", "recompute"])
