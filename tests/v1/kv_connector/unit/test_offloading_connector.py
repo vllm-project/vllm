@@ -7,6 +7,7 @@ import msgspec
 import msgspec.msgpack
 import prometheus_client
 import pytest
+import torch
 import zmq
 from tqdm import tqdm
 from transformers import Qwen3MoeConfig
@@ -17,8 +18,12 @@ from vllm.distributed.kv_events import BlockStored, KVEventBatch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
+from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
@@ -1038,6 +1043,80 @@ def test_gdn_cpu_offload_decode_checkpoint(vllm_runner, monkeypatch, async_sched
         assert gpu.num_cached_tokens == 2 * block
         assert counter("vllm:external_prefix_cache_hits") == before_hits
         assert cpu.outputs[0].token_ids == gpu.outputs[0].token_ids
+
+
+def _zero_mamba_states(model: torch.nn.Module) -> None:
+    for module in model.modules():
+        states = getattr(module, "kv_cache", None)
+        if isinstance(states, (list, tuple)):
+            for state in states:
+                state.zero_()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_mamba_hybrid_sync_load_from_cpu(monkeypatch):
+    """A CPU-tier hit loaded within the step (sync_load_budget_bytes) must
+    resume from the loaded recurrent state: the Mamba prefix-cache pre-copy
+    reads the hit block before the forward."""
+    # Run the engine in this process to reach its scheduler's config and count
+    # the sync loads its worker starts.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    num_sync_loads = 0
+    start_kv_transfers = OffloadingConnectorWorker.start_kv_transfers
+
+    def count_sync_loads(self, metadata):
+        nonlocal num_sync_loads
+        num_sync_loads += sum(entry.sync for entry in metadata.load_jobs.values())
+        start_kv_transfers(self, metadata)
+
+    monkeypatch.setattr(
+        OffloadingConnectorWorker, "start_kv_transfers", count_sync_loads
+    )
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 2 << 30},
+    )
+    llm = LLM(
+        model="Qwen/Qwen3.5-0.8B",
+        max_model_len=4096,
+        gpu_memory_utilization=0.5,
+        kv_transfer_config=kv_transfer_config,
+        language_model_only=True,
+        enable_prefix_caching=True,
+    )
+    try:
+        # Config turns sync loads off for Mamba models; force them on.
+        client = llm.llm_engine.engine_core
+        assert isinstance(client, InprocClient)
+        connector = client.engine_core.scheduler.get_kv_connector()
+        assert isinstance(connector, OffloadingConnector)
+        connector.scheduler.config = connector.scheduler.config._replace(
+            sync_load_budget_bytes=1 << 30
+        )
+
+        # A predictable prompt keeps greedy argmax margins wide, so cold
+        # prefill and resume-from-cache agree despite rounding differences.
+        tokenizer = llm.get_tokenizer()
+        ids = tokenizer.encode("The cat sat on the mat. " * 300)[:2400]
+        prompt = TokensPrompt(prompt_token_ids=ids)
+        params = SamplingParams(max_tokens=32, temperature=0, ignore_eos=True)
+
+        cold = llm.generate([prompt], params, use_tqdm=False)[0]
+        _wait_for_prefix_cache_reset(llm)
+        # The hit may be loaded into the blocks of the cold run, where a read
+        # before the load would still find the right state.
+        llm.apply_model(_zero_mamba_states)
+        hit = llm.generate([prompt], params, use_tqdm=False)[0]
+
+        # Loaded from the CPU tier within the step, with a suffix left to
+        # compute.
+        assert num_sync_loads > 0
+        assert hit.num_cached_tokens is not None
+        assert 0 < hit.num_cached_tokens < len(ids)
+        assert hit.outputs[0].token_ids == cold.outputs[0].token_ids
+    finally:
+        del llm
 
 
 def _poll_until(condition, timeout_s: float, what: str) -> None:
