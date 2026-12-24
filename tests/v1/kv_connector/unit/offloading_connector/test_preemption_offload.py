@@ -413,9 +413,9 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
 
     # Record req2's active SWA spill window (blocks 3..4 for sliding_window=8 at
     # 20 committed tokens) before Step 6 preemption.
-    req2_swa_window_blocks = (
-        runner.connector_scheduler._req_status[req2_id].group_states[0].block_ids[3:5]
-    )
+    swa_state, full_state = runner.connector_scheduler._req_status[req2_id].group_states
+    req2_swa_window_blocks = swa_state.block_ids[3:5]
+    req2_full_blocks = set(full_state.block_ids[:5])
     assert len(req2_swa_window_blocks) == 2 and 0 not in req2_swa_window_blocks
 
     # Step 6: req0+req1 need 4 new blocks while only 2 skipped SWA blocks are
@@ -432,7 +432,7 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
 
     meta = output.kv_connector_metadata
     assert isinstance(meta, OffloadingConnectorMetadata)
-    # Only the reused SWA block is flushed synchronously; the remaining
+    # Only the reused blocks are flushed synchronously; the remaining
     # untouched SWA + Full blocks run in an async background job.
     (flushed_id,) = meta.jobs_to_flush or ()
     (bg_id,) = set(meta.store_jobs) - {flushed_id}
@@ -441,16 +441,18 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     assert isinstance(flushed_job.src_spec, GPULoadStoreSpec)
     assert isinstance(bg_job.src_spec, GPULoadStoreSpec)
     # Together both jobs spill both active SWA window blocks and all 5 Full
-    # blocks, while only the same-step reused SWA block is flushed immediately.
-    flushed_swa = flushed_job.src_spec.block_ids[
-        : flushed_job.src_spec.group_sizes[0]
-    ].tolist()
-    bg_swa = bg_job.src_spec.block_ids[: bg_job.src_spec.group_sizes[0]].tolist()
+    # blocks, while only the same-step reused blocks are flushed immediately.
+    num_swa = flushed_job.src_spec.group_sizes[0]
+    flushed_swa = flushed_job.src_spec.block_ids[:num_swa].tolist()
+    flushed_full = flushed_job.src_spec.block_ids[num_swa:].tolist()
+    num_swa = bg_job.src_spec.group_sizes[0]
+    bg_swa = bg_job.src_spec.block_ids[:num_swa].tolist()
+    bg_full = bg_job.src_spec.block_ids[num_swa:].tolist()
     window = set(req2_swa_window_blocks)
     assert set(flushed_swa) == window & reallocated_same_step
     assert set(bg_swa) == window - reallocated_same_step
-    assert flushed_job.src_spec.group_sizes[1] == 0
-    assert bg_job.src_spec.group_sizes[1] == 5
+    assert set(flushed_full) == req2_full_blocks & reallocated_same_step
+    assert set(bg_full) == req2_full_blocks - reallocated_same_step
 
     # Complete both transfers and verify resumed req2 reloads all 20
     # committed tokens (prompt + decode) across both SWA and Full groups.

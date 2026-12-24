@@ -111,9 +111,10 @@ class SnapshotCache:
             while offset > first:
                 ancestor = ancestor.parent
                 assert ancestor is not None
-                inherited = self._inherited_blocks(ancestor, node, gid)
-                blocks[offset - len(inherited) : offset] = inherited
-                offset -= len(inherited)
+                inherited = self._inherited_slice(ancestor, node, gid)
+                ancestor_blocks = ancestor.blocks[gid][inherited]
+                blocks[offset - len(ancestor_blocks) : offset] = ancestor_blocks
+                offset -= len(ancestor_blocks)
             blocks_by_group[gid] = blocks
         return node.num_tokens
 
@@ -140,21 +141,22 @@ class SnapshotCache:
     def evict(self, pool: SnapshotBlockPool, num_blocks: int) -> None:
         """Evict snapshots until the requesting pool can satisfy the allocation."""
         group_ids = {gid for gid, p in enumerate(self.block_pools) if p == pool}
-        # A shared prefix gets one trip to the back of LRU per allocation.
-        remaining = len(self._evict_first) + len(self.lru)
+        # Children inherit full-context blocks, so a parent only releases the others.
+        parent_ids = group_ids - self.full_context_ids
         while pool.free_block_queue.num_free_blocks < num_blocks:
-            queue = self._evict_first or self.lru
-            key, _ = queue.popitem(last=False)
-            node = self.nodes[key]
-            shared = queue is self.lru and len(node.children) > 1
-            # Children inherit full-context blocks, so evicting won't release them.
-            kept = self.full_context_ids if node.children and remaining > 0 else set()
-            blocks = chain.from_iterable(node.blocks[gid] for gid in group_ids - kept)
-            if (shared and remaining > 0) or all(b.ref_cnt for b in blocks):
-                self.lru[key] = None
+            for key in chain(self._evict_first, self.lru):
+                node = self.nodes[key]
+                gids = parent_ids if node.children else group_ids
+                blocks = chain.from_iterable(node.blocks[gid] for gid in gids)
+                # A block is freed if this snapshot holds the only reference to it.
+                frees_block = any(b.total_ref_cnt == 1 for b in blocks)
+                # Evict shared prefixes last.
+                if frees_block and len(node.children) <= 2:
+                    break
             else:
-                self._evict(key)
-            remaining -= 1
+                # Overlapping snapshots may only free a block together.
+                key = next(iter(self._evict_first or self.lru))
+            self.remove(key)
 
     def touch(self, key: BlockHash) -> None:
         """Refresh only the matched snapshot."""
@@ -232,19 +234,13 @@ class SnapshotCache:
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         """Preview lazy offload candidates without changing snapshot ownership."""
-        copies: dict[SnapshotNode, SnapshotNode] = {}
-
-        def copy(node: SnapshotNode) -> SnapshotNode:
-            if node not in copies:
-                blocks = [group.copy() for group in node.blocks]
-                copies[node] = replace(node, blocks=blocks, children=[])
-            return copies[node]
-
+        # Snapshots extended with the blocks they would inherit.
+        extended: dict[SnapshotNode, SnapshotNode] = {}
         shared = []
         successor: dict[SnapshotNode, SnapshotNode | None] = {}
         for key in islice(chain(self._evict_first, self.lru), limit):
             node = self.nodes[key]
-            # Shared prefixes normally get another pass through the LRU.
+            # Shared prefixes are normally evicted last.
             if len(node.children) > 1:
                 shared.append(node)
                 continue
@@ -254,13 +250,22 @@ class SnapshotCache:
             while child in successor:
                 child = successor[child]
             successor[node] = child
-            if child is not None:
-                self._take_inherited_blocks(copy(node), copy(child))
-            yield from chain.from_iterable(copy(node).blocks)
+            node = extended.get(node, node)
+            if child is None:
+                yield from chain.from_iterable(node.blocks)
+                continue
+
+            blocks = extended.get(child, child).blocks.copy()
+            for gid in self.block_sizes:
+                inherited = self._inherited_slice(node, child, gid)
+                blocks[gid] = node.blocks[gid][inherited] + blocks[gid]
+                yield from node.blocks[gid][: inherited.start]
+                yield from node.blocks[gid][inherited.stop :]
+            extended[child] = replace(child, blocks=blocks)
 
         # A full drain eventually releases the shared prefixes as well.
         for node in islice(shared, max(0, limit - len(self.nodes))):
-            yield from chain.from_iterable(copy(node).blocks)
+            yield from chain.from_iterable(extended.get(node, node).blocks)
 
     def clear(self) -> None:
         for node in self.nodes.values():
@@ -294,10 +299,7 @@ class SnapshotCache:
     def remove(self, key: BlockHash) -> None:
         self.lru.pop(key, None)
         self._evict_first.pop(key, None)
-        self._evict(key)
-
-    def _evict(self, prefix_hash: BlockHash) -> None:
-        node = self.nodes.pop(prefix_hash)
+        node = self.nodes.pop(key)
         if not self.nodes:
             self.max_tokens = 0
         parent = node.parent
@@ -312,7 +314,15 @@ class SnapshotCache:
             self._reparent(child, parent)
             # Invalidation can drop blocks from the start of a draft window.
             child.first_block = list(map(max, child.first_block, node.first_block))
-            self._take_inherited_blocks(node, child)
+            for gid in self.block_sizes:
+                inherited = self._inherited_slice(node, child, gid)
+                blocks = node.blocks[gid][inherited]
+                child.blocks[gid] = blocks + child.blocks[gid]
+                # The last child takes over the references. Others need their own.
+                if node.children:
+                    self.block_pools[gid].retain_cache_blocks(blocks)
+                else:
+                    del node.blocks[gid][inherited]
         for pool, blocks in zip(self.block_pools, node.blocks):
             pool.release_cache_blocks(blocks)
 
@@ -323,32 +333,21 @@ class SnapshotCache:
         node.parent = parent
         parent.children.append(node)
 
-    def _inherited_blocks(
-        self, ancestor: SnapshotNode, node: SnapshotNode, gid: int, take: bool = False
-    ) -> list[KVCacheBlock]:
-        """Blocks the node inherits, optionally taking them from the ancestor."""
-        blocks, size = ancestor.blocks[gid], self.block_sizes[gid]
-        offset = cdiv(ancestor.num_tokens, size) - len(blocks)
+    def _inherited_slice(
+        self, ancestor: SnapshotNode, node: SnapshotNode, gid: int
+    ) -> slice:
+        """Which of the ancestor's stored blocks the node inherits."""
+        size = self.block_sizes[gid]
+        offset = cdiv(ancestor.num_tokens, size) - len(ancestor.blocks[gid])
         start = max(0, node.first_block[gid] - offset)
         # A partial last block can't be inherited.
-        end = ancestor.num_tokens // size - offset
-        inherited = blocks[start:end]
-        if take:
-            del blocks[start:end]
-        return inherited
+        end = max(start, ancestor.num_tokens // size - offset)
+        return slice(start, end)
 
     def _drop_inherited_blocks(self, parent: SnapshotNode, child: SnapshotNode) -> None:
         """The parent now stores the blocks they share, so the child no longer does."""
         for gid in self.block_sizes:
-            inherited = self._inherited_blocks(parent, child, gid)
-            del child.blocks[gid][: len(inherited)]
-            self.block_pools[gid].release_cache_blocks(inherited)
-
-    def _take_inherited_blocks(self, parent: SnapshotNode, child: SnapshotNode) -> None:
-        """The last child takes over the parent's references. Others need their own."""
-        last = not parent.children
-        for gid in self.block_sizes:
-            inherited = self._inherited_blocks(parent, child, gid, take=last)
-            if not last:
-                self.block_pools[gid].retain_cache_blocks(inherited)
-            child.blocks[gid] = inherited + child.blocks[gid]
+            inherited = self._inherited_slice(parent, child, gid)
+            blocks = parent.blocks[gid][inherited]
+            del child.blocks[gid][: len(blocks)]
+            self.block_pools[gid].release_cache_blocks(blocks)

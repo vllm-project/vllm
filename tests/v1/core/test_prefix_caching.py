@@ -719,6 +719,29 @@ def test_hisparse_snapshot_eviction_prefers_reclaimable_pool_victim(evict_host):
     assert manager.reset_prefix_cache()
 
 
+def test_hisparse_host_pressure_shortens_snapshot_chain():
+    """Each host block comes from the end of the chain, not from its parents."""
+    size = HISPARSE_BLOCK_SIZE
+    config = make_hisparse_kv_cache_config(32, 16)
+    mamba = _make_hybrid_kv_cache_config(size, config.num_blocks, ["mamba"])
+    config.kv_cache_groups.insert(0, mamba.kv_cache_groups[0])
+    manager = make_kv_cache_manager(
+        config, max_model_len=128, enable_caching=True, hash_block_size=size
+    )
+    request = make_request("a", list(range(4 * size)), size, sha256)
+    for _ in range(4):
+        assert _allocate_scheduled(manager, request, size)
+        request.num_computed_tokens += size
+        _publish_hisparse_pages(manager)
+        manager.new_step_starts()
+    manager.free(request)
+
+    pool = _host_manager(manager).block_pool
+    pool.get_new_blocks(pool.get_num_free_blocks() - 2)
+    resumed = make_request("b", list(range(4 * size + 1)), size, sha256)
+    assert manager.get_computed_blocks(resumed)[1] == 2 * size
+
+
 def test_hisparse_host_pressure_skips_pages_with_pending_writes():
     """Idle indexer blocks cannot satisfy a host allocation."""
     manager = make_hisparse_kv_cache_manager(32, 6, enable_caching=True)

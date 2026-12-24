@@ -459,13 +459,25 @@ class KVCacheCoordinator(ABC):
         """Return the prefix eligible for hashing."""
         return num_computed_tokens
 
-    def get_replay_boundaries(self, request: Request) -> tuple[int, ...]:
-        boundaries = replay_boundaries(
+    def get_replay_boundaries(
+        self, request: Request, start: int = 0, end: int = 0
+    ) -> tuple[int, ...]:
+        """Prompt positions to resume from. Given a range, snapshots add the
+        positions in it, through the first one past `end`."""
+        boundaries: tuple[int, ...] = replay_boundaries(
             request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
         )
         if request.shared_prefix_boundary:
-            return (*boundaries, request.shared_prefix_boundary)
-        return boundaries
+            boundaries = (*boundaries, request.shared_prefix_boundary)
+        if end == 0 or self.block_pool.use_block_based_apc:
+            return boundaries
+        if self.retention_interval == 0:
+            # Keep each window completed during decode.
+            step = self.scheduler_block_size
+            start = max(start, request.num_prompt_tokens)
+        else:
+            step = self.retention_interval or self._cache_hit_alignment_tokens
+        return (*boundaries, *range(round_down(start, step), end + step, step))
 
     def cache_blocks(
         self,
@@ -495,7 +507,7 @@ class KVCacheCoordinator(ABC):
         # Recheck optimistic prompt hits on completion in case a duplicate
         # was invalidated between scheduling and execution.
         start = previous if scheduled_from is None else scheduled_from
-        boundaries = self._get_retained_boundaries(request, start, tokens)
+        boundaries = self.get_replay_boundaries(request, start, tokens)
         # A resumed request may need to publish its own partial prompt hashes.
         if tokens != previous or request.status != RequestStatus.RUNNING:
             for manager in self.single_type_managers:
@@ -527,27 +539,12 @@ class KVCacheCoordinator(ABC):
         cache = self.snapshot_cache
         if cache is None or round_down(end, cache.hit_granularity) <= start:
             return
-        boundaries = self._get_retained_boundaries(request, start, end)
+        boundaries = self.get_replay_boundaries(request, start, end)
         # A prefill chunk can leave a full block before a partial snapshot.
         sizes = (cache.hit_granularity, self.scheduler_block_size)
         for pos in sorted({round_down(n, size) for n in boundaries for size in sizes}):
             if start < pos <= end:
                 cache.insert(request, pos)
-
-    def _get_retained_boundaries(
-        self, request: Request, start: int, end: int
-    ) -> tuple[int, ...]:
-        """Positions to resume from, through the first periodic one past `end`."""
-        boundaries = self.get_replay_boundaries(request)
-        if self.block_pool.use_block_based_apc:
-            return boundaries
-        if self.retention_interval == 0:
-            # Keep each window completed during decode.
-            step = self.scheduler_block_size
-            start = max(start, request.num_prompt_tokens)
-        else:
-            step = self.retention_interval or self._cache_hit_alignment_tokens
-        return (*boundaries, *range(round_down(start, step), end + step, step))
 
     def emit_cached_block_events(
         self,
