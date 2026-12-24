@@ -761,7 +761,13 @@ def test_cpu_offloading_lazy_store(cpu_block_size: int | None) -> None:
         # The last token is left out of the reusable prefix, as a request must
         # compute at least one token to get logits.
         prefix_len = 8 * block_size
-        prompt = TokensPrompt(prompt_token_ids=list(range(1, prefix_len + 2)))
+        # A spread of ids, not a run of consecutive ones: a run leaves the
+        # model's next-token logits nearly tied, so the last prompt token
+        # recomputed in its own forward flips the greedy pick and the exact
+        # output check below fails without any KV corruption.
+        prompt = TokensPrompt(
+            prompt_token_ids=[10 + 37 * i % 100000 for i in range(prefix_len + 1)]
+        )
 
         [cold] = llm.generate([prompt], sampling_params, use_tqdm=False)
         assert cold.num_cached_tokens == 0
@@ -809,11 +815,11 @@ def test_cpu_offloading_lazy_store_of_a_finished_request() -> None:
     llm = LLM(
         model="meta-llama/Llama-3.2-1B-Instruct",
         block_size=16,
-        max_model_len=352,
+        max_model_len=336,
         gpu_memory_utilization=0.5,
         # The filler needs the whole pool, so it takes the prompt's blocks as
         # soon as the pool frees them.
-        num_gpu_blocks_override=24,
+        num_gpu_blocks_override=22,
         # Small batches keep the filler prefilling past the prompt's finish.
         max_num_batched_tokens=64,
         async_scheduling=True,
@@ -825,12 +831,32 @@ def test_cpu_offloading_lazy_store_of_a_finished_request() -> None:
         # The last token is left out of the reusable prefix, as a request must
         # compute at least one token to get logits.
         prefix_len = 6 * block_size
-        prompt = TokensPrompt(prompt_token_ids=list(range(1, prefix_len + 2)))
-        filler = TokensPrompt(
-            prompt_token_ids=list(range(1000, 1000 + 20 * block_size))
+        # A spread of ids, not a run of consecutive ones: a run leaves the
+        # model's next-token logits nearly tied, so the last prompt token
+        # recomputed in its own forward flips the greedy pick and the exact
+        # output check below fails without any KV corruption.
+        prompt = TokensPrompt(
+            prompt_token_ids=[10 + 37 * i % 100000 for i in range(prefix_len + 1)]
         )
+        # The two fillers' prefill and decode together demand the whole
+        # pool, so they take every block the prompt freed: a chunk is stored
+        # only when a block is reused, and a lookup needs the prefix from
+        # chunk 0. ignore_eos keeps each filler's decode block allocated.
+        fillers = [
+            TokensPrompt(
+                prompt_token_ids=list(
+                    range(1000 + 220 * i, 1000 + 220 * i + 10 * block_size)
+                )
+            )
+            for i in range(2)
+        ]
+        filler_params = SamplingParams(max_tokens=16, temperature=0.0, ignore_eos=True)
 
-        cold, _ = llm.generate([prompt, filler], sampling_params, use_tqdm=False)
+        cold, *_ = llm.generate(
+            [prompt, *fillers],
+            [sampling_params, *[filler_params] * len(fillers)],
+            use_tqdm=False,
+        )
         assert cold.num_cached_tokens == 0
 
         # Drop the GPU prefix cache, so the next run must load from the CPU.
