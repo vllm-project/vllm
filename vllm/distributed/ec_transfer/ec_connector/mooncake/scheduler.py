@@ -55,9 +55,11 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
+from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -119,6 +121,7 @@ class ECMooncakeScheduler:
         self._needs: dict[str, set[str]] = {}
         self._dropped: list[str] = []
         self._released: dict[str, None] = {}
+        self._request_users: dict[str, dict[str, Request]] = {}
         self._push_users: dict[tuple[str, str], dict[str, tuple[Any, int]]] = {}
 
     def _cancel_remote(self, consumer_zmq: str, transfer_id: str) -> bool:
@@ -381,6 +384,8 @@ class ECMooncakeScheduler:
         if self._is_producer:
             return
         for index, feature in enumerate(request.mm_features):
+            users = self._request_users.setdefault(feature.identifier, {})
+            users[request.request_id] = request
             transfer_id = self._request_transfer_id(request, index)
             if transfer_id is not None:
                 position = feature.mm_position
@@ -414,13 +419,19 @@ class ECMooncakeScheduler:
         all_ready = True
         awaiting_push = False
         retired: dict[str, str] = {}
+        track_streaming_inputs = not self._is_producer and getattr(
+            request, "resumable", False
+        )
         for index, feature in enumerate(request.mm_features):
+            mm_hash = feature.identifier
+            if track_streaming_inputs:
+                users = self._request_users.setdefault(mm_hash, {})
+                users[request.request_id] = request
             if (
                 feature.mm_position.offset + feature.mm_position.length
                 <= num_computed_tokens
             ):
                 continue
-            mm_hash = feature.identifier
             self._needed_by.setdefault(mm_hash, set()).add(request.request_id)
             self._needs.setdefault(request.request_id, set()).add(mm_hash)
             transfer_id = self._request_transfer_id(request, index)
@@ -524,6 +535,15 @@ class ECMooncakeScheduler:
         now = time.monotonic()
         evictable = []
         for mm_hash in list(self._released):
+            # Admitted requests can need the image again after KV preemption.
+            # Waiters that have never run are covered by the push check below.
+            if any(
+                request.status == RequestStatus.RUNNING
+                or request.num_computed_tokens > 0
+                or request.num_preemptions > 0
+                for request in self._request_users.get(mm_hash, {}).values()
+            ):
+                continue
             loaded = self._transfers.records_for_hash(
                 mm_hash, (SchedulerTransferState.READY, SchedulerTransferState.RESIDENT)
             )
@@ -541,15 +561,13 @@ class ECMooncakeScheduler:
         return evictable
 
     def update_state_after_free(self, request: Any, index: int) -> None:
-        mm_hash = request.mm_features[index].identifier
-        if not self._is_producer:
-            self._released[mm_hash] = None
         if not self._is_consumer or not getattr(request, "ec_transfer_params", None):
             return
         transfer_id = self._request_transfer_id(request, index)
         if transfer_id is None:
             self._warn_unresolved_transfer_id(request, index, "encoder-cache free")
             return
+        mm_hash = request.mm_features[index].identifier
         if not self._is_push_awaited(transfer_id, mm_hash):
             self._queue_cancel(
                 transfer_id, mm_hash=mm_hash, request_id=request.request_id
@@ -655,9 +673,13 @@ class ECMooncakeScheduler:
                     transfer_id = f"{request.request_id}:{index}"
                 self._prepared_push_transfer_ids.discard(transfer_id)
         if not self._is_producer:
-            self._released.update(
-                (feature.identifier, None) for feature in request.mm_features
-            )
+            for feature in request.mm_features:
+                mm_hash = feature.identifier
+                if (users := self._request_users.get(mm_hash)) is not None:
+                    users.pop(request.request_id, None)
+                    if not users:
+                        del self._request_users[mm_hash]
+                self._released[mm_hash] = None
             return False, None
 
         items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)

@@ -217,6 +217,8 @@ def _request(request_id, *items):
             for i, (mm_hash, _) in enumerate(items)
         ],
         num_computed_tokens=0,
+        num_preemptions=0,
+        status=RequestStatus.WAITING,
         ec_transfer_params={
             "ec_items": [
                 {"mm_hash": mm_hash, "transfer_id": transfer_id}
@@ -451,10 +453,9 @@ class _Engine:
         return req
 
 
-@pytest.mark.parametrize("max_tokens", [1, 1000], ids=["finished", "decoding"])
-def test_used_images_give_back_their_slots(engine, max_tokens):
+def test_finished_requests_give_back_their_slots(engine):
     for i in range(1, 7):
-        engine.serve(f"r{i}", (f"h{i}", f"t{i}"), max_tokens=max_tokens)
+        engine.serve(f"r{i}", (f"h{i}", f"t{i}"))
 
 
 def test_evicted_image_is_reused_without_a_push(engine):
@@ -466,7 +467,7 @@ def test_evicted_image_is_reused_without_a_push(engine):
 @pytest.mark.parametrize("steps", [1, 6])
 def test_waiting_requests_do_not_take_back_the_slots_new_images_need(engine, steps):
     for i in (1, 2):
-        engine.serve(f"r{i}", (f"h{i}", f"t{i}"), max_tokens=1000)
+        engine.serve(f"r{i}", (f"h{i}", f"t{i}"))
     first = engine.add("r3", ("h1", "t31"), ("h3", "t33"))
     second = engine.add("r4", ("h2", "t42"), ("h4", "t44"))
     engine.step(steps)
@@ -517,6 +518,11 @@ def test_slot_is_kept_for_every_request_sharing_a_push(engine, gap):
 
     engine.scheduler.max_num_active_reqs = 2
     engine.run(second)
+    assert engine.ec.reuse_free_slots() == 1
+    engine.scheduler.finish_requests(
+        (first.request_id, second.request_id), RequestStatus.FINISHED_ABORTED
+    )
+    engine.step(3)
     assert engine.ec.reuse_free_slots() == 2
 
 
@@ -530,7 +536,8 @@ def test_finished_request_does_not_cancel_a_push_it_shares(engine):
         engine.step()
     engine.scheduler.max_num_active_reqs = 1
     engine.step(2)
-    assert engine.ec.reuse_free_slots() == 1
+    assert second.status == RequestStatus.WAITING
+    assert engine.ec.worker._reservations.status("t1") is not None
     engine.scheduler.max_num_active_reqs = 2
     engine.run(second)
 
@@ -560,22 +567,21 @@ def test_slot_is_kept_until_the_push_expires_or_its_request_is_done(
     assert ec.sched.take_evictable_items() == ["h1"]
 
 
-@pytest.mark.parametrize("slot_reused", ["never", "before_push", "after_use"])
-def test_request_preempted_after_using_its_image(engine, slot_reused):
-    if slot_reused == "before_push":
+@pytest.mark.parametrize("pressure", ["none", "before_push", "during_decode"])
+def test_request_preempted_after_using_its_image(engine, pressure):
+    if pressure == "before_push":
         engine.serve("r0", ("h1", "t0"))
         assert engine.ec.reuse_free_slots() == 2
     req = engine.serve("r1", ("h1", "t1"), max_tokens=1000)
-    if slot_reused == "after_use":
-        engine.serve("r2", ("h2", "t2"), ("h3", "t3"))
+    if pressure == "during_decode":
+        engine.run(engine.add("short", ("h1", "t-short")))
+        engine.push("t2", "h2")
+        assert engine.ec.reserve("t3", "h3") is None
     assert engine.scheduler.reset_prefix_cache(reset_running_requests=True)
     num_output_tokens = req.num_output_tokens
     engine.step(8)
 
-    if slot_reused == "after_use":
-        assert req.status == RequestStatus.FINISHED_ERROR
-    else:
-        assert req.num_output_tokens > num_output_tokens
+    assert req.num_output_tokens > num_output_tokens
 
 
 @pytest.mark.parametrize("own_push", [True, False])
@@ -590,7 +596,7 @@ def test_request_preempted_before_reaching_its_image(engine, own_push):
     engine.run(req)
 
 
-def test_request_preempted_within_an_image_gives_back_its_slot(engine):
+def test_request_preempted_within_an_image_keeps_its_slot(engine):
     engine.push("t1", "h1")
     engine.scheduler.max_num_scheduled_tokens = 6
     engine.add("r1", ("h1", "t1"))
@@ -604,9 +610,8 @@ def test_request_preempted_within_an_image_gives_back_its_slot(engine):
     engine.scheduler.max_num_active_reqs = 0
     assert engine.scheduler.reset_prefix_cache(reset_running_requests=True)
     engine.step(2)
-    assert engine.ec.reuse_free_slots() == 2
+    assert engine.ec.reuse_free_slots() == 1
     engine.scheduler.max_num_active_reqs = 1
-    engine.push("t2", "h1")
     engine.run(req)
 
 
