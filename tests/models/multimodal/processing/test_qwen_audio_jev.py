@@ -42,6 +42,7 @@ def _init_stacked_linears(module: nn.Module) -> None:
                 sub.weight.normal_(0.0, sub.input_size**-0.5)
                 if getattr(sub, "bias", None) is not None:
                     sub.bias.normal_(0.0, 0.1)
+                sub.quant_method.process_weights_after_loading(sub)
 
 
 @pytest.mark.usefixtures("dist_init")
