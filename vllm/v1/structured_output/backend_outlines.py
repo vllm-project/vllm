@@ -66,10 +66,13 @@ class OutlinesBackend(StructuredOutputBackend):
         elif request_type == StructuredOutputOptions.REGEX:
             regex = grammar_spec
         elif request_type == StructuredOutputOptions.CHOICE:
-            # Longest first: outlines_core drops a choice listed after its own prefix.
-            choices = sorted(json.loads(grammar_spec), key=len, reverse=True)
+            choices = json.loads(grammar_spec)
             choices = [regex_escape(c) for c in choices]
             regex = "(" + "|".join(choices) + ")"
+            # Without `$`, outlines_core can drop choices that extend another choice.
+            # It cannot compile `$` if the regex matches the empty string.
+            if choices and all(choices):
+                regex += "$"
         else:
             raise ValueError(
                 f"Invalid request type for Outlines backend ({request_type!s})"
