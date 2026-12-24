@@ -301,7 +301,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         else:
             # DCP and different block sizes pair blocks by their position in
             # the request (`_pair_blocks`).
-            transfer_group_ids = self.kv_cache_config.transfer_group_ids
+            # Without first blocks from the remote, its lists start at the
+            # request's first block.
+            remote_first_blocks = meta.remote.first_blocks or [0] * len(
+                meta.remote.block_ids
+            )
             covered = [range(0)] * num_groups
             # The blocks past the last token are only left out when the
             # receive post-process zeroes them.
@@ -331,8 +335,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     f"Group {group}: decode needs {len(local)} blocks, "
                     f"prefill sent {len(remote)}"
                 )
-                # DCP shares out a request's blocks from its first, so the
-                # blocks in our prefix cache have to be counted.
+                # DCP shares out a request's blocks from its first, so each
+                # list is placed by where it starts in the request.
                 counts_from_first_token = dcp_active and not replicated
                 local, remote, covered[group] = self._pair_blocks(
                     engine_id,
@@ -341,8 +345,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     local,
                     remote_group,
                     remote,
-                    num_computed_blocks=(
-                        meta.local_num_computed_blocks[transfer_group_ids[group]]
+                    first_blocks=(
+                        (
+                            meta.local_first_blocks[group],
+                            remote_first_blocks[remote_group],
+                        )
                         if counts_from_first_token
                         else None
                     ),

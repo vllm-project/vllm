@@ -13,6 +13,10 @@ from vllm.config import VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
+    HandoffBackend,
+    SupportsHandoffPlanner,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
     KVConnectorBase_V1,
@@ -180,7 +184,7 @@ class MultiKVConnectorPromMetrics(KVConnectorPromMetrics):
                 prom_metrics.observe(stats_data, engine_idx)
 
 
-class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+class MultiConnector(KVConnectorBase_V1, SupportsHMA, SupportsHandoffPlanner):
     """A wrapper for using multiple KVConnectors at the same time.
 
     The default logic is:
@@ -336,6 +340,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def has_unordered_loads(self) -> bool:
         return any(c.has_unordered_loads for c in self._connectors)
+
+    @property
+    def handoff_backend(self) -> HandoffBackend | None:
+        handoffs = [
+            h
+            for c in self._connectors
+            if isinstance(c, SupportsHandoffPlanner)
+            and (h := c.handoff_backend) is not None
+        ]
+        assert len(handoffs) <= 1, "At most one sub-connector can be a P/D handoff"
+        return handoffs[0] if handoffs else None
 
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:

@@ -438,6 +438,11 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             request, num_computed_tokens
         )
 
+    def may_load_async(self, request: "Request") -> bool:
+        # A remote prefill, until its load is planned.
+        params = request.kv_transfer_params
+        return bool(params and params.get("do_remote_prefill"))
+
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):

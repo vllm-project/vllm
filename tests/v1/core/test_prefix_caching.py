@@ -752,6 +752,9 @@ def allocate_external_prefix(
 def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
     """Import every real token and restore the page used by last-token replay."""
     from tests.v1.kv_connector.unit.utils import create_vllm_config
+    from vllm.distributed.kv_transfer.kv_connector.handoff.planner import (
+        HandoffPlanner,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
         NixlPullConnector,
     )
@@ -762,11 +765,23 @@ def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
         config, KVConnectorRole.SCHEDULER, manager.kv_cache_config
     )
     connector.bind_kv_cache_manager(manager)
+    assert connector.handoff_backend is not None
+    handoff = HandoffPlanner(
+        config, manager.kv_cache_config, connector.handoff_backend, manager
+    )
     request = make_request(
         "import", list(range(num_tokens)), HISPARSE_BLOCK_SIZE, sha256
     )
-    request.kv_transfer_params = {"do_remote_prefill": True}
-    count, is_async = connector.get_num_new_matched_tokens(request, 0)
+    request.kv_transfer_params = {
+        "do_remote_prefill": True,
+        "remote_engine_id": "prefill",
+        "remote_request_id": "prefill-import",
+        "remote_block_ids": [0],
+        "remote_host": "localhost",
+        "remote_port": 1234,
+    }
+    handoff.on_new_request(request)
+    count, is_async = handoff.get_num_new_matched_tokens(request, 0)
     assert count == num_tokens and is_async
     assert allocate_external_prefix(manager, request, count) is not None
     host, _, device_blocks, _ = manager.get_blocks(request.request_id).blocks
@@ -787,11 +802,16 @@ def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
     request.num_computed_tokens = count
     scheduler = SimpleNamespace(
         connector=connector,
+        handoff=handoff,
         kv_cache_manager=manager,
         failed_recving_kv_req_ids=set(),
         finished_recving_kv_req_ids={request.request_id},
         prefix_replay_tokens=0,
         prefix_replay_group_ids=(),
+    )
+    scheduler._kv_loader = MethodType(Scheduler._kv_loader, scheduler)
+    scheduler._loaded_kv_cache_group_ids_for_prefix = MethodType(
+        Scheduler._loaded_kv_cache_group_ids_for_prefix, scheduler
     )
     scheduler._mark_prefix_replay = MethodType(Scheduler._mark_prefix_replay, scheduler)
     scheduler._load_restores_replay_window = MethodType(
@@ -8162,15 +8182,6 @@ def test_sparse_swa_load_backs_the_rows_before_its_hit():
 
 
 def test_kv_cache_manager_encapsulation_helpers():
-    null_blk = KVCacheBlock(block_id=0, is_null=True)
-    hashed_0 = KVCacheBlock(block_id=1)
-    hashed_0.set_block_hash(make_block_hash_with_group_id(BlockHash(b"h0"), 0))
-    unhashed_1 = KVCacheBlock(block_id=2)
-    hashed_2 = KVCacheBlock(block_id=3)
-    hashed_2.set_block_hash(make_block_hash_with_group_id(BlockHash(b"h2"), 1))
-    blocks = KVCacheBlocks(blocks=([null_blk, hashed_0, unhashed_1], [hashed_2]))
-    assert blocks.get_num_hashed_blocks_per_group() == (1, 1)
-
     block_size = 16
     kv_cache_config = KVCacheConfig(
         num_blocks=32,

@@ -2911,7 +2911,7 @@ class NixlBaseConnectorWorker:
         remote_group: int,
         remote_block_ids: Sequence[int],
         *,
-        num_computed_blocks: int | None = None,
+        first_blocks: tuple[int, int] | None = None,
         num_tokens: int | None = None,
     ) -> tuple[list[int], list[int], range]:
         """Pair the transfer blocks a cache group holds of a request with
@@ -2919,9 +2919,9 @@ class NixlBaseConnectorWorker:
         request. A transfer block is a remote kernel block, and a kernel
         block of ours is `block_size_ratio` of them.
 
-        `local_block_ids` start `num_computed_blocks` into this rank's
-        blocks of the request. Without that count the lists are not shared
-        out by DCP and positions count back from the last token, whose block
+        With `first_blocks`, the lists are shared out by DCP, and ours and
+        the remote's start that many of each rank's blocks into the request.
+        Without them positions count back from the last token, whose block
         ends each list: a prefix hit here or sliding-window clipping there
         can start the two at different tokens.
 
@@ -2947,7 +2947,7 @@ class NixlBaseConnectorWorker:
         end = None
         if num_tokens is not None:
             end = cdiv(num_tokens, remote_info.remote_block_size)
-        if num_computed_blocks is None:
+        if first_blocks is None:
             remote_dcp_size, remote_dcp_rank = 1, 0
             positions = np.arange(-len(local), 0) + round_up(end or 0, per_block)
             remote_positions = np.arange(-len(remote), 0) + round_up(
@@ -2961,13 +2961,14 @@ class NixlBaseConnectorWorker:
                 per_block,
                 dcp_size=self.dcp_size,
                 dcp_rank=self.dcp_rank,
-                num_computed_blocks=num_computed_blocks,
+                first_block=first_blocks[0],
             )
             remote_positions = transfer_block_positions(
                 len(remote),
                 remote_per_block,
                 dcp_size=remote_dcp_size,
                 dcp_rank=remote_dcp_rank,
+                first_block=first_blocks[1],
             )
         # Ours that the remote rank holds too, and its own, within the request.
         wanted = positions // per_block % remote_dcp_size == remote_dcp_rank

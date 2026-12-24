@@ -170,14 +170,18 @@ def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | N
     return None
 
 
+def ssm_state_block_index(num_blocks: int, num_spec_blocks: int) -> int:
+    """Where the running-state slot sits in a non-empty SSM block list: before
+    its speculative scratch slots, or last before they are allocated."""
+    return num_blocks - 1 - min(num_spec_blocks, num_blocks - 1)
+
+
 def clip_ssm_state_blocks(blocks: list[int], num_spec_blocks: int) -> list[int]:
     """Drop speculative scratch slots and keep only the running-state slot."""
     if not blocks:
         return blocks
-    # Keep at least the running-state slot, even before scratch allocation.
-    if num_scratch := min(num_spec_blocks, len(blocks) - 1):
-        blocks = blocks[:-num_scratch]
-    return blocks[-1:]
+    i = ssm_state_block_index(len(blocks), num_spec_blocks)
+    return blocks[i : i + 1]
 
 
 def draft_layer_names(vllm_config: VllmConfig) -> frozenset[str]:
@@ -764,23 +768,22 @@ def transfer_block_positions(
     *,
     dcp_size: int = 1,
     dcp_rank: int = 0,
-    num_computed_blocks: int = 0,
+    first_block: int = 0,
 ) -> np.ndarray:
     """Where in a request the transfer blocks of a rank sit, in the order of
     its block ids.
 
     A DCP rank holds every `dcp_size`-th block of a request from its
-    `dcp_rank`-th, every block without DCP; its ids start after the
-    `num_computed_blocks` of them already in its prefix cache. A block is
-    `transfer_blocks_per_block` transfer blocks. With DCP 2 and two transfer
-    blocks to a block, rank 1 holds:
+    `dcp_rank`-th, every block without DCP; its ids start at the
+    `first_block`-th of them. A block is `transfer_blocks_per_block` transfer
+    blocks. With DCP 2 and two transfer blocks to a block, rank 1 holds:
 
         block of the request    |  0  |  1  |  2  |  3  |  4  |  5  |
         block of rank 1               |  0  |     |  1  |     |  2  |
         position                      | 2 3 |     | 6 7 |     |10 11|
     """
     num_blocks = cdiv(num_transfer_blocks, transfer_blocks_per_block)
-    block = dcp_rank + (num_computed_blocks + np.arange(num_blocks)) * dcp_size
+    block = dcp_rank + (first_block + np.arange(num_blocks)) * dcp_size
     return expand_block_ids(block, transfer_blocks_per_block)[:num_transfer_blocks]
 
 
