@@ -153,7 +153,8 @@ TRITON_KERNEL_AVAILABLE = _triton_kernel_available()
 
 
 @pytest.mark.skipif(
-    not TRITON_KERNEL_AVAILABLE, reason="requires CUDA SM80+ or ROCm gfx942/gfx950"
+    not TRITON_KERNEL_AVAILABLE,
+    reason="requires CUDA SM80+ or ROCm gfx942/gfx950/gfx1201",
 )
 class TestTritonTopkTopp:
     """Tests for the Triton top-k/top-p kernel."""
