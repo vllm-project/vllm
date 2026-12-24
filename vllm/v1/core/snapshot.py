@@ -61,7 +61,7 @@ class Snapshot:
         self.alive = True
         # Clock value of the last release through it or unpin.
         self.last_use = 0
-        # Left the eviction order, as a child holds this whole window too.
+        # Left the eviction order, as its neighbors hold this whole window too.
         self.covered = False
         gc_untrack(self)
 

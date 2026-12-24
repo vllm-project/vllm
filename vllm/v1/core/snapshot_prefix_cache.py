@@ -541,7 +541,7 @@ class SnapshotCache:
         state, node.state = node.state, None
         self.eviction.discard(node)
         node.covered = False
-        self._uncover_parent(node)
+        self._uncover_neighbors(node)
         moved = self._reclaim(itertools.chain.from_iterable(state))
         if not node.children and not node.pins:
             moved += self._remove(node)
@@ -579,15 +579,16 @@ class SnapshotCache:
         node.alive = False
         del self.nodes[node.key]
         self.eviction.discard(node)
-        self._uncover_parent(node)
+        self._uncover_neighbors(node)
         return self._reclaim(node.iter_blocks())
 
-    def _uncover_parent(self, node: Snapshot) -> None:
-        """`node` no longer holds its window, so its parent may free blocks."""
-        parent = node.parent
-        if parent is not None and parent.alive and parent.covered:
-            parent.covered = False
-            self.eviction.restore_order(parent)
+    def _uncover_neighbors(self, node: Snapshot) -> None:
+        """`node` no longer holds its window, so its neighbors may free blocks."""
+        children = [self.nodes[key] for key in node.children]
+        for other in (node.parent, *children):
+            if other is not None and other.alive and other.covered:
+                other.covered = False
+                self.eviction.restore_order(other)
 
     def rehome(self, block: KVCacheBlock, copy: KVCacheBlock) -> None:
         """Move the cache holds to a copy. The request keeps the source."""

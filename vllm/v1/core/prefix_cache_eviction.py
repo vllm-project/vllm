@@ -160,7 +160,7 @@ class VictimSelector:
             if victim is not None:
                 break
         for node in covered:
-            # It frees nothing until that child lets go.
+            # It frees nothing until its parent or that child lets go.
             node.covered = True
             order.discard(node)
         if victim is not None:
@@ -190,10 +190,31 @@ class VictimSelector:
         return batch
 
     def _is_covered(self, node: Snapshot) -> bool:
-        """Whether one child holds every state block of `node` too. Windows only
-        move forward, so the child's then start with the same blocks."""
+        """Whether the parent and one child together hold every state block of
+        `node`, so that evicting it alone frees nothing. Windows only move
+        forward: the parent holds the start and the child the rest."""
+        assert node.state is not None
+        parent = node.parent
         for key in node.children:
-            windows = zip(node.state or (), self.nodes[key].state or (), strict=False)
-            if self.nodes[key].state and all(c[: len(w)] == w for w, c in windows):
+            child = self.nodes[key]
+            if not child.state:
+                continue
+            for i, gid in enumerate(self.layout.state_groups):
+                size = self.layout.block_sizes[gid]
+                window, newer = node.state[i], child.state[i]
+                start = node.position // size - len(window)
+                cut = child.position // size - len(newer) - start
+                cut = min(cut, len(window))
+                if newer[: len(window) - cut] != window[cut:]:
+                    break
+                if not cut:
+                    continue
+                if parent is None or not parent.state:
+                    break
+                older = parent.state[i]
+                skip = start - (parent.position // size - len(older))
+                if older[skip : skip + cut] != window[:cut]:
+                    break
+            else:
                 return True
         return False

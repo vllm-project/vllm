@@ -4,7 +4,7 @@
 
 import gc
 import random
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from functools import partial
 from types import FunctionType, ModuleType
 
@@ -31,6 +31,7 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlock,
     get_request_block_hasher,
     init_none_hash,
     maybe_convert_block_hash,
@@ -161,6 +162,7 @@ def _scheduler(
     prefix_match_unit: int | None = None,
     num_hash_lookahead_tokens: int = 0,
     mamba_shared_prefix_checkpoint: bool = False,
+    retention_interval: int | None = 0,
     **kwargs,
 ) -> Scheduler:
     """A scheduler over `groups`, built as the engine core builds one."""
@@ -192,7 +194,7 @@ def _scheduler(
     return create_scheduler(
         scheduler_cls=LayoutScheduler,
         enable_prefix_caching=True,
-        prefix_cache_retention_interval=0,
+        prefix_cache_retention_interval=retention_interval,
         block_size=BS,
         num_blocks=num_blocks,
         max_num_batched_tokens=max_num_batched_tokens,
@@ -429,33 +431,46 @@ def test_eviction_skips_active_blocks_and_stops_at_budget():
     check_cache(cache, quiescent=True)
 
 
-def test_shared_window_eviction_avoids_repeated_scans():
-    class CountingLRU(SnapshotLRU):
-        visits = 0
+class _CountingLRU(SnapshotLRU):
+    visits = 0
 
-        def __iter__(self) -> Iterator[Snapshot]:
-            for node in super().__iter__():
-                self.visits += 1
-                yield node
+    def __iter__(self) -> Iterator[Snapshot]:
+        for node in super().__iter__():
+            self.visits += 1
+            yield node
 
-    n, width = 64, 8
-    scheduler = _scheduler([_fa_group(), _swa_group(width * BS)], num_blocks=2 * n + 1)
+
+def _commit_windows(
+    scheduler: Scheduler, ends: Sequence[int], width: int
+) -> tuple[Request, list[KVCacheBlock], list[KVCacheBlock]]:
+    """Commit snapshots with windows of up to `width` blocks that end after each
+    block count in `ends`. Return the active request and its blocks."""
     cache = _cache(scheduler)
-    policy = CountingLRU()
-    cache.eviction = policy
     pool = cache.pool
+    n = ends[-1]
     req = _request(list(range(n * BS)))
     fa, swa = pool.get_new_blocks(n), pool.get_new_blocks(n)
     for gid, blocks in enumerate((fa, swa)):
         pool.cache_full_blocks(req, blocks, 0, n, BS, gid, materialized=True)
-    for i, key in enumerate(req.block_hashes, 1):
+    for i in ends:
         cache.commit(
             req.request_id,
-            prefix_hash=key,
+            prefix_hash=req.block_hashes[i - 1],
             position=i * BS,
             block_tables=(fa, swa),
             state_blocks=[swa[max(0, i - width) : i]],
         )
+    return req, fa, swa
+
+
+def test_shared_window_eviction_avoids_repeated_scans():
+    n, width = 64, 8
+    scheduler = _scheduler([_fa_group(), _swa_group(width * BS)], num_blocks=2 * n + 1)
+    cache = _cache(scheduler)
+    policy = _CountingLRU()
+    cache.eviction = policy
+    pool = cache.pool
+    req, fa, swa = _commit_windows(scheduler, range(1, n + 1), width)
     pool.release_cache_held(cache.finish_request(req.request_id))
     pool.free_blocks([*fa, *swa])
 
@@ -480,6 +495,61 @@ def test_shared_window_eviction_avoids_repeated_scans():
     check_cache(cache, quiescent=True)
 
 
+def test_eviction_does_not_revisit_a_long_session():
+    """No snapshot of the session frees a block alone, as its neighbors hold its
+    window too. Only the first allocation may visit them."""
+    n, width, num_short = 64, 8, 16
+    scheduler = _scheduler(
+        [_fa_group(), _swa_group(width * BS)], num_blocks=2 * (n + num_short) + 5
+    )
+    cache = _cache(scheduler)
+    policy = _CountingLRU()
+    cache.eviction = policy
+    pool = cache.pool
+    session, fa, swa = _commit_windows(scheduler, range(1, n + 1), width)
+    # The session still runs, so only the blocks behind its window are idle.
+    pool.free_blocks(swa[:-width])
+    for i in range(num_short):
+        scheduler.add_request(_request([5000 + i] * (BS + 1)))
+        while scheduler.requests:
+            _step(scheduler)
+    held = _pop_uncached(scheduler)
+
+    policy.visits = 0
+    for _ in range(num_short):
+        held += pool.get_new_blocks(2)
+    assert policy.visits <= n + num_short
+
+    pool.release_cache_held(cache.finish_request(session.request_id))
+    pool.free_blocks([*fa, *swa[-width:], *held])
+    check_cache(cache, quiescent=True)
+
+
+def test_eviction_reconsiders_a_child_of_its_victim():
+    """The child frees nothing until its parent goes. Then it is older than the
+    next prompt and must go first."""
+    scheduler = _scheduler([_fa_group(), _swa_group(2 * BS)], num_blocks=13)
+    cache = _cache(scheduler)
+    pool = cache.pool
+    session, fa, swa = _commit_windows(scheduler, (2, 3, 4), 2)
+    pool.free_blocks(swa[:2])
+    parent = cache.nodes[session.block_hashes[1]]
+    cache.acquire("reader", parent, parent.position)
+    pool.release_cache_held(cache.finish_request("reader"))
+    prompt = [5000] * (BS + 1)
+    scheduler.add_request(_request(prompt))
+    while scheduler.requests:
+        _step(scheduler)
+    held = _pop_uncached(scheduler)
+
+    victims = pool.get_new_blocks(2)
+    assert {b.block_id for b in victims} == {b.block_id for b in swa[:2]}
+    assert _hit(scheduler, prompt) == BS
+    pool.release_cache_held(cache.finish_request(session.request_id))
+    pool.free_blocks([*fa, *swa[2:], *held, *victims])
+    check_cache(cache, quiescent=True)
+
+
 def _with_full_scans(scheduler: Scheduler) -> Scheduler:
     """The same cache reading every snapshot's blocks on every eviction."""
     _cache(scheduler).selector._is_covered = lambda node: False
@@ -490,22 +560,10 @@ def _window_chain(scheduler: Scheduler, n: int) -> Request:
     """One request's chain of `n` snapshots whose windows all start at the
     first block, so each is held whole by its child."""
     cache = _cache(scheduler)
-    pool = cache.pool
-    req = _request(list(range(n * BS)))
-    fa, swa = pool.get_new_blocks(n), pool.get_new_blocks(n)
-    for gid, blocks in enumerate((fa, swa)):
-        pool.cache_full_blocks(req, blocks, 0, n, BS, gid, materialized=True)
-    for i, key in enumerate(req.block_hashes, 1):
-        cache.commit(
-            req.request_id,
-            prefix_hash=key,
-            position=i * BS,
-            block_tables=(fa, swa),
-            state_blocks=[swa[:i]],
-        )
+    req, fa, swa = _commit_windows(scheduler, range(1, n + 1), n)
     released = cache.finish_request(req.request_id, sparse_prompt_end=n * BS)
-    pool.release_cache_held(released)
-    pool.free_blocks([*fa, *swa])
+    cache.pool.release_cache_held(released)
+    cache.pool.free_blocks([*fa, *swa])
     return req
 
 
@@ -599,14 +657,22 @@ def test_covered_snapshots_do_not_change_eviction(event: str):
 
 
 @pytest.mark.parametrize(
-    "layout", ["swa", "chunked", "conv", "sparse-swa", "swa+mamba"]
+    ("layout", "trace_options"),
+    [
+        *((layout, {}) for layout in ("swa", "chunked", "conv")),
+        *((layout, {}) for layout in ("sparse-swa", "swa+mamba")),
+        # Windows at every block overlap the most.
+        ("swa", {"retention_interval": None, "num_blocks": 90, "seed": 4}),
+    ],
 )
-def test_skipping_covered_snapshots_matches_full_scans(layout: str):
+def test_skipping_covered_snapshots_matches_full_scans(
+    layout: str, trace_options: dict
+):
     """Commits, victims and hits of a pressure trace with forks, aborts and
     connector evictions do not depend on the skipped reads."""
     runs = []
     for skip in (True, False):
-        trace = _pressure_trace(layout, 1, None)
+        trace = _pressure_trace(layout, 1, None, **trace_options)
         scheduler = next(trace)
         if not skip:
             _with_full_scans(scheduler)
@@ -1192,17 +1258,26 @@ _CACHE_CALLS = (
 )
 
 
-def _pressure_trace(layout: str, dcp: int, pmu: int | None) -> Iterator[Scheduler]:
+def _pressure_trace(
+    layout: str,
+    dcp: int,
+    pmu: int | None,
+    *,
+    retention_interval: int | None = 0,
+    num_blocks: int = NUM_PRESSURE_BLOCKS,
+    seed: int | None = None,
+) -> Iterator[Scheduler]:
     """Multi-turn sessions with forks, aborts and connector evictions under
     pressure."""
     scheduler = _scheduler(
         LAYOUTS[layout](),
-        num_blocks=NUM_PRESSURE_BLOCKS,
+        num_blocks=num_blocks,
         max_num_batched_tokens=96,
         dcp=dcp,
         prefix_match_unit=pmu,
+        retention_interval=retention_interval,
     )
-    rng = random.Random(dcp)
+    rng = random.Random(dcp if seed is None else seed)
     hbs = _hash_block_size(scheduler)
     manager = scheduler.kv_cache_manager
     pending = _trace_prompts(rng, 40)
